@@ -133,7 +133,7 @@ class Cg23VpnProxyContractsTest(unittest.TestCase):
 
     def test_failure2_atyp3_feed_fetch_independent_budgets_and_proxy_hop_desync(self):
         pm = _read(CORE / "ColgramProxyManager.java")
-        self.assertIn("newBgPool(12, \"colgram-feed\")", pm)
+        self.assertIn("newBgPool(14, \"colgram-feed\")", pm)
         self.assertIn("SOURCE_BATCH_TIMEOUT_MS = 18_000L;", pm)
         self.assertIn("BYPASS_SELECTION_TCP_TIMEOUT_MS = 2_800;", pm)
         self.assertIn("CELLULAR_BYPASS_SELECTION_TCP_TIMEOUT_MS = 3_500;", pm)

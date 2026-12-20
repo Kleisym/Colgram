@@ -3847,10 +3847,12 @@ public final class ColgramFakeChatStore {
         sb.append(",\"unreadCount\":").append(Math.max(0, thread.unreadCount));
         sb.append(",\"profileCustomized\":").append(thread.profileCustomized ? "true" : "false");
         sb.append("},\"messages\":[");
+        boolean firstMsg = true;
         for (int i = 0; i < list.size(); i++) {
             FakeMessage m = list.get(i);
             if (m == null) continue;
-            if (i > 0) sb.append(',');
+            if (!firstMsg) sb.append(',');
+            firstMsg = false;
             sb.append('{');
             sb.append("\"id\":").append(m.id);
             sb.append(",\"isOut\":").append(m.isOut ? "true" : "false");

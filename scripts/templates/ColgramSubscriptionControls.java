@@ -44,9 +44,9 @@ final class ColgramSubscriptionControls {
     private final BaseFragment screen;
     private final int requestCode;
     private final Runnable refresh;
-    private long awaitingConsent = -1L;
-    private long starting = -1L;
-    private String failure;
+    private volatile long awaitingConsent = -1L;
+    private volatile long starting = -1L;
+    private volatile String failure;
 
     ColgramSubscriptionControls(BaseFragment screen, int requestCode, Runnable refresh) {
         this.screen = screen;

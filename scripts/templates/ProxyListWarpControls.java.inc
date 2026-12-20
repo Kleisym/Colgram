@@ -229,7 +229,7 @@
             ColgramUiKit.showNotice(this, org.telegram.messenger.R.drawable.msg_info, "WARP-бэкенд отсутствует в этой сборке", true);
             return;
         }
-        colgramSubscription.stopForAlternativeRoute(context);
+        colgramSubscription.abandonConsent();
         org.colgram.core.ColgramProxyManager.cancelProxySelection();
         if (org.colgram.core.ColgramWarpTunnel.isUp() || org.colgram.core.ColgramWarpTunnel.isReconnecting()) {
             org.colgram.core.ColgramWarpTunnel.cancelPendingStart();
@@ -248,6 +248,13 @@
                 return;
             }
             try {
+                // colgram-cg54-warp-start-bg-teardown
+                colgramSubscription.stopForAlternativeRoute(context);
+                org.colgram.core.ColgramCallSocksTunnel.stopSystemDpi(context);
+                if (!warpRequested(token)) {
+                    warpOperationsGate.finish(token);
+                    return;
+                }
                 // MASQUE obtains its own identity in the isolated service. Only WireGuard needs this registration.
                 if (!org.colgram.core.ColgramMasqueNative.isAvailableForProbe()
                         && !org.colgram.core.ColgramWarp.isRegistered()) {
@@ -267,7 +274,7 @@
     }
 
     private void cancelWarpFromProxyScreen() {
-        org.colgram.core.ColgramRouteEpoch.next();
+        final long stopEpoch = org.colgram.core.ColgramRouteEpoch.next();
         warpOperationsGate.cancel();
         waitingWarpConsent = -1L;
         warpStartPending = false;
@@ -278,9 +285,13 @@
         if (source != null) {
             final android.content.Context context = source.getApplicationContext();
             Thread stopThread = new Thread(() -> {
-                if (!org.colgram.core.ColgramConfig.isWarpEnabled()) {
+                // colgram-cg54-cancel-epoch-guard
+                if (org.colgram.core.ColgramRouteEpoch.isCurrent(stopEpoch)
+                        && !org.colgram.core.ColgramConfig.isWarpEnabled()) {
                     org.colgram.core.ColgramWarpTunnel.stop(context);
-                    org.colgram.core.ColgramProxyManager.ensureLocalBaseRoute(context);
+                    if (org.colgram.core.ColgramRouteEpoch.isCurrent(stopEpoch)) {
+                        org.colgram.core.ColgramProxyManager.ensureLocalBaseRoute(context);
+                    }
                 }
                 refreshWarpState();
             }, "colgram-warp-cancel");
@@ -333,7 +344,8 @@
                 org.colgram.core.ColgramConfig.setDcRemapEnabled(false);
                 org.colgram.core.ColgramConfig.setIpv6BypassEnabled(false);
                 org.colgram.core.ColgramProxyManager.applyDcRemap(false);
-                org.colgram.core.ColgramProxyManager.disableProxy(context);
+                // colgram-cg54-disable-proxy-sync
+                org.colgram.core.ColgramProxyManager.disableProxySync(context);
                 if (!warpRequested(token)) {
                     warpOperationsGate.finish(token);
                     return;
@@ -371,6 +383,7 @@
     }
 
     private String warpStatusForProxyScreen() {
+        // colgram-cg54-warp-status-copy
         if (org.colgram.core.ColgramWarpTunnel.isReconnecting()) {
             String stage = org.colgram.core.ColgramWarpMasqueTunnel.startupStage();
             if (stage == null || stage.isEmpty()) stage = "Переподключение WARP…";
@@ -378,19 +391,19 @@
         }
         if ((org.colgram.core.ColgramConfig.isWarpEnabled() || warpStartPending) && warpOperationsGate.isPending()) {
             String stage = org.colgram.core.ColgramWarpMasqueTunnel.startupStage();
-            if (stage == null) stage = waitingWarpConsent >= 0 ? "разрешение VPN" : "запуск";
+            if (stage == null) stage = waitingWarpConsent >= 0 ? "Разрешение VPN" : "Запуск";
             return stage + " · нажмите для отмены";
         }
         if (org.colgram.core.ColgramWarpTunnel.isConnected()) return org.colgram.core.ColgramProxyManager.isTelegramConnected()
                 ? "WARP подключён · Telegram доступен" : "WARP подключён · ожидаем связь с Telegram";
-        if (org.colgram.core.ColgramWarpTunnel.isUp()) return "подключается · нажмите для отмены";
+        if (org.colgram.core.ColgramWarpTunnel.isUp()) return "Подключается · нажмите для отмены";
         if (org.colgram.core.ColgramWarpTunnel.isFailoverBypassActive()) {
             String failover = org.colgram.core.ColgramWarpTunnel.failoverStatus();
             if (failover != null && !failover.isEmpty()) return failover;
         }
         String failure = org.colgram.core.ColgramWarpTunnel.lastFailureReason();
         if (failure == null || failure.isEmpty()) failure = warpUiFailure;
-        return failure == null || failure.isEmpty() ? "выключен" : "ошибка: " + failure;
+        return failure == null || failure.isEmpty() ? "Выключен" : "Ошибка: " + failure;
     }
 
     private boolean callsPreference() {

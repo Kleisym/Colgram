@@ -807,6 +807,35 @@ public class ColgramHookHandler {
                 + b64Field(name) + '\t' + b64Field(username) + '\t' + b64Field(about) + '\t' + photoId;
     }
 
+    private static String formatDeleteMsgSpoolLine(int acc, long dialogId, int messageId, String livePath) {
+        return "DEL_MSG\t" + acc + '\t' + dialogId + '\t' + messageId + '\t' + b64Field(livePath);
+    }
+
+    private static String formatDeleteBatchSpoolLine(int acc, long dialogId,
+                                                     java.util.List<Integer> messageIds,
+                                                     String[] livePaths) {
+        StringBuilder ids = new StringBuilder(messageIds.size() * 8);
+        StringBuilder paths = new StringBuilder();
+        boolean first = true;
+        for (int i = 0, n = messageIds.size(); i < n; i++) {
+            Integer midObj = messageIds.get(i);
+            if (midObj == null) continue;
+            if (!first) {
+                ids.append(',');
+                paths.append(',');
+            }
+            first = false;
+            ids.append(midObj.intValue());
+            String lp = (livePaths != null && i < livePaths.length) ? livePaths[i] : null;
+            paths.append(b64Field(lp));
+        }
+        return "DEL_BATCH\t" + acc + '\t' + dialogId + '\t' + ids + '\t' + paths;
+    }
+
+    private static String formatDeleteDialogSpoolLine(int acc, long dialogId, String title) {
+        return "DEL_DLG\t" + acc + '\t' + dialogId + '\t' + b64Field(title);
+    }
+
     private static boolean enqueueSpoolTaskAsync(SpoolableTask task) {
         if (task == null) return false;
         return enqueueSpoolSupplierAsync(task::resolveSpoolLine);
@@ -1024,6 +1053,52 @@ public class ColgramHookHandler {
                 if (db != null) {
                     db.recordPeerProfileSnapshot(acc, peerId, name, username, about, photoId, ts);
                 }
+                return true;
+            } else if ("DEL_MSG".equals(kind) && p.length >= 5) {
+                int acc = Integer.parseInt(p[1]);
+                long did = Long.parseLong(p[2]);
+                int mid = Integer.parseInt(p[3]);
+                if (!isValidMessageIdForDialog(did, mid) || isForcePurged(acc, did, mid)) {
+                    return true;
+                }
+                String livePath = unb64Field(p[4]);
+                if (db != null) {
+                    db.markMessageDeletedDiskOnly(acc, did, mid);
+                }
+                promoteDeletedMessageMediaNow(ctx, db, acc, did, mid, livePath.isEmpty() ? null : livePath);
+                return true;
+            } else if ("DEL_BATCH".equals(kind) && p.length >= 5) {
+                int acc = Integer.parseInt(p[1]);
+                long did = Long.parseLong(p[2]);
+                if (did == 0L || p[3].isEmpty()) return false;
+                String[] idParts = p[3].split(",", -1);
+                String[] pathParts = p[4].isEmpty() ? new String[0] : p[4].split(",", -1);
+                java.util.ArrayList<Integer> ids = new java.util.ArrayList<>(idParts.length);
+                java.util.ArrayList<String> paths = new java.util.ArrayList<>(idParts.length);
+                for (int i = 0; i < idParts.length; i++) {
+                    int mid = Integer.parseInt(idParts[i]);
+                    if (!isValidMessageIdForDialog(did, mid) || isForcePurged(acc, did, mid)) {
+                        continue;
+                    }
+                    ids.add(mid);
+                    paths.add(i < pathParts.length ? unb64Field(pathParts[i]) : "");
+                }
+                if (!ids.isEmpty()) {
+                    if (db != null) {
+                        db.markMessagesDeletedDiskOnly(acc, did, ids);
+                    }
+                    promoteDeletedMessagesMediaNow(ctx, db, acc, did, ids, paths.toArray(new String[0]));
+                }
+                return true;
+            } else if ("DEL_DLG".equals(kind) && p.length >= 4) {
+                int acc = Integer.parseInt(p[1]);
+                long did = Long.parseLong(p[2]);
+                if (did == 0L) return false;
+                String title = unb64Field(p[3]);
+                if (db != null) {
+                    db.markDialogDeletedDiskOnly(acc, did, title.isEmpty() ? null : title);
+                }
+                ColgramInfiniteStorage.promotePinnedDialogToPermanent(ctx, acc, did);
                 return true;
             }
         } catch (Throwable ignored) {}
@@ -1755,10 +1830,14 @@ public class ColgramHookHandler {
             final ColgramDatabase db = ColgramDatabase.getInstance(ctx);
             db.markMessageDeletedMemoryOnly(acc, dialogId, messageId);
             // Always offload SQLite tombstone + media pin promotion off UI thread AND storageQueue!
-            editHistoryExecutor.execute(() -> {
-                db.markMessageDeletedDiskOnly(acc, dialogId, messageId);
-                promoteDeletedMessageMediaNow(ctx, db, acc, dialogId, messageId, livePath);
-            });
+            editHistoryExecutor.execute(new SpoolableTask(
+                    () -> formatDeleteMsgSpoolLine(acc, dialogId, messageId, livePath),
+                    () -> {
+                        if (!isForcePurged(acc, dialogId, messageId)) {
+                            db.markMessageDeletedDiskOnly(acc, dialogId, messageId);
+                            promoteDeletedMessageMediaNow(ctx, db, acc, dialogId, messageId, livePath);
+                        }
+                    }));
         } else {
             promoteDeletedMessageMediaNow(null, null, acc, dialogId, messageId, livePath);
         }
@@ -1797,10 +1876,14 @@ public class ColgramHookHandler {
             final ColgramDatabase db = ColgramDatabase.getInstance(ctx);
             db.markMessageDeletedMemoryOnly(acc, dialogId, messageId);
             // Always offload SQLite tombstone + media pin promotion off UI thread AND storageQueue!
-            editHistoryExecutor.execute(() -> {
-                db.markMessageDeletedDiskOnly(acc, dialogId, messageId);
-                promoteDeletedMessageMediaNow(ctx, db, acc, dialogId, messageId, livePath);
-            });
+            editHistoryExecutor.execute(new SpoolableTask(
+                    () -> formatDeleteMsgSpoolLine(acc, dialogId, messageId, livePath),
+                    () -> {
+                        if (!isForcePurged(acc, dialogId, messageId)) {
+                            db.markMessageDeletedDiskOnly(acc, dialogId, messageId);
+                            promoteDeletedMessageMediaNow(ctx, db, acc, dialogId, messageId, livePath);
+                        }
+                    }));
         } else {
             promoteDeletedMessageMediaNow(null, null, acc, dialogId, messageId, livePath);
         }
@@ -1866,10 +1949,24 @@ public class ColgramHookHandler {
                 final ColgramDatabase db = ColgramDatabase.getInstance(ctx);
                 db.markMessagesDeletedMemoryOnly(acc, dialogId, preserveSnapshot);
                 // Always offload SQLite batch tombstone + bulk IN (...) promotion off UI thread AND storageQueue!
-                editHistoryExecutor.execute(() -> {
-                    db.markMessagesDeletedDiskOnly(acc, dialogId, preserveSnapshot);
-                    promoteDeletedMessagesMediaNow(ctx, db, acc, dialogId, preserveSnapshot, livePathsSnapshot);
-                });
+                editHistoryExecutor.execute(new SpoolableTask(
+                        () -> formatDeleteBatchSpoolLine(acc, dialogId, preserveSnapshot, livePathsSnapshot),
+                        () -> {
+                            java.util.ArrayList<Integer> remaining = new java.util.ArrayList<>(preserveSnapshot.size());
+                            java.util.ArrayList<String> remainingPaths = new java.util.ArrayList<>(preserveSnapshot.size());
+                            for (int i = 0, n = preserveSnapshot.size(); i < n; i++) {
+                                int mid = preserveSnapshot.get(i);
+                                if (!isForcePurged(acc, dialogId, mid)) {
+                                    remaining.add(mid);
+                                    remainingPaths.add(livePathsSnapshot[i]);
+                                }
+                            }
+                            if (!remaining.isEmpty()) {
+                                db.markMessagesDeletedDiskOnly(acc, dialogId, remaining);
+                                promoteDeletedMessagesMediaNow(ctx, db, acc, dialogId, remaining,
+                                        remainingPaths.toArray(new String[0]));
+                            }
+                        }));
             } else {
                 promoteDeletedMessagesMediaNow(null, null, acc, dialogId, preserveSnapshot, livePathsSnapshot);
             }
@@ -1915,10 +2012,12 @@ public class ColgramHookHandler {
             final ColgramDatabase db = ColgramDatabase.getInstance(ctx);
             db.markDialogDeletedMemoryOnly(acc, dialogId, title);
             // Always offload SQLite dialog tombstone + pin promotion off UI thread AND storageQueue!
-            editHistoryExecutor.execute(() -> {
-                db.markDialogDeletedDiskOnly(acc, dialogId, title);
-                ColgramInfiniteStorage.promotePinnedDialogToPermanent(ctx, acc, dialogId);
-            });
+            editHistoryExecutor.execute(new SpoolableTask(
+                    () -> formatDeleteDialogSpoolLine(acc, dialogId, title),
+                    () -> {
+                        db.markDialogDeletedDiskOnly(acc, dialogId, title);
+                        ColgramInfiniteStorage.promotePinnedDialogToPermanent(ctx, acc, dialogId);
+                    }));
         } else {
             ColgramInfiniteStorage.promotePinnedDialogToPermanent(null, acc, dialogId);
         }
@@ -2851,7 +2950,7 @@ public class ColgramHookHandler {
             final ColgramDatabase db = ColgramDatabase.getInstance(appContext);
             final java.util.ArrayList<Integer> toPurge = validIds;
             db.purgeMessagesMemoryOnly(acc, dialogId, toPurge);
-            hookIoExecutor.execute(() -> db.purgeMessagesFromDiskOnly(acc, dialogId, toPurge));
+            editHistoryExecutor.execute(() -> db.purgeMessagesFromDiskOnly(acc, dialogId, toPurge));
         }
     }
 

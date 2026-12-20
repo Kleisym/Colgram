@@ -99,6 +99,14 @@ public final class MasqueIdentityStore {
     /** Optional socket protector (e.g., {@code VpnService.protect(Socket)}) invoked before connect. */
     public interface ProtectSocket {
         boolean protect(Socket s);
+
+        default boolean protectFd(int fd) {
+            return false;
+        }
+
+        default boolean supportsFdProtect() {
+            return false;
+        }
     }
 
     /** Immutable Cloudflare WARP MASQUE ECDSA-P256 identity and pinned edge SPKI. */
@@ -245,6 +253,7 @@ public final class MasqueIdentityStore {
             }
             Identity fresh = enrolFresh(effectiveDeadlineNs, protect);
             cachedIdentity = fresh;
+            MasqueTlsDialer.clearSslContextCache();
             persistIdentity(ctx, fresh);
             return fresh;
         }
@@ -281,6 +290,7 @@ public final class MasqueIdentityStore {
                 Identity fresh = enrolFresh(effectiveDeadlineNs, protect);
                 if (existing == null || fresh.hasTunnelIpv6()) {
                     cachedIdentity = fresh;
+                    MasqueTlsDialer.clearSslContextCache();
                     persistIdentity(ctx, fresh);
                     return fresh;
                 }
@@ -303,6 +313,7 @@ public final class MasqueIdentityStore {
     public static void clearCached(Context ctx) {
         synchronized (ENROL_LOCK) {
             cachedIdentity = null;
+            MasqueTlsDialer.clearSslContextCache();
             if (ctx != null) {
                 clearPrefsKeys(ctx, PREFS_MASQUE);
                 clearPrefsKeys(ctx, PREFS_LEGACY);
@@ -489,7 +500,7 @@ public final class MasqueIdentityStore {
     private static List<MasqueTlsDialer.TlsMode> buildApiModes(String ip, ProtectSocket protect) {
         List<MasqueTlsDialer.TlsMode> modes = new ArrayList<>(3);
         MasqueTlsDialer.TlsMode remembered = lastWorkingCfApiMode;
-        boolean nativeOk = (protect == null) && isNativeDesyncAvailable();
+        boolean nativeOk = (protect == null || protect.supportsFdProtect()) && isNativeDesyncAvailable();
         if (remembered != null && ip.equals(lastWorkingCfApiIp)) {
             if (remembered != MasqueTlsDialer.TlsMode.NATIVE_OOB_SPLIT || nativeOk) {
                 modes.add(remembered);
@@ -588,10 +599,12 @@ public final class MasqueIdentityStore {
         SSLSocket ssl = null;
         try {
             if (mode == MasqueTlsDialer.TlsMode.NATIVE_OOB_SPLIT
-                    && protect == null && isNativeDesyncAvailable()) {
+                    && (protect == null || protect.supportsFdProtect()) && isNativeDesyncAvailable()) {
                 try {
+                    ColgramNativeDesync.FdProtector fdProtector =
+                            (protect == null) ? null : protect::protectFd;
                     ColgramNativeDesync.NativeSocket ns = ColgramNativeDesync.connect(
-                            cleanIp, CF_API_PORT, timeoutMs, 0, null);
+                            cleanIp, CF_API_PORT, timeoutMs, 0, fdProtector);
                     raw = ns;
                     tcpConnectedOut[0] = true;
                     transport = ColgramNativeDesync.wrapForFirstTlsHello(
@@ -606,9 +619,16 @@ public final class MasqueIdentityStore {
                 raw = new Socket(Proxy.NO_PROXY);
                 raw.setTcpNoDelay(true);
                 if (protect != null) {
+                    boolean protectedOk;
                     try {
-                        protect.protect(raw);
-                    } catch (Throwable ignored) {}
+                        protectedOk = protect.protect(raw);
+                    } catch (Throwable ex) {
+                        throw new IOException("phase=" + phase + " VpnService.protect failed: "
+                                + ex.getMessage(), ex);
+                    }
+                    if (!protectedOk) {
+                        throw new IOException("phase=" + phase + " VpnService.protect(Socket) returned false");
+                    }
                 }
                 raw.connect(new InetSocketAddress(cleanIp, CF_API_PORT), timeoutMs);
                 tcpConnectedOut[0] = true;

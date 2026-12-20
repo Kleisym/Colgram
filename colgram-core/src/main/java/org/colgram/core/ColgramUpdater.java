@@ -1039,11 +1039,27 @@ public class ColgramUpdater {
                     String sumsUrl = deriveSiblingAssetUrl(apkUrl, "SHA256SUMS.txt");
                     expectedSha = resolveExpectedSha256(sumsUrl, null, assetName);
                 }
-                if (expectedSha != null && !expectedSha.isEmpty()) {
-                    EXPECTED_SHA256_BY_URL.put(apkUrl, expectedSha);
+                if (!isValidSha256Hex(expectedSha)) {
+                    // Fail closed before downloading: refuse to fetch an APK without a valid SHA-256 digest.
+                    //noinspection ResultOfMethodCallIgnored
+                    partFile.delete();
+                    //noinspection ResultOfMethodCallIgnored
+                    stateFile.delete();
+                    updateProgressNotification(ctx, versionName, 0, "Отклонено: отсутствует SHA-256", false);
+                    ColgramNotificationCenter.notifyOtaEvent(
+                            "Обновление Colgram " + versionName + " отклонено",
+                            "Релиз не содержит контрольной суммы SHA-256");
+                    boolean hadListener = notifyListenerComplete(false, null,
+                            "Обновление отклонено: отсутствует контрольная сумма SHA-256");
+                    if (!hadListener) {
+                        postToMain(() -> Toast.makeText(
+                                ctx, "Обновление отклонено: отсутствует SHA-256", Toast.LENGTH_LONG).show());
+                    }
+                    return;
                 }
+                EXPECTED_SHA256_BY_URL.put(apkUrl, expectedSha);
 
-                if (finalApk.isFile() && expectedSha != null && !expectedSha.isEmpty()) {
+                if (finalApk.isFile()) {
                     long len = finalApk.length();
                     String donePrimary = ColgramUpdatePolicy.formatSizeAndPercent(len, len);
                     notifyListenerDetailedProgress(100, len, len, 0L, 1, donePrimary, "Проверка целостности SHA-256…");
@@ -1122,24 +1138,6 @@ public class ColgramUpdater {
                 notifyListenerDetailedProgress(100, doneSize, doneSize, 0L, result.streamCount,
                         verifyPrimary, "Проверка целостности SHA-256…");
                 updateProgressNotification(ctx, versionName, 100, "Проверка SHA-256…", true);
-                if (!isValidSha256Hex(expectedSha)) {
-                    // Fail closed: refuse to install an APK without an expected SHA-256 digest.
-                    //noinspection ResultOfMethodCallIgnored
-                    partFile.delete();
-                    //noinspection ResultOfMethodCallIgnored
-                    stateFile.delete();
-                    updateProgressNotification(ctx, versionName, 0, "Отклонено: отсутствует SHA-256", false);
-                    ColgramNotificationCenter.notifyOtaEvent(
-                            "Обновление Colgram " + versionName + " отклонено",
-                            "Релиз не содержит контрольной суммы SHA-256");
-                    boolean hadListener = notifyListenerComplete(false, null,
-                            "Обновление отклонено: отсутствует контрольная сумма SHA-256");
-                    if (!hadListener) {
-                        postToMain(() -> Toast.makeText(
-                                ctx, "Обновление отклонено: отсутствует SHA-256", Toast.LENGTH_LONG).show());
-                    }
-                    return;
-                }
                 String actual = sha256Hex(partFile);
                 if (actual == null || !actual.equalsIgnoreCase(expectedSha)) {
                     //noinspection ResultOfMethodCallIgnored

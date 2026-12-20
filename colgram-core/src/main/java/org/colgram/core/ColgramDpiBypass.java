@@ -11167,7 +11167,8 @@ public class ColgramDpiBypass {
     }
 
     static boolean isClientSpeaksFirstPort(int destPort) {
-        return destPort == 443 || destPort == 80 || destPort == 8443 || destPort == 8080;
+        return destPort == 443 || destPort == 80 || destPort == 8443 || destPort == 8080
+                || destPort == 6568 || destPort == 7070;
     }
 
     static int initialPacketWaitMs(int destPort) {
@@ -11906,7 +11907,13 @@ public class ColgramDpiBypass {
                         if (t != null) t.onClientTx(safeElapsedRealtime(), firstPayload.length);
                         if (call == null && isCurrentListener(generation)) toTargetBytes.addAndGet(firstPayload.length);
                     } else if (firstPayload.length > 1) {
-                        sendDesynced(dest, dout, firstPayload, firstPayload.length, chosenStrategyVal);
+                        if (!looksTls && !telegram && !proxyHop
+                                && findHttpHostSplit(firstPayload, firstPayload.length) <= 0) {
+                            dout.write(firstPayload, 0, firstPayload.length);
+                            dout.flush();
+                        } else {
+                            sendDesynced(dest, dout, firstPayload, firstPayload.length, chosenStrategyVal);
+                        }
                         ActiveSession t = trackedRef.get();
                         if (t != null) t.onClientTx(safeElapsedRealtime(), firstPayload.length);
                         if (call == null && isCurrentListener(generation)) toTargetBytes.addAndGet(firstPayload.length);

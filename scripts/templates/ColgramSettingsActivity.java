@@ -2672,14 +2672,14 @@ public class ColgramSettingsActivity extends BaseFragment {
         if ("running".equals(st)) {
             return "Активен для всего телефона (SNI-разрез + DoH + QUIC-блок)";
         }
+        if ("stopping".equals(st)) {
+            return "Остановка системного обхода… · нажмите для сброса";
+        }
         if ("starting".equals(st) || systemDpiPending) {
             return "Запуск системного локального обхода…";
         }
-        if ("stopping".equals(st)) {
-            return "Остановка системного обхода… (нажмите для принудительного сброса)";
-        }
         if (activeOrStopping) {
-            return "Системный VPN-туннель ещё активен · нажмите, чтобы принудительно выключить";
+            return "Системный VPN-туннель завис в фоне · нажмите для отключения";
         }
         if ("failed".equals(st)) {
             String err = org.colgram.core.ColgramCallSocksTunnel.systemDpiLastError(ctx);
@@ -2687,7 +2687,7 @@ public class ColgramSettingsActivity extends BaseFragment {
                     ? ("Ошибка запуска (" + err + ") · нажмите для повтора")
                     : "Не удалось запустить · нажмите для повтора";
         }
-        return "YouTube, Discord, браузеры и звонки · без внешнего VPN";
+        return "YouTube, Discord, браузеры и звонки · без внешнего VPN · для L3-блокировок (например, AnyDesk) доступен WARP";
     }
 
     private void toggleSystemDpiFromSettings() {
@@ -3812,7 +3812,7 @@ public class ColgramSettingsActivity extends BaseFragment {
                         checkCell.setColgramWrapTitle(true);
                         checkCell.setTextAndValueAndCheck(
                                 "Постоянное тихое уведомление (для MIUI/ColorOS)",
-                                "Выключено — в шторке нет постоянного уведомления; включайте, если система убивает фон",
+                                "Выключено — нет лишнего уведомления, если нет ботов/рассылок (они закрепляют его сами); для отдельного удержания фона включите и «Постоянная работа в фоне»",
                                 ColgramConfig.isPinnedBackgroundNotificationEnabled(), true, true);
                     } else if (position == dcRemapRow) {
                         ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_INDIGO, R.drawable.msg_speed_fast);

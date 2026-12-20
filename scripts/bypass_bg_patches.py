@@ -5734,6 +5734,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         });
     }""",
         "ProxyListActivity.java await VPN teardown and surface System-DPI errors",
+        superseded_marker="// colgram-cg54-sysdpi-nonblocking-poll",
     )
     _patch_eol_variants(
         eol_patch_fn,
@@ -6018,6 +6019,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                         badgeIcon = R.drawable.outline_shield_plain_24;
                         subtitle = "Подбираем резервный маршрут подключения…";""",
         "ProxyListActivity.java hero card NetPulse-Mobile V2 status (CG51)",
+        superseded_marker="// colgram-cg54-hero-l3-priority",
     )
     _patch_eol_variants(
         eol_patch_fn,

@@ -1638,7 +1638,7 @@ class Cg23FixLocksTest(unittest.TestCase):
 
         pm = _read(CORE / "ColgramProxyManager.java")
         for sym in (
-            "newBgPool(12, \"colgram-feed\")",
+            "newBgPool(14, \"colgram-feed\")",
             "SOURCE_BATCH_TIMEOUT_MS = 18_000L;",
             "BYPASS_SELECTION_TCP_TIMEOUT_MS = 2_800;",
             "CELLULAR_BYPASS_SELECTION_TCP_TIMEOUT_MS = 3_500;",

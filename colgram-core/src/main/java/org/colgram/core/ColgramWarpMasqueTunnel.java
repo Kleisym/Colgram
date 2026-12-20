@@ -411,6 +411,12 @@ private static volatile String udpRelay;
     }
 
     private static void handleZombieUpCleared(Context target, String reason) {
+        try {
+            ColgramProxyManager.markOwnWarpVpnStopping();
+        } catch (Throwable ignored) {}
+        try {
+            org.colgram.core.net.MasqueH2Engine.setSuspendedForWarpTun(false);
+        } catch (Throwable ignored) {}
         up = false;
         startupStage = null;
         lastFailure = reason;
@@ -430,11 +436,6 @@ private static volatile String udpRelay;
                 ColgramDpiBypass.clearConnectionFailureBackoff();
             } catch (Throwable ignored) {}
             ColgramWarpTunnel.onBackgroundWarpDropped(target, reason, true);
-            if (target != null) {
-                try {
-                    ColgramProxyManager.onOverlayTransportChanged(target, ColgramRouteEpoch.snapshot());
-                } catch (Throwable ignored) {}
-            }
             try {
                 ColgramProxyManager.notifyProxySettingsChanged();
             } catch (Throwable ignored) {}
@@ -490,6 +491,13 @@ private static volatile String udpRelay;
      * instead of being offered a switch that does nothing.
      */
     public static boolean isAvailable(Context ctx) {
+        try {
+            if (ColgramConfig.isNetPulseMobileV2Enabled()) {
+                return true; // Pure-Java MASQUE H2 V2 requires no libcolgrammasque.so.
+            }
+        } catch (Throwable ignored) {
+            return true;
+        }
         ColgramMasqueNative.setProbeContext(ctx == null ? null : ctx.getApplicationContext());
         if (!ColgramMasqueNative.isAvailableForProbe()) {
             lastFailure = "В сборке отсутствует MASQUE для этого устройства";
@@ -634,6 +642,12 @@ private static volatile String udpRelay;
                     String text = data == null ? null : data.getString("trace");
                     lastTrace = Collections.unmodifiableMap(ColgramMasqueNative.parseTrace(text == null ? "" : text));
                     up = true;
+                    try {
+                        ColgramProxyManager.clearOwnWarpVpnStopping();
+                    } catch (Throwable ignored) {}
+                    try {
+                        org.colgram.core.net.MasqueH2Engine.setSuspendedForWarpTun(true);
+                    } catch (Throwable ignored) {}
                     persist(serviceContext, lastTrace, true);
                     if (firstUp) {
                         ColgramDpiBypass.clearConnectionFailureBackoff();
@@ -641,6 +655,12 @@ private static volatile String udpRelay;
                     done.countDown();
                 } else if (code == ColgramWarpState.FAILED || code == ColgramWarpState.STOPPED) {
                     boolean wasUp = up;
+                    try {
+                        ColgramProxyManager.markOwnWarpVpnStopping();
+                    } catch (Throwable ignored) {}
+                    try {
+                        org.colgram.core.net.MasqueH2Engine.setSuspendedForWarpTun(false);
+                    } catch (Throwable ignored) {}
                     startupStage = null;
                     up = false;
                     lastHealthProbeAtMs = 0L;
@@ -658,9 +678,6 @@ private static volatile String udpRelay;
                                 ctxForNotify,
                                 lastFailure,
                                 code == ColgramWarpState.FAILED);
-                        if (ctxForNotify != null) {
-                            ColgramProxyManager.onOverlayTransportChanged(ctxForNotify, ColgramRouteEpoch.snapshot());
-                        }
                     }
                     done.countDown();
                 }
@@ -694,6 +711,12 @@ private static volatile String udpRelay;
 
     /** Invalidates late callbacks immediately; native teardown stays in the service process. */
     public static void cancelPendingStart() {
+        try {
+            ColgramProxyManager.markOwnWarpVpnStopping();
+        } catch (Throwable ignored) {}
+        try {
+            org.colgram.core.net.MasqueH2Engine.setSuspendedForWarpTun(false);
+        } catch (Throwable ignored) {}
         serviceState.stop();
         startupStage = null;
         up = false;
@@ -724,10 +747,24 @@ private static volatile String udpRelay;
 
     /** Turns the device-wide interface on or off. */
     public static void setDeviceWide(Context ctx, boolean enabled) {
+        setDeviceWideInternal(ctx, enabled, true);
+    }
+
+    static void setDeviceWidePrefOnly(Context ctx, boolean enabled) {
+        setDeviceWideInternal(ctx, enabled, false);
+    }
+
+    private static void setDeviceWideInternal(Context ctx, boolean enabled, boolean dispatchStop) {
         if (ctx == null) return;
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                 .edit().putBoolean("device_wide", enabled).apply();
-        if (!enabled) {
+        if (!enabled && dispatchStop) {
+            try {
+                ColgramProxyManager.markOwnWarpVpnStopping();
+            } catch (Throwable ignored) {}
+            try {
+                org.colgram.core.net.MasqueH2Engine.setSuspendedForWarpTun(false);
+            } catch (Throwable ignored) {}
             ColgramMasqueVpnService.stop(ctx.getApplicationContext());
         }
     }
@@ -737,9 +774,16 @@ private static volatile String udpRelay;
     }
 
     public static void bringDown() {
+        bringDown(null);
+    }
+
+    static void bringDown(Context ctx) {
+        Context target = resolveAppContext(ctx);
+        boolean dispatchedStop = (serviceContext != null);
         cancelPendingStart();
-        Context ctx = resolveAppContext(null);
-        if (ctx != null) setDeviceWide(ctx, false);
+        if (target != null) {
+            setDeviceWideInternal(target, false, !dispatchedStop);
+        }
     }
 
     private static void persist(Context ctx, Map<String, String> trace, boolean on) {
@@ -897,6 +941,9 @@ private static volatile String udpRelay;
             return override.trim();
         }
         try {
+            if (ColgramConfig.isNetPulseMobileV2Enabled()) {
+                return null;
+            }
             if (ColgramDpiBypass.isStrictL3WhitelistDetected() && ColgramDpiBypass.isCellularNetwork()) {
                 return "162.159.198.1:443";
             }

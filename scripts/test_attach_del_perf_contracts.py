@@ -101,7 +101,7 @@ class TrackBContractsTest(unittest.TestCase):
         self.assertIn("public static boolean canAutoRestartDpiBypass()", hh)
         self.assertIn("ColgramProxyManager.activateBuiltinProxy(appContext);", hh)
         self.assertIn("upsertShadowMessagesBatch(batch);", hh)
-        self.assertIn("hookIoExecutor.execute(() -> db.purgeMessagesFromDiskOnly(acc, dialogId, toPurge));", hh)
+        self.assertIn("editHistoryExecutor.execute(() -> db.purgeMessagesFromDiskOnly(acc, dialogId, toPurge));", hh)
 
         db = read_text("colgram-core/src/main/java/org/colgram/core/ColgramDatabase.java")
         self.assertIn("DATABASE_VERSION = 10;", db)

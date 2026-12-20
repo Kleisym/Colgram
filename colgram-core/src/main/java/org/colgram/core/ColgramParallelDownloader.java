@@ -334,6 +334,8 @@ public final class ColgramParallelDownloader {
         final AtomicLong lastStateSaveMs = new AtomicLong(System.currentTimeMillis());
         final AtomicBoolean rangeRejected = new AtomicBoolean(false);
         final AtomicReference<Throwable> firstFatal = new AtomicReference<>();
+        // Distinct from user's CancelToken so fatal sibling errors abort sockets fast without reporting user cancel.
+        final CancelToken abortToken = new CancelToken();
         final SpeedTracker speedTracker = new SpeedTracker(initialDone);
         final String baseRoute = routeLabelFor(initialDirectOnly);
 
@@ -356,10 +358,12 @@ public final class ColgramParallelDownloader {
                         downloadSingleChunk(
                                 originalUrl, sharedResolvedUrl, partFile, stateFile, stateLock,
                                 lastStateSaveMs, totalBytes, range, idx, chunkOffsets,
-                                totalDownloaded, initialDirectOnly, opts, opener, token,
+                                totalDownloaded, initialDirectOnly, opts, opener, token, abortToken,
                                 speedTracker, numChunks, rangeRejected, firstFatal, progressCallback);
                     } catch (Throwable t) {
-                        firstFatal.compareAndSet(null, t);
+                        if (firstFatal.compareAndSet(null, t)) {
+                            abortToken.cancel();
+                        }
                     }
                 }));
             }
@@ -370,12 +374,16 @@ public final class ColgramParallelDownloader {
                 } catch (InterruptedException ie) {
                     Thread.currentThread().interrupt();
                     token.cancel();
+                    abortToken.cancel();
                     throw new IOException("Загрузка прервана");
                 } catch (ExecutionException ee) {
-                    firstFatal.compareAndSet(null, ee.getCause() != null ? ee.getCause() : ee);
+                    if (firstFatal.compareAndSet(null, ee.getCause() != null ? ee.getCause() : ee)) {
+                        abortToken.cancel();
+                    }
                 }
             }
         } finally {
+            abortToken.cancel();
             pool.shutdownNow();
             saveChunkStateSafe(stateFile, originalUrl, totalBytes, chunkOffsets);
         }
@@ -425,6 +433,7 @@ public final class ColgramParallelDownloader {
             Options opts,
             StreamOpener opener,
             CancelToken token,
+            CancelToken abortToken,
             SpeedTracker speedTracker,
             int numChunks,
             AtomicBoolean rangeRejected,
@@ -442,7 +451,7 @@ public final class ColgramParallelDownloader {
         int maxAttempts = Math.max(1, opts.perChunkRetries);
 
         for (int attempt = 0; attempt < maxAttempts; attempt++) {
-            if (token.isCancelled() || rangeRejected.get() || firstFatal.get() != null) {
+            if (token.isCancelled() || abortToken.isCancelled() || rangeRejected.get() || firstFatal.get() != null) {
                 return;
             }
             boolean directOnly = opts.allowDirectFallback
@@ -460,10 +469,12 @@ public final class ColgramParallelDownloader {
             try {
                 conn = opener.open(targetUrl, opts.connectTimeoutMs, opts.readTimeoutMs, directOnly, rangeHeader);
                 token.register(conn);
+                abortToken.register(conn);
                 int code = conn.getResponseCode();
                 if ((code == 403 || code == 410) && !originalUrl.equals(targetUrl)) {
                     // Signed CDN redirect URL likely expired mid-download: re-resolve fresh URL from originalUrl.
                     conn.disconnect();
+                    abortToken.unregister(conn);
                     token.unregister(conn);
                     conn = null;
                     try {
@@ -493,7 +504,7 @@ public final class ColgramParallelDownloader {
                     raf.seek(reqStart);
                     int n;
                     while (sliceReceived < expectedSlice) {
-                        if (token.isCancelled() || rangeRejected.get() || firstFatal.get() != null) {
+                        if (token.isCancelled() || abortToken.isCancelled() || rangeRejected.get() || firstFatal.get() != null) {
                             return;
                         }
                         int toRead = (int) Math.min(buf.length, expectedSlice - sliceReceived);
@@ -531,6 +542,7 @@ public final class ColgramParallelDownloader {
                 lastErr = err;
             } finally {
                 if (conn != null) {
+                    abortToken.unregister(conn);
                     token.unregister(conn);
                     try {
                         conn.disconnect();
@@ -542,7 +554,8 @@ public final class ColgramParallelDownloader {
                 }
             }
 
-            if (attempt + 1 < maxAttempts && !token.isCancelled() && !rangeRejected.get() && firstFatal.get() == null) {
+            if (attempt + 1 < maxAttempts && !token.isCancelled() && !abortToken.isCancelled()
+                    && !rangeRejected.get() && firstFatal.get() == null) {
                 sleepBackoff(opts.retryBackoffBaseMs * (attempt + 1));
             }
         }

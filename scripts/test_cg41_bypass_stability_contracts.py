@@ -120,8 +120,8 @@ class TestCg41BypassStabilityContracts(unittest.TestCase):
                     f"Potentially unsynchronized verifiedPool/quarantined loop at line {i}: {line.strip()}",
                 )
 
-        # forceApplyProxy catches Throwable around ColgramLocalTcpFront
-        force_fn = _extract_method(pm, "public static void forceApplyProxy(ProxyItem proxy)")
+        # forceApplyProxy delegates to forceApplyProxyChecked which catches Throwable around ColgramLocalTcpFront
+        force_fn = _extract_method(pm, "private static boolean forceApplyProxyChecked(ProxyItem proxy)")
         self.assertIn("catch (Throwable failed)", force_fn)
 
         # P1 #11 (hardened CG47): isWarpActiveOrEnabledForOverlay checks real connected/up tunnel state, never flaps on transient isReconnecting()

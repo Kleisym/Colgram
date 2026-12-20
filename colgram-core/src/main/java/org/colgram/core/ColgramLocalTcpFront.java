@@ -18,6 +18,8 @@ public final class ColgramLocalTcpFront implements AutoCloseable {
     private static final int SOCKET_BUFFER_BYTES = 262144;
     static final int HIGH_SPEED_SOCKET_BUFFER_BYTES = 524288;
     private static final int STREAM_COPY_BUFFER_BYTES = 64 * 1024;
+    private static final int IDLE_READ_TIMEOUT_MS = 300_000;
+    private static final int HALF_CLOSE_TIMEOUT_MS = 15_000;
     private static final int MAX_POOLED_COPY_BUFFERS = 24;
     private static final java.util.concurrent.ConcurrentLinkedQueue<byte[]> COPY_BUFFER_POOL =
             new java.util.concurrent.ConcurrentLinkedQueue<>();
@@ -108,7 +110,7 @@ public final class ColgramLocalTcpFront implements AutoCloseable {
         try {
             while (!closed) {
                 Socket client = listener.accept();
-                if (closed || !SLOTS.tryAcquire()) { client.close(); continue; }
+                if (closed || !SLOTS.tryAcquire()) { closeSocket(client); continue; }
                 sockets.add(client);
                 try {
                     IO.execute(() -> relay(client));
@@ -158,7 +160,7 @@ public final class ColgramLocalTcpFront implements AutoCloseable {
         if (!connected) {
             throw new IOException("Local DPI bypass CONNECT failed for " + host + ":" + targetPort);
         }
-        target.setSoTimeout(0);
+        target.setSoTimeout(IDLE_READ_TIMEOUT_MS);
         return true;
     }
 
@@ -191,15 +193,19 @@ public final class ColgramLocalTcpFront implements AutoCloseable {
             }
             if (closed) return;
             try {
-                client.setSoTimeout(0);
-                target.setSoTimeout(0);
+                client.setSoTimeout(IDLE_READ_TIMEOUT_MS);
+                target.setSoTimeout(IDLE_READ_TIMEOUT_MS);
             } catch (Throwable ignored) {}
             java.util.concurrent.CountDownLatch downstream = new java.util.concurrent.CountDownLatch(1);
             try {
                 IO.execute(() -> {
                     try { copy(target.getInputStream(), client.getOutputStream(), false); }
                     catch (Throwable ignored) {}
-                    finally { try { client.shutdownOutput(); } catch (IOException ignored) {} downstream.countDown(); }
+                    finally {
+                        try { client.shutdownOutput(); } catch (IOException ignored) {}
+                        try { client.setSoTimeout(HALF_CLOSE_TIMEOUT_MS); } catch (Throwable ignored) {}
+                        downstream.countDown();
+                    }
                 });
             } catch (Throwable rejected) {
                 downstream.countDown();
@@ -211,8 +217,10 @@ public final class ColgramLocalTcpFront implements AutoCloseable {
             // slicing frames before the bypass proxy sees the full record.
             copy(client.getInputStream(), target.getOutputStream(), !useBypass);
             target.shutdownOutput();
-            // Preserve downstream after the caller's FIN (TLS close_notify / final response).
-            downstream.await();
+            try { target.setSoTimeout(HALF_CLOSE_TIMEOUT_MS); } catch (Throwable ignored) {}
+            // Preserve downstream after the caller's FIN (TLS close_notify / final response),
+            // but bound the wait so half-open dead peers never pin threads or SLOTS forever.
+            downstream.await(HALF_CLOSE_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS);
         } catch (IOException ignored) {
         } catch (InterruptedException interrupted) { Thread.currentThread().interrupt();
         } catch (Throwable ignored) {

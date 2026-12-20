@@ -109,6 +109,11 @@ public final class MasqueH2Carrier {
     private final PacketRing ctrlRing = new PacketRing(CTRL_RING_CAP);
     private final PacketRing interactiveRing = new PacketRing(INTERACTIVE_RING_CAP);
     private final PacketRing bulkRing = new PacketRing(BULK_RING_CAP);
+    private int txSpaceWaiters = 0;
+
+    private final Object pingWaitLock = new Object();
+    private final AtomicLong pingAckCount = new AtomicLong(0L);
+    private final AtomicInteger pingWaiters = new AtomicInteger(0);
 
     private long peerInitialStreamWindow = H2_DEFAULT_WINDOW;
     private volatile long peerConnSendWindow = H2_DEFAULT_WINDOW;
@@ -291,28 +296,136 @@ public final class MasqueH2Carrier {
             return false;
         }
         byte[] copy = Arrays.copyOfRange(pkt, offset, offset + len);
+        return enqueueOwnedIpPacketInternal(copy, priority);
+    }
+
+    /**
+     * Zero-copy enqueue of a caller-owned IP packet array ({@code pkt} must not be mutated after
+     * this call). Intended for freshly allocated packets from {@link MasqueTcpFlow} and
+     * {@link MasqueUdpSession}.
+     */
+    public boolean enqueueOwnedIpPacket(byte[] pkt, int priority) {
+        if (!open.get() || pkt == null || pkt.length == 0 || pkt.length > 65_535) {
+            return false;
+        }
+        return enqueueOwnedIpPacketInternal(pkt, priority);
+    }
+
+    private boolean enqueueOwnedIpPacketInternal(byte[] ownedPkt, int priority) {
         boolean deferSignal = (Thread.currentThread() == rxThread && rxInBatch);
         synchronized (txLock) {
             if (!open.get()) {
                 return false;
             }
-            PacketRing ring;
-            if (priority <= TX_PRIO_CTRL_UDP_DNS) {
-                ring = ctrlRing;
-            } else if (priority == TX_PRIO_INTERACTIVE) {
-                ring = interactiveRing;
-            } else {
-                ring = bulkRing;
-            }
-            if (!ring.offer(copy)) {
+            PacketRing ring = ringForPriority(priority);
+            if (!ring.offer(ownedPkt)) {
                 return false;
             }
             if (deferSignal) {
                 rxBatchEnqueuedTx = true;
+            } else if (txSpaceWaiters > 0) {
+                txLock.notifyAll();
             } else {
                 txLock.notify();
             }
             return true;
+        }
+    }
+
+    boolean hasTxRingSpace(int priority) {
+        if (!open.get()) return false;
+        synchronized (txLock) {
+            return open.get() && !ringForPriority(priority).isFull();
+        }
+    }
+
+    boolean awaitTxRingSpace(int priority, long timeoutMs) throws InterruptedException {
+        long deadlineNs = System.nanoTime() + Math.max(1L, timeoutMs) * 1_000_000L;
+        synchronized (txLock) {
+            PacketRing ring = ringForPriority(priority);
+            while (open.get() && ring.isFull()) {
+                long remNs = deadlineNs - System.nanoTime();
+                if (remNs <= 0L) {
+                    return false;
+                }
+                txSpaceWaiters++;
+                try {
+                    txLock.wait(remNs / 1_000_000L, (int) (remNs % 1_000_000L));
+                } finally {
+                    txSpaceWaiters--;
+                }
+            }
+            return open.get() && !ring.isFull();
+        }
+    }
+
+    private PacketRing ringForPriority(int priority) {
+        if (priority <= TX_PRIO_CTRL_UDP_DNS) {
+            return ctrlRing;
+        }
+        if (priority == TX_PRIO_INTERACTIVE) {
+            return interactiveRing;
+        }
+        return bulkRing;
+    }
+
+    /**
+     * Sends an H2 PING frame and blocks up to {@code timeoutMs} waiting for a PING ACK or
+     * post-open RX data. Returns {@code false} cleanly on timeout, close, or interrupt without
+     * throwing.
+     */
+    /**
+     * Attempts to protect the underlying raw TCP socket via {@link MasqueIdentityStore.ProtectSocket}
+     * after {@code VpnService.Builder.establish()} authorizes {@code VpnService.protect()} in netd.
+     * Returns {@code true} only if protection succeeded (false for native-handle sockets without a
+     * Java fd or if {@code protect()} rejected the socket).
+     */
+    public boolean tryProtectRawSocket(MasqueIdentityStore.ProtectSocket protector) {
+        if (protector == null || rawSocket == null || rawSocket.isClosed()) {
+            return false;
+        }
+        if ("org.colgram.core.ColgramNativeDesync$NativeSocket".equals(rawSocket.getClass().getName())) {
+            return false;
+        }
+        try {
+            return protector.protect(rawSocket);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    public boolean verifyPostOpenPingBlocking(long timeoutMs) {
+        if (!isOpen() || timeoutMs <= 0L) {
+            return false;
+        }
+        long basePingAcks = pingAckCount.get();
+        long baseRxBytes = rxBytes.get();
+        pingWaiters.incrementAndGet();
+        try {
+            sendPingAt(monotonicMs());
+            long deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+            synchronized (pingWaitLock) {
+                while (isOpen()) {
+                    if (pingAckCount.get() > basePingAcks || rxBytes.get() > baseRxBytes) {
+                        return true;
+                    }
+                    long remNs = deadlineNs - System.nanoTime();
+                    if (remNs <= 0L) {
+                        break;
+                    }
+                    long remMs = remNs / 1_000_000L;
+                    int remNanos = (int) (remNs % 1_000_000L);
+                    try {
+                        pingWaitLock.wait(remMs, remNanos);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        return false;
+                    }
+                }
+            }
+            return isOpen() && (pingAckCount.get() > basePingAcks || rxBytes.get() > baseRxBytes);
+        } finally {
+            pingWaiters.decrementAndGet();
         }
     }
 
@@ -415,6 +528,54 @@ public final class MasqueH2Carrier {
         if (lastRx > 0L && nowMs >= lastRx && (nowMs - lastRx) >= pingIntervalMs) {
             sendPingAt(nowMs);
         }
+    }
+
+    long nextWatchdogDelayMs(long nowMs, boolean foreground) {
+        if (!open.get()) return Long.MAX_VALUE;
+        long pingIntervalMs = foreground ? PING_INTERVAL_FG_MS : PING_INTERVAL_BG_MS;
+        long minDelay = pingIntervalMs;
+
+        long wStart = writeInFlightSinceMs;
+        if (wStart > 0L) {
+            long rem = (nowMs >= wStart) ? (WRITE_STALL_MS - (nowMs - wStart)) : WRITE_STALL_MS;
+            minDelay = Math.min(minDelay, Math.max(100L, rem));
+        }
+
+        long sStart = peerWindowStalledSinceMs;
+        if (sStart > 0L) {
+            long rem = (nowMs >= sStart) ? (SEND_WINDOW_STALL_MS - (nowMs - sStart)) : SEND_WINDOW_STALL_MS;
+            minDelay = Math.min(minDelay, Math.max(100L, rem));
+        }
+
+        long pStart = pingSentAtMs;
+        boolean zeroRx = !hasPostOpenRx();
+        long txB = txBytes.get();
+        if (zeroRx && txB > 0L) {
+            if (pStart > 0L) {
+                long rem = (nowMs >= pStart) ? (ZERO_RX_PING_TIMEOUT_MS - (nowMs - pStart)) : ZERO_RX_PING_TIMEOUT_MS;
+                minDelay = Math.min(minDelay, Math.max(100L, rem));
+            } else {
+                long txStart = firstTxAtMs.get();
+                long rem = (txStart > 0L && nowMs >= txStart)
+                        ? (ZERO_RX_PROBE_AFTER_MS - (nowMs - txStart))
+                        : ZERO_RX_PROBE_AFTER_MS;
+                minDelay = Math.min(minDelay, Math.max(100L, rem));
+            }
+            return minDelay;
+        }
+
+        if (pStart > 0L) {
+            long rem = (nowMs >= pStart) ? (PING_TIMEOUT_MS - (nowMs - pStart)) : PING_TIMEOUT_MS;
+            minDelay = Math.min(minDelay, Math.max(100L, rem));
+            return minDelay;
+        }
+
+        long lastRx = lastRxMs;
+        if (lastRx > 0L && nowMs >= lastRx) {
+            long rem = pingIntervalMs - (nowMs - lastRx);
+            minDelay = Math.min(minDelay, Math.max(100L, rem));
+        }
+        return minDelay;
     }
 
     public boolean isOpen() {
@@ -531,6 +692,11 @@ public final class MasqueH2Carrier {
             bulkRing.clear();
             txLock.notifyAll();
         }
+        if (pingWaiters.get() > 0) {
+            synchronized (pingWaitLock) {
+                pingWaitLock.notifyAll();
+            }
+        }
         Thread writer = txThread;
         if (writer != null && writer != Thread.currentThread()) {
             writer.interrupt();
@@ -554,7 +720,11 @@ public final class MasqueH2Carrier {
 
     private void signalTx() {
         synchronized (txLock) {
-            txLock.notify();
+            if (txSpaceWaiters > 0) {
+                txLock.notifyAll();
+            } else {
+                txLock.notify();
+            }
         }
     }
 
@@ -565,7 +735,11 @@ public final class MasqueH2Carrier {
             if (!open.get()) return;
             if (h2CtrlQueue.size() < H2_CTRL_QUEUE_CAP) {
                 h2CtrlQueue.offer(frame);
-                txLock.notify();
+                if (txSpaceWaiters > 0) {
+                    txLock.notifyAll();
+                } else {
+                    txLock.notify();
+                }
             }
         }
     }
@@ -839,7 +1013,7 @@ public final class MasqueH2Carrier {
         int spaceForPayload = dst.length - startPos - 9;
         if (spaceForPayload <= 0) return 0;
 
-        int maxAllowedFrame = Math.min(H2_MAX_FRAME_SIZE, peerMaxFrameSize);
+        int maxAllowedFrame = Math.min(TX_BATCH_BUF_BYTES - 9, peerMaxFrameSize);
         int frameCap = Math.min(spaceForPayload, maxAllowedFrame);
         long availWnd = Math.min(peerConnSendWindow, peerStreamSendWindow);
         if (availWnd <= 0L) return 0;
@@ -847,6 +1021,7 @@ public final class MasqueH2Carrier {
         int payloadStart = startPos + 9;
         int outPos = payloadStart;
         int packed = 0;
+        boolean polledAny = false;
 
         while (true) {
             PacketRing chosen = null;
@@ -871,8 +1046,9 @@ public final class MasqueH2Carrier {
             int pktLen = next.length;
             int capLen = 1 + quicVarintSize(pktLen) + pktLen;
             if (capLen > maxAllowedFrame) {
-                // Drop inherently oversized (>16 KB) invalid IP packet without stalling queue.
+                // Drop inherently oversized invalid IP packet without stalling queue.
                 chosen.poll();
+                polledAny = true;
                 continue;
             }
             if (packed + capLen > frameCap) break;
@@ -882,6 +1058,7 @@ public final class MasqueH2Carrier {
             if (isBulk && wndAfter < HIGH_PRIO_WINDOW_RESERVE) break;
 
             chosen.poll();
+            polledAny = true;
             dst[outPos++] = 0x00; // RFC 9297/9484 DATAGRAM capsule type 0x00
             outPos += encodeQuicVarint(pktLen, dst, outPos);
             System.arraycopy(next, 0, dst, outPos, pktLen);
@@ -890,6 +1067,9 @@ public final class MasqueH2Carrier {
             availWnd = wndAfter;
         }
 
+        if (polledAny && txSpaceWaiters > 0) {
+            txLock.notifyAll();
+        }
         if (packed == 0) return 0;
 
         peerConnSendWindow -= packed;
@@ -946,6 +1126,12 @@ public final class MasqueH2Carrier {
                     } else if (sentAt > 0L && now >= sentAt) {
                         lastPingRttMs = now - sentAt;
                     }
+                    pingAckCount.incrementAndGet();
+                    if (pingWaiters.get() > 0) {
+                        synchronized (pingWaitLock) {
+                            pingWaitLock.notifyAll();
+                        }
+                    }
                     continue;
                 } else {
                     // ANY inbound H2 frame proves the carrier is alive and resets PING timeout!
@@ -961,8 +1147,9 @@ public final class MasqueH2Carrier {
                             }
                             break;
                         }
-                        if (!handleInboundDataFrame(flags, rxPayloadScratch, frameLen)) {
-                            closeReason = "h2-bad-padding";
+                        String dataErr = handleInboundDataFrame(flags, rxPayloadScratch, frameLen);
+                        if (dataErr != null) {
+                            closeReason = dataErr;
                             return;
                         }
                         if ((flags & 0x01) != 0) {
@@ -1031,9 +1218,14 @@ public final class MasqueH2Carrier {
         return len;
     }
 
-    private boolean handleInboundDataFrame(int flags, byte[] payload, int frameLen) throws IOException {
-        if (frameLen == 0) return true;
+    private String handleInboundDataFrame(int flags, byte[] payload, int frameLen) throws IOException {
+        if (frameLen == 0) return null;
         rxBytes.addAndGet(frameLen);
+        if (pingWaiters.get() > 0) {
+            synchronized (pingWaitLock) {
+                pingWaitLock.notifyAll();
+            }
+        }
 
         // RFC 7540 Section 6.9.1: flow-control window accounts for full DATA frame payload incl. padding
         pendingRxCredit += frameLen;
@@ -1050,14 +1242,16 @@ public final class MasqueH2Carrier {
             dataOff = 1;
             dataLen = frameLen - 1 - padLen;
             if (dataLen < 0) {
-                return false;
+                return "h2-bad-padding";
             }
         }
         if (dataLen > 0) {
             appendCapsuleBytes(payload, dataOff, dataLen);
-            drainCapsules();
+            if (!drainCapsules()) {
+                return "h2-bad-capsule-len";
+            }
         }
-        return true;
+        return null;
     }
 
     private void appendCapsuleBytes(byte[] src, int off, int len) throws IOException {
@@ -1093,9 +1287,10 @@ public final class MasqueH2Carrier {
      * ALWAYS parsing capsule type {@code 0x00} (DATAGRAM) FIRST before any legacy bare-IPv4 check.
      * Flushes batch-end ACKs and TX once after draining all complete capsules in the DATA frame.
      */
-    private void drainCapsules() {
+    private boolean drainCapsules() {
         rxInBatch = true;
         rxBatchEnqueuedTx = false;
+        boolean desynced = false;
         try {
             while (capsuleLen >= 2) {
                 byte[] buf = capsuleBuf;
@@ -1112,7 +1307,8 @@ public final class MasqueH2Carrier {
                     if (capLenL < 0L || capLenL > 65_535L) {
                         capsuleOff = 0;
                         capsuleLen = 0;
-                        return;
+                        desynced = true;
+                        return false;
                     }
                     int total = hdrLen + (int) capLenL;
                     if (avail < total) break;
@@ -1151,7 +1347,8 @@ public final class MasqueH2Carrier {
                 if (capLenL < 0L || capLenL > 65_535L) {
                     capsuleOff = 0;
                     capsuleLen = 0;
-                    return;
+                    desynced = true;
+                    return false;
                 }
                 int total = hdrLen + (int) capLenL;
                 if (avail < total) break;
@@ -1174,16 +1371,21 @@ public final class MasqueH2Carrier {
                 System.arraycopy(capsuleBuf, capsuleOff, capsuleBuf, 0, capsuleLen);
                 capsuleOff = 0;
             }
+            return true;
         } finally {
             rxInBatch = false;
-            if (handler != null) {
-                try {
-                    handler.onInboundBatchEnd(this);
-                } catch (Throwable ignored) {}
-            }
-            if (rxBatchEnqueuedTx) {
+            if (!desynced) {
+                if (handler != null) {
+                    try {
+                        handler.onInboundBatchEnd(this);
+                    } catch (Throwable ignored) {}
+                }
+                if (rxBatchEnqueuedTx) {
+                    rxBatchEnqueuedTx = false;
+                    signalTx();
+                }
+            } else {
                 rxBatchEnqueuedTx = false;
-                signalTx();
             }
         }
     }
@@ -1573,6 +1775,10 @@ public final class MasqueH2Carrier {
 
         boolean isEmpty() {
             return count == 0;
+        }
+
+        boolean isFull() {
+            return count >= items.length;
         }
 
         boolean offer(byte[] pkt) {

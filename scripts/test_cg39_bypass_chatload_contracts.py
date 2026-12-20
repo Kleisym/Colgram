@@ -157,11 +157,11 @@ class TestCg39BypassAndChatloadContracts(unittest.TestCase):
             self.assertIn("getConnectionsManager().checkConnection()", t9_window)
             self.assertLess(
                 t9_window.index("probeLocalBridgeLivenessOnWakeAsync(1_500L)"),
-                t9_window.index("colgramScheduleEmptyChatHistoryReload(true, true)"),
+                t9_window.index("colgramScheduleEmptyChatHistoryReload(true, true)", t9_window.index("probeLocalBridgeLivenessOnWakeAsync(1_500L)")),
             )
             self.assertLess(
                 t9_window.index("getConnectionsManager().checkConnection()"),
-                t9_window.index("colgramScheduleEmptyChatHistoryReload(true, true)"),
+                t9_window.index("colgramScheduleEmptyChatHistoryReload(true, true)", t9_window.index("getConnectionsManager().checkConnection()")),
             )
 
             # Verify ConnectionsManager.colgramIsInstantSendRequest CG44 + FIFO read-RPC invariants

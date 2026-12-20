@@ -577,7 +577,16 @@ public final class ColgramKolitiVoice {
             activePlayer = mp;
             activeKey = key;
             activeListener = listener;
-            mp.start();
+            try {
+                mp.start();
+            } catch (Throwable t) {
+                activePlayer = null;
+                activeKey = "";
+                activeListener = null;
+                stopTickerLocked();
+                try { mp.release(); } catch (Throwable ignored) {}
+                throw t;
+            }
             startTickerLocked();
         }
         if (listener != null) {

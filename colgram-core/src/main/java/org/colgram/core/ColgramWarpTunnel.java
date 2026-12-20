@@ -316,6 +316,11 @@ public final class ColgramWarpTunnel {
         //
         // isAvailableForProbe() answers without loading. Where a start really is wanted, the caller
         // is the service in the other process, which is where the library belongs.
+        try {
+            if (ColgramConfig.isNetPulseMobileV2Enabled()) {
+                return true;
+            }
+        } catch (Throwable ignored) {}
         if (ColgramMasqueNative.isAvailableForProbe()) {
             return true;
         }
@@ -784,7 +789,6 @@ public final class ColgramWarpTunnel {
         final boolean hadOverlay = up || connected || masqueSession || activeProfile != null
                 || ColgramWarpMasqueTunnel.isUp() || ColgramWarpMasqueTunnel.isStartingOrReconnecting();
         final long bringDownEpoch = ColgramRouteEpoch.snapshot();
-        cancelPendingStart();
         up = false;
         connected = false;
         masqueSession = false;
@@ -792,27 +796,9 @@ public final class ColgramWarpTunnel {
         failoverBypassActive = false;
         autoRecoverWanted = false;
         failoverNotice = null;
-        // The device-wide switch is the fourth thing that has to go down with the tunnel.
-        //
-        // It is a separate flag, it defaults to ON, and nothing cleared it here, so "WARP off"
-        // left it set: the next unrelated start re-armed a device-wide tunnel that the user had
-        // already turned off, and the settings row kept reading a switch the tunnel did not own.
-        // setDeviceWide(ctx, false) is idempotent and only touches the preference, so it is safe
-        // to call on every teardown including the ones where nothing was up.
-        ColgramWarpMasqueTunnel.setDeviceWide(ctx, false);
-        // The MASQUE tunnel is torn down first, because on this network it is the one that came up.
-        //
-        // It was never torn down at all. bringDown stopped the WireGuard session and the engine
-        // profile - the two transports that are not in use here - and left the MASQUE carrier, its
-        // reader goroutine and its datagram socket running. So "WARP off" left the tunnel up, and
-        // every subsequent "WARP on" stacked a fresh carrier on top of the last: the reported toggle
-        // that gets slower each time it is tapped, ending in the process dying.
-        //
-        //   ColgramWarpMasque: warp=on via ORD from 104.28.227.110
-        //   ColgramWarpTunnel: WARP tunnel down, and the VPN slot is free again
-        //   ColgramWarpMasque: bringing up: bind=10.0.2.15 edge=default
-        //   Zygote: Process 13350 exited due to signal 11 (Segmentation fault)
-        ColgramWarpMasqueTunnel.bringDown();
+        // Single clean MASQUE teardown: marks own WARP stopping, un-suspends MasqueH2Engine,
+        // clears device_wide pref, and dispatches ACTION_STOP at most once.
+        ColgramWarpMasqueTunnel.bringDown(ctx);
         // The session is taken down FIRST, and through the same runtime that brought it up. This used
         // to stop the sing-box profile and never touch the WireGuard backend, on the belief that
         // loading libwg-go.so beside libbox.so segfaults the process. That belief was half right: the

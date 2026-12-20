@@ -73,14 +73,15 @@ public final class MasqueTcpFlow {
         void onFlowClosed(MasqueTcpFlow flow, String reason);
         void onBytesTx(long count);
         void onBytesRx(long count);
+        default void onTxQueued() {}
     }
 
-    /** Immutable dual-stack (4B IPv4 or 16B IPv6) TCP flow lookup key with exact byte equality. */
+    /** Dual-stack (4B IPv4 or 16B IPv6) TCP flow lookup key with exact byte equality. */
     public static final class FlowKey {
         private final byte[] ip;
-        private final int remotePort;
-        private final int localPort;
-        private final int hash;
+        private int remotePort;
+        private int localPort;
+        private int hash;
 
         public FlowKey(byte[] ip, int remotePort, int localPort) {
             this(ip, 0, ip != null ? ip.length : 0, remotePort, localPort);
@@ -97,6 +98,25 @@ public final class MasqueTcpFlow {
             h = 31 * h + this.remotePort;
             h = 31 * h + this.localPort;
             this.hash = h;
+        }
+
+        private FlowKey(int ipLen) {
+            this.ip = new byte[ipLen];
+        }
+
+        static FlowKey newLookupKey(int ipLen) {
+            return new FlowKey(ipLen);
+        }
+
+        FlowKey reset(byte[] src, int ipOff, int remotePort, int localPort) {
+            System.arraycopy(src, ipOff, this.ip, 0, this.ip.length);
+            this.remotePort = remotePort & 0xFFFF;
+            this.localPort = localPort & 0xFFFF;
+            int h = Arrays.hashCode(this.ip);
+            h = 31 * h + this.remotePort;
+            h = 31 * h + this.localPort;
+            this.hash = h;
+            return this;
         }
 
         public boolean isIpv6() {
@@ -291,7 +311,7 @@ public final class MasqueTcpFlow {
             synPkt = buildSegmentLocked(synSeq, null, 0, 0, FLAG_SYN, true, now);
             sndNxt = (synSeq + 1L) & 0xFFFFFFFFL;
         }
-        carrier.tryEnqueueIpPacket(synPkt, 0, synPkt.length, MasqueH2Carrier.TX_PRIO_CTRL_UDP_DNS);
+        carrier.enqueueOwnedIpPacket(synPkt, MasqueH2Carrier.TX_PRIO_CTRL_UDP_DNS);
 
         long deadlineNs = System.nanoTime() + Math.max(100L, timeoutMs) * 1_000_000L;
         while (true) {
@@ -321,7 +341,7 @@ public final class MasqueTcpFlow {
                 }
             }
             if (retrySyn != null) {
-                carrier.tryEnqueueIpPacket(retrySyn, 0, retrySyn.length, MasqueH2Carrier.TX_PRIO_CTRL_UDP_DNS);
+                carrier.enqueueOwnedIpPacket(retrySyn, MasqueH2Carrier.TX_PRIO_CTRL_UDP_DNS);
             }
         }
         return false;
@@ -529,12 +549,12 @@ public final class MasqueTcpFlow {
             returnRxRing(ringToReturn);
         }
         if (pktOut1 != null && carrier != null) {
-            if (!carrier.tryEnqueueIpPacket(pktOut1, 0, pktOut1.length, MasqueH2Carrier.TX_PRIO_CTRL_UDP_DNS)) {
+            if (!carrier.enqueueOwnedIpPacket(pktOut1, MasqueH2Carrier.TX_PRIO_CTRL_UDP_DNS)) {
                 restoreAckState(pktOut1PrevAdvFree, pktOut1PrevPending, pktOut1PrevSince);
             }
         }
         if (pktOut2 != null && carrier != null) {
-            if (!carrier.tryEnqueueIpPacket(pktOut2, 0, pktOut2.length, MasqueH2Carrier.TX_PRIO_CTRL_UDP_DNS)) {
+            if (!carrier.enqueueOwnedIpPacket(pktOut2, MasqueH2Carrier.TX_PRIO_CTRL_UDP_DNS)) {
                 restoreAckState(pktOut2PrevAdvFree, pktOut2PrevPending, pktOut2PrevSince);
                 needsDelayedAck = true;
             }
@@ -561,13 +581,27 @@ public final class MasqueTcpFlow {
             ackPkt = buildSegmentLocked(sndNxt, null, 0, 0, FLAG_ACK, false, now);
         }
         if (ackPkt != null && carrier != null) {
-            if (!carrier.tryEnqueueIpPacket(ackPkt, 0, ackPkt.length, MasqueH2Carrier.TX_PRIO_CTRL_UDP_DNS)) {
+            if (!carrier.enqueueOwnedIpPacket(ackPkt, MasqueH2Carrier.TX_PRIO_CTRL_UDP_DNS)) {
                 restoreAckState(prevAdvFree, prevPending, prevSince);
             }
         }
     }
 
     public boolean checkTimer(long nowMs) {
+        boolean[] fastOut = new boolean[1];
+        checkTimerInternal(nowMs, fastOut);
+        return fastOut[0];
+    }
+
+    /**
+     * Runs timer maintenance for this flow and returns the minimum milliseconds until this flow's
+     * next timer deadline (or {@link Long#MAX_VALUE} if closed).
+     */
+    long checkTimerNextDelayMs(long nowMs) {
+        return checkTimerInternal(nowMs, null);
+    }
+
+    private long checkTimerInternal(long nowMs, boolean[] fastOut) {
         byte[] ackPkt = null;
         int ackPrevAdvFree = 0;
         int ackPrevPending = 0;
@@ -578,9 +612,13 @@ public final class MasqueTcpFlow {
         boolean removeFlow = false;
         String removeReason = null;
         boolean fastNeeded = false;
+        long nextDelayMs = Long.MAX_VALUE;
 
         synchronized (lock) {
-            if (closed) return false;
+            if (closed) {
+                if (fastOut != null) fastOut[0] = false;
+                return Long.MAX_VALUE;
+            }
             if (carrier != null && !carrier.isOpen()) {
                 closeReason = "carrier-closed";
                 removeReason = closeReason;
@@ -606,6 +644,8 @@ public final class MasqueTcpFlow {
                     lock.notifyAll();
                 } else {
                     fastNeeded = true;
+                    long rem = (createdAtMs + ORPHAN_HANDSHAKE_TTL_MS) - nowMs;
+                    nextDelayMs = Math.max(75L, rem);
                 }
             } else if ((nowMs >= lastActivityMs && (nowMs - lastActivityMs) >= IDLE_REAP_MS)
                     || ((finSent || rxEof) && halfClosedSinceMs > 0L
@@ -666,6 +706,28 @@ public final class MasqueTcpFlow {
                 }
                 if (!removeFlow) {
                     fastNeeded = !txUnacked.isEmpty() || pendingAckSegs > 0;
+                    long idleRem = Math.max(1_000L, (lastActivityMs + IDLE_REAP_MS) - nowMs);
+                    nextDelayMs = idleRem;
+                    if ((finSent || rxEof) && halfClosedSinceMs > 0L) {
+                        long hcRem = Math.max(250L, (halfClosedSinceMs + HALF_CLOSED_REAP_MS) - nowMs);
+                        nextDelayMs = Math.min(nextDelayMs, hcRem);
+                    }
+                    if (pendingAckSegs > 0) {
+                        long ackRem = (pendingAckSinceMs > 0L)
+                                ? ((pendingAckSinceMs + DELAYED_ACK_TIMEOUT_MS) - nowMs)
+                                : DELAYED_ACK_TIMEOUT_MS;
+                        nextDelayMs = Math.min(nextDelayMs, Math.max(25L, ackRem));
+                    }
+                    if (!txUnacked.isEmpty()) {
+                        TxSeg head = txUnacked.peekFirst();
+                        if (carrier != null && carrier.getPeerConnSendWindow() <= 0L) {
+                            nextDelayMs = Math.min(nextDelayMs, 1_000L);
+                        } else if (head != null) {
+                            long segRto = Math.min(MAX_RTO_MS, rtoMs << Math.min(4, head.retries));
+                            long rtoRem = (head.lastSentMs + segRto) - nowMs;
+                            nextDelayMs = Math.min(nextDelayMs, Math.max(75L, rtoRem));
+                        }
+                    }
                 }
             }
         }
@@ -675,25 +737,29 @@ public final class MasqueTcpFlow {
         }
         if (removeFlow) {
             fireFlowClosedOnce(removeReason);
-            return false;
+            if (fastOut != null) fastOut[0] = false;
+            return Long.MAX_VALUE;
         }
         if (ackPkt != null && carrier != null) {
-            if (!carrier.tryEnqueueIpPacket(ackPkt, 0, ackPkt.length, MasqueH2Carrier.TX_PRIO_CTRL_UDP_DNS)) {
+            if (!carrier.enqueueOwnedIpPacket(ackPkt, MasqueH2Carrier.TX_PRIO_CTRL_UDP_DNS)) {
                 restoreAckState(ackPrevAdvFree, ackPrevPending, ackPrevSince);
                 fastNeeded = true;
+                nextDelayMs = Math.min(nextDelayMs, DELAYED_ACK_TIMEOUT_MS);
             }
         }
         if (rtxPkt != null && carrier != null) {
-            if (!carrier.tryEnqueueIpPacket(rtxPkt, 0, rtxPkt.length, dataPriority(retriedSeg.flags))) {
+            if (!carrier.enqueueOwnedIpPacket(rtxPkt, dataPriority(retriedSeg.flags))) {
                 synchronized (lock) {
                     if (retriedSeg != null && retriedSeg.retries > 0) {
                         retriedSeg.retries--;
                     }
                 }
                 fastNeeded = true;
+                nextDelayMs = Math.min(nextDelayMs, 75L);
             }
         }
-        return fastNeeded;
+        if (fastOut != null) fastOut[0] = fastNeeded;
+        return nextDelayMs;
     }
 
     public void closeGraceful() {
@@ -722,7 +788,7 @@ public final class MasqueTcpFlow {
             }
         }
         if (finPkt != null && carrier != null && carrier.isOpen()) {
-            carrier.tryEnqueueIpPacket(finPkt, 0, finPkt.length, MasqueH2Carrier.TX_PRIO_CTRL_UDP_DNS);
+            carrier.enqueueOwnedIpPacket(finPkt, MasqueH2Carrier.TX_PRIO_CTRL_UDP_DNS);
         }
         if (ringToReturn != null) {
             returnRxRing(ringToReturn);
@@ -754,8 +820,11 @@ public final class MasqueTcpFlow {
             finPkt = buildSegmentLocked(seq, null, 0, 0, FLAG_FIN | FLAG_ACK, false, now);
         }
         if (finPkt != null && carrier != null && carrier.isOpen()) {
-            if (!carrier.tryEnqueueIpPacket(finPkt, 0, finPkt.length, MasqueH2Carrier.TX_PRIO_CTRL_UDP_DNS)) {
+            if (!carrier.enqueueOwnedIpPacket(finPkt, MasqueH2Carrier.TX_PRIO_CTRL_UDP_DNS)) {
                 restoreAckState(prevAdvFree, prevPending, prevSince);
+            }
+            if (listener != null) {
+                listener.onTxQueued();
             }
         }
     }
@@ -783,7 +852,7 @@ public final class MasqueTcpFlow {
             }
         }
         if (rstPkt != null && carrier != null && carrier.isOpen()) {
-            carrier.tryEnqueueIpPacket(rstPkt, 0, rstPkt.length, MasqueH2Carrier.TX_PRIO_CTRL_UDP_DNS);
+            carrier.enqueueOwnedIpPacket(rstPkt, MasqueH2Carrier.TX_PRIO_CTRL_UDP_DNS);
         }
         if (ringToReturn != null) {
             returnRxRing(ringToReturn);
@@ -1296,7 +1365,7 @@ public final class MasqueTcpFlow {
                 returnRxRing(ringToReturn);
             }
             if (windowAck != null && carrier != null) {
-                if (!carrier.tryEnqueueIpPacket(windowAck, 0, windowAck.length,
+                if (!carrier.enqueueOwnedIpPacket(windowAck,
                         MasqueH2Carrier.TX_PRIO_CTRL_UDP_DNS)) {
                     restoreAckState(prevAdvFree, prevPending, prevSince);
                 }
@@ -1330,10 +1399,28 @@ public final class MasqueTcpFlow {
 
             int pos = off;
             int end = off + len;
+            int dataPrio = bulk ? MasqueH2Carrier.TX_PRIO_BULK : MasqueH2Carrier.TX_PRIO_INTERACTIVE;
             synchronized (writeLock) {
                 while (pos < end) {
                     if (carrier == null || !carrier.isOpen()) {
                         throw new IOException("MASQUE H2 carrier closed");
+                    }
+                    if (!carrier.hasTxRingSpace(dataPrio)) {
+                        try {
+                            carrier.awaitTxRingSpace(dataPrio, 50L);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            throw new IOException("interrupted");
+                        }
+                        if (carrier == null || !carrier.isOpen()) {
+                            throw new IOException("MASQUE H2 carrier closed");
+                        }
+                        synchronized (lock) {
+                            if (closed || finSent) {
+                                throw new IOException("MASQUE TCP flow closed");
+                            }
+                        }
+                        continue;
                     }
                     byte[] pkt;
                     TxSeg seg;
@@ -1381,7 +1468,7 @@ public final class MasqueTcpFlow {
                     }
 
                     int prio = dataPriority(flags);
-                    if (!carrier.tryEnqueueIpPacket(pkt, 0, pkt.length, prio)) {
+                    if (!carrier.enqueueOwnedIpPacket(pkt, prio)) {
                         synchronized (lock) {
                             if (txUnacked.peekLast() == seg) {
                                 txUnacked.removeLast();
@@ -1397,18 +1484,21 @@ public final class MasqueTcpFlow {
                                         pendingAckSinceMs = prevSince;
                                     }
                                 }
-                                try {
-                                    lock.wait(10L);
-                                } catch (InterruptedException ie) {
-                                    Thread.currentThread().interrupt();
-                                    throw new IOException("interrupted");
-                                }
                             }
                         }
                         if (carrier == null || !carrier.isOpen()) {
                             throw new IOException("MASQUE H2 carrier closed");
                         }
+                        try {
+                            carrier.awaitTxRingSpace(prio, 50L);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            throw new IOException("interrupted");
+                        }
                         continue;
+                    }
+                    if (listener != null) {
+                        listener.onTxQueued();
                     }
                     pos += chunk;
                 }

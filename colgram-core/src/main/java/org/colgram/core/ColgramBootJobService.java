@@ -182,6 +182,7 @@ public class ColgramBootJobService extends JobService {
             JobInfo job = new JobInfo.Builder(JOB_ID,
                     new ComponentName(app.getPackageName(), ColgramBootJobService.class.getName()))
                     .setMinimumLatency(3000L)
+                    .setOverrideDeadline(60_000L)
                     .setPersisted(true)
                     .build();
             int result = js.schedule(job);

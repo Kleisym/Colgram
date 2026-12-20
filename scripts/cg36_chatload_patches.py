@@ -9063,12 +9063,8 @@ def _patch_cg46_chat_activity(repo_path: str, eol_patch_fn=None) -> bool:
         "        }\n"
         "        colgramAwaitingChannelAccessHash = false;\n"
         "        colgramRetryChannelResolveOnConnect = false;\n"
-        "        if (messages.isEmpty() && !forceHistoryEmpty && getParentActivity() != null && fragmentView != null) {\n"
-        "            firstMessagesLoaded = false;\n"
-        "            firstLoadMessages();\n"
-        "        } else {\n"
-        "            colgramExitShimmerCap();\n"
-        "        }\n"
+        "        // colgram-cg54-hash-missing-exit\n"
+        "        colgramExitShimmerCap();\n"
         "    }\n\n"
         "    private void colgramFinishSafeChannelAccessResolve(final TLRPC.Chat resolved) {\n"
         "        if (finishing || resolved == null || dialog_id >= 0 || resolved.id != -dialog_id || (ChatObject.isChannel(resolved) && resolved.access_hash == 0)) {\n"
@@ -9120,6 +9116,170 @@ def _patch_cg46_chat_activity(repo_path: str, eol_patch_fn=None) -> bool:
         eol_patch_fn=eol_patch_fn,
         marker="// colgram-cg46-safe-channel-resolve-v2",
     )
+    # CG54: upgrade v2 resolver no-path branch to colgramExitShimmerCap() (stop CHANNEL_HASH_MISSING infinite loop)
+    _cg54_ca_now, _ = _read_norm(path)
+    if "// colgram-cg46-safe-channel-resolve-v2" in _cg54_ca_now:
+        changed |= _patch_eol_variants(
+            path,
+            [
+                (
+                    "        if (resolveGen == colgramChannelResolveGen) {\n"
+                    "            colgramChannelResolveInFlight = false;\n"
+                    "        }\n"
+                    "        colgramAwaitingChannelAccessHash = false;\n"
+                    "        colgramRetryChannelResolveOnConnect = false;\n"
+                    "        if (messages.isEmpty() && !forceHistoryEmpty && getParentActivity() != null && fragmentView != null) {\n"
+                    "            firstMessagesLoaded = false;\n"
+                    "            firstLoadMessages();\n"
+                    "        } else {\n"
+                    "            colgramExitShimmerCap();\n"
+                    "        }\n"
+                    "    }"
+                ),
+            ],
+            (
+                "        if (resolveGen == colgramChannelResolveGen) {\n"
+                "            colgramChannelResolveInFlight = false;\n"
+                "        }\n"
+                "        colgramAwaitingChannelAccessHash = false;\n"
+                "        colgramRetryChannelResolveOnConnect = false;\n"
+                "        // colgram-cg54-hash-missing-exit\n"
+                "        colgramExitShimmerCap();\n"
+                "    }"
+            ),
+            "ChatActivity exit shimmer cap instead of re-entering firstLoadMessages when no resolve path exists (CG54)",
+            eol_patch_fn=eol_patch_fn,
+            marker="// colgram-cg54-hash-missing-exit",
+        )
+    # CG54: bound CHANNEL_HASH_MISSING re-entry instead of resetting colgramChannelResolveRetryCount = 0
+    if "// colgram-cg46-force-net-hash-missing" in _cg54_ca_now:
+        changed |= _patch_eol_variants(
+            path,
+            [
+                (
+                    "                if (colgramFailErr != null && \"CHANNEL_HASH_MISSING\".equals(colgramFailErr.text) && dialog_id < 0 && !forceHistoryEmpty) {\n"
+                    "                    // colgram-cg46-force-net-hash-missing\n"
+                    "                    waitingForLoad.clear();\n"
+                    "                    loading = true;\n"
+                    "                    firstLoading = true;\n"
+                    "                    colgramAwaitingChannelAccessHash = true;\n"
+                    "                    colgramForceNetworkResolve = true;\n"
+                    "                    colgramChannelResolveRetryCount = 0;\n"
+                    "                    colgramChannelResolveInFlight = false;\n"
+                    "                    colgramChannelResolveGen++;\n"
+                    "                    if (chatListView != null) {\n"
+                    "                        chatListView.setEmptyView(null);\n"
+                    "                    }\n"
+                    "                    if (emptyViewContainer != null) {\n"
+                    "                        emptyViewContainer.setVisibility(View.INVISIBLE);\n"
+                    "                    }\n"
+                    "                    showProgressView(chatAdapter == null || chatAdapter.botInfoRow < 0);\n"
+                    "                    colgramStartSafeChannelAccessResolve(-dialog_id);\n"
+                    "                    return;\n"
+                    "                }"
+                ),
+            ],
+            (
+                "                TLRPC.Chat colgramHashChat = dialog_id < 0 ? getMessagesController().getChat(-dialog_id) : null;\n"
+                "                boolean colgramHasResolvePath = !android.text.TextUtils.isEmpty(colgramPendingChannelUsername)\n"
+                "                        || (colgramHashChat != null && (!android.text.TextUtils.isEmpty(colgramHashChat.username)\n"
+                "                                || colgramHashChat.access_hash != 0\n"
+                "                                || (colgramHashChat.fromMessageDialogId != 0 && colgramHashChat.fromMessageId != 0)));\n"
+                "                if (colgramFailErr != null && \"CHANNEL_HASH_MISSING\".equals(colgramFailErr.text) && dialog_id < 0 && !forceHistoryEmpty\n"
+                "                        && (colgramHasResolvePath || colgramChannelResolveRetryCount < 1)\n"
+                "                        && colgramChannelResolveRetryCount < 2) {\n"
+                "                    // colgram-cg46-force-net-hash-missing\n"
+                "                    // colgram-cg54-hash-missing-bounded\n"
+                "                    colgramChannelResolveRetryCount++;\n"
+                "                    waitingForLoad.clear();\n"
+                "                    loading = true;\n"
+                "                    firstLoading = true;\n"
+                "                    colgramAwaitingChannelAccessHash = true;\n"
+                "                    colgramForceNetworkResolve = true;\n"
+                "                    colgramChannelResolveInFlight = false;\n"
+                "                    colgramChannelResolveGen++;\n"
+                "                    if (chatListView != null) {\n"
+                "                        chatListView.setEmptyView(null);\n"
+                "                    }\n"
+                "                    if (emptyViewContainer != null) {\n"
+                "                        emptyViewContainer.setVisibility(View.INVISIBLE);\n"
+                "                    }\n"
+                "                    showProgressView(chatAdapter == null || chatAdapter.botInfoRow < 0);\n"
+                "                    colgramStartSafeChannelAccessResolve(-dialog_id);\n"
+                "                    return;\n"
+                "                }\n"
+                "                if (colgramFailErr != null && \"CHANNEL_HASH_MISSING\".equals(colgramFailErr.text) && dialog_id < 0 && !forceHistoryEmpty) {\n"
+                "                    waitingForLoad.clear();\n"
+                "                    colgramExitShimmerCap();\n"
+                "                    return;\n"
+                "                }"
+            ),
+            "ChatActivity bound CHANNEL_HASH_MISSING retry limit and resolve-path guard (CG54)",
+            eol_patch_fn=eol_patch_fn,
+            marker="// colgram-cg54-hash-missing-bounded",
+        )
+    # CG54: healthy-RX defer must kick empty history retry (up to 4 within 25s) and clear resolveInFlight before retry
+    if "// colgram-cg46-shimmer-14s-cap" in _cg54_ca_now:
+        changed |= _patch_eol_variants(
+            path,
+            [
+                (
+                    "                                colgramStartSafeChannelAccessResolve(-dialog_id);\n"
+                    "                                if (colgramShimmerCapRunnable == null) {\n"
+                    "                                    long colgramRemainResolveMs = Math.max(500L, 14_000L - colgramInnerElapsedMs);\n"
+                    "                                    colgramShimmerCapRunnable = () -> {\n"
+                    "                                        colgramShimmerCapRunnable = null;\n"
+                    "                                        if (!finishing && firstLoading && messages.isEmpty()) {\n"
+                    "                                            colgramAwaitingChannelAccessHash = false;\n"
+                    "                                            colgramRetryChannelResolveOnConnect = false;\n"
+                    "                                            colgramExitShimmerCap();\n"
+                    "                                        }\n"
+                    "                                    };\n"
+                    "                                    AndroidUtilities.runOnUIThread(colgramShimmerCapRunnable, colgramRemainResolveMs);\n"
+                    "                                }\n"
+                    "                                return;\n"
+                    "                            }\n"
+                    "                            if (colgramCanRetry) {\n"
+                    "                                colgramRetryHistoryOnConnect = true;\n"
+                    "                            }\n"
+                    "                            colgramExitShimmerCap();"
+                ),
+            ],
+            (
+                "                                // colgram-cg54-ninesec-kick-retry\n"
+                "                                colgramChannelResolveGen++;\n"
+                "                                colgramChannelResolveInFlight = false;\n"
+                "                                colgramStartSafeChannelAccessResolve(-dialog_id);\n"
+                "                                if (colgramShimmerCapRunnable == null) {\n"
+                "                                    long colgramRemainResolveMs = Math.max(500L, 14_000L - colgramInnerElapsedMs);\n"
+                "                                    colgramShimmerCapRunnable = () -> {\n"
+                "                                        colgramShimmerCapRunnable = null;\n"
+                "                                        if (!finishing && firstLoading && messages.isEmpty()) {\n"
+                "                                            colgramAwaitingChannelAccessHash = false;\n"
+                "                                            colgramRetryChannelResolveOnConnect = false;\n"
+                "                                            colgramExitShimmerCap();\n"
+                "                                        }\n"
+                "                                    };\n"
+                "                                    AndroidUtilities.runOnUIThread(colgramShimmerCapRunnable, colgramRemainResolveMs);\n"
+                "                                }\n"
+                "                                return;\n"
+                "                            }\n"
+                "                            if (!colgramAwaitingChannelAccessHash && colgramCanRetry && colgramEmptyLoadRetryCount < 4\n"
+                "                                    && Math.max(0L, android.os.SystemClock.elapsedRealtime() - colgramShimmerStartElapsedMs) < 25_000L) {\n"
+                "                                colgramEmptyLoadRetryCount++;\n"
+                "                                colgramRetryHistoryOnConnect = true;\n"
+                "                                colgramScheduleEmptyChatHistoryReload(true, true);\n"
+                "                                return;\n"
+                "                            }\n"
+                "                            if (colgramCanRetry) {\n"
+                "                                colgramRetryHistoryOnConnect = true;\n"
+                "                            }\n"
+                "                            colgramExitShimmerCap();"
+            ),
+            "ChatActivity kick empty chat reload before 10s shimmer exit and reset resolveInFlight on retry (CG54)",
+            eol_patch_fn=eol_patch_fn,
+            marker="// colgram-cg54-ninesec-kick-retry",
+        )
     return changed
 
 

@@ -38,7 +38,7 @@ class MuMuContractsTest(unittest.TestCase):
         body = method(source("ColgramProxyManager.java"), "public static void ensureLocalBaseRoute")
         self.assertNotIn("telegramDcProbe()", body)
         self.assertIn("isBound()", body)
-        self.assertIn("forceApplyProxy(local)", body)
+        self.assertIn("forceApplyProxyChecked(local)", body)
         self.assertIn("!active.isLocalDpi()", body)
         self.assertIn("protocol not yet verified", body)
 

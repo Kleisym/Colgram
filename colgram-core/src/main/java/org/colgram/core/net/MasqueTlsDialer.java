@@ -66,22 +66,19 @@ public final class MasqueTlsDialer {
             "162.159.198.2", "162.159.198.3", "162.159.198.4", "162.159.198.5"
     };
 
-    public static final String[] FALLBACK_EDGE_IPS = {
-            "162.159.198.1", "162.159.193.10", "162.159.197.4"
-    };
+    public static final String[] FALLBACK_EDGE_IPS = {};
 
     public static final String[] ALL_EDGE_IPS = {
             "162.159.198.2", "162.159.198.3", "162.159.198.4", "162.159.198.5",
-            "162.159.198.1", "162.159.193.10", "162.159.197.4",
             "2606:4700:103::"
     };
 
     /** Live-verified Cloudflare MASQUE IPv6 anycast edges (for IPv6-only LTE carriers). */
     public static final String[] IPV6_EDGE_IPS = {
-            "2606:4700:103::", "2606:4700:103::1"
+            "2606:4700:103::"
     };
 
-    public static final int[] ALT_PORTS = {443, 8443, 4443, 8095};
+    public static final int[] ALT_PORTS = {443};
 
     private static final int TCP_KEEPALIVE_IDLE_SEC = 15;
     private static final int TCP_KEEPALIVE_INTVL_SEC = 5;
@@ -93,7 +90,57 @@ public final class MasqueTlsDialer {
     private static final boolean SKIP_CONSCRYPT_HIDDEN_API = detectSkipConscryptHiddenApi();
     private static final AtomicBoolean CONSCRYPT_ENGINE_API_BLOCKED = new AtomicBoolean(false);
     private static final AtomicBoolean CONSCRYPT_HOSTNAME_API_BLOCKED = new AtomicBoolean(false);
+    private static final Object SSL_CTX_CACHE_LOCK = new Object();
+    private static volatile CachedSslContext cachedSslContext;
+    private static final Method SET_APPLICATION_PROTOCOLS_METHOD = resolveSetApplicationProtocolsMethod();
+    private static final char[] HEX_LOWER = "0123456789abcdef".toCharArray();
     private static volatile boolean cellularHint;
+
+    private static Method resolveSetApplicationProtocolsMethod() {
+        try {
+            return SSLParameters.class.getMethod("setApplicationProtocols", String[].class);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    public static void clearSslContextCache() {
+        synchronized (SSL_CTX_CACHE_LOCK) {
+            cachedSslContext = null;
+        }
+    }
+
+    public static boolean isPrimaryConsumerEdge(String edge) {
+        if (edge == null || edge.isEmpty()) return false;
+        String clean = stripBrackets(edge);
+        for (String ip : PRIMARY_EDGE_IPS) {
+            if (ip.equalsIgnoreCase(clean)) return true;
+        }
+        for (String ip : IPV6_EDGE_IPS) {
+            if (ip.equalsIgnoreCase(clean)) return true;
+        }
+        return false;
+    }
+
+    private static final class CachedSslContext {
+        final X509Certificate clientCert;
+        final PrivateKey privKey;
+        final String peerSpkiPin;
+        final SSLContext sslContext;
+        final SSLSocketFactory socketFactory;
+
+        CachedSslContext(X509Certificate clientCert,
+                         PrivateKey privKey,
+                         String peerSpkiPin,
+                         SSLContext sslContext,
+                         SSLSocketFactory socketFactory) {
+            this.clientCert = clientCert;
+            this.privKey = privKey;
+            this.peerSpkiPin = peerSpkiPin;
+            this.sslContext = sslContext;
+            this.socketFactory = socketFactory;
+        }
+    }
 
     private static boolean detectSkipConscryptHiddenApi() {
         try {
@@ -222,15 +269,15 @@ public final class MasqueTlsDialer {
         return dialEdge(edgeIp, port, identity, mode, timeoutMs, protect, cellular, cancelled, null);
     }
 
-    static DialResult dialEdge(String edgeIp,
-                               int port,
-                               MasqueIdentityStore.Identity identity,
-                               TlsMode mode,
-                               int timeoutMs,
-                               MasqueIdentityStore.ProtectSocket protect,
-                               boolean cellular,
-                               AtomicBoolean cancelled,
-                               Set<Socket> activeJavaSockets) throws IOException {
+    public static DialResult dialEdge(String edgeIp,
+                                      int port,
+                                      MasqueIdentityStore.Identity identity,
+                                      TlsMode mode,
+                                      int timeoutMs,
+                                      MasqueIdentityStore.ProtectSocket protect,
+                                      boolean cellular,
+                                      AtomicBoolean cancelled,
+                                      Set<Socket> activeJavaSockets) throws IOException {
         if (edgeIp == null || edgeIp.trim().isEmpty()) {
             throw new IOException("phase=tcp empty MASQUE edge host");
         }
@@ -248,19 +295,17 @@ public final class MasqueTlsDialer {
 
         final X509Certificate clientCert = identity.activeClientCert();
         final PrivateKey privKey = identity.privateKey;
-        final PinVerifier pinVerifier = PinVerifier.parse(identity.peerSpkiPin);
-
-        SSLContext sslCtx = createMtlsSslContext(clientCert, privKey, pinVerifier);
+        final SSLSocketFactory sf = getOrCreateMtlsSocketFactory(clientCert, privKey, identity.peerSpkiPin);
 
         boolean useNativeOob = (requestedMode == TlsMode.NATIVE_OOB_SPLIT)
-                && protect == null
+                && (protect == null || protect.supportsFdProtect())
                 && isNativeDesyncAvailable();
         TlsMode effectiveMode = (requestedMode == TlsMode.NATIVE_OOB_SPLIT && !useNativeOob)
                 ? TlsMode.RECORD_SPLIT
                 : requestedMode;
 
         Socket raw = null;
-        Socket registeredJavaRaw = null;
+        Socket registeredRaw = null;
         Socket transport = null;
         SSLSocket ssl = null;
         boolean ok = false;
@@ -273,9 +318,15 @@ public final class MasqueTlsDialer {
                             throw new IOException("phase=cancelled edge=" + cleanEdge + ":" + effectivePort
                                     + " dial cancelled");
                         }
+                        ColgramNativeDesync.FdProtector fdProtector =
+                                (protect == null) ? null : protect::protectFd;
                         ColgramNativeDesync.NativeSocket ns = ColgramNativeDesync.connect(
-                                ipLiteral, effectivePort, effectiveTimeoutMs, 0, null);
+                                ipLiteral, effectivePort, effectiveTimeoutMs, 0, fdProtector);
                         raw = ns;
+                        if (activeJavaSockets != null) {
+                            registeredRaw = ns;
+                            activeJavaSockets.add(ns);
+                        }
                         if (cancelled != null && cancelled.get()) {
                             throw new IOException("phase=cancelled edge=" + cleanEdge + ":" + effectivePort
                                     + " dial cancelled after connect");
@@ -301,7 +352,9 @@ public final class MasqueTlsDialer {
                         if (tcpErr.getMessage() != null && tcpErr.getMessage().startsWith("phase=cancelled")) {
                             throw tcpErr;
                         }
-                        throw new IOException("phase=tcp edge=" + cleanEdge + ":" + effectivePort
+                        // Tag native OOB failures distinctly so callers fall back to Java TLS modes
+                        // (NO_SNI / RECORD_SPLIT / PLAIN) on the same edge instead of aborting the edge.
+                        throw new IOException("phase=native-oob edge=" + cleanEdge + ":" + effectivePort
                                 + " mode=" + effectiveMode + " (" + tcpErr.getClass().getSimpleName()
                                 + ": " + tcpErr.getMessage() + ")", tcpErr);
                     }
@@ -314,7 +367,7 @@ public final class MasqueTlsDialer {
             if (!useNativeOob) {
                 raw = new Socket(Proxy.NO_PROXY);
                 if (activeJavaSockets != null) {
-                    registeredJavaRaw = raw;
+                    registeredRaw = raw;
                     activeJavaSockets.add(raw);
                 }
                 if (cancelled != null && cancelled.get()) {
@@ -328,9 +381,18 @@ public final class MasqueTlsDialer {
                     raw.setSendBufferSize(KERNEL_SOCK_BUF_BYTES);
                 } catch (Throwable ignored) {}
                 if (protect != null) {
+                    boolean protectedOk;
                     try {
-                        protect.protect(raw);
-                    } catch (Throwable ignored) {}
+                        protectedOk = protect.protect(raw);
+                    } catch (Throwable ex) {
+                        throw new IOException("phase=tcp edge=" + cleanEdge + ":" + effectivePort
+                                + " mode=" + effectiveMode + " VpnService.protect failed: "
+                                + ex.getMessage(), ex);
+                    }
+                    if (!protectedOk) {
+                        throw new IOException("phase=tcp edge=" + cleanEdge + ":" + effectivePort
+                                + " mode=" + effectiveMode + " VpnService.protect(Socket) returned false");
+                    }
                 }
                 int connTimeoutMs = Math.max(250, remainingMs(deadlineNs));
                 try {
@@ -369,8 +431,6 @@ public final class MasqueTlsDialer {
             }
             raw.setSoTimeout(tlsRemMs);
 
-            SSLSocketFactory sf = sslCtx.getSocketFactory();
-            enableConscryptEngineSocket(sf);
             boolean omitSni = (effectiveMode == TlsMode.NO_SNI);
             String createHost = omitSni
                     ? (isIpLiteral(cleanEdge) ? cleanEdge : null)
@@ -389,8 +449,9 @@ public final class MasqueTlsDialer {
                             + " dial cancelled during TLS", tlsErr);
                 }
                 if (isSpkiPinMismatch(tlsErr)) {
+                    String detail = extractSpkiMismatchMessage(tlsErr);
                     throw new IOException("phase=tls edge=" + cleanEdge + ":" + effectivePort
-                            + " mode=" + effectiveMode + " MASQUE edge SPKI pin mismatch", tlsErr);
+                            + " mode=" + effectiveMode + " " + detail, tlsErr);
                 }
                 throw new IOException("phase=tls edge=" + cleanEdge + ":" + effectivePort
                         + " mode=" + effectiveMode + " (" + tlsErr.getClass().getSimpleName()
@@ -412,8 +473,8 @@ public final class MasqueTlsDialer {
             ok = true;
             return new DialResult(raw, ssl, cleanEdge, effectivePort, effectiveMode);
         } finally {
-            if (registeredJavaRaw != null && activeJavaSockets != null) {
-                activeJavaSockets.remove(registeredJavaRaw);
+            if (registeredRaw != null && activeJavaSockets != null) {
+                activeJavaSockets.remove(registeredRaw);
             }
             if (!ok) {
                 if (ssl != null) {
@@ -435,6 +496,41 @@ public final class MasqueTlsDialer {
             }
         }
         return false;
+    }
+
+    private static String extractSpkiMismatchMessage(Throwable t) {
+        for (Throwable cur = t; cur != null; cur = cur.getCause()) {
+            if (cur instanceof SpkiPinMismatchException && cur.getMessage() != null && !cur.getMessage().isEmpty()) {
+                return cur.getMessage();
+            }
+        }
+        return "MASQUE edge SPKI pin mismatch";
+    }
+
+    private static SSLSocketFactory getOrCreateMtlsSocketFactory(final X509Certificate clientCert,
+                                                                 final PrivateKey privKey,
+                                                                 final String peerSpkiPin) throws IOException {
+        if (peerSpkiPin == null || peerSpkiPin.trim().isEmpty()) {
+            throw new IOException("phase=tls empty MASQUE peer SPKI pin");
+        }
+        CachedSslContext cur = cachedSslContext;
+        if (cur != null && cur.clientCert == clientCert && cur.privKey == privKey
+                && peerSpkiPin.equals(cur.peerSpkiPin)) {
+            return cur.socketFactory;
+        }
+        synchronized (SSL_CTX_CACHE_LOCK) {
+            cur = cachedSslContext;
+            if (cur != null && cur.clientCert == clientCert && cur.privKey == privKey
+                    && peerSpkiPin.equals(cur.peerSpkiPin)) {
+                return cur.socketFactory;
+            }
+            PinVerifier pinVerifier = PinVerifier.parse(peerSpkiPin);
+            SSLContext sslCtx = createMtlsSslContext(clientCert, privKey, pinVerifier);
+            SSLSocketFactory sf = sslCtx.getSocketFactory();
+            enableConscryptEngineSocket(sf);
+            cachedSslContext = new CachedSslContext(clientCert, privKey, peerSpkiPin, sslCtx, sf);
+            return sf;
+        }
     }
 
     private static SSLContext createMtlsSslContext(final X509Certificate clientCert,
@@ -474,7 +570,11 @@ public final class MasqueTlsDialer {
                     }
                     byte[] gotSpki = chain[0].getPublicKey().getEncoded();
                     if (!pinVerifier.matches(gotSpki)) {
-                        throw new SpkiPinMismatchException("MASQUE edge SPKI pin mismatch");
+                        String cn = extractCertCn(chain[0]);
+                        String gotSha = spkiSha256PrefixHex(gotSpki);
+                        String expSha = pinVerifier.expectedSha256PrefixHex();
+                        throw new SpkiPinMismatchException("MASQUE edge SPKI pin mismatch"
+                                + " (cn=" + cn + " got=" + gotSha + " exp=" + expSha + ")");
                     }
                 }
                 @Override public X509Certificate[] getAcceptedIssuers() {
@@ -488,13 +588,84 @@ public final class MasqueTlsDialer {
         }
     }
 
+    private static String extractCertCn(X509Certificate cert) {
+        if (cert == null) return "none";
+        try {
+            String dn = cert.getSubjectX500Principal() != null
+                    ? cert.getSubjectX500Principal().getName()
+                    : null;
+            if (dn == null || dn.isEmpty()) return "none";
+            int len = dn.length();
+            int pos = 0;
+            while (pos < len) {
+                while (pos < len && (dn.charAt(pos) == ' ' || dn.charAt(pos) == ',')) pos++;
+                if (pos + 3 <= len && dn.regionMatches(true, pos, "CN=", 0, 3)) {
+                    StringBuilder sb = new StringBuilder(32);
+                    for (int i = pos + 3; i < len; i++) {
+                        char c = dn.charAt(i);
+                        if (c == '\\' && i + 1 < len) {
+                            sb.append(dn.charAt(++i));
+                        } else if (c == ',') {
+                            break;
+                        } else {
+                            sb.append(c);
+                        }
+                    }
+                    String cn = sb.toString().trim();
+                    if (!cn.isEmpty()) return cn;
+                }
+                while (pos < len) {
+                    char c = dn.charAt(pos++);
+                    if (c == '\\' && pos < len) {
+                        pos++;
+                    } else if (c == ',') {
+                        break;
+                    }
+                }
+            }
+            return dn.length() > 64 ? dn.substring(0, 64) : dn;
+        } catch (Throwable ignored) {
+            return "unknown";
+        }
+    }
+
+    private static String spkiSha256PrefixHex(byte[] spkiDer) {
+        if (spkiDer == null || spkiDer.length == 0) return "empty";
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(spkiDer);
+            return toHexPrefix(digest, 6);
+        } catch (Throwable ignored) {
+            return "err";
+        }
+    }
+
+    private static String toHexPrefix(byte[] bytes, int maxBytes) {
+        if (bytes == null || bytes.length == 0) return "empty";
+        int n = Math.min(bytes.length, maxBytes);
+        char[] out = new char[n * 2];
+        for (int i = 0; i < n; i++) {
+            int v = bytes[i] & 0xff;
+            out[i * 2] = HEX_LOWER[v >>> 4];
+            out[i * 2 + 1] = HEX_LOWER[v & 0x0f];
+        }
+        return new String(out);
+    }
+
     private static final class PinVerifier {
         private final boolean sha256Hash;
         private final byte[] expectedBytes;
+        private final String expectedSha256Prefix;
 
         private PinVerifier(boolean sha256Hash, byte[] expectedBytes) {
             this.sha256Hash = sha256Hash;
             this.expectedBytes = expectedBytes;
+            this.expectedSha256Prefix = sha256Hash
+                    ? toHexPrefix(expectedBytes, 6)
+                    : spkiSha256PrefixHex(expectedBytes);
+        }
+
+        String expectedSha256PrefixHex() {
+            return expectedSha256Prefix;
         }
 
         static PinVerifier parse(String pin) throws IOException {
@@ -561,10 +732,9 @@ public final class MasqueTlsDialer {
                 // Explicitly suppress the TLS server_name (SNI) extension on both SunJSSE and Conscrypt.
                 params.setServerNames(Collections.<SNIServerName>emptyList());
             }
-            if (alpn != null && alpn.length > 0) {
+            if (alpn != null && alpn.length > 0 && SET_APPLICATION_PROTOCOLS_METHOD != null) {
                 try {
-                    SSLParameters.class.getMethod("setApplicationProtocols", String[].class)
-                            .invoke(params, (Object) alpn);
+                    SET_APPLICATION_PROTOCOLS_METHOD.invoke(params, (Object) alpn);
                 } catch (Throwable ignored) {}
             }
             ssl.setSSLParameters(params);

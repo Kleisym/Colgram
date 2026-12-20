@@ -37,6 +37,8 @@ import java.util.concurrent.atomic.AtomicLong;
 public final class MasqueUdpSession {
 
     public static final long DNS_CACHE_TTL_MS = 300_000L;
+    public static final long DNS_NEG_CACHE_TTL_MS = 30_000L;
+    public static final long DNS_PER_FAMILY_TIMEOUT_CAP_MS = 2_000L;
     public static final int DNS_CACHE_MAX_ENTRIES = 256;
     public static final long DEFAULT_UDP_IDLE_MS = 180_000L;
     private static final int MAX_ACTIVE_UDP_SESSIONS = 64;
@@ -165,6 +167,8 @@ public final class MasqueUdpSession {
         if (cached != null) {
             if (now >= cached.expiresAtMs) {
                 DNS_CACHE.remove(clean);
+            } else if (cached.ip == null) {
+                return null;
             } else {
                 byte[] ip = cached.ip;
                 return new byte[]{ip[0], ip[1], ip[2], ip[3]};
@@ -184,16 +188,26 @@ public final class MasqueUdpSession {
         DnsWaiter waiter = new DnsWaiter();
         DNS_WAITERS.put(srcPort, waiter);
         try {
-            if (!carrier.tryEnqueueIpPacket(pkt, 0, pkt.length, MasqueH2Carrier.TX_PRIO_CTRL_UDP_DNS)) {
+            if (!carrier.enqueueOwnedIpPacket(pkt, MasqueH2Carrier.TX_PRIO_CTRL_UDP_DNS)) {
                 return null;
             }
-            byte[] resp = waiter.await(Math.max(100L, timeoutMs));
-            if (resp == null) return null;
+            long waitMs = Math.max(100L, Math.min(timeoutMs, DNS_PER_FAMILY_TIMEOUT_CAP_MS));
+            byte[] resp = waiter.await(waitMs);
+            if (resp == null) {
+                if (carrier.isOpen() && carrier.hasPostOpenRx()) {
+                    DNS_CACHE.put(clean, new DnsCacheEntry(
+                            null, MasqueTcpFlow.NetPacketCodec.nowMs() + DNS_NEG_CACHE_TTL_MS));
+                }
+                return null;
+            }
             byte[] resolved = parseFirstDnsARecord(resp, txId);
             if (resolved != null) {
                 DNS_CACHE.put(clean, new DnsCacheEntry(
                         new byte[]{resolved[0], resolved[1], resolved[2], resolved[3]},
                         MasqueTcpFlow.NetPacketCodec.nowMs() + DNS_CACHE_TTL_MS));
+            } else if (isValidDnsNegativeResponse(resp, txId)) {
+                DNS_CACHE.put(clean, new DnsCacheEntry(
+                        null, MasqueTcpFlow.NetPacketCodec.nowMs() + DNS_NEG_CACHE_TTL_MS));
             }
             return resolved;
         } finally {
@@ -232,7 +246,9 @@ public final class MasqueUdpSession {
         if (cached != null) {
             if (now >= cached.expiresAtMs) {
                 DNS_CACHE_V6.remove(clean);
-            } else if (cached.ip != null && cached.ip.length == 16) {
+            } else if (cached.ip == null) {
+                return null;
+            } else if (cached.ip.length == 16) {
                 return Arrays.copyOf(cached.ip, 16);
             }
         }
@@ -250,17 +266,28 @@ public final class MasqueUdpSession {
         DnsWaiter waiter = new DnsWaiter();
         DNS_WAITERS.put(srcPort, waiter);
         try {
-            if (!carrier.tryEnqueueIpPacket(pkt, 0, pkt.length, MasqueH2Carrier.TX_PRIO_CTRL_UDP_DNS)) {
+            if (!carrier.enqueueOwnedIpPacket(pkt, MasqueH2Carrier.TX_PRIO_CTRL_UDP_DNS)) {
                 return null;
             }
-            byte[] resp = waiter.await(Math.max(100L, timeoutMs));
-            if (resp == null) return null;
+            long waitMs = Math.max(100L, Math.min(timeoutMs, DNS_PER_FAMILY_TIMEOUT_CAP_MS));
+            byte[] resp = waiter.await(waitMs);
+            if (resp == null) {
+                if (carrier.isOpen() && carrier.hasPostOpenRx()) {
+                    DNS_CACHE_V6.put(clean, new DnsCacheEntry(
+                            null, MasqueTcpFlow.NetPacketCodec.nowMs() + DNS_NEG_CACHE_TTL_MS));
+                }
+                return null;
+            }
             byte[] resolved = parseFirstDnsAaaaRecord(resp, txId);
             if (resolved != null && resolved.length == 16) {
                 DNS_CACHE_V6.put(clean, new DnsCacheEntry(
                         Arrays.copyOf(resolved, 16),
                         MasqueTcpFlow.NetPacketCodec.nowMs() + DNS_CACHE_TTL_MS));
                 return resolved;
+            }
+            if (isValidDnsNegativeResponse(resp, txId)) {
+                DNS_CACHE_V6.put(clean, new DnsCacheEntry(
+                        null, MasqueTcpFlow.NetPacketCodec.nowMs() + DNS_NEG_CACHE_TTL_MS));
             }
             return null;
         } finally {
@@ -298,16 +325,19 @@ public final class MasqueUdpSession {
             if (clean.isEmpty()) return null;
         }
 
+        long perFamilyMs = Math.max(100L, Math.min(
+                timeoutMs > 0L ? timeoutMs : DNS_PER_FAMILY_TIMEOUT_CAP_MS,
+                DNS_PER_FAMILY_TIMEOUT_CAP_MS));
         if (isTelegramDomain(clean) && hasV6) {
             byte[] staticV6 = STATIC_TG_DOMAINS_V6.get(clean);
             if (staticV6 != null) {
                 return Arrays.copyOf(staticV6, 16);
             }
-            byte[] v6 = resolveIpv6(clean, timeoutMs, carrier, tunnelV4);
+            byte[] v6 = resolveIpv6(clean, perFamilyMs, carrier, tunnelV4);
             if (v6 != null) {
                 return v6;
             }
-            byte[] v4 = resolveIpv4(clean, timeoutMs, carrier, tunnelV4);
+            byte[] v4 = resolveIpv4(clean, perFamilyMs, carrier, tunnelV4);
             if (v4 != null) {
                 byte[] upgraded = mapTelegramIpv4ToIpv6(v4);
                 return upgraded != null ? upgraded : v4;
@@ -315,12 +345,12 @@ public final class MasqueUdpSession {
             return null;
         }
 
-        byte[] v4 = resolveIpv4(clean, timeoutMs, carrier, tunnelV4);
+        byte[] v4 = resolveIpv4(clean, perFamilyMs, carrier, tunnelV4);
         if (v4 != null) {
             return v4;
         }
         if (hasV6) {
-            return resolveIpv6(clean, timeoutMs, carrier, tunnelV4);
+            return resolveIpv6(clean, perFamilyMs, carrier, tunnelV4);
         }
         return null;
     }
@@ -742,6 +772,16 @@ public final class MasqueUdpSession {
         return parseFirstDnsRecord(msg, expectedTxId, 28, 16);
     }
 
+    private static boolean isValidDnsNegativeResponse(byte[] msg, int expectedTxId) {
+        if (msg == null || msg.length < 12) return false;
+        int txId = ((msg[0] & 0xFF) << 8) | (msg[1] & 0xFF);
+        if (txId != expectedTxId) return false;
+        int flags = ((msg[2] & 0xFF) << 8) | (msg[3] & 0xFF);
+        if ((flags & 0x8000) == 0) return false;
+        int rcode = flags & 0x000F;
+        return rcode == 0 || rcode == 3;
+    }
+
     private static byte[] parseFirstDnsRecord(byte[] msg, int expectedTxId,
                                               int expectedType, int expectedRdLen) {
         if (msg == null || msg.length < 12) return null;
@@ -914,7 +954,7 @@ public final class MasqueUdpSession {
                     if (c == null || !c.isOpen()) continue;
                     byte[] rawIp = MasqueTcpFlow.NetPacketCodec.buildIpv4UdpPacket(
                             srcIp, dstIp, tunnelPort, dstPort, buf, pos, payLen);
-                    if (c.tryEnqueueIpPacket(rawIp, 0, rawIp.length, MasqueH2Carrier.TX_PRIO_CTRL_UDP_DNS)) {
+                    if (c.enqueueOwnedIpPacket(rawIp, MasqueH2Carrier.TX_PRIO_CTRL_UDP_DNS)) {
                         lastActivityMs.set(MasqueTcpFlow.NetPacketCodec.nowMs());
                     }
                 } catch (SocketTimeoutException ignored) {

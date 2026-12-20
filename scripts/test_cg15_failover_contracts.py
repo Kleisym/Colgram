@@ -288,11 +288,14 @@ class Cg15FailoverContractsTest(unittest.TestCase):
             ap.inject_bypass_boot_and_manifest_hotfixes(str(tmp_path))
             bypass_bg_patches.apply(str(tmp_path), ap.patch_file, ap._patch_file_eol)
             cg34_net_theme_patches._patch_proxy_list_activity(str(tmp_path), ap._patch_file_eol)
+            import cg36_warp_ui_patches  # noqa: E402
+            cg36_warp_ui_patches.apply(str(tmp_path), ap._patch_file_eol)
             self.assertEqual(ap.PATCH_MISSES, [], f"ci204 Pass 1 misses: {ap.PATCH_MISSES}")
             proxy_rel = "TMessagesProj/src/main/java/org/telegram/ui/ProxyListActivity.java"
             snap1 = _read(tmp_path / proxy_rel)
             bypass_bg_patches.apply(str(tmp_path), ap.patch_file, ap._patch_file_eol)
             cg34_net_theme_patches._patch_proxy_list_activity(str(tmp_path), ap._patch_file_eol)
+            cg36_warp_ui_patches.apply(str(tmp_path), ap._patch_file_eol)
             self.assertEqual(ap.PATCH_MISSES, [], f"ci204 Pass 2 misses: {ap.PATCH_MISSES}")
             snap2 = _read(tmp_path / proxy_rel)
             self.assertEqual(snap1, snap2, "ci204 Pass 2 drifted on ProxyListActivity.java")
@@ -388,6 +391,10 @@ class Cg15FailoverContractsTest(unittest.TestCase):
 """
             if cg34_status_toggle_block in proxy_txt:
                 proxy_txt = proxy_txt.replace(cg34_status_toggle_block, clean_010_status_toggle_block, 1)
+            elif "    // COLGRAM_CG34_SYSVPN_FORCE_STOP = 1\n" in proxy_txt:
+                s_st = proxy_txt.index("    // COLGRAM_CG34_SYSVPN_FORCE_STOP = 1\n")
+                e_st = proxy_txt.index("        if (org.colgram.core.ColgramConfig.isWarpEnabled()", s_st)
+                proxy_txt = proxy_txt[:s_st] + clean_010_status_toggle_block + "\n" + proxy_txt[e_st:]
             else:
                 proxy_txt = proxy_txt.replace(failed_status_block, "", 1)
 
@@ -458,8 +465,14 @@ class Cg15FailoverContractsTest(unittest.TestCase):
             });
         });
     }"""
-            self.assertIn(patched_start_sys, proxy_txt)
-            proxy_txt = proxy_txt.replace(patched_start_sys, clean_010_start_sys, 1)
+            if "// colgram-cg54-sysdpi-nonblocking-poll" in proxy_txt:
+                s_idx = proxy_txt.index("    private void startSystemDpiNow(Context app) {")
+                end_marker = "    @Override\n    public void onActivityResultFragment("
+                e_idx = proxy_txt.index(end_marker, s_idx + 10)
+                proxy_txt = proxy_txt[:s_idx] + clean_010_start_sys + "\n\n" + proxy_txt[e_idx:]
+            else:
+                self.assertIn(patched_start_sys, proxy_txt)
+                proxy_txt = proxy_txt.replace(patched_start_sys, clean_010_start_sys, 1)
 
             ci204_dpi_row = """                    if (position == colgramDpiRow) {
                         cell.setText(ColgramSubscriptionControls.label("Локальный слой всегда включён", "Local base is always on")
@@ -482,13 +495,16 @@ class Cg15FailoverContractsTest(unittest.TestCase):
                 proxy_txt = proxy_txt.replace(ci204_dpi_row, clean_010_dpi_row, 1)
             proxy_path.write_text(proxy_txt, encoding="utf-8", newline="\n")
 
+            import cg36_warp_ui_patches  # noqa: E402
             ap.PATCH_MISSES.clear()
             bypass_bg_patches.apply(str(tmp2_path), ap.patch_file, ap._patch_file_eol)
             cg34_net_theme_patches._patch_proxy_list_activity(str(tmp2_path), ap._patch_file_eol)
+            cg36_warp_ui_patches.apply(str(tmp2_path), ap._patch_file_eol)
             self.assertEqual(ap.PATCH_MISSES, [], f"010-baseline Pass 1 misses: {ap.PATCH_MISSES}")
             snap_a = _read(proxy_path)
             bypass_bg_patches.apply(str(tmp2_path), ap.patch_file, ap._patch_file_eol)
             cg34_net_theme_patches._patch_proxy_list_activity(str(tmp2_path), ap._patch_file_eol)
+            cg36_warp_ui_patches.apply(str(tmp2_path), ap._patch_file_eol)
             self.assertEqual(ap.PATCH_MISSES, [], f"010-baseline Pass 2 misses: {ap.PATCH_MISSES}")
             snap_b = _read(proxy_path)
             self.assertEqual(snap_a, snap_b, "010-baseline Pass 2 drifted on ProxyListActivity.java")

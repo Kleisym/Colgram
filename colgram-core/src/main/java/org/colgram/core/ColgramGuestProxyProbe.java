@@ -188,6 +188,7 @@ public final class ColgramGuestProxyProbe {
         private static boolean sharedConnecting;
         private static int sharedActiveAttempts;
         private static final java.util.List<Attempt> sharedWaiting = new java.util.ArrayList<>();
+        private static final java.util.List<Attempt> sharedInFlight = new java.util.ArrayList<>();
         private static final ServiceConnection SHARED_CONN = new ServiceConnection() {
             @Override public void onServiceConnected(ComponentName name, IBinder remote) {
                 java.util.List<Attempt> ready;
@@ -217,8 +218,11 @@ public final class ColgramGuestProxyProbe {
                     sharedRemote = null;
                     sharedConnecting = false;
                     sharedBound = false;
-                    lost = new java.util.ArrayList<>(sharedWaiting);
+                    lost = new java.util.ArrayList<>(sharedWaiting.size() + sharedInFlight.size());
+                    lost.addAll(sharedWaiting);
+                    lost.addAll(sharedInFlight);
                     sharedWaiting.clear();
+                    sharedInFlight.clear();
                 }
                 for (Attempt a : lost) {
                     a.finish(-1, reason, false);
@@ -228,7 +232,7 @@ public final class ColgramGuestProxyProbe {
         private static final Runnable sharedIdleUnbind = () -> {
             Context toStop = null;
             synchronized (BIND_LOCK) {
-                if (sharedActiveAttempts > 0 || !sharedWaiting.isEmpty() || !sharedBound) return;
+                if (sharedActiveAttempts > 0 || !sharedWaiting.isEmpty() || !sharedInFlight.isEmpty() || !sharedBound) return;
                 toStop = sharedApp;
                 if (sharedApp != null) {
                     try { sharedApp.unbindService(SHARED_CONN); } catch (Throwable ignored) {}
@@ -297,6 +301,19 @@ public final class ColgramGuestProxyProbe {
 
         void dispatchTo(Messenger m) {
             if (finished) return;
+            boolean stale = false;
+            synchronized (BIND_LOCK) {
+                if (finished) return;
+                if (sharedRemote != m) {
+                    stale = true;
+                } else {
+                    sharedInFlight.add(this);
+                }
+            }
+            if (stale) {
+                finish(-1, "TG_PROBE_DISCONNECTED", false);
+                return;
+            }
             MAIN.removeCallbacks(timeout);
             MAIN.postDelayed(timeout, checkTimeoutMs);
             Message request = Message.obtain(null, CHECK);
@@ -307,6 +324,7 @@ public final class ColgramGuestProxyProbe {
                 m.send(request);
             } catch (RemoteException disconnected) {
                 synchronized (BIND_LOCK) {
+                    sharedInFlight.remove(this);
                     if (sharedRemote == m) {
                         sharedRemote = null;
                         sharedBound = false;
@@ -334,6 +352,7 @@ public final class ColgramGuestProxyProbe {
             remoteMessenger = null;
             synchronized (BIND_LOCK) {
                 sharedWaiting.remove(this);
+                sharedInFlight.remove(this);
                 sharedActiveAttempts = Math.max(0, sharedActiveAttempts - 1);
                 if (sharedActiveAttempts == 0 && sharedBound) {
                     MAIN.removeCallbacks(sharedIdleUnbind);

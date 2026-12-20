@@ -550,6 +550,241 @@ def _patch_chat_activity_clear_deleted(repo_path: str, eol_patch_fn=None) -> boo
     return changed
 
 
+def _patch_bot_button_and_keyboard_cg54(repo_path: str, eol_patch_fn=None) -> bool:
+    import cg39_theme_bot_patches
+    pv = cg39_theme_bot_patches._patch_variants
+    changed = False
+    bot_btn = os.path.join(
+        repo_path,
+        "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "Cells",
+        "BotButton.java",
+    )
+    if os.path.isfile(bot_btn):
+        changed |= pv(
+            bot_btn,
+            [
+                (
+                    "        path.rewind();\n"
+                    "        path.addRoundRect(rect, radii, Path.Direction.CW);\n"
+                    "        canvas.drawPath(path, Theme.getThemePaint(Theme.key_paint_chatActionBackground, resourcesProvider));\n"
+                    "\n"
+                    "        final BotInlineKeyboard.BackgroundColor bgColor =\n"
+                    "            buttonImpl != null ? buttonImpl.getColor() :\n"
+                    "            BotInlineKeyboard.BackgroundColor.NONE;\n"
+                    "\n"
+                    "        final boolean colgramIsDark = resourcesProvider != null ? resourcesProvider.isDark() : Theme.isCurrentThemeDark();\n"
+                    "        int colgramEffectiveBg = Theme.getColor(Theme.key_chat_serviceBackground, resourcesProvider);\n"
+                    "        if ((colgramEffectiveBg >>> 24) < 0x40) {\n"
+                    "            colgramEffectiveBg = colgramIsDark ? 0xFF1A1E26 : 0xFF334155;\n"
+                    "        }\n"
+                    "        if (bgColor != BotInlineKeyboard.BackgroundColor.NONE) {\n"
+                    "            int styledFill = colgramEffectiveBg;\n"
+                    "            switch (bgColor) {\n"
+                    "                case DANGER:\n"
+                    "                    styledFill = Theme.getColor(Theme.key_botKeyboard_button_danger, resourcesProvider);\n"
+                    "                    paint.setColor(Theme.multAlpha(styledFill, 0.82f));\n"
+                    "                    break;\n"
+                    "                case SUCCESS:\n"
+                    "                    styledFill = Theme.getColor(Theme.key_botKeyboard_button_success, resourcesProvider);\n"
+                    "                    paint.setColor(Theme.multAlpha(styledFill, 0.82f));\n"
+                    "                    break;\n"
+                    "                case PRIMARY:\n"
+                    "                    styledFill = Theme.getColor(Theme.key_botKeyboard_button_primary, resourcesProvider);\n"
+                    "                    paint.setColor(Theme.multAlpha(styledFill, 0.82f));\n"
+                    "                    break;\n"
+                    "            }\n"
+                    "            colgramEffectiveBg = styledFill;\n"
+                    "            canvas.drawPath(path, paint);\n"
+                    "        }\n"
+                    "        final boolean hasGradientService = resourcesProvider != null ? resourcesProvider.hasGradientService() : Theme.hasGradientService();\n"
+                    "        if (hasGradientService && (bgColor == BotInlineKeyboard.BackgroundColor.NONE || resourcesProvider != null && resourcesProvider.isDark())) {\n"
+                    "            canvas.drawPath(path, Theme.chat_actionBackgroundGradientDarkenPaint);\n"
+                    "        }"
+                ),
+            ],
+            (
+                "        path.rewind();\n"
+                "        path.addRoundRect(rect, radii, Path.Direction.CW);\n"
+                "\n"
+                "        final BotInlineKeyboard.BackgroundColor bgColor =\n"
+                "            buttonImpl != null ? buttonImpl.getColor() :\n"
+                "            BotInlineKeyboard.BackgroundColor.NONE;\n"
+                "\n"
+                "        // colgram-cg54-botbutton-opaque\n"
+                "        final boolean colgramIsDark = resourcesProvider != null ? resourcesProvider.isDark() : Theme.isCurrentThemeDark();\n"
+                "        int colgramEffectiveBg = Theme.getColor(Theme.key_chat_serviceBackground, resourcesProvider);\n"
+                "        if ((colgramEffectiveBg >>> 24) < 0x40) {\n"
+                "            colgramEffectiveBg = colgramIsDark ? 0xFF1A1E26 : 0xFF334155;\n"
+                "        }\n"
+                "        if (bgColor == BotInlineKeyboard.BackgroundColor.NONE) {\n"
+                "            canvas.drawPath(path, Theme.getThemePaint(Theme.key_paint_chatActionBackground, resourcesProvider));\n"
+                "        } else {\n"
+                "            int styledFill = colgramEffectiveBg;\n"
+                "            switch (bgColor) {\n"
+                "                case DANGER:\n"
+                "                    styledFill = Theme.getColor(Theme.key_botKeyboard_button_danger, resourcesProvider);\n"
+                "                    break;\n"
+                "                case SUCCESS:\n"
+                "                    styledFill = Theme.getColor(Theme.key_botKeyboard_button_success, resourcesProvider);\n"
+                "                    break;\n"
+                "                case PRIMARY:\n"
+                "                    styledFill = Theme.getColor(Theme.key_botKeyboard_button_primary, resourcesProvider);\n"
+                "                    break;\n"
+                "            }\n"
+                "            colgramEffectiveBg = 0xFF000000 | styledFill;\n"
+                "            paint.setColor(colgramEffectiveBg);\n"
+                "            canvas.drawPath(path, paint);\n"
+                "        }\n"
+                "        final boolean hasGradientService = resourcesProvider != null ? resourcesProvider.hasGradientService() : Theme.hasGradientService();\n"
+                "        if (hasGradientService && bgColor == BotInlineKeyboard.BackgroundColor.NONE) {\n"
+                "            canvas.drawPath(path, Theme.chat_actionBackgroundGradientDarkenPaint);\n"
+                "        }"
+            ),
+            "BotButton.java draw styled inline button opaque without darken overlay (CG54)",
+            marker="// colgram-cg54-botbutton-opaque",
+            eol_patch_fn=eol_patch_fn,
+        )
+        changed |= pv(
+            bot_btn,
+            [
+                (
+                    "        final TL_keyboard.TL_inlineButtonTypeUrl buttonTypeUrl = TLKeyboardHelper.getType(button, TL_keyboard.TL_inlineButtonTypeUrl.class);\n"
+                    "        if (buttonCustom != null) {\n"
+                    "            if (isLocked) {\n"
+                    "                final Drawable drawable = Theme.getThemeDrawable(Theme.key_drawable_botLock, resourcesProvider);\n"
+                    "                final int x = (int) rect.right - dp(3) - drawable.getIntrinsicWidth();\n"
+                    "                BaseCell.setDrawableBounds(drawable, x, rect.top + dp(3));\n"
+                    "                drawable.draw(canvas);\n"
+                    "            }\n"
+                    "\n"
+                    "        } else if (TLKeyboardHelper.isButtonWebView(button)) {\n"
+                    "            final Drawable drawable = Theme.getThemeDrawable(Theme.key_drawable_botWebView, resourcesProvider);\n"
+                    "            final int x = (int) rect.right - dp(3) - drawable.getIntrinsicWidth();\n"
+                    "            BaseCell.setDrawableBounds(drawable, x, rect.top + dp(3));\n"
+                    "            drawable.draw(canvas);\n"
+                    "        } else if (buttonTypeUrl != null) {\n"
+                    "            final Drawable drawable;\n"
+                    "            if (LinkManager.isWebAppLink(buttonTypeUrl.url)) {\n"
+                    "                drawable = Theme.getThemeDrawable(Theme.key_drawable_botWebView, resourcesProvider);\n"
+                    "            } else if (isInviteButton) {\n"
+                    "                drawable = Theme.getThemeDrawable(Theme.key_drawable_botInvite, resourcesProvider);\n"
+                    "            } else {\n"
+                    "                drawable = Theme.getThemeDrawable(Theme.key_drawable_botLink, resourcesProvider);\n"
+                    "            }\n"
+                    "            int x = (int) rect.right - dp(3) - drawable.getIntrinsicWidth();\n"
+                    "            BaseCell.setDrawableBounds(drawable, x, rect.top + dp(3));\n"
+                    "            drawable.draw(canvas);\n"
+                    "        } else if (TLKeyboardHelper.isType(button, TL_keyboard.TL_inlineButtonTypeSwitchInline.class) || TLKeyboardHelper.isType(button, TL_keyboard.TL_buttonTypeRequestPeer.class)) {\n"
+                    "            final Drawable drawable = Theme.getThemeDrawable(Theme.key_drawable_botInline, resourcesProvider);\n"
+                    "            final int x = (int) rect.right - dp(3) - drawable.getIntrinsicWidth();\n"
+                    "            BaseCell.setDrawableBounds(drawable, x, rect.top + dp(3));\n"
+                    "            drawable.draw(canvas);\n"
+                    "        }"
+                ),
+            ],
+            (
+                "        // colgram-cg54-botbutton-icon-tint\n"
+                "        final TL_keyboard.TL_inlineButtonTypeUrl buttonTypeUrl = TLKeyboardHelper.getType(button, TL_keyboard.TL_inlineButtonTypeUrl.class);\n"
+                "        Drawable colgramCornerDrawable = null;\n"
+                "        if (buttonCustom != null) {\n"
+                "            if (isLocked) {\n"
+                "                colgramCornerDrawable = Theme.getThemeDrawable(Theme.key_drawable_botLock, resourcesProvider);\n"
+                "            }\n"
+                "        } else if (TLKeyboardHelper.isButtonWebView(button)) {\n"
+                "            colgramCornerDrawable = Theme.getThemeDrawable(Theme.key_drawable_botWebView, resourcesProvider);\n"
+                "        } else if (buttonTypeUrl != null) {\n"
+                "            if (LinkManager.isWebAppLink(buttonTypeUrl.url)) {\n"
+                "                colgramCornerDrawable = Theme.getThemeDrawable(Theme.key_drawable_botWebView, resourcesProvider);\n"
+                "            } else if (isInviteButton) {\n"
+                "                colgramCornerDrawable = Theme.getThemeDrawable(Theme.key_drawable_botInvite, resourcesProvider);\n"
+                "            } else {\n"
+                "                colgramCornerDrawable = Theme.getThemeDrawable(Theme.key_drawable_botLink, resourcesProvider);\n"
+                "            }\n"
+                "        } else if (TLKeyboardHelper.isType(button, TL_keyboard.TL_inlineButtonTypeSwitchInline.class) || TLKeyboardHelper.isType(button, TL_keyboard.TL_buttonTypeRequestPeer.class)) {\n"
+                "            colgramCornerDrawable = Theme.getThemeDrawable(Theme.key_drawable_botInline, resourcesProvider);\n"
+                "        }\n"
+                "        if (colgramCornerDrawable != null) {\n"
+                "            final int x = (int) rect.right - dp(3) - colgramCornerDrawable.getIntrinsicWidth();\n"
+                "            BaseCell.setDrawableBounds(colgramCornerDrawable, x, rect.top + dp(3));\n"
+                "            final android.graphics.ColorFilter colgramPrevCf = colgramCornerDrawable.getColorFilter();\n"
+                "            colgramCornerDrawable.setColorFilter(new android.graphics.PorterDuffColorFilter(colgramSmartInk, android.graphics.PorterDuff.Mode.SRC_IN));\n"
+                "            colgramCornerDrawable.draw(canvas);\n"
+                "            colgramCornerDrawable.setColorFilter(colgramPrevCf);\n"
+                "        }"
+            ),
+            "BotButton.java tint corner icons to colgramSmartInk (CG54)",
+            marker="// colgram-cg54-botbutton-icon-tint",
+            eol_patch_fn=eol_patch_fn,
+        )
+    bot_kb = os.path.join(
+        repo_path,
+        "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "bots",
+        "BotKeyboardView.java",
+    )
+    if os.path.isfile(bot_kb):
+        changed |= pv(
+            bot_kb,
+            [
+                (
+                    "            if (button.style != null) {\n"
+                    "                if (button.style.bg_primary) {\n"
+                    "                    color = Theme.multAlpha(getThemedColor(Theme.key_botKeyboard_button_primary), 0.85f);\n"
+                    "                    pressed = ColorUtils.compositeColors(getThemedColor(Theme.key_listSelector), color);\n"
+                    "                    textColor = org.colgram.core.ColgramThemePolicy.contrastInkOn(color);\n"
+                    "                } else if (button.style.bg_danger) {\n"
+                    "                    color = Theme.multAlpha(getThemedColor(Theme.key_botKeyboard_button_danger), 0.85f);\n"
+                    "                    pressed = ColorUtils.compositeColors(getThemedColor(Theme.key_listSelector), color);\n"
+                    "                    textColor = org.colgram.core.ColgramThemePolicy.contrastInkOn(color);\n"
+                    "                } else if (button.style.bg_success) {\n"
+                    "                    color = Theme.multAlpha(getThemedColor(Theme.key_botKeyboard_button_success), 0.85f);\n"
+                    "                    pressed = ColorUtils.compositeColors(getThemedColor(Theme.key_listSelector), color);\n"
+                    "                    textColor = org.colgram.core.ColgramThemePolicy.contrastInkOn(color);\n"
+                    "                }\n"
+                    "            }\n"
+                    "            // Colgram Smart Contrast: lift pitch-black dark buttons off dark panels and guarantee WCAG AA text\n"
+                    "            final int panelBg = getThemedColor(Theme.key_chat_emojiPanelBackground);\n"
+                    "            if (Theme.isCurrentThemeDark() && org.colgram.core.ColgramThemePolicy.contrast(color, panelBg) < 1.18) {\n"
+                    "                color = 0xFF212632;\n"
+                    "                pressed = 0xFF2D3444;\n"
+                    "            }\n"
+                    "            textColor = org.colgram.core.ColgramThemePolicy.ensureReadableOnSurface(\n"
+                    "                    textColor, color, 0xFFF8FAFC, 0xFF101418, 4.5);"
+                ),
+            ],
+            (
+                "            // colgram-cg54-botkb-composite-dark\n"
+                "            final int panelBg = getThemedColor(Theme.key_chat_emojiPanelBackground);\n"
+                "            final boolean colgramIsDark = resourcesProvider != null ? resourcesProvider.isDark() : Theme.isCurrentThemeDark();\n"
+                "            if (button.style != null) {\n"
+                "                if (button.style.bg_primary) {\n"
+                "                    color = Theme.multAlpha(getThemedColor(Theme.key_botKeyboard_button_primary), 0.85f);\n"
+                "                    pressed = ColorUtils.compositeColors(getThemedColor(Theme.key_listSelector), color);\n"
+                "                    textColor = org.colgram.core.ColgramThemePolicy.contrastInkOn(ColorUtils.compositeColors(color, panelBg));\n"
+                "                } else if (button.style.bg_danger) {\n"
+                "                    color = Theme.multAlpha(getThemedColor(Theme.key_botKeyboard_button_danger), 0.85f);\n"
+                "                    pressed = ColorUtils.compositeColors(getThemedColor(Theme.key_listSelector), color);\n"
+                "                    textColor = org.colgram.core.ColgramThemePolicy.contrastInkOn(ColorUtils.compositeColors(color, panelBg));\n"
+                "                } else if (button.style.bg_success) {\n"
+                "                    color = Theme.multAlpha(getThemedColor(Theme.key_botKeyboard_button_success), 0.85f);\n"
+                "                    pressed = ColorUtils.compositeColors(getThemedColor(Theme.key_listSelector), color);\n"
+                "                    textColor = org.colgram.core.ColgramThemePolicy.contrastInkOn(ColorUtils.compositeColors(color, panelBg));\n"
+                "                }\n"
+                "            }\n"
+                "            // Colgram Smart Contrast: lift pitch-black dark buttons off dark panels and guarantee WCAG AA text\n"
+                "            if (colgramIsDark && org.colgram.core.ColgramThemePolicy.contrast(ColorUtils.compositeColors(color, panelBg), panelBg) < 1.18) {\n"
+                "                color = 0xFF212632;\n"
+                "                pressed = 0xFF2D3444;\n"
+                "            }\n"
+                "            textColor = org.colgram.core.ColgramThemePolicy.ensureReadableOnSurface(\n"
+                "                    textColor, ColorUtils.compositeColors(color, panelBg), 0xFFF8FAFC, 0xFF101418, 4.5);"
+            ),
+            "BotKeyboardView.java composite fill over panelBg before contrastInkOn and respect resourcesProvider.isDark() (CG54)",
+            marker="// colgram-cg54-botkb-composite-dark",
+            eol_patch_fn=eol_patch_fn,
+        )
+    return changed
+
+
 def apply_cg35_ui_theme_patches(repo_path: str, eol_patch_fn=None) -> bool:
     changed = False
     changed |= _patch_theme_colors(repo_path, eol_patch_fn=eol_patch_fn)
@@ -565,6 +800,7 @@ def apply_cg35_ui_theme_patches(repo_path: str, eol_patch_fn=None) -> bool:
     changed |= cg39_theme_bot_patches.apply(repo_p, eol_patch_fn=eol_patch_fn)
     import cg39_premium_emoji_patches
     changed |= cg39_premium_emoji_patches.apply(repo_p, eol_patch_fn=eol_patch_fn)
+    changed |= _patch_bot_button_and_keyboard_cg54(repo_path, eol_patch_fn=eol_patch_fn)
     return changed
 
 

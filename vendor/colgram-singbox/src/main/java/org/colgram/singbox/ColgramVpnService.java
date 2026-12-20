@@ -1216,7 +1216,7 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
         if (candidatePackage == null || candidatePackage.isEmpty()) return false;
         if (ownPackage != null && ownPackage.equals(candidatePackage)) return true;
         if (excludeStockTelegram && "org.telegram.messenger".equals(candidatePackage)) return true;
-        return !isStockTelegramClientPackage(candidatePackage);
+        return false;
     }
 
     /** Builds a synthetic <0.2ms QUIC Version Negotiation / ICMP Port Unreachable TUN reply via core. */

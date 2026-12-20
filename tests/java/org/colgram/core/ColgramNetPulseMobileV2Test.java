@@ -112,15 +112,17 @@ public final class ColgramNetPulseMobileV2Test {
                 "orderedTlsModes(NO_SNI) must put NO_SNI first before RECORD_SPLIT/PLAIN/NATIVE_OOB_SPLIT");
 
         String[] edges = MasqueTlsDialer.orderedEdges("", 0);
-        check(edges.length >= 9, "orderedEdges must include primary + fallback + IPv6 edges");
+        check(edges.length == 5, "orderedEdges must include the 5 verified consumer-MASQUE edges");
         check("162.159.198.2".equals(edges[0]) && "162.159.198.3".equals(edges[1])
                         && "162.159.198.4".equals(edges[2]) && "162.159.198.5".equals(edges[3]),
                 "orderedEdges must place .2/.3/.4/.5 first");
-        int idxDot1 = indexOf(edges, "162.159.198.1");
-        int idx193 = indexOf(edges, "162.159.193.10");
+        check(indexOf(edges, "162.159.198.1") == -1
+                        && indexOf(edges, "162.159.193.10") == -1
+                        && indexOf(edges, "162.159.197.4") == -1
+                        && indexOf(edges, "2606:4700:103::1") == -1,
+                "SPKI-mismatched non-consumer edges must be excluded from orderedEdges");
         int idxV6 = indexOf(edges, "2606:4700:103::");
-        check(idxDot1 >= 4 && idx193 >= 4, ".1 and 193.10 must be after primary .2/.3/.4/.5");
-        check(idxV6 >= 7, "2606:4700:103:: must be included in orderedEdges");
+        check(idxV6 == 4, "2606:4700:103:: must follow primary IPv4 edges in orderedEdges");
 
         String[] customEdges = MasqueTlsDialer.orderedEdges("[2606:4700:103::]", 1);
         check("2606:4700:103::".equals(customEdges[0]),

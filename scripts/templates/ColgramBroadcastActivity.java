@@ -1207,7 +1207,7 @@ public class ColgramBroadcastActivity extends BaseFragment {
                         ColgramUiKit.showNotice(this, R.drawable.msg_send, "Рассылка возобновлена", false);
                     } else {
                         ColgramNativeColemailerBridge.pauseActiveRun();
-                        ColgramUiKit.showNotice(this, R.drawable.msg_info, "Рассылка на паузе", false);
+                        ColgramUiKit.showNotice(this, R.drawable.msg_info, "Текущая отправка на паузе (автоповтор по расписанию не изменён)", false);
                     }
                     rebuildRows();
                 }
@@ -1215,7 +1215,7 @@ public class ColgramBroadcastActivity extends BaseFragment {
             }
             case ACT_STOP_RUN:
                 ColgramNativeColemailerBridge.stopActiveRun();
-                ColgramUiKit.showNotice(this, R.drawable.msg_delete, "Рассылка остановлена", false);
+                ColgramUiKit.showNotice(this, R.drawable.msg_delete, "Текущая отправка остановлена (автоповтор по расписанию остаётся активным)", false);
                 rebuildRows();
                 break;
             case ACT_TOGGLE_FOLDER: {
@@ -3337,7 +3337,7 @@ public class ColgramBroadcastActivity extends BaseFragment {
                     pasted = parseTemplateHtmlForPaste(html, fm, insideExistingQuote);
                 }
             }
-            if (pasted == null && item != null) {
+            if ((pasted == null || pasted.length() == 0) && item != null) {
                 pasted = sanitizeSpannedClipForTemplate(item.getText(), fm, insideExistingQuote);
             }
             if (pasted == null) {
@@ -3820,7 +3820,7 @@ public class ColgramBroadcastActivity extends BaseFragment {
                     snap.processed + "/" + snap.total, false, ACT_PAUSE_RESUME,
                     R.drawable.msg_retry, ColgramMenuChrome.COLOR_AMBER));
             rows.add(new Row(ROW_ACTION, "Остановить рассылку",
-                    "прервать очередь немедленно", false, ACT_STOP_RUN,
+                    "прервать текущую отправку (автоповтор остаётся по расписанию)", false, ACT_STOP_RUN,
                     R.drawable.msg_delete, ColgramMenuChrome.COLOR_CRIMSON));
         } else {
             rows.add(new Row(ROW_ACTION, "Запустить рассылку сейчас",

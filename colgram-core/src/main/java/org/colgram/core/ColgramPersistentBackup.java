@@ -1327,6 +1327,51 @@ public final class ColgramPersistentBackup {
         return cleaned.getBytes(StandardCharsets.UTF_8);
     }
 
+    static String unescapeXmlEntities(String s) {
+        if (s == null || s.indexOf('&') < 0) {
+            return s;
+        }
+        StringBuilder sb = new StringBuilder(s.length());
+        int len = s.length();
+        int i = 0;
+        while (i < len) {
+            char c = s.charAt(i);
+            if (c == '&') {
+                int semi = s.indexOf(';', i + 1);
+                if (semi > i + 1 && semi - i <= 12) {
+                    String decoded = decodeXmlEntity(s.substring(i + 1, semi));
+                    if (decoded != null) {
+                        sb.append(decoded);
+                        i = semi + 1;
+                        continue;
+                    }
+                }
+            }
+            sb.append(c);
+            i++;
+        }
+        return sb.toString();
+    }
+
+    private static String decodeXmlEntity(String ent) {
+        if ("amp".equals(ent)) return "&";
+        if ("lt".equals(ent)) return "<";
+        if ("gt".equals(ent)) return ">";
+        if ("quot".equals(ent)) return "\"";
+        if ("apos".equals(ent)) return "'";
+        if (ent.length() >= 2 && ent.charAt(0) == '#') {
+            try {
+                int codePoint = (ent.charAt(1) == 'x' || ent.charAt(1) == 'X')
+                        ? Integer.parseInt(ent.substring(2), 16)
+                        : Integer.parseInt(ent.substring(1), 10);
+                if (Character.isValidCodePoint(codePoint) && codePoint > 0) {
+                    return new String(Character.toChars(codePoint));
+                }
+            } catch (NumberFormatException ignored) {}
+        }
+        return null;
+    }
+
     private static void restoreSafeAccountVaultPrefs(Context app, byte[] xmlBytes) {
         if (app == null || xmlBytes == null || xmlBytes.length == 0) return;
         try {
@@ -1338,7 +1383,7 @@ public final class ColgramPersistentBackup {
             java.util.regex.Matcher pm = PREF_PRIMITIVE_ELEMENT.matcher(xml);
             while (pm.find()) {
                 String type = pm.group(1);
-                String key = pm.group(2);
+                String key = unescapeXmlEntities(pm.group(2));
                 String val = pm.group(3);
                 if (key == null || isKeyStoreBoundVaultPrefKey(key)) continue;
                 try {
@@ -1356,8 +1401,8 @@ public final class ColgramPersistentBackup {
             }
             java.util.regex.Matcher sm = PREF_STRING_ELEMENT.matcher(xml);
             while (sm.find()) {
-                String key = sm.group(1);
-                String val = sm.group(2);
+                String key = unescapeXmlEntities(sm.group(1));
+                String val = unescapeXmlEntities(sm.group(2));
                 if (key == null || isKeyStoreBoundVaultPrefKey(key)) continue;
                 ed.putString(key, val != null ? val : "");
                 any = true;
@@ -1406,7 +1451,6 @@ public final class ColgramPersistentBackup {
                 Uri collection = MediaStore.Files.getContentUri("external");
                 String relPath = Environment.DIRECTORY_DOCUMENTS + "/" + BACKUP_SUBDIR + "/";
                 Uri existing = findMediaStoreBackupUri(cr, collection);
-                boolean existingOpenFailedNull = false;
                 if (existing != null) {
                     try (OutputStream os = cr.openOutputStream(existing, "wt")) {
                         if (os != null) {
@@ -1414,14 +1458,15 @@ public final class ColgramPersistentBackup {
                             os.flush();
                             writtenPath = "Documents/" + BACKUP_SUBDIR + "/" + BACKUP_FILENAME;
                         } else {
-                            existingOpenFailedNull = true;
+                            try { cr.delete(existing, null, null); } catch (Throwable ignored) {}
+                            existing = null;
                         }
                     } catch (Throwable overwriteErr) {
                         try { cr.delete(existing, null, null); } catch (Throwable ignored) {}
                         existing = null;
                     }
                 }
-                if (existing == null && !existingOpenFailedNull) {
+                if (existing == null) {
                     ContentValues values = new ContentValues();
                     values.put(MediaStore.MediaColumns.DISPLAY_NAME, BACKUP_FILENAME);
                     values.put(MediaStore.MediaColumns.MIME_TYPE, "application/octet-stream");

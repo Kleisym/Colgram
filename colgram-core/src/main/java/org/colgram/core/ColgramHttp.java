@@ -266,6 +266,14 @@ public final class ColgramHttp {
      */
     public static Response getFast(String urlStr) throws IOException {
         List<String> attempts = new ArrayList<>();
+        if (!ColgramConfig.isMaxAnonymityEnabled()
+                && ColgramConfig.isDpiBypassEnabled()
+                && !ColgramDpiBypass.wasExplicitlyStopped()
+                && !ColgramDpiBypass.isBound()) {
+            try {
+                ColgramDpiBypass.startImmediately();
+            } catch (Throwable ignored) {}
+        }
         boolean proxyFirst = preferProxyFirst();
         boolean botTokenUrl = ColgramSessionHygiene.isBotApiTokenUrl(urlStr);
         boolean strictNoDirect = ColgramConfig.isMaxAnonymityEnabled()
@@ -367,6 +375,17 @@ public final class ColgramHttp {
             throw new IOException("в строгом режиме через чужой прокси разрешён только HTTPS");
         }
         Proxy effectiveProxy = proxy != null ? proxy : Proxy.NO_PROXY;
+        boolean followRedirects = !(externalProxy && ColgramConfig.isStrictProxySecurityEnabled());
+        if (externalProxy && effectiveProxy.type() == Proxy.Type.SOCKS
+                && effectiveProxy.address() instanceof InetSocketAddress) {
+            InetSocketAddress isa = (InetSocketAddress) effectiveProxy.address();
+            String socksHost = isa.getHostString();
+            int socksPort = isa.getPort();
+            if (socksHost != null && !socksHost.isEmpty() && socksPort > 0 && socksPort <= 65535) {
+                return openViaSocks5(urlStr, socksHost, socksPort, null, null,
+                        FAST_CONNECT_TIMEOUT_MS, FAST_READ_TIMEOUT_MS, MAX_FEED_BYTES, followRedirects);
+            }
+        }
         HttpURLConnection conn;
         if (externalProxy && "https".equalsIgnoreCase(url.getProtocol())) {
             conn = (HttpURLConnection) url.openConnection(effectiveProxy);
@@ -374,7 +393,7 @@ public final class ColgramHttp {
             conn = ColgramDohResolver.openProtectedHttpConnection(
                     url, effectiveProxy, null, FAST_CONNECT_TIMEOUT_MS, FAST_READ_TIMEOUT_MS);
         }
-        if (externalProxy && ColgramConfig.isStrictProxySecurityEnabled()) {
+        if (!followRedirects) {
             conn.setInstanceFollowRedirects(false);
         }
         if (conn instanceof javax.net.ssl.HttpsURLConnection
@@ -1045,6 +1064,14 @@ public final class ColgramHttp {
     private static Response openViaSocks5(String urlStr, String socksHost, int socksPort,
                                           String jsonBody, String bearer,
                                           int connectTimeoutMs, int readTimeoutMs) throws Exception {
+        return openViaSocks5(urlStr, socksHost, socksPort, jsonBody, bearer,
+                connectTimeoutMs, readTimeoutMs, MAX_CONNECT_BODY_BYTES, true);
+    }
+
+    private static Response openViaSocks5(String urlStr, String socksHost, int socksPort,
+                                          String jsonBody, String bearer,
+                                          int connectTimeoutMs, int readTimeoutMs,
+                                          int maxBodyBytes, boolean followRedirects) throws Exception {
         String currentUrl = urlStr;
         String methodBody = jsonBody;
         String activeBearer = bearer;
@@ -1094,10 +1121,10 @@ public final class ColgramHttp {
                 }
 
                 writeHttp11Request(out, host, path, currentUrl, methodBody, activeBearer);
-                HttpParsedResult parsed = readHttp11Response(in, MAX_CONNECT_BODY_BYTES);
+                HttpParsedResult parsed = readHttp11Response(in, maxBodyBytes);
                 if (parsed.code == 301 || parsed.code == 302 || parsed.code == 303
                         || parsed.code == 307 || parsed.code == 308) {
-                    if (parsed.location == null || parsed.location.isEmpty()) {
+                    if (!followRedirects || parsed.location == null || parsed.location.isEmpty()) {
                         return new Response(parsed.code, "");
                     }
                     URL nextUrl = new URL(url, parsed.location);
@@ -1107,6 +1134,10 @@ public final class ColgramHttp {
                     }
                     if (isRedirectDowngrade(url, nextUrl)) {
                         throw new IOException("Blocked HTTPS-to-HTTP redirect downgrade");
+                    }
+                    if (ColgramSessionHygiene.isBotApiTokenUrl(currentUrl)
+                            && !isSameOrigin(url, nextUrl)) {
+                        throw new IOException("Blocked cross-origin redirect for Bot API token URL");
                     }
                     activeBearer = bearerForRedirect(url, nextUrl, activeBearer);
                     if (parsed.code == 303) {
