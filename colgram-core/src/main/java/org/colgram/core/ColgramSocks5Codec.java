@@ -8,10 +8,37 @@ import java.io.OutputStream;
 import java.lang.reflect.Field;
 import java.net.InetAddress;
 import java.net.Socket;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Exact byte reads for SOCKS5 fields carried over a TCP stream. */
 final class ColgramSocks5Codec {
+    private static final int ANDROID_SDK_INT = detectAndroidSdkInt();
+    private static final String[] OWNER_FIELD_NAMES = {"socket", "parent", "this$0"};
+    private static final AtomicBoolean PLATFORM_STREAM_REFLECTION_BLOCKED =
+            new AtomicBoolean(ANDROID_SDK_INT >= 28);
+    private static final AtomicBoolean STREAM_REFLECTION_BLOCKED = new AtomicBoolean(false);
+
     private ColgramSocks5Codec() {
+    }
+
+    private static int detectAndroidSdkInt() {
+        try {
+            Class<?> buildVersion = Class.forName("android.os.Build$VERSION");
+            Field sdkInt = buildVersion.getField("SDK_INT");
+            return sdkInt.getInt(null);
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    private static boolean isPlatformClass(String name) {
+        return name.startsWith("java.")
+                || name.startsWith("javax.")
+                || name.startsWith("sun.")
+                || name.startsWith("jdk.")
+                || name.startsWith("libcore.")
+                || name.startsWith("android.")
+                || name.startsWith("com.android.");
     }
 
     /** True when {@code host} names loopback ({@code 127.0.0.1}, {@code ::1}, {@code localhost}). */
@@ -74,17 +101,27 @@ final class ColgramSocks5Codec {
 
     /**
      * Best-effort detection of a loopback-backed {@link OutputStream} ({@code 127.0.0.1} / {@code ::1}).
-     * Succeeds directly on {@link LoopbackFastOutputStream} and Android ART {@code SocketOutputStream},
-     * and fails safely to {@code false} on strictly encapsulated JVMs.
+     * Succeeds directly on {@link LoopbackFastOutputStream} without reflection, skips blocked
+     * platform/JDK stream fields (e.g. {@code java.net.SocketOutputStream.socket} on Android 9+),
+     * and fails safely to {@code false} without retrying once reflection is denied.
      */
     static boolean isLoopbackOutputStream(OutputStream output) {
         if (output == null) return false;
         if (output instanceof LoopbackFastOutputStream) return true;
         if (output instanceof java.io.ByteArrayOutputStream) return false;
+        if (STREAM_REFLECTION_BLOCKED.get()) return false;
+        boolean skipPlatform = PLATFORM_STREAM_REFLECTION_BLOCKED.get();
+        Class<?> cls = output.getClass();
+        boolean startedOnPlatform = isPlatformClass(cls.getName());
+        if (skipPlatform && startedOnPlatform) return false;
         try {
-            Class<?> cls = output.getClass();
             while (cls != null && cls != Object.class) {
-                for (String fieldName : new String[]{"socket", "parent", "this$0"}) {
+                String clsName = cls.getName();
+                boolean onPlatform = isPlatformClass(clsName);
+                if (skipPlatform && onPlatform) {
+                    return false;
+                }
+                for (String fieldName : OWNER_FIELD_NAMES) {
                     try {
                         Field f = cls.getDeclaredField(fieldName);
                         f.setAccessible(true);
@@ -93,11 +130,21 @@ final class ColgramSocks5Codec {
                             return isLoopbackSocket((Socket) owner);
                         }
                     } catch (NoSuchFieldException ignored) {
+                        if (onPlatform && "socket".equals(fieldName)) {
+                            // ART reports blocked hidden fields as NoSuchFieldException.
+                            PLATFORM_STREAM_REFLECTION_BLOCKED.set(true);
+                            return false;
+                        }
                     }
                 }
                 cls = cls.getSuperclass();
             }
         } catch (Throwable ignored) {
+            if (startedOnPlatform) {
+                PLATFORM_STREAM_REFLECTION_BLOCKED.set(true);
+            } else {
+                STREAM_REFLECTION_BLOCKED.set(true);
+            }
         }
         return false;
     }
@@ -147,7 +194,7 @@ final class ColgramSocks5Codec {
     static void writeSegmented(OutputStream output, byte[] data, int headChunkBytes, long gapMs,
                                boolean loopback) throws IOException {
         if (data == null || data.length == 0) return;
-        if (loopback || isLoopbackOutputStream(output)) {
+        if (loopback || output instanceof LoopbackFastOutputStream) {
             output.write(data);
             output.flush();
             return;
@@ -199,7 +246,7 @@ final class ColgramSocks5Codec {
         }
         req.append("\r\n");
         byte[] bytes = req.toString().getBytes("ISO-8859-1");
-        if (loopback || isLoopbackOutputStream(output)) {
+        if (loopback || output instanceof LoopbackFastOutputStream) {
             output.write(bytes);
             output.flush();
             return;
@@ -264,7 +311,7 @@ final class ColgramSocks5Codec {
         System.arraycopy(target, 0, req, 4, target.length);
         req[4 + target.length] = (byte) (port >>> 8);
         req[5 + target.length] = (byte) port;
-        if (loopback || isLoopbackOutputStream(output)) {
+        if (loopback || output instanceof LoopbackFastOutputStream) {
             output.write(req);
             output.flush();
         } else {
@@ -298,7 +345,7 @@ final class ColgramSocks5Codec {
     static boolean requestConnectHost(OutputStream output, InputStream input, String host, int port,
                                       String username, String password, boolean loopback) throws IOException {
         if (host == null || host.isEmpty() || port < 1 || port > 65535) return false;
-        boolean fastLoopback = loopback || isLoopbackOutputStream(output);
+        boolean fastLoopback = loopback || output instanceof LoopbackFastOutputStream;
         boolean hasUser = username != null && !username.isEmpty();
         if (hasUser) {
             output.write(new byte[]{5, 2, 0, 2});
@@ -365,7 +412,7 @@ final class ColgramSocks5Codec {
         System.arraycopy(hostBytes, 0, req, 5, hostBytes.length);
         req[5 + hostBytes.length] = (byte) (port >>> 8);
         req[6 + hostBytes.length] = (byte) port;
-        if (loopback || isLoopbackOutputStream(output)) {
+        if (loopback || output instanceof LoopbackFastOutputStream) {
             output.write(req);
             output.flush();
         } else {

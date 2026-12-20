@@ -16,6 +16,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 import javax.net.ssl.SSLSocket;
 
@@ -48,6 +49,8 @@ public final class MasqueH2Carrier {
     public static final long PING_INTERVAL_BG_MS = 45_000L;
     public static final long PING_TIMEOUT_MS = 8_000L;
     public static final int PING_MISS_LIMIT = 2;
+    public static final long ZERO_RX_PROBE_AFTER_MS = 2_500L;
+    public static final long ZERO_RX_PING_TIMEOUT_MS = 3_500L;
 
     public static final int TX_PRIO_H2_CTRL = 0;
     public static final int TX_PRIO_CTRL_UDP_DNS = 1;
@@ -96,6 +99,7 @@ public final class MasqueH2Carrier {
 
     private final AtomicBoolean open = new AtomicBoolean(true);
     private final AtomicBoolean closedNotified = new AtomicBoolean(false);
+    private final AtomicReference<String> firstCloseReason = new AtomicReference<>(null);
 
     // TX state guarded by txLock (held only for ring push/pop and window arithmetic, never across I/O)
     private final Object txLock = new Object();
@@ -116,6 +120,9 @@ public final class MasqueH2Carrier {
     private final long openedAtMs = monotonicMs();
     private final AtomicLong txBytes = new AtomicLong(0L);
     private final AtomicLong rxBytes = new AtomicLong(0L);
+    private final AtomicLong postOpenRxFrames = new AtomicLong(0L);
+    private final AtomicLong firstTxAtMs = new AtomicLong(0L);
+    private final AtomicBoolean zeroRxPingSent = new AtomicBoolean(false);
     private volatile long writeInFlightSinceMs = 0L;
     private volatile long lastRxMs;
     private volatile long pingSentAtMs = 0L;
@@ -366,6 +373,30 @@ public final class MasqueH2Carrier {
         }
 
         long pStart = pingSentAtMs;
+        boolean zeroRx = !hasPostOpenRx();
+        long txB = txBytes.get();
+        if (zeroRx && txB > 0L) {
+            long txStart = firstTxAtMs.get();
+            if (txStart == 0L) {
+                firstTxAtMs.compareAndSet(0L, nowMs);
+                txStart = firstTxAtMs.get();
+            }
+            if (pStart > 0L) {
+                if (nowMs >= pStart && (nowMs - pStart) >= ZERO_RX_PING_TIMEOUT_MS) {
+                    close("h2-zero-rx-blackhole");
+                    return;
+                }
+                return;
+            }
+            if (!zeroRxPingSent.get()
+                    && nowMs >= txStart
+                    && (nowMs - txStart) >= ZERO_RX_PROBE_AFTER_MS
+                    && zeroRxPingSent.compareAndSet(false, true)) {
+                sendPingAt(nowMs);
+                return;
+            }
+        }
+
         if (pStart > 0L) {
             if (nowMs >= pStart && (nowMs - pStart) >= PING_TIMEOUT_MS) {
                 int misses = consecutiveMissedPings.incrementAndGet();
@@ -429,25 +460,47 @@ public final class MasqueH2Carrier {
         return rxBytes.get();
     }
 
+    public long getPostOpenRxFrames() {
+        return postOpenRxFrames.get();
+    }
+
+    public boolean hasPostOpenRx() {
+        return postOpenRxFrames.get() > 0L || rxBytes.get() > 0L;
+    }
+
+    public boolean hasPendingPing() {
+        return pingSentAtMs > 0L;
+    }
+
+    public String getFirstCloseReason() {
+        return firstCloseReason.get();
+    }
+
     /**
      * Idempotently closes this carrier, wakes/stops I/O threads, closes sockets, and invokes
      * {@link PacketHandler#onCarrierClosed(MasqueH2Carrier, String)} exactly once off lock.
      */
     public void close(String reason) {
         String why = (reason != null && !reason.isEmpty()) ? reason : "closed";
+        firstCloseReason.compareAndSet(null, why);
         closeTransportInternal();
         if (closedNotified.compareAndSet(false, true)) {
+            String effectiveReason = firstCloseReason.get();
+            if (effectiveReason == null || effectiveReason.isEmpty()) {
+                effectiveReason = why;
+            }
             long lifeMs = Math.max(0L, monotonicMs() - openedAtMs);
             safeLogI("CLOSED " + edgeIp + ":" + edgePort
                     + " mode=" + tlsMode
-                    + " reason=" + why
+                    + " reason=" + effectiveReason
                     + " lifeMs=" + lifeMs
                     + " txBytes=" + txBytes.get()
                     + " rxBytes=" + rxBytes.get()
+                    + " rxFrames=" + postOpenRxFrames.get()
                     + " rttMs=" + lastPingRttMs);
             if (handler != null) {
                 try {
-                    handler.onCarrierClosed(this, why);
+                    handler.onCarrierClosed(this, effectiveReason);
                 } catch (Throwable ignored) {}
             }
         }
@@ -460,6 +513,7 @@ public final class MasqueH2Carrier {
     }
 
     private void closeQuietlyNoCallback() {
+        firstCloseReason.compareAndSet(null, "closed-quietly");
         closedNotified.set(true);
         closeTransportInternal();
     }
@@ -748,7 +802,7 @@ public final class MasqueH2Carrier {
                             continue;
                         }
                         try {
-                            txLock.wait(250L);
+                            txLock.wait();
                         } catch (InterruptedException ie) {
                             if (!open.get()) break;
                         }
@@ -761,6 +815,9 @@ public final class MasqueH2Carrier {
                     out.write(batchBuf, 0, batchPos);
                     out.flush();
                     txBytes.addAndGet(batchPos);
+                    if (firstTxAtMs.get() == 0L) {
+                        firstTxAtMs.compareAndSet(0L, monotonicMs());
+                    }
                 } finally {
                     writeInFlightSinceMs = 0L;
                 }
@@ -878,6 +935,7 @@ public final class MasqueH2Carrier {
 
                 long now = monotonicMs();
                 lastRxMs = now;
+                postOpenRxFrames.incrementAndGet();
                 if (type == 0x6 && (flags & 0x01) != 0) {
                     long sentAt = pingSentAtMs;
                     pingSentAtMs = 0L;

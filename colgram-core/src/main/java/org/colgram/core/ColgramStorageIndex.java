@@ -21,6 +21,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.zip.Deflater;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
 
@@ -98,7 +99,7 @@ public final class ColgramStorageIndex {
     }
 
     public static final int MAX_INDEX_ENTRIES = 100_000;
-    public static final long FLUSH_DEBOUNCE_MS = 1500L;
+    public static final long FLUSH_DEBOUNCE_MS = 10_000L;
     private static final int ASYNC_FLUSH_ENTRY_THRESHOLD = 1024;
     private static final Object IO_LOCK = new Object();
     private static final Object LOAD_LOCK = new Object();
@@ -442,11 +443,14 @@ public final class ColgramStorageIndex {
         String norm = normalizePath(file);
         if (norm.isEmpty()) return;
         Entry prev = entriesByPath.get(norm);
+        if (prev != null && prev.state != STATE_DEHYDRATED) {
+            return;
+        }
         long len = file.isFile() ? Math.max(0L, file.length()) : 0L;
-        if (prev != null && prev.state == STATE_DEHYDRATED) {
+        if (prev != null) {
             recordEntry(norm, Math.max(prev.origSize, len), len, file.lastModified(),
                     prev.sha256, STATE_SKIPPED_OPTIMAL, prev.dialogId, prev.msgId, prev.previewPath);
-        } else if (prev == null && len > 0L) {
+        } else if (len > 0L) {
             recordEntry(file, len, len, "", STATE_SKIPPED_OPTIMAL);
         }
     }
@@ -599,7 +603,7 @@ public final class ColgramStorageIndex {
         scheduleFlush();
     }
 
-    /** Debounced async flush (1500ms) on a single idle-expiring background writer thread. */
+    /** Debounced async flush (10s) on a single idle-expiring background writer thread. */
     public static void scheduleFlush() {
         if (!dirty || indexFile == null) return;
         if (!flushScheduled.compareAndSet(false, true)) return;
@@ -735,7 +739,11 @@ public final class ColgramStorageIndex {
         File tmp = new File(file.getAbsolutePath() + ".tmp");
         try {
             try (BufferedWriter bw = new BufferedWriter(
-                    new OutputStreamWriter(new GZIPOutputStream(new FileOutputStream(tmp)), StandardCharsets.UTF_8))) {
+                    new OutputStreamWriter(new GZIPOutputStream(new FileOutputStream(tmp)) {
+                        {
+                            def.setLevel(Deflater.BEST_SPEED);
+                        }
+                    }, StandardCharsets.UTF_8))) {
                 bw.write("#colgram_storage_index_v1\n");
                 for (Map.Entry<String, Entry> me : entriesByPath.entrySet()) {
                     Entry e = me.getValue();

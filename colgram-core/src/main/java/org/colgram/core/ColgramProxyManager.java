@@ -4171,10 +4171,12 @@ public class ColgramProxyManager {
     }
 
     static final int MAX_CELLULAR_SWEEP_CANDIDATES = 32;
+    static final int SWEEP_BYPASS_PERMITS_V2 = 2;
+    static final long SWEEP_BYPASS_WAIT_V2_MS = 3_000L;
     private static final java.util.concurrent.Semaphore SWEEP_BYPASS_SLOTS =
             new java.util.concurrent.Semaphore(2);
     private static final java.util.concurrent.Semaphore SWEEP_BYPASS_SLOTS_V2 =
-            new java.util.concurrent.Semaphore(6);
+            new java.util.concurrent.Semaphore(SWEEP_BYPASS_PERMITS_V2);
 
     static int maxSweepCandidates(boolean cellular, boolean manualScan) {
         return cellular ? MAX_CELLULAR_SWEEP_CANDIDATES : Integer.MAX_VALUE;
@@ -4273,7 +4275,7 @@ public class ColgramProxyManager {
                             boolean acquired;
                             if (v2Pool) {
                                 try {
-                                    acquired = slots.tryAcquire(1_500L, TimeUnit.MILLISECONDS);
+                                    acquired = slots.tryAcquire(SWEEP_BYPASS_WAIT_V2_MS, TimeUnit.MILLISECONDS);
                                 } catch (InterruptedException ie) {
                                     Thread.currentThread().interrupt();
                                     return;
@@ -4420,6 +4422,7 @@ public class ColgramProxyManager {
     private static int fastNativeInFlight;
 
     private static void startFastNativeChecks() {
+        if (isNetPulseV2()) return;
         if (fastNativeRunning.compareAndSet(false, true)) {
             mainHandler.post(fastNativeTick);
         }
@@ -11297,6 +11300,7 @@ public static void reportProxyFailure() {
      * full-tunnel WARP/MASQUE as emergency fallback without ever popping a VPN consent dialog).
      */
     public static void triggerEmergencyWarpProbeIfAvailable() {
+        if (isNetPulseV2()) return;
         final Context ctx = appContext;
         if (ctx == null || ColgramConfig.isWarpEnabled() || ColgramWarpTunnel.isUp()) {
             return;

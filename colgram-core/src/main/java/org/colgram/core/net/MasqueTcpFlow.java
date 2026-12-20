@@ -1256,7 +1256,7 @@ public final class MasqueTcpFlow {
                         break;
                     }
                     try {
-                        lock.wait(250L);
+                        lock.wait(2_500L);
                     } catch (InterruptedException ie) {
                         Thread.currentThread().interrupt();
                         return -1;

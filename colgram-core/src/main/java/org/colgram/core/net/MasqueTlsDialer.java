@@ -27,6 +27,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -92,15 +93,24 @@ public final class MasqueTlsDialer {
     private static final boolean SKIP_CONSCRYPT_HIDDEN_API = detectSkipConscryptHiddenApi();
     private static final AtomicBoolean CONSCRYPT_ENGINE_API_BLOCKED = new AtomicBoolean(false);
     private static final AtomicBoolean CONSCRYPT_HOSTNAME_API_BLOCKED = new AtomicBoolean(false);
+    private static volatile boolean cellularHint;
 
     private static boolean detectSkipConscryptHiddenApi() {
         try {
             Class<?> buildVersion = Class.forName("android.os.Build$VERSION");
             Field sdkInt = buildVersion.getField("SDK_INT");
-            return sdkInt.getInt(null) >= 36;
+            return sdkInt.getInt(null) >= 29;
         } catch (Throwable ignored) {
             return false;
         }
+    }
+
+    public static void setCellularHint(boolean cellular) {
+        cellularHint = cellular;
+    }
+
+    public static boolean getCellularHint() {
+        return cellularHint;
     }
 
     private MasqueTlsDialer() {}
@@ -188,6 +198,39 @@ public final class MasqueTlsDialer {
                                       TlsMode mode,
                                       int timeoutMs,
                                       MasqueIdentityStore.ProtectSocket protect) throws IOException {
+        return dialEdge(edgeIp, port, identity, mode, timeoutMs, protect, cellularHint, null, null);
+    }
+
+    public static DialResult dialEdge(String edgeIp,
+                                      int port,
+                                      MasqueIdentityStore.Identity identity,
+                                      TlsMode mode,
+                                      int timeoutMs,
+                                      MasqueIdentityStore.ProtectSocket protect,
+                                      AtomicBoolean cancelled) throws IOException {
+        return dialEdge(edgeIp, port, identity, mode, timeoutMs, protect, cellularHint, cancelled, null);
+    }
+
+    public static DialResult dialEdge(String edgeIp,
+                                      int port,
+                                      MasqueIdentityStore.Identity identity,
+                                      TlsMode mode,
+                                      int timeoutMs,
+                                      MasqueIdentityStore.ProtectSocket protect,
+                                      boolean cellular,
+                                      AtomicBoolean cancelled) throws IOException {
+        return dialEdge(edgeIp, port, identity, mode, timeoutMs, protect, cellular, cancelled, null);
+    }
+
+    static DialResult dialEdge(String edgeIp,
+                               int port,
+                               MasqueIdentityStore.Identity identity,
+                               TlsMode mode,
+                               int timeoutMs,
+                               MasqueIdentityStore.ProtectSocket protect,
+                               boolean cellular,
+                               AtomicBoolean cancelled,
+                               Set<Socket> activeJavaSockets) throws IOException {
         if (edgeIp == null || edgeIp.trim().isEmpty()) {
             throw new IOException("phase=tcp empty MASQUE edge host");
         }
@@ -196,6 +239,9 @@ public final class MasqueTlsDialer {
         }
         String cleanEdge = stripBrackets(edgeIp);
         int effectivePort = port > 0 ? port : 443;
+        if (cancelled != null && cancelled.get()) {
+            throw new IOException("phase=cancelled edge=" + cleanEdge + ":" + effectivePort + " dial cancelled");
+        }
         int effectiveTimeoutMs = Math.max(500, timeoutMs);
         TlsMode requestedMode = (mode != null) ? mode : TlsMode.NO_SNI;
         long deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(effectiveTimeoutMs);
@@ -214,6 +260,7 @@ public final class MasqueTlsDialer {
                 : requestedMode;
 
         Socket raw = null;
+        Socket registeredJavaRaw = null;
         Socket transport = null;
         SSLSocket ssl = null;
         boolean ok = false;
@@ -222,9 +269,17 @@ public final class MasqueTlsDialer {
                 String ipLiteral = resolveIpLiteralOrNull(cleanEdge);
                 if (ipLiteral != null) {
                     try {
+                        if (cancelled != null && cancelled.get()) {
+                            throw new IOException("phase=cancelled edge=" + cleanEdge + ":" + effectivePort
+                                    + " dial cancelled");
+                        }
                         ColgramNativeDesync.NativeSocket ns = ColgramNativeDesync.connect(
                                 ipLiteral, effectivePort, effectiveTimeoutMs, 0, null);
                         raw = ns;
+                        if (cancelled != null && cancelled.get()) {
+                            throw new IOException("phase=cancelled edge=" + cleanEdge + ":" + effectivePort
+                                    + " dial cancelled after connect");
+                        }
                         try {
                             ns.setKeepalive(TCP_KEEPALIVE_IDLE_SEC, TCP_KEEPALIVE_INTVL_SEC,
                                     TCP_KEEPALIVE_CNT, TCP_USER_TIMEOUT_MS);
@@ -235,7 +290,7 @@ public final class MasqueTlsDialer {
                                 0,
                                 true,
                                 true,
-                                false,
+                                cellular,
                                 0);
                     } catch (UnsatisfiedLinkError | NoClassDefFoundError nativeUnavailable) {
                         useNativeOob = false;
@@ -243,6 +298,9 @@ public final class MasqueTlsDialer {
                         raw = null;
                         transport = null;
                     } catch (IOException tcpErr) {
+                        if (tcpErr.getMessage() != null && tcpErr.getMessage().startsWith("phase=cancelled")) {
+                            throw tcpErr;
+                        }
                         throw new IOException("phase=tcp edge=" + cleanEdge + ":" + effectivePort
                                 + " mode=" + effectiveMode + " (" + tcpErr.getClass().getSimpleName()
                                 + ": " + tcpErr.getMessage() + ")", tcpErr);
@@ -255,6 +313,14 @@ public final class MasqueTlsDialer {
 
             if (!useNativeOob) {
                 raw = new Socket(Proxy.NO_PROXY);
+                if (activeJavaSockets != null) {
+                    registeredJavaRaw = raw;
+                    activeJavaSockets.add(raw);
+                }
+                if (cancelled != null && cancelled.get()) {
+                    throw new IOException("phase=cancelled edge=" + cleanEdge + ":" + effectivePort
+                            + " dial cancelled");
+                }
                 raw.setTcpNoDelay(true);
                 raw.setKeepAlive(true);
                 try {
@@ -270,9 +336,17 @@ public final class MasqueTlsDialer {
                 try {
                     raw.connect(new InetSocketAddress(cleanEdge, effectivePort), connTimeoutMs);
                 } catch (IOException tcpErr) {
+                    if (cancelled != null && cancelled.get()) {
+                        throw new IOException("phase=cancelled edge=" + cleanEdge + ":" + effectivePort
+                                + " dial cancelled during connect", tcpErr);
+                    }
                     throw new IOException("phase=tcp edge=" + cleanEdge + ":" + effectivePort
                             + " mode=" + effectiveMode + " (" + tcpErr.getClass().getSimpleName()
                             + ": " + tcpErr.getMessage() + ")", tcpErr);
+                }
+                if (cancelled != null && cancelled.get()) {
+                    throw new IOException("phase=cancelled edge=" + cleanEdge + ":" + effectivePort
+                            + " dial cancelled after connect");
                 }
                 try {
                     ColgramNativeDesync.applySocketKeepalive(
@@ -284,6 +358,10 @@ public final class MasqueTlsDialer {
                         : raw;
             }
 
+            if (cancelled != null && cancelled.get()) {
+                throw new IOException("phase=cancelled edge=" + cleanEdge + ":" + effectivePort
+                        + " dial cancelled before TLS");
+            }
             int tlsRemMs = remainingMs(deadlineNs);
             if (tlsRemMs <= 50) {
                 throw new IOException("phase=tls edge=" + cleanEdge + ":" + effectivePort
@@ -306,6 +384,10 @@ public final class MasqueTlsDialer {
             try {
                 ssl.startHandshake();
             } catch (IOException tlsErr) {
+                if (cancelled != null && cancelled.get()) {
+                    throw new IOException("phase=cancelled edge=" + cleanEdge + ":" + effectivePort
+                            + " dial cancelled during TLS", tlsErr);
+                }
                 if (isSpkiPinMismatch(tlsErr)) {
                     throw new IOException("phase=tls edge=" + cleanEdge + ":" + effectivePort
                             + " mode=" + effectiveMode + " MASQUE edge SPKI pin mismatch", tlsErr);
@@ -313,6 +395,11 @@ public final class MasqueTlsDialer {
                 throw new IOException("phase=tls edge=" + cleanEdge + ":" + effectivePort
                         + " mode=" + effectiveMode + " (" + tlsErr.getClass().getSimpleName()
                         + ": " + tlsErr.getMessage() + ")", tlsErr);
+            }
+
+            if (cancelled != null && cancelled.get()) {
+                throw new IOException("phase=cancelled edge=" + cleanEdge + ":" + effectivePort
+                        + " dial cancelled after TLS");
             }
 
             String negotiatedAlpn = queryNegotiatedAlpn(ssl);
@@ -325,6 +412,9 @@ public final class MasqueTlsDialer {
             ok = true;
             return new DialResult(raw, ssl, cleanEdge, effectivePort, effectiveMode);
         } finally {
+            if (registeredJavaRaw != null && activeJavaSockets != null) {
+                activeJavaSockets.remove(registeredJavaRaw);
+            }
             if (!ok) {
                 if (ssl != null) {
                     try { ssl.close(); } catch (Throwable ignored) {}
@@ -484,8 +574,14 @@ public final class MasqueTlsDialer {
         }
     }
 
+    private static boolean isPlatformConscrypt(Object obj) {
+        return obj != null && obj.getClass().getName().startsWith("com.android.");
+    }
+
     private static void clearConscryptHostname(SSLSocket ssl) {
-        if (ssl == null || SKIP_CONSCRYPT_HIDDEN_API || CONSCRYPT_HOSTNAME_API_BLOCKED.get()) return;
+        if (ssl == null || CONSCRYPT_HOSTNAME_API_BLOCKED.get()) return;
+        boolean platform = isPlatformConscrypt(ssl);
+        if (SKIP_CONSCRYPT_HIDDEN_API && platform) return;
         try {
             Method m = ssl.getClass().getMethod("setHostname", String.class);
             m.invoke(ssl, new Object[]{null});
@@ -497,6 +593,7 @@ public final class MasqueTlsDialer {
                 "com.google.android.gms.org.conscrypt.Conscrypt"
         };
         for (String clsName : conscryptClasses) {
+            if (SKIP_CONSCRYPT_HIDDEN_API && clsName.startsWith("com.android.")) continue;
             try {
                 Class<?> c = Class.forName(clsName);
                 Method m = c.getMethod("setHostname", SSLSocket.class, String.class);
@@ -504,7 +601,9 @@ public final class MasqueTlsDialer {
                 return;
             } catch (Throwable ignored) {}
         }
-        CONSCRYPT_HOSTNAME_API_BLOCKED.set(true);
+        if (!SKIP_CONSCRYPT_HIDDEN_API || platform) {
+            CONSCRYPT_HOSTNAME_API_BLOCKED.set(true);
+        }
     }
 
     private static String queryNegotiatedAlpn(SSLSocket ssl) {
@@ -530,7 +629,9 @@ public final class MasqueTlsDialer {
      * {@code org.conscrypt.*} imports) so custom {@link Socket} wrappers never crash on Android 7-10.
      */
     static void enableConscryptEngineSocket(SSLSocketFactory factory) {
-        if (factory == null || SKIP_CONSCRYPT_HIDDEN_API || CONSCRYPT_ENGINE_API_BLOCKED.get()) return;
+        if (factory == null || CONSCRYPT_ENGINE_API_BLOCKED.get()) return;
+        boolean platform = isPlatformConscrypt(factory);
+        if (SKIP_CONSCRYPT_HIDDEN_API && platform) return;
         try {
             for (Class<?> c = factory.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
                 try {
@@ -547,6 +648,7 @@ public final class MasqueTlsDialer {
                 "com.google.android.gms.org.conscrypt.Conscrypt"
         };
         for (String clsName : conscryptClasses) {
+            if (SKIP_CONSCRYPT_HIDDEN_API && clsName.startsWith("com.android.")) continue;
             try {
                 Class<?> c = Class.forName(clsName);
                 Method m = c.getMethod("setUseEngineSocket", SSLSocketFactory.class, boolean.class);
@@ -566,7 +668,9 @@ public final class MasqueTlsDialer {
                 } catch (NoSuchFieldException ignored) {}
             }
         } catch (Throwable ignored) {}
-        CONSCRYPT_ENGINE_API_BLOCKED.set(true);
+        if (!SKIP_CONSCRYPT_HIDDEN_API || platform) {
+            CONSCRYPT_ENGINE_API_BLOCKED.set(true);
+        }
     }
 
     static Socket wrapRecordSplitSocket(Socket raw, String sniHost) throws IOException {
@@ -581,7 +685,7 @@ public final class MasqueTlsDialer {
         return s;
     }
 
-    private static boolean isNativeDesyncAvailable() {
+    static boolean isNativeDesyncAvailable() {
         try {
             return ColgramNativeDesync.isAvailable();
         } catch (Throwable ignored) {

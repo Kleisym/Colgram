@@ -49,7 +49,17 @@ public final class ColgramNativeDesync {
     public static final int MODE_HDR2_SNI2_BULK      = 14;
     public static final int MAX_SAFE_FAKE_TTL       = 12;
 
+    private static final int ANDROID_SDK_INT = detectAndroidSdkInt();
+    private static final AtomicBoolean CONSCRYPT_ENGINE_API_BLOCKED = new AtomicBoolean(false);
     private static volatile SSLSocketFactory cachedEngineSslFactory;
+
+    private static int detectAndroidSdkInt() {
+        try {
+            return android.os.Build.VERSION.SDK_INT;
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
 
     /** Callback invoked synchronously by nativeConnect()/nativeSendUdpFakeBurst() before connect/send. */
     public interface FdProtector {
@@ -226,7 +236,21 @@ public final class ColgramNativeDesync {
 
     private static void configureConscryptEngineSocket(SSLSocketFactory factory) {
         if (factory == null) return;
-        // 1. Direct instance method on OpenSSLSocketFactoryImpl (AOSP / GMS / bundled Conscrypt)
+        String factoryClassName = factory.getClass().getName();
+        boolean isPlatformConscrypt = factoryClassName.startsWith("com.android.");
+        if (isPlatformConscrypt) {
+            // Android 10+ (API 29+) enforces hidden API blocks on com.android.org.conscrypt.*
+            // based on targetSdkVersion (e.g. Android 15 SDK 35 with targetSdk 36).
+            if (ANDROID_SDK_INT >= 29 || CONSCRYPT_ENGINE_API_BLOCKED.get()) {
+                return;
+            }
+        } else if (factoryClassName.startsWith("java.")
+                || factoryClassName.startsWith("javax.")
+                || factoryClassName.startsWith("sun.")
+                || factoryClassName.startsWith("jdk.")) {
+            return;
+        }
+        // 1. Direct instance method on OpenSSLSocketFactoryImpl (AOSP < 29 / GMS / bundled Conscrypt)
         try {
             Method m = findDeclaredMethod(factory.getClass(), "setUseEngineSocket", boolean.class);
             if (m != null) {
@@ -236,15 +260,18 @@ public final class ColgramNativeDesync {
             }
         } catch (Throwable ignored) {
         }
-        // 2. Static Conscrypt.setUseEngineSocket(SSLSocketFactory, boolean)
-        String[] conscryptClasses = {
-                "com.android.org.conscrypt.Conscrypt",
-                "org.conscrypt.Conscrypt",
-                "com.google.android.gms.org.conscrypt.Conscrypt"
-        };
-        for (String clsName : conscryptClasses) {
+        // 2. Static Conscrypt.setUseEngineSocket(SSLSocketFactory, boolean) matching factory package
+        String helperClass = null;
+        if (isPlatformConscrypt) {
+            helperClass = "com.android.org.conscrypt.Conscrypt";
+        } else if (factoryClassName.startsWith("com.google.android.gms.org.conscrypt.")) {
+            helperClass = "com.google.android.gms.org.conscrypt.Conscrypt";
+        } else if (factoryClassName.startsWith("org.conscrypt.")) {
+            helperClass = "org.conscrypt.Conscrypt";
+        }
+        if (helperClass != null) {
             try {
-                Class<?> c = Class.forName(clsName);
+                Class<?> c = Class.forName(helperClass);
                 Method m = c.getMethod("setUseEngineSocket", SSLSocketFactory.class, boolean.class);
                 m.invoke(null, factory, Boolean.TRUE);
                 return;
@@ -257,8 +284,12 @@ public final class ColgramNativeDesync {
             if (f != null && (f.getType() == boolean.class || f.getType() == Boolean.class)) {
                 f.setAccessible(true);
                 f.setBoolean(factory, true);
+                return;
             }
         } catch (Throwable ignored) {
+        }
+        if (isPlatformConscrypt) {
+            CONSCRYPT_ENGINE_API_BLOCKED.set(true);
         }
     }
 

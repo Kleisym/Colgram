@@ -2,12 +2,17 @@ package org.colgram.core;
 
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.RandomAccessFile;
+import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.security.GeneralSecurityException;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Pure-Java JVM unit tests for ColgramPersistentBackup:
@@ -24,6 +29,10 @@ public final class ColgramPersistentBackupTest {
         testEnvelopeTamperRejected();
         testPathTraversalWhitelistRejected();
         testAutoBackupDirtyFingerprintSkip();
+        testScheduleAutoBackupNeverBlocksOnBackupLock();
+        testVaultDbFastGzipCacheSkipsUnchangedAndInvalidates();
+        testChunkedByteCollectorMultiSlabAndOverflow();
+        testDeferredBackupReschedulesAndRespectsPrefsChanges();
         System.out.println("ColgramPersistentBackupTest PASSED");
     }
 
@@ -72,6 +81,198 @@ public final class ColgramPersistentBackupTest {
                     "dirty fingerprint must trigger auto-backup");
         } finally {
             deleteRec(tmpRoot);
+        }
+    }
+
+    private static void testScheduleAutoBackupNeverBlocksOnBackupLock() throws Exception {
+        Field lockField = ColgramPersistentBackup.class.getDeclaredField("BACKUP_LOCK");
+        lockField.setAccessible(true);
+        Object backupLock = lockField.get(null);
+
+        CountDownLatch lockAcquired = new CountDownLatch(1);
+        CountDownLatch releaseLock = new CountDownLatch(1);
+        Thread holder = new Thread(() -> {
+            synchronized (backupLock) {
+                lockAcquired.countDown();
+                try {
+                    releaseLock.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException ignored) {}
+            }
+        }, "test-backup-lock-holder");
+        holder.setDaemon(true);
+        holder.start();
+        assertTrue(lockAcquired.await(2, TimeUnit.SECONDS), "lock holder must acquire BACKUP_LOCK");
+
+        ScheduledFuture<?> f1 = null;
+        ScheduledFuture<?> f2 = null;
+        ScheduledFuture<?> f3 = null;
+        try {
+            ColgramPersistentBackup.scheduleAutoBackup(null);
+
+            long t0 = System.nanoTime();
+            CountDownLatch taskRan = new CountDownLatch(1);
+            f1 = ColgramPersistentBackup.scheduleAutoBackupTask(taskRan::countDown, 30L);
+            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
+            assertTrue(f1 != null, "scheduled future must not be null");
+            assertTrue(elapsedMs < 200L,
+                    "scheduleAutoBackupTask must return immediately while BACKUP_LOCK is held, took " + elapsedMs + "ms");
+            assertTrue(taskRan.await(2, TimeUnit.SECONDS),
+                    "scheduled task must run without waiting on BACKUP_LOCK");
+
+            // Coalesce check during min-interval cooldown window
+            long now = 1_000_000_000L;
+            assertTrue(ColgramPersistentBackup.computeAutoBackupDelayMs(now, 0L) == 20_000L,
+                    "first auto-backup must use debounce delay");
+            assertTrue(ColgramPersistentBackup.computeAutoBackupDelayMs(now, now - 60_000L) == 14L * 60_000L,
+                    "cooldown auto-backup must wait remaining min interval");
+            assertTrue(ColgramPersistentBackup.computeAutoBackupDelayMs(now, now - 16L * 60_000L) == 20_000L,
+                    "expired cooldown must use debounce delay");
+            assertTrue(ColgramPersistentBackup.computeAutoBackupDelayMs(now, now + 60_000L) == 20_000L,
+                    "backward clock jump must fall back to debounce delay");
+
+            f2 = ColgramPersistentBackup.scheduleAutoBackupTask(() -> {}, 60_000L);
+            f3 = ColgramPersistentBackup.scheduleAutoBackupTask(() -> {}, 60_000L);
+            assertTrue(f2 == f3, "rapid cooldown triggers must coalesce onto existing ScheduledFuture");
+        } finally {
+            if (f1 != null) f1.cancel(false);
+            if (f2 != null) f2.cancel(false);
+            if (f3 != null) f3.cancel(false);
+            releaseLock.countDown();
+            holder.join(2000L);
+        }
+    }
+
+    private static void testVaultDbFastGzipCacheSkipsUnchangedAndInvalidates() throws Exception {
+        File tmpRoot = Files.createTempDirectory("cg_backup_dbcache_test_").toFile();
+        ColgramPersistentBackup.clearVaultDbGzCacheForTest();
+        try {
+            File dbFile = new File(tmpRoot, "colgram_vault.db");
+            long targetBytes = 33L * 1024L * 1024L;
+            byte[] page = new byte[65536];
+            for (int i = 0; i < page.length; i++) {
+                page[i] = (byte) ((i % 64) + 32);
+            }
+            try (FileOutputStream fos = new FileOutputStream(dbFile)) {
+                long written = 0L;
+                while (written < targetBytes) {
+                    int n = (int) Math.min(page.length, targetBytes - written);
+                    fos.write(page, 0, n);
+                    written += n;
+                }
+            }
+
+            Map<String, byte[]> e1 = new LinkedHashMap<>();
+            ColgramPersistentBackup.collectVaultDbEntries(dbFile, e1);
+            assertTrue(ColgramPersistentBackup.getVaultDbGzipCountForTest() == 1,
+                    "first >32MB DB backup must gzip once");
+            byte[] gz1 = e1.get("databases/colgram_vault.db.gz");
+            assertTrue(gz1 != null && gz1.length > 0, "first backup must emit colgram_vault.db.gz");
+
+            // Unchanged DB -> cache hit, ZERO re-gzip!
+            Map<String, byte[]> e2 = new LinkedHashMap<>();
+            ColgramPersistentBackup.collectVaultDbEntries(dbFile, e2);
+            assertTrue(ColgramPersistentBackup.getVaultDbGzipCountForTest() == 1,
+                    "unchanged >32MB DB must reuse cached gzip bytes without re-compressing");
+            assertTrue(Arrays.equals(gz1, e2.get("databases/colgram_vault.db.gz")),
+                    "cached gzip bytes must match exactly");
+
+            // Same-length mid-file mutation (catches coarse mtime granularity!) -> must invalidate and re-gzip
+            long midOffset = (targetBytes - 4096L) / 2L;
+            try (RandomAccessFile raf = new RandomAccessFile(dbFile, "rw")) {
+                raf.seek(midOffset);
+                raf.write(new byte[]{'Z', 'X', '9', '8', '7', '6', '5', '4'});
+            }
+            Map<String, byte[]> e3 = new LinkedHashMap<>();
+            ColgramPersistentBackup.collectVaultDbEntries(dbFile, e3);
+            assertTrue(ColgramPersistentBackup.getVaultDbGzipCountForTest() == 2,
+                    "mutated >32MB DB must invalidate cache and re-compress");
+
+            File restoreDir = new File(tmpRoot, "restored");
+            assertTrue(ColgramPersistentBackup.restoreVaultDbEntries(e3, restoreDir),
+                    "restored mutated DB must succeed");
+            File restoredDb = new File(restoreDir, "colgram_vault.db");
+            assertTrue(restoredDb.length() == targetBytes, "restored DB length mismatch");
+            byte[] check = new byte[8];
+            try (RandomAccessFile raf = new RandomAccessFile(restoredDb, "r")) {
+                raf.seek(midOffset);
+                raf.readFully(check);
+            }
+            assertTrue(Arrays.equals(check, new byte[]{'Z', 'X', '9', '8', '7', '6', '5', '4'}),
+                    "restored DB must contain exact mutated bytes");
+        } finally {
+            ColgramPersistentBackup.clearVaultDbGzCacheForTest();
+            deleteRec(tmpRoot);
+        }
+    }
+
+    private static void testChunkedByteCollectorMultiSlabAndOverflow() {
+        ColgramPersistentBackup.ChunkedByteCollector c = new ColgramPersistentBackup.ChunkedByteCollector(10, 25);
+        byte[] part1 = new byte[]{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+        byte[] part2 = new byte[]{12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22};
+        c.write(part1, 0, part1.length);
+        c.write(23);
+        c.write(part2, 0, part2.length);
+        // 12 + 1 + 11 = 24 bytes across 3 slabs of 10 bytes.
+        assertTrue(c.size() == 24, "collector size must be 24, got " + c.size());
+        byte[] exact = c.toExactByteArray();
+        assertTrue(exact.length == 24 && exact[0] == 0 && exact[11] == 11 && exact[12] == 23 && exact[23] == 22,
+                "collector multi-slab exact bytes mismatch");
+        byte[] slice = new byte[7];
+        c.copyRange(8, 7, slice);
+        assertTrue(Arrays.equals(slice, new byte[]{8, 9, 10, 11, 23, 12, 13}),
+                "collector cross-slab copyRange mismatch");
+        boolean threwOverflow = false;
+        try {
+            c.write(new byte[]{1, 2}, 0, 2);
+        } catch (IllegalStateException expected) {
+            threwOverflow = true;
+        }
+        assertTrue(threwOverflow, "collector must reject writes past maxBytes");
+    }
+
+    private static void testDeferredBackupReschedulesAndRespectsPrefsChanges() throws Exception {
+        // (1) Deferred power/thermal result must NOT bump lastAutoBackupAtMs and MUST schedule a retry future.
+        Field lastField = ColgramPersistentBackup.class.getDeclaredField("lastAutoBackupAtMs");
+        lastField.setAccessible(true);
+        long prevLast = lastField.getLong(null);
+        ScheduledFuture<?> retryFuture = null;
+        try {
+            lastField.setLong(null, 0L);
+            ColgramPersistentBackup.BackupResult deferred = new ColgramPersistentBackup.BackupResult(
+                    false, 0, 0, "/tmp/x.cgb", "deferred_power_thermal");
+            assertTrue(ColgramPersistentBackup.nextAutoBackupRetryDelayMs(deferred) == 10L * 60_000L,
+                    "deferred power/thermal backup must schedule 10-minute retry");
+            retryFuture = ColgramPersistentBackup.handleScheduledBackupOutcome(deferred, () -> {});
+            assertTrue(retryFuture != null && !retryFuture.isDone() && !retryFuture.isCancelled(),
+                    "deferred backup must schedule a live retry ScheduledFuture");
+            long delayMs = retryFuture.getDelay(TimeUnit.MILLISECONDS);
+            assertTrue(delayMs > 9L * 60_000L && delayMs <= 10L * 60_000L,
+                    "retry delay must be ~10m, got " + delayMs + "ms");
+            assertTrue(lastField.getLong(null) == 0L,
+                    "deferred backup must not bump lastAutoBackupAtMs");
+
+            // Non-deferred failure must NOT spin-retry.
+            ColgramPersistentBackup.BackupResult failed = new ColgramPersistentBackup.BackupResult(
+                    false, 0, 0, "", "io error");
+            assertTrue(ColgramPersistentBackup.handleScheduledBackupOutcome(failed, () -> {}) == null,
+                    "ordinary failure must not auto-retry");
+
+            // (2) Power/thermal defer must NEVER skip when prefs/accounts changed or no backup exists yet.
+            assertTrue(!ColgramPersistentBackup.shouldDeferAutoBackup(false, false, true, "p1", "p1"),
+                    "missing backup must never be deferred");
+            assertTrue(!ColgramPersistentBackup.shouldDeferAutoBackup(true, true, false, "p1", "p1"),
+                    "interactive cool device must never defer");
+            assertTrue(!ColgramPersistentBackup.shouldDeferAutoBackup(true, false, true, "p1", "p2"),
+                    "prefs/account change must bypass screen-off/thermal defer");
+            assertTrue(!ColgramPersistentBackup.shouldDeferAutoBackup(true, false, false, "", "p1"),
+                    "unknown previous prefs fingerprint must not defer");
+            assertTrue(ColgramPersistentBackup.shouldDeferAutoBackup(true, false, false, "p1", "p1"),
+                    "unchanged prefs while screen off may defer vault-DB/manifest backup");
+            assertTrue(ColgramPersistentBackup.shouldDeferAutoBackup(true, true, true, "p1", "p1"),
+                    "unchanged prefs while thermal throttled may defer vault-DB/manifest backup");
+        } finally {
+            if (retryFuture != null) retryFuture.cancel(false);
+            lastField.setLong(null, prevLast);
         }
     }
 

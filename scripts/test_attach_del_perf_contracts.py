@@ -221,6 +221,12 @@ class TrackBContractsTest(unittest.TestCase):
                 and "purgeMessagesCompletely(currentAccount, targetDid, alreadyDeletedPurge);" in c
             ):
                 return True
+            if (
+                description == "UserConfig.java gate scheduleAutoBackup on withFile"
+                and "// colgram-cg53-backup-outside-sync" in c
+                and "if (withFile && currentUser != null && ApplicationLoader.applicationContext != null)" in c
+            ):
+                return True
             if t not in c:
                 misses.append(description)
                 return False

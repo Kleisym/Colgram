@@ -8,6 +8,7 @@ import java.security.GeneralSecurityException;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.zip.Deflater;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
 
@@ -46,7 +47,11 @@ public final class ColgramBackupCodec {
             throw new IllegalArgumentException("Snapshot entries empty");
         }
         ByteArrayOutputStream rawOut = new ByteArrayOutputStream(16384);
-        try (GZIPOutputStream gz = new GZIPOutputStream(rawOut);
+        try (GZIPOutputStream gz = new GZIPOutputStream(rawOut) {
+                 {
+                     def.setLevel(Deflater.BEST_SPEED);
+                 }
+             };
              DataOutputStream dos = new DataOutputStream(gz)) {
             dos.writeInt(SNAPSHOT_MAGIC);
             dos.writeInt(SNAPSHOT_VERSION);

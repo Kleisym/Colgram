@@ -51,6 +51,10 @@ public final class ColgramNetPulseMobileV2Test {
             testCg52TelegramIpv4ToIpv6AndDomains();
             testCg52FlowKeyBulkAndIpv6TcpPacketFlow();
             testCg52DualStackLoopbackSocks5AndAaaaDns();
+            testCg53FirstCloseReasonPreserved();
+            testCg53ZeroRxWatchdogBlackholeAndIdleSafe();
+            testCg53ReconnectBackoffOnZeroRxAndResetOnRx();
+            testCg53MasqueUdpSessionIpv6Mappings();
         } finally {
             MasqueH2Engine.resetStateForTest();
             ColgramConfig.resetForTest();
@@ -468,7 +472,7 @@ public final class ColgramNetPulseMobileV2Test {
         // Static IPv6 resolution for Telegram domains when tunnelV6 is present (0 DNS queries needed).
         byte[] tunV6 = MasqueIdentityStore.parseIpv6Bytes("2606:4700:110:8a36::2");
         byte[] expectedApi = MasqueIdentityStore.parseIpv6Bytes("2001:67c:4e8:f004::9");
-        for (String h : new String[]{"api.telegram.org", "telegram.org", "t.me", "venus-1.web.telegram.org"}) {
+        for (String h : new String[]{"api.telegram.org", "telegram.org", "t.me", "core.telegram.org", "web.telegram.org", "venus-1.web.telegram.org"}) {
             byte[] resolved = MasqueUdpSession.resolveIp(h, 500L, null, 0xAC100002, tunV6);
             check(resolved != null && Arrays.equals(resolved, expectedApi),
                     "resolveIp(" + h + ") with tunnelV6 must return 2001:67c:4e8:f004::9");
@@ -611,6 +615,375 @@ public final class ColgramNetPulseMobileV2Test {
                     "All loopback dual-stack IPv6 packets must have valid RFC 8200 checksums");
         } finally {
             MasqueH2Engine.stop();
+        }
+    }
+
+    private static void testCg53FirstCloseReasonPreserved() throws Exception {
+        java.util.concurrent.atomic.AtomicReference<String> observedReason =
+                new java.util.concurrent.atomic.AtomicReference<>(null);
+        java.util.concurrent.CountDownLatch closedLatch = new java.util.concurrent.CountDownLatch(1);
+        java.io.PipedOutputStream peerToClient = new java.io.PipedOutputStream();
+        java.io.PipedInputStream clientIn = new java.io.PipedInputStream(peerToClient, 4096);
+        ByteArrayOutputStream clientOut = new ByteArrayOutputStream();
+        MasqueH2Carrier carrier = MasqueH2Carrier.openStreamsForTest(
+                clientIn, clientOut,
+                new MasqueH2Carrier.PacketHandler() {
+                    @Override public void onInboundIpPacket(MasqueH2Carrier c, byte[] pkt, int off, int len) {}
+                    @Override public void onCarrierClosed(MasqueH2Carrier c, String reason) {
+                        observedReason.set(reason);
+                        closedLatch.countDown();
+                    }
+                }, false, 0L);
+
+        // First call records rx-eof; subsequent tx-loop-exit must NEVER overwrite it.
+        carrier.close("rx-eof");
+        carrier.close("tx-loop-exit");
+        check(closedLatch.await(1_000L, java.util.concurrent.TimeUnit.MILLISECONDS),
+                "onCarrierClosed must fire");
+        check("rx-eof".equals(observedReason.get()),
+                "firstCloseReason must preserve 'rx-eof' against 'tx-loop-exit', got " + observedReason.get());
+        check("rx-eof".equals(carrier.getFirstCloseReason()),
+                "getFirstCloseReason() must return 'rx-eof'");
+
+        // Also test via real EOF from peer stream so rxLoop closes with rx-eof while txLoop exits.
+        java.util.concurrent.atomic.AtomicReference<String> eofReason =
+                new java.util.concurrent.atomic.AtomicReference<>(null);
+        java.util.concurrent.CountDownLatch eofLatch = new java.util.concurrent.CountDownLatch(1);
+        java.io.PipedOutputStream p2 = new java.io.PipedOutputStream();
+        java.io.PipedInputStream in2 = new java.io.PipedInputStream(p2, 4096);
+        MasqueH2Carrier c2 = MasqueH2Carrier.openStreamsForTest(
+                in2, new ByteArrayOutputStream(),
+                new MasqueH2Carrier.PacketHandler() {
+                    @Override public void onInboundIpPacket(MasqueH2Carrier c, byte[] pkt, int off, int len) {}
+                    @Override public void onCarrierClosed(MasqueH2Carrier c, String reason) {
+                        eofReason.set(reason);
+                        eofLatch.countDown();
+                    }
+                }, false, 0L);
+        p2.close();
+        check(eofLatch.await(1_500L, java.util.concurrent.TimeUnit.MILLISECONDS),
+                "EOF carrier must close promptly");
+        check("rx-eof".equals(eofReason.get()),
+                "Real peer EOF must report 'rx-eof' (never 'tx-loop-exit'), got " + eofReason.get());
+    }
+
+    private static void testCg53ZeroRxWatchdogBlackholeAndIdleSafe() throws Exception {
+        // 1. Idle carrier (txBytes == 0, rxBytes == 0) must NOT fire zero-rx blackhole watchdog.
+        java.io.PipedOutputStream pIdle = new java.io.PipedOutputStream();
+        java.io.PipedInputStream inIdle = new java.io.PipedInputStream(pIdle, 4096);
+        java.util.concurrent.atomic.AtomicReference<String> idleClose =
+                new java.util.concurrent.atomic.AtomicReference<>(null);
+        MasqueH2Carrier idle = MasqueH2Carrier.openStreamsForTest(
+                inIdle, new ByteArrayOutputStream(),
+                new MasqueH2Carrier.PacketHandler() {
+                    @Override public void onInboundIpPacket(MasqueH2Carrier c, byte[] pkt, int off, int len) {}
+                    @Override public void onCarrierClosed(MasqueH2Carrier c, String reason) {
+                        idleClose.set(reason);
+                    }
+                }, false, 0L);
+        try {
+            long t0 = idle.getOpenedAtMs();
+            idle.checkWatchdog(t0 + 3_000L, true, false);
+            idle.checkWatchdog(t0 + 8_000L, true, false);
+            idle.checkWatchdog(t0 + 17_000L, true, false);
+            check(idle.isOpen() && idleClose.get() == null,
+                    "Idle carrier with txBytes==0 must NOT trigger h2-zero-rx-blackhole");
+            check(!idle.hasPendingPing(), "Idle carrier must not send zero-rx ping before 18s");
+        } finally {
+            idle.close("test-done");
+            try { pIdle.close(); } catch (Throwable ignored) {}
+        }
+
+        // 2. Carrier with txBytes > 0 && rxBytes == 0 pings at +2_500ms and closes at +3_500ms ping wait.
+        java.io.PipedOutputStream pDead = new java.io.PipedOutputStream();
+        java.io.PipedInputStream inDead = new java.io.PipedInputStream(pDead, 4096);
+        java.util.concurrent.atomic.AtomicReference<String> deadClose =
+                new java.util.concurrent.atomic.AtomicReference<>(null);
+        java.util.concurrent.CountDownLatch deadLatch = new java.util.concurrent.CountDownLatch(1);
+        MasqueH2Carrier dead = MasqueH2Carrier.openStreamsForTest(
+                inDead, new ByteArrayOutputStream(),
+                new MasqueH2Carrier.PacketHandler() {
+                    @Override public void onInboundIpPacket(MasqueH2Carrier c, byte[] pkt, int off, int len) {}
+                    @Override public void onCarrierClosed(MasqueH2Carrier c, String reason) {
+                        deadClose.set(reason);
+                        deadLatch.countDown();
+                    }
+                }, false, 0L);
+        try {
+            byte[] tinyPkt = new byte[28];
+            tinyPkt[0] = 0x45;
+            tinyPkt[2] = 0;
+            tinyPkt[3] = 28;
+            tinyPkt[9] = 17;
+            check(dead.tryEnqueueIpPacket(tinyPkt, 0, tinyPkt.length, MasqueH2Carrier.TX_PRIO_CTRL_UDP_DNS),
+                    "Enqueue packet on blackhole carrier");
+            waitFor(() -> dead.getTxBytes() > 0L, 1_000L);
+            check(dead.getTxBytes() > 0L && dead.getRxBytes() == 0L, "txBytes > 0 && rxBytes == 0");
+
+            long base = dead.getOpenedAtMs() + 5_000L;
+            Field firstTxF = MasqueH2Carrier.class.getDeclaredField("firstTxAtMs");
+            firstTxF.setAccessible(true);
+            ((java.util.concurrent.atomic.AtomicLong) firstTxF.get(dead)).set(base);
+
+            dead.checkWatchdog(base + 2_499L, true, true);
+            check(dead.isOpen() && !dead.hasPendingPing(), "Must not probe before ZERO_RX_PROBE_AFTER_MS");
+
+            dead.checkWatchdog(base + 2_500L, true, true);
+            check(dead.isOpen() && dead.hasPendingPing(), "Must send H2 PING at ZERO_RX_PROBE_AFTER_MS (2500ms)");
+
+            dead.checkWatchdog(base + 2_500L + 3_499L, true, true);
+            check(dead.isOpen(), "Must stay open until ZERO_RX_PING_TIMEOUT_MS (3500ms)");
+
+            dead.checkWatchdog(base + 2_500L + 3_500L, true, true);
+            check(deadLatch.await(1_000L, java.util.concurrent.TimeUnit.MILLISECONDS),
+                    "Zero-RX blackhole carrier must close");
+            check("h2-zero-rx-blackhole".equals(deadClose.get()),
+                    "Expected close reason 'h2-zero-rx-blackhole', got " + deadClose.get());
+        } finally {
+            dead.close("test-done");
+            try { pDead.close(); } catch (Throwable ignored) {}
+        }
+
+        // 3. Control-only healthy carrier that answers H2 PING ACK (postOpenRxFrames >= 1, rxBytes == 0)
+        //    MUST stay open and NOT be falsely killed with h2-zero-rx-blackhole!
+        java.io.PipedOutputStream pPingAck = new java.io.PipedOutputStream();
+        java.io.PipedInputStream inPingAck = new java.io.PipedInputStream(pPingAck, 4096);
+        java.util.concurrent.atomic.AtomicReference<String> pingAckClose =
+                new java.util.concurrent.atomic.AtomicReference<>(null);
+        MasqueH2Carrier pingAlive = MasqueH2Carrier.openStreamsForTest(
+                inPingAck, new ByteArrayOutputStream(),
+                new MasqueH2Carrier.PacketHandler() {
+                    @Override public void onInboundIpPacket(MasqueH2Carrier c, byte[] pkt, int off, int len) {}
+                    @Override public void onCarrierClosed(MasqueH2Carrier c, String reason) {
+                        pingAckClose.set(reason);
+                    }
+                }, false, 0L);
+        try {
+            byte[] tinyPkt = new byte[28];
+            tinyPkt[0] = 0x45;
+            tinyPkt[3] = 28;
+            tinyPkt[9] = 17;
+            check(pingAlive.tryEnqueueIpPacket(tinyPkt, 0, tinyPkt.length, MasqueH2Carrier.TX_PRIO_CTRL_UDP_DNS),
+                    "Enqueue packet on PING-ACK carrier");
+            waitFor(() -> pingAlive.getTxBytes() > 0L, 1_000L);
+            // Send real H2 PING ACK frame (type=0x6, flags=0x1, sid=0, 8-byte payload).
+            writeFrame(pPingAck, 0x6, 0x1, 0, new byte[8]);
+            pPingAck.flush();
+            waitFor(() -> pingAlive.getPostOpenRxFrames() >= 1L, 1_000L);
+            check(pingAlive.getPostOpenRxFrames() >= 1L && pingAlive.getRxBytes() == 0L,
+                    "PING ACK carrier must have postOpenRxFrames>=1 and rxBytes==0");
+            check(pingAlive.hasPostOpenRx(), "hasPostOpenRx() must be true after PING ACK");
+
+            long base = pingAlive.getOpenedAtMs() + 5_000L;
+            Field firstTxF = MasqueH2Carrier.class.getDeclaredField("firstTxAtMs");
+            firstTxF.setAccessible(true);
+            ((java.util.concurrent.atomic.AtomicLong) firstTxF.get(pingAlive)).set(base);
+            pingAlive.checkWatchdog(base + 2_600L, true, true);
+            pingAlive.checkWatchdog(base + 7_000L, true, true);
+            pingAlive.checkWatchdog(base + 12_000L, true, true);
+            check(pingAlive.isOpen() && pingAckClose.get() == null,
+                    "Carrier with postOpenRxFrames>=1 && rxBytes==0 MUST stay open (no false blackhole kill)");
+        } finally {
+            pingAlive.close("test-done");
+            try { pPingAck.close(); } catch (Throwable ignored) {}
+        }
+    }
+
+    private static void testCg53ReconnectBackoffOnZeroRxAndResetOnRx() throws Exception {
+        MasqueH2Engine.resetStateForTest();
+        MasqueH2Engine eng = MasqueH2Engine.getInstance();
+        Field runningF = MasqueH2Engine.class.getDeclaredField("running");
+        Field onlineF = MasqueH2Engine.class.getDeclaredField("online");
+        Field fgF = MasqueH2Engine.class.getDeclaredField("foreground");
+        Field slot0F = MasqueH2Engine.class.getDeclaredField("slot0");
+        Field stepF = MasqueH2Engine.class.getDeclaredField("reconnectStep");
+        Field failMsF = MasqueH2Engine.class.getDeclaredField("lastCarrierFailMs");
+        Field nextMsF = MasqueH2Engine.class.getDeclaredField("nextReconnectAtMs");
+        Field lastEdgeF = MasqueH2Engine.class.getDeclaredField("lastWorkingEdgeIp");
+        Field lastModeF = MasqueH2Engine.class.getDeclaredField("lastWorkingTlsMode");
+        Field fastTimerF = MasqueH2Engine.class.getDeclaredField("FAST_TIMER_MS");
+        for (Field f : new Field[]{runningF, onlineF, fgF, slot0F, stepF, failMsF, nextMsF, lastEdgeF, lastModeF, fastTimerF}) {
+            f.setAccessible(true);
+        }
+        checkEq(75L, fastTimerF.getLong(null), "FAST_TIMER_MS must be coalesced to 75ms");
+
+        // Verify SNI-required edges never get NO_SNI, and preferNativeOob puts NATIVE_OOB_SPLIT ahead of NO_SNI.
+        Method orderedEdgeM = MasqueH2Engine.class.getDeclaredMethod(
+                "orderedTlsModesForEdge",
+                String.class, MasqueTlsDialer.TlsMode.class, boolean.class, MasqueTlsDialer.TlsMode.class);
+        orderedEdgeM.setAccessible(true);
+        for (String sniEdge : new String[]{"162.159.198.1", "162.159.193.10", "162.159.197.4", "2606:4700:103::1"}) {
+            MasqueTlsDialer.TlsMode[] m = (MasqueTlsDialer.TlsMode[]) orderedEdgeM.invoke(
+                    null, sniEdge, MasqueTlsDialer.TlsMode.NO_SNI, true, null);
+            for (MasqueTlsDialer.TlsMode mode : m) {
+                check(mode != MasqueTlsDialer.TlsMode.NO_SNI,
+                        "SNI-required edge " + sniEdge + " must never attempt NO_SNI");
+            }
+        }
+        MasqueTlsDialer.TlsMode[] oobFirst = (MasqueTlsDialer.TlsMode[]) orderedEdgeM.invoke(
+                null, "162.159.198.2", MasqueTlsDialer.TlsMode.NATIVE_OOB_SPLIT, true, MasqueTlsDialer.TlsMode.NO_SNI);
+        check(oobFirst[0] == MasqueTlsDialer.TlsMode.NATIVE_OOB_SPLIT
+                        && oobFirst[oobFirst.length - 1] == MasqueTlsDialer.TlsMode.NO_SNI,
+                "When native OOB preferred and NO_SNI demoted, NATIVE_OOB_SPLIT leads and NO_SNI is last");
+
+        Method phase1M = MasqueH2Engine.class.getDeclaredMethod("selectPhase1Edges", String[].class);
+        phase1M.setAccessible(true);
+        String[] p1 = (String[]) phase1M.invoke(null, (Object) MasqueTlsDialer.orderedEdges("", 0));
+        checkEq(2, p1.length, "Phase 1 parallel race must be capped to 2 edges");
+        check("2606:4700:103::".equals(p1[1]), "Phase 1 second edge should prefer native IPv6 2606:4700:103::");
+
+        Method tcpErrM = MasqueH2Engine.class.getDeclaredMethod("isTcpPhaseError", Throwable.class);
+        tcpErrM.setAccessible(true);
+        check(Boolean.TRUE.equals(tcpErrM.invoke(null, new IOException("phase=tcp edge=1.2.3.4:443"))),
+                "isTcpPhaseError detects phase=tcp");
+        check(Boolean.FALSE.equals(tcpErrM.invoke(null, new IOException("phase=tls edge=1.2.3.4:443"))),
+                "isTcpPhaseError rejects phase=tls");
+
+        // Verify reconnectStep NOT reset on OPEN/inject with rxBytes == 0, incremented on rxBytes == 0 close,
+        // benign close ignored, BG step>=2 >= 30s, and reset when rxBytes > 0!
+        runningF.setBoolean(eng, true);
+        onlineF.setBoolean(eng, true);
+        fgF.setBoolean(eng, true);
+        stepF.setInt(eng, 1);
+        failMsF.setLong(eng, 12_345L);
+        nextMsF.setLong(eng, 99_999L);
+
+        try (MockH2Tunnel t0 = new MockH2Tunnel();
+             MockH2Tunnel t1 = new MockH2Tunnel()) {
+            MasqueH2Carrier cZero = MasqueH2Carrier.openLoopbackForTest(
+                    t0.clientSocket, MasqueH2Engine.getPacketHandler());
+            MasqueH2Engine.injectCarrierForTest(0, cZero);
+            checkEq(1, stepF.getInt(eng), "Installing carrier with rxBytes==0 must NOT reset reconnectStep");
+            checkEq(12_345L, failMsF.getLong(eng), "Installing carrier with rxBytes==0 must NOT clear lastCarrierFailMs");
+            checkEq(99_999L, nextMsF.getLong(eng), "Installing carrier with rxBytes==0 must NOT clear nextReconnectAtMs");
+
+            // Benign close ("replaced") must NOT increment reconnectStep.
+            MasqueH2Engine.getPacketHandler().onCarrierClosed(cZero, "replaced");
+            checkEq(1, stepF.getInt(eng), "Benign close 'replaced' must NOT increment reconnectStep");
+
+            // Non-benign rxBytes==0 close increments reconnectStep and sets backoff + rotates away from NO_SNI.
+            Method monoNowM = MasqueH2Carrier.class.getDeclaredMethod("monotonicMs");
+            monoNowM.setAccessible(true);
+            slot0F.set(eng, cZero);
+            lastModeF.set(eng, cZero.getTlsMode()); // PLAIN
+            MasqueH2Engine.getPacketHandler().onCarrierClosed(cZero, "h2-zero-rx-blackhole");
+            checkEq(2, stepF.getInt(eng), "rxBytes==0 close must increment reconnectStep from 1 to 2");
+            long now = (Long) monoNowM.invoke(null);
+            check(nextMsF.getLong(eng) >= now + 3_000L,
+                    "Step 1 FG backoff must schedule >= 4s (got delta=" + (nextMsF.getLong(eng) - now) + ")");
+            check(lastModeF.get(eng) != cZero.getTlsMode(),
+                    "rxBytes==0 close must rotate lastWorkingTlsMode away from failed mode");
+
+            // Background step >= 2 backs off >= 30s (capped at 60s).
+            fgF.setBoolean(eng, false);
+            slot0F.set(eng, cZero);
+            MasqueH2Engine.getPacketHandler().onCarrierClosed(cZero, "h2-zero-rx-blackhole");
+            long bgDelta = nextMsF.getLong(eng) - (Long) monoNowM.invoke(null);
+            check(bgDelta >= 29_000L && bgDelta <= 60_500L,
+                    "BG step>=2 backoff must be 30s..60s, got " + bgDelta + "ms");
+
+            // Carrier with rxBytes > 0 resets reconnectStep, lastCarrierFailMs, nextReconnectAtMs via verify helper.
+            fgF.setBoolean(eng, true);
+            MasqueH2Carrier cHealthy = MasqueH2Carrier.openLoopbackForTest(
+                    t1.clientSocket, MasqueH2Engine.getPacketHandler());
+            Field rxBytesF = MasqueH2Carrier.class.getDeclaredField("rxBytes");
+            rxBytesF.setAccessible(true);
+            ((java.util.concurrent.atomic.AtomicLong) rxBytesF.get(cHealthy)).set(128L);
+            slot0F.set(eng, cHealthy);
+            Method verifyM = MasqueH2Engine.class.getDeclaredMethod("markCarrierHealthyIfVerified", MasqueH2Carrier.class);
+            verifyM.setAccessible(true);
+            verifyM.invoke(eng, cHealthy);
+            checkEq(0, stepF.getInt(eng), "rxBytes > 0 verified carrier must reset reconnectStep to 0");
+            checkEq(0L, failMsF.getLong(eng), "rxBytes > 0 verified carrier must reset lastCarrierFailMs to 0");
+            checkEq(0L, nextMsF.getLong(eng), "rxBytes > 0 verified carrier must reset nextReconnectAtMs to 0");
+            check(cHealthy.getEdgeIp().equals(lastEdgeF.get(eng)),
+                    "rxBytes > 0 verified carrier must commit lastWorkingEdgeIp");
+            cZero.close("cleanup");
+            cHealthy.close("cleanup");
+        } finally {
+            MasqueH2Engine.resetStateForTest();
+        }
+    }
+
+    private static void testCg53MasqueUdpSessionIpv6Mappings() throws Exception {
+        // 149.154.167.220 (shared DC2/DC4 /apiws) -> 2001:67c:4e8:f004::9
+        assertIpv4MapsToIpv6("149.154.167.220", "2001:67c:4e8:f004::9");
+
+        // Reverse IPv6 -> IPv4: ::9, ::b, ::0b, ::e, and ipv6[8..13] != 0 guard.
+        byte[] apiMapped = MasqueUdpSession.mapIpv6TelegramDcToIpv4(
+                MasqueIdentityStore.parseIpv6Bytes("2001:67c:4e8:f004::9"));
+        check(apiMapped != null && Arrays.equals(apiMapped,
+                        new byte[]{(byte) 149, (byte) 154, (byte) 167, (byte) 220}),
+                "2001:67c:4e8:f004::9 (byte[]) must map to 149.154.167.220");
+        byte[] apiMappedStr = MasqueUdpSession.mapIpv6TelegramDcToIpv4("2001:67c:4e8:f004::09");
+        check(apiMappedStr != null && Arrays.equals(apiMappedStr,
+                        new byte[]{(byte) 149, (byte) 154, (byte) 167, (byte) 220}),
+                "2001:67c:4e8:f004::09 (String) must map to 149.154.167.220");
+
+        byte[] dc2MediaShort = MasqueUdpSession.mapIpv6TelegramDcToIpv4("2001:67c:4e8:f002::0b");
+        check(dc2MediaShort != null && Arrays.equals(dc2MediaShort,
+                        new byte[]{(byte) 149, (byte) 154, (byte) 167, (byte) 222}),
+                "2001:67c:4e8:f002::0b must map to DC2 media 149.154.167.222");
+        byte[] dc1MediaE = MasqueUdpSession.mapIpv6TelegramDcToIpv4(
+                MasqueIdentityStore.parseIpv6Bytes("2001:b28:f23d:f001::e"));
+        check(dc1MediaE != null && Arrays.equals(dc1MediaE,
+                        new byte[]{(byte) 149, (byte) 154, (byte) 175, 54}),
+                "2001:b28:f23d:f001::e must map to DC1 media 149.154.175.54");
+
+        // Non-zero middle bytes ipv6[8..13] != 0 must NOT match ::b / ::e / ::9!
+        byte[] nonZeroMidB = MasqueUdpSession.mapIpv6TelegramDcToIpv4(
+                MasqueIdentityStore.parseIpv6Bytes("2001:67c:4e8:f002:1::b"));
+        check(nonZeroMidB != null && Arrays.equals(nonZeroMidB,
+                        new byte[]{(byte) 149, (byte) 154, (byte) 167, 51}),
+                "2001:67c:4e8:f002:1::b (ipv6[8..13]!=0) must map to DC2 main .51, NOT media .222");
+        byte[] nonZeroMidE = MasqueUdpSession.mapIpv6TelegramDcToIpv4(
+                MasqueIdentityStore.parseIpv6Bytes("2001:b28:f23d:f001:0:1::e"));
+        check(nonZeroMidE != null && Arrays.equals(nonZeroMidE,
+                        new byte[]{(byte) 149, (byte) 154, (byte) 175, 50}),
+                "2001:b28:f23d:f001:0:1::e (ipv6[8..13]!=0) must map to DC1 main .50, NOT media .54");
+        byte[] nonZeroMidApi = MasqueUdpSession.mapIpv6TelegramDcToIpv4(
+                MasqueIdentityStore.parseIpv6Bytes("2001:67c:4e8:f004:1::9"));
+        check(nonZeroMidApi != null && Arrays.equals(nonZeroMidApi,
+                        new byte[]{(byte) 149, (byte) 154, (byte) 167, 91}),
+                "2001:67c:4e8:f004:1::9 (ipv6[8..13]!=0) must map to DC4 main .91, NOT API .220");
+
+        // Verify verified WSS/HTTPS IPv6 mappings in STATIC_TG_DOMAINS_V6 (matching ColgramTelegramWsBridge).
+        byte[] tunV6 = MasqueIdentityStore.parseIpv6Bytes("2606:4700:110:8a36::2");
+        String[][] expected = {
+                {"pluto.web.telegram.org", "2001:b28:f23d:8005:7:0:109:337"},
+                {"kws1.web.telegram.org", "2001:b28:f23d:8005:7:0:109:337"},
+                {"zws1.web.telegram.org", "2001:b28:f23d:8005:7:0:109:337"},
+                {"pluto-1.web.telegram.org", "2001:b28:f23d:8005:7:0:109:337"},
+                {"kws1-1.web.telegram.org", "2001:b28:f23d:8005:7:0:109:337"},
+                {"venus.web.telegram.org", "2001:67c:4e8:f004::9"},
+                {"kws2.web.telegram.org", "2001:67c:4e8:f004::9"},
+                {"zws2.web.telegram.org", "2001:67c:4e8:f004::9"},
+                {"venus-1.web.telegram.org", "2001:67c:4e8:f004::9"},
+                {"kws2-1.web.telegram.org", "2001:67c:4e8:f004::9"},
+                {"aurora.web.telegram.org", "2001:b28:f23d:8005:7:0:109:337"},
+                {"kws3.web.telegram.org", "2001:b28:f23d:8005:7:0:109:337"},
+                {"zws3.web.telegram.org", "2001:b28:f23d:8005:7:0:109:337"},
+                {"aurora-1.web.telegram.org", "2001:b28:f23d:8005:7:0:109:337"},
+                {"kws3-1.web.telegram.org", "2001:b28:f23d:8005:7:0:109:337"},
+                {"vesta.web.telegram.org", "2001:67c:4e8:f004::9"},
+                {"kws4.web.telegram.org", "2001:67c:4e8:f004::9"},
+                {"zws4.web.telegram.org", "2001:67c:4e8:f004::9"},
+                {"vesta-1.web.telegram.org", "2001:67c:4e8:f004::9"},
+                {"kws4-1.web.telegram.org", "2001:67c:4e8:f004::9"},
+                {"flora.web.telegram.org", "2001:b28:f23f:9::852:437"},
+                {"kws5.web.telegram.org", "2001:b28:f23f:9::852:437"},
+                {"zws5.web.telegram.org", "2001:b28:f23f:9::852:437"},
+                {"flora-1.web.telegram.org", "2001:b28:f23f:9::852:437"},
+                {"kws5-1.web.telegram.org", "2001:b28:f23f:9::852:437"},
+                {"api.telegram.org", "2001:67c:4e8:f004::9"},
+                {"web.telegram.org", "2001:67c:4e8:f004::9"}
+        };
+        for (String[] pair : expected) {
+            byte[] got = MasqueUdpSession.resolveIp(pair[0], 500L, null, 0xAC100002, tunV6);
+            byte[] exp = MasqueIdentityStore.parseIpv6Bytes(pair[1]);
+            check(got != null && Arrays.equals(got, exp),
+                    "resolveIp(" + pair[0] + ") expected " + pair[1]
+                            + " got " + (got == null ? "null" : formatIpv6(got)));
         }
     }
 

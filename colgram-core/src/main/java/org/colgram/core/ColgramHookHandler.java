@@ -3228,14 +3228,62 @@ public class ColgramHookHandler {
      * Deliberately tolerant: a revision whose copy failed is still worth recording,
      * so the caller must handle null rather than treat it as an error.
      */
+    private static final class CachedRevisionCopy {
+        final String dstPath;
+        final long srcLen;
+        final long srcMtime;
+
+        CachedRevisionCopy(String dstPath, long srcLen, long srcMtime) {
+            this.dstPath = dstPath;
+            this.srcLen = srcLen;
+            this.srcMtime = srcMtime;
+        }
+    }
+
+    private static final java.util.Map<String, CachedRevisionCopy> RECENT_REVISION_COPIES =
+            java.util.Collections.synchronizedMap(new java.util.LinkedHashMap<String, CachedRevisionCopy>(128, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(java.util.Map.Entry<String, CachedRevisionCopy> eldest) {
+                    return size() > 256;
+                }
+            });
+
+    private static String canonicalPathOrAbs(File f) {
+        try {
+            return f.getCanonicalPath();
+        } catch (Throwable ignored) {
+            return f.getAbsolutePath();
+        }
+    }
+
     public static String colgramCopyRevisionFile(String sourcePath, String suggestedName) {
         if (appContext == null || sourcePath == null || sourcePath.isEmpty()) return null;
         try {
             File src = new File(sourcePath);
-            if (!src.exists() || !src.isFile() || src.length() == 0) return null;
+            if (!src.isFile()) return null;
+            long srcLen = src.length();
+            if (srcLen <= 0L) return null;
+            long srcMtime = src.lastModified();
 
             File dir = new File(appContext.getFilesDir(), "media_history");
             if (!dir.exists() && !dir.mkdirs()) return null;
+            String dirCanon = canonicalPathOrAbs(dir);
+            String srcCanon = canonicalPathOrAbs(src);
+            String dirPrefix = dirCanon.endsWith(File.separator) ? dirCanon : (dirCanon + File.separator);
+            if (srcCanon.startsWith(dirPrefix) && !src.getName().endsWith(".cgtmp")) {
+                return src.getAbsolutePath();
+            }
+
+            String cacheKey = dirCanon + "\n" + srcCanon;
+            CachedRevisionCopy cached = RECENT_REVISION_COPIES.get(cacheKey);
+            if (cached != null && srcMtime > 0L && cached.srcLen == srcLen && cached.srcMtime == srcMtime) {
+                File existingDst = new File(cached.dstPath);
+                if (existingDst.isFile() && existingDst.length() == srcLen) {
+                    return existingDst.getAbsolutePath();
+                }
+                RECENT_REVISION_COPIES.remove(cacheKey);
+            }
+
             ColgramStorageSandbox.ensureDirWithNoMedia(dir);
 
             String name = (suggestedName == null || suggestedName.trim().isEmpty())
@@ -3251,7 +3299,14 @@ public class ColgramHookHandler {
 
             File dst = ColgramStorageOptimizer.copyOrDeduplicateToDir(
                     src, dir, System.currentTimeMillis() + "_" + name);
-            return dst != null && dst.exists() && dst.length() > 0 ? dst.getAbsolutePath() : null;
+            if (dst != null && dst.isFile() && dst.length() > 0L) {
+                String dstPath = dst.getAbsolutePath();
+                if (srcMtime > 0L) {
+                    RECENT_REVISION_COPIES.put(cacheKey, new CachedRevisionCopy(dstPath, srcLen, srcMtime));
+                }
+                return dstPath;
+            }
+            return null;
         } catch (Throwable t) {
             return null;
         }

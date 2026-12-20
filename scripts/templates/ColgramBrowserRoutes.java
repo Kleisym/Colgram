@@ -130,11 +130,42 @@ public final class ColgramBrowserRoutes {
     private static final class ProxyGateState {
         boolean ready;
         boolean failed;
+        boolean countedProxyOverride;
         final java.util.List<Runnable> pending = new java.util.ArrayList<>();
     }
 
     private static final Object PROXY_GATE_LOCK = new Object();
     private static final java.util.WeakHashMap<WebView, ProxyGateState> PROXY_GATES = new java.util.WeakHashMap<>();
+    private static int activeProxiedWebViews;
+
+    private static int countTrackedProxiedWebViewsLocked() {
+        int count = 0;
+        for (ProxyGateState state : PROXY_GATES.values()) {
+            if (state != null && state.countedProxyOverride) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private static void setWebViewProxyCounted(WebView webView, boolean active) {
+        if (webView == null) return;
+        synchronized (PROXY_GATE_LOCK) {
+            ProxyGateState state = PROXY_GATES.get(webView);
+            if (state == null) {
+                if (!active) return;
+                state = new ProxyGateState();
+                PROXY_GATES.put(webView, state);
+            }
+            if (active && !state.countedProxyOverride) {
+                state.countedProxyOverride = true;
+                activeProxiedWebViews++;
+            } else if (!active && state.countedProxyOverride) {
+                state.countedProxyOverride = false;
+                activeProxiedWebViews = Math.max(0, activeProxiedWebViews - 1);
+            }
+        }
+    }
 
     private static ProxyGateState gateFor(WebView webView) {
         synchronized (PROXY_GATE_LOCK) {
@@ -225,10 +256,35 @@ public final class ColgramBrowserRoutes {
         boolean needsAsyncBind = (selected == Mode.LOCAL_DPI && !ColgramDpiBypass.isBound())
                 || selected == Mode.SOCKS5;
         if (needsAsyncBind) {
-            ROUTE_BIND_EXECUTOR.execute(() -> {
-                Decision decision = evaluate(true);
-                webView.post(() -> applyWebViewProxyOverride(webView, decision, strictOrAnon, needsProxyRule));
-            });
+            try {
+                ROUTE_BIND_EXECUTOR.execute(() -> {
+                    Decision decision;
+                    try {
+                        decision = evaluate(true);
+                    } catch (Throwable t) {
+                        setWebViewProxyCounted(webView, false);
+                        notifyProxyOverrideIssue(webView,
+                                "Ошибка прокси WebView",
+                                t.getClass().getSimpleName(),
+                                true);
+                        completeProxyGate(webView, false);
+                        return;
+                    }
+                    try {
+                        boolean posted = webView.post(() -> applyWebViewProxyOverride(webView, decision, strictOrAnon, needsProxyRule));
+                        if (!posted) {
+                            setWebViewProxyCounted(webView, false);
+                            completeProxyGate(webView, false);
+                        }
+                    } catch (Throwable t) {
+                        setWebViewProxyCounted(webView, false);
+                        completeProxyGate(webView, false);
+                    }
+                });
+            } catch (Throwable t) {
+                setWebViewProxyCounted(webView, false);
+                completeProxyGate(webView, false);
+            }
         } else {
             Decision decision = evaluate(false);
             applyWebViewProxyOverride(webView, decision, strictOrAnon, needsProxyRule);
@@ -260,6 +316,7 @@ public final class ColgramBrowserRoutes {
         boolean asyncCallbackScheduled = false;
         try {
             if (viaSystemTunnel) {
+                setWebViewProxyCounted(webView, false);
                 // Active WARP or subscription VPN carries WebView traffic via system TUN; clear any stale proxy override.
                 if (WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
                     ProxyController.getInstance().clearProxyOverride(Runnable::run,
@@ -276,10 +333,12 @@ public final class ColgramBrowserRoutes {
                             .addBypassRule("127.0.0.1")
                             .addBypassRule("localhost")
                             .build();
+                    setWebViewProxyCounted(webView, true);
                     ProxyController.getInstance().setProxyOverride(config, Runnable::run,
                             () -> completeProxyGate(webView, true));
                     asyncCallbackScheduled = true;
                 } else if (mustFailClosed) {
+                    setWebViewProxyCounted(webView, false);
                     notifyProxyOverrideIssue(webView,
                             "Встроенный браузер заблокирован",
                             !TextUtils.isEmpty(decision.hint)
@@ -290,11 +349,13 @@ public final class ColgramBrowserRoutes {
                             () -> completeProxyGate(webView, false));
                     asyncCallbackScheduled = true;
                 } else {
+                    setWebViewProxyCounted(webView, false);
                     ProxyController.getInstance().clearProxyOverride(Runnable::run,
                             () -> completeProxyGate(webView, true));
                     asyncCallbackScheduled = true;
                 }
             } else {
+                setWebViewProxyCounted(webView, false);
                 boolean failClosed = mustFailClosed || (needsProxyRule && strictOrAnon);
                 notifyProxyOverrideIssue(webView,
                         failClosed ? "Встроенный браузер заблокирован" : "Браузер открыт напрямую",
@@ -308,6 +369,7 @@ public final class ColgramBrowserRoutes {
                 }
             }
         } catch (Throwable t) {
+            setWebViewProxyCounted(webView, false);
             if (mustFailClosed || (needsProxyRule && strictOrAnon)) {
                 notifyProxyOverrideIssue(webView,
                         "Ошибка прокси WebView",
@@ -413,8 +475,33 @@ public final class ColgramBrowserRoutes {
         return headerValue;
     }
 
-    /** Clears process-wide WebView proxy override safely when a proxied browser view closes. */
+    /** Clears process-wide WebView proxy override safely once the last active proxied WebView closes. */
     public static void clearWebViewProxy() {
+        clearWebViewProxy(null);
+    }
+
+    /** Clears process-wide WebView proxy override safely when {@code webView} closes and refcount reaches 0. */
+    public static void clearWebViewProxy(WebView webView) {
+        boolean shouldClear;
+        synchronized (PROXY_GATE_LOCK) {
+            if (webView != null) {
+                ProxyGateState removed = PROXY_GATES.remove(webView);
+                if (removed != null && removed.countedProxyOverride) {
+                    activeProxiedWebViews = Math.max(0, activeProxiedWebViews - 1);
+                }
+                int tracked = countTrackedProxiedWebViewsLocked();
+                activeProxiedWebViews = Math.min(activeProxiedWebViews, tracked);
+                shouldClear = (activeProxiedWebViews == 0);
+            } else {
+                if (activeProxiedWebViews > 0) {
+                    activeProxiedWebViews--;
+                }
+                int tracked = countTrackedProxiedWebViewsLocked();
+                activeProxiedWebViews = Math.min(activeProxiedWebViews, tracked);
+                shouldClear = (activeProxiedWebViews == 0);
+            }
+        }
+        if (!shouldClear) return;
         try {
             if (WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
                 ProxyController.getInstance().clearProxyOverride(Runnable::run, () -> {

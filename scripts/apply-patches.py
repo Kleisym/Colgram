@@ -8919,18 +8919,57 @@ def inject_reliability_and_backup_patches(repo_path):
         def _patch_user_cfg_backup(content):
             eol = "\r\n" if "\r\n" in content else "\n"
             norm = content.replace("\r\n", "\n")
-            new_block = (
+            if "// colgram-cg53-backup-outside-sync" in norm:
+                return CONVERGED
+            decl_old = (
+                "            if (!configLoaded) {\n"
+                "                return;\n"
+                "            }\n"
+                "            synchronized (sync) {"
+            )
+            decl_new = (
+                "            if (!configLoaded) {\n"
+                "                return;\n"
+                "            }\n"
+                "            android.content.Context colgramBackupCtx = null;\n"
+                "            synchronized (sync) {"
+            )
+            body_new = (
+                "                    editor.apply();\n"
+                "                    if (withFile && currentUser != null && ApplicationLoader.applicationContext != null) {\n"
+                "                        colgramBackupCtx = ApplicationLoader.applicationContext;\n"
+                "                    }\n"
+                "                } catch (Exception e) {"
+            )
+            tail_old = (
+                "                    FileLog.e(e);\n"
+                "                }\n"
+                "            }\n"
+                "        });"
+            )
+            tail_new = (
+                "                    FileLog.e(e);\n"
+                "                }\n"
+                "            }\n"
+                "            // colgram-cg53-backup-outside-sync\n"
+                "            if (colgramBackupCtx != null) {\n"
+                "                try {\n"
+                "                    org.colgram.core.ColgramPersistentBackup.scheduleAutoBackup(colgramBackupCtx);\n"
+                "                } catch (Throwable ignored) {}\n"
+                "            }\n"
+                "        });"
+            )
+            if decl_old not in norm or tail_old not in norm:
+                return content
+            body_matched = False
+            for old_block in (
                 "                    editor.apply();\n"
                 "                    if (withFile && currentUser != null && ApplicationLoader.applicationContext != null) {\n"
                 "                        try {\n"
                 "                            org.colgram.core.ColgramPersistentBackup.scheduleAutoBackup(ApplicationLoader.applicationContext);\n"
                 "                        } catch (Throwable ignored) {}\n"
                 "                    }\n"
-                "                } catch (Exception e) {"
-            )
-            if new_block in norm:
-                return CONVERGED
-            for old_block in (
+                "                } catch (Exception e) {",
                 "                    editor.apply();\n"
                 "                    if (currentUser != null && ApplicationLoader.applicationContext != null) {\n"
                 "                        try {\n"
@@ -8942,13 +8981,19 @@ def inject_reliability_and_backup_patches(repo_path):
                 "                } catch (Exception e) {",
             ):
                 if old_block in norm:
-                    return norm.replace(old_block, new_block, 1).replace("\n", eol)
-            return content
+                    norm = norm.replace(old_block, body_new, 1)
+                    body_matched = True
+                    break
+            if not body_matched:
+                return content
+            norm = norm.replace(decl_old, decl_new, 1)
+            norm = norm.replace(tail_old, tail_new, 1)
+            return norm.replace("\n", eol)
 
         patch_file(
             user_cfg,
             _patch_user_cfg_backup,
-            "if (withFile && currentUser != null && ApplicationLoader.applicationContext != null)",
+            "// colgram-cg53-backup-outside-sync",
             "UserConfig.saveConfig persistent auto-backup trigger",
         )
 
@@ -23207,6 +23252,14 @@ def main():
     inject_bypass_bg_patches(target_repo, patch_file, _patch_file_eol)
     from attach_del_perf_patches import apply as inject_attach_del_perf_patches
     inject_attach_del_perf_patches(target_repo, patch_file, _patch_file_eol)
+    _cg53_uc_backup_miss = "UserConfig.java gate scheduleAutoBackup on withFile"
+    if _cg53_uc_backup_miss in PATCH_MISSES:
+        _uc_file = os.path.join(target_repo, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "UserConfig.java")
+        if os.path.exists(_uc_file):
+            with open(_uc_file, "r", encoding="utf-8", errors="ignore") as _f:
+                if "// colgram-cg53-backup-outside-sync" in _f.read():
+                    PATCH_MISSES[:] = [m for m in PATCH_MISSES if m != _cg53_uc_backup_miss]
+                    print(f" [=] Already patched (CG53 backup outside UserConfig.sync): {_cg53_uc_backup_miss}")
     _cg47_mc_purge_miss = "MessagesController.java skip UI-thread SQLite purge when alreadyDeletedPurge has only mid<=0"
     if _cg47_mc_purge_miss in PATCH_MISSES:
         _mc_file = os.path.join(target_repo, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "MessagesController.java")

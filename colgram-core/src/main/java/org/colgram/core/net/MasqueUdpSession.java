@@ -85,6 +85,14 @@ public final class MasqueUdpSession {
             0x20, 0x01, 0x06, 0x7C, 0x04, (byte) 0xE8, (byte) 0xF0, 0x04,
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x09
     };
+    private static final byte[] TG_V6_WSS_DC1_DC3 = {
+            0x20, 0x01, 0x0B, 0x28, (byte) 0xF2, 0x3D, (byte) 0x80, 0x05,
+            0x00, 0x07, 0x00, 0x00, 0x01, 0x09, 0x03, 0x37
+    };
+    private static final byte[] TG_V6_WSS_DC5 = {
+            0x20, 0x01, 0x0B, 0x28, (byte) 0xF2, 0x3F, 0x00, 0x09,
+            0x00, 0x00, 0x00, 0x00, 0x08, 0x52, 0x04, 0x37
+    };
     private static final byte[] TG_V6_DC5_MAIN = {
             0x20, 0x01, 0x0B, 0x28, (byte) 0xF2, 0x3F, (byte) 0xF0, 0x05,
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0A
@@ -345,8 +353,8 @@ public final class MasqueUdpSession {
         int b = ipv4[1] & 0xFF;
         int c = ipv4[2] & 0xFF;
         int d = ipv4[3] & 0xFF;
-        // Must check Telegram Web/Bot API IPv4 endpoints BEFORE signedDcIdFor() so they map to ::9.
-        if (a == 149 && b == 154 && ((c == 167 && d == 99) || (c == 166 && d == 110))) {
+        // Must check Telegram Web/Bot API IPv4 endpoints (incl. shared DC2/DC4 /apiws .220) BEFORE signedDcIdFor().
+        if (a == 149 && b == 154 && ((c == 167 && (d == 99 || d == 220)) || (c == 166 && d == 110))) {
             return Arrays.copyOf(TG_V6_DC4_API, 16);
         }
         String ipStr = a + "." + b + "." + c + "." + d;
@@ -375,32 +383,14 @@ public final class MasqueUdpSession {
         if (host == null || host.isEmpty()) return null;
         String clean = stripBrackets(host.trim()).toLowerCase(Locale.US);
         if (clean.indexOf(':') < 0) return null;
-        int dc = 0;
-        if (clean.startsWith("2001:b28:f23d:f001:")) {
-            dc = 1;
-        } else if (clean.startsWith("2001:67c:4e8:f002:") || clean.startsWith("2001:b28:f23d:f002:")) {
-            dc = 2;
-        } else if (clean.startsWith("2001:b28:f23d:f003:")) {
-            dc = 3;
-        } else if (clean.startsWith("2001:67c:4e8:f004:") || clean.startsWith("2001:b28:f23d:f004:")) {
-            dc = 4;
-        } else if (clean.startsWith("2001:b28:f23f:f005:") || clean.startsWith("2001:b28:f23d:f005:")) {
-            dc = 5;
-        } else {
-            try {
-                byte[] raw = InetAddress.getByName(clean).getAddress();
-                if (raw != null && raw.length == 16) {
-                    return mapIpv6TelegramDcToIpv4(raw);
-                }
-            } catch (Throwable ignored) {}
-            return null;
+        byte[] raw = MasqueIdentityStore.parseIpv6Bytes(clean);
+        if (raw != null && raw.length == 16) {
+            return mapIpv6TelegramDcToIpv4(raw);
         }
-        boolean media = clean.endsWith(":b") || clean.endsWith(":e")
-                || clean.endsWith(":000b") || clean.endsWith(":000e");
-        return dcIpv4(dc, media);
+        return null;
     }
 
-    /** Maps a 16-byte raw IPv6 address to canonical Telegram IPv4 DC1-5 if it matches TG prefixes. */
+    /** Maps a 16-byte raw IPv6 address to canonical Telegram IPv4 DC1-5 (or DC4 /apiws for ::9). */
     public static byte[] mapIpv6TelegramDcToIpv4(byte[] ipv6) {
         if (ipv6 == null || ipv6.length != 16) return null;
         if ((ipv6[0] & 0xFF) != 0x20 || (ipv6[1] & 0xFF) != 0x01) return null;
@@ -423,8 +413,13 @@ public final class MasqueUdpSession {
             if (group3 == 0xF005) dc = 5;
         }
         if (dc == 0) return null;
+        boolean zeroMid = ((ipv6[8] | ipv6[9] | ipv6[10] | ipv6[11]
+                | ipv6[12] | ipv6[13] | ipv6[14]) == 0);
         int tail = ipv6[15] & 0xFF;
-        boolean media = (ipv6[14] == 0) && (tail == 0x0B || tail == 0x0E);
+        if (zeroMid && dc == 4 && tail == 0x09) {
+            return new byte[]{(byte) 149, (byte) 154, (byte) 167, (byte) 220};
+        }
+        boolean media = zeroMid && (tail == 0x0B || tail == 0x0E);
         return dcIpv4(dc, media);
     }
 
@@ -649,26 +644,47 @@ public final class MasqueUdpSession {
 
     private static Map<String, byte[]> buildStaticTgDomainsV6() {
         Map<String, byte[]> m = new HashMap<>();
-        String[] hosts = {
+        String[] apiHosts = {
                 "api.telegram.org",
                 "telegram.org",
                 "t.me",
                 "core.telegram.org",
-                "web.telegram.org",
-                "pluto.web.telegram.org", "kws1.web.telegram.org", "zws1.web.telegram.org",
-                "pluto-1.web.telegram.org", "kws1-1.web.telegram.org",
-                "venus.web.telegram.org", "kws2.web.telegram.org", "zws2.web.telegram.org",
-                "venus-1.web.telegram.org", "kws2-1.web.telegram.org",
-                "aurora.web.telegram.org", "kws3.web.telegram.org", "zws3.web.telegram.org",
-                "aurora-1.web.telegram.org", "kws3-1.web.telegram.org",
-                "vesta.web.telegram.org", "kws4.web.telegram.org", "zws4.web.telegram.org",
-                "vesta-1.web.telegram.org", "kws4-1.web.telegram.org",
-                "flora.web.telegram.org", "kws5.web.telegram.org", "zws5.web.telegram.org",
-                "flora-1.web.telegram.org", "kws5-1.web.telegram.org"
+                "web.telegram.org"
         };
-        for (String h : hosts) {
+        for (String h : apiHosts) {
             m.put(h, TG_V6_DC4_API);
         }
+
+        // Verified WSS/HTTPS IPv6 edges matching ColgramTelegramWsBridge (never raw MTProto ::a/::b).
+        m.put("pluto.web.telegram.org", TG_V6_WSS_DC1_DC3);
+        m.put("kws1.web.telegram.org", TG_V6_WSS_DC1_DC3);
+        m.put("zws1.web.telegram.org", TG_V6_WSS_DC1_DC3);
+        m.put("pluto-1.web.telegram.org", TG_V6_WSS_DC1_DC3);
+        m.put("kws1-1.web.telegram.org", TG_V6_WSS_DC1_DC3);
+
+        m.put("venus.web.telegram.org", TG_V6_DC4_API);
+        m.put("kws2.web.telegram.org", TG_V6_DC4_API);
+        m.put("zws2.web.telegram.org", TG_V6_DC4_API);
+        m.put("venus-1.web.telegram.org", TG_V6_DC4_API);
+        m.put("kws2-1.web.telegram.org", TG_V6_DC4_API);
+
+        m.put("aurora.web.telegram.org", TG_V6_WSS_DC1_DC3);
+        m.put("kws3.web.telegram.org", TG_V6_WSS_DC1_DC3);
+        m.put("zws3.web.telegram.org", TG_V6_WSS_DC1_DC3);
+        m.put("aurora-1.web.telegram.org", TG_V6_WSS_DC1_DC3);
+        m.put("kws3-1.web.telegram.org", TG_V6_WSS_DC1_DC3);
+
+        m.put("vesta.web.telegram.org", TG_V6_DC4_API);
+        m.put("kws4.web.telegram.org", TG_V6_DC4_API);
+        m.put("zws4.web.telegram.org", TG_V6_DC4_API);
+        m.put("vesta-1.web.telegram.org", TG_V6_DC4_API);
+        m.put("kws4-1.web.telegram.org", TG_V6_DC4_API);
+
+        m.put("flora.web.telegram.org", TG_V6_WSS_DC5);
+        m.put("kws5.web.telegram.org", TG_V6_WSS_DC5);
+        m.put("zws5.web.telegram.org", TG_V6_WSS_DC5);
+        m.put("flora-1.web.telegram.org", TG_V6_WSS_DC5);
+        m.put("kws5-1.web.telegram.org", TG_V6_WSS_DC5);
         return Collections.unmodifiableMap(m);
     }
 

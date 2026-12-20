@@ -252,7 +252,10 @@ public final class ColgramStorageCapEnforcer {
             if (cap > 0L) {
                 long now = System.currentTimeMillis();
                 boolean stale = lastFullDiskScanAtMs <= 0L || (now - lastFullDiskScanAtMs) >= STALE_SCAN_REFRESH_MS;
-                if (updated < 0L || updated >= (long) (cap * 0.85d) || stale) {
+                boolean hardOver = updated >= cap;
+                if (hardOver
+                        || ((updated < 0L || updated >= (long) (cap * 0.85d) || stale)
+                                && !isThermalSevere(context))) {
                     enforceIfNeededAsync(context, false);
                 }
             }
@@ -386,7 +389,11 @@ public final class ColgramStorageCapEnforcer {
         long nowMs = System.currentTimeMillis();
         long tracked = trackedCacheBytes.get();
 
+        boolean thermalThrottled = isThermalSevere(appCtx);
         if (!force && (!capEnabled || capBytes <= 0L)) {
+            if (thermalThrottled) {
+                return false;
+            }
             boolean due = lastEnforceAtMs == 0L
                     || (dirtySinceLastScan.get() && (nowMs - lastEnforceAtMs) >= MIN_ENFORCE_COOLDOWN_MS);
             if (!due) {
@@ -394,6 +401,9 @@ public final class ColgramStorageCapEnforcer {
             }
         } else if (!force && capEnabled && capBytes > 0L) {
             boolean hardOver = tracked >= capBytes;
+            if (thermalThrottled && !hardOver && tracked >= 0L) {
+                return false;
+            }
             long minWait = hardOver ? OVERCAP_DEBOUNCE_MS : MIN_ENFORCE_COOLDOWN_MS;
             if (lastEnforceAtMs > 0L && nowMs > lastEnforceAtMs && (nowMs - lastEnforceAtMs) < minWait) {
                 return false;
@@ -417,7 +427,6 @@ public final class ColgramStorageCapEnforcer {
             File shadowDir = ColgramStorageSandbox.getShadowPreviewsDir(appCtx);
             Set<String> activePaths = ColgramStorageOptimizer.getActiveTelegramFilePaths();
             boolean charging = isDeviceCharging(appCtx);
-            boolean thermalThrottled = isThermalSevere(appCtx);
             ColgramStorageOptimizer.ImageTranscoder transcoder =
                     ColgramUnlimitedMemory.createWebpTranscoder(78, 1920);
             long effectiveGrace = youngGraceMs >= 0L ? youngGraceMs : YOUNG_FILE_GRACE_MS;
@@ -431,10 +440,12 @@ public final class ColgramStorageCapEnforcer {
             if (capEnabled && capBytes > 0L && rep.bytesAfter > capBytes && rep.skippedYoungBytes > 0L) {
                 schedulePostGraceRecheckIfNeeded(appCtx);
             }
-            try {
-                ColgramDatabase db = ColgramDatabase.getInstance(appCtx);
-                if (db != null) db.compactOwnDatabase();
-            } catch (Throwable ignored) {}
+            if (charging && !thermalThrottled && !ColgramPowerGuard.isScreenInteractive(appCtx)) {
+                try {
+                    ColgramDatabase db = ColgramDatabase.getInstance(appCtx);
+                    if (db != null) db.compactOwnDatabase();
+                } catch (Throwable ignored) {}
+            }
             return rep.triggered || rep.phaseAReclaimedBytes > 0L
                     || rep.phaseBCompressedSavedBytes > 0L || rep.mediaHistoryPrunedBytes > 0L;
         } finally {
@@ -1216,7 +1227,11 @@ public final class ColgramStorageCapEnforcer {
         File gzSlot1 = new File(filesDir, "messages_log.1.jsonl.gz");
         File gzTmp = new File(filesDir, "messages_log.1.jsonl.gz.cgtmp");
         try (FileInputStream in = new FileInputStream(logFile);
-             GZIPOutputStream gzos = new GZIPOutputStream(new FileOutputStream(gzTmp))) {
+             GZIPOutputStream gzos = new GZIPOutputStream(new FileOutputStream(gzTmp)) {
+                 {
+                     def.setLevel(Deflater.BEST_SPEED);
+                 }
+             }) {
             byte[] buf = new byte[16 * 1024];
             int n;
             while ((n = in.read(buf)) > 0) {
@@ -1507,7 +1522,7 @@ public final class ColgramStorageCapEnforcer {
         try (FileInputStream in = new FileInputStream(file);
              GZIPOutputStream gzos = new GZIPOutputStream(new FileOutputStream(tmpGz)) {
                  {
-                     def.setLevel(Deflater.BEST_COMPRESSION);
+                     def.setLevel(Deflater.BEST_SPEED);
                  }
              }) {
             byte[] buf = new byte[16 * 1024];
