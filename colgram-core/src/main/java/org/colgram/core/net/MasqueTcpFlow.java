@@ -6,6 +6,7 @@ import java.io.OutputStream;
 import java.security.SecureRandom;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Iterator;
 import java.util.List;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -29,7 +30,9 @@ import java.util.concurrent.atomic.AtomicInteger;
 public final class MasqueTcpFlow {
 
     public static final int ADVERTISED_MSS = 1_240;
+    public static final int ADVERTISED_MSS_V6 = 1_220;
     public static final int MAX_TX_SEG = 1_228;
+    public static final int MAX_TX_SEG_V6 = 1_208;
     public static final int WINDOW_SCALE_SHIFT = 7;
     public static final int RX_BUF_INITIAL = 65_536;
     public static final int RX_BUF_MAX = 524_288;
@@ -52,6 +55,7 @@ public final class MasqueTcpFlow {
     private static final int MAX_OOO_SEGMENTS = 256;
     private static final int MAX_OOO_BYTES = RX_BUF_MAX;
     private static final int IP_HDR_LEN = 20;
+    private static final int IPV6_HDR_LEN = 40;
     private static final int TCP_HDR_LEN = 20;
     private static final int FLAG_FIN = 0x01;
     private static final int FLAG_SYN = 0x02;
@@ -71,12 +75,70 @@ public final class MasqueTcpFlow {
         void onBytesRx(long count);
     }
 
+    /** Immutable dual-stack (4B IPv4 or 16B IPv6) TCP flow lookup key with exact byte equality. */
+    public static final class FlowKey {
+        private final byte[] ip;
+        private final int remotePort;
+        private final int localPort;
+        private final int hash;
+
+        public FlowKey(byte[] ip, int remotePort, int localPort) {
+            this(ip, 0, ip != null ? ip.length : 0, remotePort, localPort);
+        }
+
+        public FlowKey(byte[] ip, int ipOff, int ipLen, int remotePort, int localPort) {
+            if (ip == null || (ipLen != 4 && ipLen != 16) || ipOff < 0 || ipOff + ipLen > ip.length) {
+                throw new IllegalArgumentException("FlowKey requires 4B IPv4 or 16B IPv6 address");
+            }
+            this.ip = Arrays.copyOfRange(ip, ipOff, ipOff + ipLen);
+            this.remotePort = remotePort & 0xFFFF;
+            this.localPort = localPort & 0xFFFF;
+            int h = Arrays.hashCode(this.ip);
+            h = 31 * h + this.remotePort;
+            h = 31 * h + this.localPort;
+            this.hash = h;
+        }
+
+        public boolean isIpv6() {
+            return ip.length == 16;
+        }
+
+        public int getRemotePort() {
+            return remotePort;
+        }
+
+        public int getLocalPort() {
+            return localPort;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) return true;
+            if (!(o instanceof FlowKey)) return false;
+            FlowKey other = (FlowKey) o;
+            return this.hash == other.hash
+                    && this.remotePort == other.remotePort
+                    && this.localPort == other.localPort
+                    && Arrays.equals(this.ip, other.ip);
+        }
+
+        @Override
+        public int hashCode() {
+            return hash;
+        }
+    }
+
     private final MasqueH2Carrier carrier;
+    private final boolean ipv6;
+    private final int ipHdrLen;
+    private final int advertisedMss;
+    private final int maxTxSeg;
     private final byte[] srcIp;
     private final byte[] dstIp;
     private final int srcPort;
     private final int dstPort;
     private final boolean bulk;
+    private final FlowKey flowKeyObj;
     private final long flowKey;
     private final FlowListener listener;
 
@@ -97,7 +159,7 @@ public final class MasqueTcpFlow {
     private long sndNxt;
     private long sndUna;
     private long rcvNxt;
-    private int effectiveMaxSeg = MAX_TX_SEG;
+    private int effectiveMaxSeg;
     private int peerTsVal;
     private boolean hasPeerTs;
     private boolean peerHasWndScale;
@@ -138,12 +200,30 @@ public final class MasqueTcpFlow {
                          boolean bulk,
                          FlowListener listener) {
         this.carrier = carrier;
-        this.srcIp = NetPacketCodec.copyIpv4(srcIp);
-        this.dstIp = NetPacketCodec.copyIpv4(dstIp);
+        this.ipv6 = (srcIp != null && dstIp != null && srcIp.length == 16 && dstIp.length == 16);
+        if (this.ipv6) {
+            this.srcIp = Arrays.copyOf(srcIp, 16);
+            this.dstIp = Arrays.copyOf(dstIp, 16);
+            this.ipHdrLen = IPV6_HDR_LEN;
+            this.advertisedMss = ADVERTISED_MSS_V6;
+            this.maxTxSeg = MAX_TX_SEG_V6;
+        } else {
+            this.srcIp = NetPacketCodec.copyIpv4(srcIp);
+            this.dstIp = NetPacketCodec.copyIpv4(dstIp);
+            this.ipHdrLen = IP_HDR_LEN;
+            this.advertisedMss = ADVERTISED_MSS;
+            this.maxTxSeg = MAX_TX_SEG;
+        }
+        this.effectiveMaxSeg = this.maxTxSeg;
         this.srcPort = srcPort & 0xFFFF;
         this.dstPort = dstPort & 0xFFFF;
         this.bulk = bulk;
-        this.flowKey = NetPacketCodec.flowKey(this.dstIp, 0, this.dstPort, this.srcPort);
+        this.flowKeyObj = new FlowKey(this.dstIp, 0, this.dstIp.length, this.dstPort, this.srcPort);
+        this.flowKey = this.ipv6
+                ? (((long) this.flowKeyObj.hashCode() << 32)
+                        | ((long) (this.dstPort & 0xFFFF) << 16)
+                        | (this.srcPort & 0xFFFFL))
+                : NetPacketCodec.flowKey(this.dstIp, 0, this.dstPort, this.srcPort);
         this.listener = listener;
         long now = NetPacketCodec.nowMs();
         this.createdAtMs = now;
@@ -164,6 +244,14 @@ public final class MasqueTcpFlow {
 
     public long getFlowKey() {
         return flowKey;
+    }
+
+    public FlowKey getFlowKeyObj() {
+        return flowKeyObj;
+    }
+
+    public boolean isIpv6() {
+        return ipv6;
     }
 
     public MasqueH2Carrier getCarrier() {
@@ -243,8 +331,28 @@ public final class MasqueTcpFlow {
         if (pkt == null || len < IP_HDR_LEN + TCP_HDR_LEN || off < 0 || off + len > pkt.length) {
             return false;
         }
-        int ihl = (pkt[off] & 0x0F) * 4;
-        if (ihl < IP_HDR_LEN || len < ihl + TCP_HDR_LEN) {
+        int ver = (pkt[off] >>> 4) & 0x0F;
+        int ihl;
+        int effectiveIpLen;
+        if (ver == 4) {
+            if (ipv6) return false;
+            ihl = (pkt[off] & 0x0F) * 4;
+            if (ihl < IP_HDR_LEN || len < ihl + TCP_HDR_LEN) {
+                return false;
+            }
+            int totalIpLen = ((pkt[off + 2] & 0xFF) << 8) | (pkt[off + 3] & 0xFF);
+            effectiveIpLen = Math.min(len, Math.max(ihl + TCP_HDR_LEN, totalIpLen));
+        } else if (ver == 6) {
+            if (!ipv6 || len < IPV6_HDR_LEN + TCP_HDR_LEN) {
+                return false;
+            }
+            if ((pkt[off + 6] & 0xFF) != 6) {
+                return false;
+            }
+            ihl = IPV6_HDR_LEN;
+            int ipPayloadLen = ((pkt[off + 4] & 0xFF) << 8) | (pkt[off + 5] & 0xFF);
+            effectiveIpLen = Math.min(len, IPV6_HDR_LEN + ipPayloadLen);
+        } else {
             return false;
         }
         int tcpOff = off + ihl;
@@ -257,8 +365,10 @@ public final class MasqueTcpFlow {
             return false;
         }
         int rawWnd = ((pkt[tcpOff + 14] & 0xFF) << 8) | (pkt[tcpOff + 15] & 0xFF);
-        int totalIpLen = ((pkt[off + 2] & 0xFF) << 8) | (pkt[off + 3] & 0xFF);
-        int effectiveIpLen = Math.min(len, Math.max(ihl + doff, totalIpLen));
+        if (ver == 4) {
+            int totalIpLen = ((pkt[off + 2] & 0xFF) << 8) | (pkt[off + 3] & 0xFF);
+            effectiveIpLen = Math.min(len, Math.max(ihl + doff, totalIpLen));
+        }
         int payloadOff = tcpOff + doff;
         int payloadLen = Math.max(0, effectiveIpLen - (ihl + doff));
 
@@ -1014,7 +1124,7 @@ public final class MasqueTcpFlow {
             } else if (isSyn && kind == 2 && optLen >= 4) {
                 int peerMss = ((buf[i + 2] & 0xFF) << 8) | (buf[i + 3] & 0xFF);
                 if (peerMss >= 536) {
-                    effectiveMaxSeg = Math.min(MAX_TX_SEG, Math.max(500, peerMss - 12));
+                    effectiveMaxSeg = Math.min(maxTxSeg, Math.max(500, peerMss - 12));
                 }
             }
             i += optLen;
@@ -1026,25 +1136,38 @@ public final class MasqueTcpFlow {
         int tsNow = (int) Math.max(1L, nowMs);
         int optLen = synPkt ? 20 : (hasPeerTs ? 12 : 0);
         int tcpLen = TCP_HDR_LEN + optLen + payLen;
-        int ipTotal = IP_HDR_LEN + tcpLen;
+        int ipTotal = ipHdrLen + tcpLen;
         byte[] pkt = new byte[ipTotal];
 
-        int ipId = NEXT_IP_ID.getAndIncrement() & 0xFFFF;
-        pkt[0] = 0x45;
-        pkt[2] = (byte) (ipTotal >>> 8);
-        pkt[3] = (byte) ipTotal;
-        pkt[4] = (byte) (ipId >>> 8);
-        pkt[5] = (byte) ipId;
-        pkt[6] = 0x40;
-        pkt[8] = 63;
-        pkt[9] = 6;
-        System.arraycopy(srcIp, 0, pkt, 12, 4);
-        System.arraycopy(dstIp, 0, pkt, 16, 4);
-        int ipSum = NetPacketCodec.ipChecksum(pkt, 0, IP_HDR_LEN);
-        pkt[10] = (byte) (ipSum >>> 8);
-        pkt[11] = (byte) ipSum;
+        if (ipv6) {
+            pkt[0] = 0x60;
+            pkt[1] = 0x00;
+            pkt[2] = 0x00;
+            pkt[3] = 0x00;
+            pkt[4] = (byte) (tcpLen >>> 8);
+            pkt[5] = (byte) tcpLen;
+            pkt[6] = 6;
+            pkt[7] = 63;
+            System.arraycopy(srcIp, 0, pkt, 8, 16);
+            System.arraycopy(dstIp, 0, pkt, 24, 16);
+        } else {
+            int ipId = NEXT_IP_ID.getAndIncrement() & 0xFFFF;
+            pkt[0] = 0x45;
+            pkt[2] = (byte) (ipTotal >>> 8);
+            pkt[3] = (byte) ipTotal;
+            pkt[4] = (byte) (ipId >>> 8);
+            pkt[5] = (byte) ipId;
+            pkt[6] = 0x40;
+            pkt[8] = 63;
+            pkt[9] = 6;
+            System.arraycopy(srcIp, 0, pkt, 12, 4);
+            System.arraycopy(dstIp, 0, pkt, 16, 4);
+            int ipSum = NetPacketCodec.ipChecksum(pkt, 0, IP_HDR_LEN);
+            pkt[10] = (byte) (ipSum >>> 8);
+            pkt[11] = (byte) ipSum;
+        }
 
-        int t = IP_HDR_LEN;
+        int t = ipHdrLen;
         pkt[t] = (byte) (srcPort >>> 8);
         pkt[t + 1] = (byte) srcPort;
         pkt[t + 2] = (byte) (dstPort >>> 8);
@@ -1071,8 +1194,8 @@ public final class MasqueTcpFlow {
             int o = t + TCP_HDR_LEN;
             pkt[o] = 0x02;
             pkt[o + 1] = 0x04;
-            pkt[o + 2] = (byte) (ADVERTISED_MSS >>> 8);
-            pkt[o + 3] = (byte) ADVERTISED_MSS;
+            pkt[o + 2] = (byte) (advertisedMss >>> 8);
+            pkt[o + 3] = (byte) advertisedMss;
             pkt[o + 4] = 0x01;
             pkt[o + 5] = 0x03;
             pkt[o + 6] = 0x03;
@@ -1392,6 +1515,50 @@ public final class MasqueTcpFlow {
                     + (ip[off + 2] & 0xFF) + "." + (ip[off + 3] & 0xFF);
         }
 
+        static String formatIpv6(byte[] ip, int off) {
+            int[] g = new int[8];
+            for (int i = 0; i < 8; i++) {
+                g[i] = ((ip[off + i * 2] & 0xFF) << 8) | (ip[off + i * 2 + 1] & 0xFF);
+            }
+            int bestStart = -1;
+            int bestLen = 0;
+            for (int i = 0; i < 8; ) {
+                if (g[i] != 0) {
+                    i++;
+                    continue;
+                }
+                int j = i;
+                while (j < 8 && g[j] == 0) j++;
+                int run = j - i;
+                if (run >= 2 && run > bestLen) {
+                    bestStart = i;
+                    bestLen = run;
+                }
+                i = j;
+            }
+            StringBuilder sb = new StringBuilder(39);
+            for (int i = 0; i < 8; ) {
+                if (i == bestStart) {
+                    sb.append("::");
+                    i += bestLen;
+                    continue;
+                }
+                if (i > 0 && (bestStart < 0 || i != bestStart + bestLen)) {
+                    sb.append(':');
+                }
+                sb.append(Integer.toHexString(g[i]));
+                i++;
+            }
+            return sb.toString();
+        }
+
+        static String formatIp(byte[] ip, int off, int len) {
+            if (ip == null || off < 0 || off + len > ip.length) return "";
+            if (len == 4) return formatIpv4(ip, off);
+            if (len == 16) return formatIpv6(ip, off);
+            return "";
+        }
+
         static long flowKey(byte[] ip, int ipOff, int remotePort, int localPort) {
             long ipBits = ((long) (ip[ipOff] & 0xFF) << 24)
                     | ((long) (ip[ipOff + 1] & 0xFF) << 16)
@@ -1431,11 +1598,14 @@ public final class MasqueTcpFlow {
         static int transportChecksum(byte[] srcIp, byte[] dstIp, int proto,
                                      byte[] buf, int off, int len) {
             long sum = 0L;
-            sum += ((srcIp[0] & 0xFF) << 8) | (srcIp[1] & 0xFF);
-            sum += ((srcIp[2] & 0xFF) << 8) | (srcIp[3] & 0xFF);
-            sum += ((dstIp[0] & 0xFF) << 8) | (dstIp[1] & 0xFF);
-            sum += ((dstIp[2] & 0xFF) << 8) | (dstIp[3] & 0xFF);
+            for (int i = 0; i + 1 < srcIp.length; i += 2) {
+                sum += ((srcIp[i] & 0xFF) << 8) | (srcIp[i + 1] & 0xFF);
+            }
+            for (int i = 0; i + 1 < dstIp.length; i += 2) {
+                sum += ((dstIp[i] & 0xFF) << 8) | (dstIp[i + 1] & 0xFF);
+            }
             sum += proto & 0xFF;
+            sum += (len >>> 16) & 0xFFFF;
             sum += len & 0xFFFF;
             for (int i = 0; i + 1 < len; i += 2) {
                 sum += ((buf[off + i] & 0xFF) << 8) | (buf[off + i + 1] & 0xFF);

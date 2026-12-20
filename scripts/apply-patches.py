@@ -23115,6 +23115,21 @@ def inject_cg50_fg_perf_patches(repo_path):
     )
 
 
+def inject_cg52_webview_proxy_gate_patch(repo_path):
+    """CG52: route BotWebViewContainer initial loadUrl through ColgramBrowserRoutes proxy gate."""
+    bot_wv = os.path.join(
+        repo_path,
+        "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "web",
+        "BotWebViewContainer.java",
+    )
+    _patch_file_eol(
+        bot_wv,
+        "                webView.onResume();\n                webView.loadUrl(url);",
+        "                webView.onResume();\n                org.telegram.ui.ColgramBrowserRoutes.loadUrl(webView, url);",
+        "BotWebViewContainer.java route initial loadUrl via ColgramBrowserRoutes proxy gate (CG52)",
+    )
+
+
 def resolve_koliti_enabled(argv=None, environ=None):
     """Resolve whether Koliti AI edition is enabled via CLI (--no-koliti/--koliti) or COLGRAM_KOLITI env."""
     args = list(sys.argv[1:] if argv is None else argv)
@@ -23358,6 +23373,7 @@ def main():
     inject_cg47_seal_net_news_patches(target_repo)
     inject_cg48_startup_freeze_patches(target_repo)
     inject_cg50_fg_perf_patches(target_repo)
+    inject_cg52_webview_proxy_gate_patch(target_repo)
     _cg50_cmc_del_miss = "ChatMessageCell pass currentAccount to isMessageMarkedDeleted (check #2) (CG34)"
     if _cg50_cmc_del_miss in PATCH_MISSES:
         _cmc_file = os.path.join(target_repo, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "Cells", "ChatMessageCell.java")

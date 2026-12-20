@@ -4173,6 +4173,8 @@ public class ColgramProxyManager {
     static final int MAX_CELLULAR_SWEEP_CANDIDATES = 32;
     private static final java.util.concurrent.Semaphore SWEEP_BYPASS_SLOTS =
             new java.util.concurrent.Semaphore(2);
+    private static final java.util.concurrent.Semaphore SWEEP_BYPASS_SLOTS_V2 =
+            new java.util.concurrent.Semaphore(6);
 
     static int maxSweepCandidates(boolean cellular, boolean manualScan) {
         return cellular ? MAX_CELLULAR_SWEEP_CANDIDATES : Integer.MAX_VALUE;
@@ -4265,7 +4267,21 @@ public class ColgramProxyManager {
                                 && allowLocalBypassInCurrentCatalogScan()
                                 && canUseLocalBypassForProxy(appContext, item.address);
                         if (tryBypassProbe) {
-                            if (!SWEEP_BYPASS_SLOTS.tryAcquire()) {
+                            final boolean v2Pool = isNetPulseV2();
+                            final java.util.concurrent.Semaphore slots =
+                                    v2Pool ? SWEEP_BYPASS_SLOTS_V2 : SWEEP_BYPASS_SLOTS;
+                            boolean acquired;
+                            if (v2Pool) {
+                                try {
+                                    acquired = slots.tryAcquire(1_500L, TimeUnit.MILLISECONDS);
+                                } catch (InterruptedException ie) {
+                                    Thread.currentThread().interrupt();
+                                    return;
+                                }
+                            } else {
+                                acquired = slots.tryAcquire();
+                            }
+                            if (!acquired) {
                                 // Bypass slots busy — skip without clobbering candidate state as DEAD.
                                 return;
                             }
@@ -4273,7 +4289,7 @@ public class ColgramProxyManager {
                             try {
                                 bypassRtt = testProxyViaLocalBypass(item.address, item.port, 2_500);
                             } finally {
-                                SWEEP_BYPASS_SLOTS.release();
+                                slots.release();
                             }
                             if (backgroundProxySelection != null || isProxySelectionPending()) return;
                             if (bypassRtt >= 0) {

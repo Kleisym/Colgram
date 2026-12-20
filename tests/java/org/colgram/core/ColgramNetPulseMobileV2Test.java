@@ -2,6 +2,8 @@ package org.colgram.core;
 
 import org.colgram.core.net.MasqueH2Carrier;
 import org.colgram.core.net.MasqueH2Engine;
+import org.colgram.core.net.MasqueIdentityStore;
+import org.colgram.core.net.MasqueTcpFlow;
 import org.colgram.core.net.MasqueTlsDialer;
 import org.colgram.core.net.MasqueUdpSession;
 
@@ -45,6 +47,10 @@ public final class ColgramNetPulseMobileV2Test {
             testDpiBypassV2Delegation();
             testLoopbackSocks5TcpDnsIpv6AndUdp();
             testCrossSlotFallbackAndMakeBeforeBreak();
+            testCg52IdentityIpv6ParsingAndCompat();
+            testCg52TelegramIpv4ToIpv6AndDomains();
+            testCg52FlowKeyBulkAndIpv6TcpPacketFlow();
+            testCg52DualStackLoopbackSocks5AndAaaaDns();
         } finally {
             MasqueH2Engine.resetStateForTest();
             ColgramConfig.resetForTest();
@@ -115,6 +121,24 @@ public final class ColgramNetPulseMobileV2Test {
         String[] customEdges = MasqueTlsDialer.orderedEdges("[2606:4700:103::]", 1);
         check("2606:4700:103::".equals(customEdges[0]),
                 "Custom IPv6 edge (bracketed) must be stripped and placed first");
+        byte[] v4Udp = new byte[40];
+        v4Udp[0] = 0x45;
+        v4Udp[9] = 17;
+        check(ColgramMasqueVpnService.classifyTunPacketPriority(v4Udp, v4Udp.length)
+                        == MasqueH2Carrier.TX_PRIO_CTRL_UDP_DNS,
+                "TUN IPv4 UDP packet must use CTRL_UDP_DNS priority");
+        byte[] v6TcpSmall = new byte[80];
+        v6TcpSmall[0] = 0x60;
+        v6TcpSmall[6] = 6;
+        check(ColgramMasqueVpnService.classifyTunPacketPriority(v6TcpSmall, v6TcpSmall.length)
+                        == MasqueH2Carrier.TX_PRIO_CTRL_UDP_DNS,
+                "TUN small IPv6 TCP packet must use CTRL_UDP_DNS priority");
+        byte[] v6Bulk = new byte[1200];
+        v6Bulk[0] = 0x60;
+        v6Bulk[6] = 6;
+        check(ColgramMasqueVpnService.classifyTunPacketPriority(v6Bulk, v6Bulk.length)
+                        == MasqueH2Carrier.TX_PRIO_BULK,
+                "TUN large IPv6 TCP packet must use BULK priority");
     }
 
     private static void testStateTransitionsAndHonestStatus() throws Exception {
@@ -350,6 +374,255 @@ public final class ColgramNetPulseMobileV2Test {
         }
     }
 
+    private static void testCg52IdentityIpv6ParsingAndCompat() throws Exception {
+        // Pure-Java IPv6 parsing (compressed, full 8-group, brackets, edge forms, invalid rejection).
+        byte[] apiV6 = MasqueIdentityStore.parseIpv6Bytes("2001:67c:4e8:f004::9");
+        check(apiV6 != null && apiV6.length == 16, "parseIpv6Bytes must parse 2001:67c:4e8:f004::9");
+        check(Arrays.equals(apiV6, InetAddress.getByName("2001:67c:4e8:f004::9").getAddress()),
+                "parseIpv6Bytes compressed form must match InetAddress bytes");
+
+        byte[] fullV6 = MasqueIdentityStore.parseIpv6Bytes("2606:4700:0110:8a36:0001:0002:0003:0004");
+        check(fullV6 != null && Arrays.equals(fullV6,
+                InetAddress.getByName("2606:4700:0110:8a36:0001:0002:0003:0004").getAddress()),
+                "parseIpv6Bytes full 8-group form must match InetAddress bytes");
+
+        byte[] bracketV6 = MasqueIdentityStore.parseIpv6Bytes("[2606:4700:103::]");
+        check(bracketV6 != null && Arrays.equals(bracketV6,
+                InetAddress.getByName("2606:4700:103::").getAddress()),
+                "parseIpv6Bytes must strip brackets and handle trailing ::");
+
+        byte[] loopV6 = MasqueIdentityStore.parseIpv6Bytes("::1");
+        check(loopV6 != null && loopV6[15] == 1 && loopV6[0] == 0, "parseIpv6Bytes must handle ::1");
+        byte[] zeroV6 = MasqueIdentityStore.parseIpv6Bytes("::");
+        check(zeroV6 != null && Arrays.equals(zeroV6, new byte[16]), "parseIpv6Bytes must handle ::");
+
+        check(MasqueIdentityStore.parseIpv6Bytes(null) == null, "parseIpv6Bytes rejects null");
+        check(MasqueIdentityStore.parseIpv6Bytes("") == null, "parseIpv6Bytes rejects empty");
+        check(MasqueIdentityStore.parseIpv6Bytes("149.154.167.51") == null, "parseIpv6Bytes rejects IPv4");
+        check(MasqueIdentityStore.parseIpv6Bytes("2001:db8:::1") == null, "parseIpv6Bytes rejects :::");
+        check(MasqueIdentityStore.parseIpv6Bytes("2001::db8::1") == null, "parseIpv6Bytes rejects double ::");
+        check(MasqueIdentityStore.parseIpv6Bytes("2001:db8:1:2:3:4:5:6:7") == null,
+                "parseIpv6Bytes rejects 9 groups");
+        check(MasqueIdentityStore.parseIpv6Bytes("2001:db8:zzzz::1") == null,
+                "parseIpv6Bytes rejects non-hex");
+
+        // extractInterfaceIpv6 parses config.interface.addresses.v6 (and strips optional /128 CIDR).
+        String patchJson = "{\"config\":{\"peers\":[{\"public_key\":\"abc\",\"endpoint\":{\"v4\":\"162.159.198.2:443\",\"v6\":\"[2606:4700:103::]:443\"}}],"
+                + "\"interface\":{\"addresses\":{\"v4\":\"172.16.0.2\",\"v6\":\"2606:4700:110:8a36:1111:2222:3333:4444/128\"}}}}";
+        String extractedV6 = MasqueIdentityStore.extractInterfaceIpv6(patchJson);
+        check("2606:4700:110:8a36:1111:2222:3333:4444".equals(extractedV6),
+                "extractInterfaceIpv6 must return interface.addresses.v6, got " + extractedV6);
+
+        // 5-arg Identity backwards compat vs 7-arg dual-stack Identity.
+        MasqueIdentityStore.Identity v4Only = new MasqueIdentityStore.Identity(
+                null, new byte[0], "pin", 0xAC100002, null);
+        check(!v4Only.hasTunnelIpv6(), "5-arg Identity must have hasTunnelIpv6()==false");
+        check(v4Only.tunnelIpv6() == null && v4Only.tunnelIpv6Str == null,
+                "5-arg Identity must leave tunnelIpv6 null");
+
+        byte[] tunV6Bytes = MasqueIdentityStore.parseIpv6Bytes(extractedV6);
+        MasqueIdentityStore.Identity dual = new MasqueIdentityStore.Identity(
+                null, new byte[0], "pin", 0xAC100002, null, tunV6Bytes, extractedV6);
+        check(dual.hasTunnelIpv6(), "7-arg Identity must have hasTunnelIpv6()==true");
+        check(Arrays.equals(dual.tunnelIpv6(), tunV6Bytes), "tunnelIpv6() must match 16B bytes");
+        check(extractedV6.equals(dual.tunnelIpv6Str), "tunnelIpv6Str must be preserved");
+        // Verify defensive copy
+        byte[] copyCheck = dual.tunnelIpv6();
+        copyCheck[0] ^= (byte) 0xFF;
+        check(Arrays.equals(dual.tunnelIpv6(), tunV6Bytes), "tunnelIpv6() must return defensive copy");
+    }
+
+    private static void testCg52TelegramIpv4ToIpv6AndDomains() throws Exception {
+        // Exact live-verified Telegram IPv4 -> IPv6 mappings.
+        assertIpv4MapsToIpv6("149.154.167.222", "2001:67c:4e8:f002::b");
+        assertIpv4MapsToIpv6("149.154.167.51", "2001:67c:4e8:f002::a");
+        assertIpv4MapsToIpv6("149.154.167.43", "2001:67c:4e8:f004::b");
+        assertIpv4MapsToIpv6("149.154.167.92", "2001:67c:4e8:f004::b");
+        assertIpv4MapsToIpv6("149.154.165.120", "2001:67c:4e8:f004::b");
+        assertIpv4MapsToIpv6("149.154.167.91", "2001:67c:4e8:f004::a");
+        assertIpv4MapsToIpv6("149.154.167.99", "2001:67c:4e8:f004::9");
+        assertIpv4MapsToIpv6("149.154.166.110", "2001:67c:4e8:f004::9");
+        assertIpv4MapsToIpv6("149.154.175.50", "2001:b28:f23d:f001::a");
+        assertIpv4MapsToIpv6("149.154.175.54", "2001:b28:f23d:f001::e");
+        assertIpv4MapsToIpv6("149.154.175.100", "2001:b28:f23d:f003::a");
+        assertIpv4MapsToIpv6("149.154.175.118", "2001:b28:f23d:f003::e");
+        assertIpv4MapsToIpv6("149.154.171.5", "2001:b28:f23f:f005::a");
+        assertIpv4MapsToIpv6("91.108.56.131", "2001:b28:f23f:f005::b");
+        // Non-Telegram IPv4 must NOT be translated.
+        check(MasqueUdpSession.mapTelegramIpv4ToIpv6(new byte[]{1, 1, 1, 1}) == null,
+                "1.1.1.1 must not map to Telegram IPv6");
+        check(MasqueUdpSession.mapTelegramIpv4ToIpv6(new byte[]{93, (byte) 184, (byte) 216, 34}) == null,
+                "example.com IPv4 must not map to Telegram IPv6");
+
+        // Telegram domain classification.
+        check(MasqueUdpSession.isTelegramDomain("api.telegram.org"), "api.telegram.org is Telegram domain");
+        check(MasqueUdpSession.isTelegramDomain("telegram.org"), "telegram.org is Telegram domain");
+        check(MasqueUdpSession.isTelegramDomain("t.me"), "t.me is Telegram domain");
+        check(MasqueUdpSession.isTelegramDomain("venus-1.web.telegram.org"), "venus-1.web.telegram.org is TG");
+        check(MasqueUdpSession.isTelegramDomain("cdn4.telegram-cdn.org"), "telegram-cdn.org is TG");
+        check(MasqueUdpSession.isTelegramDomain("telegra.ph"), "telegra.ph is TG");
+        check(MasqueUdpSession.isTelegramDomain("telesco.pe"), "telesco.pe is TG");
+        check(!MasqueUdpSession.isTelegramDomain("nottelegram.org"), "nottelegram.org is NOT TG");
+        check(!MasqueUdpSession.isTelegramDomain("example.com"), "example.com is NOT TG");
+
+        // Static IPv6 resolution for Telegram domains when tunnelV6 is present (0 DNS queries needed).
+        byte[] tunV6 = MasqueIdentityStore.parseIpv6Bytes("2606:4700:110:8a36::2");
+        byte[] expectedApi = MasqueIdentityStore.parseIpv6Bytes("2001:67c:4e8:f004::9");
+        for (String h : new String[]{"api.telegram.org", "telegram.org", "t.me", "venus-1.web.telegram.org"}) {
+            byte[] resolved = MasqueUdpSession.resolveIp(h, 500L, null, 0xAC100002, tunV6);
+            check(resolved != null && Arrays.equals(resolved, expectedApi),
+                    "resolveIp(" + h + ") with tunnelV6 must return 2001:67c:4e8:f004::9");
+        }
+    }
+
+    private static void testCg52FlowKeyBulkAndIpv6TcpPacketFlow() throws Exception {
+        byte[] v6a = MasqueIdentityStore.parseIpv6Bytes("2001:67c:4e8:f002::a");
+        byte[] v6b = MasqueIdentityStore.parseIpv6Bytes("2001:67c:4e8:f002::b");
+        byte[] v6Api = MasqueIdentityStore.parseIpv6Bytes("2001:67c:4e8:f004::9");
+        byte[] v6Dc4Media = MasqueIdentityStore.parseIpv6Bytes("2001:67c:4e8:f004::b");
+        byte[] v6Dc1Media = MasqueIdentityStore.parseIpv6Bytes("2001:b28:f23d:f001::e");
+        byte[] tunV6 = MasqueIdentityStore.parseIpv6Bytes("2606:4700:110:8a36::2");
+
+        // FlowKey equality and collision freedom for IPv6 addresses differing in last byte.
+        MasqueTcpFlow.FlowKey k1 = new MasqueTcpFlow.FlowKey(v6a, 443, 50001);
+        MasqueTcpFlow.FlowKey k1Dup = new MasqueTcpFlow.FlowKey(Arrays.copyOf(v6a, 16), 443, 50001);
+        MasqueTcpFlow.FlowKey k2 = new MasqueTcpFlow.FlowKey(v6b, 443, 50001);
+        MasqueTcpFlow.FlowKey k3 = new MasqueTcpFlow.FlowKey(v6a, 443, 50002);
+        check(k1.equals(k1Dup) && k1.hashCode() == k1Dup.hashCode(), "Equal IPv6 FlowKeys must match");
+        check(!k1.equals(k2), "IPv6 FlowKeys differing in IP must not be equal");
+        check(!k1.equals(k3), "IPv6 FlowKeys differing in localPort must not be equal");
+        check(k1.isIpv6(), "IPv6 FlowKey must report isIpv6()==true");
+
+        // isBulkDestination for IPv6 media vs main vs API.
+        check(MasqueH2Engine.isBulkDestination(v6b, null, 443),
+                "DC2 IPv6 media (f002::b) must be classified as bulk");
+        check(MasqueH2Engine.isBulkDestination(v6Dc4Media, null, 443),
+                "DC4 IPv6 media (f004::b) must be classified as bulk");
+        check(MasqueH2Engine.isBulkDestination(v6Dc1Media, null, 443),
+                "DC1 IPv6 media (f001::e) must be classified as bulk");
+        check(!MasqueH2Engine.isBulkDestination(v6a, null, 443),
+                "DC2 IPv6 main (f002::a) must be classified as interactive");
+        check(!MasqueH2Engine.isBulkDestination(v6Api, null, 443),
+                "DC4 IPv6 API (f004::9) must be classified as interactive");
+        check(!MasqueH2Engine.isBulkDestination(v6Api, "api.telegram.org", 443),
+                "api.telegram.org over IPv6 must be interactive");
+        check(MasqueH2Engine.isBulkDestination(v6Api, "venus-1.web.telegram.org", 443),
+                "venus-1.web.telegram.org over IPv6 must be bulk");
+
+        // Direct MasqueTcpFlow IPv6 SYN / SYN-ACK / data / RFC 8200 checksum / FIN over mock carrier.
+        try (MockH2Tunnel tunnel = new MockH2Tunnel()) {
+            final MasqueTcpFlow[] flowRef = new MasqueTcpFlow[1];
+            MasqueH2Carrier carrier = MasqueH2Carrier.openLoopbackForTest(
+                    tunnel.clientSocket,
+                    new MasqueH2Carrier.PacketHandler() {
+                        @Override
+                        public void onInboundIpPacket(MasqueH2Carrier c, byte[] pkt, int off, int len) {
+                            MasqueTcpFlow f = flowRef[0];
+                            if (f != null) f.onInboundPacket(pkt, off, len);
+                        }
+                        @Override
+                        public void onCarrierClosed(MasqueH2Carrier c, String reason) {}
+                    });
+            MasqueTcpFlow flow = new MasqueTcpFlow(carrier, tunV6, v6a, 51234, 443, false, null);
+            flowRef[0] = flow;
+            check(flow.isIpv6(), "Dual-stack flow with 16B IPs must report isIpv6()==true");
+            check(flow.getFlowKeyObj().isIpv6(), "IPv6 flow FlowKey must report isIpv6()==true");
+
+            Method hs = MasqueTcpFlow.class.getDeclaredMethod("performHandshake", long.class);
+            hs.setAccessible(true);
+            check(Boolean.TRUE.equals(hs.invoke(flow, 3_000L)), "IPv6 TCP SYN/SYN-ACK handshake must succeed");
+            checkEq(MasqueTcpFlow.ADVERTISED_MSS_V6, tunnel.lastV6SynMss,
+                    "IPv6 SYN must advertise MSS=1220");
+
+            byte[] msg = "cg52-ipv6-direct-echo".getBytes(StandardCharsets.US_ASCII);
+            flow.getOutputStream().write(msg);
+            byte[] echoed = readFully(flow.getInputStream(), msg.length);
+            check(Arrays.equals(msg, echoed), "IPv6 MasqueTcpFlow data echo must match");
+            flow.closeGraceful();
+            waitFor(() -> tunnel.v6FinCount.get() >= 1, 1_000L);
+            check(tunnel.v6FinCount.get() >= 1, "IPv6 closeGraceful must emit FIN packet");
+            checkEq(0, tunnel.badV6ChecksumCount.get(),
+                    "Every IPv6 TCP packet (SYN/ACK/DATA/FIN) must pass RFC 8200 checksum verification");
+            check(carrier.getOpenedAtMs() > 0L, "Carrier openedAtMs must be > 0");
+            check(carrier.getTxBytes() > 0L && carrier.getRxBytes() > 0L,
+                    "Carrier txBytes and rxBytes telemetry counters must increment");
+            carrier.close("direct-v6-test-done");
+        }
+    }
+
+    private static void testCg52DualStackLoopbackSocks5AndAaaaDns() throws Exception {
+        MasqueH2Engine.resetStateForTest();
+        ColgramConfig.resetForTest();
+        MasqueH2Engine.onNetworkChanged(false, false, false);
+        check(MasqueH2Engine.start(null, 0), "Start engine for CG52 dual-stack loopback test");
+        int socksPort = MasqueH2Engine.activePort();
+
+        byte[] tunV6 = MasqueIdentityStore.parseIpv6Bytes("2606:4700:110:8a36::2");
+        MasqueIdentityStore.Identity dualId = new MasqueIdentityStore.Identity(
+                null, new byte[0], "pin", 0xAC100002, null, tunV6, "2606:4700:110:8a36::2");
+        MasqueH2Engine.injectIdentityForTest(dualId);
+
+        try (MockH2Tunnel tunnel = new MockH2Tunnel()) {
+            MasqueH2Carrier carrier = MasqueH2Carrier.openLoopbackForTest(
+                    tunnel.clientSocket, MasqueH2Engine.getPacketHandler());
+            MasqueH2Engine.injectCarrierForTest(0, carrier);
+
+            // 1. SOCKS5 CONNECT atyp=4 (IPv6) must be preserved NATIVELY as IPv6 (zero downgrade to IPv4!).
+            byte[] dc2MainV6 = MasqueIdentityStore.parseIpv6Bytes("2001:67c:4e8:f002::a");
+            byte[] v6Addr = new byte[1 + 16];
+            v6Addr[0] = 4;
+            System.arraycopy(dc2MainV6, 0, v6Addr, 1, 16);
+            socks5EchoRoundTrip(socksPort, v6Addr, 443, "cg52-native-atyp4");
+            check("2001:67c:4e8:f002::a".equals(tunnel.lastTcpV6DstIp),
+                    "atyp=4 with tunnelV6 must dial native IPv6 2001:67c:4e8:f002::a, got " + tunnel.lastTcpV6DstIp);
+            check("2606:4700:110:8a36::2".equals(tunnel.lastTcpV6SrcIp),
+                    "atyp=4 must use tunnelV6 src IP, got " + tunnel.lastTcpV6SrcIp);
+
+            // 2. SOCKS5 CONNECT atyp=1 (149.154.167.222 DC2 media) must auto-upgrade to 2001:67c:4e8:f002::b!
+            socks5EchoRoundTrip(socksPort,
+                    new byte[]{1, (byte) 149, (byte) 154, (byte) 167, (byte) 222}, 443, "cg52-v4-to-v6-media");
+            check("2001:67c:4e8:f002::b".equals(tunnel.lastTcpV6DstIp),
+                    "149.154.167.222 must auto-upgrade to 2001:67c:4e8:f002::b, got " + tunnel.lastTcpV6DstIp);
+
+            // 3. SOCKS5 CONNECT atyp=3 (api.telegram.org) -> static 2001:67c:4e8:f004::9 with 0 DNS queries!
+            int dnsBeforeApi = tunnel.dnsQueries.get() + tunnel.aaaaDnsQueries.get();
+            byte[] apiHost = "api.telegram.org".getBytes(StandardCharsets.US_ASCII);
+            byte[] apiAddr = new byte[2 + apiHost.length];
+            apiAddr[0] = 3;
+            apiAddr[1] = (byte) apiHost.length;
+            System.arraycopy(apiHost, 0, apiAddr, 2, apiHost.length);
+            socks5EchoRoundTrip(socksPort, apiAddr, 443, "cg52-api-tg-v6");
+            check("2001:67c:4e8:f004::9".equals(tunnel.lastTcpV6DstIp),
+                    "api.telegram.org must dial 2001:67c:4e8:f004::9, got " + tunnel.lastTcpV6DstIp);
+            checkEq(dnsBeforeApi, tunnel.dnsQueries.get() + tunnel.aaaaDnsQueries.get(),
+                    "api.telegram.org must hit static IPv6 map with 0 DNS queries");
+
+            // 4. In-tunnel DNS AAAA (qtype=28) query/parse over mock loopback carrier for non-static TG host.
+            int aaaaBefore = tunnel.aaaaDnsQueries.get();
+            byte[] resolvedAaaa = MasqueUdpSession.resolveIp(
+                    "custom.telegram.org", 2_000L, carrier, 0xAC100002, tunV6);
+            check(tunnel.aaaaDnsQueries.get() == aaaaBefore + 1,
+                    "Non-static Telegram domain must issue in-tunnel DNS AAAA query");
+            check(resolvedAaaa != null && Arrays.equals(resolvedAaaa,
+                    MasqueIdentityStore.parseIpv6Bytes("2001:67c:4e8:f004::9")),
+                    "DNS AAAA response must parse to 2001:67c:4e8:f004::9");
+
+            checkEq(0, tunnel.badV6ChecksumCount.get(),
+                    "All loopback dual-stack IPv6 packets must have valid RFC 8200 checksums");
+        } finally {
+            MasqueH2Engine.stop();
+        }
+    }
+
+    private static void assertIpv4MapsToIpv6(String ipv4Str, String expectedIpv6Str) throws Exception {
+        byte[] v4 = InetAddress.getByName(ipv4Str).getAddress();
+        byte[] got = MasqueUdpSession.mapTelegramIpv4ToIpv6(v4);
+        byte[] expected = MasqueIdentityStore.parseIpv6Bytes(expectedIpv6Str);
+        check(got != null && Arrays.equals(got, expected),
+                "mapTelegramIpv4ToIpv6(" + ipv4Str + ") expected " + expectedIpv6Str
+                        + " got " + (got == null ? "null" : formatIpv6(got)));
+    }
+
     private static void socks5EchoRoundTrip(int port, byte[] addrField, int dstPort, String msg)
             throws IOException {
         try (Socket s = new Socket("127.0.0.1", port)) {
@@ -430,9 +703,15 @@ public final class ColgramNetPulseMobileV2Test {
         final Socket clientSocket;
         final Thread serverThread;
         final AtomicInteger dnsQueries = new AtomicInteger(0);
+        final AtomicInteger aaaaDnsQueries = new AtomicInteger(0);
         final AtomicInteger udpEchoCount = new AtomicInteger(0);
         final AtomicInteger tcpDataFrames = new AtomicInteger(0);
+        final AtomicInteger v6FinCount = new AtomicInteger(0);
+        final AtomicInteger badV6ChecksumCount = new AtomicInteger(0);
         volatile String lastTcpDstIp = "";
+        volatile String lastTcpV6DstIp = "";
+        volatile String lastTcpV6SrcIp = "";
+        volatile int lastV6SynMss = 0;
         volatile boolean closed;
         private long serverSeq = 1_000L;
         private Socket accepted;
@@ -508,6 +787,54 @@ public final class ColgramNetPulseMobileV2Test {
         }
 
         private void handleIpPacket(OutputStream out, byte[] pkt, int off, int len) throws IOException {
+            int ver = (pkt[off] >>> 4) & 0x0F;
+            if (ver == 6) {
+                if (len < 60) return;
+                int nextHdr = pkt[off + 6] & 0xFF;
+                if (nextHdr != 6) return;
+                byte[] srcIp = Arrays.copyOfRange(pkt, off + 8, off + 24);
+                byte[] dstIp = Arrays.copyOfRange(pkt, off + 24, off + 40);
+                int tOff = off + 40;
+                int tcpLen = len - 40;
+                if (pseudoCsumV6(srcIp, dstIp, 6, pkt, tOff, tcpLen) != 0) {
+                    badV6ChecksumCount.incrementAndGet();
+                    return;
+                }
+                int srcPort = u16(pkt, tOff);
+                int dstPort = u16(pkt, tOff + 2);
+                long seq = u32(pkt, tOff + 4);
+                int dataOff = ((pkt[tOff + 12] >>> 4) & 0x0F) * 4;
+                int flags = pkt[tOff + 13] & 0xFF;
+                int payOff = tOff + dataOff;
+                int payLen = (off + len) - payOff;
+                lastTcpV6SrcIp = formatIpv6(srcIp);
+                lastTcpV6DstIp = formatIpv6(dstIp);
+
+                if ((flags & 0x02) != 0 && (flags & 0x10) == 0) {
+                    if (dataOff >= 24 && (pkt[tOff + 20] & 0xFF) == 2 && (pkt[tOff + 21] & 0xFF) == 4) {
+                        lastV6SynMss = u16(pkt, tOff + 22);
+                    }
+                    byte[] synAck = buildIpv6Tcp(dstIp, srcIp, dstPort, srcPort,
+                            serverSeq, (seq + 1L) & 0xFFFFFFFFL, 0x12, new byte[0]);
+                    serverSeq = (serverSeq + 1L) & 0xFFFFFFFFL;
+                    sendCapsule(out, synAck);
+                } else if (payLen > 0) {
+                    tcpDataFrames.incrementAndGet();
+                    byte[] data = Arrays.copyOfRange(pkt, payOff, payOff + payLen);
+                    byte[] echo = buildIpv6Tcp(dstIp, srcIp, dstPort, srcPort,
+                            serverSeq, (seq + payLen) & 0xFFFFFFFFL, 0x18, data);
+                    serverSeq = (serverSeq + payLen) & 0xFFFFFFFFL;
+                    sendCapsule(out, echo);
+                } else if ((flags & 0x01) != 0) {
+                    v6FinCount.incrementAndGet();
+                    byte[] finAck = buildIpv6Tcp(dstIp, srcIp, dstPort, srcPort,
+                            serverSeq, (seq + 1L) & 0xFFFFFFFFL, 0x11, new byte[0]);
+                    serverSeq = (serverSeq + 1L) & 0xFFFFFFFFL;
+                    sendCapsule(out, finAck);
+                }
+                return;
+            }
+
             int ihl = (pkt[off] & 0x0F) * 4;
             int proto = pkt[off + 9] & 0xFF;
             byte[] srcIp = Arrays.copyOfRange(pkt, off + 12, off + 16);
@@ -518,8 +845,16 @@ public final class ColgramNetPulseMobileV2Test {
                 int dstPort = u16(pkt, off + ihl + 2);
                 byte[] udpPay = Arrays.copyOfRange(pkt, off + ihl + 8, off + len);
                 if (dstPort == 53 && udpPay.length >= 12) {
-                    dnsQueries.incrementAndGet();
-                    byte[] resp = buildDnsAResponse(udpPay, new byte[]{(byte) 149, (byte) 154, (byte) 167, 91});
+                    int qType = readDnsQType(udpPay);
+                    byte[] resp;
+                    if (qType == 28) {
+                        aaaaDnsQueries.incrementAndGet();
+                        resp = buildDnsAaaaResponse(udpPay,
+                                MasqueIdentityStore.parseIpv6Bytes("2001:67c:4e8:f004::9"));
+                    } else {
+                        dnsQueries.incrementAndGet();
+                        resp = buildDnsAResponse(udpPay, new byte[]{(byte) 149, (byte) 154, (byte) 167, 91});
+                    }
                     byte[] ip = buildIpv4Udp(dstIp, srcIp, dstPort, srcPort, resp);
                     sendCapsule(out, ip);
                 } else {
@@ -625,6 +960,114 @@ public final class ColgramNetPulseMobileV2Test {
         int val = ((first & 0x3F) << 24) | ((b[pos + 1] & 0xFF) << 16)
                 | ((b[pos + 2] & 0xFF) << 8) | (b[pos + 3] & 0xFF);
         return new int[]{val, pos + 4};
+    }
+
+    private static int readDnsQType(byte[] query) {
+        int qEnd = 12;
+        while (qEnd < query.length && query[qEnd] != 0) {
+            qEnd += 1 + (query[qEnd] & 0xFF);
+        }
+        if (qEnd + 3 > query.length) return 1;
+        return ((query[qEnd + 1] & 0xFF) << 8) | (query[qEnd + 2] & 0xFF);
+    }
+
+    private static byte[] buildDnsAaaaResponse(byte[] query, byte[] ipv6) {
+        int qEnd = 12;
+        while (qEnd < query.length && query[qEnd] != 0) {
+            qEnd += 1 + (query[qEnd] & 0xFF);
+        }
+        qEnd = Math.min(query.length, qEnd + 5);
+        ByteArrayOutputStream r = new ByteArrayOutputStream(qEnd + 28);
+        r.write(query[0]); r.write(query[1]); // TXID
+        r.write(0x81); r.write(0x80);         // QR=1, RD=1, RA=1
+        r.write(0x00); r.write(0x01);         // QDCOUNT=1
+        r.write(0x00); r.write(0x01);         // ANCOUNT=1
+        r.write(0x00); r.write(0x00);         // NSCOUNT=0
+        r.write(0x00); r.write(0x00);         // ARCOUNT=0
+        r.write(query, 12, qEnd - 12);        // Question
+        r.write(0xC0); r.write(0x0C);         // Name ptr -> offset 12
+        r.write(0x00); r.write(0x1C);         // TYPE=AAAA (28)
+        r.write(0x00); r.write(0x01);         // CLASS=IN
+        r.write(0x00); r.write(0x00); r.write(0x01); r.write(0x2C); // TTL=300
+        r.write(0x00); r.write(0x10);         // RDLENGTH=16
+        r.write(ipv6, 0, 16);
+        return r.toByteArray();
+    }
+
+    private static byte[] buildIpv6Tcp(byte[] srcIp, byte[] dstIp, int srcPort, int dstPort,
+                                       long seq, long ack, int flags, byte[] pay) {
+        int tcpLen = 20 + pay.length;
+        int total = 40 + tcpLen;
+        byte[] pkt = new byte[total];
+        pkt[0] = 0x60;
+        pkt[4] = (byte) (tcpLen >>> 8); pkt[5] = (byte) tcpLen;
+        pkt[6] = 6;
+        pkt[7] = 64;
+        System.arraycopy(srcIp, 0, pkt, 8, 16);
+        System.arraycopy(dstIp, 0, pkt, 24, 16);
+
+        int t = 40;
+        pkt[t] = (byte) (srcPort >>> 8); pkt[t + 1] = (byte) srcPort;
+        pkt[t + 2] = (byte) (dstPort >>> 8); pkt[t + 3] = (byte) dstPort;
+        put32(pkt, t + 4, seq);
+        put32(pkt, t + 8, ack);
+        pkt[t + 12] = 0x50;
+        pkt[t + 13] = (byte) flags;
+        pkt[t + 14] = (byte) 0xFF; pkt[t + 15] = (byte) 0xFF;
+        if (pay.length > 0) System.arraycopy(pay, 0, pkt, t + 20, pay.length);
+        int tSum = pseudoCsumV6(srcIp, dstIp, 6, pkt, t, tcpLen);
+        pkt[t + 16] = (byte) (tSum >>> 8); pkt[t + 17] = (byte) tSum;
+        return pkt;
+    }
+
+    private static int pseudoCsumV6(byte[] src, byte[] dst, int proto, byte[] buf, int off, int len) {
+        long sum = 0L;
+        for (int i = 0; i < 16; i += 2) {
+            sum += ((src[i] & 0xFF) << 8) | (src[i + 1] & 0xFF);
+        }
+        for (int i = 0; i < 16; i += 2) {
+            sum += ((dst[i] & 0xFF) << 8) | (dst[i + 1] & 0xFF);
+        }
+        sum += proto & 0xFF;
+        sum += (len >>> 16) & 0xFFFF;
+        sum += len & 0xFFFF;
+        for (int i = 0; i + 1 < len; i += 2) {
+            sum += ((buf[off + i] & 0xFF) << 8) | (buf[off + i + 1] & 0xFF);
+        }
+        if ((len & 1) != 0) sum += (buf[off + len - 1] & 0xFF) << 8;
+        while ((sum >>> 16) != 0L) sum = (sum & 0xFFFFL) + (sum >>> 16);
+        return (int) (~sum & 0xFFFFL);
+    }
+
+    private static String formatIpv6(byte[] ip) {
+        int[] g = new int[8];
+        for (int i = 0; i < 8; i++) {
+            g[i] = ((ip[i * 2] & 0xFF) << 8) | (ip[i * 2 + 1] & 0xFF);
+        }
+        int bestStart = -1;
+        int bestLen = 0;
+        for (int i = 0; i < 8; ) {
+            if (g[i] != 0) { i++; continue; }
+            int j = i;
+            while (j < 8 && g[j] == 0) j++;
+            if (j - i >= 2 && (j - i) > bestLen) {
+                bestStart = i;
+                bestLen = j - i;
+            }
+            i = j;
+        }
+        StringBuilder sb = new StringBuilder(39);
+        for (int i = 0; i < 8; ) {
+            if (i == bestStart) {
+                sb.append("::");
+                i += bestLen;
+                continue;
+            }
+            if (i > 0 && (bestStart < 0 || i != bestStart + bestLen)) sb.append(':');
+            sb.append(Integer.toHexString(g[i]));
+            i++;
+        }
+        return sb.toString();
     }
 
     private static byte[] buildDnsAResponse(byte[] query, byte[] ipv4) {

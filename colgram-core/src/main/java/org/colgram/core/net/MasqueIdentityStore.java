@@ -32,6 +32,7 @@ import java.security.spec.PKCS8EncodedKeySpec;
 import java.security.spec.X509EncodedKeySpec;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Date;
 import java.util.List;
@@ -71,6 +72,7 @@ public final class MasqueIdentityStore {
     private static final String KEY_H2_PUB_B64 = "h2_bridge_pub_spki_b64";
     private static final String KEY_H2_PEER_SPKI_B64 = "h2_bridge_peer_spki_b64";
     private static final String KEY_H2_TUNNEL_V4 = "h2_bridge_tunnel_v4";
+    private static final String KEY_H2_TUNNEL_V6 = "h2_bridge_tunnel_v6";
 
     private static final int DEFAULT_TUNNEL_IPV4 = 0xAC100002; // 172.16.0.2
     private static final long DEFAULT_ENROL_BUDGET_MS = 8_000L;
@@ -106,6 +108,8 @@ public final class MasqueIdentityStore {
         public final String peerSpkiPin;
         public final int tunnelIpv4HostOrder;
         public final X509Certificate clientCert;
+        public final byte[] tunnelIpv6;
+        public final String tunnelIpv6Str;
         private volatile X509Certificate liveCert;
 
         public Identity(PrivateKey privateKey,
@@ -113,16 +117,47 @@ public final class MasqueIdentityStore {
                         String peerSpkiPin,
                         int tunnelIpv4HostOrder,
                         X509Certificate clientCert) {
+            this(privateKey, publicSpkiDer, peerSpkiPin, tunnelIpv4HostOrder, clientCert, null, null);
+        }
+
+        public Identity(PrivateKey privateKey,
+                        byte[] publicSpkiDer,
+                        String peerSpkiPin,
+                        int tunnelIpv4HostOrder,
+                        X509Certificate clientCert,
+                        byte[] tunnelIpv6,
+                        String tunnelIpv6Str) {
             this.privateKey = privateKey;
             this.publicSpkiDer = publicSpkiDer;
             this.peerSpkiPin = peerSpkiPin;
             this.tunnelIpv4HostOrder = tunnelIpv4HostOrder;
             this.clientCert = clientCert;
             this.liveCert = clientCert;
+            if (tunnelIpv6 != null && tunnelIpv6.length == 16) {
+                this.tunnelIpv6 = Arrays.copyOf(tunnelIpv6, 16);
+                this.tunnelIpv6Str = !isBlank(tunnelIpv6Str)
+                        ? tunnelIpv6Str.trim()
+                        : MasqueTcpFlow.NetPacketCodec.formatIpv6(this.tunnelIpv6, 0);
+            } else if (!isBlank(tunnelIpv6Str)) {
+                byte[] parsed = parseIpv6Bytes(tunnelIpv6Str);
+                this.tunnelIpv6 = parsed;
+                this.tunnelIpv6Str = (parsed != null) ? tunnelIpv6Str.trim() : null;
+            } else {
+                this.tunnelIpv6 = null;
+                this.tunnelIpv6Str = null;
+            }
         }
 
         public int tunnelIpv4() {
             return tunnelIpv4HostOrder;
+        }
+
+        public byte[] tunnelIpv6() {
+            return tunnelIpv6 != null ? Arrays.copyOf(tunnelIpv6, 16) : null;
+        }
+
+        public boolean hasTunnelIpv6() {
+            return tunnelIpv6 != null && tunnelIpv6.length == 16;
         }
 
         /**
@@ -164,7 +199,8 @@ public final class MasqueIdentityStore {
                 X509Certificate freshCert = mem.activeClientCert();
                 Identity refreshed = new Identity(
                         mem.privateKey, mem.publicSpkiDer, mem.peerSpkiPin,
-                        mem.tunnelIpv4HostOrder, freshCert);
+                        mem.tunnelIpv4HostOrder, freshCert,
+                        mem.tunnelIpv6, mem.tunnelIpv6Str);
                 cachedIdentity = refreshed;
                 return refreshed;
             } catch (Throwable ignored) {
@@ -215,6 +251,52 @@ public final class MasqueIdentityStore {
     }
 
     /**
+     * Returns a cached identity if valid and already carrying an IPv6 tunnel address, upgrades
+     * a legacy IPv4-only cached identity once without wiping preferences on failure, or enrols
+     * a fresh dual-stack Cloudflare WARP MASQUE identity within one shared monotonic deadline.
+     */
+    public static Identity loadOrUpgradeIpv6(Context ctx, long deadlineNs, ProtectSocket protect)
+            throws IOException {
+        Identity existing = loadCached(ctx);
+        if (existing != null && existing.hasTunnelIpv6()) {
+            return existing;
+        }
+        synchronized (ENROL_LOCK) {
+            existing = loadCached(ctx);
+            if (existing != null && existing.hasTunnelIpv6()) {
+                return existing;
+            }
+            long nowNs = System.nanoTime();
+            long maxDeadlineNs = nowNs + TimeUnit.MILLISECONDS.toNanos(DEFAULT_ENROL_BUDGET_MS);
+            long effectiveDeadlineNs = (deadlineNs > 0L)
+                    ? Math.min(deadlineNs, maxDeadlineNs)
+                    : maxDeadlineNs;
+            if (effectiveDeadlineNs <= nowNs) {
+                if (existing != null) {
+                    return existing;
+                }
+                throw new IOException("phase=enrol-post WARP MASQUE enrolment deadline already expired");
+            }
+            try {
+                Identity fresh = enrolFresh(effectiveDeadlineNs, protect);
+                if (existing == null || fresh.hasTunnelIpv6()) {
+                    cachedIdentity = fresh;
+                    persistIdentity(ctx, fresh);
+                    return fresh;
+                }
+                return existing;
+            } catch (IOException ex) {
+                if (existing != null) {
+                    safeLogW("WARP MASQUE IPv6 upgrade failed; keeping cached IPv4 identity: "
+                            + ex.getMessage());
+                    return existing;
+                }
+                throw ex;
+            }
+        }
+    }
+
+    /**
      * Clears the cached identity from memory and preferences. Should be called only if ALL
      * MASQUE edges reject the credential with HTTP 401/403 or SPKI pin mismatch.
      */
@@ -251,7 +333,11 @@ public final class MasqueIdentityStore {
             kf.generatePublic(new X509EncodedKeySpec(pubDer));
             kf.generatePublic(new X509EncodedKeySpec(peerDer));
             X509Certificate cert = mintSelfSignedCert(privKey, pubDer);
-            return new Identity(privKey, pubDer, encodeBase64(peerDer), ipHostOrder.intValue(), cert);
+            String v6 = prefs.getString(KEY_H2_TUNNEL_V6, null);
+            byte[] v6Bytes = parseIpv6Bytes(v6);
+            String v6Clean = (v6Bytes != null && v6 != null) ? v6.trim() : null;
+            return new Identity(privKey, pubDer, encodeBase64(peerDer), ipHostOrder.intValue(),
+                    cert, v6Bytes, v6Clean);
         } catch (Throwable ignored) {
             return null;
         }
@@ -264,12 +350,17 @@ public final class MasqueIdentityStore {
             if (privEncoded == null || privEncoded.length == 0) return;
             SharedPreferences prefs = ctx.getSharedPreferences(PREFS_MASQUE, Context.MODE_PRIVATE);
             if (prefs == null) return;
-            prefs.edit()
+            SharedPreferences.Editor editor = prefs.edit()
                     .putString(KEY_H2_PRIV_B64, encodeBase64(privEncoded))
                     .putString(KEY_H2_PUB_B64, encodeBase64(id.publicSpkiDer))
                     .putString(KEY_H2_PEER_SPKI_B64, id.peerSpkiPin)
-                    .putString(KEY_H2_TUNNEL_V4, formatIpv4HostOrder(id.tunnelIpv4HostOrder))
-                    .apply();
+                    .putString(KEY_H2_TUNNEL_V4, formatIpv4HostOrder(id.tunnelIpv4HostOrder));
+            if (id.hasTunnelIpv6() && !isBlank(id.tunnelIpv6Str)) {
+                editor.putString(KEY_H2_TUNNEL_V6, id.tunnelIpv6Str);
+            } else {
+                editor.remove(KEY_H2_TUNNEL_V6);
+            }
+            editor.apply();
         } catch (Throwable ignored) {}
     }
 
@@ -280,12 +371,14 @@ public final class MasqueIdentityStore {
             if (prefs.contains(KEY_H2_PRIV_B64)
                     || prefs.contains(KEY_H2_PUB_B64)
                     || prefs.contains(KEY_H2_PEER_SPKI_B64)
-                    || prefs.contains(KEY_H2_TUNNEL_V4)) {
+                    || prefs.contains(KEY_H2_TUNNEL_V4)
+                    || prefs.contains(KEY_H2_TUNNEL_V6)) {
                 prefs.edit()
                         .remove(KEY_H2_PRIV_B64)
                         .remove(KEY_H2_PUB_B64)
                         .remove(KEY_H2_PEER_SPKI_B64)
                         .remove(KEY_H2_TUNNEL_V4)
+                        .remove(KEY_H2_TUNNEL_V6)
                         .apply();
             }
         } catch (Throwable ignored) {}
@@ -343,6 +436,8 @@ public final class MasqueIdentityStore {
         String v4Str = extractInterfaceIpv4(patchResp);
         Integer parsedIp = parseIpv4HostOrder(v4Str);
         int tunnelIp = (parsedIp != null) ? parsedIp.intValue() : DEFAULT_TUNNEL_IPV4;
+        String v6Str = extractInterfaceIpv6(patchResp);
+        byte[] tunnelIpv6 = parseIpv6Bytes(v6Str);
 
         String peerPub = extractJsonString(patchResp, "public_key");
         if (isBlank(peerPub)) {
@@ -370,9 +465,11 @@ public final class MasqueIdentityStore {
 
         X509Certificate cert = mintSelfSignedCert(kp.getPrivate(), pubSpki);
         safeLogI("WARP MASQUE identity enrolled: tunnel=" + formatIpv4HostOrder(tunnelIp)
+                + (v6Str != null ? (" v6=" + v6Str) : " v6=none")
                 + " apiIp=" + lastWorkingCfApiIp
                 + " mode=" + lastWorkingCfApiMode);
-        return new Identity(kp.getPrivate(), pubSpki, encodeBase64(peerSpki), tunnelIp, cert);
+        return new Identity(kp.getPrivate(), pubSpki, encodeBase64(peerSpki), tunnelIp, cert,
+                tunnelIpv6, v6Str);
     }
 
     private static List<String> buildApiIpOrder() {
@@ -398,14 +495,14 @@ public final class MasqueIdentityStore {
                 modes.add(remembered);
             }
         }
+        if (nativeOk && !modes.contains(MasqueTlsDialer.TlsMode.NATIVE_OOB_SPLIT)) {
+            modes.add(MasqueTlsDialer.TlsMode.NATIVE_OOB_SPLIT);
+        }
         if (!modes.contains(MasqueTlsDialer.TlsMode.PLAIN)) {
             modes.add(MasqueTlsDialer.TlsMode.PLAIN);
         }
         if (!modes.contains(MasqueTlsDialer.TlsMode.RECORD_SPLIT)) {
             modes.add(MasqueTlsDialer.TlsMode.RECORD_SPLIT);
-        }
-        if (nativeOk && !modes.contains(MasqueTlsDialer.TlsMode.NATIVE_OOB_SPLIT)) {
-            modes.add(MasqueTlsDialer.TlsMode.NATIVE_OOB_SPLIT);
         }
         return modes;
     }
@@ -841,6 +938,131 @@ public final class MasqueIdentityStore {
             if (parseIpv4HostOrder(v4) != null) return v4.trim();
         }
         return null;
+    }
+
+    public static String extractInterfaceIpv6(String json) {
+        if (isBlank(json)) return null;
+        String ifaceObj = extractJsonObject(json, "interface");
+        if (ifaceObj != null) {
+            String addrsObj = extractJsonObject(ifaceObj, "addresses");
+            if (addrsObj != null) {
+                String v6 = cleanIpv6Candidate(extractJsonString(addrsObj, "v6"));
+                if (parseIpv6Bytes(v6) != null) return v6;
+            }
+            String directV6 = cleanIpv6Candidate(extractJsonString(ifaceObj, "v6"));
+            if (parseIpv6Bytes(directV6) != null) return directV6;
+        }
+        String addrsTop = extractJsonObject(json, "addresses");
+        if (addrsTop != null) {
+            String v6 = cleanIpv6Candidate(extractJsonString(addrsTop, "v6"));
+            if (parseIpv6Bytes(v6) != null) return v6;
+        }
+        return null;
+    }
+
+    private static String cleanIpv6Candidate(String raw) {
+        if (isBlank(raw)) return null;
+        String s = raw.trim();
+        if (s.startsWith("[") && s.endsWith("]") && s.length() > 2) {
+            s = s.substring(1, s.length() - 1).trim();
+        }
+        int slash = s.indexOf('/');
+        if (slash > 0) {
+            String prefix = s.substring(slash + 1).trim();
+            int pVal = parseIntOr(prefix, -1);
+            if (pVal >= 0 && pVal <= 128) {
+                s = s.substring(0, slash).trim();
+            }
+        }
+        return s;
+    }
+
+    /**
+     * Pure-Java IPv6 literal parser (zero DNS lookups). Supports {@code ::} zero-compression,
+     * full 8-group form, optional {@code [...]} brackets, and IPv4-embedded trailing quads.
+     */
+    public static byte[] parseIpv6Bytes(String raw) {
+        if (isBlank(raw)) return null;
+        String s = raw.trim();
+        if (s.startsWith("[") && s.endsWith("]") && s.length() > 2) {
+            s = s.substring(1, s.length() - 1).trim();
+        }
+        if (s.isEmpty() || s.indexOf(':') < 0 || s.indexOf('%') >= 0) {
+            return null;
+        }
+        int dc = s.indexOf("::");
+        int[] groups = new int[8];
+        if (dc >= 0) {
+            // Reject triple-colon ":::" and multiple "::" occurrences.
+            if (s.indexOf("::", dc + 1) >= 0) {
+                return null;
+            }
+            String left = s.substring(0, dc);
+            String right = s.substring(dc + 2);
+            int[] leftGroups = new int[8];
+            int leftCount = 0;
+            if (!left.isEmpty()) {
+                leftCount = parseIpv6Groups(left, leftGroups, false);
+                if (leftCount <= 0) return null;
+            }
+            int[] rightGroups = new int[8];
+            int rightCount = 0;
+            if (!right.isEmpty()) {
+                rightCount = parseIpv6Groups(right, rightGroups, true);
+                if (rightCount <= 0) return null;
+            }
+            if (leftCount + rightCount >= 8) {
+                return null;
+            }
+            System.arraycopy(leftGroups, 0, groups, 0, leftCount);
+            System.arraycopy(rightGroups, 0, groups, 8 - rightCount, rightCount);
+        } else {
+            int count = parseIpv6Groups(s, groups, true);
+            if (count != 8) return null;
+        }
+        byte[] out = new byte[16];
+        for (int i = 0; i < 8; i++) {
+            out[i * 2] = (byte) ((groups[i] >>> 8) & 0xFF);
+            out[i * 2 + 1] = (byte) (groups[i] & 0xFF);
+        }
+        return out;
+    }
+
+    private static int parseIpv6Groups(String part, int[] dst, boolean allowTrailingIpv4) {
+        String[] tokens = part.split(":", -1);
+        int count = 0;
+        for (int i = 0; i < tokens.length; i++) {
+            String tok = tokens[i];
+            if (tok.isEmpty()) return -1;
+            if (allowTrailingIpv4 && i == tokens.length - 1 && tok.indexOf('.') >= 0) {
+                Integer v4 = parseIpv4HostOrder(tok);
+                if (v4 == null || count + 2 > dst.length) return -1;
+                int ip = v4.intValue();
+                dst[count++] = (ip >>> 16) & 0xFFFF;
+                dst[count++] = ip & 0xFFFF;
+                continue;
+            }
+            int val = parseHexGroup(tok);
+            if (val < 0 || count >= dst.length) return -1;
+            dst[count++] = val;
+        }
+        return count;
+    }
+
+    private static int parseHexGroup(String tok) {
+        int len = tok.length();
+        if (len < 1 || len > 4) return -1;
+        int val = 0;
+        for (int i = 0; i < len; i++) {
+            char c = tok.charAt(i);
+            int d;
+            if (c >= '0' && c <= '9') d = c - '0';
+            else if (c >= 'a' && c <= 'f') d = 10 + (c - 'a');
+            else if (c >= 'A' && c <= 'F') d = 10 + (c - 'A');
+            else return -1;
+            val = (val << 4) | d;
+        }
+        return val;
     }
 
     static String extractJsonObject(String json, String key) {

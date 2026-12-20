@@ -1,5 +1,7 @@
 package org.colgram.core.net;
 
+import org.colgram.core.ColgramTelegramDcAddresses;
+
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -47,9 +49,63 @@ public final class MasqueUdpSession {
     private static final ConcurrentHashMap<Integer, UdpAssociateRelay> UDP_RELAYS = new ConcurrentHashMap<>();
     private static volatile int defaultTunnelIpv4HostOrder;
 
+    private static final byte[] TG_V6_DC1_MAIN = {
+            0x20, 0x01, 0x0B, 0x28, (byte) 0xF2, 0x3D, (byte) 0xF0, 0x01,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0A
+    };
+    private static final byte[] TG_V6_DC1_MEDIA = {
+            0x20, 0x01, 0x0B, 0x28, (byte) 0xF2, 0x3D, (byte) 0xF0, 0x01,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0E
+    };
+    private static final byte[] TG_V6_DC2_MAIN = {
+            0x20, 0x01, 0x06, 0x7C, 0x04, (byte) 0xE8, (byte) 0xF0, 0x02,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0A
+    };
+    private static final byte[] TG_V6_DC2_MEDIA = {
+            0x20, 0x01, 0x06, 0x7C, 0x04, (byte) 0xE8, (byte) 0xF0, 0x02,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0B
+    };
+    private static final byte[] TG_V6_DC3_MAIN = {
+            0x20, 0x01, 0x0B, 0x28, (byte) 0xF2, 0x3D, (byte) 0xF0, 0x03,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0A
+    };
+    private static final byte[] TG_V6_DC3_MEDIA = {
+            0x20, 0x01, 0x0B, 0x28, (byte) 0xF2, 0x3D, (byte) 0xF0, 0x03,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0E
+    };
+    private static final byte[] TG_V6_DC4_MAIN = {
+            0x20, 0x01, 0x06, 0x7C, 0x04, (byte) 0xE8, (byte) 0xF0, 0x04,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0A
+    };
+    private static final byte[] TG_V6_DC4_MEDIA = {
+            0x20, 0x01, 0x06, 0x7C, 0x04, (byte) 0xE8, (byte) 0xF0, 0x04,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0B
+    };
+    private static final byte[] TG_V6_DC4_API = {
+            0x20, 0x01, 0x06, 0x7C, 0x04, (byte) 0xE8, (byte) 0xF0, 0x04,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x09
+    };
+    private static final byte[] TG_V6_DC5_MAIN = {
+            0x20, 0x01, 0x0B, 0x28, (byte) 0xF2, 0x3F, (byte) 0xF0, 0x05,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0A
+    };
+    private static final byte[] TG_V6_DC5_MEDIA = {
+            0x20, 0x01, 0x0B, 0x28, (byte) 0xF2, 0x3F, (byte) 0xF0, 0x05,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0B
+    };
+
     private static final Map<String, byte[]> STATIC_TG_DOMAINS = buildStaticTgDomains();
+    private static final Map<String, byte[]> STATIC_TG_DOMAINS_V6 = buildStaticTgDomainsV6();
 
     private static final Map<String, DnsCacheEntry> DNS_CACHE =
+            Collections.synchronizedMap(new LinkedHashMap<String, DnsCacheEntry>(64, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, DnsCacheEntry> eldest) {
+                    return size() > DNS_CACHE_MAX_ENTRIES;
+                }
+            });
+
+    private static final Map<String, DnsCacheEntry> DNS_CACHE_V6 =
             Collections.synchronizedMap(new LinkedHashMap<String, DnsCacheEntry>(64, 0.75f, true) {
                 @Override
                 protected boolean removeEldestEntry(Map.Entry<String, DnsCacheEntry> eldest) {
@@ -102,7 +158,7 @@ public final class MasqueUdpSession {
             if (now >= cached.expiresAtMs) {
                 DNS_CACHE.remove(clean);
             } else {
-                byte[] ip = cached.ipv4;
+                byte[] ip = cached.ip;
                 return new byte[]{ip[0], ip[1], ip[2], ip[3]};
             }
         }
@@ -134,6 +190,179 @@ public final class MasqueUdpSession {
             return resolved;
         } finally {
             DNS_WAITERS.remove(srcPort, waiter);
+        }
+    }
+
+    /**
+     * Resolves {@code host} to an IPv6 address (16 bytes) via static Telegram v6 map or an
+     * in-tunnel DNS {@code AAAA} (QTYPE=28) query to {@code 1.1.1.1:53} over IPv4 UDP.
+     */
+    public static byte[] resolveIpv6(String host, long timeoutMs, MasqueH2Carrier carrier,
+                                     int tunnelIpv4HostOrder) {
+        if (host == null) return null;
+        String clean = stripBrackets(host.trim()).toLowerCase(Locale.US);
+        if (clean.isEmpty()) return null;
+
+        if (clean.indexOf(':') >= 0) {
+            return MasqueIdentityStore.parseIpv6Bytes(clean);
+        }
+        if (MasqueTcpFlow.NetPacketCodec.parseIpv4Literal(clean) != null) {
+            return null;
+        }
+        if (clean.endsWith(".")) {
+            clean = clean.substring(0, clean.length() - 1);
+            if (clean.isEmpty()) return null;
+        }
+
+        byte[] staticV6 = STATIC_TG_DOMAINS_V6.get(clean);
+        if (staticV6 != null) {
+            return Arrays.copyOf(staticV6, 16);
+        }
+
+        long now = MasqueTcpFlow.NetPacketCodec.nowMs();
+        DnsCacheEntry cached = DNS_CACHE_V6.get(clean);
+        if (cached != null) {
+            if (now >= cached.expiresAtMs) {
+                DNS_CACHE_V6.remove(clean);
+            } else if (cached.ip != null && cached.ip.length == 16) {
+                return Arrays.copyOf(cached.ip, 16);
+            }
+        }
+
+        if (carrier == null || !carrier.isOpen()) return null;
+
+        byte[] srcIp = MasqueTcpFlow.NetPacketCodec.intToIpv4Bytes(tunnelIpv4HostOrder);
+        int srcPort = allocUdpPort();
+        int txId = (srcPort ^ (int) System.nanoTime()) & 0xFFFF;
+        byte[] query = buildDnsAaaaQuery(clean, txId);
+        if (query == null) return null;
+        byte[] pkt = MasqueTcpFlow.NetPacketCodec.buildIpv4UdpPacket(
+                srcIp, DNS_SERVER_1111, srcPort, DNS_PORT, query, 0, query.length);
+
+        DnsWaiter waiter = new DnsWaiter();
+        DNS_WAITERS.put(srcPort, waiter);
+        try {
+            if (!carrier.tryEnqueueIpPacket(pkt, 0, pkt.length, MasqueH2Carrier.TX_PRIO_CTRL_UDP_DNS)) {
+                return null;
+            }
+            byte[] resp = waiter.await(Math.max(100L, timeoutMs));
+            if (resp == null) return null;
+            byte[] resolved = parseFirstDnsAaaaRecord(resp, txId);
+            if (resolved != null && resolved.length == 16) {
+                DNS_CACHE_V6.put(clean, new DnsCacheEntry(
+                        Arrays.copyOf(resolved, 16),
+                        MasqueTcpFlow.NetPacketCodec.nowMs() + DNS_CACHE_TTL_MS));
+                return resolved;
+            }
+            return null;
+        } finally {
+            DNS_WAITERS.remove(srcPort, waiter);
+        }
+    }
+
+    /**
+     * Dual-stack resolver returning either 4-byte IPv4 or 16-byte IPv6.
+     * Telegram domains prefer IPv6 when {@code tunnelV6} is present; general domains prefer IPv4
+     * with automatic {@code AAAA} fallback when {@code tunnelV6} is present.
+     */
+    public static byte[] resolveIp(String host, long timeoutMs, MasqueH2Carrier carrier,
+                                   int tunnelV4, byte[] tunnelV6) {
+        if (host == null) return null;
+        String clean = stripBrackets(host.trim()).toLowerCase(Locale.US);
+        if (clean.isEmpty()) return null;
+
+        byte[] literalV4 = MasqueTcpFlow.NetPacketCodec.parseIpv4Literal(clean);
+        if (literalV4 != null) {
+            return literalV4;
+        }
+
+        boolean hasV6 = (tunnelV6 != null && tunnelV6.length == 16);
+        if (clean.indexOf(':') >= 0) {
+            byte[] literalV6 = MasqueIdentityStore.parseIpv6Bytes(clean);
+            if (literalV6 != null) {
+                return hasV6 ? literalV6 : mapIpv6TelegramDcToIpv4(literalV6);
+            }
+            return null;
+        }
+
+        if (clean.endsWith(".")) {
+            clean = clean.substring(0, clean.length() - 1);
+            if (clean.isEmpty()) return null;
+        }
+
+        if (isTelegramDomain(clean) && hasV6) {
+            byte[] staticV6 = STATIC_TG_DOMAINS_V6.get(clean);
+            if (staticV6 != null) {
+                return Arrays.copyOf(staticV6, 16);
+            }
+            byte[] v6 = resolveIpv6(clean, timeoutMs, carrier, tunnelV4);
+            if (v6 != null) {
+                return v6;
+            }
+            byte[] v4 = resolveIpv4(clean, timeoutMs, carrier, tunnelV4);
+            if (v4 != null) {
+                byte[] upgraded = mapTelegramIpv4ToIpv6(v4);
+                return upgraded != null ? upgraded : v4;
+            }
+            return null;
+        }
+
+        byte[] v4 = resolveIpv4(clean, timeoutMs, carrier, tunnelV4);
+        if (v4 != null) {
+            return v4;
+        }
+        if (hasV6) {
+            return resolveIpv6(clean, timeoutMs, carrier, tunnelV4);
+        }
+        return null;
+    }
+
+    /** True when {@code host} belongs to Telegram core, web, API, media, or link domains. */
+    public static boolean isTelegramDomain(String host) {
+        if (host == null || host.isEmpty()) return false;
+        String clean = stripBrackets(host.trim()).toLowerCase(Locale.US);
+        if (clean.endsWith(".")) {
+            clean = clean.substring(0, clean.length() - 1);
+        }
+        if (clean.isEmpty()) return false;
+        return clean.equals("telegram.org") || clean.endsWith(".telegram.org")
+                || clean.equals("t.me") || clean.endsWith(".t.me")
+                || clean.equals("telegram.me") || clean.endsWith(".telegram.me")
+                || clean.equals("tg.dev") || clean.endsWith(".tg.dev")
+                || clean.equals("telegra.ph") || clean.endsWith(".telegra.ph")
+                || clean.equals("telegram-cdn.org") || clean.endsWith(".telegram-cdn.org")
+                || clean.equals("telesco.pe") || clean.endsWith(".telesco.pe");
+    }
+
+    /**
+     * Maps live-verified Telegram IPv4 DC1..5 and API/Web endpoints to their reachable IPv6
+     * counterparts inside Cloudflare WARP MASQUE {@code cf-connect-ip}. Returns {@code null}
+     * for non-Telegram or CDN IPv4 addresses.
+     */
+    public static byte[] mapTelegramIpv4ToIpv6(byte[] ipv4) {
+        if (ipv4 == null || ipv4.length != 4) return null;
+        int a = ipv4[0] & 0xFF;
+        int b = ipv4[1] & 0xFF;
+        int c = ipv4[2] & 0xFF;
+        int d = ipv4[3] & 0xFF;
+        // Must check Telegram Web/Bot API IPv4 endpoints BEFORE signedDcIdFor() so they map to ::9.
+        if (a == 149 && b == 154 && ((c == 167 && d == 99) || (c == 166 && d == 110))) {
+            return Arrays.copyOf(TG_V6_DC4_API, 16);
+        }
+        String ipStr = a + "." + b + "." + c + "." + d;
+        int signedDc = ColgramTelegramDcAddresses.signedDcIdFor(ipStr);
+        switch (signedDc) {
+            case 1:  return Arrays.copyOf(TG_V6_DC1_MAIN, 16);
+            case -1: return Arrays.copyOf(TG_V6_DC1_MEDIA, 16);
+            case 2:  return Arrays.copyOf(TG_V6_DC2_MAIN, 16);
+            case -2: return Arrays.copyOf(TG_V6_DC2_MEDIA, 16);
+            case 3:  return Arrays.copyOf(TG_V6_DC3_MAIN, 16);
+            case -3: return Arrays.copyOf(TG_V6_DC3_MEDIA, 16);
+            case 4:  return Arrays.copyOf(TG_V6_DC4_MAIN, 16);
+            case -4: return Arrays.copyOf(TG_V6_DC4_MEDIA, 16);
+            case 5:  return Arrays.copyOf(TG_V6_DC5_MAIN, 16);
+            case -5: return Arrays.copyOf(TG_V6_DC5_MEDIA, 16);
+            default: return null;
         }
     }
 
@@ -332,6 +561,7 @@ public final class MasqueUdpSession {
 
     static void clearCacheForTest() {
         DNS_CACHE.clear();
+        DNS_CACHE_V6.clear();
     }
 
     static void putCacheForTest(String host, byte[] ipv4, long ttlMs) {
@@ -417,12 +647,45 @@ public final class MasqueUdpSession {
         return Collections.unmodifiableMap(m);
     }
 
+    private static Map<String, byte[]> buildStaticTgDomainsV6() {
+        Map<String, byte[]> m = new HashMap<>();
+        String[] hosts = {
+                "api.telegram.org",
+                "telegram.org",
+                "t.me",
+                "core.telegram.org",
+                "web.telegram.org",
+                "pluto.web.telegram.org", "kws1.web.telegram.org", "zws1.web.telegram.org",
+                "pluto-1.web.telegram.org", "kws1-1.web.telegram.org",
+                "venus.web.telegram.org", "kws2.web.telegram.org", "zws2.web.telegram.org",
+                "venus-1.web.telegram.org", "kws2-1.web.telegram.org",
+                "aurora.web.telegram.org", "kws3.web.telegram.org", "zws3.web.telegram.org",
+                "aurora-1.web.telegram.org", "kws3-1.web.telegram.org",
+                "vesta.web.telegram.org", "kws4.web.telegram.org", "zws4.web.telegram.org",
+                "vesta-1.web.telegram.org", "kws4-1.web.telegram.org",
+                "flora.web.telegram.org", "kws5.web.telegram.org", "zws5.web.telegram.org",
+                "flora-1.web.telegram.org", "kws5-1.web.telegram.org"
+        };
+        for (String h : hosts) {
+            m.put(h, TG_V6_DC4_API);
+        }
+        return Collections.unmodifiableMap(m);
+    }
+
     private static void putDc(Map<String, byte[]> m, String host, int dc, boolean media) {
         byte[] ip = dcIpv4(dc, media);
         if (ip != null) m.put(host, ip);
     }
 
     static byte[] buildDnsAQuery(String host, int txId) {
+        return buildDnsQuery(host, txId, 1);
+    }
+
+    static byte[] buildDnsAaaaQuery(String host, int txId) {
+        return buildDnsQuery(host, txId, 28);
+    }
+
+    private static byte[] buildDnsQuery(String host, int txId, int qtype) {
         if (host == null || host.isEmpty() || host.length() > 253) return null;
         ByteArrayOutputStream out = new ByteArrayOutputStream(64);
         out.write((txId >>> 8) & 0xFF);
@@ -448,14 +711,23 @@ public final class MasqueUdpSession {
         }
         if (labels == 0) return null;
         out.write(0x00);
-        out.write(0x00);
-        out.write(0x01); // QTYPE=A
+        out.write((qtype >>> 8) & 0xFF);
+        out.write(qtype & 0xFF);
         out.write(0x00);
         out.write(0x01); // QCLASS=IN
         return out.toByteArray();
     }
 
     static byte[] parseFirstDnsARecord(byte[] msg, int expectedTxId) {
+        return parseFirstDnsRecord(msg, expectedTxId, 1, 4);
+    }
+
+    static byte[] parseFirstDnsAaaaRecord(byte[] msg, int expectedTxId) {
+        return parseFirstDnsRecord(msg, expectedTxId, 28, 16);
+    }
+
+    private static byte[] parseFirstDnsRecord(byte[] msg, int expectedTxId,
+                                              int expectedType, int expectedRdLen) {
         if (msg == null || msg.length < 12) return null;
         int txId = ((msg[0] & 0xFF) << 8) | (msg[1] & 0xFF);
         if (txId != expectedTxId) return null;
@@ -477,8 +749,8 @@ public final class MasqueUdpSession {
             int rdLen = ((msg[p + 8] & 0xFF) << 8) | (msg[p + 9] & 0xFF);
             p += 10;
             if (p + rdLen > msg.length) return null;
-            if (type == 1 && cls == 1 && rdLen == 4) {
-                return Arrays.copyOfRange(msg, p, p + 4);
+            if (type == expectedType && cls == 1 && rdLen == expectedRdLen) {
+                return Arrays.copyOfRange(msg, p, p + expectedRdLen);
             }
             p += rdLen;
         }
@@ -501,11 +773,11 @@ public final class MasqueUdpSession {
     }
 
     private static final class DnsCacheEntry {
-        final byte[] ipv4;
+        final byte[] ip;
         final long expiresAtMs;
 
-        DnsCacheEntry(byte[] ipv4, long expiresAtMs) {
-            this.ipv4 = ipv4;
+        DnsCacheEntry(byte[] ip, long expiresAtMs) {
+            this.ip = ip;
             this.expiresAtMs = expiresAtMs;
         }
     }

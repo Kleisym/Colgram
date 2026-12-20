@@ -15,6 +15,7 @@ import java.util.Arrays;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import javax.net.ssl.SSLSocket;
 
@@ -112,6 +113,9 @@ public final class MasqueH2Carrier {
     private volatile long peerWindowStalledSinceMs = 0L;
 
     // Watchdog & liveness telemetry (monotonic ms aligned with MasqueTcpFlow)
+    private final long openedAtMs = monotonicMs();
+    private final AtomicLong txBytes = new AtomicLong(0L);
+    private final AtomicLong rxBytes = new AtomicLong(0L);
     private volatile long writeInFlightSinceMs = 0L;
     private volatile long lastRxMs;
     private volatile long pingSentAtMs = 0L;
@@ -329,6 +333,11 @@ public final class MasqueH2Carrier {
      *       reset by ANY inbound H2 frame.</li>
      * </ul>
      */
+    /** Runs {@link #checkWatchdog(long, boolean, boolean)} using the carrier's monotonic clock. */
+    public void checkWatchdogNow(boolean foreground, boolean hasActiveFlows) {
+        checkWatchdog(monotonicMs(), foreground, hasActiveFlows);
+    }
+
     public void checkWatchdog(long nowMs, boolean foreground, boolean hasActiveFlows) {
         if (!open.get()) return;
 
@@ -408,6 +417,18 @@ public final class MasqueH2Carrier {
         return peerConnSendWindow;
     }
 
+    public long getOpenedAtMs() {
+        return openedAtMs;
+    }
+
+    public long getTxBytes() {
+        return txBytes.get();
+    }
+
+    public long getRxBytes() {
+        return rxBytes.get();
+    }
+
     /**
      * Idempotently closes this carrier, wakes/stops I/O threads, closes sockets, and invokes
      * {@link PacketHandler#onCarrierClosed(MasqueH2Carrier, String)} exactly once off lock.
@@ -415,11 +436,27 @@ public final class MasqueH2Carrier {
     public void close(String reason) {
         String why = (reason != null && !reason.isEmpty()) ? reason : "closed";
         closeTransportInternal();
-        if (closedNotified.compareAndSet(false, true) && handler != null) {
-            try {
-                handler.onCarrierClosed(this, why);
-            } catch (Throwable ignored) {}
+        if (closedNotified.compareAndSet(false, true)) {
+            long lifeMs = Math.max(0L, monotonicMs() - openedAtMs);
+            safeLogI("CLOSED " + edgeIp + ":" + edgePort
+                    + " mode=" + tlsMode
+                    + " reason=" + why
+                    + " lifeMs=" + lifeMs
+                    + " txBytes=" + txBytes.get()
+                    + " rxBytes=" + rxBytes.get()
+                    + " rttMs=" + lastPingRttMs);
+            if (handler != null) {
+                try {
+                    handler.onCarrierClosed(this, why);
+                } catch (Throwable ignored) {}
+            }
         }
+    }
+
+    private static void safeLogI(String msg) {
+        try {
+            android.util.Log.i("MasqueH2Carrier", msg);
+        } catch (Throwable ignored) {}
     }
 
     private void closeQuietlyNoCallback() {
@@ -723,6 +760,7 @@ public final class MasqueH2Carrier {
                 try {
                     out.write(batchBuf, 0, batchPos);
                     out.flush();
+                    txBytes.addAndGet(batchPos);
                 } finally {
                     writeInFlightSinceMs = 0L;
                 }
@@ -937,6 +975,7 @@ public final class MasqueH2Carrier {
 
     private boolean handleInboundDataFrame(int flags, byte[] payload, int frameLen) throws IOException {
         if (frameLen == 0) return true;
+        rxBytes.addAndGet(frameLen);
 
         // RFC 7540 Section 6.9.1: flow-control window accounts for full DATA frame payload incl. padding
         pendingRxCredit += frameLen;

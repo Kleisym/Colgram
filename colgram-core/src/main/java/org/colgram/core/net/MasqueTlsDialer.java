@@ -28,6 +28,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import javax.net.ssl.KeyManager;
 import javax.net.ssl.SNIHostName;
@@ -87,6 +88,20 @@ public final class MasqueTlsDialer {
     private static final int TCP_USER_TIMEOUT_MS = 18_000;
     private static final int KERNEL_SOCK_BUF_BYTES = 262_144;
     private static final int MAX_SPLIT_RECORD_BYTES = 128;
+
+    private static final boolean SKIP_CONSCRYPT_HIDDEN_API = detectSkipConscryptHiddenApi();
+    private static final AtomicBoolean CONSCRYPT_ENGINE_API_BLOCKED = new AtomicBoolean(false);
+    private static final AtomicBoolean CONSCRYPT_HOSTNAME_API_BLOCKED = new AtomicBoolean(false);
+
+    private static boolean detectSkipConscryptHiddenApi() {
+        try {
+            Class<?> buildVersion = Class.forName("android.os.Build$VERSION");
+            Field sdkInt = buildVersion.getField("SDK_INT");
+            return sdkInt.getInt(null) >= 36;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
 
     private MasqueTlsDialer() {}
 
@@ -470,7 +485,7 @@ public final class MasqueTlsDialer {
     }
 
     private static void clearConscryptHostname(SSLSocket ssl) {
-        if (ssl == null) return;
+        if (ssl == null || SKIP_CONSCRYPT_HIDDEN_API || CONSCRYPT_HOSTNAME_API_BLOCKED.get()) return;
         try {
             Method m = ssl.getClass().getMethod("setHostname", String.class);
             m.invoke(ssl, new Object[]{null});
@@ -489,6 +504,7 @@ public final class MasqueTlsDialer {
                 return;
             } catch (Throwable ignored) {}
         }
+        CONSCRYPT_HOSTNAME_API_BLOCKED.set(true);
     }
 
     private static String queryNegotiatedAlpn(SSLSocket ssl) {
@@ -514,7 +530,7 @@ public final class MasqueTlsDialer {
      * {@code org.conscrypt.*} imports) so custom {@link Socket} wrappers never crash on Android 7-10.
      */
     static void enableConscryptEngineSocket(SSLSocketFactory factory) {
-        if (factory == null) return;
+        if (factory == null || SKIP_CONSCRYPT_HIDDEN_API || CONSCRYPT_ENGINE_API_BLOCKED.get()) return;
         try {
             for (Class<?> c = factory.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
                 try {
@@ -550,6 +566,7 @@ public final class MasqueTlsDialer {
                 } catch (NoSuchFieldException ignored) {}
             }
         } catch (Throwable ignored) {}
+        CONSCRYPT_ENGINE_API_BLOCKED.set(true);
     }
 
     static Socket wrapRecordSplitSocket(Socket raw, String sniHost) throws IOException {

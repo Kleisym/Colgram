@@ -62,6 +62,11 @@ public final class ColgramMasqueVpnService extends VpnService {
     private volatile int consecutiveHeartbeatMisses;
     private volatile int reconnectFailures;
     private volatile long lastPhysicalHandle = -1L;
+    private volatile org.colgram.core.net.MasqueH2Carrier v2Carrier;
+    private volatile java.io.FileOutputStream v2TunOut;
+    private final Object v2TunWriteLock = new Object();
+    private static final long V2_ENROL_BUDGET_MS = 10_000L;
+    private static final int V2_EDGE_DIAL_TIMEOUT_MS = 3_500;
     private android.net.ConnectivityManager.NetworkCallback physicalCallback;
     private Runnable pendingNetworkReconnect;
     private Runnable pendingNetworkProbe;
@@ -151,10 +156,55 @@ public final class ColgramMasqueVpnService extends VpnService {
         }
     }
 
+    private boolean isV2Mode() {
+        try {
+            return ColgramConfig.isNetPulseMobileV2Enabled();
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
+
     private boolean isNativeSessionHealthy() {
+        if (isV2Mode()) {
+            org.colgram.core.net.MasqueH2Carrier c = v2Carrier;
+            return c != null && c.isOpen();
+        }
         if (!ColgramMasqueNative.isLoadedInThisProcess()) return false;
         String stage = ColgramMasqueNative.sessionProgress();
         return stage != null && !stage.startsWith("failed") && !stage.startsWith("none");
+    }
+
+    private long[] currentSessionCapsuleCounters() {
+        if (isV2Mode()) {
+            org.colgram.core.net.MasqueH2Carrier c = v2Carrier;
+            if (c == null) return new long[]{-1L, -1L};
+            return new long[]{c.getTxBytes(), c.getRxBytes()};
+        }
+        return parseNativeCapsuleCounters(ColgramMasqueNative.capsuleStats());
+    }
+
+    static int classifyTunPacketPriority(byte[] buf, int len) {
+        if (buf == null || len < 20) return org.colgram.core.net.MasqueH2Carrier.TX_PRIO_INTERACTIVE;
+        int ver = (buf[0] >>> 4) & 0x0F;
+        if (ver == 4) {
+            int proto = buf[9] & 0xFF;
+            if (proto == 17 || proto == 1 || (proto == 6 && len <= 128)) {
+                return org.colgram.core.net.MasqueH2Carrier.TX_PRIO_CTRL_UDP_DNS;
+            }
+            return len <= 1_024
+                    ? org.colgram.core.net.MasqueH2Carrier.TX_PRIO_INTERACTIVE
+                    : org.colgram.core.net.MasqueH2Carrier.TX_PRIO_BULK;
+        }
+        if (ver == 6 && len >= 40) {
+            int nh = buf[6] & 0xFF;
+            if (nh == 17 || nh == 58 || (nh == 6 && len <= 148)) {
+                return org.colgram.core.net.MasqueH2Carrier.TX_PRIO_CTRL_UDP_DNS;
+            }
+            return len <= 1_024
+                    ? org.colgram.core.net.MasqueH2Carrier.TX_PRIO_INTERACTIVE
+                    : org.colgram.core.net.MasqueH2Carrier.TX_PRIO_BULK;
+        }
+        return org.colgram.core.net.MasqueH2Carrier.TX_PRIO_INTERACTIVE;
     }
 
     private final Runnable heartbeat = new Runnable() {
@@ -182,6 +232,48 @@ public final class ColgramMasqueVpnService extends VpnService {
                 foregroundSafe("WARP: ожидание сети…");
                 handler.removeCallbacks(this);
                 handler.postDelayed(this, OFFLINE_HEARTBEAT_INTERVAL_MS);
+                return;
+            }
+            if (isV2Mode()) {
+                org.colgram.core.net.MasqueH2Carrier c = v2Carrier;
+                if (c == null || !c.isOpen()) {
+                    if (reconnectFailures < MAX_RECONNECT_FAILURES) {
+                        scheduleReconnect("v2-carrier-closed", 500L);
+                        return;
+                    }
+                    fail("Соединение WARP прервано");
+                    return;
+                }
+                c.checkWatchdogNow(ColgramPowerGuard.isScreenInteractive(ColgramMasqueVpnService.this), true);
+                if (!c.isOpen()) {
+                    if (reconnectFailures < MAX_RECONNECT_FAILURES) {
+                        scheduleReconnect("v2-watchdog", 500L);
+                        return;
+                    }
+                    fail("Соединение WARP потеряно (нет ответа от шлюза)");
+                    return;
+                }
+                long curTx = packetsHandled;
+                long curRx = repliesWritten;
+                long txDelta = Math.max(0L, curTx - lastHeartbeatTx);
+                long rxDelta = Math.max(0L, curRx - lastHeartbeatRx);
+                lastHeartbeatTx = curTx;
+                lastHeartbeatRx = curRx;
+                long[] cStats = currentSessionCapsuleCounters();
+                if (cStats[0] >= 0L && cStats[1] >= 0L) {
+                    if (lastNativeSent >= 0L && lastNativeRecv >= 0L) {
+                        txDelta = Math.max(txDelta, Math.max(0L, cStats[0] - lastNativeSent));
+                        rxDelta = Math.max(rxDelta, Math.max(0L, cStats[1] - lastNativeRecv));
+                    }
+                    lastNativeSent = cStats[0];
+                    lastNativeRecv = cStats[1];
+                }
+                consecutiveBlackoutChecks = 0;
+                consecutiveHeartbeatMisses = 0;
+                reconnectFailures = 0;
+                lastHeartbeatZeroTrafficDelta = (txDelta == 0L && rxDelta == 0L);
+                report(ColgramWarpState.UP, null);
+                handler.postDelayed(this, nextHeartbeatDelayMs());
                 return;
             }
             String stage = ColgramMasqueNative.sessionProgress();
@@ -351,6 +443,7 @@ public final class ColgramMasqueVpnService extends VpnService {
 
     @Override public void onCreate() {
         super.onCreate();
+        try { ColgramConfig.init(getApplicationContext()); } catch (Throwable ignored) {}
         cleanupScheduled.set(false);
         userStopped = false;
         ensureNotificationChannel();
@@ -493,6 +586,14 @@ public final class ColgramMasqueVpnService extends VpnService {
                 }
                 handler.removeCallbacks(heartbeat);
                 running = false;
+                org.colgram.core.net.MasqueH2Carrier oldV2 = v2Carrier;
+                v2Carrier = null;
+                synchronized (v2TunWriteLock) {
+                    v2TunOut = null;
+                }
+                if (oldV2 != null) {
+                    try { oldV2.close("reconnect"); } catch (Throwable ignored) {}
+                }
                 ParcelFileDescriptor oldTun = tun;
                 tun = null;
                 if (oldTun != null) {
@@ -543,18 +644,20 @@ public final class ColgramMasqueVpnService extends VpnService {
         worker.start();
         // Native starts on its worker. Relay only progress from this attempt, and
         // stop polling as soon as the service owns an established TUN.
-        handler.postDelayed(new Runnable() {
-            @Override public void run() {
-                if (generation != attempt || running || worker == null || !worker.isAlive()) return;
-                if ("enrolling".equals(startupStage) && ColgramMasqueNative.isLoadedInThisProcess()) {
-                    String progress = ColgramMasqueNative.sessionProgress();
-                    if (progress != null && progress.startsWith("dialing")) {
-                        reportDialingFromPoll(attempt);
+        if (!isV2Mode()) {
+            handler.postDelayed(new Runnable() {
+                @Override public void run() {
+                    if (generation != attempt || running || worker == null || !worker.isAlive()) return;
+                    if ("enrolling".equals(startupStage) && ColgramMasqueNative.isLoadedInThisProcess()) {
+                        String progress = ColgramMasqueNative.sessionProgress();
+                        if (progress != null && progress.startsWith("dialing")) {
+                            reportDialingFromPoll(attempt);
+                        }
                     }
+                    if ("enrolling".equals(startupStage)) handler.postDelayed(this, 350L);
                 }
-                if ("enrolling".equals(startupStage)) handler.postDelayed(this, 350L);
-            }
-        }, 350L);
+            }, 350L);
+        }
     }
 
     private synchronized void scheduleReconnect(String reason, long delayMs) {
@@ -578,6 +681,14 @@ public final class ColgramMasqueVpnService extends VpnService {
                 final long nextAttempt = ++generation;
                 running = false;
                 handler.removeCallbacks(heartbeat);
+                org.colgram.core.net.MasqueH2Carrier oldV2 = v2Carrier;
+                v2Carrier = null;
+                synchronized (v2TunWriteLock) {
+                    v2TunOut = null;
+                }
+                if (oldV2 != null) {
+                    try { oldV2.close("reconnect"); } catch (Throwable ignored) {}
+                }
                 ParcelFileDescriptor oldTun = tun;
                 tun = null;
                 if (oldTun != null) {
@@ -603,6 +714,10 @@ public final class ColgramMasqueVpnService extends VpnService {
                            boolean closePrevious, int retryAttempt) {
         try {
             if (!isVpnPreparedSafe()) throw new NonRecoverableBootstrapException("Нужно разрешение Android на VPN");
+            if (isV2Mode()) {
+                bootstrapV2(attempt, retryAttempt);
+                return;
+            }
             if (!ColgramMasqueNative.isAvailable()) throw new NonRecoverableBootstrapException(ColgramMasqueNative.unavailableReason());
             // CG41 P0 #3: Resolve MASQUE edge candidates off the main thread, passing this Service context.
             String[] candidates = edgeCandidates;
@@ -736,6 +851,253 @@ public final class ColgramMasqueVpnService extends VpnService {
                 stopTunnel();
                 handler.post(this::stopSelf);
             }
+        }
+    }
+
+    private void bootstrapV2(long attempt, int retryAttempt) throws Exception {
+        // Before builder.establish(), no VPN route exists yet, so pass null protector during
+        // enrolment to allow NATIVE_OOB_SPLIT against api.cloudflareclient.com on RU LTE TSPU.
+        org.colgram.core.net.MasqueIdentityStore.ProtectSocket enrolProtect =
+                (tun == null) ? null : this::protect;
+        long enrolDeadlineNs = System.nanoTime() + (V2_ENROL_BUDGET_MS * 1_000_000L);
+        org.colgram.core.net.MasqueIdentityStore.Identity identity =
+                org.colgram.core.net.MasqueIdentityStore.loadOrUpgradeIpv6(
+                        getApplicationContext(), enrolDeadlineNs, enrolProtect);
+        if (identity == null) {
+            throw new IllegalStateException("Не удалось получить ключ WARP MASQUE");
+        }
+        if (!current(attempt)) return;
+
+        report(ColgramWarpState.STARTING, null, "dialing");
+        String customHost = "";
+        int customPort = 443;
+        if (explicitEdgeOverride != null && !explicitEdgeOverride.trim().isEmpty()) {
+            String raw = explicitEdgeOverride.trim();
+            if (raw.startsWith("[")) {
+                int close = raw.indexOf(']');
+                if (close > 1) {
+                    customHost = raw.substring(1, close).trim();
+                    if (close + 2 < raw.length() && raw.charAt(close + 1) == ':') {
+                        try { customPort = Integer.parseInt(raw.substring(close + 2).trim()); } catch (NumberFormatException ignored) {}
+                    }
+                }
+            } else {
+                int colon = raw.lastIndexOf(':');
+                if (colon > 0 && raw.indexOf(':') == colon) {
+                    customHost = raw.substring(0, colon).trim();
+                    try { customPort = Integer.parseInt(raw.substring(colon + 1).trim()); } catch (NumberFormatException ignored) {}
+                } else {
+                    customHost = raw;
+                }
+            }
+        }
+        String[] edges = org.colgram.core.net.MasqueTlsDialer.orderedEdges(customHost, retryAttempt);
+        org.colgram.core.net.MasqueTlsDialer.TlsMode[] modes = new org.colgram.core.net.MasqueTlsDialer.TlsMode[]{
+                org.colgram.core.net.MasqueTlsDialer.TlsMode.NO_SNI,
+                org.colgram.core.net.MasqueTlsDialer.TlsMode.RECORD_SPLIT,
+                org.colgram.core.net.MasqueTlsDialer.TlsMode.PLAIN
+        };
+        org.colgram.core.net.MasqueIdentityStore.ProtectSocket edgeProtect = this::protect;
+        org.colgram.core.net.MasqueH2Carrier opened = null;
+        Throwable lastErr = null;
+        org.colgram.core.net.MasqueH2Carrier.PacketHandler handlerBridge =
+                new org.colgram.core.net.MasqueH2Carrier.PacketHandler() {
+                    @Override
+                    public void onInboundIpPacket(org.colgram.core.net.MasqueH2Carrier carrier,
+                                                  byte[] pkt, int offset, int length) {
+                        if (!running || v2Carrier != carrier || pkt == null || length < 20) return;
+                        synchronized (v2TunWriteLock) {
+                            java.io.FileOutputStream out = v2TunOut;
+                            if (out == null) return;
+                            try {
+                                out.write(pkt, offset, length);
+                                repliesWritten++;
+                            } catch (Throwable ignored) {}
+                        }
+                    }
+
+                    @Override
+                    public void onCarrierClosed(org.colgram.core.net.MasqueH2Carrier carrier, String reason) {
+                        if (v2Carrier == carrier && running && current(attempt)
+                                && !userStopped && !cleanupScheduled.get()) {
+                            Log.w(TAG, "WARP V2 carrier closed (" + reason + "); reconnecting");
+                            running = false;
+                            if (reconnectFailures < MAX_RECONNECT_FAILURES) {
+                                scheduleReconnect("v2-closed:" + reason, 350L);
+                            } else {
+                                fail("Соединение WARP прервано (" + reason + ")");
+                            }
+                        }
+                    }
+                };
+
+        outer:
+        for (int i = 0; i < Math.min(edges.length, 6); i++) {
+            if (!current(attempt)) break;
+            String edgeIp = edges[i];
+            int port = (!customHost.isEmpty() && customHost.equalsIgnoreCase(edgeIp)) ? customPort : 443;
+            for (org.colgram.core.net.MasqueTlsDialer.TlsMode mode : modes) {
+                if (!current(attempt)) break outer;
+                try {
+                    org.colgram.core.net.MasqueTlsDialer.DialResult dialed =
+                            org.colgram.core.net.MasqueTlsDialer.dialEdge(
+                                    edgeIp, port, identity, mode, V2_EDGE_DIAL_TIMEOUT_MS, edgeProtect);
+                    long h2DeadlineNs = System.nanoTime() + (V2_EDGE_DIAL_TIMEOUT_MS * 1_000_000L);
+                    org.colgram.core.net.MasqueH2Carrier c =
+                            org.colgram.core.net.MasqueH2Carrier.open(dialed, handlerBridge, h2DeadlineNs);
+                    if (c != null && c.isOpen()) {
+                        opened = c;
+                        activeEdge = edgeIp + ":" + port;
+                        Log.i(TAG, "WARP V2 OPEN " + edgeIp + ":" + port + " mode=" + mode
+                                + " v6=" + identity.hasTunnelIpv6());
+                        break outer;
+                    }
+                    if (c != null) c.close("v2-not-open");
+                } catch (Throwable ex) {
+                    lastErr = ex;
+                    Log.w(TAG, "WARP V2 dial " + edgeIp + ":" + port + " mode=" + mode
+                            + " -> " + ex.getClass().getSimpleName() + ": " + ex.getMessage());
+                }
+            }
+        }
+        if (opened == null) {
+            throw new IllegalStateException(lastErr != null && lastErr.getMessage() != null
+                    ? ("WARP шлюз недоступен: " + lastErr.getMessage())
+                    : "WARP шлюз недоступен");
+        }
+        if (!current(attempt)) {
+            opened.close("v2-cancelled");
+            return;
+        }
+
+        int v4Host = identity.tunnelIpv4();
+        byte[] v4Bytes = new byte[]{
+                (byte) (v4Host >>> 24), (byte) (v4Host >>> 16), (byte) (v4Host >>> 8), (byte) v4Host
+        };
+        InetAddress ipV4 = InetAddress.getByAddress(v4Bytes);
+        byte[] v6Bytes = identity.tunnelIpv6();
+        lastTrace = "warp=on (masque-h2-v2 " + opened.getEdgeIp() + " " + opened.getTlsMode() + ")";
+
+        android.net.ConnectivityManager cm =
+                (android.net.ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+        android.net.Network physical = findBestPhysicalNetwork(cm);
+        if (physical != null) {
+            lastPhysicalHandle = networkHandleOf(physical);
+        }
+        Builder builder = new Builder().setSession("Colgram WARP").setMtu(1280)
+                .addAddress(ipV4, 32).addRoute("0.0.0.0", 0).addDnsServer("1.1.1.1").setBlocking(true);
+        if (v6Bytes != null && v6Bytes.length == 16) {
+            try {
+                builder.addAddress(InetAddress.getByAddress(v6Bytes), 128)
+                        .addRoute("::", 0)
+                        .addDnsServer("2606:4700:4700::1111");
+            } catch (Throwable ignored) {}
+        }
+        try {
+            ColgramConfig.init(getApplicationContext());
+            if (ColgramConfig.isExcludeStockTelegramFromVpn()) {
+                try {
+                    builder.addDisallowedApplication(STOCK_TELEGRAM_PACKAGE);
+                    Log.i(TAG, "excluded " + STOCK_TELEGRAM_PACKAGE + " from WARP TUN per user setting");
+                } catch (android.content.pm.PackageManager.NameNotFoundException ignored) {}
+            }
+        } catch (Throwable ignored) {}
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+            try {
+                builder.setMetered(isPhysicalNetworkMetered(cm, physical));
+            } catch (Throwable ignored) {}
+        }
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.LOLLIPOP_MR1
+                && physical != null) {
+            try {
+                builder.setUnderlyingNetworks(new android.net.Network[]{physical});
+            } catch (Throwable ignored) {}
+        }
+        ParcelFileDescriptor descriptor = builder.establish();
+        if (descriptor == null) {
+            opened.close("v2-tun-null");
+            if (!isVpnPreparedSafe()) {
+                throw new NonRecoverableBootstrapException("Разрешение Android VPN отозвано");
+            }
+            throw new IllegalStateException("Android не создал интерфейс VPN");
+        }
+        FileOutputStream tunOut = new FileOutputStream(descriptor.getFileDescriptor());
+        synchronized (this) {
+            if (!current(attempt)) {
+                try { tunOut.close(); } catch (Throwable ignored) {}
+                try { descriptor.close(); } catch (Throwable ignored) {}
+                opened.close("v2-cancelled");
+                return;
+            }
+            tun = descriptor;
+            v2Carrier = opened;
+            synchronized (v2TunWriteLock) {
+                v2TunOut = tunOut;
+            }
+            running = true;
+            consecutiveHeartbeatMisses = 0;
+            consecutiveBlackoutChecks = 0;
+            reconnectFailures = 0;
+            lastHeartbeatZeroTrafficDelta = false;
+            lastHeartbeatTx = packetsHandled;
+            lastHeartbeatRx = repliesWritten;
+            lastNativeSent = opened.getTxBytes();
+            lastNativeRecv = opened.getRxBytes();
+            warpVerdict = "warp=on";
+        }
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.LOLLIPOP_MR1) {
+            try {
+                setUnderlyingNetworks(physical != null ? new android.net.Network[]{physical} : null);
+            } catch (Throwable ignored) {}
+        }
+        report(ColgramWarpState.UP, null);
+        handler.post(() -> {
+            if (generation == attempt && running) {
+                foregroundSafe("WARP: защищённый канал подключён");
+                handler.removeCallbacks(heartbeat);
+                handler.postDelayed(heartbeat, nextHeartbeatDelayMs());
+            }
+        });
+        try (FileInputStream in = new FileInputStream(descriptor.getFileDescriptor())) {
+            byte[] buffer = new byte[32767];
+            int idleReads = 0;
+            while (running && current(attempt) && opened.isOpen()) {
+                int read = in.read(buffer);
+                if (read < 0) break;
+                if (read == 0) {
+                    idleReads = Math.min(8, idleReads + 1);
+                    Thread.sleep(Math.min(250L, 10L + (idleReads * 30L)));
+                    continue;
+                }
+                idleReads = 0;
+                byte[] quicReject = ColgramQuicRejector.buildSyntheticTunRejectPacket(buffer, read);
+                if (quicReject != null) {
+                    synchronized (v2TunWriteLock) {
+                        FileOutputStream out = v2TunOut;
+                        if (out != null) {
+                            try {
+                                out.write(quicReject);
+                                repliesWritten++;
+                                continue;
+                            } catch (Throwable ignored) {}
+                        }
+                    }
+                }
+                int prio = classifyTunPacketPriority(buffer, read);
+                opened.tryEnqueueIpPacket(buffer, 0, read, prio);
+                packetsHandled++;
+            }
+        } finally {
+            synchronized (v2TunWriteLock) {
+                if (v2TunOut == tunOut) {
+                    v2TunOut = null;
+                }
+            }
+            try { tunOut.close(); } catch (Throwable ignored) {}
+        }
+        if (current(attempt) && !userStopped && !cleanupScheduled.get()) {
+            running = false;
+            throw new java.io.EOFException("VPN-интерфейс WARP закрыт");
         }
     }
 
@@ -1059,7 +1421,7 @@ public final class ColgramMasqueVpnService extends VpnService {
         }
         final long baseTunTx = packetsHandled;
         final long baseTunRx = repliesWritten;
-        long[] initNative = parseNativeCapsuleCounters(ColgramMasqueNative.capsuleStats());
+        long[] initNative = currentSessionCapsuleCounters();
         final long baseNativeSent = initNative[0];
         final long baseNativeRecv = initNative[1];
         Runnable probe = () -> {
@@ -1080,7 +1442,7 @@ public final class ColgramMasqueVpnService extends VpnService {
             long tunRxDelta = Math.max(0L, repliesWritten - baseTunRx);
             long nativeTxDelta = 0L;
             long nativeRxDelta = 0L;
-            long[] nowNative = parseNativeCapsuleCounters(ColgramMasqueNative.capsuleStats());
+            long[] nowNative = currentSessionCapsuleCounters();
             if (baseNativeSent >= 0L && nowNative[0] >= baseNativeSent) {
                 nativeTxDelta = nowNative[0] - baseNativeSent;
             }
@@ -1196,6 +1558,18 @@ public final class ColgramMasqueVpnService extends VpnService {
         worker = null; receiver = null;
         if (!terminalReported) {
             report(ColgramWarpState.STOPPED, null);
+        }
+        org.colgram.core.net.MasqueH2Carrier carrierToClose = v2Carrier;
+        v2Carrier = null;
+        synchronized (v2TunWriteLock) {
+            v2TunOut = null;
+        }
+        if (carrierToClose != null) {
+            Thread v2Cleanup = new Thread(() -> {
+                try { carrierToClose.close("service-stop"); } catch (Throwable ignored) {}
+            }, "colgram-masque-v2-close");
+            v2Cleanup.setDaemon(true);
+            v2Cleanup.start();
         }
         // Only this isolated process owns the native library. Teardown never loads
         // a Go runtime into Telegram's UI and never blocks Android's lifecycle thread.
