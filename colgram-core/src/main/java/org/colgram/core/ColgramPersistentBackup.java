@@ -58,8 +58,20 @@ public final class ColgramPersistentBackup {
     private static final int HEADER_LEN = ColgramBackupCodec.HEADER_LEN;
     private static final int MAX_ENTRY_BYTES = ColgramBackupCodec.MAX_ENTRY_BYTES;
     private static final int MAX_TOTAL_BYTES = ColgramBackupCodec.MAX_TOTAL_BYTES;
-    private static final int MAX_VAULT_DB_BYTES = 16 * 1024 * 1024;
+    public static final int MAX_VAULT_DB_BYTES = 128 * 1024 * 1024;
+    private static final int VAULT_DB_CHUNK_BYTES = 24 * 1024 * 1024;
+    private static final String VAULT_DB_ENTRY = "databases/colgram_vault.db";
+    private static final String VAULT_DB_GZ_ENTRY = "databases/colgram_vault.db.gz";
+    private static final String VAULT_DB_GZ_PART_PREFIX = "databases/colgram_vault.db.gz.part";
     private static final int MAX_ACCOUNT_SLOTS = 5;
+
+    private static final String[] SNAPSHOT_VAULT_MANIFEST_REL_PATHS = {
+            "colgram_vault/colgram_antidelete_pins_v1.tsv.gz",
+            "colgram_vault/colgram_cloud_vault_v1.tsv.gz",
+            "colgram_vault/colgram_cloud_vault_pending_v1.tsv.gz",
+            "colgram_storage_index_v1.tsv.gz",
+            "colgram_vault/colgram_storage_index_v1.tsv.gz"
+    };
 
     private static final long AUTO_BACKUP_DEBOUNCE_MS = 6_000L;
     private static final long AUTO_BACKUP_MIN_INTERVAL_MS = 15L * 60L * 1000L;
@@ -107,6 +119,10 @@ public final class ColgramPersistentBackup {
             "mainconfig.xml",
             "colgram_proxies.xml",
             "colgram_account_vault.xml",
+            "colgram_local_profile.xml",
+            "colgram_warp_masque.xml",
+            "colgram_traffic_saver.xml",
+            "colgram_cloud_vault.xml",
             "colgram_bot_tokens_global.xml",
             "colgram_bot_account_0.xml", "colgram_bot_account_1.xml",
             "colgram_bot_account_2.xml", "colgram_bot_account_3.xml",
@@ -362,6 +378,9 @@ public final class ColgramPersistentBackup {
             for (int a = 1; a < MAX_ACCOUNT_SLOTS; a++) {
                 appendDatDirStats(sb, new File(filesDir, "account" + a), "f/a" + a + "/");
             }
+            for (String rel : SNAPSHOT_VAULT_MANIFEST_REL_PATHS) {
+                appendFileStat(sb, "m/" + rel, new File(filesDir, rel));
+            }
         }
         if (dbFile != null) {
             appendFileStat(sb, "d/db", dbFile);
@@ -612,6 +631,8 @@ public final class ColgramPersistentBackup {
 
                 int restoredFiles = 0;
                 Map<String, byte[]> rawVaultBundles = new LinkedHashMap<>();
+                boolean hasCompressedVaultDb = entries.containsKey(VAULT_DB_GZ_ENTRY)
+                        || hasChunkedVaultDbEntries(entries);
 
                 for (Map.Entry<String, byte[]> e : entries.entrySet()) {
                     String rel = e.getKey();
@@ -623,6 +644,9 @@ public final class ColgramPersistentBackup {
                             rawVaultBundles.put(vk, data);
                         }
                         continue;
+                    }
+                    if (VAULT_DB_GZ_ENTRY.equals(rel) || rel.startsWith(VAULT_DB_GZ_PART_PREFIX)) {
+                        continue; // Restored together via restoreVaultDbEntries() below.
                     }
                     File target;
                     if (rel.startsWith("shared_prefs/")) {
@@ -657,6 +681,13 @@ public final class ColgramPersistentBackup {
                     }
                     writeAtomic(target, data);
                     restoredFiles++;
+                }
+
+                if (hasCompressedVaultDb) {
+                    closeAndResetColgramDatabase();
+                    if (restoreVaultDbEntries(entries, dbDir)) {
+                        restoredFiles++;
+                    }
                 }
 
                 int restoredVault = 0;
@@ -727,6 +758,9 @@ public final class ColgramPersistentBackup {
         return countLocalActiveAccounts(app) > 0;
     }
 
+    private static final java.util.regex.Pattern EMPTY_USER_XML_RE =
+            java.util.regex.Pattern.compile("name=\"user\"[^>]*/\\s*>|name=\"user\"[^>]*>\\s*</string>");
+
     private static int countLocalActiveAccounts(Context app) {
         int count = 0;
         File prefsDir = new File(app.getApplicationInfo().dataDir, "shared_prefs");
@@ -736,7 +770,7 @@ public final class ColgramPersistentBackup {
             if (f.isFile() && f.length() > 64) {
                 try {
                     String text = new String(readFileBytes(f), StandardCharsets.UTF_8);
-                    if (text.contains("name=\"user\"") && !text.contains("name=\"user\"></string>")) {
+                    if (text.contains("name=\"user\"") && !EMPTY_USER_XML_RE.matcher(text).find()) {
                         count++;
                     }
                 } catch (Throwable ignored) {}
@@ -745,13 +779,13 @@ public final class ColgramPersistentBackup {
         return count;
     }
 
-    private static Map<String, byte[]> collectSnapshotEntries(Context app, Map<String, byte[]> decryptedVault) {
+    private static Map<String, byte[]> collectSnapshotEntries(Context app, Map<String, byte[]> decryptedVault) throws Exception {
         Map<String, byte[]> entries = new LinkedHashMap<>();
         File dataDir = new File(app.getApplicationInfo().dataDir);
         File prefsDir = new File(dataDir, "shared_prefs");
         File filesDir = app.getFilesDir();
 
-        // 1. Account configs, bot tokens, Colgram secure config, proxies, vault pin metadata
+        // 1. Account configs, bot tokens, Colgram secure config, proxies, vault pin metadata, traffic/cloud vault prefs
         for (String name : SNAPSHOT_PREF_FILES) {
             File prefFile = new File(prefsDir, name);
             if ("colgram_account_vault.xml".equals(name)) {
@@ -768,7 +802,7 @@ public final class ColgramPersistentBackup {
             }
         }
 
-        // 2. Native MTProto session auth keys & DC configs (slots 0..4)
+        // 2. Native MTProto session auth keys & DC configs (slots 0..4) + Vault/Index TSV manifests
         collectDatFiles(entries, filesDir, "files/");
         for (int a = 1; a < MAX_ACCOUNT_SLOTS; a++) {
             File accDir = new File(filesDir, "account" + a);
@@ -776,6 +810,7 @@ public final class ColgramPersistentBackup {
                 collectDatFiles(entries, accDir, "files/account" + a + "/");
             }
         }
+        collectVaultManifestEntries(filesDir, entries);
 
         // 3. Decrypted vaulted accounts (re-encrypted inside our reinstall-stable envelope)
         if (decryptedVault != null) {
@@ -787,18 +822,157 @@ public final class ColgramPersistentBackup {
             }
         }
 
-        // 4. Colgram Anti-Delete / Edit History SQLite vault (checkpoint WAL first)
-        try {
-            File dbFile = app.getDatabasePath("colgram_vault.db");
-            if (dbFile != null && dbFile.isFile() && dbFile.length() > 0 && dbFile.length() <= MAX_VAULT_DB_BYTES) {
-                try {
-                    ColgramDatabase.getInstance(app).compactOwnDatabase();
-                } catch (Throwable ignored) {}
-                addFileIfPresent(entries, "databases/colgram_vault.db", dbFile, MAX_VAULT_DB_BYTES);
-            }
-        } catch (Throwable ignored) {}
+        // 4. Colgram Anti-Delete / Edit History SQLite vault (checkpoint WAL first; explicit error if > 128 MB)
+        File dbFile = app.getDatabasePath("colgram_vault.db");
+        if (dbFile != null && dbFile.isFile() && dbFile.length() > 0L) {
+            try {
+                ColgramDatabase.getInstance(app).compactOwnDatabase();
+            } catch (Throwable ignored) {}
+            collectVaultDbEntries(dbFile, entries);
+        }
 
         return entries;
+    }
+
+    /** Includes Anti-Delete pins, Cloud Vault index/pending queue, and Storage Index TSV manifests. */
+    static void collectVaultManifestEntries(File filesDir, Map<String, byte[]> entries) {
+        if (filesDir == null || entries == null) return;
+        for (String rel : SNAPSHOT_VAULT_MANIFEST_REL_PATHS) {
+            File f = new File(filesDir, rel);
+            addFileIfPresent(entries, "files/" + rel, f, MAX_ENTRY_BYTES);
+        }
+    }
+
+    /**
+     * Collects {@code colgram_vault.db} up to {@link #MAX_VAULT_DB_BYTES} (128 MB):
+     * - {@code <= 32 MB}: stored directly as {@code databases/colgram_vault.db}.
+     * - {@code 32..128 MB}: GZIP-compressed (and split into 24 MB chunks if needed) so it passes
+     *   {@link ColgramBackupCodec}'s per-entry limit without silently skipping the database.
+     * - {@code > 128 MB}: throws an explicit {@link IllegalStateException} (NEVER silent skip!).
+     */
+    static void collectVaultDbEntries(File dbFile, Map<String, byte[]> entries) throws Exception {
+        if (dbFile == null || !dbFile.isFile() || entries == null) return;
+        long len = dbFile.length();
+        if (len <= 0L) return;
+        if (len > MAX_VAULT_DB_BYTES) {
+            long mb = Math.max(1L, (len + (1024L * 1024L) - 1L) / (1024L * 1024L));
+            long maxMb = MAX_VAULT_DB_BYTES / (1024L * 1024L);
+            throw new IllegalStateException(
+                    "База Anti-Delete colgram_vault.db (" + mb + " МБ) превышает лимит резервной копии " + maxMb + " МБ");
+        }
+        if (len <= MAX_ENTRY_BYTES) {
+            entries.put(VAULT_DB_ENTRY, readFileBytes(dbFile));
+            return;
+        }
+        // Stream-compress large DB (32..128 MB) so raw bytes never exceed MAX_ENTRY_BYTES or OOM.
+        ByteArrayOutputStream gzBuf = new ByteArrayOutputStream(2 * 1024 * 1024);
+        try (FileInputStream in = new FileInputStream(dbFile);
+             GZIPOutputStream gz = new GZIPOutputStream(gzBuf)) {
+            byte[] buf = new byte[32768];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                gz.write(buf, 0, n);
+            }
+            gz.finish();
+        }
+        byte[] compressed = gzBuf.toByteArray();
+        if (compressed.length > MAX_TOTAL_BYTES - (4 * 1024 * 1024)) {
+            throw new IllegalStateException(
+                    "Сжатая база colgram_vault.db (" + (compressed.length / (1024 * 1024))
+                            + " МБ) превышает лимит контейнера резервной копии");
+        }
+        if (compressed.length <= MAX_ENTRY_BYTES) {
+            entries.put(VAULT_DB_GZ_ENTRY, compressed);
+            return;
+        }
+        int partIdx = 0;
+        for (int off = 0; off < compressed.length; off += VAULT_DB_CHUNK_BYTES) {
+            int end = Math.min(compressed.length, off + VAULT_DB_CHUNK_BYTES);
+            entries.put(VAULT_DB_GZ_PART_PREFIX + partIdx, Arrays.copyOfRange(compressed, off, end));
+            partIdx++;
+        }
+    }
+
+    private static boolean hasChunkedVaultDbEntries(Map<String, byte[]> entries) {
+        if (entries == null) return false;
+        for (String key : entries.keySet()) {
+            if (key != null && key.startsWith(VAULT_DB_GZ_PART_PREFIX)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Restores plain, GZIP-compressed, or chunked-GZIP {@code colgram_vault.db} safely into {@code dbDir}. */
+    static boolean restoreVaultDbEntries(Map<String, byte[]> entries, File dbDir) throws Exception {
+        if (entries == null || dbDir == null) return false;
+        byte[] gzData = entries.get(VAULT_DB_GZ_ENTRY);
+        if (gzData == null) {
+            java.util.TreeMap<Integer, byte[]> parts = new java.util.TreeMap<>();
+            for (Map.Entry<String, byte[]> e : entries.entrySet()) {
+                String k = e.getKey();
+                if (k != null && k.startsWith(VAULT_DB_GZ_PART_PREFIX) && e.getValue() != null) {
+                    try {
+                        int idx = Integer.parseInt(k.substring(VAULT_DB_GZ_PART_PREFIX.length()));
+                        if (idx >= 0) parts.put(idx, e.getValue());
+                    } catch (NumberFormatException ignored) {}
+                }
+            }
+            if (!parts.isEmpty()) {
+                ByteArrayOutputStream joined = new ByteArrayOutputStream();
+                for (byte[] chunk : parts.values()) {
+                    joined.write(chunk);
+                }
+                gzData = joined.toByteArray();
+            }
+        }
+        if (gzData == null || gzData.length == 0) {
+            return false;
+        }
+        if (!dbDir.exists()) dbDir.mkdirs();
+        File target = new File(dbDir, "colgram_vault.db");
+        //noinspection ResultOfMethodCallIgnored
+        new File(dbDir, "colgram_vault.db-wal").delete();
+        //noinspection ResultOfMethodCallIgnored
+        new File(dbDir, "colgram_vault.db-shm").delete();
+        File tmp = new File(dbDir, "colgram_vault.db.cgtmp");
+        try (GZIPInputStream gis = new GZIPInputStream(new ByteArrayInputStream(gzData));
+             FileOutputStream fos = new FileOutputStream(tmp)) {
+            byte[] buf = new byte[32768];
+            long total = 0L;
+            int n;
+            while ((n = gis.read(buf)) > 0) {
+                total += n;
+                if (total > MAX_VAULT_DB_BYTES) {
+                    throw new SecurityException("Decompressed colgram_vault.db exceeded MAX_VAULT_DB_BYTES");
+                }
+                fos.write(buf, 0, n);
+            }
+            fos.flush();
+            try {
+                fos.getFD().sync();
+            } catch (Throwable ignored) {}
+        } catch (Throwable err) {
+            //noinspection ResultOfMethodCallIgnored
+            tmp.delete();
+            throw err;
+        }
+        if (target.exists() && !target.delete()) {
+            // fallback handled by atomicReplaceFile
+        }
+        if (!tmp.renameTo(target)) {
+            if (!ColgramStorageOptimizer.atomicReplaceFile(tmp, target)) {
+                //noinspection ResultOfMethodCallIgnored
+                tmp.delete();
+                throw new java.io.IOException("Failed to install restored colgram_vault.db");
+            }
+        }
+        return true;
+    }
+
+    /** Exposes snapshot pref file list for pure-JVM contract tests. */
+    static String[] getSnapshotPrefFilesForTest() {
+        return SNAPSHOT_PREF_FILES.clone();
     }
 
     private static void collectDatFiles(Map<String, byte[]> entries, File dir, String prefix) {
@@ -920,19 +1094,22 @@ public final class ColgramPersistentBackup {
                 Uri collection = MediaStore.Files.getContentUri("external");
                 String relPath = Environment.DIRECTORY_DOCUMENTS + "/" + BACKUP_SUBDIR + "/";
                 Uri existing = findMediaStoreBackupUri(cr, collection);
+                boolean existingOpenFailedNull = false;
                 if (existing != null) {
                     try (OutputStream os = cr.openOutputStream(existing, "wt")) {
                         if (os != null) {
                             os.write(data);
                             os.flush();
                             writtenPath = "Documents/" + BACKUP_SUBDIR + "/" + BACKUP_FILENAME;
+                        } else {
+                            existingOpenFailedNull = true;
                         }
                     } catch (Throwable overwriteErr) {
                         try { cr.delete(existing, null, null); } catch (Throwable ignored) {}
                         existing = null;
                     }
                 }
-                if (existing == null || writtenPath.isEmpty()) {
+                if (existing == null && !existingOpenFailedNull) {
                     ContentValues values = new ContentValues();
                     values.put(MediaStore.MediaColumns.DISPLAY_NAME, BACKUP_FILENAME);
                     values.put(MediaStore.MediaColumns.MIME_TYPE, "application/octet-stream");
@@ -1003,8 +1180,12 @@ public final class ColgramPersistentBackup {
     private static Uri findMediaStoreBackupUri(ContentResolver cr, Uri collection) {
         if (Build.VERSION.SDK_INT < 29) return null;
         String[] proj = new String[]{MediaStore.MediaColumns._ID};
-        String sel = MediaStore.MediaColumns.DISPLAY_NAME + "=?";
-        String[] args = new String[]{BACKUP_FILENAME};
+        String relWithSlash = Environment.DIRECTORY_DOCUMENTS + "/" + BACKUP_SUBDIR + "/";
+        String relNoSlash = Environment.DIRECTORY_DOCUMENTS + "/" + BACKUP_SUBDIR;
+        String sel = MediaStore.MediaColumns.DISPLAY_NAME + "=? AND ("
+                + MediaStore.MediaColumns.RELATIVE_PATH + "=? OR "
+                + MediaStore.MediaColumns.RELATIVE_PATH + "=?)";
+        String[] args = new String[]{BACKUP_FILENAME, relWithSlash, relNoSlash};
         try (Cursor c = cr.query(collection, proj, sel, args, MediaStore.MediaColumns.DATE_MODIFIED + " DESC")) {
             if (c != null && c.moveToFirst()) {
                 long id = c.getLong(0);

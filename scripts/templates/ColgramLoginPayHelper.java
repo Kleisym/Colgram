@@ -596,7 +596,15 @@ public final class ColgramLoginPayHelper {
             return;
         }
         if (ColgramConfig.isMaxAnonymityEnabled()) {
+            boolean prevGhostRead = ColgramConfig.isGhostReadEnabled();
+            boolean prevGhostTyping = ColgramConfig.isGhostTypingEnabled();
+            boolean prevGhostOnline = ColgramConfig.isGhostOnlineEnabled();
+            boolean prevStealthStories = ColgramConfig.isStealthStoriesEnabled();
             ColgramConfig.setMaxAnonymityEnabled(false);
+            if (prevGhostRead) ColgramConfig.setGhostReadEnabled(true);
+            if (prevGhostTyping) ColgramConfig.setGhostTypingEnabled(true);
+            if (prevGhostOnline) ColgramConfig.setGhostOnlineEnabled(true);
+            if (prevStealthStories) ColgramConfig.setStealthStoriesEnabled(true);
         }
         if (ColgramConfig.isCloakEnabled()) {
             ColgramConfig.setCloakEnabled(false);

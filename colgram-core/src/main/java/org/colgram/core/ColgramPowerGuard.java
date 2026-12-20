@@ -28,8 +28,11 @@ public final class ColgramPowerGuard {
     private static final int HOT_TEMP_TENTHS_C = 400;
     private static final long BATTERY_CACHE_MS = 15_000L;
     private static final long POWER_SAVE_CACHE_MS = 15_000L;
+    private static final long DEVICE_IDLE_CACHE_MS = 15_000L;
+    private static final long SCREEN_INTERACTIVE_CACHE_MS = 15_000L;
     private static final long THERMAL_CACHE_MS = 5_000L;
 
+    private static volatile IntentFilter batteryChangedFilter;
     private static volatile long cachedBatteryUpdatedAtMs = 0L;
     private static volatile boolean cachedCharging = false;
     private static volatile int cachedBatteryPercent = 100;
@@ -37,11 +40,26 @@ public final class ColgramPowerGuard {
 
     private static volatile long cachedPowerSaveUpdatedAtMs = 0L;
     private static volatile boolean cachedPowerSaveMode = false;
+    private static volatile long cachedDeviceIdleUpdatedAtMs = 0L;
+    private static volatile boolean cachedDeviceIdle = false;
+    private static volatile long cachedScreenInteractiveUpdatedAtMs = 0L;
+    private static volatile boolean cachedScreenInteractive = true;
     private static volatile long cachedThermalUpdatedAtMs = 0L;
     private static volatile int cachedThermalStatus = 0;
     private static final AtomicBoolean powerSaveReceiverRegistered = new AtomicBoolean(false);
+    private static final AtomicBoolean deviceIdleReceiverRegistered = new AtomicBoolean(false);
+    private static final AtomicBoolean screenStateReceiverRegistered = new AtomicBoolean(false);
 
     private ColgramPowerGuard() {
+    }
+
+    private static IntentFilter getBatteryChangedFilter() {
+        IntentFilter f = batteryChangedFilter;
+        if (f == null) {
+            f = new IntentFilter(Intent.ACTION_BATTERY_CHANGED);
+            batteryChangedFilter = f;
+        }
+        return f;
     }
 
     private static long elapsedMs() {
@@ -60,8 +78,7 @@ public final class ColgramPowerGuard {
             return;
         }
         try {
-            Intent battery = context.registerReceiver(null,
-                    new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+            Intent battery = context.registerReceiver(null, getBatteryChangedFilter());
             if (battery == null) return;
             int status = battery.getIntExtra(BatteryManager.EXTRA_STATUS, -1);
             int plugged = battery.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0);
@@ -76,21 +93,103 @@ public final class ColgramPowerGuard {
         } catch (Throwable ignored) {}
     }
 
-    /** True when the device display is currently on / user-interactive. */
+    /** Clears cached screen interactive state so the next {@link #isScreenInteractive(Context)} call refreshes immediately. */
+    public static void invalidateScreenInteractiveCache() {
+        cachedScreenInteractiveUpdatedAtMs = 0L;
+        ColgramOptimizer.invalidateMotionSnapshot();
+    }
+
+    private static void registerScreenStateReceiverOnce(Context context) {
+        if (screenStateReceiverRegistered.get()) return;
+        Context app = context.getApplicationContext();
+        if (app == null || !screenStateReceiverRegistered.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            BroadcastReceiver receiver = new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context c, Intent intent) {
+                    String action = intent != null ? intent.getAction() : null;
+                    if (Intent.ACTION_SCREEN_ON.equals(action)) {
+                        cachedScreenInteractive = true;
+                        long now = elapsedMs();
+                        cachedScreenInteractiveUpdatedAtMs = now > 0L ? now : 1L;
+                        ColgramOptimizer.invalidateMotionSnapshot();
+                    } else if (Intent.ACTION_SCREEN_OFF.equals(action)) {
+                        cachedScreenInteractive = false;
+                        long now = elapsedMs();
+                        cachedScreenInteractiveUpdatedAtMs = now > 0L ? now : 1L;
+                        ColgramOptimizer.invalidateMotionSnapshot();
+                    } else {
+                        invalidateScreenInteractiveCache();
+                    }
+                }
+            };
+            IntentFilter filter = new IntentFilter();
+            filter.addAction(Intent.ACTION_SCREEN_ON);
+            filter.addAction(Intent.ACTION_SCREEN_OFF);
+            if (Build.VERSION.SDK_INT >= 33) {
+                app.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                app.registerReceiver(receiver, filter);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** True when the device display is currently on / user-interactive (cached for 15s + broadcast-updated). */
     public static boolean isScreenInteractive(Context context) {
         if (context == null) return true;
+        long now = elapsedMs();
+        long prev = cachedScreenInteractiveUpdatedAtMs;
+        if (prev > 0L && now - prev >= 0L && now - prev < SCREEN_INTERACTIVE_CACHE_MS) {
+            return cachedScreenInteractive;
+        }
+        registerScreenStateReceiverOnce(context);
         try {
             PowerManager pm = (PowerManager) context.getSystemService(Context.POWER_SERVICE);
-            if (pm == null) return true;
-            return Build.VERSION.SDK_INT >= 20 ? pm.isInteractive() : pm.isScreenOn();
+            boolean interactive = pm == null || (Build.VERSION.SDK_INT >= 20 ? pm.isInteractive() : pm.isScreenOn());
+            cachedScreenInteractive = interactive;
+            cachedScreenInteractiveUpdatedAtMs = now > 0L ? now : 1L;
+            return interactive;
         } catch (Throwable t) {
-            return true;
+            return cachedScreenInteractive;
         }
     }
 
     /** Clears cached Battery Saver state so the next {@link #isPowerSaveMode(Context)} call refreshes immediately. */
     public static void invalidatePowerSaveCache() {
         cachedPowerSaveUpdatedAtMs = 0L;
+        ColgramOptimizer.invalidateMotionSnapshot();
+    }
+
+    /** Clears cached Doze / device idle state so the next {@link #isDeviceIdle(Context)} call refreshes immediately. */
+    public static void invalidateDeviceIdleCache() {
+        cachedDeviceIdleUpdatedAtMs = 0L;
+        ColgramOptimizer.invalidateMotionSnapshot();
+    }
+
+    private static void registerDeviceIdleReceiverOnce(Context context) {
+        if (deviceIdleReceiverRegistered.get() || Build.VERSION.SDK_INT < 23) return;
+        Context app = context.getApplicationContext();
+        if (app == null || !deviceIdleReceiverRegistered.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            BroadcastReceiver receiver = new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context c, Intent intent) {
+                    invalidateDeviceIdleCache();
+                }
+            };
+            IntentFilter filter = new IntentFilter(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED);
+            if (Build.VERSION.SDK_INT >= 33) {
+                app.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                app.registerReceiver(receiver, filter);
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     private static void registerPowerSaveReceiverOnce(Context context) {
@@ -136,14 +235,23 @@ public final class ColgramPowerGuard {
         }
     }
 
-    /** True when Doze / deep device idle mode is active. */
+    /** True when Doze / deep device idle mode is active (cached for 15s + broadcast-invalidated). */
     public static boolean isDeviceIdle(Context context) {
         if (context == null || Build.VERSION.SDK_INT < 23) return false;
+        long now = elapsedMs();
+        long prev = cachedDeviceIdleUpdatedAtMs;
+        if (prev > 0L && now - prev >= 0L && now - prev < DEVICE_IDLE_CACHE_MS) {
+            return cachedDeviceIdle;
+        }
+        registerDeviceIdleReceiverOnce(context);
         try {
             PowerManager pm = (PowerManager) context.getSystemService(Context.POWER_SERVICE);
-            return pm != null && pm.isDeviceIdleMode();
+            boolean idle = pm != null && pm.isDeviceIdleMode();
+            cachedDeviceIdle = idle;
+            cachedDeviceIdleUpdatedAtMs = now > 0L ? now : 1L;
+            return idle;
         } catch (Throwable t) {
-            return false;
+            return cachedDeviceIdle;
         }
     }
 
@@ -295,7 +403,12 @@ public final class ColgramPowerGuard {
         cachedTempTenthsC = 0;
         cachedPowerSaveUpdatedAtMs = 0L;
         cachedPowerSaveMode = false;
+        cachedDeviceIdleUpdatedAtMs = 0L;
+        cachedDeviceIdle = false;
+        cachedScreenInteractiveUpdatedAtMs = 0L;
+        cachedScreenInteractive = true;
         cachedThermalUpdatedAtMs = 0L;
         cachedThermalStatus = 0;
+        ColgramOptimizer.invalidateMotionSnapshot();
     }
 }

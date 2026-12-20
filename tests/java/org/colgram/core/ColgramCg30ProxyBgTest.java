@@ -111,11 +111,17 @@ public final class ColgramCg30ProxyBgTest {
         check(!ColgramProxyManager.shouldExtendBackgroundGraceDrain(20_000L, 24_000L, false, 2, 0),
                 "Must NOT extend before deadline");
 
-        // 0-result cooldown must be 60s Wi-Fi / 90s cellular (NOT 10-20 min lockout!)
-        check(ColgramProxyManager.computeAutoCatalogCooldownMs(false, 0) == 60_000L,
-                "0-result Wi-Fi scan backoff must be 60s");
-        check(ColgramProxyManager.computeAutoCatalogCooldownMs(true, 0) == 90_000L,
-                "0-result cellular scan backoff must be 90s");
+        // 0-result cooldown escalates exponentially 60s -> 180s -> 600s -> 1800s cap
+        check(ColgramProxyManager.computeAutoCatalogCooldownMs(false, 0, 0) == 60_000L,
+                "0-result streak=0 Wi-Fi scan backoff must be 60s");
+        check(ColgramProxyManager.computeAutoCatalogCooldownMs(true, 0, 0) == 60_000L,
+                "0-result streak=0 cellular scan backoff must be 60s");
+        check(ColgramProxyManager.computeAutoCatalogCooldownMs(false, 0, 1) == 180_000L,
+                "0-result streak=1 backoff must be 180s");
+        check(ColgramProxyManager.computeAutoCatalogCooldownMs(true, 0, 2) == 600_000L,
+                "0-result streak=2 backoff must be 600s");
+        check(ColgramProxyManager.computeAutoCatalogCooldownMs(true, 0, 3) == 1_800_000L,
+                "0-result streak>=3 backoff must cap at 1800s");
         check(ColgramProxyManager.computeAutoCatalogCooldownMs(false, 3) == 10L * 60_000L,
                 "Non-empty Wi-Fi cooldown remains 10m");
         check(ColgramProxyManager.computeAutoCatalogCooldownMs(true, 3) == 20L * 60_000L,
@@ -198,24 +204,24 @@ public final class ColgramCg30ProxyBgTest {
         check(ColgramProxyManager.getConsecutiveEmptySourceFetchesForTest() == 0,
                 "Successful feed fetch resets emptyStreak to 0");
 
-        // CG38: Strict-L3 relay harvest backoff: 10s -> 20s -> 45s -> 60s cap + 3 feeds + 96 relays/pass
+        // CG47: Strict-L3 relay harvest backoff: 30s -> 60s -> 180s -> 600s cap + 3 feeds + 20 relays/pass
         Field streakField = ColgramProxyManager.class.getDeclaredField("l3ZeroRelayStreak");
         streakField.setAccessible(true);
         int prevStreak = streakField.getInt(null);
         try {
             streakField.setInt(null, 0);
-            check(ColgramProxyManager.l3RelayRefreshCooldownMs() == 10_000L, "L3 streak=0 -> 10s");
+            check(ColgramProxyManager.l3RelayRefreshCooldownMs() == 30_000L, "L3 streak=0 -> 30s");
             streakField.setInt(null, 1);
-            check(ColgramProxyManager.l3RelayRefreshCooldownMs() == 20_000L, "L3 streak=1 -> 20s");
+            check(ColgramProxyManager.l3RelayRefreshCooldownMs() == 60_000L, "L3 streak=1 -> 60s");
             streakField.setInt(null, 2);
-            check(ColgramProxyManager.l3RelayRefreshCooldownMs() == 45_000L, "L3 streak=2 -> 45s");
+            check(ColgramProxyManager.l3RelayRefreshCooldownMs() == 180_000L, "L3 streak=2 -> 180s");
             streakField.setInt(null, 3);
-            check(ColgramProxyManager.l3RelayRefreshCooldownMs() == 60_000L, "L3 streak>=3 -> 60s cap");
+            check(ColgramProxyManager.l3RelayRefreshCooldownMs() == 600_000L, "L3 streak>=3 -> 600s cap");
         } finally {
             streakField.setInt(null, prevStreak);
         }
         check(ColgramProxyManager.MAX_L3_HARVEST_FEEDS_PER_PASS == 3, "L3 harvest capped to 3 feeds/pass");
-        check(ColgramProxyManager.MAX_L3_HARVEST_RELAYS_PER_PASS == 96, "L3 harvest expanded to 96 relays/pass");
+        check(ColgramProxyManager.MAX_L3_HARVEST_RELAYS_PER_PASS == 20, "L3 harvest capped to 20 relays/pass");
 
         // Cellular sweep / background check caps & guest probe spawn gating
         check(ColgramProxyManager.maxSweepCandidates(true, false) == 32,

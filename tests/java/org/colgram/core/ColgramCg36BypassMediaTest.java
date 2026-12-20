@@ -128,20 +128,27 @@ public final class ColgramCg36BypassMediaTest {
             check(ColgramTelegramWsBridge.isMediaPoolIsolatedFromMain(),
                     "Main-DC and Media-DC hot WSS pools & executors MUST be strictly isolated");
             check(ColgramTelegramWsBridge.HOT_POOL_TTL_MS == 35_000L
-                            && ColgramTelegramWsBridge.HOT_POOL_REFRESH_MS == 24_000L,
-                    "Hot pool rotation must match NetPulse 24s/35s cadence");
-            check(ColgramTelegramWsBridge.HOT_MEDIA_WIFI_CAP == 4,
-                    "Wi-Fi Media-DC hot pool cap must be 4 for parallel photo/video bursts");
-            check(ColgramTelegramWsBridge.hotPoolCapFor(2, false, false) == 2
-                            && ColgramTelegramWsBridge.hotPoolCapFor(4, false, false) == 2,
-                    "Wi-Fi Main-DC hot pool must cover DC2 & DC4 with cap 2");
+                            && ColgramTelegramWsBridge.HOT_POOL_IDLE_TTL_MS == 54_000L
+                            && ColgramTelegramWsBridge.HOT_POOL_REFRESH_MS == 24_000L
+                            && ColgramTelegramWsBridge.HOT_POOL_IDLE_REFRESH_MS == 48_000L,
+                    "Hot pool rotation must match active 24s/35s and idle 48s/54s cadence");
+            check(ColgramTelegramWsBridge.HOT_MEDIA_WIFI_CAP == 2,
+                    "Wi-Fi Media-DC hot pool cap must be 2 to cut idle WSS churn");
+            check(ColgramTelegramWsBridge.hotPoolCapFor(2, false, false) == 1
+                            && ColgramTelegramWsBridge.hotPoolCapFor(4, false, false) == 0,
+                    "Idle Wi-Fi Main-DC hot pool must keep only primary DC2=1 and DC4=0");
+            check(ColgramTelegramWsBridge.hotPoolCapFor(2, true, false) == 1
+                            && ColgramTelegramWsBridge.hotPoolCapFor(4, true, false) == 0,
+                    "Idle Wi-Fi Media-DC hot pool must keep only last-active DC2=1 and DC4=0");
             ColgramTrafficSaver.setMode(null, ColgramTrafficSaver.MODE_SMART);
             check(ColgramTelegramWsBridge.hotPoolCapFor(2, true, true) == 1
-                            && ColgramTelegramWsBridge.hotPoolCapFor(4, true, true) == 1,
-                    "MODE_SMART Cellular Media-DC hot pool cap must be 1 for primary media (-2/-4)");
-            for (int dc : new int[]{1, 2, 3, 4, 5}) {
-                check(ColgramTelegramWsBridge.hotPoolCapFor(dc, false, true) == 1,
-                        "MODE_SMART Cellular Main-DC hot pool must keep lightweight 1 slot across DC" + dc);
+                            && ColgramTelegramWsBridge.hotPoolCapFor(4, true, true) == 0,
+                    "MODE_SMART Cellular Media-DC hot pool must cap to 1 active media DC");
+            check(ColgramTelegramWsBridge.hotPoolCapFor(2, false, true) == 1,
+                    "MODE_SMART Cellular Main-DC hot pool must keep primary DC2");
+            for (int dc : new int[]{1, 3, 4, 5}) {
+                check(ColgramTelegramWsBridge.hotPoolCapFor(dc, false, true) == 0,
+                        "MODE_SMART Cellular Main-DC hot pool must not prewarm non-primary DC" + dc);
             }
             ColgramTrafficSaver.setMode(null, ColgramTrafficSaver.MODE_OFF);
             check(ColgramTelegramWsBridge.hotPoolCapFor(2, true, true) == 2
@@ -151,68 +158,84 @@ public final class ColgramCg36BypassMediaTest {
                     "MODE_OFF Cellular Main-DC hot pool must also cover DC4 with cap 1");
             ColgramTrafficSaver.setMode(null, ColgramTrafficSaver.MODE_ULTRA);
             check(ColgramTelegramWsBridge.hotPoolCapFor(2, true, true) == 0
-                            && ColgramTelegramWsBridge.hotPoolCapFor(2, false, true) == 0,
-                    "Strict MODE_ULTRA Cellular hot pool must drop to 0");
+                            && ColgramTelegramWsBridge.hotPoolCapFor(4, false, true) == 0
+                            && ColgramTelegramWsBridge.hotPoolCapFor(2, false, true) == 1,
+                    "Strict MODE_ULTRA Cellular drops media & non-primary Main-DC to 0 while keeping 1 fg primary Main-DC slot");
             ColgramTrafficSaver.resetForTest();
             ColgramShieldConfig.setDataSaverModeEnabled(false);
 
             ColgramTelegramWsBridge.setCellularNetwork(false);
-            long now = System.currentTimeMillis();
-            ColgramTelegramWsBridge.WsSession mainSess = new ColgramTelegramWsBridge.WsSession(
-                    2, 2, "149.154.167.220", "kws2.web.telegram.org",
-                    new OpenDummySocket(), new OpenDummySocket(),
-                    new ByteArrayInputStream(new byte[0]), new ByteArrayOutputStream());
-            ColgramTelegramWsBridge.WsSession mediaSess1 = new ColgramTelegramWsBridge.WsSession(
-                    2, -2, "149.154.167.220", "kws2-1.web.telegram.org",
-                    new OpenDummySocket(), new OpenDummySocket(),
-                    new ByteArrayInputStream(new byte[0]), new ByteArrayOutputStream());
-            ColgramTelegramWsBridge.WsSession mediaSess2 = new ColgramTelegramWsBridge.WsSession(
-                    2, -2, "149.154.167.220", "kws2-1.web.telegram.org",
-                    new OpenDummySocket(), new OpenDummySocket(),
-                    new ByteArrayInputStream(new byte[0]), new ByteArrayOutputStream());
+            long now = ColgramDpiBypass.safeElapsedRealtime();
+            java.lang.reflect.Field rxField = ColgramDpiBypass.class.getDeclaredField("lastRxTimestampMs");
+            rxField.setAccessible(true);
+            java.util.concurrent.atomic.AtomicLong rxAtomic =
+                    (java.util.concurrent.atomic.AtomicLong) rxField.get(null);
+            long prevRx = rxAtomic.get();
+            try {
+                // Active RX within last 15s expands Wi-Fi hot pools to cap=2 for burst tests.
+                rxAtomic.set(now);
+                check(ColgramTelegramWsBridge.hotPoolCapFor(2, false, false) == 2
+                                && ColgramTelegramWsBridge.hotPoolCapFor(4, false, false) == 1,
+                        "Active Wi-Fi Main-DC hot pool must expand to DC2=2 primary and DC4=1 secondary");
+                ColgramTelegramWsBridge.WsSession mainSess = new ColgramTelegramWsBridge.WsSession(
+                        2, 2, "149.154.167.220", "kws2.web.telegram.org",
+                        new OpenDummySocket(), new OpenDummySocket(),
+                        new ByteArrayInputStream(new byte[0]), new ByteArrayOutputStream());
+                ColgramTelegramWsBridge.WsSession mediaSess1 = new ColgramTelegramWsBridge.WsSession(
+                        2, -2, "149.154.167.220", "kws2-1.web.telegram.org",
+                        new OpenDummySocket(), new OpenDummySocket(),
+                        new ByteArrayInputStream(new byte[0]), new ByteArrayOutputStream());
+                ColgramTelegramWsBridge.WsSession mediaSess2 = new ColgramTelegramWsBridge.WsSession(
+                        2, -2, "149.154.167.220", "kws2-1.web.telegram.org",
+                        new OpenDummySocket(), new OpenDummySocket(),
+                        new ByteArrayInputStream(new byte[0]), new ByteArrayOutputStream());
 
-            check(ColgramTelegramWsBridge.offerHotMainForTest(mainSess, now - 5_000L),
-                    "Offer Main-DC hot session");
-            check(ColgramTelegramWsBridge.offerHotMediaForTest(mediaSess1, now - 5_000L),
-                    "Offer Media-DC hot session #1");
-            check(ColgramTelegramWsBridge.offerHotMediaForTest(mediaSess2, now - 4_000L),
-                    "Offer Media-DC hot session #2");
-            check(ColgramTelegramWsBridge.hotMainPoolSizeForTest(2) == 1,
-                    "Main-DC pool holds 1 socket");
-            check(ColgramTelegramWsBridge.hotMediaPoolSizeForTest(2) == 2,
-                    "Media-DC pool independently holds 2 sockets");
+                check(ColgramTelegramWsBridge.offerHotMainForTest(mainSess, now - 5_000L),
+                        "Offer Main-DC hot session");
+                check(ColgramTelegramWsBridge.offerHotMediaForTest(mediaSess1, now - 5_000L),
+                        "Offer Media-DC hot session #1");
+                check(ColgramTelegramWsBridge.offerHotMediaForTest(mediaSess2, now - 4_000L),
+                        "Offer Media-DC hot session #2");
+                check(ColgramTelegramWsBridge.hotMainPoolSizeForTest(2) == 1,
+                        "Main-DC pool holds 1 socket");
+                check(ColgramTelegramWsBridge.hotMediaPoolSizeForTest(2) == 2,
+                        "Media-DC pool independently holds 2 sockets");
 
-            // Taking BOTH Media-DC sessions must NEVER touch Main-DC hot pool!
-            // Also verify wantProtected=true + allowUnprotectedFallback=true (System-Wide VPN active!)
-            // succeeds instead of closing and destroying the prewarmed socket!
-            ColgramTelegramWsBridge.WsSession mHit1 =
-                    ColgramTelegramWsBridge.takePrewarmed(2, true, true, true);
-            ColgramTelegramWsBridge.WsSession mHit2 =
-                    ColgramTelegramWsBridge.takePrewarmed(2, true, true, true);
-            check(mHit1 != null && mHit2 != null && mHit1 != mHit2,
-                    "Media-DC burst must claim both hot Media-DC sockets even when System-Wide VPN is active");
-            check(ColgramTelegramWsBridge.hotMainPoolSizeForTest(2) == 1,
-                    "Draining Media-DC pool must leave Main-DC hot pool 100% untouched");
+                // Taking BOTH Media-DC sessions must NEVER touch Main-DC hot pool!
+                // Also verify wantProtected=true + allowUnprotectedFallback=true (System-Wide VPN active!)
+                // succeeds instead of closing and destroying the prewarmed socket!
+                ColgramTelegramWsBridge.WsSession mHit1 =
+                        ColgramTelegramWsBridge.takePrewarmed(2, true, true, true);
+                ColgramTelegramWsBridge.WsSession mHit2 =
+                        ColgramTelegramWsBridge.takePrewarmed(2, true, true, true);
+                check(mHit1 != null && mHit2 != null && mHit1 != mHit2,
+                        "Media-DC burst must claim both hot Media-DC sockets even when System-Wide VPN is active");
+                check(ColgramTelegramWsBridge.hotMainPoolSizeForTest(2) == 1,
+                        "Draining Media-DC pool must leave Main-DC hot pool 100% untouched");
 
-            ColgramTelegramWsBridge.WsSession mainHit =
-                    ColgramTelegramWsBridge.takePrewarmed(2, false, true, true);
-            check(mainHit == mainSess,
-                    "Main-DC checkout must claim exact Main-DC hot socket even with wantProtected=true");
+                ColgramTelegramWsBridge.WsSession mainHit =
+                        ColgramTelegramWsBridge.takePrewarmed(2, false, true, true);
+                check(mainHit == mainSess,
+                        "Main-DC checkout must claim exact Main-DC hot socket even with wantProtected=true");
 
-            // Verify stale >35s hot-pool socket evicts cleanly (never handed out past nginx idle drop!)
-            ColgramTelegramWsBridge.WsSession staleSess = new ColgramTelegramWsBridge.WsSession(
-                    4, -4, "149.154.167.220", "kws4-1.web.telegram.org",
-                    new OpenDummySocket(), new OpenDummySocket(),
-                    new ByteArrayInputStream(new byte[0]), new ByteArrayOutputStream());
-            check(ColgramTelegramWsBridge.offerHotMediaForTest(staleSess, now - 10_000L),
-                    "Fresh 10s DC4 Media socket accepted");
-            int evicted = ColgramTelegramWsBridge.evictExpiredHotPoolsForTest(now + 30_000L);
-            check(evicted == 1 && staleSess.isClosed(),
-                    "40s-old Wi-Fi hot-pool socket must be evicted (> 35s HOT_POOL_TTL_MS)");
+                // Verify stale >54s idle hot-pool socket evicts cleanly (never handed out past nginx 57s idle drop!)
+                rxAtomic.set(0L);
+                ColgramTelegramWsBridge.WsSession staleSess = new ColgramTelegramWsBridge.WsSession(
+                        2, -2, "149.154.167.220", "kws2-1.web.telegram.org",
+                        new OpenDummySocket(), new OpenDummySocket(),
+                        new ByteArrayInputStream(new byte[0]), new ByteArrayOutputStream());
+                check(ColgramTelegramWsBridge.offerHotMediaForTest(staleSess, now - 30_000L),
+                        "Fresh 30s DC2 Media socket accepted under idle 54s TTL");
+                int evicted = ColgramTelegramWsBridge.evictExpiredHotPoolsForTest(now + 30_000L);
+                check(evicted == 1 && staleSess.isClosed(),
+                        "60s-old Wi-Fi idle hot-pool socket must be evicted (> 54s HOT_POOL_IDLE_TTL_MS)");
 
-            mHit1.close();
-            mHit2.close();
-            mainHit.close();
+                mHit1.close();
+                mHit2.close();
+                mainHit.close();
+            } finally {
+                rxAtomic.set(prevRx);
+            }
         } finally {
             ColgramTelegramWsBridge.setRawPrewarmHealthProbeForTest(null);
             ColgramTelegramWsBridge.setForegroundOverrideForTest(null);

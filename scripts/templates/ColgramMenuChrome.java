@@ -606,25 +606,11 @@ public final class ColgramMenuChrome {
         attachDynamicListAnimations(listView);
     }
 
-    private static boolean isSystemPowerSaveMode(Context ctx) {
-        if (ctx == null || Build.VERSION.SDK_INT < 21) return false;
-        try {
-            PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
-            return pm != null && pm.isPowerSaveMode();
-        } catch (Throwable ignored) {
-            return false;
-        }
-    }
-
-    /** Single-source-of-truth motion gate respecting "Чистый Telegram", OS animator scale, thermal, and Power Save mode. */
+    /** Single-source-of-truth motion gate respecting "Чистый Telegram", OS animator scale, thermal, and Power Save mode (0 Binder IPC per frame). */
     public static boolean canRunRichMotion(Context ctx) {
         return org.colgram.core.ColgramDesignConfig.isMenuEffectsEnabled()
                 && (Build.VERSION.SDK_INT < 26 || ValueAnimator.areAnimatorsEnabled())
-                && !org.colgram.core.ColgramPowerGuard.isPowerSaveMode(ctx)
-                && !org.colgram.core.ColgramPowerGuard.isThermalThrottled(ctx)
-                && !org.colgram.core.ColgramPowerGuard.shouldThrottle(ctx)
-                && !org.colgram.core.ColgramOptimizer.shouldUseLowPowerUiMotion(ctx)
-                && !isSystemPowerSaveMode(ctx);
+                && org.colgram.core.ColgramOptimizer.snapshotMotionState(ctx);
     }
 
     /**
@@ -1372,10 +1358,7 @@ public final class ColgramMenuChrome {
             Context ctx = getContext();
             boolean run = isAttachedToWindow() && getVisibility() == VISIBLE && getWindowVisibility() == VISIBLE
                     && !org.telegram.messenger.ApplicationLoader.mainInterfacePaused
-                    && !org.colgram.core.ColgramPowerGuard.isPowerSaveMode(ctx)
-                    && !org.colgram.core.ColgramPowerGuard.isThermalThrottled(ctx)
-                    && !org.colgram.core.ColgramPowerGuard.shouldThrottle(ctx)
-                    && !org.colgram.core.ColgramOptimizer.shouldUseLowPowerUiMotion(ctx)
+                    && org.colgram.core.ColgramOptimizer.snapshotMotionState(ctx)
                     && (Build.VERSION.SDK_INT < 26 || ValueAnimator.areAnimatorsEnabled());
             if (run && anim == null) {
                 lastFrameStepMs = 0L;
@@ -1385,15 +1368,11 @@ public final class ColgramMenuChrome {
                 anim.setInterpolator(new LinearInterpolator());
                 anim.addUpdateListener(a -> {
                     Context c = getContext();
-                    if (!isAttachedToWindow()
-                            || org.colgram.core.ColgramPowerGuard.isPowerSaveMode(c)
-                            || org.colgram.core.ColgramPowerGuard.isThermalThrottled(c)
-                            || org.colgram.core.ColgramPowerGuard.shouldThrottle(c)
-                            || org.colgram.core.ColgramOptimizer.shouldUseLowPowerUiMotion(c)) {
+                    if (!isAttachedToWindow() || !org.colgram.core.ColgramOptimizer.snapshotMotionState(c)) {
                         syncAnim();
                         return;
                     }
-                    long stepMs = Math.max(24L, org.colgram.core.ColgramOptimizer.getUiMotionFrameIntervalMs(c));
+                    long stepMs = Math.max(24L, org.colgram.core.ColgramOptimizer.cachedUiMotionFrameIntervalMs(c));
                     long nowMs = android.os.SystemClock.uptimeMillis();
                     if (nowMs - lastFrameStepMs < stepMs) {
                         return;
@@ -1802,12 +1781,15 @@ public final class ColgramMenuChrome {
             sheenAnim.start();
         }
 
-        /** Enables or stops the subtle breathing halo behind the hero emblem when a feature/bypass is live. */
+        /** Plays a single subtle one-shot halo pulse behind the hero emblem when a feature/bypass transitions active (0 idle loops). */
         public void setLivePulse(boolean active, int accentColor) {
-            boolean changed = (livePulseActive != active) || (livePulseColor != accentColor);
+            boolean becameActive = active && !livePulseActive;
+            boolean colorChanged = (livePulseColor != accentColor);
             livePulseActive = active;
             livePulseColor = accentColor;
-            if (changed || (active && livePulseAnim == null)) {
+            if (becameActive || (active && colorChanged)) {
+                syncLivePulseAnim();
+            } else if (!active && livePulseAnim != null) {
                 syncLivePulseAnim();
             }
         }
@@ -1823,8 +1805,9 @@ public final class ColgramMenuChrome {
                 if (livePulseAnim == null) {
                     lastPulseFrameMs = 0L;
                     livePulseAnim = ValueAnimator.ofFloat(0f, 1f);
-                    livePulseAnim.setDuration(2200L);
-                    livePulseAnim.setRepeatCount(ValueAnimator.INFINITE);
+                    livePulseAnim.setDuration(900L);
+                    livePulseAnim.setRepeatCount(1);
+                    livePulseAnim.setRepeatMode(ValueAnimator.REVERSE);
                     livePulseAnim.setInterpolator(new LinearInterpolator());
                     livePulseAnim.addUpdateListener(a -> {
                         Context c = getContext();
@@ -1832,7 +1815,7 @@ public final class ColgramMenuChrome {
                             syncLivePulseAnim();
                             return;
                         }
-                        long stepMs = Math.max(24L, org.colgram.core.ColgramOptimizer.getUiMotionFrameIntervalMs(c));
+                        long stepMs = Math.max(24L, org.colgram.core.ColgramOptimizer.cachedUiMotionFrameIntervalMs(c));
                         long nowMs = android.os.SystemClock.uptimeMillis();
                         if (nowMs - lastPulseFrameMs < stepMs) {
                             return;
@@ -1840,6 +1823,19 @@ public final class ColgramMenuChrome {
                         lastPulseFrameMs = nowMs;
                         livePulsePhase = (float) a.getAnimatedValue();
                         card.invalidate();
+                    });
+                    livePulseAnim.addListener(new android.animation.AnimatorListenerAdapter() {
+                        @Override
+                        public void onAnimationEnd(android.animation.Animator animation) {
+                            if (livePulseAnim == animation) {
+                                livePulseAnim.removeAllUpdateListeners();
+                                livePulseAnim = null;
+                            }
+                            livePulsePhase = livePulseActive ? 0.28f : 0f;
+                            if (isAttachedToWindow()) {
+                                card.invalidate();
+                            }
+                        }
                     });
                     livePulseAnim.start();
                 }
@@ -1849,7 +1845,7 @@ public final class ColgramMenuChrome {
                     livePulseAnim.removeAllUpdateListeners();
                     livePulseAnim = null;
                 }
-                livePulsePhase = 0f;
+                livePulsePhase = livePulseActive ? 0.28f : 0f;
                 if (isAttachedToWindow()) {
                     card.invalidate();
                 }

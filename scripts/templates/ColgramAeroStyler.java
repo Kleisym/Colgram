@@ -940,7 +940,9 @@ public final class ColgramAeroStyler {
             super.onSizeChanged(w, h, oldw, oldh);
             if (w <= 0 || h <= 0
                     || !org.colgram.core.ColgramDesignConfig.isMenuEffectsEnabled()
-                    || org.colgram.core.ColgramConfig.getLiveWallpaperStyle() == org.colgram.core.ColgramLiveWallpaper.STYLE_OFF) {
+                    || org.colgram.core.ColgramConfig.getLiveWallpaperStyle() == org.colgram.core.ColgramLiveWallpaper.STYLE_OFF
+                    || org.telegram.messenger.ApplicationLoader.mainInterfacePaused
+                    || !org.colgram.core.ColgramOptimizer.snapshotMotionState(getContext())) {
                 releaseCachedBitmap();
                 return;
             }
@@ -952,6 +954,26 @@ public final class ColgramAeroStyler {
                 }
             } catch (OutOfMemoryError oom) {
                 releaseCachedBitmap();
+            }
+        }
+
+        @Override
+        protected void onWindowVisibilityChanged(int visibility) {
+            super.onWindowVisibilityChanged(visibility);
+            if (visibility != VISIBLE || org.telegram.messenger.ApplicationLoader.mainInterfacePaused) {
+                releaseCachedBitmap();
+            } else {
+                invalidate();
+            }
+        }
+
+        @Override
+        protected void onVisibilityChanged(View changedView, int visibility) {
+            super.onVisibilityChanged(changedView, visibility);
+            if (visibility != VISIBLE || !isShown()) {
+                releaseCachedBitmap();
+            } else {
+                invalidate();
             }
         }
 
@@ -979,7 +1001,9 @@ public final class ColgramAeroStyler {
                 return;
             }
             if (!isAttachedToWindow() || getWindowVisibility() != VISIBLE
-                    || org.colgram.core.ColgramPowerGuard.isPowerSaveMode(getContext())) {
+                    || org.telegram.messenger.ApplicationLoader.mainInterfacePaused
+                    || !org.colgram.core.ColgramOptimizer.snapshotMotionState(getContext())) {
+                releaseCachedBitmap();
                 return;
             }
             boolean dark = Theme.isCurrentThemeDark();

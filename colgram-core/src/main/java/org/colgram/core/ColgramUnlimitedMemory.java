@@ -82,14 +82,21 @@ public final class ColgramUnlimitedMemory {
 
     /** Applies a finite hard storage cap (MB) in sync with Telegram's mainconfig & ColgramShieldConfig. */
     public static void applyStorageCap(Context context, int capMb) {
-        if (context == null) return;
-        final Context appCtx = context.getApplicationContext() != null ? context.getApplicationContext() : context;
-        ColgramConfig.init(appCtx);
-        ColgramShieldConfig.init(appCtx);
+        final Context appCtx = context != null
+                ? (context.getApplicationContext() != null ? context.getApplicationContext() : context)
+                : null;
+        if (appCtx != null) {
+            ColgramConfig.init(appCtx);
+            ColgramShieldConfig.init(appCtx);
+        }
         if (capMb <= 0) {
             ColgramConfig.setExplicitUncappedLocalV5(true);
+            ColgramShieldConfig.setStorageHardCapMb(0);
+            ColgramShieldConfig.setStorageCapEnabled(false);
             ColgramConfig.setUnlimitedMemoryEnabled(true);
-            apply(appCtx, true);
+            if (appCtx != null) {
+                apply(appCtx, true);
+            }
             return;
         }
         ColgramConfig.setExplicitUncappedLocalV5(false);
@@ -97,6 +104,9 @@ public final class ColgramUnlimitedMemory {
         ColgramShieldConfig.setStorageCapEnabled(true);
         ColgramShieldConfig.setStorageHardCapMb(capMb);
         ColgramConfig.setUnlimitedMemoryEnabled(false);
+        if (appCtx == null) {
+            return;
+        }
         try {
             SharedPreferences prefs = appCtx.getSharedPreferences(TELEGRAM_MAINCONFIG, Context.MODE_PRIVATE);
             prefs.edit()
@@ -112,6 +122,8 @@ public final class ColgramUnlimitedMemory {
     }
 
     /** Syncs cache limits and Shield hard cap across all accounts. */
+    // Note: KeepMedia time-based purges are guarded by ColgramStorageCapEnforcer.isProtectedFile()
+    // in AutoDeleteMediaTask so anti-delete pinned media is never wiped by keep_media_type_* timeouts.
     public static void apply(Context context, boolean enabled) {
         if (context == null) return;
         final Context appCtx = context.getApplicationContext() != null ? context.getApplicationContext() : context;
@@ -227,13 +239,13 @@ public final class ColgramUnlimitedMemory {
                 ColgramStorageIndex.init(appCtx.getFilesDir());
             } catch (Throwable ignored) {}
             boolean initialSingularVacuum = ColgramShieldConfig.consumeNeedsInitialSingularVacuum();
-            if (!ColgramShieldConfig.isStorageCapEnabled() && ColgramConfig.isUnlimitedMemoryEnabled()) {
+            if (ColgramShieldConfig.isExplicitlyUncapped()) {
                 apply(appCtx, true);
                 if (ColgramConfig.isAutoCompressStorageEnabled()) {
                     autoCompressOversizedCacheImagesAsync(appCtx);
                 }
             } else {
-                // Singular Infinite Cloud Storage hard cap (default 512 MB)
+                // Singular Infinite Cloud Storage hard cap (default 1536 MB)
                 apply(appCtx, false);
                 if (ColgramConfig.isUnlimitedMemoryEnabled()) {
                     ColgramConfig.setUnlimitedMemoryEnabled(false);
@@ -496,9 +508,12 @@ public final class ColgramUnlimitedMemory {
             File externalInboxDir = appCtx.getExternalFilesDir("colgram_inbox");
             Set<String> activePaths = ColgramStorageOptimizer.getActiveTelegramFilePaths();
             long nowMs = System.currentTimeMillis();
-            int preset = ColgramConfig.isAutoCompressStorageEnabled()
+            boolean uncappedMode = ColgramShieldConfig.isExplicitlyUncapped();
+            int preset = (!uncappedMode && ColgramConfig.isAutoCompressStorageEnabled())
                     ? getCompressionPreset(appCtx)
-                    : ColgramStorageOptimizer.PRESET_LOSSLESS;
+                    : (manualForce && ColgramConfig.isAutoCompressStorageEnabled() && !uncappedMode
+                            ? getCompressionPreset(appCtx)
+                            : ColgramStorageOptimizer.PRESET_LOSSLESS);
 
             // 1. Reclaim regenerable transient waste (acache/.pcache2, stale .temp/.cgtmp, >7d inbox)
             long wasteFreed = ColgramStorageOptimizer.pruneRegenerableWaste(roots, inboxDir, activePaths, nowMs);
@@ -514,10 +529,12 @@ public final class ColgramUnlimitedMemory {
                     roots, casDir, activePaths, nowMs, maxHashes);
             total.add(dedup);
 
-            // 3. EXIF-safe, ARGB_8888 single-pass indexed image compression
-            ColgramStorageOptimizer.SweepResult comp = ColgramStorageOptimizer.runImageCompressionSweep(
-                    roots, preset, activePaths, nowMs, maxFilesPerSweep, ANDROID_BITMAP_TRANSCODER);
-            total.add(comp);
+            // 3. EXIF-safe, ARGB_8888 single-pass indexed image compression (skipped in uncapped mode to preserve originals)
+            if (preset != ColgramStorageOptimizer.PRESET_LOSSLESS) {
+                ColgramStorageOptimizer.SweepResult comp = ColgramStorageOptimizer.runImageCompressionSweep(
+                        roots, preset, activePaths, nowMs, maxFilesPerSweep, ANDROID_BITMAP_TRANSCODER);
+                total.add(comp);
+            }
 
             // 4. Own ColgramDatabase incremental vacuum & WAL truncate checkpoint
             try {

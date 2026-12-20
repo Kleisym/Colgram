@@ -179,18 +179,34 @@ public final class ColgramShieldConfig {
     public static void setStorageHardCapMb(int mb) {
         int val = Math.max(0, mb);
         storageHardCapMb = val;
+        if (val == 0) {
+            storageCapEnabled = false;
+            ColgramConfig.setExplicitUncappedLocalV5(true);
+        }
         SharedPreferences sp = prefs;
         if (sp != null) {
-            sp.edit().putInt(KEY_STORAGE_HARD_CAP_MB, val).apply();
+            SharedPreferences.Editor ed = sp.edit().putInt(KEY_STORAGE_HARD_CAP_MB, val);
+            if (val == 0) {
+                ed.putBoolean(KEY_STORAGE_CAP_ENABLED, false);
+            }
+            ed.apply();
         }
     }
 
     public static boolean isStorageCapEnabled() {
-        return storageCapEnabled;
+        return storageCapEnabled && storageHardCapMb > 0;
+    }
+
+    /** True when the user explicitly disabled the hard storage cap or selected 0 ("Без лимита"). */
+    public static boolean isExplicitlyUncapped() {
+        return !storageCapEnabled || storageHardCapMb <= 0 || ColgramConfig.isUnlimitedMemoryEnabled();
     }
 
     public static void setStorageCapEnabled(boolean v) {
         storageCapEnabled = v;
+        if (!v) {
+            ColgramConfig.setExplicitUncappedLocalV5(true);
+        }
         SharedPreferences sp = prefs;
         if (sp != null) {
             sp.edit().putBoolean(KEY_STORAGE_CAP_ENABLED, v).apply();

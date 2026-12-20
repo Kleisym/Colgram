@@ -137,8 +137,8 @@ class Cg15FailoverContractsTest(unittest.TestCase):
 
         fetch_all = _extract_method(pm, "private static void fetchAndVerifyAllSources(boolean foreground)")
         self.assertIn("if (!foreground && !catalogDiscoveryNeeded() && !backgroundRelayOrProxyWorkNeeded(false)) return;", fetch_all)
-        self.assertIn("!foreground && (ColgramConfig.isAutoProxyEnabled() || isL3RelayRescueWorkNeeded())", fetch_all)
-        self.assertIn("if (ColgramConfig.isAutoProxyEnabled() || isL3RelayRescueWorkNeeded())", fetch_all)
+        self.assertIn("if (!foreground && canRunBgL3Harvest", fetch_all)
+        self.assertIn("&& (ColgramConfig.isAutoProxyEnabled() || isL3RelayRescueWorkNeeded())", fetch_all)
 
         boot_job = _read(CORE / "ColgramBootJobService.java")
         self.assertIn("ColgramProxyManager.catalogDiscoveryNeeded()", boot_job)

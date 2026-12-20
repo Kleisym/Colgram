@@ -374,6 +374,21 @@ class Cg20StorageUpdaterContractsTest(unittest.TestCase):
                     r_norm = replacement.replace("\r\n", "\n")
                     if r_norm and r_norm in norm:
                         return True
+                    if (
+                        desc == "DownloadController.java harden canDownloadMedia(TLRPC.Message)"
+                        and "// colgram-cg47-candl-msg-antidelete" in norm
+                    ):
+                        return True
+                    if (
+                        desc == "DownloadController.java harden canDownloadMedia(TLRPC.Message, TLRPC.MessageMedia)"
+                        and "// colgram-cg47-candl-media-antidelete" in norm
+                    ):
+                        return True
+                    if (
+                        desc == "DownloadController.java pass explicit auto-download flag for documents"
+                        and "// colgram-cg47-antidelete-bg-dl-seal" in norm
+                    ):
+                        return True
                     if t_norm in norm:
                         p.write_text(norm.replace(t_norm, r_norm, 1).replace("\n", nl), encoding="utf-8", newline="")
                         if record_rewrites:

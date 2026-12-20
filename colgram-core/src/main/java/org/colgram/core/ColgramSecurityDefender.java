@@ -549,16 +549,33 @@ public final class ColgramSecurityDefender {
                         "В colgram_ota найдено зависших .part/.tmp/APK: " + staleOtaFiles + ".",
                         ColgramSecurityPolicy.STATUS_WARNING));
             }
+        } else if (!ColgramConfig.isValidUpdateRepo(ColgramConfig.getUpdateRepo())) {
+            findings.add(new ColgramSecurityPolicy.AuditFinding(
+                    "update_integrity", "Целостность обновлений",
+                    "Некорректный репозиторий OTA",
+                    "Значение update_repo не соответствует формату owner/repo.",
+                    ColgramSecurityPolicy.STATUS_WARNING));
+        } else if (ColgramUpdater.hasUnverifiedPendingApk(app)) {
+            findings.add(new ColgramSecurityPolicy.AuditFinding(
+                    "update_integrity", "Целостность обновлений",
+                    "Ожидающий APK без контрольной суммы SHA-256",
+                    "Установка заблокирована до повторной загрузки с подтверждённым SHA-256 и подписью.",
+                    ColgramSecurityPolicy.STATUS_WARNING));
         } else {
+            boolean failClosed = ColgramUpdater.isFailClosedIntegrityEnforced();
             findings.add(new ColgramSecurityPolicy.AuditFinding(
                     "update_integrity", "Целостность обновлений",
                     otaActive
                             ? "Идёт загрузка обновления с проверкой SHA-256"
-                            : (ColgramConfig.isAutoUpdateEnabled()
-                                    ? "OTA-каталог чист; проверка SHA-256 активна"
-                                    : "Ручной режим OTA; каталог colgram_ota чист"),
-                    "Зависших .part/.tmp файлов нет; подпись и SHA-256 сверяются перед установкой.",
-                    ColgramSecurityPolicy.STATUS_SEALED));
+                            : (failClosed
+                                    ? (ColgramConfig.isAutoUpdateEnabled()
+                                            ? "OTA-каталог чист; fail-closed SHA-256 и подпись активны"
+                                            : "Ручной режим OTA; fail-closed SHA-256 и подпись активны")
+                                    : "Проверка SHA-256 не принудительная"),
+                    failClosed
+                            ? "Зависших .part/.tmp файлов нет; APK без SHA-256 или с чужой подписью отклоняются."
+                            : "Отсутствует принудительная проверка SHA-256 перед установкой.",
+                    failClosed ? ColgramSecurityPolicy.STATUS_SEALED : ColgramSecurityPolicy.STATUS_WARNING));
         }
 
         // 11. Telemetry / Analytics Beacons Audit (Runtime check, verify-privacy.py allowlist-safe)
@@ -1299,7 +1316,8 @@ public final class ColgramSecurityDefender {
             Method getInst = mcCls.getMethod("getInstance", int.class);
             Method flush = mcCls.getMethod("colgramFlushPendingLocalReadsIfGhostOff");
             for (int acc = 0; acc < 5; acc++) {
-                if (ColgramLocalReadStore.hasPendingWatermarks(app, acc)) {
+                if (ColgramLocalReadStore.hasPendingWatermarks(app, acc)
+                        || ColgramLocalReadStore.hasPendingMentionReads(app, acc)) {
                     Object mc = getInst.invoke(null, acc);
                     if (mc != null) {
                         flush.invoke(mc);
@@ -1311,8 +1329,7 @@ public final class ColgramSecurityDefender {
         try {
             app.getSharedPreferences("colgram_local_reads", Context.MODE_PRIVATE).edit().clear().apply();
             if (!flushedViaController) {
-                app.getSharedPreferences("colgram_local_read_watermarks", Context.MODE_PRIVATE).edit().clear().apply();
-                ColgramLocalReadStore.resetForTests();
+                ColgramLocalReadStore.clearAll(app);
             }
         } catch (Throwable ignored) {}
     }

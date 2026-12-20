@@ -244,8 +244,8 @@ class Cg45TgnetNewsContractsTest(unittest.TestCase):
 
             timer_proc = _extract_method(mc, "public void updateTimerProc()")
             self.assertIn("// colgram-cg45-responsive-short-poll", timer_proc)
-            self.assertIn("ColgramUiBridge.isForegroundOrLaunching()", timer_proc)
-            self.assertIn("ColgramConfig.isAlwaysBackgroundEnabled()", timer_proc)
+            self.assertIn("// colgram-cg47-short-poll-fg-only", timer_proc)
+            self.assertIn("!ApplicationLoader.mainInterfacePaused", timer_proc)
 
             # 3. Finding U3 + #1505 A1/A2/B2 in ChatActivity.java
             ca = _read_norm(work / "TMessagesProj/src/main/java/org/telegram/ui/ChatActivity.java")
@@ -265,11 +265,11 @@ class Cg45TgnetNewsContractsTest(unittest.TestCase):
             self.assertIn("!waitingForLoad.contains(0)", msgs_did_load)
             self.assertIn("// colgram-cg45-around-transient-retry", msgs_did_load)
             self.assertNotIn("messages.isEmpty() && waitingForLoad.isEmpty()", msgs_did_load)
-            self.assertIn("colgramAroundFallbackTried && colgramEmptyLoadRetryCount < 2", msgs_did_load)
+            self.assertIn("colgramAroundFallbackTried && colgramEmptyLoadRetryCount < 4", msgs_did_load)
 
             # 4. ColgramNewsFeedActivity media cancellation & priority discipline
             news = _read_norm(news_dst)
-            self.assertIn("FileLoader.PRIORITY_LOW", news)
+            self.assertIn("FileLoader.PRIORITY_NORMAL", news)
             self.assertIn("cancelNewsMediaLoads();", news)
             on_pause_news = _extract_method(news, "public void onPause()")
             self.assertIn("cancelNewsMediaLoads();", on_pause_news)

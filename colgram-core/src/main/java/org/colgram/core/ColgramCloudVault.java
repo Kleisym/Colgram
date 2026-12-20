@@ -48,6 +48,7 @@ public final class ColgramCloudVault {
     private static final String KEY_AUTO_EVICT = "auto_evict_after_upload";
     private static final String KEY_RECLAIMED_BYTES = "reclaimed_local_bytes";
     private static final String INDEX_FILE_NAME = "colgram_cloud_vault_v1.tsv.gz";
+    private static final String PENDING_FILE_NAME = "colgram_cloud_vault_pending_v1.tsv.gz";
 
     public static final class VaultItem {
         public final String id;
@@ -113,6 +114,36 @@ public final class ColgramCloudVault {
         }
     }
 
+    public static final class PendingUpload {
+        public final String id;
+        public final String localPath;
+        public final String fileName;
+        public final String mimeType;
+        public final String category;
+        public final long sizeBytes;
+        public final String sha256;
+        public final long cloudDialogId;
+        public final String tags;
+        public final long requestedAtMs;
+        public final boolean autoEvict;
+
+        public PendingUpload(String id, String localPath, String fileName, String mimeType,
+                             String category, long sizeBytes, String sha256, long cloudDialogId,
+                             String tags, long requestedAtMs, boolean autoEvict) {
+            this.id = id != null ? id : "";
+            this.localPath = localPath != null ? ColgramStorageIndex.normalizePath(localPath) : "";
+            this.fileName = fileName != null ? fileName : "";
+            this.mimeType = mimeType != null ? mimeType : "application/octet-stream";
+            this.category = normalizeCategory(category, this.fileName, this.mimeType);
+            this.sizeBytes = Math.max(0L, sizeBytes);
+            this.sha256 = sha256 != null ? sha256 : "";
+            this.cloudDialogId = cloudDialogId;
+            this.tags = tags != null ? tags : "";
+            this.requestedAtMs = requestedAtMs;
+            this.autoEvict = autoEvict;
+        }
+    }
+
     public interface CloudUploadDelegate {
         /** Uploads localFile to targetDialogId and returns >0 cloud message ID on success, <=0 on failure. */
         int uploadFile(long targetDialogId, File localFile, String category, String caption);
@@ -127,12 +158,15 @@ public final class ColgramCloudVault {
     }
 
     private static final Object IO_LOCK = new Object();
+    public static final int MAX_PENDING_UPLOADS = 4096;
     private static final ConcurrentHashMap<String, VaultItem> itemsById = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, String> idBySha256 = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, PendingUpload> pendingByPath = new ConcurrentHashMap<>();
     private static final AtomicLong reclaimedLocalBytes = new AtomicLong(0L);
 
     private static volatile SharedPreferences prefs;
     private static volatile File indexFile;
+    private static volatile File pendingFile;
     private static volatile boolean loaded = false;
     private static volatile long vaultDialogId = 0L; // 0 = Saved Messages (self)
     private static volatile String vaultTitle = "Избранное (Облако)";
@@ -176,9 +210,12 @@ public final class ColgramCloudVault {
             vaultDir.mkdirs();
         }
         indexFile = target;
+        pendingFile = new File(vaultDir, PENDING_FILE_NAME);
         itemsById.clear();
         idBySha256.clear();
+        pendingByPath.clear();
         loadLocked(target);
+        loadPendingLocked(pendingFile);
         loaded = true;
     }
 
@@ -223,12 +260,29 @@ public final class ColgramCloudVault {
 
     /**
      * Uploads a local file into the user's private Telegram Cloud Vault (Saved Messages or vault channel),
-     * deduplicates by SHA-256, indexes metadata, and automatically evicts the local copy when enabled so
-     * local phone storage stays near 0 MB.
+     * deduplicates by SHA-256, indexes metadata, and automatically evicts the local copy when enabled
+     * and the upload has received a confirmed server message ID (> 0).
      */
     public static VaultItem uploadAndEvictLocalSync(Context ctx, File localFile,
                                                     String category, String tags,
                                                     CloudUploadDelegate delegate) {
+        init(ctx);
+        return uploadAndEvictLocalSync(ctx, localFile, category, tags, delegate, autoEvictAfterUpload);
+    }
+
+    /**
+     * Same as {@link #uploadAndEvictLocalSync(Context, File, String, String, CloudUploadDelegate)},
+     * with an explicit per-call {@code autoEvict} flag (never mutates global {@code autoEvictAfterUpload}).
+     *
+     * When using the asynchronous Telegram uploader ({@code delegate == null}), this queues the upload
+     * and records {@link PendingUpload} metadata WITHOUT deleting the local copy or fabricating a fake
+     * timestamp message ID. Local eviction happens strictly inside
+     * {@link #confirmCloudUploadComplete(Context, String, int, boolean)} once Telegram ACKs a real msgId > 0.
+     */
+    public static VaultItem uploadAndEvictLocalSync(Context ctx, File localFile,
+                                                    String category, String tags,
+                                                    CloudUploadDelegate delegate,
+                                                    boolean autoEvict) {
         init(ctx);
         if (localFile == null || !localFile.isFile() || localFile.length() <= 0L) {
             return null;
@@ -240,13 +294,13 @@ public final class ColgramCloudVault {
         String sha = ColgramStorageOptimizer.computeSha256(localFile);
         long dialogId = resolveEffectiveVaultDialogId(ctx);
 
-        // SHA-256 dedup: if already backed up in cloud vault, evict local duplicate immediately!
+        // SHA-256 dedup: if already confirmed in cloud vault, evict local duplicate only if autoEvict requested!
         if (!sha.isEmpty()) {
             String existingId = idBySha256.get(sha);
             if (existingId != null) {
                 VaultItem existing = itemsById.get(existingId);
                 if (existing != null && existing.cloudMsgId > 0) {
-                    if (autoEvictAfterUpload && evictLocalFileSafe(localFile, size)) {
+                    if (autoEvict && evictLocalFileSafe(localFile, size, existing.cloudDialogId, existing.cloudMsgId)) {
                         VaultItem evicted = existing.withEvictedLocal();
                         putAndFlush(evicted);
                         return evicted;
@@ -257,38 +311,243 @@ public final class ColgramCloudVault {
         }
 
         CloudUploadDelegate activeDelegate = delegate != null ? delegate : uploadDelegateForTest;
-        int msgId = (activeDelegate != null)
-                ? activeDelegate.uploadFile(dialogId, localFile, cat, tags)
-                : dispatchTelegramCloudUpload(dialogId, localFile, cat, tags);
-        if (msgId <= 0) {
+        if (activeDelegate != null) {
+            int msgId = activeDelegate.uploadFile(dialogId, localFile, cat, tags);
+            if (msgId <= 0) {
+                return null;
+            }
+            boolean evicted = false;
+            String storedLocalPath = localFile.getAbsolutePath();
+            if (autoEvict && evictLocalFileSafe(localFile, size, dialogId, msgId)) {
+                evicted = true;
+                storedLocalPath = "";
+            }
+            String id = UUID.randomUUID().toString();
+            VaultItem item = new VaultItem(
+                    id, name, mime, cat, size, sha, dialogId, msgId,
+                    System.currentTimeMillis(), storedLocalPath, tags, evicted);
+            putAndFlush(item);
+            return item;
+        }
+
+        // Async Telegram upload: record pending metadata and NEVER delete local file before real server ACK!
+        queueCloudUploadInternal(dialogId, localFile, name, mime, cat, size, sha, tags, autoEvict);
+        return null;
+    }
+
+    /** Queues an async Telegram Cloud Vault upload without deleting the local copy prior to server ACK. */
+    public static PendingUpload queueCloudUpload(Context ctx, File localFile,
+                                                 String category, String tags,
+                                                 boolean autoEvict) {
+        init(ctx);
+        if (localFile == null || !localFile.isFile() || localFile.length() <= 0L) {
             return null;
+        }
+        long size = localFile.length();
+        String name = localFile.getName();
+        String mime = guessMimeType(name);
+        String cat = normalizeCategory(category, name, mime);
+        String sha = ColgramStorageOptimizer.computeSha256(localFile);
+        long dialogId = resolveEffectiveVaultDialogId(ctx);
+        return queueCloudUploadInternal(dialogId, localFile, name, mime, cat, size, sha, tags, autoEvict);
+    }
+
+    private static PendingUpload queueCloudUploadInternal(long dialogId, File localFile, String name,
+                                                          String mime, String cat, long size,
+                                                          String sha, String tags, boolean autoEvict) {
+        String normPath = ColgramStorageIndex.normalizePath(localFile);
+        if (normPath.isEmpty()) return null;
+        PendingUpload pending = new PendingUpload(
+                UUID.randomUUID().toString(), normPath, name, mime, cat,
+                size, sha, dialogId, tags, System.currentTimeMillis(), autoEvict);
+        if (!dispatchTelegramCloudUpload(dialogId, localFile, cat, tags)) {
+            return null;
+        }
+        recordPendingUpload(pending);
+        return pending;
+    }
+
+    private static void recordPendingUpload(PendingUpload pending) {
+        if (pending == null || pending.localPath.isEmpty()) return;
+        if (pendingByPath.size() >= MAX_PENDING_UPLOADS) {
+            String oldestKey = null;
+            long oldestTs = Long.MAX_VALUE;
+            for (Map.Entry<String, PendingUpload> e : pendingByPath.entrySet()) {
+                PendingUpload p = e.getValue();
+                if (p != null && p.requestedAtMs < oldestTs) {
+                    oldestTs = p.requestedAtMs;
+                    oldestKey = e.getKey();
+                }
+            }
+            if (oldestKey != null) {
+                pendingByPath.remove(oldestKey);
+            }
+        }
+        pendingByPath.put(pending.localPath, pending);
+        flushPending();
+    }
+
+    /** Records a pending upload directly into the persistent pending manifest (for queue persistence & tests). */
+    public static PendingUpload recordPendingUploadForPersistence(Context ctx, File localFile,
+                                                                  String category, String tags,
+                                                                  long cloudDialogId, boolean autoEvict) {
+        init(ctx);
+        if (localFile == null || !localFile.isFile() || localFile.length() <= 0L) return null;
+        String normPath = ColgramStorageIndex.normalizePath(localFile);
+        if (normPath.isEmpty()) return null;
+        String name = localFile.getName();
+        String mime = guessMimeType(name);
+        String cat = normalizeCategory(category, name, mime);
+        String sha = ColgramStorageOptimizer.computeSha256(localFile);
+        long resolvedDid = cloudDialogId != 0L ? cloudDialogId : resolveEffectiveVaultDialogId(ctx);
+        PendingUpload pending = new PendingUpload(
+                UUID.randomUUID().toString(), normPath, name, mime, cat,
+                localFile.length(), sha, resolvedDid, tags, System.currentTimeMillis(), autoEvict);
+        recordPendingUpload(pending);
+        return pending;
+    }
+
+    public static List<PendingUpload> listPendingUploads(Context ctx) {
+        init(ctx);
+        List<PendingUpload> out = new ArrayList<>(pendingByPath.values());
+        out.sort((a, b) -> Long.compare(a.requestedAtMs, b.requestedAtMs));
+        return out;
+    }
+
+    public static boolean removePendingUpload(Context ctx, String localPath) {
+        init(ctx);
+        if (localPath == null || localPath.isEmpty()) return false;
+        PendingUpload removed = pendingByPath.remove(ColgramStorageIndex.normalizePath(localPath));
+        if (removed != null) {
+            flushPending();
+            return true;
+        }
+        return false;
+    }
+
+    public static void flushPending() {
+        synchronized (IO_LOCK) {
+            if (pendingFile == null) return;
+            savePendingLocked(pendingFile);
+        }
+    }
+
+    /**
+     * Completes a pending Cloud Vault upload strictly AFTER Telegram delivers a real server ACK
+     * ({@code realMsgId > 0}). Local eviction occurs ONLY here and only when {@code autoEvict} is true.
+     */
+    public static VaultItem confirmCloudUploadComplete(Context ctx, String localPath,
+                                                       int realMsgId, boolean autoEvict) {
+        if (realMsgId <= 0 || localPath == null || localPath.isEmpty()) {
+            return null;
+        }
+        init(ctx);
+        String normPath = ColgramStorageIndex.normalizePath(localPath);
+        PendingUpload pending = pendingByPath.remove(normPath);
+        if (pending != null) {
+            flushPending();
+        }
+        File f = new File(localPath);
+
+        String id;
+        String name;
+        String mime;
+        String cat;
+        long size;
+        String sha;
+        long dialogId;
+        String tags;
+        if (pending != null) {
+            id = pending.id.isEmpty() ? UUID.randomUUID().toString() : pending.id;
+            name = pending.fileName;
+            mime = pending.mimeType;
+            cat = pending.category;
+            size = pending.sizeBytes > 0L ? pending.sizeBytes : (f.isFile() ? f.length() : 0L);
+            sha = pending.sha256;
+            dialogId = pending.cloudDialogId != 0L ? pending.cloudDialogId : resolveEffectiveVaultDialogId(ctx);
+            tags = pending.tags;
+        } else {
+            if (!f.isFile()) {
+                return null;
+            }
+            id = UUID.randomUUID().toString();
+            name = f.getName();
+            mime = guessMimeType(name);
+            cat = normalizeCategory(null, name, mime);
+            size = f.length();
+            sha = ColgramStorageOptimizer.computeSha256(f);
+            dialogId = resolveEffectiveVaultDialogId(ctx);
+            tags = "";
+        }
+
+        // Reuse existing confirmed vault entry on SHA-256 match while optionally evicting local copy.
+        if (!sha.isEmpty()) {
+            String existingId = idBySha256.get(sha);
+            if (existingId != null) {
+                VaultItem existing = itemsById.get(existingId);
+                if (existing != null && existing.cloudMsgId > 0) {
+                    if (autoEvict && f.isFile() && evictLocalFileSafe(f, size, existing.cloudDialogId, existing.cloudMsgId)) {
+                        VaultItem evicted = existing.withEvictedLocal();
+                        putAndFlush(evicted);
+                        return evicted;
+                    }
+                    return existing;
+                }
+            }
         }
 
         boolean evicted = false;
-        String storedLocalPath = localFile.getAbsolutePath();
-        if (autoEvictAfterUpload && evictLocalFileSafe(localFile, size)) {
+        String storedLocalPath = f.getAbsolutePath();
+        if (autoEvict && f.isFile() && evictLocalFileSafe(f, size, dialogId, realMsgId)) {
             evicted = true;
             storedLocalPath = "";
         }
-        String id = UUID.randomUUID().toString();
         VaultItem item = new VaultItem(
-                id, name, mime, cat, size, sha, dialogId, msgId,
+                id, name, mime, cat, size, sha, dialogId, realMsgId,
                 System.currentTimeMillis(), storedLocalPath, tags, evicted);
         putAndFlush(item);
         return item;
     }
 
+    public static PendingUpload getPendingUpload(String localPath) {
+        if (localPath == null || localPath.isEmpty()) return null;
+        return pendingByPath.get(ColgramStorageIndex.normalizePath(localPath));
+    }
+
+    public static int getPendingUploadCount() {
+        return pendingByPath.size();
+    }
+
     public static void uploadToCloudAndEvictLocal(Context ctx, final File localFile,
                                                   final String category, final String tags,
+                                                  final UploadCallback cb) {
+        init(ctx);
+        uploadToCloudAndEvictLocal(ctx, localFile, category, tags, autoEvictAfterUpload, cb);
+    }
+
+    public static void uploadToCloudAndEvictLocal(Context ctx, final File localFile,
+                                                  final String category, final String tags,
+                                                  final boolean autoEvict,
                                                   final UploadCallback cb) {
         final Context app = ctx != null && ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
         ColgramOptimizer.scheduleAfterStartup(() -> {
             long beforeLen = (localFile != null && localFile.isFile()) ? localFile.length() : 0L;
-            VaultItem item = uploadAndEvictLocalSync(app, localFile, category, tags, null);
-            long evicted = (item != null && item.evictedLocally) ? beforeLen : 0L;
+            CloudUploadDelegate testDel = uploadDelegateForTest;
+            if (testDel != null) {
+                VaultItem item = uploadAndEvictLocalSync(app, localFile, category, tags, testDel, autoEvict);
+                long evicted = (item != null && item.evictedLocally) ? beforeLen : 0L;
+                if (cb != null) {
+                    cb.onComplete(item != null, item, evicted,
+                            item != null ? "Сохранено в облако Telegram" : "Не удалось загрузить в облако");
+                }
+                return;
+            }
+            PendingUpload pending = queueCloudUpload(app, localFile, category, tags, autoEvict);
             if (cb != null) {
-                cb.onComplete(item != null, item, evicted,
-                        item != null ? "Сохранено в облако Telegram" : "Не удалось загрузить в облако");
+                cb.onComplete(pending != null, null, 0L,
+                        pending != null
+                                ? "Отправка в облако Telegram запущена (локальный файл сохранён до подтверждения)"
+                                : "Не удалось запустить загрузку в облако");
             }
         });
     }
@@ -304,7 +563,7 @@ public final class ColgramCloudVault {
         String finalLocal = localPath != null ? localPath : "";
         if (evictLocalIfSafe && autoEvictAfterUpload && !finalLocal.isEmpty()) {
             File f = new File(finalLocal);
-            if (f.isFile() && evictLocalFileSafe(f, sizeBytes > 0L ? sizeBytes : f.length())) {
+            if (f.isFile() && evictLocalFileSafe(f, sizeBytes > 0L ? sizeBytes : f.length(), dialogId, msgId)) {
                 evicted = true;
                 finalLocal = "";
             }
@@ -379,13 +638,14 @@ public final class ColgramCloudVault {
             VaultItem item = entry.getValue();
             if (item == null || item.cloudMsgId <= 0 || item.localPath.isEmpty()) continue;
             File f = new File(item.localPath);
+            if (ColgramInfiniteStorage.isAntiDeletePinned(f)) continue;
             if (!f.isFile()) {
                 itemsById.put(item.id, item.withEvictedLocal());
                 changed = true;
                 continue;
             }
             long len = f.length();
-            if (evictLocalFileSafe(f, len)) {
+            if (evictLocalFileSafe(f, len, item.cloudDialogId, item.cloudMsgId)) {
                 freed += len;
                 itemsById.put(item.id, item.withEvictedLocal());
                 changed = true;
@@ -423,7 +683,7 @@ public final class ColgramCloudVault {
                 + ") · Локально: " + ColgramStorageCapEnforcer.formatSize(s.localFootprintBytes);
     }
 
-    private static boolean evictLocalFileSafe(File file, long expectedBytes) {
+    private static boolean evictLocalFileSafe(File file, long expectedBytes, long cloudDialogId, int cloudMsgId) {
         if (file == null || !file.isFile()) return false;
         // Never delete protected DB/keys/settings files
         String lower = file.getName().toLowerCase(Locale.ROOT);
@@ -433,7 +693,7 @@ public final class ColgramCloudVault {
         }
         long len = Math.max(expectedBytes, file.length());
         if (file.delete()) {
-            ColgramStorageIndex.markDehydrated(file, len, 0L, 0, "");
+            ColgramStorageIndex.markDehydrated(file, len, cloudDialogId, cloudMsgId, "");
             ColgramStorageCapEnforcer.onFileDeleted(file, len);
             long totalReclaimed = reclaimedLocalBytes.addAndGet(len);
             SharedPreferences sp = prefs;
@@ -459,14 +719,14 @@ public final class ColgramCloudVault {
         return 0L;
     }
 
-    private static int dispatchTelegramCloudUpload(long dialogId, File file, String category, String caption) {
-        if (dialogId == 0L || file == null || !file.isFile()) return 0;
+    private static boolean dispatchTelegramCloudUpload(long dialogId, File file, String category, String caption) {
+        if (dialogId == 0L || file == null || !file.isFile()) return false;
         try {
             Class<?> uc = Class.forName("org.telegram.messenger.UserConfig");
             int acc = uc.getField("selectedAccount").getInt(null);
             Class<?> aiClass = Class.forName("org.telegram.messenger.AccountInstance");
             Object accountInstance = aiClass.getMethod("getInstance", int.class).invoke(null, acc);
-            if (accountInstance == null) return 0;
+            if (accountInstance == null) return false;
             Class<?> smh = Class.forName("org.telegram.messenger.SendMessagesHelper");
             java.util.ArrayList<String> paths = new java.util.ArrayList<>(1);
             paths.add(file.getAbsolutePath());
@@ -475,13 +735,13 @@ public final class ColgramCloudVault {
             String mime = guessMimeType(file.getName());
 
             java.lang.reflect.Method targetMethod = resolvePrepareSendingDocumentsMethod(smh, aiClass);
-            if (targetMethod == null) return 0;
+            if (targetMethod == null) return false;
             targetMethod.invoke(null,
                     accountInstance, paths, origs, null, caption, mime, dialogId,
                     null, null, null, null, null, true, 0, null, null, 0L, false, 0L);
-            return (int) (System.currentTimeMillis() / 1000L);
+            return true;
         } catch (Throwable ignored) {
-            return 0;
+            return false;
         }
     }
 
@@ -584,6 +844,62 @@ public final class ColgramCloudVault {
         }
     }
 
+    private static void loadPendingLocked(File file) {
+        if (file == null || !file.isFile()) return;
+        try (BufferedReader br = new BufferedReader(
+                new InputStreamReader(new GZIPInputStream(new FileInputStream(file)), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = br.readLine()) != null) {
+                if (line.isEmpty() || line.charAt(0) == '#') continue;
+                String[] p = line.split("\t", -1);
+                if (p.length < 11) continue;
+                PendingUpload pu = new PendingUpload(
+                        p[0], p[1], p[2], p[3], p[4],
+                        parseLongSafe(p[5], 0L), p[6],
+                        parseLongSafe(p[7], 0L), p[8],
+                        parseLongSafe(p[9], 0L), "1".equals(p[10]));
+                if (!pu.localPath.isEmpty()) {
+                    pendingByPath.put(pu.localPath, pu);
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static void savePendingLocked(File file) {
+        File parent = file.getParentFile();
+        if (parent != null && !parent.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            parent.mkdirs();
+        }
+        File tmp = new File(file.getAbsolutePath() + ".tmp");
+        try {
+            try (BufferedWriter bw = new BufferedWriter(
+                    new OutputStreamWriter(new GZIPOutputStream(new FileOutputStream(tmp)), StandardCharsets.UTF_8))) {
+                bw.write("#colgram_cloud_vault_pending_v1\n");
+                for (PendingUpload pu : pendingByPath.values()) {
+                    if (pu == null || pu.localPath.isEmpty()) continue;
+                    bw.write(cleanField(pu.id)); bw.write('\t');
+                    bw.write(cleanField(pu.localPath)); bw.write('\t');
+                    bw.write(cleanField(pu.fileName)); bw.write('\t');
+                    bw.write(cleanField(pu.mimeType)); bw.write('\t');
+                    bw.write(cleanField(pu.category)); bw.write('\t');
+                    bw.write(Long.toString(pu.sizeBytes)); bw.write('\t');
+                    bw.write(cleanField(pu.sha256)); bw.write('\t');
+                    bw.write(Long.toString(pu.cloudDialogId)); bw.write('\t');
+                    bw.write(cleanField(pu.tags)); bw.write('\t');
+                    bw.write(Long.toString(pu.requestedAtMs)); bw.write('\t');
+                    bw.write(pu.autoEvict ? "1" : "0");
+                    bw.write('\n');
+                }
+                bw.flush();
+            }
+            ColgramStorageOptimizer.atomicReplaceFile(tmp, file);
+        } catch (Throwable ignored) {
+            //noinspection ResultOfMethodCallIgnored
+            tmp.delete();
+        }
+    }
+
     private static String cleanField(String s) {
         return s == null ? "" : s.replace('\t', ' ').replace('\n', ' ').replace('\r', ' ');
     }
@@ -637,6 +953,7 @@ public final class ColgramCloudVault {
         synchronized (IO_LOCK) {
             prefs = null;
             indexFile = null;
+            pendingFile = null;
             loaded = false;
             vaultDialogId = 0L;
             vaultTitle = "Избранное (Облако)";
@@ -645,6 +962,7 @@ public final class ColgramCloudVault {
             reclaimedLocalBytes.set(0L);
             itemsById.clear();
             idBySha256.clear();
+            pendingByPath.clear();
         }
     }
 }

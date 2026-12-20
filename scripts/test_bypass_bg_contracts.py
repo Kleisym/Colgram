@@ -72,7 +72,7 @@ def extract_method(source: str, signature_prefix: str) -> str:
 class CoreBypassAndBackgroundContractsTest(unittest.TestCase):
     def test_dpi_bypass_pool_split_reverse_eviction_prewarm_and_buffers(self):
         dpi = read_text(CORE / "ColgramDpiBypass.java")
-        self.assertIn("MAX_WORKER_POOL_THREADS = 48", dpi)
+        self.assertIn("MAX_WORKER_POOL_THREADS = 24", dpi)
         self.assertIn("MAX_HANDSHAKE_POOL_THREADS = 24", dpi)
         self.assertIn("MAX_DIAL_RACE_THREADS = 32", dpi)
         self.assertIn("MAX_SYSTEM_WIDE_WORKER_THREADS = 128", dpi)
@@ -199,7 +199,7 @@ class CoreBypassAndBackgroundContractsTest(unittest.TestCase):
         self.assertIn("public static int getPrewarmedTotalCount()", ws)
         replenish_wrapper = extract_method(ws, "private static void replenishPrewarmedAsync(")
         self.assertIn("replenishHotPoolAsync(normDc, media, maxToSpawn);", replenish_wrapper)
-        replenish = extract_method(ws, "private static void replenishHotPoolAsync(")
+        replenish = extract_method(ws, "private static void replenishHotPoolAsync(final int normDc, final boolean media, final int maxToSpawn,")
         self.assertIn("!isForegroundActiveForPrewarm()", replenish)
         self.assertIn("int deficit = Math.min(Math.max(1, maxToSpawn), freeSlots);", replenish)
         self.assertIn(
@@ -514,7 +514,8 @@ class BypassBgPatchesDryRunTest(unittest.TestCase):
             self.assertIn("maxDownloadRequestsAnimation = 2;", flo)
             self.assertIn("colgramIsLargeStream", flo)
             self.assertIn("maxDownloadRequests = colgramIsLargeStream ? 6 : 4;", flo)
-            self.assertIn("maxDownloadRequests = colgramFastCellStream ? 6 : 3;", flo)
+            self.assertIn("int colgramCellReqs = colgramFastCellStream ? 6 : (colgramSmartOrUltra ? 2 : 3);", flo)
+            self.assertIn("maxDownloadRequests = colgramCellReqs;", flo)
             self.assertNotIn("maxDownloadRequests = isSmallOrThumbOrAvatar ? 2 : 3;", flo)
 
             fl = read_text(tmp_path / TRACK_A_TELEGRAM_RELS[7])
@@ -528,7 +529,7 @@ class BypassBgPatchesDryRunTest(unittest.TestCase):
             fpq = read_text(tmp_path / TRACK_A_TELEGRAM_RELS[8])
             self.assertIn("PRIORITY_VALUE_NORMAL_UP = PRIORITY_VALUE_NORMAL + 1;", fpq)
             self.assertIn("boolean colgramWifiQueue = ApplicationLoader.isConnectedToWiFi()", fpq)
-            self.assertIn("? (type == TYPE_LARGE ? 3 : 6)", fpq)
+            self.assertIn("? (type == TYPE_LARGE ? 4 : 8)", fpq)
             self.assertIn(": (type == TYPE_LARGE ? 2 : 4));", fpq)
             self.assertIn("? (ApplicationLoader.isConnectedToWiFi() ? 10 : 16)", fpq)
 
@@ -842,15 +843,50 @@ public class ImageLoader {
             maxDownloadRequests = 12;
             maxDownloadRequestsBig = 12;
             maxDownloadRequestsAnimation = Math.max(maxDownloadRequestsAnimation, 12);"""
+            flo_cg47_hol_params = """        boolean isSmallOrThumbOrAvatar = !allowDisordererFileSave
+                || location instanceof TLRPC.TL_inputPeerPhotoFileLocation
+                || location instanceof TLRPC.TL_inputStickerSetThumb
+                || location instanceof TLRPC.TL_inputPhotoFileLocation
+                || totalBytesCount <= 0
+                || totalBytesCount < 256 * 1024;
+        boolean colgramWifi = ApplicationLoader.isConnectedToWiFi();
+        boolean colgramIsLargeStream = !isSmallOrThumbOrAvatar && totalBytesCount > 1024L * 1024L;
+        if (boost && !forceSmallChunk) {
+            if (isSmallOrThumbOrAvatar) {
+                downloadChunkSize = 1024 * 32;
+                downloadChunkSizeBig = 1024 * 128;
+                maxDownloadRequests = 2;
+                maxDownloadRequestsBig = 2;
+                maxDownloadRequestsAnimation = 2;
+            } else if (colgramWifi) {
+                downloadChunkSize = 1024 * 128;
+                downloadChunkSizeBig = colgramIsLargeStream ? 1024 * 512 : 1024 * 128;
+                maxDownloadRequests = colgramIsLargeStream ? 6 : 4;
+                maxDownloadRequestsBig = colgramIsLargeStream ? 6 : 4;
+                maxDownloadRequestsAnimation = colgramIsLargeStream ? 6 : 4;
+            } else {
+                boolean colgramSmartOrUltra = org.colgram.core.ColgramTrafficSaver.isSmartOrUltraSaverActive(ApplicationLoader.applicationContext);
+                boolean colgramFastCellStream = colgramIsLargeStream && !ApplicationLoader.isConnectionSlow()
+                        && priority > FileLoader.PRIORITY_LOW && !colgramSmartOrUltra;
+                downloadChunkSize = 1024 * 64;
+                downloadChunkSizeBig = colgramFastCellStream ? 1024 * 256 : 1024 * 128;
+                int colgramCellReqs = colgramFastCellStream ? 6 : (colgramSmartOrUltra ? 2 : 3);
+                maxDownloadRequests = colgramCellReqs;
+                maxDownloadRequestsBig = colgramCellReqs;
+                maxDownloadRequestsAnimation = colgramCellReqs;
+            }"""
             matched_flo = (
-                flo_cg46_hol_params if flo_cg46_hol_params in flo_src
+                flo_cg47_hol_params if flo_cg47_hol_params in flo_src
                 else (
-                    flo_cg46_params if flo_cg46_params in flo_src
+                    flo_cg46_hol_params if flo_cg46_hol_params in flo_src
                     else (
-                        flo_cg30_params if flo_cg30_params in flo_src
+                        flo_cg46_params if flo_cg46_params in flo_src
                         else (
-                            flo_cg27_params if flo_cg27_params in flo_src
-                            else (flo_new_params if flo_new_params in flo_src else flo_old_params)
+                            flo_cg30_params if flo_cg30_params in flo_src
+                            else (
+                                flo_cg27_params if flo_cg27_params in flo_src
+                                else (flo_new_params if flo_new_params in flo_src else flo_old_params)
+                            )
                         )
                     )
                 )

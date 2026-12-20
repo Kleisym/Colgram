@@ -94,7 +94,8 @@ public final class ColgramNativeColemailerBridge {
     private static final long ACTIVE_RUN_STEP_WAKELOCK_BUFFER_MS = 15_000L;
     private static final long QUEUED_DISPATCH_WAKELOCK_BUFFER_MS = 20_000L;
     private static final long ALARM_DISPATCH_WAKELOCK_MS = 15_000L;
-    private static final long MAX_BOUNDED_WAKELOCK_MS = 30 * 60_000L;
+    private static final long DEFERRED_WAKE_THRESHOLD_MS = 15_000L;
+    private static final long MAX_BOUNDED_WAKELOCK_MS = 15_000L;
     private static final long NOTIF_PROGRESS_THROTTLE_MS = 1_500L;
 
     private static final Runnable scheduledTickRunnable = ColgramNativeColemailerBridge::runDueBroadcastsOnUi;
@@ -128,6 +129,8 @@ public final class ColgramNativeColemailerBridge {
             createIdleExpiringScheduler("colgram-mention-clear");
     private static final AtomicLong broadcastEpoch = new AtomicLong(1L);
     private static final AtomicInteger queuedBroadcastCount = new AtomicInteger(0);
+    private static final AtomicInteger activeDispatchCount = new AtomicInteger(0);
+    private static volatile long earliestDeferredDispatchAtMs = 0L;
     private static final Set<String> inFlightBroadcastKeys = ConcurrentHashMap.newKeySet();
 
     private static final class PendingAutoDelete {
@@ -221,6 +224,8 @@ public final class ColgramNativeColemailerBridge {
         int failed = 0;
         int skipped = 0;
         boolean workerActive = false;
+        final java.util.ArrayList<ColgramColemailerEngine.DialogCandidate> floodDeferredQueue = new java.util.ArrayList<>();
+        final java.util.HashSet<Long> floodDeferredIds = new java.util.HashSet<>();
 
         ActiveRunState(long epoch, long bEpoch, int account, String campaignName,
                        List<ColgramColemailerEngine.DialogCandidate> targets,
@@ -573,8 +578,15 @@ public final class ColgramNativeColemailerBridge {
         } catch (Throwable ignored) {}
     }
 
+    static long computeDispatchWakeLockHoldMs(long delayMs) {
+        if (delayMs > DEFERRED_WAKE_THRESHOLD_MS) {
+            return 0L;
+        }
+        return Math.min(ALARM_DISPATCH_WAKELOCK_MS, Math.max(1_000L, delayMs + QUEUED_DISPATCH_WAKELOCK_BUFFER_MS));
+    }
+
     private static void acquireOrExtendDispatchWakeLock(long holdMs) {
-        long boundedMs = Math.max(1_000L, Math.min(holdMs, MAX_BOUNDED_WAKELOCK_MS));
+        long boundedMs = Math.max(1_000L, Math.min(holdMs, ALARM_DISPATCH_WAKELOCK_MS));
         long now = SystemClock.elapsedRealtime();
         long targetExpire = now + boundedMs;
         synchronized (dispatchWakeLockLock) {
@@ -588,7 +600,7 @@ public final class ColgramNativeColemailerBridge {
 
     private static void releaseDispatchWakeLock(boolean force) {
         synchronized (dispatchWakeLockLock) {
-            if (!force && (!inFlightBroadcastKeys.isEmpty() || queuedBroadcastCount.get() > 0)) {
+            if (!force && activeDispatchCount.get() > 0) {
                 return;
             }
             if (dispatchWakeLock != null) {
@@ -706,7 +718,7 @@ public final class ColgramNativeColemailerBridge {
             if (activeRunState != null
                     && activeRunState.epoch == activeRunEpoch
                     && !activeRunState.workerActive
-                    && activeRunState.nextIndex < activeRunState.targets.size()) {
+                    && (activeRunState.nextIndex < activeRunState.targets.size() || !activeRunState.floodDeferredQueue.isEmpty())) {
                 activeRunState.workerActive = true;
                 toResume = activeRunState;
             } else {
@@ -932,9 +944,14 @@ public final class ColgramNativeColemailerBridge {
             }
         } catch (Throwable ignored) {}
         nextScheduledRunAtMs = nowMs + safeDelay;
+        long alarmAtMs = nextScheduledRunAtMs;
+        long deferredAt = earliestDeferredDispatchAtMs;
+        if (deferredAt > nowMs && deferredAt < alarmAtMs) {
+            alarmAtMs = deferredAt;
+        }
         AndroidUtilities.runOnUIThread(scheduledTickRunnable, safeDelay);
-        if (safeDelay > 0L) {
-            scheduleDozeResilientAlarm(nextScheduledRunAtMs);
+        if (alarmAtMs > nowMs) {
+            scheduleDozeResilientAlarm(alarmAtMs);
         }
         syncBackgroundBroadcastState(true);
     }
@@ -1599,7 +1616,10 @@ public final class ColgramNativeColemailerBridge {
                 }
             }
             if (dispatchedAny && maxQueuedDelayMs >= 0L) {
-                acquireOrExtendDispatchWakeLock(maxQueuedDelayMs + QUEUED_DISPATCH_WAKELOCK_BUFFER_MS);
+                long holdMs = computeDispatchWakeLockHoldMs(maxQueuedDelayMs);
+                if (holdMs > 0L) {
+                    acquireOrExtendDispatchWakeLock(holdMs);
+                }
             }
         } catch (Throwable tr) {
             FileLog.e(tr);
@@ -1693,6 +1713,7 @@ public final class ColgramNativeColemailerBridge {
             try {
                 while (true) {
                     final int idx;
+                    final boolean fromDeferred;
                     final ColgramColemailerEngine.DialogCandidate target;
                     final ColgramColemailerEngine.BroadcastCampaign camp;
                     synchronized (activeRunLock) {
@@ -1704,12 +1725,28 @@ public final class ColgramNativeColemailerBridge {
                             releasedOnPause = true;
                             return;
                         }
-                        if (state.nextIndex >= state.targets.size()) {
+                        if (state.nextIndex < state.targets.size()) {
+                            idx = state.nextIndex;
+                            fromDeferred = false;
+                            target = state.targets.get(idx);
+                        } else if (!state.floodDeferredQueue.isEmpty()) {
+                            long checkNow = System.currentTimeMillis();
+                            int pick = 0;
+                            long bestRem = Long.MAX_VALUE;
+                            for (int di = 0; di < state.floodDeferredQueue.size(); di++) {
+                                long r = engine.getFloodBackoffRemainingMs(state.account, state.floodDeferredQueue.get(di).dialogId, checkNow);
+                                if (r < bestRem) {
+                                    bestRem = r;
+                                    pick = di;
+                                }
+                            }
+                            idx = state.nextIndex;
+                            fromDeferred = true;
+                            target = state.floodDeferredQueue.get(pick);
+                        } else {
                             finishedAll = true;
                             return;
                         }
-                        idx = state.nextIndex;
-                        target = state.targets.get(idx);
                         activeRunCurrentTitle = target.title;
                     }
                     stepWakeLock = refreshScopedBroadcastWakeLock(stepWakeLock, ACTIVE_RUN_STEP_WAKELOCK_BUFFER_MS + 15_000L);
@@ -1722,9 +1759,13 @@ public final class ColgramNativeColemailerBridge {
 
                     if (isBlockedTargetDialog(state.account, target.dialogId)) {
                         synchronized (activeRunLock) {
+                            if (fromDeferred) {
+                                state.floodDeferredQueue.remove(target);
+                            } else {
+                                state.nextIndex = idx + 1;
+                            }
                             state.skipped++;
                             state.processed++;
-                            state.nextIndex = idx + 1;
                             if (activeRunEpoch == state.epoch) {
                                 activeRunSkipped = state.skipped;
                                 activeRunProcessed = state.processed;
@@ -1739,11 +1780,44 @@ public final class ColgramNativeColemailerBridge {
                     }
                     long nowMs = System.currentTimeMillis();
                     if (engine.isFloodBackedOff(state.account, target.dialogId, nowMs)) {
-                        long remSec = (engine.getFloodBackoffRemainingMs(state.account, target.dialogId, nowMs) + 999L) / 1000L;
+                        long remMs = engine.getFloodBackoffRemainingMs(state.account, target.dialogId, nowMs);
+                        long remSec = (remMs + 999L) / 1000L;
+                        if (!fromDeferred && remSec <= 300L && state.floodDeferredIds.add(target.dialogId)) {
+                            synchronized (activeRunLock) {
+                                state.floodDeferredQueue.add(target);
+                                state.nextIndex = idx + 1;
+                            }
+                            engine.recordDelivery(camp.name, target.dialogId, target.title,
+                                    ColgramColemailerEngine.DELIVERY_FLOOD_WAIT, "отложено на " + remSec + "с");
+                            notifyRunProgress();
+                            updateActiveRunNotificationThrottled(false);
+                            continue;
+                        }
+                        if (fromDeferred && remMs > 0L && remSec <= 300L) {
+                            long waitMs = Math.min(remMs + 250L, 300_250L);
+                            stepWakeLock = refreshScopedBroadcastWakeLock(stepWakeLock, waitMs + ACTIVE_RUN_STEP_WAKELOCK_BUFFER_MS);
+                            if (!sleepInterruptible(waitMs, state.epoch, state.bEpoch)) {
+                                synchronized (activeRunLock) {
+                                    if (activeRunPaused && activeRunEpoch == state.epoch
+                                            && state.bEpoch == broadcastEpoch.get() && activeRunState == state) {
+                                        state.workerActive = false;
+                                        releasedOnPause = true;
+                                    }
+                                }
+                                return;
+                            }
+                            if (!engine.isFloodBackedOff(state.account, target.dialogId, System.currentTimeMillis())) {
+                                continue;
+                            }
+                        }
                         synchronized (activeRunLock) {
+                            if (fromDeferred) {
+                                state.floodDeferredQueue.remove(target);
+                            } else {
+                                state.nextIndex = idx + 1;
+                            }
                             state.skipped++;
                             state.processed++;
-                            state.nextIndex = idx + 1;
                             if (activeRunEpoch == state.epoch) {
                                 activeRunSkipped = state.skipped;
                                 activeRunProcessed = state.processed;
@@ -1765,17 +1839,21 @@ public final class ColgramNativeColemailerBridge {
                             state.account, camp, contentCamp, target.dialogId, target.title, target.username);
                     final long sleepMs;
                     synchronized (activeRunLock) {
+                        if (fromDeferred) {
+                            state.floodDeferredQueue.remove(target);
+                        } else {
+                            state.nextIndex = idx + 1;
+                        }
                         if (ok) state.sent++;
                         else state.failed++;
                         state.processed++;
                         state.sentInBatch++;
-                        state.nextIndex = idx + 1;
                         if (activeRunEpoch == state.epoch) {
                             activeRunSent = state.sent;
                             activeRunFailed = state.failed;
                             activeRunProcessed = state.processed;
                         }
-                        if (state.nextIndex < state.targets.size()) {
+                        if (state.nextIndex < state.targets.size() || !state.floodDeferredQueue.isEmpty()) {
                             if (state.batchPauseSec > 0 && state.sentInBatch >= state.batchSize) {
                                 state.sentInBatch = 0;
                                 sleepMs = state.batchPauseSec * 1000L;
@@ -1908,14 +1986,31 @@ public final class ColgramNativeColemailerBridge {
         // Reserve in-flight lease BEFORE returning so rescheduleScheduler() never busy-spins at 0ms!
         engine.reserveBroadcastInFlight(baseCampaign, dialogId, nowMs, delayMs + 15_000L);
         queuedBroadcastCount.incrementAndGet();
-        acquireOrExtendDispatchWakeLock(delayMs + QUEUED_DISPATCH_WAKELOCK_BUFFER_MS);
+        long initialHoldMs = computeDispatchWakeLockHoldMs(delayMs);
+        if (initialHoldMs > 0L) {
+            acquireOrExtendDispatchWakeLock(initialHoldMs);
+        } else {
+            long prevDeferred = earliestDeferredDispatchAtMs;
+            if (prevDeferred <= nowMs || scheduleAt < prevDeferred) {
+                earliestDeferredDispatchAtMs = scheduleAt;
+            }
+            scheduleDozeResilientAlarm(scheduleAt);
+        }
         try {
             broadcastExecutor.schedule(() -> {
                 boolean handedToUi = false;
+                boolean acquiredActive = false;
                 try {
                     if (epoch != broadcastEpoch.get()) return;
                     if (!manualTrigger && (!ColgramConfig.isBroadcasterEnabled() || !baseCampaign.enabled)) return;
                     if (engine.isFloodBackedOff(account, dialogId, System.currentTimeMillis())) return;
+                    long fireNow = System.currentTimeMillis();
+                    if (earliestDeferredDispatchAtMs > 0L && earliestDeferredDispatchAtMs <= fireNow + 1_000L) {
+                        earliestDeferredDispatchAtMs = 0L;
+                    }
+                    activeDispatchCount.incrementAndGet();
+                    acquiredActive = true;
+                    acquireOrExtendDispatchWakeLock(ALARM_DISPATCH_WAKELOCK_MS);
                     String title = resolveDialogTitle(account, dialogId);
                     String uname = resolveDialogUsername(account, dialogId);
                     handedToUi = dispatchCampaignToChatAsync(account, baseCampaign, contentCampaign, dialogId, title, uname, flightKey);
@@ -1924,6 +2019,9 @@ public final class ColgramNativeColemailerBridge {
                         inFlightBroadcastKeys.remove(flightKey);
                         engine.releaseBroadcastInFlight(baseCampaign.name, dialogId);
                         queuedBroadcastCount.updateAndGet(v -> Math.max(0, v - 1));
+                        if (acquiredActive) {
+                            activeDispatchCount.updateAndGet(v -> Math.max(0, v - 1));
+                        }
                         releaseDispatchWakeLock(false);
                     }
                 }
@@ -2219,6 +2317,7 @@ public final class ColgramNativeColemailerBridge {
                 inFlightBroadcastKeys.remove(flightKey);
                 engine.releaseBroadcastInFlight(baseCampaign.name, dialogId);
                 queuedBroadcastCount.updateAndGet(v -> Math.max(0, v - 1));
+                activeDispatchCount.updateAndGet(v -> Math.max(0, v - 1));
                 releaseDispatchWakeLock(false);
             }
         });
@@ -2933,7 +3032,7 @@ public final class ColgramNativeColemailerBridge {
                 String arg = cmd.rawArg.trim();
                 if (arg.isEmpty()) {
                     if (camp.buttons.isEmpty()) {
-                        return "📨 Кнопки не заданы. Пример:\n!кнопки Канал | https://t.me/example\nУбрать: !кнопки убрать";
+                        return "📨 Кнопки не заданы. Пример:\n!кнопки [Канал](https://t.me/example)\nУбрать: !кнопки убрать";
                     }
                     return "📨 Текущие кнопки:\n" + ColgramColemailerEngine.formatButtonsPreview(camp.buttons)
                             + "\nУбрать: !кнопки убрать";
@@ -2944,9 +3043,14 @@ public final class ColgramNativeColemailerBridge {
                     engine.addOrUpdateCampaign(camp);
                     return "📨 Кнопки рассылки очищены.";
                 }
-                List<List<ColgramColemailerEngine.ButtonSpec>> parsedBtns = ColgramColemailerEngine.parseButtonLayout(arg);
+                List<List<ColgramColemailerEngine.ButtonSpec>> parsedBtns;
+                try {
+                    parsedBtns = ColgramColemailerEngine.parseButtonLayout(arg);
+                } catch (IllegalArgumentException badBtn) {
+                    return "📨 Неверный формат кнопок. Пример: !кнопки [Текст](https://example.com)";
+                }
                 if (parsedBtns.isEmpty()) {
-                    return "📨 Не удалось разобрать кнопки. Формат: !кнопки Текст | https://example.com";
+                    return "📨 Не удалось разобрать кнопки. Формат: !кнопки [Текст](https://example.com)";
                 }
                 camp.buttons.clear();
                 camp.buttons.addAll(parsedBtns);
@@ -4954,6 +5058,26 @@ public final class ColgramNativeColemailerBridge {
             boolean isWifi = ApplicationLoader.getAutodownloadNetworkType() == StatsController.TYPE_WIFI;
             long capBytes = ColgramShieldConfig.isStorageCapEnabled()
                     ? ColgramShieldConfig.getStorageHardCapBytes() : 0L;
+            long did = MessageObject.getDialogId(msg);
+            boolean pmOrSmall = did > 0L
+                    || org.colgram.core.ColgramHookHandler.isEncryptedDialogId(did)
+                    || (msg.peer_id instanceof TLRPC.TL_peerChat);
+            boolean ttl = msg.ttl > 0 || (msg.media != null && msg.media.ttl_seconds > 0);
+            boolean antiDelPreserve = ColgramConfig.isAntiDeleteEnabled()
+                    && org.colgram.core.ColgramTrafficSaver.isPreserveAntiDeleteMedia(ApplicationLoader.applicationContext)
+                    && (pmOrSmall || ttl || ColgramConfig.isAntiDeleteGroupsChannelsMediaEnabled());
+            if (antiDelPreserve) {
+                if (ColgramShieldConfig.isMalwareDownloadShieldEnabled()
+                        && ColgramFileSafetyPolicy.assess(name, doc.mime_type, doc.size, isWifi, 150, 150, 0L, true).isDangerousType) {
+                    return true;
+                }
+                int maxMb = ColgramConfig.getAntiDeleteMaxMediaMb();
+                if (maxMb <= 0) {
+                    return false;
+                }
+                long maxBytes = maxMb * 1024L * 1024L;
+                return doc.size > 0L && doc.size > maxBytes;
+            }
             return ColgramFileSafetyPolicy.shouldBlockAutoDownload(
                     name, doc.mime_type, doc.size, isWifi, capBytes);
         } catch (Throwable ignored) {

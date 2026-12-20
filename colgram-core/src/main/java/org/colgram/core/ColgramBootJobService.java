@@ -385,10 +385,13 @@ public class ColgramBootJobService extends JobService {
                     }
                     if (ColgramPowerGuard.isBatteryExemptionGranted(app)) {
                         cancelNoExemptFallbackJob(app);
-                        if (!ColgramForegroundService.isServiceRunning()) {
-                            ColgramForegroundService.start(app);
+                        if (ColgramForegroundService.shouldRunPinnedForegroundService(
+                                hasBots, broadcastActive, ColgramConfig.isPinnedBackgroundNotificationEnabled())) {
+                            if (!ColgramForegroundService.isServiceRunning()) {
+                                ColgramForegroundService.start(app);
+                            }
+                            return;
                         }
-                        return;
                     }
                     boolean throttled = ColgramPowerGuard.shouldThrottle(app);
                     if (alwaysBg) {
@@ -401,7 +404,10 @@ public class ColgramBootJobService extends JobService {
                         ColgramBotSync.ensureAllAccountsSynced(app, "no-exempt-fallback");
                     }
                     if (alwaysBg && !throttled) {
-                        ColgramForegroundService.kickActiveHumanAccounts(true, false);
+                        boolean triggerGetDiff = !ColgramProxyManager.isTelegramConnected()
+                                || !ColgramDpiBypass.hasRecentMainDcOrPushRxWithin(
+                                        ColgramForegroundService.PUSH_RX_FRESHNESS_WAKE_MS);
+                        ColgramForegroundService.kickActiveHumanAccounts(true, triggerGetDiff);
                     }
                     if (broadcastActive) {
                         kickBroadcastSchedulerIfActive(app);
@@ -480,12 +486,14 @@ public class ColgramBootJobService extends JobService {
                             screenInteractive,
                             recentRx);
                     if (canSkipInBackground) {
-                        if (shouldRestartFgsFromPeriodicJob(
-                                ColgramForegroundService.isServiceRunning(),
-                                canStartForegroundServiceFromJob(app),
-                                alwaysBg,
-                                hasBots,
-                                broadcastActive)) {
+                        if (ColgramForegroundService.shouldRunPinnedForegroundService(
+                                hasBots, broadcastActive, ColgramConfig.isPinnedBackgroundNotificationEnabled())
+                                && shouldRestartFgsFromPeriodicJob(
+                                        ColgramForegroundService.isServiceRunning(),
+                                        canStartForegroundServiceFromJob(app),
+                                        alwaysBg,
+                                        hasBots,
+                                        broadcastActive)) {
                             ColgramForegroundService.start(app);
                         }
                         if (broadcastActive) {
@@ -499,12 +507,14 @@ public class ColgramBootJobService extends JobService {
                         ColgramProxyManager.tgnetSoftResume("boot-job-bg-recovery");
                     }
                     if (skipMeteredCatalog) {
-                        if (shouldRestartFgsFromPeriodicJob(
-                                ColgramForegroundService.isServiceRunning(),
-                                canStartForegroundServiceFromJob(app),
-                                alwaysBg,
-                                hasBots,
-                                broadcastActive)) {
+                        if (ColgramForegroundService.shouldRunPinnedForegroundService(
+                                hasBots, broadcastActive, ColgramConfig.isPinnedBackgroundNotificationEnabled())
+                                && shouldRestartFgsFromPeriodicJob(
+                                        ColgramForegroundService.isServiceRunning(),
+                                        canStartForegroundServiceFromJob(app),
+                                        alwaysBg,
+                                        hasBots,
+                                        broadcastActive)) {
                             ColgramForegroundService.start(app);
                         }
                         if (hasBots && alwaysBg) {
@@ -519,12 +529,14 @@ public class ColgramBootJobService extends JobService {
                             boolean nowAlwaysBg = ColgramConfig.isAlwaysBackgroundEnabled();
                             boolean nowHasBots = ColgramForegroundService.hasConfiguredBotTokens(app);
                             boolean nowBroadcast = ColgramColemailerEngine.isBackgroundBroadcastActive();
-                            if (shouldRestartFgsFromPeriodicJob(
-                                    ColgramForegroundService.isServiceRunning(),
-                                    canStartForegroundServiceFromJob(app),
-                                    nowAlwaysBg,
-                                    nowHasBots,
-                                    nowBroadcast)) {
+                            if (ColgramForegroundService.shouldRunPinnedForegroundService(
+                                    nowHasBots, nowBroadcast, ColgramConfig.isPinnedBackgroundNotificationEnabled())
+                                    && shouldRestartFgsFromPeriodicJob(
+                                            ColgramForegroundService.isServiceRunning(),
+                                            canStartForegroundServiceFromJob(app),
+                                            nowAlwaysBg,
+                                            nowHasBots,
+                                            nowBroadcast)) {
                                 ColgramForegroundService.start(app);
                             }
                             if (nowAlwaysBg && nowHasBots) {
@@ -568,7 +580,9 @@ public class ColgramBootJobService extends JobService {
                     // kicking human accounts so MTProto sync & anti-delete work without opening UI.
                     ColgramForegroundService.ensureTelegramApplicationInitedOnMainThread(app, 2_000L);
                 }
-                if (canStartForegroundServiceFromJob(app)) {
+                boolean shouldPinFgs = ColgramForegroundService.shouldRunPinnedForegroundService(
+                        hasBots, broadcastActive, ColgramConfig.isPinnedBackgroundNotificationEnabled());
+                if (canStartForegroundServiceFromJob(app) && shouldPinFgs) {
                     cancelNoExemptFallbackJob(app);
                     ColgramForegroundService.start(app);
                 } else {
@@ -577,7 +591,9 @@ public class ColgramBootJobService extends JobService {
                             && !ColgramDpiBypass.isBound()) {
                         ColgramDpiBypass.restartIfDeadAndWait(1500L);
                     }
-                    if (shouldScheduleNoExemptFallback(false, alwaysBg, hasBots, broadcastActive)) {
+                    if (canStartForegroundServiceFromJob(app)) {
+                        cancelNoExemptFallbackJob(app);
+                    } else if (shouldScheduleNoExemptFallback(false, alwaysBg, hasBots, broadcastActive)) {
                         scheduleNoExemptFallbackJob(app);
                     }
                 }

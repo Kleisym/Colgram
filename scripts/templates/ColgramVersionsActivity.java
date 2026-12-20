@@ -260,6 +260,18 @@ public class ColgramVersionsActivity extends BaseFragment {
     }
 
     @Override
+    public void onResume() {
+        super.onResume();
+        syncRefreshSpinAnim();
+    }
+
+    @Override
+    public void onPause() {
+        stopRefreshSpinAnim();
+        super.onPause();
+    }
+
+    @Override
     public void onFragmentDestroy() {
         destroyed = true;
         stopRefreshSpinAnim();
@@ -473,40 +485,8 @@ public class ColgramVersionsActivity extends BaseFragment {
         tagsLoading = true;
         tagsFailed = false;
         rebuildRows();
-        fetchReleases();
+        fetchReleases(true);
         fetchUpstreamTags();
-        ColgramUpdater.checkForUpdates(BuildVars.BUILD_VERSION_STRING, new ColgramUpdater.UpdateCheckCallback() {
-            @Override
-            public void onUpdateAvailable(String newVersion, String releaseNotes, String downloadUrl) {
-                if (destroyed) return;
-                quickCheckStatus = "Доступна версия " + newVersion;
-                rebuildRows();
-                ColgramUpdater.PendingUpdate pending = ColgramUpdater.getPendingUpdate();
-                String expectedSha = (pending != null && pending.expectedSha256 != null)
-                        ? pending.expectedSha256
-                        : ColgramUpdater.extractSha256FromText(releaseNotes);
-                long expectedSize = pending != null ? pending.expectedSizeBytes : -1L;
-                String shaUrl = pending != null ? pending.sha256Url : null;
-                String sizeBadge = expectedSize > 0L ? (formatSize(expectedSize) + " • ") : "";
-                confirmInstall(new Row(2, "Обновление " + newVersion,
-                        sizeBadge + "Новая сборка готова к установке", false, ACTION_NONE,
-                        downloadUrl, expectedSha, shaUrl, expectedSize, newVersion, null));
-            }
-
-            @Override
-            public void onUpToDate() {
-                if (destroyed) return;
-                quickCheckStatus = "Установлена актуальная версия";
-                rebuildRows();
-            }
-
-            @Override
-            public void onError(String error) {
-                if (destroyed) return;
-                quickCheckStatus = "Ошибка проверки: " + (error == null ? "сеть" : error);
-                rebuildRows();
-            }
-        });
     }
 
     private void showEditRepoDialog() {
@@ -546,6 +526,10 @@ public class ColgramVersionsActivity extends BaseFragment {
     }
 
     private void fetchReleases() {
+        fetchReleases(false);
+    }
+
+    private void fetchReleases(final boolean notifyManualCheck) {
         final String repo = getColgramRepo();
         if (!safeExecute(() -> {
             List<ReleaseInfo> found = new ArrayList<>();
@@ -607,7 +591,7 @@ public class ColgramVersionsActivity extends BaseFragment {
                     if (prerelease) sub.append("pre-release • ");
                     if (size > 0) sub.append(formatSize(size)).append(" • ");
                     sub.append(published.isEmpty() ? tag : published);
-                    if (shaFromBody != null || shaUrl != null) sub.append(" • SHA-256");
+                    if (ColgramUpdater.isValidSha256Hex(shaFromBody)) sub.append(" • SHA-256");
 
                     found.add(new ReleaseInfo(
                             tag,
@@ -638,10 +622,38 @@ public class ColgramVersionsActivity extends BaseFragment {
                 releases.addAll(result);
                 releasesLoading = false;
                 releasesFailed = !finalSuccess;
+                if (notifyManualCheck) {
+                    if (!finalSuccess) {
+                        quickCheckStatus = "Ошибка проверки: сеть";
+                    } else {
+                        ReleaseInfo bestNewer = null;
+                        for (ReleaseInfo r : releases) {
+                            if (r == null || r.tag == null || r.tag.isEmpty()) continue;
+                            if (!ColgramUpdater.isNewerTag(r.tag, BuildVars.BUILD_VERSION_STRING)) continue;
+                            if (bestNewer == null || ColgramUpdatePolicy.compareSemver(r.tag, bestNewer.tag) > 0) {
+                                bestNewer = r;
+                            }
+                        }
+                        if (bestNewer != null) {
+                            quickCheckStatus = "Доступна версия " + bestNewer.tag;
+                            rebuildRows();
+                            String sizeBadge = bestNewer.sizeBytes > 0L ? (formatSize(bestNewer.sizeBytes) + " • ") : "";
+                            confirmInstall(new Row(2, "Обновление " + bestNewer.tag,
+                                    sizeBadge + "Новая сборка готова к установке", false, ACTION_NONE,
+                                    bestNewer.apkUrl, bestNewer.sha256, bestNewer.sha256Url,
+                                    bestNewer.sizeBytes, bestNewer.tag, bestNewer.pageUrl));
+                            return;
+                        }
+                        quickCheckStatus = "Установлена актуальная версия";
+                    }
+                }
                 rebuildRows();
             });
         })) {
             releasesLoading = false;
+            if (notifyManualCheck) {
+                quickCheckStatus = null;
+            }
         }
     }
 
@@ -872,7 +884,6 @@ public class ColgramVersionsActivity extends BaseFragment {
                 sub.append("новее текущей • ");
             }
             sub.append(entry.updatedDate.isEmpty() ? entry.tag : entry.updatedDate);
-            sub.append(" • SHA-256");
             out.add(new ReleaseInfo(
                     entry.tag,
                     entry.title.isEmpty() ? entry.tag : entry.title,
@@ -910,7 +921,7 @@ public class ColgramVersionsActivity extends BaseFragment {
                 sub.append("новее текущей • ");
             }
             if (size > 0L) sub.append(formatSize(size)).append(" • ");
-            sub.append(tag).append(" • SHA-256");
+            sub.append(tag);
             out.add(new ReleaseInfo(
                     tag,
                     "Colgram " + tag,

@@ -43,6 +43,8 @@ public final class ColgramPostButtonsStore {
     private static final String KEY_SAVED_PRESETS = "saved_presets_v1";
 
     private static final Object VAULT_LOCK = new Object();
+    private static final java.util.concurrent.atomic.AtomicLong PRESET_ID_SEQ =
+            new java.util.concurrent.atomic.AtomicLong(1L);
     private static volatile byte[] cachedMasterKey;
 
     private ColgramPostButtonsStore() {}
@@ -282,12 +284,16 @@ public final class ColgramPostButtonsStore {
     }
 
     public static boolean hasChannelOverride(Context context, long userId, long dialogId) {
+        return hasChannelOverride(context, userId, dialogId, false);
+    }
+
+    public static boolean hasChannelOverride(Context context, long userId, long dialogId, boolean allowLegacyFallback) {
         if (context == null || dialogId == 0L) return false;
         SharedPreferences prefs = vaultPrefs(context);
         if (userId > 0L) {
             String scoped = prefs.getString(channelBotKey(userId, dialogId), null);
             if (scoped != null && !scoped.isEmpty()) return true;
-            return false;
+            if (!allowLegacyFallback) return false;
         }
         String blob = prefs.getString(KEY_CHANNEL_BOT_PREFIX + dialogId, null);
         return blob != null && !blob.isEmpty();
@@ -373,7 +379,7 @@ public final class ColgramPostButtonsStore {
                 next.add(p);
             }
         }
-        String id = "user_" + System.currentTimeMillis();
+        String id = "user_" + System.currentTimeMillis() + "_" + PRESET_ID_SEQ.getAndIncrement();
         ColgramPostButtonsModel.Preset created = new ColgramPostButtonsModel.Preset(
                 id, cleanName, grid, System.currentTimeMillis(), false);
         next.add(0, created);
@@ -482,6 +488,7 @@ public final class ColgramPostButtonsStore {
             }
 
             // Software fallback only when hardware KeyStore cannot initialize and no KeyStore-wrapped key exists.
+            Log.w(TAG, "AndroidKeyStore unavailable; using software-derived fallback key (not hardware-backed)");
             String saltB64 = prefs.getString(KEY_FALLBACK_SALT, null);
             byte[] salt;
             if (saltB64 == null) {

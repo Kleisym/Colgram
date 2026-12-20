@@ -189,6 +189,9 @@ public final class ColgramForwardPacingPolicy {
                 return String.format(Locale.US,
                         "Переслано: %d, пропущено: %d, ошибок: %d", sent, skipped, failed);
             }
+            if (failed > 0) {
+                return String.format(Locale.US, "Переслано: %d, ошибок: %d", sent, failed);
+            }
             return String.format(Locale.US, "Переслано: %d, пропущено: %d", sent, nonSent);
         }
 

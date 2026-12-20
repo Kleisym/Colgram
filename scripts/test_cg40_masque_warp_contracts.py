@@ -135,7 +135,7 @@ class Cg40MasqueWarpContractsTest(unittest.TestCase):
         mt = _read(CORE / "ColgramWarpMasqueTunnel.java")
         for sym in (
             "MAX_TCP_SEG_PAYLOAD = 1200",
-            "MAX_TX_WINDOW_BYTES = 262_144L",
+            "MAX_TX_WINDOW_BYTES = 524_288L",
             "RX_BUF_CAPACITY = 524_288",
             "MAX_BRIDGE_WORKERS = 64",
             "MAX_BRIDGE_TX_WORKERS = 128",

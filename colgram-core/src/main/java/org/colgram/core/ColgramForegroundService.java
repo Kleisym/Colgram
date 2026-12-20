@@ -227,6 +227,10 @@ public class ColgramForegroundService extends Service {
                 ColgramConfig.init(app);
                 ColgramNotificationPrefs.init(app);
             } catch (Throwable ignored) {}
+            if (!shouldPinNotificationNow(app)) {
+                stopAndRemoveForeground(-1);
+                return;
+            }
             if (ColgramConfig.isAlwaysBackgroundEnabled()
                     || hasAnyBotTokens()
                     || ColgramColemailerEngine.isBackgroundBroadcastActive()) {
@@ -286,7 +290,14 @@ public class ColgramForegroundService extends Service {
         }
         serviceRunning = true;
         final Context app = getApplicationContext() != null ? getApplicationContext() : this;
+        try {
+            ColgramConfig.init(app);
+        } catch (Throwable ignored) {}
         final boolean pauseAction = intent != null && ACTION_PAUSE_BROADCAST.equals(intent.getAction());
+        if (!pauseAction && !shouldPinNotificationNow(app)) {
+            stopAndRemoveForeground(startId);
+            return START_NOT_STICKY;
+        }
         Handler h = ensureWorkerThread();
         h.post(() -> {
             try {
@@ -296,6 +307,14 @@ public class ColgramForegroundService extends Service {
             if (pauseAction) {
                 invokePauseOrStopBroadcastFromNotification();
                 updateBroadcastNotification(app, false, null, null);
+                if (!shouldPinNotificationNow(app)) {
+                    stopAndRemoveForeground(startId);
+                    return;
+                }
+            }
+            if (!shouldPinNotificationNow(app)) {
+                stopAndRemoveForeground(startId);
+                return;
             }
             ensurePollers();
             boolean keepAlive = ColgramUiBridge.isAppInForeground() || shouldKeepBackgroundAlive();
@@ -386,12 +405,16 @@ public class ColgramForegroundService extends Service {
     // Foreground notification
     // ---------------------------------------------------------------------------------------
 
+    static String resolveIdleNotificationText(boolean hasBots) {
+        return hasBots ? "Синхронизация бот-аккаунтов" : "Фоновая работа (удержание)";
+    }
+
     private Notification buildMinimalFallbackNotification() {
         Notification.Builder fb = Build.VERSION.SDK_INT >= 26
                 ? new Notification.Builder(this, CHANNEL_ID)
                 : new Notification.Builder(this);
         fb.setContentTitle("Colgram");
-        fb.setContentText("Тихий эко-фон 24/7");
+        fb.setContentText(resolveIdleNotificationText(hasConfiguredBotTokens(this)));
         fb.setSmallIcon(android.R.drawable.stat_notify_sync);
         fb.setOngoing(true);
         return Build.VERSION.SDK_INT >= 16 ? fb.build() : fb.getNotification();
@@ -481,7 +504,7 @@ public class ColgramForegroundService extends Service {
             } catch (Throwable ignored) {}
         } else {
             b.setContentTitle("Colgram");
-            b.setContentText("Тихий эко-фон 24/7");
+            b.setContentText(resolveIdleNotificationText(hasConfiguredBotTokens(this)));
             b.setSmallIcon(android.R.drawable.stat_notify_sync);
             b.setOngoing(true);
             b.setShowWhen(false);
@@ -514,15 +537,77 @@ public class ColgramForegroundService extends Service {
         if (inst == null || !inst.foregroundStarted) {
             return;
         }
+        if (!active && !inst.shouldPinNotificationNow(inst)) {
+            inst.stopAndRemoveForeground(-1);
+            return;
+        }
+        inst.refreshServiceNotification();
+    }
+
+    private void refreshServiceNotification() {
         try {
-            inst.createChannel();
-            Notification n = inst.buildServiceNotification(active, broadcastNotificationTitle, broadcastNotificationDetail);
-            NotificationManager nm = (NotificationManager) inst.getSystemService(Context.NOTIFICATION_SERVICE);
+            createChannel();
+            Notification n = buildServiceNotification(
+                    broadcastNotificationActive, broadcastNotificationTitle, broadcastNotificationDetail);
+            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
             if (nm != null && n != null) {
                 nm.notify(NOTIFICATION_ID, n);
             }
         } catch (Throwable t) {
             Log.w(TAG, "updateBroadcastNotification failed: " + t.getMessage());
+        }
+    }
+
+    private void stopAndRemoveForeground(int startId) {
+        stopHeartbeat();
+        foregroundStarted = false;
+        serviceRunning = false;
+        if (activeInstance == this) {
+            activeInstance = null;
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= 24) {
+                stopForeground(Service.STOP_FOREGROUND_REMOVE);
+            } else {
+                stopForeground(true);
+            }
+        } catch (Throwable ignored) {}
+        try {
+            if (startId >= 0) {
+                stopSelf(startId);
+            } else {
+                stopSelf();
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    /** Starts or removes the pinned foreground service notification to match current bot/broadcast/opt-in state. */
+    public static void syncNotificationPolicy(Context ctx) {
+        if (ctx == null) return;
+        Context app = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+        cachedAppContext = app;
+        try {
+            ColgramConfig.init(app);
+        } catch (Throwable ignored) {}
+        boolean hasBots = hasConfiguredBotTokens(app);
+        boolean hasBroadcast = broadcastNotificationActive || ColgramColemailerEngine.isBackgroundBroadcastActive();
+        boolean optIn = ColgramConfig.isPinnedBackgroundNotificationEnabled();
+        if (!shouldRunPinnedForegroundService(hasBots, hasBroadcast, optIn)) {
+            ColgramForegroundService inst = activeInstance;
+            if (inst != null) {
+                inst.stopAndRemoveForeground(-1);
+            } else {
+                serviceRunning = false;
+            }
+            return;
+        }
+        if (!serviceRunning && (hasBots || hasBroadcast || (optIn && ColgramConfig.isAlwaysBackgroundEnabled()))) {
+            start(app);
+        } else {
+            ColgramForegroundService inst = activeInstance;
+            if (inst != null && inst.foregroundStarted) {
+                inst.refreshServiceNotification();
+            }
         }
     }
 
@@ -617,7 +702,7 @@ public class ColgramForegroundService extends Service {
             }
             NotificationChannel ch = new NotificationChannel(CHANNEL_ID, "Фоновая синхронизация",
                     NotificationManager.IMPORTANCE_MIN);
-            ch.setDescription("Удерживает Colgram в эко-фоне без расхода заряда");
+            ch.setDescription("Показывается только во время активных рассылок или работы бот-аккаунтов");
             ch.setShowBadge(false);
             ch.setSound(null, null);
             ch.enableVibration(false);
@@ -766,8 +851,8 @@ public class ColgramForegroundService extends Service {
         }
     }
 
-    static final long PUSH_RX_FRESHNESS_WAKE_MS = 28_000L;
-    static final long ALWAYS_BG_KEEPALIVE_PULSE_MS = 40_000L;
+    static final long PUSH_RX_FRESHNESS_WAKE_MS = 120_000L;
+    static final long ALWAYS_BG_KEEPALIVE_PULSE_MS = 300_000L;
 
     static boolean shouldSkipRedundantAccountKick(int connectionState, int connectedStateConst) {
         return connectionState == connectedStateConst;
@@ -935,6 +1020,23 @@ public class ColgramForegroundService extends Service {
         return alwaysBackgroundEnabled || hasBots || hasActiveBroadcast;
     }
 
+    /**
+     * Only pin a permanent foreground-service notification when bot accounts or an active
+     * broadcast truly need it, or when the user explicitly opted in for aggressive OEM ROMs.
+     */
+    static boolean shouldRunPinnedForegroundService(boolean hasBots,
+                                                    boolean hasActiveBroadcast,
+                                                    boolean pinnedNotificationOptIn) {
+        return hasBots || hasActiveBroadcast || pinnedNotificationOptIn;
+    }
+
+    private boolean shouldPinNotificationNow(Context ctx) {
+        boolean hasBots = hasConfiguredBotTokens(ctx);
+        boolean hasBroadcast = broadcastNotificationActive || ColgramColemailerEngine.isBackgroundBroadcastActive();
+        return shouldRunPinnedForegroundService(
+                hasBots, hasBroadcast, ColgramConfig.isPinnedBackgroundNotificationEnabled());
+    }
+
     private boolean shouldKeepBackgroundAlive() {
         return shouldKeepBackgroundAlive(
                 ColgramConfig.isAlwaysBackgroundEnabled(),
@@ -958,11 +1060,11 @@ public class ColgramForegroundService extends Service {
         } else {
             screenOffSinceMs = 0L;
         }
-        // Eco cadence: 5m interactive background, 15m screen-off; capped <44s when Always-Background active.
+        // Eco cadence: 5m interactive background, 15m screen-off (30m when throttled).
         boolean alwaysBg = ColgramConfig.isAlwaysBackgroundEnabled();
         boolean throttleBg = ColgramOptimizer.shouldThrottleBackgroundWork(this);
         boolean recentPushRx = ColgramDpiBypass.hasRecentMainDcOrPushRxWithin(PUSH_RX_FRESHNESS_WAKE_MS);
-        long minIntervalMs = screenOn ? 300_000L : DOZE_KEEPALIVE_INTERVAL_MS;
+        long minIntervalMs = screenOn ? ALWAYS_BG_KEEPALIVE_PULSE_MS : DOZE_KEEPALIVE_INTERVAL_MS;
         if (!screenOn && !broadcastActive && !hasAnyBotTokens() && throttleBg) {
             minIntervalMs = DOZE_KEEPALIVE_INTERVAL_MS * 2L;
         }
@@ -1084,8 +1186,10 @@ public class ColgramForegroundService extends Service {
                         ensurePollers();
                     }
                     if (!fg && alwaysBg) {
-                        ColgramDpiBypass.checkIdleMainDcKeepaliveIfNeeded();
-                        if (!recentPushRx) {
+                        boolean tgConnected = ColgramProxyManager.isTelegramConnected();
+                        boolean dpiBound = ColgramDpiBypass.isBound();
+                        if (!tgConnected || !dpiBound || !recentPushRx) {
+                            ColgramDpiBypass.checkIdleMainDcKeepaliveIfNeeded();
                             ensureHumanAccountBackgroundSync();
                         }
                     }
@@ -1105,7 +1209,8 @@ public class ColgramForegroundService extends Service {
                                     broadcastActive,
                                     warmOrHotThermal,
                                     throttleBgWork);
-                            if (!fg && alwaysBg && !warmOrHotThermal && !throttleBgWork) {
+                            if (!fg && alwaysBg && !warmOrHotThermal && !throttleBgWork
+                                    && (!ColgramProxyManager.isTelegramConnected() || !ColgramDpiBypass.isBound())) {
                                 delay = Math.min(delay, ALWAYS_BG_KEEPALIVE_PULSE_MS);
                             }
                             curHandler.postDelayed(this, delay);
@@ -1378,17 +1483,17 @@ public class ColgramForegroundService extends Service {
         }
         boolean[] preReapedMain = new boolean[1];
         int preReapedStalled = ColgramDpiBypass.reapStalledTcpSessions(preReapedMain);
-        boolean recentMainDcOrPushRx = ColgramDpiBypass.hasRecentMainDcOrPushRxWithin(PUSH_RX_FRESHNESS_WAKE_MS);
-        if (!urgentBg && preReapedStalled == 0 && ColgramProxyManager.isTelegramConnected()
-                && ColgramDpiBypass.isBound() && recentMainDcOrPushRx) {
+        boolean tgConnectedNow = ColgramProxyManager.isTelegramConnected();
+        boolean dpiBoundNow = ColgramDpiBypass.isBound();
+        if (!urgentBg && preReapedStalled == 0 && tgConnectedNow && dpiBoundNow) {
             return;
         }
+        boolean recentMainDcOrPushRx = ColgramDpiBypass.hasRecentMainDcOrPushRxWithin(PUSH_RX_FRESHNESS_WAKE_MS);
         if (!dozePulseInFlight.compareAndSet(false, true)) return;
         final android.content.BroadcastReceiver.PendingResult claimedPending = PENDING_DOZE_RESULT.get();
         PENDING_DOZE_RESULT.remove();
         final boolean pushRxStale = !recentMainDcOrPushRx;
-        final boolean needWakeRecovery = urgentBg || preReapedStalled > 0 || !ColgramProxyManager.isTelegramConnected()
-                || pushRxStale;
+        final boolean needWakeRecovery = urgentBg || preReapedStalled > 0 || !tgConnectedNow || !dpiBoundNow;
         PowerManager.WakeLock wl = null;
         if (needWakeRecovery && (broadcastActive || !ColgramPowerGuard.shouldThrottle(app))) {
             try {
@@ -1415,9 +1520,9 @@ public class ColgramForegroundService extends Service {
                 if (!ColgramDpiBypass.wasExplicitlyStopped() && !ColgramDpiBypass.isBound()) {
                     ColgramDpiBypass.restartIfDeadAndWait(2000L);
                 }
-                boolean reconnecting = disconnected || reaped > 0 || pushRxStale;
-                ColgramDpiBypass.checkIdleMainDcKeepaliveIfNeeded();
+                boolean reconnecting = disconnected || reaped > 0;
                 if (urgentBg || reconnecting) {
+                    ColgramDpiBypass.checkIdleMainDcKeepaliveIfNeeded();
                     kickActiveHumanAccounts(pushRxStale && !hasBots, false);
                 }
                 if (broadcastActive) {
@@ -1554,13 +1659,22 @@ public class ColgramForegroundService extends Service {
         if (context == null || serviceRunning) {
             return;
         }
+        Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+        cachedAppContext = app;
+        try {
+            ColgramConfig.init(app);
+        } catch (Throwable ignored) {}
+        boolean hasBots = hasConfiguredBotTokens(app);
+        boolean hasBroadcast = broadcastNotificationActive || ColgramColemailerEngine.isBackgroundBroadcastActive();
+        boolean optIn = ColgramConfig.isPinnedBackgroundNotificationEnabled();
+        if (!shouldRunPinnedForegroundService(hasBots, hasBroadcast, optIn)) {
+            return;
+        }
         long now = safeElapsedRealtime();
         boolean inForeground = ColgramUiBridge.isAppInForeground();
         if (!tryClaimStartSlot(now, inForeground)) {
             return;
         }
-        Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
-        cachedAppContext = app;
         try {
             Intent i = new Intent(app, ColgramForegroundService.class);
             if (Build.VERSION.SDK_INT >= 31

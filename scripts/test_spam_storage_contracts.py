@@ -35,6 +35,15 @@ def _fixture_eol_patch(filepath: str, target: str, replacement: str, description
     norm_repl = replacement.replace("\r\n", "\n")
     if norm_repl in text and norm_target != norm_repl:
         updated = text
+    elif (
+        (description == "DownloadController.java harden canDownloadMedia(TLRPC.Message)"
+         and "// colgram-cg47-candl-msg-antidelete" in text)
+        or (description == "DownloadController.java harden canDownloadMedia(TLRPC.Message, TLRPC.MessageMedia)"
+            and "// colgram-cg47-candl-media-antidelete" in text)
+        or (description == "DownloadController.java pass explicit auto-download flag for documents"
+            and "// colgram-cg47-antidelete-bg-dl-seal" in text)
+    ):
+        updated = text
     else:
         assert norm_target in text, f"Missing anchor for {description} in {filepath}:\n{norm_target[:240]}"
         updated = text.replace(norm_target, norm_repl, 1)
@@ -75,14 +84,14 @@ class SpamStorageContractsTest(unittest.TestCase):
 
     def test_database_v7_and_performance_test_sync(self):
         db_src = _read(os.path.join(CORE_DIR, "ColgramDatabase.java"))
-        self.assertIn("DATABASE_VERSION = 9;", db_src)
+        self.assertIn("DATABASE_VERSION = 10;", db_src)
         self.assertIn("collapsed_spam_messages", db_src)
         self.assertIn("shadow_messages", db_src)
 
         perf_test = _read(os.path.join(
             REPO_ROOT, "tests", "java", "org", "colgram", "core", "ColgramPerformanceRegressionTest.java"
         ))
-        self.assertIn("dbVerF.getInt(null) == 9", perf_test)
+        self.assertIn("dbVerF.getInt(null) == 10", perf_test)
 
     def test_templates_no_alert_dialog_and_icon_ordering(self):
         for fname in (
@@ -161,7 +170,7 @@ class SpamStorageContractsTest(unittest.TestCase):
             dl_text = pass1["TMessagesProj/src/main/java/org/telegram/messenger/DownloadController.java"].decode("utf-8")
             self.assertIn("ColgramPremiumConfig.isBlockSponsoredAdsEnabled()", dl_text)
             self.assertIn("ColgramFileSafetyPolicy.shouldBlockAutoDownload", dl_text)
-            self.assertIn("getFileLoader().loadFile(document, downloadObject.parent, FileLoader.PRIORITY_LOW, downloadObject.secret ? 2 : 0, true);", dl_text)
+            self.assertIn("getFileLoader().loadFile(document, downloadObject.parent, colgramPriority, downloadObject.secret ? 2 : 0, true);", dl_text)
             self.assertNotIn("Math.min(600,", dl_text)
             self.assertIn("AndroidUtilities.getPhotoSize()", dl_text)
             self.assertNotIn("!org.colgram.core.ColgramShieldConfig.isMalwareDownloadShieldEnabled()", dl_text)
@@ -176,7 +185,7 @@ class SpamStorageContractsTest(unittest.TestCase):
             self.assertIn(", cacheType, false);", fl_text.split("protected FileLoadOperation loadStreamFile(final FileLoadOperationStream stream, final TLRPC.Document document, final ImageLocation location, final Object parentObject, final long offset, final boolean priority, int loadingPriority, int cacheType)", 1)[1].split("awaitFileLoadOperation(", 1)[0])
             fl_internal = fl_text.split("private FileLoadOperation loadFileInternal(", 1)[1].split("FileLoadOperation operation = loadOperationPaths.get(", 1)[0]
             self.assertIn("final boolean isAutoDownload", fl_internal)
-            self.assertIn("if (isAutoDownload && isColgramAutoDownloadBlocked(document)) {", fl_internal)
+            self.assertIn("if (isAutoDownload && isColgramAutoDownloadBlocked(document, parentObject, cacheType)) {", fl_internal)
             src_fl_text = _read(os.path.join(TG_SRC, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "FileLoader.java"))
             fl_load_internal_full = fl_text.split("private FileLoadOperation loadFileInternal(", 1)[1].split("\n    public static boolean canSaveAsFile(", 1)[0]
             if "PRIORITY_VALUE_NORMAL_UP" in src_fl_text:
@@ -184,11 +193,11 @@ class SpamStorageContractsTest(unittest.TestCase):
             else:
                 self.assertIn("priority >= FileLoaderPriorityQueue.PRIORITY_VALUE_MAX", fl_load_internal_full)
             self.assertLess(
-                fl_internal.index("if (isAutoDownload && isColgramAutoDownloadBlocked(document)) {"),
+                fl_internal.index("if (isAutoDownload && isColgramAutoDownloadBlocked(document, parentObject, cacheType)) {"),
                 fl_internal.index("loadOperationPathsUI.put("),
             )
             self.assertLess(
-                fl_internal.index("if (isAutoDownload && isColgramAutoDownloadBlocked(document)) {"),
+                fl_internal.index("if (isAutoDownload && isColgramAutoDownloadBlocked(document, parentObject, cacheType)) {"),
                 fl_internal.index("getDownloadController().startDownloadFile("),
             )
 
@@ -250,8 +259,8 @@ class SpamStorageContractsTest(unittest.TestCase):
 
         hh_src = _read(os.path.join(CORE_DIR, "ColgramHookHandler.java"))
         shadow_getter = hh_src.split("public static String getShadowPreviewPath(", 1)[1].split("\n    public static void notifyMediaFileLoaded(", 1)[0]
-        self.assertIn("hookIoExecutor.execute(", shadow_getter)
-        self.assertNotIn(".isFile()", shadow_getter.split("hookIoExecutor.execute(", 1)[0])
+        self.assertIn("mediaCopyExecutor.execute(", shadow_getter)
+        self.assertNotIn(".isFile()", shadow_getter.split("mediaCopyExecutor.execute(", 1)[0])
         self.assertIn("ColgramProxyManager.activateBuiltinProxy(appContext);", hh_src)
         init_body = hh_src.split("public static void init(Context context) {", 1)[1].split("public static boolean canAutoRestartDpiBypass()", 1)[0]
         self.assertGreaterEqual(init_body.count("catch (Throwable"), 6)

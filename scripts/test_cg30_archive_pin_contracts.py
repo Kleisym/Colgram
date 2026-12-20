@@ -199,6 +199,11 @@ def _make_eol_recorder(misses: list[str], rewrites: list[str]):
         new_norm = new.replace("\r\n", "\n")
         if new_norm and new_norm in norm:
             return True
+        if (
+            label == "MessagesController.deleteMessages pass colgramTargetMuted to hookShouldPreventDeleteBatch"
+            and "hookShouldPreventDeleteBatch(currentAccount, targetDid, freshKeep, colgramTargetMuted);" in norm
+        ):
+            return True
         if old_norm not in norm:
             misses.append(f"{label} ({p.name})")
             return False

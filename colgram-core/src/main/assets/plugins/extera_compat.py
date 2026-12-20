@@ -58,6 +58,9 @@ _context = {
 
 # command -> (handler, description)
 _commands = {}
+_command_owners = {}
+_loading_module = None
+_LOADED_SCRIPTS = set()
 
 # Simple persistent-ish key/value store (process lifetime).
 _store = {}
@@ -96,6 +99,13 @@ def add_command(command, handler, description=""):
     """Register a dot-command. This is the most-used exteraGram entry point."""
     cmd = str(command).lstrip(".").lower()
     _commands[cmd] = (handler, description or "")
+    owner = _loading_module
+    if not owner and hasattr(handler, "__globals__"):
+        mod_name = handler.__globals__.get("__name__")
+        if mod_name and mod_name != "__main__" and mod_name != "exteraPlugins":
+            owner = mod_name
+    if owner:
+        _command_owners[cmd] = owner
     return cmd
 
 
@@ -183,19 +193,21 @@ store = _Store()
 
 def schedule(seconds, fn, *args, **kwargs):
     """Run fn after `seconds`. Returns a handle accepted by cancel()."""
-    handle = {"cancelled": False}
+    cancel_event = threading.Event()
+    handle = {"cancelled": False, "event": cancel_event}
 
     def _run():
-        deadline = time.time() + float(seconds)
-        while time.time() < deadline:
-            if handle["cancelled"]:
+        try:
+            delay = max(0.0, float(seconds))
+            if cancel_event.wait(delay):
                 return
-            time.sleep(min(0.25, max(0.0, deadline - time.time())))
-        if not handle["cancelled"]:
-            try:
-                fn(*args, **kwargs)
-            except Exception:
-                pass
+            if not handle["cancelled"]:
+                try:
+                    fn(*args, **kwargs)
+                except Exception:
+                    pass
+        finally:
+            _timers.pop(id(handle), None)
 
     t = threading.Thread(target=_run, daemon=True)
     handle["thread"] = t
@@ -207,6 +219,9 @@ def schedule(seconds, fn, *args, **kwargs):
 def cancel(handle):
     if isinstance(handle, dict):
         handle["cancelled"] = True
+        ev = handle.get("event")
+        if ev is not None:
+            ev.set()
         _timers.pop(id(handle), None)
         return True
     return False
@@ -241,7 +256,17 @@ class _UnsupportedNamespace:
             % (self._ns_name, item))
 
 
-client = _UnsupportedNamespace("client")
+class _ClientAlias(_UnsupportedNamespace):
+    """Bridges supported top-level client.* aliases to client_utils.*."""
+
+    def __init__(self):
+        super().__init__("client")
+
+    def send_request(self, req, callback=None):
+        return send_request(req, callback)
+
+
+client = _ClientAlias()
 MTProto = _UnsupportedNamespace("MTProto")
 ui = _UnsupportedNamespace("ui")
 
@@ -1105,9 +1130,11 @@ class AlertDialogBuilder(object):
                     if self.message:
                         B.setMessage(self.message)
                     if self._negative:
-                        B.setNegativeButton(self._negative[0], None)
+                        B.setNegativeButton(self._negative[0], _make_dialog_click_proxy(self._negative[1]))
+                    if self._neutral:
+                        B.setNeutralButton(self._neutral[0], _make_dialog_click_proxy(self._neutral[1]))
                     if self._positive:
-                        B.setPositiveButton(self._positive[0], None)
+                        B.setPositiveButton(self._positive[0], _make_dialog_click_proxy(self._positive[1]))
                     B.show()
                 except Exception as e:
                     log("AlertDialogBuilder failed:", e)
@@ -1273,12 +1300,42 @@ class RequestCallback(object):
         return None
 
 
+def _make_dialog_click_proxy(handler):
+    if not callable(handler) or not _is_android():
+        return None
+    j = _java()
+    cls = j.jclass("android.content.DialogInterface$OnClickListener")
+
+    class _DlgClick(j.dynamic_proxy(cls)):
+        def onClick(self, dialog, which):
+            try:
+                handler(dialog, which)
+            except TypeError:
+                handler()
+            except Exception as e:
+                log("dialog button handler failed:", e)
+
+    return _DlgClick()
+
+
 def send_request(req, callback=None):
     """Send a TLObject via Telegram ConnectionsManager when running on Android."""
     cm = get_connections_manager()
     if cm is None:
         raise UnsupportedFeature("send_request requires the Android Telegram runtime")
-    return cm.sendRequest(req, callback)
+    delegate = None
+    if callback is not None:
+        fn = callback.callback if isinstance(callback, RequestCallback) else callback
+        if callable(fn):
+            j = _java()
+            rd_cls = j.jclass("org.telegram.tgnet.RequestDelegate")
+
+            class _ReqDelegate(j.dynamic_proxy(rd_cls)):
+                def run(self, response, error):
+                    fn(response, error)
+
+            delegate = _ReqDelegate()
+    return cm.sendRequest(req, delegate)
 
 
 class OnClickListener(object):
@@ -1322,39 +1379,51 @@ _LOADED_MTIMES = {}
 def sync_extera_plugin(module_name):
     """Import/reload module_name and run BasePlugin.on_plugin_load() automatically."""
     import importlib
+    global _loading_module
     if not module_name:
         return "empty"
-    if module_name in _LOADED_PLUGINS:
+    if module_name in _LOADED_PLUGINS or module_name in _LOADED_SCRIPTS:
         mod_obj = sys.modules.get(module_name)
         mod_file = getattr(mod_obj, "__file__", None) if mod_obj is not None else None
         cur_mtime = os.path.getmtime(mod_file) if (mod_file and os.path.exists(mod_file)) else None
         prev_mtime = _LOADED_MTIMES.get(module_name)
         if cur_mtime is None or cur_mtime == prev_mtime:
-            return "already_loaded:" + type(_LOADED_PLUGINS[module_name]).__name__
+            if module_name in _LOADED_PLUGINS:
+                return "already_loaded:" + type(_LOADED_PLUGINS[module_name]).__name__
+            return "script_already_loaded"
         unload_extera_plugin(module_name)
-    mod = importlib.import_module(module_name)
-    mod_file = getattr(mod, "__file__", None)
-    if mod_file and os.path.exists(mod_file):
-        _LOADED_MTIMES[module_name] = os.path.getmtime(mod_file)
-    plugin_cls = _discover_plugin_class(mod)
-    if plugin_cls is None:
-        return "script"
-    inst = plugin_cls()
-    inst._module_name = module_name
-    for attr in ("__id__", "__name__", "__author__", "__version__", "__description__"):
-        if hasattr(mod, attr) and not hasattr(inst, attr):
-            setattr(inst, attr, getattr(mod, attr))
-    _LOADED_PLUGINS[module_name] = inst
+    prev_owner = _loading_module
+    _loading_module = module_name
     try:
-        inst.on_plugin_load()
-    except Exception as e:
-        log("on_plugin_load failed in %s: %s" % (module_name, e))
-    return "loaded:" + plugin_cls.__name__
+        mod = importlib.import_module(module_name)
+        mod_file = getattr(mod, "__file__", None)
+        if mod_file and os.path.exists(mod_file):
+            _LOADED_MTIMES[module_name] = os.path.getmtime(mod_file)
+        plugin_cls = _discover_plugin_class(mod)
+        if plugin_cls is None:
+            _LOADED_SCRIPTS.add(module_name)
+            return "script"
+        inst = plugin_cls()
+        inst._module_name = module_name
+        for attr in ("__id__", "__name__", "__author__", "__version__", "__description__"):
+            if hasattr(mod, attr) and not hasattr(inst, attr):
+                setattr(inst, attr, getattr(mod, attr))
+        _LOADED_PLUGINS[module_name] = inst
+        try:
+            inst.on_plugin_load()
+        except Exception as e:
+            log("on_plugin_load failed in %s: %s" % (module_name, e))
+        return "loaded:" + plugin_cls.__name__
+    finally:
+        _loading_module = prev_owner
 
 
 def unload_extera_plugin(module_name):
-    """Run on_plugin_unload(), clear tracked hooks, and evict from loaded registry."""
+    """Run on_plugin_unload(), clear tracked hooks/commands, and evict from loaded registry."""
     inst = _LOADED_PLUGINS.pop(module_name, None)
+    was_script = module_name in _LOADED_SCRIPTS
+    _LOADED_SCRIPTS.discard(module_name)
+    _LOADED_MTIMES.pop(module_name, None)
     if inst is not None:
         try:
             inst.on_plugin_unload()
@@ -1364,8 +1433,12 @@ def unload_extera_plugin(module_name):
             inst.unhook_all_methods()
         except Exception:
             pass
+    for cmd_name, owner in list(_command_owners.items()):
+        if owner == module_name:
+            _command_owners.pop(cmd_name, None)
+            _commands.pop(cmd_name, None)
     sys.modules.pop(module_name, None)
-    return inst is not None
+    return inst is not None or was_script
 
 
 def sync_all_plugins(enabled_modules):
@@ -1432,7 +1505,7 @@ def dispatch_hook_point(name, *args, **kwargs):
             results.append(cb(*args, **kwargs))
         except Exception as e:
             log("hook %s failed: %s" % (name, e))
-    method_name = _HOOK_NAMES.get(name, name)
+    method_name = _COLGRAM_HOOK_POINTS.get(name, name)
     for inst in list(_LOADED_PLUGINS.values()):
         fn = getattr(inst, method_name, None)
         if callable(fn):

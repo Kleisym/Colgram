@@ -204,8 +204,8 @@ public final class ColgramCg27SpeedBypassTest {
                 "Cellular ACTIVE keepalive must be (24, 6, 3, 25_000), got " + Arrays.toString(cellActive));
 
         int[] cellEco = ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_ECO);
-        check(Arrays.equals(cellEco, new int[]{27, 8, 3, 28_000}),
-                "Cellular ECO keepalive must stay CGNAT-safe (27, 8, 3, 28_000)");
+        check(Arrays.equals(cellEco, new int[]{90, 15, 3, 40_000}),
+                "Cellular ECO keepalive must be battery-safe (90, 15, 3, 40_000)");
 
         int[] cellDoze = ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_DOZE);
         check(Arrays.equals(cellDoze, new int[]{120, 20, 3, 45_000}),
@@ -297,22 +297,28 @@ public final class ColgramCg27SpeedBypassTest {
             check(ColgramTelegramWsBridge.effectivePrewarmCapFor(4, true) == 2,
                     "Wi-Fi media DC -4 cap must be 2");
 
-            // Active foreground cellular caps: CG46 keeps 1 lightweight slot across all 5 DCs + -2/-4 media
+            // Active foreground cellular caps: CG47 caps MODE_SMART to primary Main-DC + 1 active media DC
             ColgramDpiBypass.setCellularNetwork(true);
             ColgramTelegramWsBridge.setCellularNetwork(true);
             ColgramTrafficSaver.setMode(null, ColgramTrafficSaver.MODE_SMART);
             check(ColgramTelegramWsBridge.effectivePrewarmCapFor(2, true) == 1,
-                    "MODE_SMART cellular media DC -2 cap must be 1 (CG46 primary media prewarm)");
-            check(ColgramTelegramWsBridge.effectivePrewarmCapFor(4, true) == 1,
-                    "MODE_SMART cellular media DC -4 cap must be 1 (CG46 primary media prewarm)");
+                    "MODE_SMART cellular active media DC -2 cap must be 1 (CG47)");
+            check(ColgramTelegramWsBridge.effectivePrewarmCapFor(4, true) == 0,
+                    "MODE_SMART cellular non-active media DC -4 cap must be 0 (CG47)");
             ColgramTrafficSaver.setMode(null, ColgramTrafficSaver.MODE_OFF);
             check(ColgramTelegramWsBridge.effectivePrewarmCapFor(2, true) == 1,
                     "MODE_OFF cellular media DC -2 cap must be 1");
+            check(ColgramTelegramWsBridge.effectivePrewarmCapFor(4, true) == 1,
+                    "MODE_OFF cellular media DC -4 cap must be 1");
             check(ColgramTelegramWsBridge.effectivePrewarmCapFor(5, true) == 0,
                     "Untouched cellular media DC -5 cap stays 0");
-            for (int dc : new int[]{1, 2, 3, 4, 5}) {
+            for (int dc : new int[]{2, 4}) {
                 check(ColgramTelegramWsBridge.effectivePrewarmCapFor(dc, false) == 1,
-                        "Cellular generic DC " + dc + " cap must be 1 across all 5 DCs");
+                        "MODE_OFF cellular primary DC " + dc + " cap must be 1");
+            }
+            for (int dc : new int[]{1, 3, 5}) {
+                check(ColgramTelegramWsBridge.effectivePrewarmCapFor(dc, false) == 0,
+                        "MODE_OFF untouched secondary DC " + dc + " stays lazy-warm (0)");
             }
 
             // Background cellular keeps lean caps; MODE_ULTRA / DataSaver drops all to 0

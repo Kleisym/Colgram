@@ -61,6 +61,15 @@ public final class ColgramTempMailDiscovery {
     private static final Pattern MAIL_KEYWORD_PATTERN =
             Pattern.compile("(?i)(mail|inbox|guerrilla|disposable|trash|drop|temp|burner|secmail|pokemail|sharklasers|inbucket)");
 
+    private static final int MAX_CANDIDATES = 48;
+    private static final int MAX_RAW_DISCOVERED_POOL = 256;
+    private static final int EARLY_STOP_WORKING_PROVIDERS = 10;
+    private static final Pattern API_VERSION_PATH_PATTERN = Pattern.compile("(?i)/(?:api|v[1-3])(?:/|$|\\?)");
+    private static final Pattern KNOWN_PROVIDER_PATTERN = Pattern.compile(
+            "(?i)(?:ajax\\.php|graphql|mail\\.tm|mail\\.gw|tempmail\\.lol|temp-mail\\.io|maildrop\\.cc|inboxes\\.com|1secmail|guerrillamail|emailnator)");
+    private static final Pattern NOISE_PATH_PATTERN = Pattern.compile(
+            "(?i)(?:/(?:docs?|blog|readme|wiki|issues|pull|tree|blob|changelog|about|faq|terms|privacy)(?:/|$)|\\.(?:md|html?|png|jpe?g|svg|gif|webp|css|js|ico)(?:$|[?#]))");
+
     private static final Set<String> NON_PROVIDER_HOSTS = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
             "github.com", "raw.githubusercontent.com", "api.github.com", "gist.github.com",
             "img.shields.io", "shields.io", "w3.org", "www.w3.org", "schema.org",
@@ -300,8 +309,50 @@ public final class ColgramTempMailDiscovery {
     }
 
     /**
+     * Scores a candidate temp-mail URL so real API endpoints (`/api`, `/v1..v3`, `.json`,
+     * domain-host mail matches) outrank generic docs/blog pages mentioning "mail".
+     */
+    public static int scoreCandidateUrl(String url) {
+        if (url == null || url.isEmpty()) return Integer.MIN_VALUE;
+        String lower = url.toLowerCase(Locale.ROOT);
+        int score = 0;
+        try {
+            URI uri = URI.create(url);
+            String host = uri.getHost();
+            String lowerHost = host == null ? "" : host.toLowerCase(Locale.ROOT);
+            String path = uri.getPath();
+            String lowerPath = path == null ? "" : path.toLowerCase(Locale.ROOT);
+            if (!lowerHost.isEmpty() && MAIL_KEYWORD_PATTERN.matcher(lowerHost).find()) {
+                score += 25;
+            }
+            if (lowerHost.startsWith("api.")) {
+                score += 20;
+            }
+            if (lowerPath.contains("/api")) {
+                score += 40;
+            }
+            if (API_VERSION_PATH_PATTERN.matcher(lowerPath).find()
+                    && (lowerPath.contains("/v1") || lowerPath.contains("/v2") || lowerPath.contains("/v3"))) {
+                score += 30;
+            }
+            if (lowerPath.endsWith(".json") || lower.contains(".json?")) {
+                score += 25;
+            }
+            if (KNOWN_PROVIDER_PATTERN.matcher(lower).find()) {
+                score += 15;
+            }
+            if (NOISE_PATH_PATTERN.matcher(lowerPath).find()) {
+                score -= 40;
+            }
+        } catch (Throwable ignored) {
+            return -100;
+        }
+        return score;
+    }
+
+    /**
      * Scans built-in free providers, public internet directories, and optional user seeds,
-     * probing each candidate concurrently or sequentially with fast timeouts to find working keyless APIs.
+     * deduplicating and scoring candidates before probing concurrently with early-stop.
      */
     public static DiscoveryResult discoverProviders(Collection<String> extraSeeds) {
         Map<String, ProviderSpec> seenBases = new LinkedHashMap<>();
@@ -317,7 +368,8 @@ public final class ColgramTempMailDiscovery {
             }
         }
 
-        // Live auto-discovery from public free-API feeds (bounded timeout so slow/blocked feeds never stall)
+        // Live auto-discovery from public free-API feeds (collect + deduplicate + score before capping).
+        LinkedHashSet<String> rawDiscovered = new LinkedHashSet<>();
         java.util.concurrent.ExecutorService feedPool = java.util.concurrent.Executors.newFixedThreadPool(DISCOVERY_FEED_URLS.length);
         try {
             List<java.util.concurrent.Future<List<String>>> feedFutures = new ArrayList<>();
@@ -339,44 +391,80 @@ public final class ColgramTempMailDiscovery {
                     List<String> urls = ff.get(rem, java.util.concurrent.TimeUnit.MILLISECONDS);
                     if (urls != null) {
                         for (String u : urls) {
-                            addCandidate(seenBases, u, "auto");
-                            if (seenBases.size() >= 24) break;
+                            String norm = trimTrailingSlash(u).toLowerCase(Locale.ROOT);
+                            if (!norm.isEmpty() && !seenBases.containsKey(norm)) {
+                                rawDiscovered.add(trimTrailingSlash(u));
+                                if (rawDiscovered.size() >= MAX_RAW_DISCOVERED_POOL) break;
+                            }
                         }
                     }
                 } catch (Throwable ignored) {}
+                if (rawDiscovered.size() >= MAX_RAW_DISCOVERED_POOL) break;
             }
         } finally {
             feedPool.shutdownNow();
         }
 
-        List<ProviderSpec> candidates = new ArrayList<>(seenBases.values());
-        if (candidates.size() > 24) {
-            candidates = candidates.subList(0, 24);
+        List<String> scoredDiscovered = new ArrayList<>(rawDiscovered);
+        scoredDiscovered.sort((a, b) -> Integer.compare(scoreCandidateUrl(b), scoreCandidateUrl(a)));
+        for (String u : scoredDiscovered) {
+            if (seenBases.size() >= MAX_CANDIDATES) break;
+            if (scoreCandidateUrl(u) < 0) continue;
+            addCandidate(seenBases, u, "auto");
         }
-        int probed = candidates.size();
+
+        List<ProviderSpec> candidates = new ArrayList<>(seenBases.values());
+        if (candidates.size() > MAX_CANDIDATES) {
+            candidates = candidates.subList(0, MAX_CANDIDATES);
+        }
+        int probed = 0;
+        int remainingCustom = 0;
+        for (ProviderSpec c : candidates) {
+            if ("custom".equals(c.source)) remainingCustom++;
+        }
         List<ProviderSpec> working = new ArrayList<>();
         StringBuilder report = new StringBuilder();
         java.util.concurrent.ExecutorService pool =
-                java.util.concurrent.Executors.newFixedThreadPool(Math.min(6, Math.max(1, candidates.size())));
+                java.util.concurrent.Executors.newFixedThreadPool(Math.min(8, Math.max(1, candidates.size())));
+        java.util.concurrent.CompletionService<ProbeOutcome> completion =
+                new java.util.concurrent.ExecutorCompletionService<>(pool);
+        List<java.util.concurrent.Future<ProbeOutcome>> submitted = new ArrayList<>(candidates.size());
         try {
-            List<java.util.concurrent.Future<ProviderSpec>> futures = new ArrayList<>(candidates.size());
             for (final ProviderSpec candidate : candidates) {
-                futures.add(pool.submit(() -> probeProvider(candidate)));
+                submitted.add(completion.submit(() -> new ProbeOutcome(candidate, probeProvider(candidate))));
             }
             long probeDeadline = System.currentTimeMillis() + 12_000L;
-            for (int i = 0; i < candidates.size(); i++) {
-                ProviderSpec candidate = candidates.get(i);
-                ProviderSpec verified = null;
+            for (int i = 0; i < submitted.size(); i++) {
+                long rem = probeDeadline - System.currentTimeMillis();
+                if (rem <= 0L) break;
+                java.util.concurrent.Future<ProbeOutcome> done;
                 try {
-                    long rem = Math.max(50L, probeDeadline - System.currentTimeMillis());
-                    verified = futures.get(i).get(rem, java.util.concurrent.TimeUnit.MILLISECONDS);
+                    done = completion.poll(rem, java.util.concurrent.TimeUnit.MILLISECONDS);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+                if (done == null) break;
+                ProbeOutcome outcome = null;
+                try {
+                    outcome = done.get();
                 } catch (Throwable ignored) {}
-                if (verified != null && verified.reachable) {
-                    working.add(verified);
-                    report.append("OK  ").append(verified.name)
-                            .append(" · ").append(verified.latencyMs).append(" мс\n");
-                } else {
-                    report.append("--  ").append(candidate.name).append(" (недоступен)\n");
+                probed++;
+                if (outcome != null && "custom".equals(outcome.candidate.source)) {
+                    remainingCustom--;
+                }
+                if (outcome != null && outcome.verified != null && outcome.verified.reachable) {
+                    working.add(outcome.verified);
+                    report.append("OK  ").append(outcome.verified.name)
+                            .append(" · ").append(outcome.verified.latencyMs).append(" мс\n");
+                    if (working.size() >= EARLY_STOP_WORKING_PROVIDERS && remainingCustom <= 0) {
+                        for (java.util.concurrent.Future<ProbeOutcome> f : submitted) {
+                            f.cancel(true);
+                        }
+                        break;
+                    }
+                } else if (outcome != null) {
+                    report.append("--  ").append(outcome.candidate.name).append(" (недоступен)\n");
                 }
             }
         } finally {
@@ -385,6 +473,16 @@ public final class ColgramTempMailDiscovery {
 
         working.sort(Comparator.comparingLong(p -> p.latencyMs));
         return new DiscoveryResult(working, probed, report.toString().trim());
+    }
+
+    private static final class ProbeOutcome {
+        final ProviderSpec candidate;
+        final ProviderSpec verified;
+
+        ProbeOutcome(ProviderSpec candidate, ProviderSpec verified) {
+            this.candidate = candidate;
+            this.verified = verified;
+        }
     }
 
     private static void addCandidate(Map<String, ProviderSpec> map, String baseUrl, String source) {

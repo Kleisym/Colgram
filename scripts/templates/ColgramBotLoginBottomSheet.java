@@ -248,9 +248,9 @@ public final class ColgramBotLoginBottomSheet {
                         if (auth.user != null && auth.user.bot) {
                             input.setText("");
                             sheet.dismiss();
+                            ColgramBotSync.saveBotToken(context, currentAccount, token);
                             activity.onAuthSuccess(auth);
                             if (UserConfig.getInstance(currentAccount).getClientUserId() == auth.user.id) {
-                                ColgramBotSync.saveBotToken(context, currentAccount, token);
                                 ColgramBotSync.syncBotDialogs(context, currentAccount, false);
                             }
                             return;

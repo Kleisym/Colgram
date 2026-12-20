@@ -103,14 +103,29 @@ public final class ColgramPostButtonsBridge {
                     t.setDaemon(true);
                     return t;
                 },
-                new ThreadPoolExecutor.DiscardOldestPolicy());
+                new ThreadPoolExecutor.AbortPolicy());
         pool.allowCoreThreadTimeOut(true);
         return pool;
+    }
+
+    private static void executeNetTask(Runnable task, Runnable onRejected) {
+        try {
+            NET_EXEC.execute(task);
+        } catch (java.util.concurrent.RejectedExecutionException rex) {
+            android.util.Log.w(TAG, "NET_EXEC rejected task: " + rex.getMessage());
+            if (onRejected != null) {
+                onRejected.run();
+            }
+        }
     }
 
     private static final ConcurrentHashMap<String, ColgramPostButtonsModel.DraftState> DRAFTS =
             new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, TLRPC.ReplyMarkup> PENDING_BOT_MEDIA_MARKUP =
+            new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, String> PENDING_BOT_MEDIA_PATHS =
+            new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicInteger> IN_FLIGHT_MEDIA_PATHS =
             new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, Boolean> PENDING_SENDING =
             new ConcurrentHashMap<>();
@@ -339,6 +354,14 @@ public final class ColgramPostButtonsBridge {
                 PENDING_BOT_MEDIA_MARKUP.remove(key);
             }
         }
+        for (String key : new ArrayList<>(PENDING_BOT_MEDIA_PATHS.keySet())) {
+            if (key != null && key.startsWith(prefix)) {
+                String path = PENDING_BOT_MEDIA_PATHS.remove(key);
+                if (path != null) {
+                    deleteStagedMediaPathQuietly(path);
+                }
+            }
+        }
         for (String key : new ArrayList<>(PENDING_SENDING.keySet())) {
             if (key != null && key.startsWith(prefix)) {
                 PENDING_SENDING.remove(key);
@@ -387,9 +410,32 @@ public final class ColgramPostButtonsBridge {
         return f.isFile() && f.length() > 0L;
     }
 
+    public static void markMediaUploadInFlight(File file) {
+        if (file == null) return;
+        String abs = file.getAbsolutePath();
+        IN_FLIGHT_MEDIA_PATHS.computeIfAbsent(abs, k -> new java.util.concurrent.atomic.AtomicInteger(0))
+                .incrementAndGet();
+    }
+
+    public static void unmarkMediaUploadInFlight(File file) {
+        if (file == null) return;
+        String abs = file.getAbsolutePath();
+        java.util.concurrent.atomic.AtomicInteger count = IN_FLIGHT_MEDIA_PATHS.get(abs);
+        if (count != null && count.decrementAndGet() <= 0) {
+            IN_FLIGHT_MEDIA_PATHS.remove(abs, count);
+        }
+    }
+
     public static boolean isFileReferencedByAnyDraft(File file) {
         if (file == null) return false;
         String abs = file.getAbsolutePath();
+        if (PENDING_BOT_MEDIA_PATHS.containsValue(abs)) {
+            return true;
+        }
+        java.util.concurrent.atomic.AtomicInteger inFlight = IN_FLIGHT_MEDIA_PATHS.get(abs);
+        if (inFlight != null && inFlight.get() > 0) {
+            return true;
+        }
         for (ColgramPostButtonsModel.DraftState st : DRAFTS.values()) {
             if (st != null && st.hasStagedMedia() && abs.equals(st.stagedMediaPath)) {
                 return true;
@@ -450,6 +496,10 @@ public final class ColgramPostButtonsBridge {
     public static TLRPC.ReplyMarkup consumeBotPendingMediaMarkup(int currentAccount, long dialogId) {
         if (!isBotAccount(currentAccount)) return null;
         String key = draftKey(currentAccount, dialogId);
+        final String stagedPath = PENDING_BOT_MEDIA_PATHS.remove(key);
+        if (stagedPath != null) {
+            MAIN_HANDLER.postDelayed(() -> deleteStagedMediaPathQuietly(stagedPath), 60_000L);
+        }
         TLRPC.ReplyMarkup armed = PENDING_BOT_MEDIA_MARKUP.remove(key);
         if (armed != null) return armed;
         ColgramPostButtonsModel.DraftState draft = DRAFTS.remove(key);
@@ -1037,7 +1087,7 @@ public final class ColgramPostButtonsBridge {
             }
             return;
         }
-        NET_EXEC.execute(() -> {
+        executeNetTask(() -> {
             try {
                 ColgramBotApiPayload.ApiResponse me = ColgramBotApiClient.getMe(token, ru);
                 if (!me.ok || me.botId <= 0L) {
@@ -1108,7 +1158,12 @@ public final class ColgramPostButtonsBridge {
                     if (callback != null) callback.onComplete(false, null, "", msg);
                 });
             }
-        });
+        }, () -> MAIN_HANDLER.post(() -> {
+            if (callback != null) {
+                callback.onComplete(false, null, "",
+                        ru ? "Очередь проверки переполнена, попробуйте снова" : "Verification queue is full, please retry");
+            }
+        }));
     }
 
     // --- Mode A & Mode B Publish Post ---
@@ -1223,65 +1278,79 @@ public final class ColgramPostButtonsBridge {
         MessageObject replyTo = chat.getReplyMessage();
         MessageObject threadMsg = chat.getThreadMessage();
 
+        boolean sentMedia = false;
         if (mediaFile != null && mediaFile.isFile() && mediaFile.length() > 0L) {
+            sentMedia = true;
+            String key = draftKey(currentAccount, dialogId);
+            PENDING_BOT_MEDIA_PATHS.put(key, mediaFile.getAbsolutePath());
             armBotPendingMediaMarkup(currentAccount, dialogId, grid);
-            ColgramBotApiPayload.MediaKind kind =
-                    ColgramBotApiPayload.detectMediaKind(mediaFile.getName(), mediaMimeType);
-            if (kind == ColgramBotApiPayload.MediaKind.PHOTO) {
-                SendMessagesHelper.prepareSendingPhoto(
-                        AccountInstance.getInstance(currentAccount),
-                        mediaFile.getAbsolutePath(),
-                        null,
-                        null,
-                        dialogId,
-                        replyTo,
-                        threadMsg,
-                        null,
-                        null,
-                        tlEntities,
-                        null,
-                        null,
-                        0,
-                        null,
-                        null,
-                        notify,
-                        0,
-                        0,
-                        0,
-                        false,
-                        text,
-                        chat.getMessageChatSendParams(),
-                        0L,
-                        0L,
-                        chat.getSendMonoForumPeerId(),
-                        chat.getSendMessageSuggestionParams());
-            } else {
-                ArrayList<String> paths = new ArrayList<>(1);
-                paths.add(mediaFile.getAbsolutePath());
-                SendMessagesHelper.prepareSendingDocuments(
-                        AccountInstance.getInstance(currentAccount),
-                        paths,
-                        paths,
-                        null,
-                        text,
-                        tlEntities,
-                        mediaMimeType,
-                        dialogId,
-                        replyTo,
-                        threadMsg,
-                        null,
-                        null,
-                        null,
-                        notify,
-                        0,
-                        0,
-                        null,
-                        chat.getMessageChatSendParams(),
-                        0L,
-                        opts.showCaptionAboveMedia,
-                        0L,
-                        chat.getSendMonoForumPeerId(),
-                        chat.getSendMessageSuggestionParams());
+            try {
+                ColgramBotApiPayload.MediaKind kind =
+                        ColgramBotApiPayload.detectMediaKind(mediaFile.getName(), mediaMimeType);
+                if (kind == ColgramBotApiPayload.MediaKind.PHOTO) {
+                    SendMessagesHelper.prepareSendingPhoto(
+                            AccountInstance.getInstance(currentAccount),
+                            mediaFile.getAbsolutePath(),
+                            null,
+                            null,
+                            dialogId,
+                            replyTo,
+                            threadMsg,
+                            null,
+                            null,
+                            tlEntities,
+                            null,
+                            null,
+                            0,
+                            null,
+                            null,
+                            notify,
+                            0,
+                            0,
+                            0,
+                            false,
+                            text,
+                            chat.getMessageChatSendParams(),
+                            0L,
+                            0L,
+                            chat.getSendMonoForumPeerId(),
+                            chat.getSendMessageSuggestionParams());
+                } else {
+                    ArrayList<String> paths = new ArrayList<>(1);
+                    paths.add(mediaFile.getAbsolutePath());
+                    SendMessagesHelper.prepareSendingDocuments(
+                            AccountInstance.getInstance(currentAccount),
+                            paths,
+                            paths,
+                            null,
+                            text,
+                            tlEntities,
+                            mediaMimeType,
+                            dialogId,
+                            replyTo,
+                            threadMsg,
+                            null,
+                            null,
+                            null,
+                            notify,
+                            0,
+                            0,
+                            null,
+                            chat.getMessageChatSendParams(),
+                            0L,
+                            opts.showCaptionAboveMedia,
+                            0L,
+                            chat.getSendMonoForumPeerId(),
+                            chat.getSendMessageSuggestionParams());
+                }
+            } catch (Throwable sendErr) {
+                PENDING_BOT_MEDIA_MARKUP.remove(key);
+                PENDING_BOT_MEDIA_PATHS.remove(key);
+                PENDING_SENDING.remove(key);
+                postDispatchError(callback, false,
+                        ColgramBotApiPayload.redactBotToken(sendErr.getMessage() != null
+                                ? sendErr.getMessage() : sendErr.getClass().getSimpleName()));
+                return;
             }
         } else {
             SendMessagesHelper.SendMessageParams params = SendMessagesHelper.SendMessageParams.of(
@@ -1294,7 +1363,14 @@ public final class ColgramPostButtonsBridge {
             SendMessagesHelper.getInstance(currentAccount).sendMessage(params);
         }
 
-        clearDraft(currentAccount, dialogId);
+        if (sentMedia) {
+            // Keep PENDING_BOT_MEDIA_MARKUP and staged media alive until consumeBotPendingMediaMarkup() fires.
+            String key = draftKey(currentAccount, dialogId);
+            DRAFTS.remove(key);
+            PENDING_SENDING.remove(key);
+        } else {
+            clearDraft(currentAccount, dialogId);
+        }
         if (chat.chatActivityEnterView != null) {
             chat.chatActivityEnterView.colgramUpdatePostButtonsBadge();
             chat.chatActivityEnterView.checkSendButton(true);
@@ -1319,7 +1395,7 @@ public final class ColgramPostButtonsBridge {
             final int replyToMsgId,
             final boolean ru,
             final DispatchCallback callback) {
-        NET_EXEC.execute(() -> {
+        executeNetTask(() -> {
             try {
                 boolean hasMedia = mediaFile != null && mediaFile.isFile() && mediaFile.length() > 0L;
                 boolean[] strippedFlags = new boolean[]{false, false};
@@ -1382,7 +1458,8 @@ public final class ColgramPostButtonsBridge {
                 postDispatchError(callback, false,
                         ColgramBotApiPayload.redactBotToken(t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName()));
             }
-        });
+        }, () -> postDispatchError(callback, false,
+                ru ? "Очередь отправки переполнена, попробуйте снова" : "Send queue is full, please retry"));
     }
 
     private static void publishViaBotDmForward(
@@ -1399,7 +1476,7 @@ public final class ColgramPostButtonsBridge {
             final long threadId,
             final boolean ru,
             final DispatchCallback callback) {
-        NET_EXEC.execute(() -> {
+        executeNetTask(() -> {
             try {
                 boolean[] fwdStripped = new boolean[]{false, false};
                 String err = executeBotDmForwardSync(
@@ -1419,7 +1496,8 @@ public final class ColgramPostButtonsBridge {
                 postDispatchError(callback, false,
                         ColgramBotApiPayload.redactBotToken(t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName()));
             }
-        });
+        }, () -> postDispatchError(callback, false,
+                ru ? "Очередь отправки переполнена, попробуйте снова" : "Send queue is full, please retry"));
     }
 
     /**
@@ -1690,6 +1768,7 @@ public final class ColgramPostButtonsBridge {
                     if (msgs.users != null) mc.putUsers(msgs.users, false);
                     if (msgs.chats != null) mc.putChats(msgs.chats, false);
                     int bestRecentId = 0;
+                    int exactMatchId = 0;
                     if (msgs.messages != null) {
                         for (TLRPC.Message m : msgs.messages) {
                             if (m == null || m.id <= 0 || m.out || (m instanceof TLRPC.TL_messageService)) {
@@ -1704,15 +1783,16 @@ public final class ColgramPostButtonsBridge {
                             if (prevMaxMsgId == 0 && m.date < sendEpochSec - 15) {
                                 continue;
                             }
+                            if (!TextUtils.isEmpty(expectedText) && expectedText.equals(m.message)
+                                    && m.id > exactMatchId) {
+                                exactMatchId = m.id;
+                            }
                             if (m.id > bestRecentId) {
                                 bestRecentId = m.id;
-                                if (!TextUtils.isEmpty(expectedText) && expectedText.equals(m.message)) {
-                                    break;
-                                }
                             }
                         }
                     }
-                    foundId[0] = bestRecentId;
+                    foundId[0] = exactMatchId > 0 ? exactMatchId : bestRecentId;
                 }
                 latch.countDown();
             });
@@ -2320,7 +2400,7 @@ public final class ColgramPostButtonsBridge {
         TLRPC.Chat currentChat = chat.getCurrentChat();
         Boolean isChannelHint = currentChat != null ? ChatObject.isChannel(currentChat) : null;
         final long[] chatIds = ColgramBotChatIdPolicy.resolveChatIds(dialogId, isChannelHint);
-        NET_EXEC.execute(() -> {
+        executeNetTask(() -> {
             try {
                 boolean[] strippedIcons = new boolean[]{false};
                 ColgramBotApiPayload.ApiResponse resp = null;
@@ -2357,7 +2437,8 @@ public final class ColgramPostButtonsBridge {
                 postDispatchError(callback, false,
                         ColgramBotApiPayload.redactBotToken(t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName()));
             }
-        });
+        }, () -> postDispatchError(callback, false,
+                ru ? "Очередь редактирования переполнена, попробуйте снова" : "Edit queue is full, please retry"));
     }
 
     private static void applyLocalMarkupUpdate(

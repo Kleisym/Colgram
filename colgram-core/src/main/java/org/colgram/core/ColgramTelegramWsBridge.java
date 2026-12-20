@@ -159,10 +159,10 @@ public final class ColgramTelegramWsBridge {
     private static final int CONNECT_RACE_BUDGET_MS = 1150;
     private static final int HANDSHAKE_READ_TIMEOUT_MS = 1700;
     private static final long MAX_DIAL_WALL_MS = 3500L;
-    private static final int CELLULAR_CONNECT_ATTEMPT_TIMEOUT_MS = 1100;
+    private static final int CELLULAR_CONNECT_ATTEMPT_TIMEOUT_MS = 1500;
     private static final int CELLULAR_CONNECT_RACE_BUDGET_MS = 1450;
     private static final int CELLULAR_HANDSHAKE_READ_TIMEOUT_MS = 2100;
-    private static final long CELLULAR_MAX_DIAL_WALL_MS = 3200L;
+    private static final long CELLULAR_MAX_DIAL_WALL_MS = 4500L;
     private static volatile boolean cellularNetwork = false;
 
     public static void setCellularNetwork(boolean cellular) {
@@ -216,6 +216,7 @@ public final class ColgramTelegramWsBridge {
     private static final long DNS_CACHE_TTL_MS = 300_000L;
     private static final long DNS_RETRY_BACKOFF_MS = 15_000L;
     private static final long CELLULAR_DNS_RETRY_MIN_BACKOFF_MS = 60_000L;
+    private static final long CELLULAR_FG_DNS_RETRY_MIN_BACKOFF_MS = 15_000L;
     private static final long CELLULAR_DNS_RETRY_MAX_BACKOFF_MS = 300_000L;
     private static final long FAILURE_COOLDOWN_MS = 1800L;
     private static final long BURST_FAILURE_WINDOW_MS = 800L;
@@ -258,15 +259,28 @@ public final class ColgramTelegramWsBridge {
         return pool;
     }
 
-    private static final int MAX_RACE_POOL_THREADS = 48;
+    private static final int MAX_RACE_POOL_THREADS = 16;
     private static final int RACE_POOL_QUEUE_CAPACITY = 64;
-    private static final int MAX_TCP_RACE_POOL_THREADS = 64;
+    private static final int MAX_TCP_RACE_POOL_THREADS = 24;
     private static final int TCP_RACE_POOL_QUEUE_CAPACITY = 64;
     private static final int MAX_PREWARM_POOL_THREADS = 4;
-    private static final int MAX_PREWARM_MEDIA_POOL_THREADS = 12;
+    private static final int MAX_PREWARM_MEDIA_POOL_THREADS = 4;
     private static final int PREWARM_MEDIA_POOL_QUEUE_CAPACITY = 32;
     private static final int MAX_L3_PREWARM_POOL_THREADS = 6;
     private static final int L3_PREWARM_POOL_QUEUE_CAPACITY = 16;
+    static volatile boolean debugLoggingEnabled = false;
+
+    private static void logDebug(String msg) {
+        if (debugLoggingEnabled) {
+            try {
+                Log.d(TAG, msg);
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private static long poolNowMs() {
+        return ColgramDpiBypass.safeElapsedRealtime();
+    }
     private static final ExecutorService RACE_POOL = createWsBoundedDaemonPool(
             MAX_RACE_POOL_THREADS, RACE_POOL_QUEUE_CAPACITY,
             "colgram-ws-dial", "ws dial err: ", android.os.Process.THREAD_PRIORITY_LESS_FAVORABLE);
@@ -314,8 +328,11 @@ public final class ColgramTelegramWsBridge {
     static long dnsFailureBackoffMs(boolean cellular, int failStreak) {
         int s = Math.max(1, failStreak);
         if (cellular) {
+            long baseBackoff = isForegroundActiveForPrewarm()
+                    ? CELLULAR_FG_DNS_RETRY_MIN_BACKOFF_MS
+                    : CELLULAR_DNS_RETRY_MIN_BACKOFF_MS;
             return Math.min(CELLULAR_DNS_RETRY_MAX_BACKOFF_MS,
-                    CELLULAR_DNS_RETRY_MIN_BACKOFF_MS << Math.min(3, s - 1));
+                    baseBackoff << Math.min(3, s - 1));
         }
         return DNS_RETRY_BACKOFF_MS;
     }
@@ -436,12 +453,33 @@ public final class ColgramTelegramWsBridge {
     static final long HOT_POOL_CELLULAR_REFRESH_MS = 48_000L;
     static final int CELLULAR_HOT_POOL_MAX_TOTAL = 7;
     static final int HOT_MAIN_WIFI_CAP = 2;
-    static final int HOT_MEDIA_WIFI_CAP = 4;
+    static final int HOT_MEDIA_WIFI_CAP = 2;
     static final int HOT_MAIN_CELLULAR_CAP = 1;
     static final int HOT_MEDIA_CELLULAR_CAP = 2;
+    static final long SECONDARY_PREWARM_STEP_MS = 300L;
+    static final long BRIEF_BG_WARM_WINDOW_MS = 180_000L;
     private static volatile int primaryMainDcId = 2;
+    private static volatile int lastActiveMediaNormDc = 2;
+    private static volatile long lastBackgroundPauseAtMs = 0L;
     private static volatile boolean prewarmVerified = false;
     private static final AtomicBoolean secondaryPrewarmScheduled = new AtomicBoolean(false);
+    private static final java.util.concurrent.ScheduledThreadPoolExecutor SECONDARY_PREWARM_SCHEDULER =
+            createSecondaryPrewarmScheduler();
+
+    private static java.util.concurrent.ScheduledThreadPoolExecutor createSecondaryPrewarmScheduler() {
+        java.util.concurrent.ScheduledThreadPoolExecutor exec =
+                new java.util.concurrent.ScheduledThreadPoolExecutor(1, r -> {
+                    Thread t = new Thread(r, "colgram-ws-sec-prewarm");
+                    t.setDaemon(true);
+                    t.setUncaughtExceptionHandler((th, ex) ->
+                            Log.w(TAG, "ws secondary prewarm err: " + ex));
+                    return t;
+                });
+        exec.setKeepAliveTime(10L, TimeUnit.SECONDS);
+        exec.allowCoreThreadTimeOut(true);
+        exec.setRemoveOnCancelPolicy(true);
+        return exec;
+    }
     static final int[] HOT_MAIN_TARGET_DCS = {2, 4, 1, 3, 5};
     static final int[] HOT_MEDIA_TARGET_DCS = {-2, -4, -5, -1, -3};
     static final int[] HOT_CELLULAR_MEDIA_TARGET_DCS = {-2, -4};
@@ -518,46 +556,53 @@ public final class ColgramTelegramWsBridge {
 
     static int hotPoolCapFor(int normDc, boolean media, boolean cellular) {
         android.content.Context ctx = ColgramDpiBypass.resolveAppContext();
-        if (ColgramTrafficSaver.isStrictDataSaverActive(ctx)
-                || (ctx != null && ColgramPowerGuard.isThermalThrottled(ctx))) {
+        if (ctx != null && ColgramPowerGuard.isThermalThrottled(ctx)) {
             return 0;
+        }
+        if (ColgramTrafficSaver.isStrictDataSaverActive(ctx)) {
+            return (!media && normDc == primaryMainDcId && isForegroundActiveForPrewarm()) ? 1 : 0;
         }
         boolean smartOrUltra = ColgramTrafficSaver.isSmartOrUltraSaverActive(ctx);
         boolean throttled = ctx != null && ColgramPowerGuard.shouldThrottle(ctx);
+        boolean wifiIdle = !cellular && !ColgramDpiBypass.hasRecentRxWithin(CELLULAR_PREWARM_ACTIVITY_WINDOW_MS);
         if (media) {
             if (cellular) {
                 if (throttled) {
-                    return (normDc == 2 || normDc == 4) ? 1 : 0;
+                    return normDc == lastActiveMediaNormDc ? 1 : 0;
                 }
                 if (smartOrUltra) {
-                    return (normDc == 2 || normDc == 4 || isSecondaryBucketTouched(normDc, true)) ? 1 : 0;
+                    return normDc == lastActiveMediaNormDc ? 1 : 0;
                 }
                 if (normDc == 2 || normDc == 4) {
                     return HOT_MEDIA_CELLULAR_CAP;
                 }
                 return isSecondaryBucketTouched(normDc, true) ? 1 : 0;
             }
+            if (wifiIdle) {
+                return normDc == lastActiveMediaNormDc ? 1 : 0;
+            }
             if (normDc == 2 || normDc == 4) {
                 return throttled ? 1 : HOT_MEDIA_WIFI_CAP;
             }
-            if (normDc == 5) {
-                return throttled ? 1 : 2;
-            }
-            return throttled ? (isSecondaryBucketTouched(normDc, true) ? 1 : 0) : 1;
+            return throttled ? 0 : (isSecondaryBucketTouched(normDc, true) ? 1 : 0);
         }
         if (cellular) {
-            if (throttled) {
+            if (throttled || smartOrUltra) {
                 return normDc == primaryMainDcId ? HOT_MAIN_CELLULAR_CAP : 0;
             }
-            return (normDc >= 1 && normDc <= 5) ? HOT_MAIN_CELLULAR_CAP : 0;
+            return (normDc == 2 || normDc == 4 || isSecondaryBucketTouched(normDc, false))
+                    ? HOT_MAIN_CELLULAR_CAP : 0;
+        }
+        if (wifiIdle) {
+            return normDc == primaryMainDcId ? 1 : 0;
         }
         if (normDc == 2 || normDc == 4) {
-            return throttled ? 1 : HOT_MAIN_WIFI_CAP;
+            return throttled ? 1 : (normDc == primaryMainDcId ? HOT_MAIN_WIFI_CAP : 1);
         }
         if (throttled) {
             return normDc == primaryMainDcId ? 1 : 0;
         }
-        return (normDc >= 1 && normDc <= 5) ? 1 : 0;
+        return isSecondaryBucketTouched(normDc, false) ? 1 : 0;
     }
 
     private static final java.util.concurrent.atomic.AtomicReferenceArray<EdgeEndpoint> lastWorkingByDc =
@@ -634,20 +679,27 @@ public final class ColgramTelegramWsBridge {
 
     static int effectivePrewarmCapFor(int normDc, boolean media) {
         android.content.Context ctx = ColgramDpiBypass.resolveAppContext();
-        if (ColgramTrafficSaver.isStrictDataSaverActive(ctx)
-                || (ctx != null && ColgramPowerGuard.isThermalThrottled(ctx))) {
+        if (ctx != null && ColgramPowerGuard.isThermalThrottled(ctx)) {
             return 0;
         }
+        if (ColgramTrafficSaver.isStrictDataSaverActive(ctx)) {
+            return (!media && normDc == primaryMainDcId && isForegroundActiveForPrewarm()) ? 1 : 0;
+        }
         boolean throttled = ctx != null && ColgramPowerGuard.shouldThrottle(ctx);
+        boolean smartOrUltra = ColgramTrafficSaver.isSmartOrUltraSaverActive(ctx);
         if (cellularNetwork) {
             if (!media) {
-                if (throttled) {
+                if (throttled || smartOrUltra) {
                     return normDc == primaryMainDcId ? PREWARM_MAX_PER_BUCKET : 0;
                 }
-                return (normDc >= 1 && normDc <= 5) ? PREWARM_MAX_PER_BUCKET : 0;
+                return (normDc == 2 || normDc == 4 || isSecondaryBucketTouched(normDc, false))
+                        ? PREWARM_MAX_PER_BUCKET : 0;
             }
             if (throttled) {
                 return 0;
+            }
+            if (smartOrUltra) {
+                return normDc == lastActiveMediaNormDc ? PREWARM_MAX_PER_BUCKET : 0;
             }
             return (normDc == 2 || normDc == 4 || isSecondaryBucketTouched(normDc, true))
                     ? PREWARM_MAX_PER_BUCKET : 0;
@@ -1066,6 +1118,29 @@ public final class ColgramTelegramWsBridge {
             }
         }
 
+        private int storageCapForBucket(int bucket) {
+            if (hotFastRotation && !cellularNetwork) {
+                if (bucket <= 0 || bucket >= DC_BUCKET_COUNT) return 0;
+                boolean media = bucket >= 6 && bucket <= 10;
+                if (media != mediaOnly) return 0;
+                int normDc = media ? (bucket - 5) : bucket;
+                android.content.Context ctx = ColgramDpiBypass.resolveAppContext();
+                if (ColgramTrafficSaver.isStrictDataSaverActive(ctx)
+                        || (ctx != null && ColgramPowerGuard.isThermalThrottled(ctx))) {
+                    return 0;
+                }
+                boolean throttled = ctx != null && ColgramPowerGuard.shouldThrottle(ctx);
+                if (throttled) {
+                    return capForBucket(bucket);
+                }
+                if (media) {
+                    return (normDc == 2 || normDc == 4) ? HOT_MEDIA_WIFI_CAP : 1;
+                }
+                return normDc == primaryMainDcId ? HOT_MAIN_WIFI_CAP : 1;
+            }
+            return capForBucket(bucket);
+        }
+
         private int capForBucket(int bucket) {
             if (bucket <= 0 || bucket >= DC_BUCKET_COUNT) return 0;
             boolean media = bucket >= 6 && bucket <= 10;
@@ -1079,7 +1154,9 @@ public final class ColgramTelegramWsBridge {
 
         private long ttlMsForCurrentNetwork() {
             if (hotFastRotation) {
-                return cellularNetwork ? HOT_POOL_CELLULAR_TTL_MS : HOT_POOL_TTL_MS;
+                if (cellularNetwork) return HOT_POOL_CELLULAR_TTL_MS;
+                return ColgramDpiBypass.hasRecentRxWithin(CELLULAR_PREWARM_ACTIVITY_WINDOW_MS)
+                        ? HOT_POOL_TTL_MS : HOT_POOL_IDLE_TTL_MS;
             }
             return cellularNetwork ? CELLULAR_PREWARM_TTL_MS : PREWARM_TTL_MS;
         }
@@ -1207,7 +1284,7 @@ public final class ColgramTelegramWsBridge {
             java.util.concurrent.ConcurrentLinkedDeque<PrewarmedEntry> q = buckets[entry.bucket];
             pruneExpired(q, nowMs);
             synchronized (q) {
-                if (entry.generation != generation.get() || q.size() >= capForBucket(entry.bucket)) {
+                if (entry.generation != generation.get() || q.size() >= storageCapForBucket(entry.bucket)) {
                     entry.session.close();
                     return false;
                 }
@@ -1243,6 +1320,33 @@ public final class ColgramTelegramWsBridge {
                 while ((entry = q.pollFirst()) != null) {
                     entry.session.close();
                     closed++;
+                }
+            }
+            return closed;
+        }
+
+        int trimToSinglePrimaryMainDc(int primaryDc, long nowMs) {
+            int keepDc = (primaryDc >= 1 && primaryDc <= 5) ? primaryDc : 2;
+            int keepBucket = bucketFor(keepDc, false);
+            int closed = 0;
+            for (int b = 0; b < buckets.length; b++) {
+                java.util.concurrent.ConcurrentLinkedDeque<PrewarmedEntry> q = buckets[b];
+                if (b != keepBucket) {
+                    PrewarmedEntry entry;
+                    while ((entry = q.pollFirst()) != null) {
+                        entry.session.close();
+                        closed++;
+                    }
+                    continue;
+                }
+                boolean keptOne = false;
+                for (PrewarmedEntry entry : q) {
+                    if (!keptOne && isPrewarmUsable(entry, nowMs)) {
+                        keptOne = true;
+                    } else if (q.remove(entry)) {
+                        entry.session.close();
+                        closed++;
+                    }
                 }
             }
             return closed;
@@ -1685,13 +1789,24 @@ public final class ColgramTelegramWsBridge {
         prewarmDefaultBucketsAsync();
     }
 
-    /** Drops every idle pooled WSS socket immediately on app backgrounding so radio & timers stay dark. */
+    /** Keeps strictly 1 primary Main-DC socket warm on brief background; clears all media/secondary/L3 pools. */
     public static void onBackgroundPause() {
+        long now = poolNowMs();
+        lastBackgroundPauseAtMs = now;
+        secondaryPrewarmScheduled.set(false);
         PREWARMED_POOL.clearAll();
-        HOT_MAIN_POOL.clearAll();
         HOT_MEDIA_POOL.clearAll();
         L3_HOT_POOL.clearAll();
         drainMasqueDirectPool();
+        android.content.Context ctx = ColgramDpiBypass.resolveAppContext();
+        boolean dropPrimaryToo = ctx != null && (ColgramTrafficSaver.isStrictDataSaverActive(ctx)
+                || ColgramPowerGuard.isThermalThrottled(ctx)
+                || ColgramPowerGuard.isDeviceIdle(ctx));
+        if (dropPrimaryToo) {
+            HOT_MAIN_POOL.clearAll();
+        } else {
+            HOT_MAIN_POOL.trimToSinglePrimaryMainDc(primaryMainDcId, now);
+        }
     }
 
     /**
@@ -1699,7 +1814,16 @@ public final class ColgramTelegramWsBridge {
      * keeps strictly 1 active primary Main-DC socket warm without dialing speculative Media-DCs.
      */
     public static void warmMainDc() {
-        if (!prewarmEnabled || !isForegroundActiveForPrewarm()) return;
+        warmMainDcInternal(false);
+    }
+
+    /** Fast single-shot sticky-winner Main-DC prewarm triggered on ACTION_SCREEN_ON / wake. */
+    public static void warmMainDcOnScreenOn() {
+        warmMainDcInternal(true);
+    }
+
+    private static void warmMainDcInternal(boolean allowScreenOnWake) {
+        if (!prewarmEnabled || (!allowScreenOnWake && !isForegroundActiveForPrewarm())) return;
         if (ColgramProxyManager.isNetworkOffline()) return;
         if (ColgramDpiBypass.wasExplicitlyStopped() || ColgramDpiBypass.isOverlayVpnActive()) return;
         android.content.Context ctx = ColgramDpiBypass.resolveAppContext();
@@ -1716,7 +1840,7 @@ public final class ColgramTelegramWsBridge {
             }
             return;
         }
-        replenishHotPoolAsync(dc, false, 1);
+        replenishHotPoolAsync(dc, false, 1, allowScreenOnWake);
     }
 
     /** Restores foreground prewarm pool & DoH cache on resume for zero-RTT first chat/avatar loads. */
@@ -1739,7 +1863,7 @@ public final class ColgramTelegramWsBridge {
             maintainL3HotPrewarmIfNeeded(ctx);
             return;
         }
-        long now = System.currentTimeMillis();
+        long now = poolNowMs();
         PREWARMED_POOL.evictExpired(now);
         HOT_MAIN_POOL.evictExpired(now);
         HOT_MEDIA_POOL.evictExpired(now);
@@ -1754,13 +1878,15 @@ public final class ColgramTelegramWsBridge {
         }
         if (cellularNetwork) {
             if (!ColgramDpiBypass.hasRecentRxWithin(CELLULAR_PREWARM_ACTIVITY_WINDOW_MS)) return;
-            if ((now - lastCellularPrewarmRefreshAtMs) < HOT_POOL_CELLULAR_REFRESH_MS) return;
+            if (lastCellularPrewarmRefreshAtMs > 0L && now >= lastCellularPrewarmRefreshAtMs
+                    && (now - lastCellularPrewarmRefreshAtMs) < HOT_POOL_CELLULAR_REFRESH_MS) return;
         }
         boolean smartOrUltra = ColgramTrafficSaver.isSmartOrUltraSaverActive(ctx);
+        boolean wifiIdle = !cellularNetwork && !ColgramDpiBypass.hasRecentRxWithin(CELLULAR_PREWARM_ACTIVITY_WINDOW_MS);
         // Self-excluded UID pools always store wantProtected=false so System-Wide VPN never invalidates them!
         boolean refreshed = false;
         int cellularBudgetUsed = cellularNetwork ? currentHotPoolTotalCount() : 0;
-        int[] mainTargets = HOT_MAIN_TARGET_DCS;
+        int[] mainTargets = wifiIdle ? new int[]{primaryMainDcId} : HOT_MAIN_TARGET_DCS;
         for (int dc : mainTargets) {
             if (cellularNetwork && cellularBudgetUsed >= CELLULAR_HOT_POOL_MAX_TOTAL) break;
             int normDc = dc;
@@ -1771,7 +1897,9 @@ public final class ColgramTelegramWsBridge {
                 if (cellularNetwork) cellularBudgetUsed++;
             }
         }
-        int[] mediaTargets = cellularNetwork ? HOT_CELLULAR_MEDIA_TARGET_DCS : HOT_MEDIA_TARGET_DCS;
+        int[] mediaTargets = cellularNetwork
+                ? HOT_CELLULAR_MEDIA_TARGET_DCS
+                : (wifiIdle ? new int[]{-lastActiveMediaNormDc} : HOT_MEDIA_TARGET_DCS);
         for (int signedDc : mediaTargets) {
             if (cellularNetwork && cellularBudgetUsed >= CELLULAR_HOT_POOL_MAX_TOTAL) break;
             int normDc = Math.abs(signedDc);
@@ -1801,7 +1929,7 @@ public final class ColgramTelegramWsBridge {
     public static boolean hasPrewarmed(int dcId, boolean media) {
         int norm = Obfuscated2FrameSplitter.normalizeDcId(dcId);
         if (norm < 1 || norm > 5) return false;
-        long now = System.currentTimeMillis();
+        long now = poolNowMs();
         PrewarmedWsPool hot = media ? HOT_MEDIA_POOL : HOT_MAIN_POOL;
         if (hot.hasUsable(norm, media, false, true, now)) return true;
         boolean wantProtected = ColgramDpiBypass.activeSystemDpiVpn() != null;
@@ -1816,7 +1944,7 @@ public final class ColgramTelegramWsBridge {
                                 boolean allowUnprotectedFallback) {
         int norm = Obfuscated2FrameSplitter.normalizeDcId(dcId);
         if (norm < 1 || norm > 5) return false;
-        long now = System.currentTimeMillis();
+        long now = poolNowMs();
         PrewarmedWsPool hot = media ? HOT_MEDIA_POOL : HOT_MAIN_POOL;
         if (hot.hasUsable(norm, media, wantProtected, allowUnprotectedFallback, now)) {
             return true;
@@ -1842,11 +1970,12 @@ public final class ColgramTelegramWsBridge {
         if (norm < 1 || norm > 5) return null;
         if (!media) {
             primaryMainDcId = norm;
+        } else {
+            lastActiveMediaNormDc = norm;
         }
-        long now = System.currentTimeMillis();
+        long now = poolNowMs();
         PrewarmedWsPool hot = media ? HOT_MEDIA_POOL : HOT_MAIN_POOL;
         WsSession hit = hot.take(norm, media, wantProtected, allowUnprotectedFallback, now);
-        boolean fromHotPool = (hit != null);
         if (hit == null) {
             hit = PREWARMED_POOL.take(norm, media, wantProtected, allowUnprotectedFallback, now);
         }
@@ -1861,7 +1990,7 @@ public final class ColgramTelegramWsBridge {
             if (hotPoolCapFor(norm, media, cellularNetwork) > 0
                     && (!cellularNetwork || isForegroundActiveForPrewarm()
                             || ColgramDpiBypass.isActiveCellularKeepaliveMode())) {
-                replenishHotPoolAsync(norm, media, fromHotPool ? 2 : 1);
+                replenishHotPoolAsync(norm, media, 1);
             }
         }
         return hit;
@@ -1883,7 +2012,7 @@ public final class ColgramTelegramWsBridge {
 
     /** Pops a live, non-expired (&lt;= 35s TTL) L3/MASQUE hot WSS socket in 0ms and replenishes asynchronously. */
     public static WsSession takeL3HotPrewarmed(int signedDcId, int masquePort) {
-        return takeL3HotPrewarmedAt(signedDcId, masquePort, System.currentTimeMillis(), true);
+        return takeL3HotPrewarmedAt(signedDcId, masquePort, poolNowMs(), true);
     }
 
     static WsSession takeL3HotPrewarmedAt(int signedDcId, int masquePort, long nowMs, boolean triggerReplenish) {
@@ -1945,7 +2074,7 @@ public final class ColgramTelegramWsBridge {
             }
         }
         final int bucket = dcBucket(wireDc);
-        final long now = System.currentTimeMillis();
+        final long now = poolNowMs();
         if (!L3_HOT_POOL.needsRefresh(wireDc, masquePort, now)) return;
         if (!L3_HOT_POOL.inFlight.compareAndSet(bucket, 0, 1)) return;
         final long gen = L3_HOT_POOL.currentGeneration();
@@ -1970,7 +2099,7 @@ public final class ColgramTelegramWsBridge {
                         sess = dialSingleL3HotOverMasque(wireDc, masquePort);
                     }
                     if (sess != null) {
-                        long createdAt = System.currentTimeMillis();
+                        long createdAt = poolNowMs();
                         if (gen == L3_HOT_POOL.currentGeneration()
                                 && !ColgramDpiBypass.wasExplicitlyStopped()
                                 && L3_HOT_POOL.offer(
@@ -2024,7 +2153,7 @@ public final class ColgramTelegramWsBridge {
             return;
         }
         int masquePort = ColgramWarpMasqueTunnel.activeLocalSocksPort();
-        long now = System.currentTimeMillis();
+        long now = poolNowMs();
         L3_HOT_POOL.evictExpired(masquePort, now);
         evictExpiredMasqueDirect(masquePort, now);
         if (masquePort <= 0 || !ColgramWarpMasqueTunnel.isLocalSocksBridgeHealthy()) return;
@@ -2369,7 +2498,7 @@ public final class ColgramTelegramWsBridge {
                 || ColgramDpiBypass.isStrictL3WhitelistDetected()) {
             return 0;
         }
-        final long startMs = System.currentTimeMillis();
+        final long startMs = poolNowMs();
         final long clampedWaitMs = Math.max(40L, Math.min(maxWaitMs, 600L));
         HOT_MAIN_POOL.evictExpired(startMs);
         int alreadyReady = 0;
@@ -2379,11 +2508,7 @@ public final class ColgramTelegramWsBridge {
         if (!needDc4) alreadyReady++;
         if (alreadyReady == 2) {
             if (hotPrewarmMainDialerForTest == null) {
-                for (int secDc : new int[]{1, 3, 5}) {
-                    replenishHotPoolAsync(secDc, false, 1);
-                }
-                replenishHotPoolAsync(2, true, 1);
-                replenishHotPoolAsync(4, true, 1);
+                scheduleSecondaryPrewarmStaggered();
             }
             return alreadyReady;
         }
@@ -2426,8 +2551,8 @@ public final class ColgramTelegramWsBridge {
                         if (gen == HOT_MAIN_POOL.currentGeneration()
                                 && !ColgramDpiBypass.wasExplicitlyStopped()
                                 && HOT_MAIN_POOL.offer(
-                                        new PrewarmedEntry(session, System.currentTimeMillis(), gen, false, bucket),
-                                        System.currentTimeMillis())) {
+                                        new PrewarmedEntry(session, poolNowMs(), gen, false, bucket),
+                                        poolNowMs())) {
                             session = null;
                         }
                     }
@@ -2449,14 +2574,9 @@ public final class ColgramTelegramWsBridge {
                 }
             }
         }
-        // Kick secondary DCs (1, 3, 5) + primary Media-DC2/4 prewarm asynchronously in parallel
-        // so all 5 DCs become warm immediately without delaying DC2/DC4 blocking wakeups.
+        // Stagger secondary/media prewarms (250-500ms step) instead of blasting them at 0ms.
         if (testDialer == null) {
-            for (int secDc : new int[]{1, 3, 5}) {
-                replenishHotPoolAsync(secDc, false, 1);
-            }
-            replenishHotPoolAsync(2, true, 1);
-            replenishHotPoolAsync(4, true, 1);
+            scheduleSecondaryPrewarmStaggered();
         }
         try {
             if (!allDone.await(clampedWaitMs, TimeUnit.MILLISECONDS)) {
@@ -2466,7 +2586,7 @@ public final class ColgramTelegramWsBridge {
         } catch (InterruptedException ie) {
             Thread.currentThread().interrupt();
         }
-        long endMs = System.currentTimeMillis();
+        long endMs = poolNowMs();
         int ready = 0;
         if (HOT_MAIN_POOL.hasUsable(2, false, false, true, endMs)) ready++;
         if (HOT_MAIN_POOL.hasUsable(4, false, false, true, endMs)) ready++;
@@ -2503,14 +2623,31 @@ public final class ColgramTelegramWsBridge {
         if (!secondaryPrewarmScheduled.compareAndSet(false, true)) return;
         int primaryDc = primaryMainDcId;
         if (primaryDc < 1 || primaryDc > 5) primaryDc = 2;
+        final long startGen = HOT_MAIN_POOL.currentGeneration();
+        int step = 0;
         for (int signedDc : secondaryPrewarmOrder(cellularNetwork)) {
-            boolean media = signedDc < 0;
-            int normDc = Math.abs(signedDc);
+            final boolean media = signedDc < 0;
+            final int normDc = Math.abs(signedDc);
             if (normDc == primaryDc && !media) continue;
-            int cap = hotPoolCapFor(normDc, media, cellularNetwork);
+            final int cap = hotPoolCapFor(normDc, media, cellularNetwork);
             if (cap <= 0) continue;
             if (cellularNetwork && currentHotPoolTotalCount() >= CELLULAR_HOT_POOL_MAX_TOTAL) break;
-            replenishHotPoolAsync(normDc, media, cellularNetwork ? 1 : cap);
+            final long delayMs = (++step) * SECONDARY_PREWARM_STEP_MS;
+            try {
+                SECONDARY_PREWARM_SCHEDULER.schedule(() -> {
+                    if (!prewarmEnabled || !isForegroundActiveForPrewarm()) return;
+                    if (startGen != HOT_MAIN_POOL.currentGeneration()) return;
+                    if (ColgramDpiBypass.wasExplicitlyStopped()
+                            || ColgramDpiBypass.isOverlayVpnActive()
+                            || ColgramDpiBypass.isStrictL3WhitelistDetected()) {
+                        return;
+                    }
+                    if (cellularNetwork && currentHotPoolTotalCount() >= CELLULAR_HOT_POOL_MAX_TOTAL) return;
+                    replenishHotPoolAsync(normDc, media, 1);
+                }, delayMs, TimeUnit.MILLISECONDS);
+            } catch (Throwable rejected) {
+                break;
+            }
         }
     }
 
@@ -2537,7 +2674,12 @@ public final class ColgramTelegramWsBridge {
     }
 
     private static void replenishHotPoolAsync(final int normDc, final boolean media, final int maxToSpawn) {
-        if (!prewarmEnabled || !isForegroundActiveForPrewarm() || normDc < 1 || normDc > 5) return;
+        replenishHotPoolAsync(normDc, media, maxToSpawn, false);
+    }
+
+    private static void replenishHotPoolAsync(final int normDc, final boolean media, final int maxToSpawn,
+                                              final boolean allowScreenOnWake) {
+        if (!prewarmEnabled || (!allowScreenOnWake && !isForegroundActiveForPrewarm()) || normDc < 1 || normDc > 5) return;
         if (ColgramDpiBypass.wasExplicitlyStopped()
                 || ColgramDpiBypass.isOverlayVpnActive()
                 || ColgramDpiBypass.isStrictL3WhitelistDetected()) {
@@ -2552,7 +2694,7 @@ public final class ColgramTelegramWsBridge {
         final PrewarmedWsPool targetPool = media ? HOT_MEDIA_POOL : HOT_MAIN_POOL;
         final ExecutorService targetExec = media ? PREWARM_MEDIA_POOL : PREWARM_MAIN_POOL;
         final boolean wantProtected = false;
-        final long now = System.currentTimeMillis();
+        final long now = poolNowMs();
         targetPool.evictExpired(now);
         final int capForBucket = hotPoolCapFor(normDc, media, cellularNetwork);
         int current = targetPool.size(bucket);
@@ -2594,14 +2736,15 @@ public final class ColgramTelegramWsBridge {
                         if (session != null) {
                             prewarmVerified = true;
                             workedOnNetwork = true;
+                            long createdNow = poolNowMs();
                             if (gen == targetPool.currentGeneration()
                                     && !ColgramDpiBypass.wasExplicitlyStopped()
                                     && targetPool.offer(
-                                            new PrewarmedEntry(session, System.currentTimeMillis(), gen, wantProtected, bucket),
-                                            System.currentTimeMillis())) {
+                                            new PrewarmedEntry(session, createdNow, gen, wantProtected, bucket),
+                                            createdNow)) {
                                 session = null;
                             }
-                            if (normDc == primaryMainDcId && !media) {
+                            if (normDc == primaryMainDcId && !media && !allowScreenOnWake) {
                                 scheduleSecondaryPrewarmStaggered();
                             }
                         }
@@ -3823,7 +3966,7 @@ public final class ColgramTelegramWsBridge {
             if (isSpoofSniFragMode(fragMode)) {
                 spoofSniCursor.incrementAndGet();
             }
-            Log.d(TAG, "WSS handshake failed on " + ip + " (host=" + realHost + ", tlsSni=" + tlsSni
+            logDebug("WSS handshake failed on " + ip + " (host=" + realHost + ", tlsSni=" + tlsSni
                     + ", fragMode=" + fragMode + "): " + t.getMessage());
             if (ssl != null) {
                 try {
@@ -3940,7 +4083,7 @@ public final class ColgramTelegramWsBridge {
         } catch (Throwable t) {
             spoofSniCursor.incrementAndGet();
             try {
-                Log.d(TAG, "WSS-over-L3-relay failed relay=" + label + " host=" + host + ": " + t.getMessage());
+                logDebug("WSS-over-L3-relay failed relay=" + label + " host=" + host + ": " + t.getMessage());
             } catch (Throwable ignored) {}
             if (ssl != null) {
                 try {
@@ -4350,7 +4493,7 @@ public final class ColgramTelegramWsBridge {
                 }
                 if (opcode == 0x8) {
                     try {
-                        Log.d(TAG, "WS close frame from " + session.edgeIp + " payloadLen=" + payloadLen);
+                        logDebug("WS close frame from " + session.edgeIp + " payloadLen=" + payloadLen);
                     } catch (Throwable ignored) {}
                     drainPayload(in, payloadLen);
                     session.sendClose();
@@ -5201,7 +5344,7 @@ public final class ColgramTelegramWsBridge {
             }
         }
         if (result == null) {
-            Log.d(TAG, "WS TCP connect race timed out (" + plan[0]
+            logDebug("WS TCP connect race timed out (" + plan[0]
                     + (plan.length > 1 ? ", " + plan[1] : "") + ")");
         }
         return result;

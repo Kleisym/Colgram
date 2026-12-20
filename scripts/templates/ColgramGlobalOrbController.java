@@ -70,6 +70,8 @@ public final class ColgramGlobalOrbController {
     private boolean lastKeyboardOpen = false;
     private boolean rememberedSnappedRight = false;
 
+    private int deferredLayoutRetries = 0;
+    private long cachedSpringStepMs = 16L;
     private final Runnable deferredRelayout = this::repositionNow;
 
     private final View.OnLayoutChangeListener hostLayoutListener =
@@ -345,9 +347,13 @@ public final class ColgramGlobalOrbController {
         int hostW = overlayHost.getWidth();
         int hostH = overlayHost.getHeight();
         if (hostW <= 0 || hostH <= 0) {
-            overlayHost.postDelayed(deferredRelayout, 60L);
+            if (deferredLayoutRetries < 5) {
+                deferredLayoutRetries++;
+                overlayHost.postDelayed(deferredRelayout, 60L);
+            }
             return;
         }
+        deferredLayoutRetries = 0;
 
         boolean kbVisible = isGlobalKeyboardVisible();
         lastKeyboardOpen = kbVisible;
@@ -495,11 +501,9 @@ public final class ColgramGlobalOrbController {
 
     private void startSpringFlight() {
         if (detached) return;
-        boolean lowPowerMotion = activity != null && (org.colgram.core.ColgramPowerGuard.isPowerSaveMode(activity)
-                || org.colgram.core.ColgramPowerGuard.isThermalThrottled(activity)
-                || org.colgram.core.ColgramPowerGuard.shouldThrottle(activity)
-                || org.colgram.core.ColgramOptimizer.shouldUseLowPowerUiMotion(activity));
-        if (hostPaused || lowPowerMotion || !(Build.VERSION.SDK_INT < 26 || ValueAnimator.areAnimatorsEnabled())) {
+        boolean richAllowed = activity == null || org.colgram.core.ColgramOptimizer.snapshotMotionState(activity);
+        boolean animatorsEnabled = Build.VERSION.SDK_INT < 26 || ValueAnimator.areAnimatorsEnabled();
+        if (hostPaused || !richAllowed || !animatorsEnabled) {
             curX = targetX;
             curY = targetY;
             velX = 0f;
@@ -517,6 +521,7 @@ public final class ColgramGlobalOrbController {
         if (springAnimator != null && springAnimator.isRunning()) {
             return;
         }
+        cachedSpringStepMs = org.colgram.core.ColgramOptimizer.cachedUiMotionFrameIntervalMs(activity);
         lastSpringStepMs = 0L;
         lastTickNs = System.nanoTime();
         springAnimator = ValueAnimator.ofFloat(0f, 1f);
@@ -529,7 +534,7 @@ public final class ColgramGlobalOrbController {
 
     private void stepSpringPhysics() {
         if (detached) return;
-        long stepMs = org.colgram.core.ColgramOptimizer.getUiMotionFrameIntervalMs(activity);
+        long stepMs = cachedSpringStepMs;
         long nowMs = android.os.SystemClock.uptimeMillis();
         if (stepMs > 16L && nowMs - lastSpringStepMs < stepMs) {
             return;

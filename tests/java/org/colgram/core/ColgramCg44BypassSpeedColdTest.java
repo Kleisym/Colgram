@@ -261,10 +261,10 @@ public final class ColgramCg44BypassSpeedColdTest {
                 "Active H2_PING_INTERVAL_MS must remain 15s");
         checkEq(25_000L, ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.H2_INTERACTIVE_THROTTLED_PING_INTERVAL_MS,
                 "Interactive throttled H2 PING must stay <= 25s");
-        checkEq(28_000L, ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.H2_IDLE_PING_INTERVAL_MS,
-                "Idle/background cellular H2_IDLE_PING_INTERVAL_MS must stay <= 28s for RU LTE CGNAT");
-        checkEq(45_000L, ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.H2_DEEP_DOZE_PING_INTERVAL_MS,
-                "Deep screen-off thermal/Doze H2 PING relaxes to 45s");
+        checkEq(45_000L, ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.H2_IDLE_PING_INTERVAL_MS,
+                "Screen-off H2_IDLE_PING_INTERVAL_MS must be 45s");
+        checkEq(120_000L, ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.H2_DEEP_DOZE_PING_INTERVAL_MS,
+                "Deep screen-off thermal/Doze H2 PING relaxes to 120s");
 
         // 1. 0-spin H2Carrier.txLoop waits indefinitely in Thread.State.WAITING (no 250ms spin!)
         PipedOutputStream rxFeedPipe = new PipedOutputStream();
@@ -314,8 +314,8 @@ public final class ColgramCg44BypassSpeedColdTest {
                             new ByteArrayOutputStream(), null, false);
             bridge.setCarrierForTest(carrier);
             check(!bridge.isFastTimerActiveForTest()
-                            && bridge.scheduledTimerDelayMsForTest() == 1_000L,
-                    "Idle open carrier with 0 tcpFlows must switch timer to 1000ms idle sweep");
+                            && bridge.scheduledTimerDelayMsForTest() >= 1_000L,
+                    "Idle open carrier with 0 tcpFlows must sleep one-shot >= 1000ms until next PING");
             Thread.sleep(150L);
             checkEq(0, bridge.timerTickCountForTest(),
                     "1000ms idle sweep must not spin during 150ms idle window");
@@ -336,22 +336,25 @@ public final class ColgramCg44BypassSpeedColdTest {
             bridge.close();
         }
 
-        // 3. Adaptive H2 PING (15s active -> <=25s interactive throttled -> <=28s background cellular -> 45s deep Doze)
+        // 3. Adaptive H2 PING (15s FG cool -> 25s FG throttled -> 45s screen-off -> 120s Doze/thermal)
         checkEq(15_000L,
-                ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.computeH2PingIntervalMs(false, false, true),
-                "Active flows must keep 15s H2 PING even when backgrounded/throttled");
+                ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.computeH2PingIntervalMs(false, true, false),
+                "Active foreground cool state keeps 15s H2 PING");
         checkEq(15_000L,
                 ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.computeH2PingIntervalMs(true, true, false),
                 "Screen-interactive cool state keeps 15s H2 PING");
-        checkEq(28_000L,
+        checkEq(45_000L,
+                ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.computeH2PingIntervalMs(false, false, false),
+                "Idle TCP flow screen-off relaxes H2 PING to 45s");
+        checkEq(45_000L,
                 ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.computeH2PingIntervalMs(true, false, false),
-                "Idle 0-flow screen-off keeps <=28s CGNAT-safe H2 PING");
+                "Idle 0-flow screen-off relaxes H2 PING to 45s");
         checkEq(25_000L,
                 ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.computeH2PingIntervalMs(true, true, true),
-                "Idle 0-flow screen-ON throttled keeps <=25s H2 PING (never 75s!)");
-        checkEq(45_000L,
-                ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.computeH2PingIntervalMs(true, false, true, true),
-                "Deep screen-off thermal/Doze relaxes H2 PING to 45s");
+                "Idle 0-flow screen-ON throttled keeps 25s H2 PING");
+        checkEq(120_000L,
+                ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.computeH2PingIntervalMs(false, false, true, true),
+                "Deep screen-off thermal/Doze relaxes H2 PING to 120s even with idle TCP flow");
 
         // 4. Main-DC IPv4 fallback edges route to TX_PRIO_MAIN_DC even if marked CDN dynamically
         String[] fallbackEdges = {
@@ -447,34 +450,40 @@ public final class ColgramCg44BypassSpeedColdTest {
         check(!ColgramTrafficSaver.isStrictDataSaverActive(),
                 "isStrictDataSaverActive is false in MODE_SMART");
         checkEq(1, ColgramTelegramWsBridge.hotMediaCellularCap(null),
-                "Cellular primary media cap must be 1 under MODE_SMART (CG46)");
+                "Cellular primary media cap must be 1 under MODE_SMART (CG47)");
         checkEq(1, ColgramTelegramWsBridge.hotPoolCapFor(2, true, true),
-                "Cellular Media-DC2 hot cap must be 1 under MODE_SMART (CG46)");
-        checkEq(1, ColgramTelegramWsBridge.hotPoolCapFor(4, true, true),
-                "Cellular Media-DC4 hot cap must be 1 under MODE_SMART (CG46)");
-        for (int dc : new int[]{1, 2, 3, 4, 5}) {
-            checkEq(1, ColgramTelegramWsBridge.hotPoolCapFor(dc, false, true),
-                    "Cellular Main-DC" + dc + " hot cap must be 1 under MODE_SMART (CG46 all 5 DCs)");
+                "Cellular Media-DC2 (active media DC) hot cap must be 1 under MODE_SMART (CG47)");
+        checkEq(0, ColgramTelegramWsBridge.hotPoolCapFor(4, true, true),
+                "Cellular non-active Media-DC4 hot cap must be 0 under MODE_SMART (CG47)");
+        checkEq(1, ColgramTelegramWsBridge.hotPoolCapFor(2, false, true),
+                "Cellular primary Main-DC2 hot cap must be 1 under MODE_SMART (CG47)");
+        for (int dc : new int[]{1, 3, 4, 5}) {
+            checkEq(0, ColgramTelegramWsBridge.hotPoolCapFor(dc, false, true),
+                    "Cellular non-primary Main-DC" + dc + " hot cap must be 0 under MODE_SMART (CG47)");
         }
 
         ColgramTelegramWsBridge.setCellularNetwork(true);
-        for (int dc : new int[]{1, 2, 3, 4, 5}) {
-            checkEq(1, ColgramTelegramWsBridge.effectivePrewarmCapFor(dc, false),
-                    "Cellular general prewarm keeps 1 slot for DC" + dc + " under MODE_SMART");
+        checkEq(1, ColgramTelegramWsBridge.effectivePrewarmCapFor(2, false),
+                "Cellular general prewarm keeps 1 slot for primary Main-DC2 under MODE_SMART");
+        for (int dc : new int[]{1, 3, 4, 5}) {
+            checkEq(0, ColgramTelegramWsBridge.effectivePrewarmCapFor(dc, false),
+                    "Cellular general prewarm caps non-primary Main-DC" + dc + " to 0 under MODE_SMART");
         }
         checkEq(1, ColgramTelegramWsBridge.effectivePrewarmCapFor(2, true),
-                "Cellular general prewarm keeps 1 slot for primary Media-DC2 under MODE_SMART");
-        checkEq(1, ColgramTelegramWsBridge.effectivePrewarmCapFor(4, true),
-                "Cellular general prewarm keeps 1 slot for primary Media-DC4 under MODE_SMART");
+                "Cellular general prewarm keeps 1 slot for active Media-DC2 under MODE_SMART");
+        checkEq(0, ColgramTelegramWsBridge.effectivePrewarmCapFor(4, true),
+                "Cellular general prewarm caps non-active Media-DC4 to 0 under MODE_SMART");
 
         // Strict Data Saver (MODE_ULTRA or ShieldConfig.setDataSaverModeEnabled(true)) disables all cellular/Wi-Fi prewarm
         ColgramTrafficSaver.setMode(null, ColgramTrafficSaver.MODE_ULTRA);
         check(ColgramTrafficSaver.isStrictDataSaverActive(),
                 "MODE_ULTRA activates strict data saver");
         checkEq(0, ColgramTelegramWsBridge.hotPoolCapFor(4, false, true),
-                "Strict MODE_ULTRA disables cellular Main-DC prewarm");
-        checkEq(0, ColgramTelegramWsBridge.hotPoolCapFor(2, false, false),
-                "Strict MODE_ULTRA disables Wi-Fi Main-DC prewarm");
+                "Strict MODE_ULTRA disables cellular non-primary Main-DC prewarm");
+        checkEq(1, ColgramTelegramWsBridge.hotPoolCapFor(2, false, false),
+                "Strict MODE_ULTRA keeps 1 foreground primary Main-DC slot to avoid blank channel shimmers");
+        checkEq(0, ColgramTelegramWsBridge.hotPoolCapFor(4, false, false),
+                "Strict MODE_ULTRA disables Wi-Fi non-primary Main-DC prewarm");
         checkEq(0, ColgramTelegramWsBridge.hotMediaCellularCap(null),
                 "Strict MODE_ULTRA drops cellular media cap to 0");
 

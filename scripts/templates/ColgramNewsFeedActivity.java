@@ -510,6 +510,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
     private boolean showChannelStripPref = false;
     private boolean hideMutedChannels = false;
     private boolean showArchivedChannels = false;
+    private static final long BOOKMARKS_CHIP_ID = Long.MIN_VALUE + 1L;
     private boolean showBookmarksOnly = false;
     private boolean addedFilterCustom = false;
     private boolean refreshingNetwork;
@@ -922,7 +923,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
     private BackupImageView registerNewsImageView(BackupImageView iv) {
         if (iv != null) {
             if (iv.getImageReceiver() != null) {
-                iv.getImageReceiver().setFileLoadingPriority(FileLoader.PRIORITY_LOW);
+                iv.getImageReceiver().setFileLoadingPriority(FileLoader.PRIORITY_NORMAL);
             }
             trackedMediaImageViews.add(iv);
         }
@@ -1350,9 +1351,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
                         final boolean stateChanged = blurDirty || !blurActiveLastFrame || stateHash != lastBlurStateHash;
                         if (stateChanged) {
                             final Context blurCtx = getContext();
-                            final long minIntervalMs = org.colgram.core.ColgramOptimizer.shouldUseLowPowerUiMotion(blurCtx)
-                                    ? Math.max(33L, org.colgram.core.ColgramOptimizer.getUiMotionFrameIntervalMs(blurCtx))
-                                    : Math.max(16L, org.colgram.core.ColgramOptimizer.getUiMotionFrameIntervalMs(blurCtx));
+                            final long minIntervalMs = Math.max(16L, org.colgram.core.ColgramOptimizer.cachedUiMotionFrameIntervalMs(blurCtx));
                             final long nowMs = SystemClock.uptimeMillis();
                             final long elapsedMs = nowMs - lastBlurDrawMs;
                             if (!blurActiveLastFrame || elapsedMs >= minIntervalMs) {
@@ -1868,13 +1867,44 @@ public class ColgramNewsFeedActivity extends BaseFragment
         channelStripAdapter.setHasStableIds(true);
         channelStripView.setAdapter(channelStripAdapter);
         channelStripView.setOnItemClickListener((view, position) -> {
-            if (position < 0 || position > channels.size()) {
+            if (position < 0 || position > channels.size() + 1) {
                 return;
             }
-            long clickedDialogId = position == 0 ? 0L : channels.get(position - 1).dialogId;
-            long nextSelected = (clickedDialogId != 0L && clickedDialogId == selectedChannelDialogId)
+            if (position == 1) {
+                showBookmarksOnly = !showBookmarksOnly;
+                if (showBookmarksOnly) {
+                    selectedChannelDialogId = 0L;
+                }
+                ColgramMenuChrome.Motion.animatePillStateChange(view, showBookmarksOnly);
+                rebuildChannelChips();
+                applyChannelFilterAndNotify();
+                updateSubtitle();
+                if (listView != null) {
+                    listView.scrollToPosition(0);
+                }
+                return;
+            }
+            if (position == 0) {
+                boolean wasFiltered = showBookmarksOnly || selectedChannelDialogId != 0L;
+                showBookmarksOnly = false;
+                selectedChannelDialogId = 0L;
+                if (wasFiltered) {
+                    ColgramMenuChrome.Motion.animatePillStateChange(view, true);
+                    rebuildChannelChips();
+                    applyChannelFilterAndNotify();
+                    updateSubtitle();
+                    if (listView != null) {
+                        listView.scrollToPosition(0);
+                    }
+                }
+                return;
+            }
+            long clickedDialogId = channels.get(position - 2).dialogId;
+            boolean clearedBookmarks = showBookmarksOnly;
+            showBookmarksOnly = false;
+            long nextSelected = (!clearedBookmarks && clickedDialogId == selectedChannelDialogId)
                     ? 0L : clickedDialogId;
-            if (nextSelected != selectedChannelDialogId) {
+            if (clearedBookmarks || nextSelected != selectedChannelDialogId) {
                 int oldPos = findChannelChipPosition(selectedChannelDialogId);
                 selectedChannelDialogId = nextSelected;
                 int newPos = findChannelChipPosition(selectedChannelDialogId);
@@ -1951,6 +1981,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
         ColgramNewsConfig.setDefaultTab(resolveSafeContext(), normalized);
         applySegmentedStyle(resolveNewsColors(), changed);
         if (changed) {
+            rebuildChannelChips();
             applyChannelFilterAndNotify();
             updateSubtitle();
             if (listView != null) {
@@ -2873,6 +2904,11 @@ public class ColgramNewsFeedActivity extends BaseFragment
         if (showBookmarksOnly) {
             applyChannelFilterAndNotify();
         }
+        if (channelStripAdapter != null && channelStripAdapter.getItemCount() > 1) {
+            channelStripAdapter.notifyItemChanged(1);
+        } else {
+            rebuildChannelChips();
+        }
         boolean ru = isRuLocale();
         ColgramUiKit.showNotice(this, saved ? R.drawable.msg_fave : R.drawable.msg_unfave,
                 saved ? (ru ? "Сохранено в закладки" : "Saved to bookmarks")
@@ -2946,9 +2982,12 @@ public class ColgramNewsFeedActivity extends BaseFragment
         if (dialogId == 0L) {
             return 0;
         }
+        if (dialogId == BOOKMARKS_CHIP_ID) {
+            return 1;
+        }
         for (int i = 0; i < channels.size(); i++) {
             if (channels.get(i).dialogId == dialogId) {
-                return i + 1;
+                return i + 2;
             }
         }
         return -1;
@@ -2967,6 +3006,10 @@ public class ColgramNewsFeedActivity extends BaseFragment
         loadingRecommendations = false;
         forYouPremiumSearchRunning = false;
         combinedFeedInFlight.set(0);
+        if (searchDebounceRunnable != null) {
+            uiHandler.removeCallbacks(searchDebounceRunnable);
+            searchDebounceRunnable = null;
+        }
         super.onPause();
     }
 
@@ -3008,10 +3051,18 @@ public class ColgramNewsFeedActivity extends BaseFragment
             loadFromCacheAndMaybeRefresh(true);
         } else if (needMediaRebind) {
             if (channelStripAdapter != null) {
-                channelStripAdapter.notifyDataSetChanged();
+                channelStripAdapter.notifyItemRangeChanged(0, channelStripAdapter.getItemCount());
             }
-            if (adapter != null) {
-                adapter.notifyDataSetChanged();
+            if (adapter != null && listView != null) {
+                for (int i = 0; i < listView.getChildCount(); i++) {
+                    View ch = listView.getChildAt(i);
+                    if (ch instanceof FeedPostCard || ch instanceof CompactPostRow) {
+                        int pos = listView.getChildAdapterPosition(ch);
+                        if (pos >= 0 && pos < adapter.getItemCount()) {
+                            adapter.notifyItemChanged(pos);
+                        }
+                    }
+                }
             }
         }
         if (autoTranslateEnabled && !(allPosts.isEmpty() || ((dirtyOnResume || epochChanged || stale) && debounced))) {
@@ -3732,6 +3783,12 @@ public class ColgramNewsFeedActivity extends BaseFragment
         if (isSharedFloodWaitActive()) {
             return;
         }
+        Context recCtx = resolveSafeContext();
+        if (!newsVisible && recCtx != null
+                && org.colgram.core.ColgramTrafficSaver.getMode(recCtx) == org.colgram.core.ColgramTrafficSaver.MODE_ULTRA
+                && ApplicationLoader.getAutodownloadNetworkType() != org.telegram.messenger.StatsController.TYPE_WIFI) {
+            return;
+        }
         int connState = ConnectionsManager.getInstance(currentAccount).getConnectionState();
         if (!ColgramNewsConfig.isConnectionReadyForSync(connState)) {
             return;
@@ -3793,6 +3850,12 @@ public class ColgramNewsFeedActivity extends BaseFragment
         }
         long now = SystemClock.elapsedRealtime();
         if (isSharedFloodWaitActive()) {
+            return;
+        }
+        Context recCtx = resolveSafeContext();
+        if (!manual && !newsVisible && recCtx != null
+                && org.colgram.core.ColgramTrafficSaver.getMode(recCtx) == org.colgram.core.ColgramTrafficSaver.MODE_ULTRA
+                && ApplicationLoader.getAutodownloadNetworkType() != org.telegram.messenger.StatsController.TYPE_WIFI) {
             return;
         }
         if (!manual && lastRecRefreshMs > 0L && (now - lastRecRefreshMs) < MIN_REC_REFRESH_MS
@@ -4281,6 +4344,12 @@ public class ColgramNewsFeedActivity extends BaseFragment
             return;
         }
         if (isSharedFloodWaitActive()) {
+            return;
+        }
+        Context recCtx = resolveSafeContext();
+        if (!immediate && !newsVisible && recCtx != null
+                && org.colgram.core.ColgramTrafficSaver.getMode(recCtx) == org.colgram.core.ColgramTrafficSaver.MODE_ULTRA
+                && ApplicationLoader.getAutodownloadNetworkType() != org.telegram.messenger.StatsController.TYPE_WIFI) {
             return;
         }
         int connState = ConnectionsManager.getInstance(currentAccount).getConnectionState();
@@ -5984,7 +6053,8 @@ public class ColgramNewsFeedActivity extends BaseFragment
 
     private void rebuildChannelChips() {
         if (channelStripWrapper != null) {
-            boolean show = !channels.isEmpty() && (showChannelStripPref || selectedChannelDialogId != 0L);
+            boolean show = (!channels.isEmpty() || !bookmarkedKeys.isEmpty())
+                    && (showChannelStripPref || selectedChannelDialogId != 0L || showBookmarksOnly);
             channelStripWrapper.setVisibility(show ? View.VISIBLE : View.GONE);
         }
         applyLayoutInsets();
@@ -6301,6 +6371,47 @@ public class ColgramNewsFeedActivity extends BaseFragment
                         ru ? "Скрытые каналы возвращены в ленту" : "Hidden channels restored", false);
             });
             content.addView(restoreHiddenBtn, LayoutHelper.createLinear(
+                    LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 10));
+
+            final TextView clearBookmarksBtn = makeSheetPill(act, nc, "", false);
+            final Runnable[] syncClearBookmarksRef = new Runnable[1];
+            syncClearBookmarksRef[0] = () -> {
+                if (bookmarkedKeys.isEmpty()) {
+                    clearBookmarksBtn.setVisibility(View.GONE);
+                } else {
+                    clearBookmarksBtn.setText(ru
+                            ? ("Очистить закладки (" + bookmarkedKeys.size() + ")")
+                            : ("Clear bookmarks (" + bookmarkedKeys.size() + ")"));
+                    clearBookmarksBtn.setVisibility(View.VISIBLE);
+                }
+            };
+            syncClearBookmarksRef[0].run();
+            clearBookmarksBtn.setOnClickListener(v -> {
+                if (bookmarkedKeys.isEmpty()) return;
+                int count = bookmarkedKeys.size();
+                ColgramUiKit.showConfirmSheet(
+                        act, resourceProvider, R.drawable.msg_delete,
+                        ru ? "Очистить закладки?" : "Clear bookmarks?",
+                        ru
+                                ? ("Будет удалено сохранённых закладок: " + count + ". Скрытые каналы останутся без изменений.")
+                                : ("Remove " + count + " saved bookmarks? Hidden channels will not be changed."),
+                        ru ? "Очистить" : "Clear", true, () -> {
+                            bookmarkedKeys.clear();
+                            ColgramNewsConfig.clearBookmarks(resolveSafeContext());
+                            if (showBookmarksOnly) {
+                                showBookmarksOnly = false;
+                            }
+                            rebuildChannelChips();
+                            applyChannelFilterAndNotify();
+                            updateSubtitle();
+                            syncClearBookmarksRef[0].run();
+                            rebuildFolderPillsRef[0].run();
+                            ColgramUiKit.showNotice(this, R.drawable.msg_clear,
+                                    ru ? "Закладки ленты очищены" : "Bookmarks cleared", false);
+                        },
+                        LocaleController.getString(R.string.Cancel), null);
+            });
+            content.addView(clearBookmarksBtn, LayoutHelper.createLinear(
                     LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 10));
         }
 
@@ -6888,7 +6999,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
     private static void bindChannelAvatar(BackupImageView avatarView, AvatarDrawable avatarDrawable,
                                           @Nullable TLRPC.Chat chat, long chatId, String channelTitle) {
         if (avatarView.getImageReceiver() != null) {
-            avatarView.getImageReceiver().setFileLoadingPriority(FileLoader.PRIORITY_LOW);
+            avatarView.getImageReceiver().setFileLoadingPriority(FileLoader.PRIORITY_NORMAL);
         }
         if (chat != null) {
             avatarDrawable.setInfo(chat);
@@ -6928,7 +7039,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
             return;
         }
         if (iv.getImageReceiver() != null) {
-            iv.getImageReceiver().setFileLoadingPriority(FileLoader.PRIORITY_LOW);
+            iv.getImageReceiver().setFileLoadingPriority(FileLoader.PRIORITY_NORMAL);
         }
         /* Strictly reuse off-UI pre-decoded BitmapDrawable — ZERO UI-thread bitmap decode during scroll! */
         Drawable thumb = item.cachedStrippedThumb != null ? item.cachedStrippedThumb : fallbackBg;
@@ -6942,7 +7053,11 @@ public class ColgramNewsFeedActivity extends BaseFragment
         } else if (item.document != null && chosenDocThumb != null) {
             ImageLocation loc = ImageLocation.getForDocument(chosenDocThumb, item.document);
             iv.setImage(loc, filter, thumb, owner);
-        } else if (item.document != null && org.colgram.core.ColgramTrafficSaver.getMode(iv.getContext()) == org.colgram.core.ColgramTrafficSaver.MODE_OFF) {
+        } else if (item.document != null && (org.colgram.core.ColgramTrafficSaver.getMode(iv.getContext()) == org.colgram.core.ColgramTrafficSaver.MODE_OFF
+                || (org.colgram.core.ColgramTrafficSaver.getMode(iv.getContext()) == org.colgram.core.ColgramTrafficSaver.MODE_SMART
+                        && item.document.mime_type != null
+                        && item.document.mime_type.startsWith("image/")
+                        && (item.document.size <= 0L || item.document.size <= 2L * 1024L * 1024L)))) {
             ImageLocation loc = ImageLocation.getForDocument(item.document);
             iv.setImage(loc, filter, thumb, owner);
         } else {
@@ -7094,7 +7209,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
 
         @Override
         public int getItemCount() {
-            return channels.isEmpty() ? 0 : (1 + channels.size());
+            return (channels.isEmpty() && bookmarkedKeys.isEmpty()) ? 0 : (2 + channels.size());
         }
 
         @Override
@@ -7102,7 +7217,10 @@ public class ColgramNewsFeedActivity extends BaseFragment
             if (position == 0) {
                 return 0L;
             }
-            int idx = position - 1;
+            if (position == 1) {
+                return BOOKMARKS_CHIP_ID;
+            }
+            int idx = position - 2;
             return (idx >= 0 && idx < channels.size()) ? channels.get(idx).dialogId : position;
         }
 
@@ -7127,12 +7245,20 @@ public class ColgramNewsFeedActivity extends BaseFragment
             ChannelChipView chip = (ChannelChipView) holder.itemView;
             NewsColors nc = resolveNewsColors();
             if (position == 0) {
-                chip.bindAll(isRuLocale() ? "Все" : "All", selectedChannelDialogId == 0L, nc);
+                chip.bindAll(isRuLocale() ? "Все" : "All", !showBookmarksOnly && selectedChannelDialogId == 0L, nc);
                 return;
             }
-            ChannelInfo ch = channels.get(position - 1);
+            if (position == 1) {
+                String label = isRuLocale() ? "Закладки" : "Saved";
+                if (!bookmarkedKeys.isEmpty()) {
+                    label = label + " (" + bookmarkedKeys.size() + ")";
+                }
+                chip.bindBookmarks(label, showBookmarksOnly, nc);
+                return;
+            }
+            ChannelInfo ch = channels.get(position - 2);
             TLRPC.Chat chat = resolveChatForDisplay(ch.chatId);
-            chip.bindChannel(ch, chat, selectedChannelDialogId == ch.dialogId, nc);
+            chip.bindChannel(ch, chat, !showBookmarksOnly && selectedChannelDialogId == ch.dialogId, nc);
         }
     }
 
@@ -7175,7 +7301,17 @@ public class ColgramNewsFeedActivity extends BaseFragment
         void bindAll(String label, boolean active, NewsColors nc) {
             avatarView.setVisibility(View.GONE);
             allIconView.setVisibility(View.VISIBLE);
+            allIconView.setImageResource(R.drawable.msg_channel);
             styleChip(0L, label, active, nc);
+            int iconInk = active ? nc.onAccentBlue : nc.accentBlue;
+            allIconView.setColorFilter(new PorterDuffColorFilter(iconInk, PorterDuff.Mode.SRC_IN));
+        }
+
+        void bindBookmarks(String label, boolean active, NewsColors nc) {
+            avatarView.setVisibility(View.GONE);
+            allIconView.setVisibility(View.VISIBLE);
+            allIconView.setImageResource(R.drawable.msg_fave);
+            styleChip(BOOKMARKS_CHIP_ID, label, active, nc);
             int iconInk = active ? nc.onAccentBlue : nc.accentBlue;
             allIconView.setColorFilter(new PorterDuffColorFilter(iconInk, PorterDuff.Mode.SRC_IN));
         }
@@ -7633,6 +7769,34 @@ public class ColgramNewsFeedActivity extends BaseFragment
         private final View bottomDivider;
 
         private FeedPost boundPost;
+        private int cachedFilterAccent;
+        private int cachedFilterMeta;
+        private PorterDuffColorFilter filterAccent;
+        private PorterDuffColorFilter filterMeta;
+        private long cachedBodyPostId;
+        private boolean cachedBodyShowingTr;
+        private String cachedBodyQuery = "";
+        private CharSequence cachedBodyText = "";
+        private boolean cachedBodyNeedsExpand;
+        private String cachedTitleRaw;
+        private int cachedTitleColor;
+        private CharSequence cachedTitleText = "";
+
+        private PorterDuffColorFilter getFilterAccent(int color) {
+            if (filterAccent == null || cachedFilterAccent != color) {
+                cachedFilterAccent = color;
+                filterAccent = new PorterDuffColorFilter(color, PorterDuff.Mode.SRC_IN);
+            }
+            return filterAccent;
+        }
+
+        private PorterDuffColorFilter getFilterMeta(int color) {
+            if (filterMeta == null || cachedFilterMeta != color) {
+                cachedFilterMeta = color;
+                filterMeta = new PorterDuffColorFilter(color, PorterDuff.Mode.SRC_IN);
+            }
+            return filterMeta;
+        }
 
         CompactPostRow(Context context) {
             super(context);
@@ -8015,6 +8179,34 @@ public class ColgramNewsFeedActivity extends BaseFragment
         private final TextView viewsTv;
 
         private FeedPost boundPost;
+        private int cachedFilterAccent;
+        private int cachedFilterMeta;
+        private PorterDuffColorFilter filterAccent;
+        private PorterDuffColorFilter filterMeta;
+        private long cachedBodyPostId;
+        private boolean cachedBodyShowingTr;
+        private String cachedBodyQuery = "";
+        private CharSequence cachedBodyText = "";
+        private boolean cachedBodyNeedsExpand;
+        private String cachedTitleRaw;
+        private int cachedTitleColor;
+        private CharSequence cachedTitleText = "";
+
+        private PorterDuffColorFilter getFilterAccent(int color) {
+            if (filterAccent == null || cachedFilterAccent != color) {
+                cachedFilterAccent = color;
+                filterAccent = new PorterDuffColorFilter(color, PorterDuff.Mode.SRC_IN);
+            }
+            return filterAccent;
+        }
+
+        private PorterDuffColorFilter getFilterMeta(int color) {
+            if (filterMeta == null || cachedFilterMeta != color) {
+                cachedFilterMeta = color;
+                filterMeta = new PorterDuffColorFilter(color, PorterDuff.Mode.SRC_IN);
+            }
+            return filterMeta;
+        }
 
         FeedPostCard(Context context) {
             super(context);
@@ -8357,8 +8549,13 @@ public class ColgramNewsFeedActivity extends BaseFragment
             bindChannelAvatar(avatarView, avatarDrawable, chat, post.chatId, post.channelTitle);
 
             channelTitleTv.setEmojiColor(nc.titleText);
-            channelTitleTv.setText(Emoji.replaceEmoji(
-                    post.channelTitle, channelTitleTv.getPaint().getFontMetricsInt(), false));
+            if (!TextUtils.equals(cachedTitleRaw, post.channelTitle) || cachedTitleColor != nc.titleText) {
+                cachedTitleRaw = post.channelTitle;
+                cachedTitleColor = nc.titleText;
+                cachedTitleText = Emoji.replaceEmoji(
+                        post.channelTitle, channelTitleTv.getPaint().getFontMetricsInt(), false);
+            }
+            channelTitleTv.setText(cachedTitleText);
             channelTitleTv.setTextColor(nc.titleText);
 
             String dateStr = ColgramNewsConfig.formatCompactRelativeDate(
@@ -8375,7 +8572,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
             } else {
                 subscribeCardPillTv.setVisibility(View.GONE);
             }
-            openChannelIcon.setColorFilter(new PorterDuffColorFilter(nc.metaText, PorterDuff.Mode.SRC_IN));
+            openChannelIcon.setColorFilter(getFilterMeta(nc.metaText));
 
             /* Aspect-ratio-aware media preview (160..320dp) + dp(400) sharp expanded thumb */
             int mediaCount = post.mediaItems.size();
@@ -8432,7 +8629,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
                 attachmentBg.setColor(softAccent);
                 attachmentStripe.setBackgroundColor(accentColor);
                 attachmentIcon.setImageResource(post.attachment.iconRes);
-                attachmentIcon.setColorFilter(new PorterDuffColorFilter(accentColor, PorterDuff.Mode.SRC_IN));
+                attachmentIcon.setColorFilter(getFilterAccent(accentColor));
                 attachmentTitleTv.setText(post.attachment.title);
                 attachmentTitleTv.setTextColor(nc.titleText);
                 if (!TextUtils.isEmpty(post.attachment.subtitle)) {
@@ -8458,19 +8655,41 @@ public class ColgramNewsFeedActivity extends BaseFragment
                 translatedChipTv.setVisibility(View.GONE);
             }
 
+            String curQ = searchQuery == null ? "" : searchQuery;
+            boolean bodyCacheHit = cachedBodyPostId == post.stableId
+                    && cachedBodyShowingTr == showingTr
+                    && curQ.equals(cachedBodyQuery);
             CharSequence displayBody;
-            if (trPayload != null && !TextUtils.isEmpty(trPayload.plainText)) {
-                displayBody = buildFormattedText(trPayload.plainText, trPayload.entities, bodyTv.getPaint().getFontMetricsInt());
-            } else if (!TextUtils.isEmpty(post.plainText)) {
-                displayBody = buildFormattedText(post.plainText, post.entities, bodyTv.getPaint().getFontMetricsInt());
+            boolean needsExpand;
+            if (bodyCacheHit) {
+                displayBody = cachedBodyText;
+                needsExpand = cachedBodyNeedsExpand;
             } else {
-                displayBody = "";
+                if (trPayload != null && !TextUtils.isEmpty(trPayload.plainText)) {
+                    displayBody = buildFormattedText(trPayload.plainText, trPayload.entities, bodyTv.getPaint().getFontMetricsInt());
+                } else if (!TextUtils.isEmpty(post.plainText)) {
+                    displayBody = buildFormattedText(post.plainText, post.entities, bodyTv.getPaint().getFontMetricsInt());
+                } else {
+                    displayBody = "";
+                }
+                if (!TextUtils.isEmpty(displayBody) && !curQ.isEmpty()) {
+                    int hlColor = (accentColor & 0x00FFFFFF) | (nc.dark ? 0x44000000 : 0x33000000);
+                    displayBody = applySearchHighlight(displayBody, curQ, hlColor);
+                }
+                if (!TextUtils.isEmpty(displayBody)) {
+                    String rawStr = displayBody.toString();
+                    needsExpand = rawStr.length() > EXPAND_TEXT_THRESHOLD
+                            || countNewlines(rawStr) >= 5;
+                } else {
+                    needsExpand = false;
+                }
+                cachedBodyPostId = post.stableId;
+                cachedBodyShowingTr = showingTr;
+                cachedBodyQuery = curQ;
+                cachedBodyText = displayBody;
+                cachedBodyNeedsExpand = needsExpand;
             }
             if (!TextUtils.isEmpty(displayBody)) {
-                if (!TextUtils.isEmpty(searchQuery)) {
-                    int hlColor = (accentColor & 0x00FFFFFF) | (nc.dark ? 0x44000000 : 0x33000000);
-                    displayBody = applySearchHighlight(displayBody, searchQuery, hlColor);
-                }
                 bodyTv.setVisibility(View.VISIBLE);
                 bodyTv.setTextColor(nc.titleText);
                 bodyTv.setLinkTextColor(accentColor);
@@ -8478,9 +8697,6 @@ public class ColgramNewsFeedActivity extends BaseFragment
                 bodyTv.setMaxLines(expanded ? 60 : 6);
                 bodyTv.setText(displayBody);
 
-                String rawStr = displayBody.toString();
-                boolean needsExpand = rawStr.length() > EXPAND_TEXT_THRESHOLD
-                        || countNewlines(rawStr) >= 5;
                 if (needsExpand) {
                     expandTv.setVisibility(View.VISIBLE);
                     expandTv.setTextColor(accentColor);
@@ -8529,7 +8745,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
 
             /* Footer Action Bar */
             footerDivider.setBackgroundColor(nc.divider);
-            commentsIcon.setColorFilter(new PorterDuffColorFilter(accentColor, PorterDuff.Mode.SRC_IN));
+            commentsIcon.setColorFilter(getFilterAccent(accentColor));
             commentsTv.setTextColor(accentColor);
             if (post.hasComments) {
                 commentsIcon.setImageResource(R.drawable.msg_discuss);
@@ -8540,19 +8756,17 @@ public class ColgramNewsFeedActivity extends BaseFragment
                 commentsIcon.setImageResource(R.drawable.msg_openin);
                 commentsTv.setText(ru ? "Открыть пост" : "Open post");
             }
-            shareBtn.setColorFilter(new PorterDuffColorFilter(nc.metaText, PorterDuff.Mode.SRC_IN));
+            shareBtn.setColorFilter(getFilterMeta(nc.metaText));
             translateBtn.setVisibility(TextUtils.isEmpty(post.plainText) ? View.GONE : View.VISIBLE);
-            translateBtn.setColorFilter(new PorterDuffColorFilter(
-                    showingTr ? accentColor : nc.metaText, PorterDuff.Mode.SRC_IN));
+            translateBtn.setColorFilter(showingTr ? getFilterAccent(accentColor) : getFilterMeta(nc.metaText));
             boolean isSaved = bookmarkedKeys.contains(ColgramNewsConfig.makePostBookmarkKey(post.dialogId, post.msgId));
-            bookmarkBtn.setColorFilter(new PorterDuffColorFilter(
-                    isSaved ? accentColor : nc.metaText, PorterDuff.Mode.SRC_IN));
+            bookmarkBtn.setColorFilter(isSaved ? getFilterAccent(accentColor) : getFilterMeta(nc.metaText));
 
             String viewsStr = formatViews(post.views);
             if (!viewsStr.isEmpty()) {
                 viewsIcon.setVisibility(View.VISIBLE);
                 viewsTv.setVisibility(View.VISIBLE);
-                viewsIcon.setColorFilter(new PorterDuffColorFilter(nc.metaText, PorterDuff.Mode.SRC_IN));
+                viewsIcon.setColorFilter(getFilterMeta(nc.metaText));
                 viewsTv.setText(viewsStr);
                 viewsTv.setTextColor(nc.metaText);
             } else {

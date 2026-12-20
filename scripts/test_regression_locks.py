@@ -74,7 +74,7 @@ class Ci194HardPreservationLocksTest(unittest.TestCase):
 
     def test_04_dpi_bypass_daemon_explicit_stop_and_transport_vpn(self):
         dpi = _read(CORE / "ColgramDpiBypass.java")
-        for token in ("setDaemon(true)", "stoppedExplicitly", "MAX_WORKER_POOL_THREADS = 48", "MAX_ACTIVE_SESSIONS = 160", "NetworkCapabilities.TRANSPORT_VPN"):
+        for token in ("setDaemon(true)", "stoppedExplicitly", "MAX_WORKER_POOL_THREADS = 24", "MAX_ACTIVE_SESSIONS = 160", "NetworkCapabilities.TRANSPORT_VPN"):
             self.assertIn(token, dpi)
         hh = _read(CORE / "ColgramHookHandler.java")
         auto_restart = _extract_method(hh, "public static boolean canAutoRestartDpiBypass()")
@@ -1243,7 +1243,7 @@ class Cg19FixLocksTest(unittest.TestCase):
             "txBytesSinceReply",
             "flushSystemDpiDnsCache(",
             "ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 25_000;",
-            "ECO_KEEPALIVE_USER_TIMEOUT_MS = 28_000;",
+            "ECO_KEEPALIVE_USER_TIMEOUT_MS = 40_000;",
         ):
             self.assertIn(sym, dpi, sym)
 
@@ -1663,12 +1663,12 @@ class Cg24FixLocksTest(unittest.TestCase):
             "public static void setKeepDeletedForMutedDm(long dialogId, boolean keep)",
             "public static boolean isColemailerCommandsEnabled()",
             "public static boolean isDefenderBackgroundHealEnabled()",
-            "isGhostOnlineEnabled() || isGhostReadEnabled()",
+            "return isGhostOnlineEnabled()",
         ):
             self.assertIn(sym, cfg, sym)
 
         hh = _read(CORE / "ColgramHookHandler.java")
-        self.assertEqual(3, hh.count("THREAD_PRIORITY_BACKGROUND"))
+        self.assertEqual(4, hh.count("THREAD_PRIORITY_BACKGROUND"))
         self.assertIn("shouldPreserveDeletedForDialog(long dialogId, boolean isDialogMuted)", hh)
         self.assertIn("shouldStayAlwaysOnline()", hh)
         self.assertIn('"/scan".equalsIgnoreCase(cmdToken)', hh)
@@ -1828,7 +1828,7 @@ class Cg24FixLocksTest(unittest.TestCase):
         self.assertIn("KEY_MAX_ANON_PREV_CONFIRM_LINKS", cfg)
 
         db = _read(CORE / "ColgramDatabase.java")
-        self.assertIn("DATABASE_VERSION = 9;", db)
+        self.assertIn("DATABASE_VERSION = 10;", db)
         self.assertIn('COL_MEDIA_TL = "media_tl";', db)
         self.assertIn("updateMediaRevisionLocalPath(", db)
 
@@ -2015,7 +2015,7 @@ class Cg25FixLocksTest(unittest.TestCase):
 
         csa = _read(TEMPLATES / "ColgramSettingsActivity.java")
         self.assertIn("buildVisibleNetworkState()", csa)
-        self.assertIn("400L", csa)
+        self.assertIn("NETWORK_STATE_POLL_INTERVAL_MS = 5000L;", csa)
 
         drp = _read(CORE / "ColgramDeletedReplyPolicy.java")
         self.assertIn("public static String stripLeadingQuotePrefix(String text, int leadingBlockquoteEnd)", drp)
@@ -2183,7 +2183,7 @@ class Cg26FixLocksTest(unittest.TestCase):
         for sym in (
             "keepaliveParamsForMode(",
             "ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 25_000;",
-            "ECO_KEEPALIVE_USER_TIMEOUT_MS = 28_000;",
+            "ECO_KEEPALIVE_USER_TIMEOUT_MS = 40_000;",
             "DOZE_KEEPALIVE_USER_TIMEOUT_MS = 45_000;",
             "WIFI_KEEPALIVE_USER_TIMEOUT_MS = 30_000;",
         ):
@@ -2501,7 +2501,7 @@ class Cg28FixLocksTest(unittest.TestCase):
 
     def test_cg28_track2_db_v9_ghost_protocol_and_antidelete_locks(self):
         db = _read(CORE / "ColgramDatabase.java")
-        for sym in ("DATABASE_VERSION = 9;", "accountDialogKey(", "accountMsgKey("):
+        for sym in ("DATABASE_VERSION = 10;", "accountDialogKey(", "accountMsgKey("):
             self.assertIn(sym, db, sym)
 
         hh = _read(CORE / "ColgramHookHandler.java")
@@ -2678,7 +2678,8 @@ class Cg28FixLocksTest(unittest.TestCase):
         if (TG_SRC / "TMessagesProj").is_dir():
             dc = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/messenger/DownloadController.java")
             self.assertIn("public static boolean isColgramBackgroundMeteredDietActive()", dc)
-            self.assertIn("if (objects.isEmpty() || isColgramBackgroundMeteredDietActive())", dc)
+            self.assertIn("// colgram-cg47-antidelete-bg-dl-seal", dc)
+            self.assertIn("boolean colgramBgDiet = isColgramBackgroundMeteredDietActive();", dc)
             self.assertIn("public boolean isColgramStoryTrafficBlocked() {\n        if (isColgramBackgroundMeteredDietActive())", dc)
 
             flpq = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/messenger/FileLoaderPriorityQueue.java")
@@ -2869,14 +2870,14 @@ class Cg30FixLocksTest(unittest.TestCase):
         for sym in (
             "isSessionEffectivelyStalled(",
             "MAIN_DC_STALLED_REAP_QUIET_RX_MS = 20_000L;",
-            "MAX_WORKER_POOL_THREADS = 48;",
+            "MAX_WORKER_POOL_THREADS = 24;",
             "MAX_HANDSHAKE_POOL_THREADS = 24;",
             "MAX_DIAL_RACE_THREADS = 32;",
             "MAX_SYSTEM_WIDE_WORKER_THREADS = 128;",
             "CATALOG_BYPASS_PASSIVE_CAP = 6;",
             "CATALOG_BYPASS_MANUAL_CAP = 12;",
             "ACTIVE_KEEPALIVE_IDLE_SEC = 24;",
-            "ECO_KEEPALIVE_IDLE_SEC = 27;",
+            "ECO_KEEPALIVE_IDLE_SEC = 90;",
             "DOZE_KEEPALIVE_IDLE_SEC = 120;",
             "resolveHandoffHeaderDc(",
             "selectRawMtprotoReplayLanes(",

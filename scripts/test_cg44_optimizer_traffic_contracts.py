@@ -117,9 +117,9 @@ class Cg44OptimizerTrafficContractsTest(unittest.TestCase):
 
         auto_dl = _extract_method(
             ts,
-            "public static boolean shouldBlockAutoDownload(int mediaType, long sizeBytes,\n"
-            "                                                  boolean isWifi, boolean isForeground,\n"
-            "                                                  boolean isPmOrSmallChat,",
+            "private static boolean evalAutoDownload(int mediaType, long sizeBytes,\n"
+            "                                            boolean isWifi, boolean isForeground,\n"
+            "                                            boolean isPmOrSmallChat,",
         )
         self.assertIn("SMART_MAX_GIF_BYTES", auto_dl)
         self.assertIn("SMART_MAX_GIF_MOBILE_BYTES", auto_dl)

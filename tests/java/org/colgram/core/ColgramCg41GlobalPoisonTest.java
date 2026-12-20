@@ -243,16 +243,16 @@ public final class ColgramCg41GlobalPoisonTest {
         check(ColgramDpiBypass.handshakeSlotsCapForTest() == ColgramDpiBypass.maxHandshakePoolThreadsForTest(),
                 "HANDSHAKE_SLOTS must equal MAX_HANDSHAKE_POOL_THREADS so accepted sockets aren't RST-stormed");
 
-        // P1-2: Bounded LinkedBlockingQueue + generous thread caps on WsBridge pools
-        check(ColgramTelegramWsBridge.racePoolMaxThreadsForTest() == 48
+        // CG47: Right-sized bounded thread caps on WsBridge pools
+        check(ColgramTelegramWsBridge.racePoolMaxThreadsForTest() == 16
                         && ColgramTelegramWsBridge.racePoolQueueCapacityForTest() == 64,
-                "RACE_POOL must be 48 threads / 64 bounded queue");
-        check(ColgramTelegramWsBridge.tcpRacePoolMaxThreadsForTest() == 64
+                "RACE_POOL must be 16 threads / 64 bounded queue");
+        check(ColgramTelegramWsBridge.tcpRacePoolMaxThreadsForTest() == 24
                         && ColgramTelegramWsBridge.tcpRacePoolQueueCapacityForTest() == 64,
-                "TCP_RACE_POOL must be 64 threads / 64 bounded queue");
-        check(ColgramTelegramWsBridge.prewarmMediaPoolMaxThreadsForTest() == 12
+                "TCP_RACE_POOL must be 24 threads / 64 bounded queue");
+        check(ColgramTelegramWsBridge.prewarmMediaPoolMaxThreadsForTest() == 4
                         && ColgramTelegramWsBridge.prewarmMediaPoolQueueCapacityForTest() == 32,
-                "PREWARM_MEDIA_POOL must be 12 threads / 32 bounded queue");
+                "PREWARM_MEDIA_POOL must be 4 threads / 32 bounded queue");
         check(ColgramTelegramWsBridge.l3PrewarmPoolMaxThreadsForTest() == 6
                         && ColgramTelegramWsBridge.l3PrewarmPoolQueueCapacityForTest() == 16,
                 "L3_PREWARM_POOL must be 6 threads / 16 bounded queue");

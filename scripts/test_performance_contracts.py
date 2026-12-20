@@ -48,7 +48,7 @@ class BypassConcurrencyAndNoSleepContractsTest(unittest.TestCase):
         )
         self.assertIn("private static boolean ownsListener(ServerSocket listener, long generation)", dpi)
         for const_pattern in (
-            r"MAX_WORKER_POOL_THREADS\s*=\s*48\b",
+            r"MAX_WORKER_POOL_THREADS\s*=\s*24\b",
             r"MAX_HANDSHAKE_POOL_THREADS\s*=\s*24\b",
             r"MAX_DIAL_RACE_THREADS\s*=\s*32\b",
             r"MAX_SYSTEM_WIDE_WORKER_THREADS\s*=\s*128\b",
@@ -193,13 +193,13 @@ class CoreCacheAndDbSyncContractsTest(unittest.TestCase):
 
     def test_colgram_database_blocked_cache_and_batched_mark_messages_deleted(self):
         db = read_text(CORE / "ColgramDatabase.java")
-        self.assertIn("DATABASE_VERSION = 9", db)
+        self.assertIn("DATABASE_VERSION = 10", db)
         self.assertIn("blockedUsersCache", db)
         blocked_fn = extract_method(db, "public boolean isNotificationsBlockedFrom(int account, long userId)")
         self.assertIn("blockedUsersCache.contains(accountDialogKey(account, userId))", blocked_fn)
         self.assertNotIn("getReadableDatabase()", blocked_fn)
 
-        batch_fn = extract_method(db, "public void markMessagesDeleted(int account, long dialogId, Collection<Integer> messageIds)")
+        batch_fn = extract_method(db, "public void markMessagesDeletedDiskOnly(int account, long dialogId, Collection<Integer> messageIds)")
         self.assertIn("compileStatement(", batch_fn)
         self.assertIn("db.beginTransaction();", batch_fn)
         self.assertIn("db.setTransactionSuccessful();", batch_fn)
@@ -265,7 +265,7 @@ class MediaPriorityAndSandboxContractsTest(unittest.TestCase):
 
         fpq = read_text(MSG / "FileLoaderPriorityQueue.java")
         self.assertIn("boolean colgramWifiQueue = ApplicationLoader.isConnectedToWiFi()", fpq)
-        self.assertIn("? (type == TYPE_LARGE ? 3 : 6)", fpq)
+        self.assertIn("? (type == TYPE_LARGE ? 4 : 8)", fpq)
         self.assertIn(": (type == TYPE_LARGE ? 2 : 4));", fpq)
         self.assertIn("? (ApplicationLoader.isConnectedToWiFi() ? 10 : 16)", fpq)
 
@@ -573,7 +573,7 @@ class StartupSqliteAndPriorityOptimizationContractsTest(unittest.TestCase):
         self.assertIn("hookIoExecutor.execute(", init_fn)
         sched_fn = extract_method(hh, "private static void invokeBridgeStartScheduler()")
         self.assertIn("if (!ColgramConfig.isBroadcasterEnabled())", sched_fn)
-        self.assertEqual(hh.count("THREAD_PRIORITY_BACKGROUND"), 3)
+        self.assertEqual(hh.count("THREAD_PRIORITY_BACKGROUND"), 4)
 
         um = read_text(CORE / "ColgramUnlimitedMemory.java")
         restore_fn = extract_method(um, "public static void restore(Context context)")

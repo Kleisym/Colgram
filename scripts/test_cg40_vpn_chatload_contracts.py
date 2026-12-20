@@ -162,7 +162,7 @@ class TestCg40VpnAndChatloadContracts(unittest.TestCase):
             # 3. 9s timer hard-cap invariants: max 2 retries, 25s cap, overlay + recent-RX reap guard, no infinite channel latch
             t9_idx = ca_text.index("// colgram-cg40-no-premature-empty-9s-v4")
             t9_window = ca_text[t9_idx : t9_idx + 10500]
-            self.assertIn("colgramEmptyLoadRetryCount < 2", t9_window)
+            self.assertIn("colgramEmptyLoadRetryCount < 4", t9_window)
             self.assertIn("colgramShimmerElapsedMs < 25_000L", t9_window)
             self.assertIn("if (colgramDeferForConnect || colgramCanKickRetry)", t9_window)
             self.assertNotIn("|| colgramKnownNonEmpty)", t9_window.split("if (colgramDeferForConnect", 1)[1][:120])

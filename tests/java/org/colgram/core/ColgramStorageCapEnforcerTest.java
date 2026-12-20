@@ -107,7 +107,7 @@ public class ColgramStorageCapEnforcerTest {
         File modelFile = writeFile(new File(modelsDir, "tiny.gguf"), 512 * 1024, (byte) 11, old2h);
         File wallFile = writeFile(new File(wallpapersDir, "bg.mp4"), 256 * 1024, (byte) 12, old2h);
         File revFile = writeFile(new File(mediaHistory, "rev_1.jpg"), 128 * 1024, (byte) 13, old2h);
-        File acacheOld = writeFile(new File(acache, "old.pcache2"), 128 * 1024, (byte) 14, now - 4L * 86_400_000L);
+        File acacheOld = writeFile(new File(acache, "old.pcache2"), 128 * 1024, (byte) 14, now - 8L * 86_400_000L);
         File userTxtDoc = writeCompressibleText(new File(sandboxCache, "user_notes.txt"), 128 * 1024, old1h);
         File userJsonDoc = writeCompressibleText(new File(sandboxCache, "export.json"), 128 * 1024, old1h);
         File userCsvDoc = writeCompressibleText(new File(sandboxCache, "report.csv"), 128 * 1024, old1h);

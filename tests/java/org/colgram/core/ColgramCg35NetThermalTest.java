@@ -479,10 +479,13 @@ public final class ColgramCg35NetThermalTest {
                     ColgramTrafficSaver.MEDIA_PHOTO, 900_000L, false, false, false, true, true),
                     "TTL/view-once media MUST be exempt for Anti-Delete");
 
-            // Giant >20MB video even in PM is still blocked to protect user data plan
-            check(ColgramTrafficSaver.shouldBlockAutoDownload(
+            // 45MB PM video is exempt under the lifted 50MB default Anti-Delete cap; >50MB stays blocked
+            check(!ColgramTrafficSaver.shouldBlockAutoDownload(
                     ColgramTrafficSaver.MEDIA_VIDEO, 45L * 1024L * 1024L, false, false, true, false, true),
-                    "PM video > 20MB must still be blocked by Traffic Saver");
+                    "PM video <= 50MB default cap MUST be exempt for Anti-Delete");
+            check(ColgramTrafficSaver.shouldBlockAutoDownload(
+                    ColgramTrafficSaver.MEDIA_VIDEO, 55L * 1024L * 1024L, false, false, true, false, true),
+                    "PM video > 50MB default cap must still be blocked by Traffic Saver");
 
             // Toggling preserveAntiDeleteMedia OFF disables the exemption cleanly
             ColgramTrafficSaver.setPreserveAntiDeleteMedia(null, false);
@@ -514,9 +517,9 @@ public final class ColgramCg35NetThermalTest {
     private static void testInfiniteStorageAntiDeletePinLockBulkUnpinAndCloudVault() throws Exception {
         File tmpRoot = Files.createTempDirectory("cg35_storage_test_").toFile();
         try {
-            // 1. Cap presets & .tmp purge respecting Anti-Delete pins
-            check(Arrays.equals(ColgramInfiniteStorage.getCapPresetsMb(), new int[]{128, 256, 512, 1024}),
-                    "CAP_PRESETS_MB must be {128, 256, 512, 1024}");
+            // 1. Cap presets (including 0 = unlimited) & .tmp purge respecting Anti-Delete pins
+            check(Arrays.equals(ColgramInfiniteStorage.getCapPresetsMb(), new int[]{128, 256, 512, 1024, 1536, 2048, 0}),
+                    "CAP_PRESETS_MB must be {128, 256, 512, 1024, 1536, 2048, 0}");
             File vaultDir = new File(tmpRoot, "colgram_vault");
             File cacheDir = new File(tmpRoot, "cache");
             ColgramInfiniteStorage.resetForTest();

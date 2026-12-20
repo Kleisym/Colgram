@@ -146,6 +146,11 @@ public class ColgramHookHandler {
             android.util.Log.w("ColgramHookHandler", "Bridge scheduler init failed", t);
         }
         try {
+            ColgramOptimizer.scheduleAfterStartup(ColgramHookHandler::drainPersistentSpoolAsync);
+        } catch (Throwable t) {
+            android.util.Log.w("ColgramHookHandler", "Spool drain schedule failed", t);
+        }
+        try {
             // WARP that was left on: re-establish it on every start (consent is already
             // granted system-wide after the first dialog; prepare() returns null then).
             if (ColgramConfig.isWarpEnabled()) {
@@ -213,13 +218,31 @@ public class ColgramHookHandler {
         return firstNonWhitespaceChar(text) == '.';
     }
 
+    /** Exact match to Telegram's DialogObject.isEncryptedDialog(long): bit 62 set, sign bit 63 clear. */
+    public static boolean isEncryptedDialogId(long dialogId) {
+        return (dialogId & 0x4000000000000000L) != 0L && (dialogId & 0x8000000000000000L) == 0L;
+    }
+
+    /** Positive message IDs are valid for all dialogs; negative temp IDs are valid for Secret Chats. */
+    public static boolean isValidMessageIdForDialog(long dialogId, int messageId) {
+        if (dialogId == 0L || messageId == 0) return false;
+        return messageId > 0 || isEncryptedDialogId(dialogId);
+    }
+
+    static void runOnHookIo(Runnable task) {
+        if (task == null) return;
+        try {
+            hookIoExecutor.execute(task);
+        } catch (Throwable ignored) {}
+    }
+
     /** Account-scoped outgoing hook so commands never cross accounts when selectedAccount changes. */
     public static boolean hookOnSendMessage(int account, long dialogId, int replyToMsgId, String text, long replySenderId) {
         char first = firstNonWhitespaceChar(text);
         if (first != '.' && first != '/') {
             return false;
         }
-        int resolvedAcc = account >= 0 && account < 5 ? account : resolveSelectedAccount();
+        int resolvedAcc = resolveAccountOrSelected(account);
         if (invokeBridgeChatCommand(resolvedAcc, dialogId, replyToMsgId, text, replySenderId)) {
             return true;
         }
@@ -547,7 +570,7 @@ public class ColgramHookHandler {
     }
 
     private static long resolveSelfUserId(int account) {
-        if (account < 0 || account >= 5) return 0L;
+        if (account < 0 || account >= 16) return 0L;
         try {
             initUserConfigHandles();
             if (cachedUcGetInstanceMethod != null && cachedUcGetClientUserIdMethod != null) {
@@ -579,13 +602,17 @@ public class ColgramHookHandler {
 
     public static void hookOnMessageReceived(int account, long dialogId, int messageId, String text, long senderId, boolean isOut) {
         try {
-            if (dialogId == 0L || ColgramAutoReplyPolicy.isEncryptedOrFolderDialog(dialogId)) return;
-            int resolvedAcc = account >= 0 && account < 5 ? account : resolveSelectedAccount();
-            if (isOut && messageId > 0) {
+            if (dialogId == 0L) return;
+            boolean isEncrypted = isEncryptedDialogId(dialogId);
+            if (!isEncrypted && ColgramAutoReplyPolicy.isEncryptedOrFolderDialog(dialogId)) return;
+            int resolvedAcc = resolveAccountOrSelected(account);
+            if (isOut && isValidMessageIdForDialog(dialogId, messageId)) {
                 recordLiveOutgoingMessage(resolvedAcc, dialogId, messageId, true);
             }
             colgramMessageLog(resolvedAcc, dialogId, messageId, text, isOut);
-            if (isOut) return;
+            // Secret chats participate in outgoing tracking & optional JSONL logging,
+            // while remaining strictly isolated from inbound plugins, auto-reply, and keyword alerts.
+            if (isOut || isEncrypted) return;
             if (!colgramRememberDispatch(resolvedAcc, dialogId, messageId)) return;
             // Strict Saved Messages / self-sender / system dialog isolation: never dispatch inbound
             // plugins, auto-reply, or keyword alerts on Saved Messages, own messages, or Telegram system chats.
@@ -628,6 +655,344 @@ public class ColgramHookHandler {
     }
 
     private static final java.util.concurrent.ExecutorService editHistoryExecutor = createIdleExpiringEditExecutor();
+    private static final java.util.concurrent.ExecutorService mediaCopyExecutor = createIdleExpiringMediaCopyExecutor();
+    private static final int MAX_OVERFLOW_EDIT_TASKS = 2048;
+    private static final java.util.concurrent.ConcurrentLinkedQueue<Runnable> overflowEditTasks =
+            new java.util.concurrent.ConcurrentLinkedQueue<>();
+    private static final java.util.concurrent.atomic.AtomicInteger overflowEditCount =
+            new java.util.concurrent.atomic.AtomicInteger(0);
+    private static final java.util.concurrent.atomic.AtomicBoolean overflowDrainScheduled =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    private static final java.util.concurrent.atomic.AtomicLong droppedEditTasksCount =
+            new java.util.concurrent.atomic.AtomicLong(0L);
+    private static final int MAX_OVERFLOW_MEDIA_COPY_TASKS = 1024;
+    private static final java.util.concurrent.ConcurrentLinkedQueue<Runnable> overflowMediaCopyTasks =
+            new java.util.concurrent.ConcurrentLinkedQueue<>();
+    private static final java.util.concurrent.atomic.AtomicInteger overflowMediaCopyCount =
+            new java.util.concurrent.atomic.AtomicInteger(0);
+    private static final java.util.concurrent.atomic.AtomicBoolean overflowMediaCopyDrainScheduled =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    private static final java.util.concurrent.atomic.AtomicLong droppedMediaCopyTasksCount =
+            new java.util.concurrent.atomic.AtomicLong(0L);
+    private static final java.util.concurrent.atomic.AtomicLong spooledTasksCount =
+            new java.util.concurrent.atomic.AtomicLong(0L);
+    private static final Object SPOOL_IO_LOCK = new Object();
+    private static final String SPOOL_FILE_NAME = "colgram_pending_tasks_v1.spool";
+    private static final long MAX_SPOOL_FILE_BYTES = 8L * 1024L * 1024L;
+    private static volatile File spoolDirOverrideForTest;
+    private static final java.util.concurrent.atomic.AtomicBoolean spoolDrainRunning =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+
+    private static final class SpoolableTask implements Runnable {
+        final String spoolLine;
+        final Runnable delegate;
+
+        SpoolableTask(String spoolLine, Runnable delegate) {
+            this.spoolLine = spoolLine;
+            this.delegate = delegate;
+        }
+
+        @Override
+        public void run() {
+            if (delegate != null) {
+                delegate.run();
+            }
+        }
+    }
+
+    private static File resolveSpoolFile() {
+        File dir = spoolDirOverrideForTest;
+        if (dir == null && appContext != null) {
+            dir = new File(appContext.getFilesDir(), "colgram_vault");
+        }
+        if (dir == null) return null;
+        return new File(dir, SPOOL_FILE_NAME);
+    }
+
+    private static String b64Field(String s) {
+        if (s == null || s.isEmpty()) return "";
+        return ColgramBase64.encodeToString(s.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+
+    private static String unb64Field(String encoded) {
+        if (encoded == null || encoded.isEmpty()) return "";
+        try {
+            byte[] raw = ColgramBase64.decode(encoded);
+            return raw != null ? new String(raw, java.nio.charset.StandardCharsets.UTF_8) : "";
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    private static String formatEditSpoolLine(int acc, long dialogId, int messageId,
+                                              String prevText, String prevEnt, long ts) {
+        return "EDIT\t" + acc + '\t' + dialogId + '\t' + messageId + '\t' + ts + '\t'
+                + b64Field(prevText) + '\t' + b64Field(prevEnt);
+    }
+
+    private static String formatMediaSpoolLine(int acc, long dialogId, int messageId, int mediaType,
+                                               String sourcePath, String fileName, long fileSize,
+                                               String mimeType, long remoteId, long ts, String mediaTlB64) {
+        return "MEDIA\t" + acc + '\t' + dialogId + '\t' + messageId + '\t' + mediaType + '\t'
+                + b64Field(sourcePath) + '\t' + b64Field(fileName) + '\t' + fileSize + '\t'
+                + b64Field(mimeType) + '\t' + remoteId + '\t' + ts + '\t' + b64Field(mediaTlB64);
+    }
+
+    private static String formatProfileSpoolLine(int acc, long peerId, String name, String username,
+                                                 String about, long photoId, long ts) {
+        return "PROFILE\t" + acc + '\t' + peerId + '\t' + ts + '\t'
+                + b64Field(name) + '\t' + b64Field(username) + '\t' + b64Field(about) + '\t' + photoId;
+    }
+
+    private static boolean appendSpoolLine(String line) {
+        if (line == null || line.isEmpty()) return false;
+        File f = resolveSpoolFile();
+        if (f == null) return false;
+        synchronized (SPOOL_IO_LOCK) {
+            try {
+                File parent = f.getParentFile();
+                if (parent != null && !parent.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    parent.mkdirs();
+                }
+                if (f.isFile() && f.length() >= MAX_SPOOL_FILE_BYTES) {
+                    return false;
+                }
+                try (java.io.FileOutputStream fos = new java.io.FileOutputStream(f, true)) {
+                    fos.write(line.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    fos.write('\n');
+                    fos.flush();
+                }
+                spooledTasksCount.incrementAndGet();
+                return true;
+            } catch (Throwable t) {
+                ColgramCrashGuard.recordNonFatal("spool_append", t);
+                return false;
+            }
+        }
+    }
+
+    /** Drains persisted overflow edit/media/profile tasks off-thread on startup or when queues go idle. */
+    public static void drainPersistentSpoolAsync() {
+        File f = resolveSpoolFile();
+        if (f == null || !f.isFile() || f.length() <= 0L) return;
+        hookIoExecutor.execute(() -> drainPersistentSpoolSync(appContext, f.getParentFile()));
+    }
+
+    public static int drainPersistentSpoolSync(Context ctx, File spoolDir) {
+        if (!spoolDrainRunning.compareAndSet(false, true)) return 0;
+        try {
+            File dir = spoolDir != null ? spoolDir
+                    : (spoolDirOverrideForTest != null ? spoolDirOverrideForTest
+                    : (ctx != null ? new File(ctx.getFilesDir(), "colgram_vault") : null));
+            if (dir == null) return 0;
+            File spool = new File(dir, SPOOL_FILE_NAME);
+            File draining = new File(dir, SPOOL_FILE_NAME + ".draining");
+            synchronized (SPOOL_IO_LOCK) {
+                if (!draining.isFile()) {
+                    if (!spool.isFile() || spool.length() <= 0L) {
+                        return 0;
+                    }
+                    if (!spool.renameTo(draining)) {
+                        return 0;
+                    }
+                }
+            }
+            int replayed = 0;
+            ColgramDatabase db = ctx != null ? ColgramDatabase.getInstance(ctx) : null;
+            try (java.io.BufferedReader br = new java.io.BufferedReader(
+                    new java.io.InputStreamReader(new java.io.FileInputStream(draining), java.nio.charset.StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    if (line.isEmpty()) continue;
+                    if (replaySpoolLine(ctx, db, line)) {
+                        replayed++;
+                    }
+                }
+            } catch (Throwable t) {
+                ColgramCrashGuard.recordNonFatal("spool_drain_read", t);
+            } finally {
+                //noinspection ResultOfMethodCallIgnored
+                draining.delete();
+            }
+            return replayed;
+        } finally {
+            spoolDrainRunning.set(false);
+        }
+    }
+
+    private static boolean replaySpoolLine(Context ctx, ColgramDatabase db, String line) {
+        try {
+            String[] p = line.split("\t", -1);
+            if (p.length < 2) return false;
+            String kind = p[0];
+            if ("EDIT".equals(kind) && p.length >= 7) {
+                int acc = Integer.parseInt(p[1]);
+                long did = Long.parseLong(p[2]);
+                int mid = Integer.parseInt(p[3]);
+                long ts = Long.parseLong(p[4]);
+                String prevText = unb64Field(p[5]);
+                String prevEnt = unb64Field(p[6]);
+                if (db != null) {
+                    db.saveMessageEdit(acc, did, mid, prevText, prevEnt.isEmpty() ? null : prevEnt, ts);
+                }
+                return true;
+            } else if ("MEDIA".equals(kind) && p.length >= 12) {
+                int acc = Integer.parseInt(p[1]);
+                long did = Long.parseLong(p[2]);
+                int mid = Integer.parseInt(p[3]);
+                int mType = Integer.parseInt(p[4]);
+                String srcPath = unb64Field(p[5]);
+                String fileName = unb64Field(p[6]);
+                long fileSize = Long.parseLong(p[7]);
+                String mimeType = unb64Field(p[8]);
+                long remoteId = Long.parseLong(p[9]);
+                long ts = Long.parseLong(p[10]);
+                String tlB64 = unb64Field(p[11]);
+                String copied = (!srcPath.isEmpty() && ctx != null)
+                        ? colgramCopyRevisionFile(srcPath, fileName) : null;
+                String finalPath = copied != null ? copied : (srcPath.isEmpty() ? null : srcPath);
+                if (finalPath != null && !finalPath.isEmpty()) {
+                    ColgramInfiniteStorage.promoteDeletedMediaToPermanentPin(ctx, acc, did, mid, finalPath);
+                }
+                if (db != null) {
+                    db.saveMediaRevision(acc, did, mid, mType, finalPath, fileName, fileSize,
+                            mimeType, remoteId, ts, tlB64.isEmpty() ? null : tlB64, copied != null);
+                }
+                return true;
+            } else if ("PROFILE".equals(kind) && p.length >= 8) {
+                int acc = Integer.parseInt(p[1]);
+                long peerId = Long.parseLong(p[2]);
+                long ts = Long.parseLong(p[3]);
+                String name = unb64Field(p[4]);
+                String username = unb64Field(p[5]);
+                String about = unb64Field(p[6]);
+                long photoId = Long.parseLong(p[7]);
+                if (db != null) {
+                    db.recordPeerProfileSnapshot(acc, peerId, name, username, about, photoId, ts);
+                }
+                return true;
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    public static void setSpoolDirForTest(File dir) {
+        spoolDirOverrideForTest = dir;
+    }
+
+    public static long getSpooledTasksCountForTest() {
+        return spooledTasksCount.get();
+    }
+
+    static boolean spoolEditTaskForTest(int acc, long dialogId, int messageId, String prevText, String prevEnt, long ts) {
+        return appendSpoolLine(formatEditSpoolLine(acc, dialogId, messageId, prevText, prevEnt, ts));
+    }
+
+    static boolean spoolMediaTaskForTest(int acc, long dialogId, int messageId, int mediaType,
+                                         String srcPath, String fileName, long fileSize,
+                                         String mimeType, long remoteId, long ts, String tlB64) {
+        return appendSpoolLine(formatMediaSpoolLine(
+                acc, dialogId, messageId, mediaType, srcPath, fileName, fileSize, mimeType, remoteId, ts, tlB64));
+    }
+
+    static int getPendingSpoolLineCountForTest() {
+        File f = resolveSpoolFile();
+        if (f == null || !f.isFile()) return 0;
+        int lines = 0;
+        synchronized (SPOOL_IO_LOCK) {
+            try (java.io.BufferedReader br = new java.io.BufferedReader(
+                    new java.io.InputStreamReader(new java.io.FileInputStream(f), java.nio.charset.StandardCharsets.UTF_8))) {
+                while (br.readLine() != null) lines++;
+            } catch (Throwable ignored) {}
+        }
+        return lines;
+    }
+
+    private static java.util.concurrent.ExecutorService createIdleExpiringMediaCopyExecutor() {
+        java.util.concurrent.ThreadPoolExecutor exec = new java.util.concurrent.ThreadPoolExecutor(
+                1,
+                1,
+                30L,
+                java.util.concurrent.TimeUnit.SECONDS,
+                new java.util.concurrent.LinkedBlockingQueue<>(256),
+                r -> {
+                    Thread t = new Thread(() -> {
+                        try {
+                            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+                        } catch (Throwable ignored) {}
+                        r.run();
+                        if (overflowMediaCopyCount.get() > 0) {
+                            scheduleOverflowMediaCopyDrain();
+                        }
+                    }, "colgram-media-copy");
+                    t.setDaemon(true);
+                    return t;
+                },
+                (r, ex) -> enqueueMediaCopyOverflowWithRetry(r, ex));
+        exec.allowCoreThreadTimeOut(true);
+        return exec;
+    }
+
+    private static void enqueueMediaCopyOverflowWithRetry(Runnable task, java.util.concurrent.ThreadPoolExecutor ex) {
+        if (task == null || ex == null || ex.isShutdown()) return;
+        if (!isMainThreadSafe()) {
+            try {
+                if (ex.getQueue().offer(task, 15L, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                    ex.prestartCoreThread();
+                    return;
+                }
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            } catch (Throwable ignored) {}
+        }
+        int cur = overflowMediaCopyCount.incrementAndGet();
+        if (cur <= MAX_OVERFLOW_MEDIA_COPY_TASKS) {
+            overflowMediaCopyTasks.add(task);
+            scheduleOverflowMediaCopyDrain();
+        } else {
+            overflowMediaCopyCount.decrementAndGet();
+            if (task instanceof SpoolableTask && appendSpoolLine(((SpoolableTask) task).spoolLine)) {
+                return;
+            }
+            droppedMediaCopyTasksCount.incrementAndGet();
+            ColgramCrashGuard.recordNonFatal("media_copy_queue_full",
+                    new java.util.concurrent.RejectedExecutionException("mediaCopyExecutor + overflow buffer full"));
+        }
+    }
+
+    private static void scheduleOverflowMediaCopyDrain() {
+        if (!overflowMediaCopyDrainScheduled.compareAndSet(false, true)) return;
+        try {
+            hookIoExecutor.schedule(() -> {
+                overflowMediaCopyDrainScheduled.set(false);
+                int drained = 0;
+                while (drained < 64) {
+                    Runnable next = overflowMediaCopyTasks.poll();
+                    if (next == null) break;
+                    overflowMediaCopyCount.decrementAndGet();
+                    try {
+                        mediaCopyExecutor.execute(next);
+                    } catch (Throwable t) {
+                        ColgramCrashGuard.recordNonFatal("media_copy_drain_err", t);
+                    }
+                    drained++;
+                }
+                if (overflowMediaCopyCount.get() > 0) {
+                    scheduleOverflowMediaCopyDrain();
+                } else {
+                    drainPersistentSpoolAsync();
+                }
+            }, 25L, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (Throwable t) {
+            overflowMediaCopyDrainScheduled.set(false);
+            ColgramCrashGuard.recordNonFatal("media_copy_drain_sched", t);
+        }
+    }
+
+    public static long getDroppedMediaCopyTasksCountForTest() {
+        return droppedMediaCopyTasksCount.get();
+    }
 
     private static java.util.concurrent.ExecutorService createIdleExpiringEditExecutor() {
         java.util.concurrent.ThreadPoolExecutor exec = new java.util.concurrent.ThreadPoolExecutor(
@@ -635,20 +1000,84 @@ public class ColgramHookHandler {
                 1,
                 30L,
                 java.util.concurrent.TimeUnit.SECONDS,
-                new java.util.concurrent.LinkedBlockingQueue<>(512),
+                new java.util.concurrent.LinkedBlockingQueue<>(1024),
                 r -> {
                     Thread t = new Thread(() -> {
                         try {
                             android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
                         } catch (Throwable ignored) {}
                         r.run();
+                        if (overflowEditCount.get() > 0) {
+                            scheduleOverflowEditDrain();
+                        }
                     }, "colgram-edit-history");
                     t.setDaemon(true);
                     return t;
                 },
-                new java.util.concurrent.ThreadPoolExecutor.DiscardOldestPolicy());
+                (r, ex) -> enqueueEditOverflowWithRetry(r, ex));
         exec.allowCoreThreadTimeOut(true);
         return exec;
+    }
+
+    private static void enqueueEditOverflowWithRetry(Runnable task, java.util.concurrent.ThreadPoolExecutor ex) {
+        if (task == null || ex == null || ex.isShutdown()) return;
+        // One bounded retry off the UI thread before buffering into the overflow batch queue.
+        if (!isMainThreadSafe()) {
+            try {
+                if (ex.getQueue().offer(task, 15L, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                    ex.prestartCoreThread();
+                    return;
+                }
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            } catch (Throwable ignored) {}
+        }
+        int cur = overflowEditCount.incrementAndGet();
+        if (cur <= MAX_OVERFLOW_EDIT_TASKS) {
+            overflowEditTasks.add(task);
+            scheduleOverflowEditDrain();
+        } else {
+            overflowEditCount.decrementAndGet();
+            if (task instanceof SpoolableTask && appendSpoolLine(((SpoolableTask) task).spoolLine)) {
+                return;
+            }
+            droppedEditTasksCount.incrementAndGet();
+            ColgramCrashGuard.recordNonFatal("edit_history_overflow",
+                    new java.util.concurrent.RejectedExecutionException("editHistoryExecutor + overflow buffer full"));
+        }
+    }
+
+    private static void scheduleOverflowEditDrain() {
+        if (!overflowDrainScheduled.compareAndSet(false, true)) return;
+        try {
+            hookIoExecutor.schedule(() -> {
+                overflowDrainScheduled.set(false);
+                int drained = 0;
+                while (drained < 64) {
+                    Runnable next = overflowEditTasks.poll();
+                    if (next == null) break;
+                    overflowEditCount.decrementAndGet();
+                    try {
+                        editHistoryExecutor.execute(next);
+                    } catch (Throwable t) {
+                        ColgramCrashGuard.recordNonFatal("edit_history_drain_err", t);
+                    }
+                    drained++;
+                }
+                if (overflowEditCount.get() > 0) {
+                    scheduleOverflowEditDrain();
+                } else {
+                    drainPersistentSpoolAsync();
+                }
+            }, 25L, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (Throwable t) {
+            overflowDrainScheduled.set(false);
+            ColgramCrashGuard.recordNonFatal("edit_history_drain_sched", t);
+        }
+    }
+
+    public static long getDroppedEditTasksCountForTest() {
+        return droppedEditTasksCount.get();
     }
 
     /**
@@ -867,7 +1296,7 @@ public class ColgramHookHandler {
         boolean isContact = false;
         String peerName = "";
         String peerUsername = "";
-        int account = accountArg >= 0 && accountArg < 5 ? accountArg : resolveSelectedAccount();
+        int account = resolveAccountOrSelected(accountArg);
 
         try {
             selfUserId = resolveSelfUserId(account);
@@ -1065,7 +1494,7 @@ public class ColgramHookHandler {
     }
 
     public static boolean hookShouldPreventDelete(int account, long dialogId, int messageId, boolean isDialogMuted) {
-        if (dialogId == 0L || messageId <= 0) {
+        if (!isValidMessageIdForDialog(dialogId, messageId)) {
             return false;
         }
         int acc = resolveAccountOrSelected(account);
@@ -1077,8 +1506,22 @@ public class ColgramHookHandler {
             return false;
         }
 
-        if (appContext != null) {
-            ColgramDatabase.getInstance(appContext).markMessageDeleted(acc, dialogId, messageId);
+        final Context ctx = appContext;
+        final String livePath = getLiveMediaPath(acc, dialogId, messageId);
+        if (ctx != null) {
+            final ColgramDatabase db = ColgramDatabase.getInstance(ctx);
+            db.markMessageDeletedMemoryOnly(acc, dialogId, messageId);
+            if (isMainThreadSafe()) {
+                hookIoExecutor.execute(() -> {
+                    db.markMessageDeletedDiskOnly(acc, dialogId, messageId);
+                    promoteDeletedMessageMediaNow(ctx, db, acc, dialogId, messageId, livePath);
+                });
+            } else {
+                db.markMessageDeletedDiskOnly(acc, dialogId, messageId);
+                promoteDeletedMessageMediaNow(ctx, db, acc, dialogId, messageId, livePath);
+            }
+        } else {
+            promoteDeletedMessageMediaNow(null, null, acc, dialogId, messageId, livePath);
         }
         try {
             DialogNotificationMeta meta = resolveDialogNotificationMeta(
@@ -1098,7 +1541,7 @@ public class ColgramHookHandler {
 
     public static boolean hookShouldPreventDelete(int account, long dialogId, int messageId, boolean isDialogMuted,
                                                   boolean isSelfAction, String chatTitle) {
-        if (dialogId == 0L || messageId <= 0) {
+        if (!isValidMessageIdForDialog(dialogId, messageId)) {
             return false;
         }
         int acc = resolveAccountOrSelected(account);
@@ -1109,8 +1552,22 @@ public class ColgramHookHandler {
         if (!shouldPreserveDeletedForDialog(dialogId, isDialogMuted)) {
             return false;
         }
-        if (appContext != null) {
-            ColgramDatabase.getInstance(appContext).markMessageDeleted(acc, dialogId, messageId);
+        final Context ctx = appContext;
+        final String livePath = getLiveMediaPath(acc, dialogId, messageId);
+        if (ctx != null) {
+            final ColgramDatabase db = ColgramDatabase.getInstance(ctx);
+            db.markMessageDeletedMemoryOnly(acc, dialogId, messageId);
+            if (isMainThreadSafe()) {
+                hookIoExecutor.execute(() -> {
+                    db.markMessageDeletedDiskOnly(acc, dialogId, messageId);
+                    promoteDeletedMessageMediaNow(ctx, db, acc, dialogId, messageId, livePath);
+                });
+            } else {
+                db.markMessageDeletedDiskOnly(acc, dialogId, messageId);
+                promoteDeletedMessageMediaNow(ctx, db, acc, dialogId, messageId, livePath);
+            }
+        } else {
+            promoteDeletedMessageMediaNow(null, null, acc, dialogId, messageId, livePath);
         }
         try {
             DialogNotificationMeta meta = resolveDialogNotificationMeta(
@@ -1150,7 +1607,7 @@ public class ColgramHookHandler {
         for (Integer midObj : messageIds) {
             if (midObj == null) continue;
             int mid = midObj.intValue();
-            if (mid <= 0) continue;
+            if (!isValidMessageIdForDialog(dialogId, mid)) continue;
             if (isForcePurged(acc, dialogId, mid)) {
                 unmarkMessageDeleted(acc, dialogId, mid);
                 continue;
@@ -1164,8 +1621,26 @@ public class ColgramHookHandler {
             }
         }
         if (toPreserve != null && !toPreserve.isEmpty()) {
-            if (appContext != null) {
-                ColgramDatabase.getInstance(appContext).markMessagesDeleted(acc, dialogId, toPreserve);
+            final Context ctx = appContext;
+            final java.util.ArrayList<Integer> preserveSnapshot = toPreserve;
+            final String[] livePathsSnapshot = new String[preserveSnapshot.size()];
+            for (int i = 0, n = preserveSnapshot.size(); i < n; i++) {
+                livePathsSnapshot[i] = getLiveMediaPath(acc, dialogId, preserveSnapshot.get(i));
+            }
+            if (ctx != null) {
+                final ColgramDatabase db = ColgramDatabase.getInstance(ctx);
+                db.markMessagesDeletedMemoryOnly(acc, dialogId, preserveSnapshot);
+                if (isMainThreadSafe()) {
+                    hookIoExecutor.execute(() -> {
+                        db.markMessagesDeletedDiskOnly(acc, dialogId, preserveSnapshot);
+                        promoteDeletedMessagesMediaNow(ctx, db, acc, dialogId, preserveSnapshot, livePathsSnapshot);
+                    });
+                } else {
+                    db.markMessagesDeletedDiskOnly(acc, dialogId, preserveSnapshot);
+                    promoteDeletedMessagesMediaNow(ctx, db, acc, dialogId, preserveSnapshot, livePathsSnapshot);
+                }
+            } else {
+                promoteDeletedMessagesMediaNow(null, null, acc, dialogId, preserveSnapshot, livePathsSnapshot);
             }
             try {
                 boolean allOut = !toPreserve.isEmpty();
@@ -1204,8 +1679,21 @@ public class ColgramHookHandler {
             return false;
         }
         int acc = resolveAccountOrSelected(account);
-        if (appContext != null) {
-            ColgramDatabase.getInstance(appContext).markDialogDeleted(acc, dialogId, title);
+        final Context ctx = appContext;
+        if (ctx != null) {
+            final ColgramDatabase db = ColgramDatabase.getInstance(ctx);
+            db.markDialogDeletedMemoryOnly(acc, dialogId, title);
+            if (isMainThreadSafe()) {
+                hookIoExecutor.execute(() -> {
+                    db.markDialogDeletedDiskOnly(acc, dialogId, title);
+                    ColgramInfiniteStorage.promotePinnedDialogToPermanent(ctx, acc, dialogId);
+                });
+            } else {
+                db.markDialogDeletedDiskOnly(acc, dialogId, title);
+                ColgramInfiniteStorage.promotePinnedDialogToPermanent(ctx, acc, dialogId);
+            }
+        } else {
+            ColgramInfiniteStorage.promotePinnedDialogToPermanent(null, acc, dialogId);
         }
         try {
             DialogNotificationMeta meta = resolveDialogNotificationMeta(
@@ -1214,6 +1702,70 @@ public class ColgramHookHandler {
                     acc, dialogId, 1, meta.isMuted, meta.isChannel, meta.isSelfAction, meta.chatTitle, null);
         } catch (Throwable ignored) {}
         return true;
+    }
+
+    private static void promoteDeletedMessageMediaNow(Context ctx, ColgramDatabase db, int acc,
+                                                       long dialogId, int messageId, String livePath) {
+        try {
+            if (livePath != null && !livePath.isEmpty()) {
+                ColgramInfiniteStorage.promoteDeletedMediaToPermanentPin(ctx, acc, dialogId, messageId, livePath);
+            }
+            ColgramInfiniteStorage.promotePinnedMessageToPermanent(ctx, acc, dialogId, messageId);
+            if (db != null) {
+                String shadowPath = db.getShadowPreviewPath(acc, dialogId, messageId);
+                if (shadowPath != null && !shadowPath.isEmpty()) {
+                    ColgramInfiniteStorage.promoteDeletedMediaToPermanentPin(ctx, acc, dialogId, messageId, shadowPath);
+                }
+                List<ColgramDatabase.MediaRevision> revs = db.getMediaRevisions(acc, dialogId, messageId);
+                if (revs != null) {
+                    for (int i = 0, n = revs.size(); i < n; i++) {
+                        ColgramDatabase.MediaRevision rev = revs.get(i);
+                        if (rev != null && rev.localPath != null && !rev.localPath.isEmpty()) {
+                            ColgramInfiniteStorage.promoteDeletedMediaToPermanentPin(ctx, acc, dialogId, messageId, rev.localPath);
+                        }
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            ColgramCrashGuard.recordNonFatal("promote_deleted_media", t);
+        }
+    }
+
+    private static void promoteDeletedMessagesMediaNow(Context ctx, ColgramDatabase db, int acc,
+                                                        long dialogId, java.util.List<Integer> messageIds,
+                                                        String[] livePaths) {
+        try {
+            ColgramInfiniteStorage.promotePinnedMessagesToPermanent(ctx, acc, dialogId, messageIds);
+            boolean queryDbRevisions = db != null;
+            for (int i = 0, n = messageIds.size(); i < n; i++) {
+                Integer midObj = messageIds.get(i);
+                if (midObj == null || !isValidMessageIdForDialog(dialogId, midObj.intValue())) continue;
+                int mid = midObj.intValue();
+                String liveLp = (livePaths != null && i < livePaths.length) ? livePaths[i] : null;
+                if (liveLp != null && !liveLp.isEmpty()) {
+                    ColgramInfiniteStorage.promoteDeletedMediaToPermanentPin(ctx, acc, dialogId, mid, liveLp);
+                }
+                if (db != null) {
+                    String shadowPath = db.getShadowPreviewPath(acc, dialogId, mid);
+                    if (shadowPath != null && !shadowPath.isEmpty()) {
+                        ColgramInfiniteStorage.promoteDeletedMediaToPermanentPin(ctx, acc, dialogId, mid, shadowPath);
+                    }
+                    if (queryDbRevisions) {
+                        List<ColgramDatabase.MediaRevision> revs = db.getMediaRevisions(acc, dialogId, mid);
+                        if (revs != null) {
+                            for (int r = 0, rn = revs.size(); r < rn; r++) {
+                                ColgramDatabase.MediaRevision rev = revs.get(r);
+                                if (rev != null && rev.localPath != null && !rev.localPath.isEmpty()) {
+                                    ColgramInfiniteStorage.promoteDeletedMediaToPermanentPin(ctx, acc, dialogId, mid, rev.localPath);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            ColgramCrashGuard.recordNonFatal("promote_deleted_media_batch", t);
+        }
     }
 
     /** Removes the local deleted-message tombstone (for local-only deletion). */
@@ -1291,7 +1843,7 @@ public class ColgramHookHandler {
      * @param oldText previous revision text, or null if unavailable
      * @param editDate timestamp of the edit
      */
-    private static final int LIVE_SNAPSHOT_CAP = 2000;
+    public static final int LIVE_SNAPSHOT_CAP = 10_000;
     private static final java.util.Map<String, String> LIVE_TEXT_SNAPSHOTS =
             java.util.Collections.synchronizedMap(new java.util.LinkedHashMap<String, String>(256, 0.75f, true) {
                 @Override
@@ -1350,12 +1902,70 @@ public class ColgramHookHandler {
                 }
             });
 
+    private static final java.util.Map<String, ColgramDatabase.ProfileHistoryEntry> LIVE_PROFILE_SNAPSHOTS =
+            java.util.Collections.synchronizedMap(new java.util.LinkedHashMap<String, ColgramDatabase.ProfileHistoryEntry>(256, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(java.util.Map.Entry<String, ColgramDatabase.ProfileHistoryEntry> eldest) {
+                    return size() > LIVE_SNAPSHOT_CAP;
+                }
+            });
+
+    /**
+     * Records a peer profile snapshot (name, username, about/bio, avatar photoId).
+     * O(1) RAM no-op when unchanged; persists diffs asynchronously into {@code profile_history}.
+     */
+    public static void recordPeerProfileSnapshot(int account, long peerId, String name,
+                                                 String username, String about, long photoId) {
+        if (peerId == 0L) return;
+        final int acc = resolveAccountOrSelected(account);
+        final String key = acc + ":" + peerId;
+        final long nowMs = System.currentTimeMillis();
+        final ColgramDatabase.ProfileHistoryEntry next;
+        synchronized (LIVE_PROFILE_SNAPSHOTS) {
+            ColgramDatabase.ProfileHistoryEntry prev = LIVE_PROFILE_SNAPSHOTS.get(key);
+            String effName = name != null ? name : (prev != null ? prev.name : "");
+            String effUser = username != null ? username : (prev != null ? prev.username : "");
+            String effAbout = about != null ? about : (prev != null ? prev.about : "");
+            long effPhoto = photoId >= 0L ? photoId : (prev != null ? prev.photoId : 0L);
+            if (prev != null
+                    && effName.equals(prev.name)
+                    && effUser.equals(prev.username)
+                    && effAbout.equals(prev.about)
+                    && effPhoto == prev.photoId) {
+                return;
+            }
+            next = new ColgramDatabase.ProfileHistoryEntry(acc, peerId, effName, effUser, effAbout, effPhoto, nowMs);
+            LIVE_PROFILE_SNAPSHOTS.put(key, next);
+        }
+        final Context ctx = appContext;
+        if (ctx != null) {
+            String spool = formatProfileSpoolLine(acc, peerId, next.name, next.username, next.about, next.photoId, nowMs);
+            editHistoryExecutor.execute(new SpoolableTask(spool, () ->
+                    ColgramDatabase.getInstance(ctx).recordPeerProfileSnapshot(
+                            acc, peerId, next.name, next.username, next.about, next.photoId, nowMs)));
+        }
+    }
+
+    public static ColgramDatabase.ProfileHistoryEntry peekLiveProfileSnapshot(int account, long peerId) {
+        if (peerId == 0L) return null;
+        return LIVE_PROFILE_SNAPSHOTS.get(resolveAccountOrSelected(account) + ":" + peerId);
+    }
+
+    public static java.util.List<ColgramDatabase.ProfileHistoryEntry> getPeerProfileHistory(long peerId) {
+        return getPeerProfileHistory(resolveSelectedAccount(), peerId);
+    }
+
+    public static java.util.List<ColgramDatabase.ProfileHistoryEntry> getPeerProfileHistory(int account, long peerId) {
+        if (appContext == null || peerId == 0L) return new java.util.ArrayList<>();
+        return ColgramDatabase.getInstance(appContext).getPeerProfileHistory(resolveAccountOrSelected(account), peerId);
+    }
+
     public static void recordLiveOutgoingMessage(long dialogId, int messageId, boolean isOut) {
         recordLiveOutgoingMessage(resolveSelectedAccount(), dialogId, messageId, isOut);
     }
 
     public static void recordLiveOutgoingMessage(int account, long dialogId, int messageId, boolean isOut) {
-        if (dialogId == 0L || messageId <= 0) return;
+        if (!isValidMessageIdForDialog(dialogId, messageId)) return;
         String key = accountMsgKey(account, dialogId, messageId);
         if (isOut) {
             LIVE_OUTGOING_KEYS.put(key, Boolean.TRUE);
@@ -1369,7 +1979,7 @@ public class ColgramHookHandler {
     }
 
     public static boolean isRecordedOutgoingMessage(int account, long dialogId, int messageId) {
-        if (dialogId == 0L || messageId <= 0) return false;
+        if (!isValidMessageIdForDialog(dialogId, messageId)) return false;
         return Boolean.TRUE.equals(LIVE_OUTGOING_KEYS.get(accountMsgKey(account, dialogId, messageId)));
     }
 
@@ -1549,6 +2159,11 @@ public class ColgramHookHandler {
         }
         LIVE_MEDIA_SNAPSHOTS.put(key,
                 new LiveMediaSnapshot(mediaType, mergedPath, fileName, mergedSize, mimeType, remoteId, mergedTl));
+        if (appContext != null && mergedPath != null && !mergedPath.isEmpty()
+                && isMessageMarkedDeleted(account, dialogId, messageId)) {
+            ColgramInfiniteStorage.promoteDeletedMediaToPermanentPin(
+                    appContext, resolveAccountOrSelected(account), dialogId, messageId, mergedPath);
+        }
     }
 
     public static LiveMediaSnapshot peekLiveMediaSnapshot(long dialogId, int messageId) {
@@ -1643,19 +2258,21 @@ public class ColgramHookHandler {
         String key = accountMsgKey(acc, dialogId, messageId);
         String livePrev = LIVE_TEXT_SNAPSHOTS.get(key);
         String livePrevEnt = LIVE_ENTITIES_SNAPSHOTS.get(key);
-        String prevText = (livePrev != null && !livePrev.isEmpty()) ? livePrev : fallbackStoredText;
-        String prevEnt = (livePrev != null && !livePrev.isEmpty()) ? livePrevEnt : fallbackEntitiesJson;
+        String prevText = livePrev != null ? livePrev : fallbackStoredText;
+        String prevEnt = livePrev != null ? livePrevEnt : fallbackEntitiesJson;
         String safeNew = newText == null ? "" : newText;
         String safeNewEnt = newEntitiesJson == null ? "" : newEntitiesJson;
         String safePrevEnt = prevEnt == null ? "" : prevEnt;
         boolean textChanged = prevText != null && !prevText.equals(safeNew);
         boolean entChanged = prevText != null && !safePrevEnt.equals(safeNewEnt);
-        if (prevText != null && !prevText.trim().isEmpty() && (textChanged || entChanged)) {
+        if (prevText != null && (textChanged || entChanged)
+                && (!prevText.trim().isEmpty() || !safeNew.trim().isEmpty())) {
             final long ts = editTimestampMs > 0 ? editTimestampMs : System.currentTimeMillis();
             final Context ctx = appContext;
             if (asyncPersist) {
-                editHistoryExecutor.execute(() ->
-                        ColgramDatabase.getInstance(ctx).saveMessageEdit(acc, dialogId, messageId, prevText, prevEnt, ts));
+                String spool = formatEditSpoolLine(acc, dialogId, messageId, prevText, prevEnt, ts);
+                editHistoryExecutor.execute(new SpoolableTask(spool, () ->
+                        ColgramDatabase.getInstance(ctx).saveMessageEdit(acc, dialogId, messageId, prevText, prevEnt, ts)));
             } else {
                 ColgramDatabase.getInstance(ctx).saveMessageEdit(acc, dialogId, messageId, prevText, prevEnt, ts);
             }
@@ -1665,15 +2282,10 @@ public class ColgramHookHandler {
                         acc, dialogId, meta.isMuted, meta.isChannel, meta.isSelfAction, meta.chatTitle, prevText, safeNew);
             } catch (Throwable ignored) {}
         }
-        if (!safeNew.isEmpty()) {
-            LIVE_TEXT_SNAPSHOTS.put(key, safeNew);
-            if (!safeNewEnt.isEmpty()) {
-                LIVE_ENTITIES_SNAPSHOTS.put(key, safeNewEnt);
-            } else {
-                LIVE_ENTITIES_SNAPSHOTS.remove(key);
-            }
+        LIVE_TEXT_SNAPSHOTS.put(key, safeNew);
+        if (!safeNewEnt.isEmpty()) {
+            LIVE_ENTITIES_SNAPSHOTS.put(key, safeNewEnt);
         } else {
-            LIVE_TEXT_SNAPSHOTS.remove(key);
             LIVE_ENTITIES_SNAPSHOTS.remove(key);
         }
     }
@@ -1720,29 +2332,55 @@ public class ColgramHookHandler {
                                                  int newMediaType, String newLocalPath, String newFileName,
                                                  long newFileSize, String newMimeType, long newRemoteId,
                                                  long editTimestampMs) {
-        if (!ColgramConfig.isEditHistoryEnabled() || appContext == null) {
+        hookOnMediaChangedWithNew(account, dialogId, messageId, newMediaType, newLocalPath, newFileName,
+                newFileSize, newMimeType, newRemoteId, null, editTimestampMs);
+    }
+
+    public static String getLiveMediaTlB64ForTest(int account, long dialogId, int messageId) {
+        if (dialogId == 0 || messageId == 0) return null;
+        LiveMediaSnapshot snap = LIVE_MEDIA_SNAPSHOTS.get(accountMsgKey(account, dialogId, messageId));
+        return snap != null ? snap.mediaTlB64 : null;
+    }
+
+    public static void hookOnMediaChangedWithNew(int account, long dialogId, int messageId,
+                                                 int newMediaType, String newLocalPath, String newFileName,
+                                                 long newFileSize, String newMimeType, long newRemoteId,
+                                                 String newMediaTlB64, long editTimestampMs) {
+        if (!ColgramConfig.isEditHistoryEnabled()) {
             return;
         }
         if (dialogId == 0 || messageId == 0) return;
         final int acc = resolveAccountOrSelected(account);
         String key = accountMsgKey(acc, dialogId, messageId);
         LiveMediaSnapshot prev = LIVE_MEDIA_SNAPSHOTS.get(key);
-        if (prev != null && prev.remoteId != 0 && prev.remoteId != newRemoteId) {
+        if (appContext != null && prev != null && prev.remoteId != 0 && prev.remoteId != newRemoteId) {
             final long ts = editTimestampMs > 0 ? editTimestampMs : System.currentTimeMillis();
             final Context ctx = appContext;
-            editHistoryExecutor.execute(() -> {
+            String spool = formatMediaSpoolLine(acc, dialogId, messageId, prev.mediaType, prev.localPath,
+                    prev.fileName, prev.fileSize, prev.mimeType, prev.remoteId, ts, prev.mediaTlB64);
+            // Offload heavy revision file copy + SHA-256 + fsync onto mediaCopyExecutor (never stall editHistoryExecutor!).
+            mediaCopyExecutor.execute(new SpoolableTask(spool, () -> {
                 String sandboxCopy = prev.localPath != null
                         ? colgramCopyRevisionFile(prev.localPath, prev.fileName)
                         : null;
+                boolean copiedOk = sandboxCopy != null;
                 if (sandboxCopy == null) sandboxCopy = prev.localPath;
-                ColgramDatabase.getInstance(ctx).saveMediaRevision(
-                        acc, dialogId, messageId, prev.mediaType, sandboxCopy, prev.fileName,
-                        prev.fileSize, prev.mimeType, prev.remoteId, ts, prev.mediaTlB64);
-            });
+                if (sandboxCopy != null && !sandboxCopy.isEmpty()) {
+                    ColgramInfiniteStorage.promoteDeletedMediaToPermanentPin(ctx, acc, dialogId, messageId, sandboxCopy);
+                }
+                final String finalCopy = sandboxCopy;
+                editHistoryExecutor.execute(new SpoolableTask(spool, () ->
+                        ColgramDatabase.getInstance(ctx).saveMediaRevision(
+                                acc, dialogId, messageId, prev.mediaType, finalCopy, prev.fileName,
+                                prev.fileSize, prev.mimeType, prev.remoteId, ts, prev.mediaTlB64, copiedOk)));
+            }));
         }
         if (newRemoteId != 0) {
+            String preservedTl = (newMediaTlB64 != null && !newMediaTlB64.isEmpty())
+                    ? newMediaTlB64
+                    : ((prev != null && prev.remoteId == newRemoteId) ? prev.mediaTlB64 : null);
             LIVE_MEDIA_SNAPSHOTS.put(key, new LiveMediaSnapshot(
-                    newMediaType, newLocalPath, newFileName, newFileSize, newMimeType, newRemoteId));
+                    newMediaType, newLocalPath, newFileName, newFileSize, newMimeType, newRemoteId, preservedTl));
         }
     }
 
@@ -1805,21 +2443,21 @@ public class ColgramHookHandler {
     public static void purgeMessagesCompletely(int account, long dialogId, java.util.Collection<Integer> messageIds) {
         if (dialogId == 0 || messageIds == null || messageIds.isEmpty()) return;
         final int acc = resolveAccountOrSelected(account);
-        java.util.ArrayList<Integer> positiveIds = null;
+        java.util.ArrayList<Integer> validIds = null;
         for (Integer id : messageIds) {
             if (id != null && id != 0) {
                 markForcePurged(acc, dialogId, id);
-                if (id > 0) {
-                    if (positiveIds == null) {
-                        positiveIds = new java.util.ArrayList<>(messageIds.size());
+                if (isValidMessageIdForDialog(dialogId, id)) {
+                    if (validIds == null) {
+                        validIds = new java.util.ArrayList<>(messageIds.size());
                     }
-                    positiveIds.add(id);
+                    validIds.add(id);
                 }
             }
         }
-        if (positiveIds != null && appContext != null) {
+        if (validIds != null && appContext != null) {
             final ColgramDatabase db = ColgramDatabase.getInstance(appContext);
-            final java.util.ArrayList<Integer> toPurge = positiveIds;
+            final java.util.ArrayList<Integer> toPurge = validIds;
             db.purgeMessagesMemoryOnly(acc, dialogId, toPurge);
             hookIoExecutor.execute(() -> db.purgeMessagesFromDiskOnly(acc, dialogId, toPurge));
         }
@@ -1856,7 +2494,7 @@ public class ColgramHookHandler {
     }
 
     public static boolean isMessageMarkedDeleted(int account, long dialogId, int messageId) {
-        if (!ColgramConfig.isAntiDeleteEnabled() || appContext == null || dialogId == 0L || messageId <= 0) {
+        if (!ColgramConfig.isAntiDeleteEnabled() || appContext == null || !isValidMessageIdForDialog(dialogId, messageId)) {
             return false;
         }
         try {
@@ -1922,7 +2560,7 @@ public class ColgramHookHandler {
             if (ids == null) continue;
             for (int j = 0; j < ids.size(); j++) {
                 Integer mid = ids.get(j);
-                if (mid != null && mid > 0) {
+                if (mid != null && isValidMessageIdForDialog(keys.get(i), mid)) {
                     seen.add(mid);
                 }
             }
@@ -1941,21 +2579,21 @@ public class ColgramHookHandler {
         if (messageIds == null || messageIds.isEmpty()) return 0;
         java.util.ArrayList<Long> keys = buildCleanupDialogKeys(dialogId, channelId);
         if (keys.isEmpty()) return 0;
-        java.util.LinkedHashSet<Integer> uniquePositive = new java.util.LinkedHashSet<>();
+        java.util.LinkedHashSet<Integer> uniqueValid = new java.util.LinkedHashSet<>();
         for (Integer mid : messageIds) {
-            if (mid != null && mid > 0) {
-                uniquePositive.add(mid);
+            if (mid != null && isValidMessageIdForDialog(dialogId, mid)) {
+                uniqueValid.add(mid);
             }
         }
-        if (uniquePositive.isEmpty()) return 0;
-        java.util.ArrayList<Integer> batch = new java.util.ArrayList<>(uniquePositive);
+        if (uniqueValid.isEmpty()) return 0;
+        java.util.ArrayList<Integer> batch = new java.util.ArrayList<>(uniqueValid);
         int acc = resolveAccountOrSelected(account);
         for (int i = 0; i < keys.size(); i++) {
             long key = keys.get(i);
             purgeMessagesCompletely(acc, key, batch);
             if (appContext != null) {
                 try {
-                    ColgramInfiniteStorage.unpinAntiDeleteMessages(appContext, key, batch);
+                    ColgramInfiniteStorage.unpinAntiDeleteMessages(appContext, acc, key, batch);
                 } catch (Throwable ignored) {}
             }
         }
@@ -2049,8 +2687,12 @@ public class ColgramHookHandler {
                                            String mediaTlB64) {
         if (!ColgramConfig.isEditHistoryEnabled() || appContext == null) return;
         if (dialogId == 0 || messageId == 0) return;
+        int acc = resolveAccountOrSelected(account);
+        if (localPath != null && !localPath.isEmpty()) {
+            ColgramInfiniteStorage.promoteDeletedMediaToPermanentPin(appContext, acc, dialogId, messageId, localPath);
+        }
         ColgramDatabase.getInstance(appContext).saveMediaRevision(
-                resolveAccountOrSelected(account), dialogId, messageId, mediaType, localPath, fileName, fileSize,
+                acc, dialogId, messageId, mediaType, localPath, fileName, fileSize,
                 mimeType, remoteId, editDate, mediaTlB64);
     }
 
@@ -2081,8 +2723,11 @@ public class ColgramHookHandler {
         if (dialogId == 0 || messageId == 0) return;
         final Context ctx = appContext;
         final int acc = resolveAccountOrSelected(account);
-        editHistoryExecutor.execute(() -> {
+        String spool = formatMediaSpoolLine(acc, dialogId, messageId, mediaType, sourcePath,
+                fileName, fileSize, mimeType, remoteId, editDate, mediaTlB64);
+        mediaCopyExecutor.execute(new SpoolableTask(spool, () -> {
             String finalPath = null;
+            boolean verifiedFile = false;
             if (sourcePath != null && !sourcePath.isEmpty()) {
                 try {
                     File src = new File(sourcePath);
@@ -2090,11 +2735,15 @@ public class ColgramHookHandler {
                     if (src.isFile() && src.length() > 0) {
                         if (src.getAbsolutePath().startsWith(histDir.getAbsolutePath())) {
                             finalPath = src.getAbsolutePath();
+                            verifiedFile = true;
                         } else {
                             finalPath = colgramCopyRevisionFile(sourcePath, fileName);
+                            verifiedFile = finalPath != null;
                         }
                     }
-                } catch (Throwable ignored) {}
+                } catch (Throwable t) {
+                    ColgramCrashGuard.recordNonFatal("media_rev_copy", t);
+                }
             }
             long actualSize = fileSize;
             if (finalPath != null && actualSize <= 0L) {
@@ -2103,10 +2752,18 @@ public class ColgramHookHandler {
                     if (len > 0L) actualSize = len;
                 } catch (Throwable ignored) {}
             }
-            ColgramDatabase.getInstance(ctx).saveMediaRevision(
-                    acc, dialogId, messageId, mediaType, finalPath, fileName, actualSize,
-                    mimeType, remoteId, editDate, mediaTlB64);
-        });
+            final String fp = finalPath;
+            final long sz = actualSize;
+            final boolean vf = verifiedFile;
+            if (fp != null && !fp.isEmpty()) {
+                ColgramInfiniteStorage.promoteDeletedMediaToPermanentPin(ctx, acc, dialogId, messageId, fp);
+            } else if (sourcePath != null && !sourcePath.isEmpty()) {
+                ColgramInfiniteStorage.promoteDeletedMediaToPermanentPin(ctx, acc, dialogId, messageId, sourcePath);
+            }
+            editHistoryExecutor.execute(new SpoolableTask(spool, () -> ColgramDatabase.getInstance(ctx).saveMediaRevision(
+                    acc, dialogId, messageId, mediaType, fp, fileName, sz,
+                    mimeType, remoteId, editDate, mediaTlB64, vf)));
+        }));
     }
 
     /** Persists inline stripped/cached JPEG bytes into media_history as an instant preview fallback. */
@@ -2145,16 +2802,18 @@ public class ColgramHookHandler {
         }
         final Context ctx = appContext;
         final int acc = resolveAccountOrSelected(account);
-        editHistoryExecutor.execute(() -> {
+        mediaCopyExecutor.execute(() -> {
             String sandbox = colgramCopyRevisionFile(downloadedSourcePath, fileName);
             if (sandbox != null) {
+                ColgramInfiniteStorage.promoteDeletedMediaToPermanentPin(ctx, acc, dialogId, messageId, sandbox);
                 long sz = fileSize;
                 try {
                     long len = new File(sandbox).length();
                     if (len > 0L) sz = len;
                 } catch (Throwable ignored) {}
-                ColgramDatabase.getInstance(ctx).updateMediaRevisionLocalPath(
-                        acc, dialogId, messageId, remoteId, sandbox, sz);
+                final long finalSz = sz;
+                editHistoryExecutor.execute(() -> ColgramDatabase.getInstance(ctx).updateMediaRevisionLocalPath(
+                        acc, dialogId, messageId, remoteId, sandbox, finalSz));
             }
         });
     }
@@ -2203,6 +2862,64 @@ public class ColgramHookHandler {
         } catch (Throwable t) {
             return null;
         }
+    }
+
+    /**
+     * Moves live-snapshot revision file copying off the caller thread (e.g. MessagesController
+     * stageQueue / UI thread) onto {@code mediaCopyExecutor}. Immediately records {@code sourcePath}
+     * in {@code LIVE_MEDIA_SNAPSHOTS}, then replaces it with the deduplicated sandbox copy once done.
+     */
+    public static void copyRevisionFileAsync(int account, long dialogId, int messageId, int mediaType,
+                                             String sourcePath, String fileName, long fileSize,
+                                             String mimeType, long remoteId, String mediaTlB64) {
+        if (dialogId == 0L || messageId == 0 || remoteId == 0L) return;
+        final int acc = resolveAccountOrSelected(account);
+        recordLiveMediaSnapshot(acc, dialogId, messageId, mediaType, sourcePath, fileName, fileSize, mimeType, remoteId, mediaTlB64);
+        if (appContext == null || sourcePath == null || sourcePath.isEmpty()) return;
+        final Context ctx = appContext;
+        mediaCopyExecutor.execute(() -> {
+            String copied = colgramCopyRevisionFile(sourcePath, fileName);
+            if (copied == null || copied.isEmpty()) return;
+            long resolvedSize = fileSize;
+            if (resolvedSize <= 0L) {
+                try {
+                    long len = new File(copied).length();
+                    if (len > 0L) resolvedSize = len;
+                } catch (Throwable ignored) {}
+            }
+            String key = accountMsgKey(acc, dialogId, messageId);
+            synchronized (LIVE_MEDIA_SNAPSHOTS) {
+                LiveMediaSnapshot cur = LIVE_MEDIA_SNAPSHOTS.get(key);
+                if (cur != null && cur.remoteId == remoteId) {
+                    String mergedTl = (cur.mediaTlB64 != null && !cur.mediaTlB64.isEmpty())
+                            ? cur.mediaTlB64 : mediaTlB64;
+                    LIVE_MEDIA_SNAPSHOTS.put(key, new LiveMediaSnapshot(
+                            cur.mediaType, copied, cur.fileName,
+                            resolvedSize > 0L ? resolvedSize : cur.fileSize,
+                            cur.mimeType, cur.remoteId, mergedTl));
+                }
+            }
+            if (isMessageMarkedDeleted(acc, dialogId, messageId)) {
+                ColgramInfiniteStorage.promoteDeletedMediaToPermanentPin(ctx, acc, dialogId, messageId, copied);
+            }
+        });
+    }
+
+    /** Generic async revision-file copy onto {@code mediaCopyExecutor} with optional completion callback. */
+    public static void copyRevisionFileAsync(String sourcePath, String suggestedName,
+                                             java.util.function.Consumer<String> onCopied) {
+        if (sourcePath == null || sourcePath.isEmpty()) {
+            if (onCopied != null) onCopied.accept(null);
+            return;
+        }
+        mediaCopyExecutor.execute(() -> {
+            String copied = colgramCopyRevisionFile(sourcePath, suggestedName);
+            if (onCopied != null) {
+                try {
+                    onCopied.accept(copied);
+                } catch (Throwable ignored) {}
+            }
+        });
     }
 
     /** Existence probe used to gate the "Media History" menu entry. */
@@ -2292,6 +3009,11 @@ public class ColgramHookHandler {
     /** Allows viewing, re-opening, saving, and forwarding view-once / TTL media without expiry. */
     public static boolean shouldUnlockOneTimeMedia() {
         return ColgramConfig.isSaveOneTimeMediaEnabled();
+    }
+
+    /** Unified noforwards / save-restricted bypass gate across ChatActivity, PhotoViewer, ProfileActivity, and Stories. */
+    public static boolean shouldBypassNoForwards() {
+        return ColgramPremiumConfig.isBypassNoForwardsEnabled() || shouldUnlockOneTimeMedia();
     }
 
     /** Views stories anonymously without reporting stories.readStories to Telegram servers. */
@@ -2636,7 +3358,7 @@ public class ColgramHookHandler {
     public static void captureShadowMessageMetadata(int account, long dialogId, int messageId, long senderId,
                                                   int dateSec, int mediaType, long mediaSize,
                                                   String metaJson, String previewPath) {
-        if (appContext == null || dialogId == 0L || messageId <= 0) return;
+        if (appContext == null || !isValidMessageIdForDialog(dialogId, messageId)) return;
         ColgramShieldConfig.init(appContext);
         if (!ColgramShieldConfig.isLazyShadowVaultEnabled()) return;
         final int acc = resolveAccountOrSelected(account);
@@ -2671,7 +3393,7 @@ public class ColgramHookHandler {
                                                                    long senderId, int dateSec,
                                                                    long origSize, String metaJson,
                                                                    File alreadyLoadedImage) {
-        if (appContext == null || dialogId == 0L || messageId <= 0) return;
+        if (appContext == null || !isValidMessageIdForDialog(dialogId, messageId)) return;
         if (alreadyLoadedImage == null || !alreadyLoadedImage.isFile() || alreadyLoadedImage.length() <= 0L) return;
         ColgramShieldConfig.init(appContext);
         if (!ColgramShieldConfig.isLazyShadowVaultEnabled()) return;
@@ -2683,7 +3405,7 @@ public class ColgramHookHandler {
         final long os = origSize > 0L ? origSize : alreadyLoadedImage.length();
         final String mj = metaJson;
         final File src = alreadyLoadedImage;
-        hookIoExecutor.execute(() -> {
+        mediaCopyExecutor.execute(() -> {
             try {
                 File dir = ColgramStorageSandbox.getShadowPreviewsDir(appContext);
                 if (dir == null) return;
@@ -2705,10 +3427,18 @@ public class ColgramHookHandler {
                         }
                     }
                 }
-                String path = dest.isFile() ? dest.getAbsolutePath() : "";
-                ColgramDatabase.getInstance(appContext).upsertShadowMessage(
-                        acc, did, mid, sid, dt, 1, os, mj, path, false);
-            } catch (Throwable ignored) {}
+                final String path = dest.isFile() ? dest.getAbsolutePath() : "";
+                hookIoExecutor.execute(() -> {
+                    try {
+                        ColgramDatabase.getInstance(appContext).upsertShadowMessage(
+                                acc, did, mid, sid, dt, 1, os, mj, path, false);
+                    } catch (Throwable t) {
+                        ColgramCrashGuard.recordNonFatal("shadow_preview_db", t);
+                    }
+                });
+            } catch (Throwable t) {
+                ColgramCrashGuard.recordNonFatal("shadow_preview_transcode", t);
+            }
         });
     }
 
@@ -2725,7 +3455,7 @@ public class ColgramHookHandler {
     }
 
     public static String getShadowPreviewPath(int account, long dialogId, int messageId) {
-        if (appContext == null || dialogId == 0L || messageId <= 0) return null;
+        if (appContext == null || !isValidMessageIdForDialog(dialogId, messageId)) return null;
         final int acc = resolveAccountOrSelected(account);
         final String p = ColgramDatabase.getInstance(appContext).getShadowPreviewPath(acc, dialogId, messageId);
         if (p == null || p.isEmpty()) {
@@ -2734,13 +3464,15 @@ public class ColgramHookHandler {
         final String key = accountMsgKey(acc, dialogId, messageId);
         if (verifiedShadowPreviewKeys.put(key, Boolean.TRUE) == null) {
             final Context ctx = appContext;
-            hookIoExecutor.execute(() -> {
+            mediaCopyExecutor.execute(() -> {
                 try {
                     if (!new File(p).isFile()) {
                         verifiedShadowPreviewKeys.remove(key);
                         ColgramDatabase.getInstance(ctx).clearShadowPreviewPath(acc, dialogId, messageId);
                     }
-                } catch (Throwable ignored) {}
+                } catch (Throwable t) {
+                    ColgramCrashGuard.recordNonFatal("shadow_preview_verify", t);
+                }
             });
         }
         return p;
@@ -2751,9 +3483,11 @@ public class ColgramHookHandler {
         LIVE_MEDIA_SNAPSHOTS.clear();
         LIVE_ENTITIES_SNAPSHOTS.clear();
         LIVE_OUTGOING_KEYS.clear();
+        LIVE_PROFILE_SNAPSHOTS.clear();
         FORCE_PURGED_KEYS.clear();
         expandedSpamSessionKeys.clear();
         verifiedShadowPreviewKeys.clear();
+        spoolDirOverrideForTest = null;
         testSelectedAccount = -1;
     }
 

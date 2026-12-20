@@ -459,7 +459,7 @@ public final class ColgramColemailerEngine {
     private final Map<Long, QuietSnapshot> quietSnapshots = new LinkedHashMap<>();
     private final List<PingRpcRecord> rpcHistory = new ArrayList<>();
     private final List<DeliveryEntry> deliveryLog = new ArrayList<>();
-    private static final int MAX_DELIVERY_LOG = 128;
+    private static final int MAX_DELIVERY_LOG = 1024;
     public static final int MAX_FLOOD_BACKOFF_ENTRIES = 512;
     public static final int MAX_INFLIGHT_LEASE_ENTRIES = 512;
     public static final int MAX_FOLDER_TARGETS_CACHE = 128;
@@ -713,10 +713,13 @@ public final class ColgramColemailerEngine {
             long val = parseClampedLong(timeM.group(1), 0L, MAX_INTERVAL_SEC);
             String unit = timeM.group(0).toLowerCase(Locale.ROOT);
             long add = 0L;
-            if (unit.contains("сек") || unit.contains("sec") || unit.endsWith("s")) add = val;
-            else if (unit.contains("мин") || unit.contains("min") || unit.endsWith("m")) add = Math.min(MAX_INTERVAL_SEC, val * 60L);
-            else if (unit.contains("час") || unit.contains("hour") || unit.endsWith("h")) add = Math.min(MAX_INTERVAL_SEC, val * 3600L);
-            else if (unit.contains("дн") || unit.contains("сут") || unit.contains("day") || unit.endsWith("d")) add = Math.min(MAX_INTERVAL_SEC, val * 86400L);
+            if (unit.contains("мин") || unit.contains("min")) add = Math.min(MAX_INTERVAL_SEC, val * 60L);
+            else if (unit.contains("час") || unit.contains("hour")) add = Math.min(MAX_INTERVAL_SEC, val * 3600L);
+            else if (unit.contains("дн") || unit.contains("сут") || unit.contains("day")) add = Math.min(MAX_INTERVAL_SEC, val * 86400L);
+            else if (unit.contains("сек") || unit.contains("sec") || unit.endsWith("s")) add = val;
+            else if (unit.endsWith("m")) add = Math.min(MAX_INTERVAL_SEC, val * 60L);
+            else if (unit.endsWith("h")) add = Math.min(MAX_INTERVAL_SEC, val * 3600L);
+            else if (unit.endsWith("d")) add = Math.min(MAX_INTERVAL_SEC, val * 86400L);
             intervalSec = Math.min(MAX_INTERVAL_SEC, intervalSec + add);
         }
 
@@ -2358,6 +2361,9 @@ public final class ColgramColemailerEngine {
         return next != '!' && !Character.isWhitespace(next);
     }
 
+    private static final Pattern COMPOUND_DURATION_RE =
+            Pattern.compile("(\\d+)\\s*(дн[ейя]?|сут(?:ок|ки)?|days?|д|d|час(?:а|ов)?|hours?|hrs?|ч|h|мин(?:ут[ыа]?)?|mins?|м|m|сек(?:унд[ыа]?)?|secs?|с|s)?");
+
     private static int parseDurationMinutes(String arg) {
         if (arg == null) return -1;
         String t = arg.trim().toLowerCase(Locale.ROOT);
@@ -2365,22 +2371,31 @@ public final class ColgramColemailerEngine {
         if (t.equals("0") || t.equals("выкл") || t.equals("off") || t.equals("нет") || t.equals("убрать")) {
             return 0;
         }
-        String digits = NON_DIGITS_RE.matcher(t).replaceAll("");
-        if (digits.isEmpty()) return -1;
-        int val;
-        try {
-            val = Integer.parseInt(digits);
-        } catch (NumberFormatException ignored) {
-            return -1;
+        Matcher m = COMPOUND_DURATION_RE.matcher(t);
+        long totalMin = 0L;
+        boolean matched = false;
+        while (m.find()) {
+            matched = true;
+            long val;
+            try {
+                val = Long.parseLong(m.group(1));
+            } catch (NumberFormatException ignored) {
+                return -1;
+            }
+            if (val <= 0L) continue;
+            String u = m.group(2);
+            if (u == null || u.isEmpty() || u.startsWith("м") || u.startsWith("m")) {
+                totalMin += val;
+            } else if (u.startsWith("д") || u.startsWith("d") || u.startsWith("сут")) {
+                totalMin += val * 1440L;
+            } else if (u.startsWith("ч") || u.startsWith("h")) {
+                totalMin += val * 60L;
+            } else if (u.startsWith("с") || u.startsWith("s")) {
+                totalMin += Math.max(1L, val / 60L);
+            }
+            if (totalMin >= 43200L) return 43200;
         }
-        if (val <= 0) return 0;
-        if (t.contains("д") || t.contains("d")) {
-            return Math.min(43200, val * 1440);
-        }
-        if (t.contains("ч") || t.contains("h")) {
-            return Math.min(43200, val * 60);
-        }
-        return Math.min(43200, val);
+        return matched ? (int) Math.min(43200L, totalMin) : -1;
     }
 
     private static int parseDurationSeconds(String arg) {
@@ -2390,22 +2405,31 @@ public final class ColgramColemailerEngine {
         if (t.equals("0") || t.equals("выкл") || t.equals("off") || t.equals("нет") || t.equals("убрать")) {
             return 0;
         }
-        String digits = NON_DIGITS_RE.matcher(t).replaceAll("");
-        if (digits.isEmpty()) return -1;
-        int val;
-        try {
-            val = Integer.parseInt(digits);
-        } catch (NumberFormatException ignored) {
-            return -1;
+        Matcher m = COMPOUND_DURATION_RE.matcher(t);
+        long totalSec = 0L;
+        boolean matched = false;
+        while (m.find()) {
+            matched = true;
+            long val;
+            try {
+                val = Long.parseLong(m.group(1));
+            } catch (NumberFormatException ignored) {
+                return -1;
+            }
+            if (val <= 0L) continue;
+            String u = m.group(2);
+            if (u == null || u.isEmpty() || u.startsWith("с") || u.startsWith("s")) {
+                totalSec += val;
+            } else if (u.startsWith("д") || u.startsWith("d") || u.startsWith("сут")) {
+                totalSec += val * 86400L;
+            } else if (u.startsWith("ч") || u.startsWith("h")) {
+                totalSec += val * 3600L;
+            } else if (u.startsWith("м") || u.startsWith("m")) {
+                totalSec += val * 60L;
+            }
+            if (totalSec >= 86400L) return 86400;
         }
-        if (val <= 0) return 0;
-        if (t.contains("ч") || t.contains("h")) {
-            return Math.min(86400, val * 3600);
-        }
-        if (t.contains("м") || t.contains("m")) {
-            return Math.min(86400, val * 60);
-        }
-        return Math.min(86400, val);
+        return matched ? (int) Math.min(86400L, totalSec) : -1;
     }
 
     /**
@@ -2661,12 +2685,19 @@ public final class ColgramColemailerEngine {
     public synchronized BroadcastCampaign nextRotationCampaign(String rotationName, long chatId) {
         RotationRule r = rotations.get(rotationName);
         if (r == null || r.campaignNames.isEmpty()) return null;
-        int idx = r.chatCursor.getOrDefault(chatId, 0) % r.campaignNames.size();
-        String chosen = r.campaignNames.get(idx);
-        r.chatCursor.put(chatId, (idx + 1) % r.campaignNames.size());
-        trimTrackingMap(r.chatCursor, MAX_ROTATION_CURSORS);
-        persistIfBound();
-        return campaigns.get(chosen);
+        int size = r.campaignNames.size();
+        int startIdx = Math.floorMod(r.chatCursor.getOrDefault(chatId, 0), size);
+        for (int step = 0; step < size; step++) {
+            int idx = (startIdx + step) % size;
+            BroadcastCampaign candidate = campaigns.get(r.campaignNames.get(idx));
+            if (candidate != null && hasCampaignPayload(candidate) && candidate.enabled) {
+                r.chatCursor.put(chatId, (idx + 1) % size);
+                trimTrackingMap(r.chatCursor, MAX_ROTATION_CURSORS);
+                persistIfBound();
+                return candidate;
+            }
+        }
+        return null;
     }
 
     /** Resolves any active RotationRule containing {@code baseCampaign}; falls back to {@code baseCampaign}. */
@@ -3045,7 +3076,7 @@ public final class ColgramColemailerEngine {
         }
         for (RotationRule rot : rotations.values()) {
             sb.append("ROT\t").append(esc(rot.name)).append('\t')
-                    .append(esc(String.join(",", rot.campaignNames))).append('\n');
+                    .append(esc(String.join("\u001F", rot.campaignNames))).append('\n');
         }
         return sb.toString();
     }
@@ -3112,7 +3143,11 @@ public final class ColgramColemailerEngine {
                     }
                     String btnLayout = unesc(p[10]);
                     if (!btnLayout.isEmpty()) {
-                        c.buttons.addAll(parseButtonLayout(btnLayout));
+                        try {
+                            c.buttons.addAll(parseButtonLayout(btnLayout));
+                        } catch (IllegalArgumentException ignored) {
+                            // Drop corrupt button layout without discarding the whole campaign record.
+                        }
                     }
                     if (p.length >= 12 && !p[11].trim().isEmpty()) {
                         try {
@@ -3201,7 +3236,8 @@ public final class ColgramColemailerEngine {
                     String name = unesc(p[1]);
                     String joined = unesc(p[2]);
                     List<String> names = new ArrayList<>();
-                    for (String item : joined.split(",")) {
+                    String delim = joined.indexOf('\u001F') >= 0 ? "\u001F" : ",";
+                    for (String item : joined.split(delim)) {
                         if (!item.trim().isEmpty()) names.add(item.trim());
                     }
                     if (!names.isEmpty()) rotations.put(name, new RotationRule(name, names));

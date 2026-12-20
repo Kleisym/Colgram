@@ -269,12 +269,12 @@ public final class ColgramNativeTagsBridge {
         }
 
         ColgramSavedTagsStore.setMessageTags(ApplicationLoader.applicationContext, account, msgId, topicId, keys);
-        if (msgObj.messageOwner != null) {
-            MessageObject.updateReactions(msgObj.messageOwner, localReactions);
-        }
         MessagesStorage.getInstance(account).updateMessageReactions(selfId, msgId, localReactions);
 
         AndroidUtilities.runOnUIThread(() -> {
+            if (msgObj.messageOwner != null) {
+                MessageObject.updateReactions(msgObj.messageOwner, localReactions);
+            }
             NotificationCenter.getInstance(account).postNotificationName(
                     NotificationCenter.didUpdateReactions, selfId, msgId, localReactions);
             MessagesController mc = MessagesController.getInstance(account);

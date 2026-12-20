@@ -267,17 +267,6 @@ public final class ColgramGuideStageView extends View {
         cancelAnimator();
     }
 
-    private boolean isSystemPowerSave() {
-        Context ctx = getContext();
-        if (ctx == null || Build.VERSION.SDK_INT < 21) return false;
-        try {
-            PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
-            return pm != null && pm.isPowerSaveMode();
-        } catch (Throwable ignored) {
-            return false;
-        }
-    }
-
     private long lastStageFrameMs;
 
     private boolean canAnimateNow() {
@@ -287,11 +276,7 @@ public final class ColgramGuideStageView extends View {
         }
         if (ApplicationLoader.mainInterfacePaused) return false;
         Context ctx = getContext();
-        if (ColgramPowerGuard.isPowerSaveMode(ctx)
-                || ColgramPowerGuard.isThermalThrottled(ctx)
-                || ColgramPowerGuard.shouldThrottle(ctx)
-                || org.colgram.core.ColgramOptimizer.shouldUseLowPowerUiMotion(ctx)
-                || isSystemPowerSave()) {
+        if (!org.colgram.core.ColgramOptimizer.snapshotMotionState(ctx)) {
             return false;
         }
         if (Build.VERSION.SDK_INT >= 26 && !ValueAnimator.areAnimatorsEnabled()) return false;
@@ -312,7 +297,7 @@ public final class ColgramGuideStageView extends View {
                         cancelAnimator();
                         return;
                     }
-                    long stepMs = Math.max(24L, org.colgram.core.ColgramOptimizer.getUiMotionFrameIntervalMs(getContext()));
+                    long stepMs = Math.max(24L, org.colgram.core.ColgramOptimizer.cachedUiMotionFrameIntervalMs(getContext()));
                     long nowMs = android.os.SystemClock.uptimeMillis();
                     if (nowMs - lastStageFrameMs < stepMs) {
                         return;
@@ -327,10 +312,7 @@ public final class ColgramGuideStageView extends View {
         } else {
             cancelAnimator();
             Context ctx = getContext();
-            if (!motionEnabled || ColgramPowerGuard.isPowerSaveMode(ctx)
-                    || ColgramPowerGuard.isThermalThrottled(ctx)
-                    || ColgramPowerGuard.shouldThrottle(ctx)
-                    || org.colgram.core.ColgramOptimizer.shouldUseLowPowerUiMotion(ctx)
+            if (!motionEnabled || !org.colgram.core.ColgramOptimizer.snapshotMotionState(ctx)
                     || (Build.VERSION.SDK_INT >= 26 && !ValueAnimator.areAnimatorsEnabled())) {
                 phase = STATIC_KEYFRAME_PHASE;
             }

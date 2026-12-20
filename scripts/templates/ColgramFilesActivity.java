@@ -212,9 +212,13 @@ public class ColgramFilesActivity extends BaseFragment {
 
     private boolean isInsideSandbox(File dir) {
         if (sandboxRoot == null || dir == null) return false;
-        String r = sandboxRoot.getAbsolutePath();
-        String p = dir.getAbsolutePath();
-        return p.equals(r) || p.startsWith(r + File.separator);
+        try {
+            String r = sandboxRoot.getCanonicalPath();
+            String p = dir.getCanonicalPath();
+            return p.equals(r) || p.startsWith(r + File.separator);
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     private void reload() {
@@ -542,10 +546,11 @@ public class ColgramFilesActivity extends BaseFragment {
                 "256 МБ",
                 "512 МБ (Рекомендуется)",
                 "1 ГБ",
+                "1,5 ГБ",
                 "2 ГБ",
                 "Без лимита"
         };
-        final int[] capsMb = new int[]{256, 512, 1024, 2048, 0};
+        final int[] capsMb = new int[]{256, 512, 1024, 1536, 2048, 0};
         int curCap = (!ColgramShieldConfig.isStorageCapEnabled() || ColgramConfig.isUnlimitedMemoryEnabled())
                 ? 0 : ColgramShieldConfig.getStorageHardCapMb();
         int sel = 1;
@@ -657,11 +662,20 @@ public class ColgramFilesActivity extends BaseFragment {
                 "Создать",
                 rawInput -> {
                     String raw = rawInput == null ? "" : rawInput.trim();
-                    final String name = raw.replaceAll("[\\\\/:*?\"<>|]", "_");
+                    final String name = org.colgram.core.ColgramFileSafetyPolicy.sanitizeFilename(
+                            raw.replaceAll("[\\\\/:*?\"<>|]", "_"));
                     final File dir = currentDir;
-                    if (name.isEmpty() || dir == null) return;
+                    if (name.isEmpty() || ".".equals(name) || "..".equals(name) || dir == null) return;
                     safeImportExecute(() -> {
                         File sub = new File(dir, name);
+                        if (!isInsideSandbox(sub)) {
+                            AndroidUtilities.runOnUIThread(() -> {
+                                if (!destroyed) {
+                                    ColgramUiKit.showNotice(this, R.drawable.msg_info, "Недопустимое имя папки", true);
+                                }
+                            });
+                            return;
+                        }
                         final boolean ok = sub.exists() || sub.mkdirs();
                         AndroidUtilities.runOnUIThread(() -> {
                             if (destroyed) return;
@@ -824,10 +838,19 @@ public class ColgramFilesActivity extends BaseFragment {
                 "Сохранить",
                 inputRaw -> {
                     String raw = inputRaw == null ? "" : inputRaw.trim();
-                    final String next = raw.replaceAll("[\\\\/:*?\"<>|]", "_");
-                    if (next.isEmpty()) return;
+                    final String next = org.colgram.core.ColgramFileSafetyPolicy.sanitizeFilename(
+                            raw.replaceAll("[\\\\/:*?\"<>|]", "_"));
+                    if (next.isEmpty() || ".".equals(next) || "..".equals(next)) return;
                     safeImportExecute(() -> {
                         File dest = new File(file.getParentFile(), next);
+                        if (!isInsideSandbox(dest)) {
+                            AndroidUtilities.runOnUIThread(() -> {
+                                if (!destroyed) {
+                                    ColgramUiKit.showNotice(this, R.drawable.msg_info, "Недопустимое имя файла", true);
+                                }
+                            });
+                            return;
+                        }
                         final boolean ok = !dest.exists() && file.renameTo(dest);
                         AndroidUtilities.runOnUIThread(() -> {
                             if (destroyed) return;
@@ -850,11 +873,16 @@ public class ColgramFilesActivity extends BaseFragment {
         final Context appCtx = act != null ? act.getApplicationContext() : ApplicationLoader.applicationContext;
         final File dirForStats = currentDir;
         safeBgExecute(() -> {
+            long fileSizeBefore = 0L;
             boolean deleted = false;
             try {
+                fileSizeBefore = file.isFile() ? file.length() : 0L;
                 deleted = file.delete();
             } catch (Throwable ignored) {}
             final boolean ok = deleted;
+            if (ok) {
+                org.colgram.core.ColgramStorageCapEnforcer.onFileDeleted(file, fileSizeBefore);
+            }
             final String formattedStats;
             if (ok && dirForStats != null) {
                 long[] st = ColgramStorageSandbox.computeDirStats(dirForStats);
@@ -921,10 +949,12 @@ public class ColgramFilesActivity extends BaseFragment {
         ClipData clip = data.getClipData();
         if (clip != null) {
             for (int i = 0; i < clip.getItemCount(); i++) {
-                Uri uri = clip.getItemAt(i).getUri();
+                ClipData.Item item = clip.getItemAt(i);
+                Uri uri = item != null ? item.getUri() : null;
                 if (uri != null) uris.add(uri);
             }
-        } else if (data.getData() != null) {
+        }
+        if (uris.isEmpty() && data.getData() != null) {
             uris.add(data.getData());
         }
         if (uris.isEmpty()) return;
@@ -940,8 +970,13 @@ public class ColgramFilesActivity extends BaseFragment {
             AndroidUtilities.runOnUIThread(() -> {
                 if (destroyed) return;
                 reload();
-                ColgramUiKit.showNotice(this, R.drawable.msg_check_s,
-                        "Скопировано в хранилище Colgram: " + total, false);
+                if (total > 0) {
+                    ColgramUiKit.showNotice(this, R.drawable.msg_check_s,
+                            "Скопировано в хранилище Colgram: " + total, false);
+                } else {
+                    ColgramUiKit.showNotice(this, R.drawable.msg_info,
+                            "Не удалось скопировать выбранные файлы", true);
+                }
             });
         });
     }
@@ -1004,14 +1039,22 @@ public class ColgramFilesActivity extends BaseFragment {
                     fos.flush();
                 }
                 if (!tmp.renameTo(out)) {
+                    boolean outCreated = false;
                     try (java.io.FileInputStream fis = new java.io.FileInputStream(tmp);
                          FileOutputStream fos = new FileOutputStream(out)) {
+                        outCreated = true;
                         byte[] buffer = new byte[512 * 1024];
                         int read;
                         while ((read = fis.read(buffer)) > 0) {
                             fos.write(buffer, 0, read);
                         }
                         fos.flush();
+                    } catch (Throwable copyErr) {
+                        if (outCreated && out.exists()) {
+                            //noinspection ResultOfMethodCallIgnored
+                            out.delete();
+                        }
+                        throw copyErr;
                     }
                     //noinspection ResultOfMethodCallIgnored
                     tmp.delete();

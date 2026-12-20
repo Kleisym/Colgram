@@ -216,23 +216,26 @@ class TestCg43BroadcastBgContracts(unittest.TestCase):
         resched_fn = _extract_method(bridge, "private static void rescheduleScheduler(boolean zeroDispatchGuard)")
         self.assertIn("ACCOUNT_MASK_MAX_RETRIES", resched_fn)
         self.assertIn("ACCOUNT_MASK_RETRY_DELAY_MS", resched_fn)
-        self.assertIn("if (safeDelay > 0L)", resched_fn)
-        self.assertIn("scheduleDozeResilientAlarm(nextScheduledRunAtMs);", resched_fn)
+        self.assertIn("if (alarmAtMs > nowMs)", resched_fn)
+        self.assertIn("scheduleDozeResilientAlarm(alarmAtMs);", resched_fn)
         self.assertIn("syncBackgroundBroadcastState(", resched_fn)
 
         # Verify submitActiveRunWorker acquires per-step wakeLock (sleepMs + 15s) and releases in finally
         worker_fn = _extract_method(bridge, "private static void submitActiveRunWorker(final ActiveRunState state)")
-        self.assertIn("sleepMs + ACTIVE_RUN_STEP_WAKELOCK_BUFFER_MS", worker_fn)
+        self.assertIn("ACTIVE_RUN_STEP_WAKELOCK_BUFFER_MS + 15_000L", worker_fn)
         self.assertIn("releaseWakeLockSafe(stepWakeLock);", worker_fn)
         self.assertIn("syncBackgroundBroadcastState(false);", worker_fn)
 
-        # Verify runDueBroadcastsOnUi + enqueueBroadcastDispatch cover maxQueuedDelayMs + 20s and release on drain/stop
+        # Verify runDueBroadcastsOnUi + enqueueBroadcastDispatch use bounded computeDispatchWakeLockHoldMs (<=15s) and release on drain/stop
         due_fn = _extract_method(bridge, "private static void runDueBroadcastsOnUi()")
-        self.assertIn("maxQueuedDelayMs + QUEUED_DISPATCH_WAKELOCK_BUFFER_MS", due_fn)
+        self.assertIn("computeDispatchWakeLockHoldMs(maxQueuedDelayMs)", due_fn)
+        self.assertIn("acquireOrExtendDispatchWakeLock(holdMs);", due_fn)
         enq_idx = bridge.find("long[] outDelayMs)")
         self.assertGreater(enq_idx, 0, "6-arg enqueueBroadcastDispatch(..., long[] outDelayMs) not found")
         enq_fn = _extract_method(bridge[enq_idx:], "long[] outDelayMs)")
-        self.assertIn("delayMs + QUEUED_DISPATCH_WAKELOCK_BUFFER_MS", enq_fn)
+        self.assertIn("computeDispatchWakeLockHoldMs(delayMs)", enq_fn)
+        self.assertIn("acquireOrExtendDispatchWakeLock(initialHoldMs);", enq_fn)
+        self.assertIn("ALARM_DISPATCH_WAKELOCK_MS", enq_fn)
         self.assertIn("releaseDispatchWakeLock(false);", enq_fn)
         stop_fn = _extract_method(bridge, "public static void stopScheduler()")
         self.assertIn("releaseDispatchWakeLock(true);", stop_fn)

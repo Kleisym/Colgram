@@ -198,15 +198,17 @@ public final class ColgramCallRoutes {
 
     /** Track explicit routes after start, not just while constructing the media engine. */
     public static Runnable watch(Context context, Mode selected, Runnable onLost) {
+        final Context appCtx = context != null ? context.getApplicationContext() : null;
         final class Watch implements Runnable {
             boolean stopped;
             @Override public void run() {
                 if (stopped) return;
-                if (!verdict(context, selected).allowed) {
+                if (!verdict(appCtx, selected).allowed) {
                     stopped = true;
                     onLost.run();
                 } else {
-                    callRouteHandler.postDelayed(this, 750L);
+                    long delayMs = org.colgram.core.ColgramOptimizer.snapshotMotionState(appCtx) ? 1500L : 3000L;
+                    callRouteHandler.postDelayed(this, delayMs);
                 }
             }
         }

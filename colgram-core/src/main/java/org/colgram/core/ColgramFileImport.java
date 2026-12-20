@@ -251,12 +251,14 @@ public final class ColgramFileImport {
         if (clip != null) {
             int count = clip.getItemCount();
             for (int i = 0; i < count; i++) {
-                Uri u = clip.getItemAt(i) != null ? clip.getItemAt(i).getUri() : null;
+                ClipData.Item item = clip.getItemAt(i);
+                Uri u = item != null ? item.getUri() : null;
                 if (u != null) {
                     uris.add(u);
                 }
             }
-        } else if (data.getData() != null) {
+        }
+        if (uris.isEmpty() && data.getData() != null) {
             uris.add(data.getData());
         }
 
@@ -319,7 +321,10 @@ public final class ColgramFileImport {
                             staged.closeQuietly();
                         }
                     }
-                } catch (Throwable ignored) {
+                } catch (Throwable err) {
+                    try {
+                        android.util.Log.w("ColgramFileImport", "importUrisAsync failed: " + err.getMessage());
+                    } catch (Throwable ignored) {}
                 } finally {
                     closeAllAfdsQuietly(preopenedAfds);
                     activeImportSession.compareAndSet(session, null);
@@ -340,7 +345,7 @@ public final class ColgramFileImport {
         if (context == null || uri == null) {
             return null;
         }
-        Context appCtx = context.getApplicationContext();
+        Context appCtx = context.getApplicationContext() != null ? context.getApplicationContext() : context;
         ContentResolver cr = appCtx.getContentResolver();
         StagedUri staged = openStagedUriSync(appCtx, cr, uri);
         try {
@@ -576,6 +581,7 @@ public final class ColgramFileImport {
             }
 
             if (totalCopied == 0L) {
+                notifyRejected(session, displayName, "empty_file");
                 return null;
             }
             if (!shouldSkipDedupHash(totalCopied)) {
@@ -592,9 +598,17 @@ public final class ColgramFileImport {
 
             File dst = uniqueFile(inboxDir, displayName);
             if (!tmp.renameTo(dst)) {
+                boolean dstCreated = false;
                 try (InputStream fis = new FileInputStream(tmp);
                      OutputStream fos = new FileOutputStream(dst)) {
+                    dstCreated = true;
                     copyStream(fis, fos);
+                } catch (Throwable copyErr) {
+                    if (dstCreated && dst.exists()) {
+                        //noinspection ResultOfMethodCallIgnored
+                        dst.delete();
+                    }
+                    throw copyErr;
                 }
                 //noinspection ResultOfMethodCallIgnored
                 tmp.delete();

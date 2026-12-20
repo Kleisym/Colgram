@@ -325,11 +325,11 @@ public final class ColgramCg30TransportTest {
         int[] doze = ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_DOZE);
         check(active[0] == 24 && active[1] == 6 && active[2] == 3 && active[3] == 25_000,
                 "Cellular ACTIVE keepalive must be 24/6/3/25000, got " + Arrays.toString(active));
-        check(eco[0] == 27 && eco[3] == 28_000, "Cellular ECO keepalive must be 27s / 28000ms");
+        check(eco[0] == 90 && eco[3] == 40_000, "Cellular ECO keepalive must be 90s / 40000ms");
         check(doze[0] == 120 && doze[3] == 45_000, "Cellular DOZE keepalive must be 120s / 45000ms");
 
-        // 8. Right-sized thread pools (CG46 tightened: worker=48, handshake=24 == HANDSHAKE_SLOTS, dialRace=32, sysWide=128)
-        check(ColgramDpiBypass.maxWorkerPoolThreadsForTest() == 48, "workerPool cap must be 48");
+        // 8. Right-sized thread pools (CG47 tightened: worker=24, handshake=24 == HANDSHAKE_SLOTS, dialRace=32, sysWide=128)
+        check(ColgramDpiBypass.maxWorkerPoolThreadsForTest() == 24, "workerPool cap must be 24");
         check(ColgramDpiBypass.maxHandshakePoolThreadsForTest() == 24, "handshakePool cap must be 24");
         check(ColgramDpiBypass.maxDialRaceThreadsForTest() == 32, "dialRacePool cap must be 32");
         check(ColgramDpiBypass.maxSystemWideWorkerThreadsForTest() == 128, "systemWideWorkerPool cap must be 128");
@@ -386,19 +386,20 @@ public final class ColgramCg30TransportTest {
                     "Cellular prewarm targets must be {1, 2, 3, 4, 5, -2, -4}");
             ColgramTelegramWsBridge.setCellularNetwork(true);
             ColgramTrafficSaver.setMode(null, ColgramTrafficSaver.MODE_SMART);
-            for (int dc = 1; dc <= 5; dc++) {
-                check(ColgramTelegramWsBridge.effectivePrewarmCapFor(dc, false) == 1, "Cell DC" + dc + " control cap == 1");
+            check(ColgramTelegramWsBridge.effectivePrewarmCapFor(2, false) == 1, "MODE_SMART Cell primary DC2 control cap == 1");
+            for (int dc : new int[]{1, 3, 4, 5}) {
+                check(ColgramTelegramWsBridge.effectivePrewarmCapFor(dc, false) == 0, "MODE_SMART Cell non-primary DC" + dc + " control cap == 0");
             }
-            check(ColgramTelegramWsBridge.effectivePrewarmCapFor(2, true) == 1, "MODE_SMART Cell DC2 media cap == 1");
-            check(ColgramTelegramWsBridge.effectivePrewarmCapFor(4, true) == 1, "MODE_SMART Cell DC4 media cap == 1");
+            check(ColgramTelegramWsBridge.effectivePrewarmCapFor(2, true) == 1, "MODE_SMART Cell active DC2 media cap == 1");
+            check(ColgramTelegramWsBridge.effectivePrewarmCapFor(4, true) == 0, "MODE_SMART Cell non-active DC4 media cap == 0");
             ColgramTrafficSaver.setMode(null, ColgramTrafficSaver.MODE_OFF);
             check(ColgramTelegramWsBridge.effectivePrewarmCapFor(2, true) == 1, "MODE_OFF Cell DC2 media cap == 1");
+            check(ColgramTelegramWsBridge.effectivePrewarmCapFor(4, false) == 1, "MODE_OFF Cell DC4 control cap == 1");
+            check(ColgramTelegramWsBridge.effectivePrewarmCapFor(4, true) == 1, "MODE_OFF Cell DC4 media cap == 1");
             ColgramTrafficSaver.setMode(null, ColgramTrafficSaver.MODE_ULTRA);
             check(ColgramTelegramWsBridge.effectivePrewarmCapFor(2, true) == 0, "MODE_ULTRA Cell DC2 media cap == 0");
             ColgramTrafficSaver.resetForTest();
             ColgramShieldConfig.setDataSaverModeEnabled(false);
-            check(ColgramTelegramWsBridge.effectivePrewarmCapFor(4, false) == 1, "Cell DC4 control cap == 1");
-            check(ColgramTelegramWsBridge.effectivePrewarmCapFor(4, true) == 1, "Cell DC4 media cap == 1");
             check(ColgramTelegramWsBridge.effectivePrewarmCapFor(5, true) == 0, "Cell DC5 media cap == 0 unless touched");
 
             // Verify 80s-old cellular prewarm is NOT expired (< 90s TTL) and does NOT refresh (< 120s)
@@ -444,9 +445,9 @@ public final class ColgramCg30TransportTest {
             check(ColgramTelegramWsBridge.dnsFailureBackoffMs(true, 4) == 300_000L, "Cell DNS backoff #4 == 300s cap");
             check(ColgramTelegramWsBridge.dnsFailureBackoffMs(true, 9) == 300_000L, "Cell DNS backoff #9 == 300s cap");
 
-            // 5. Right-sized pools (CG41 P1-2: RACE_POOL=48, TCP_RACE_POOL=64 with bounded queues)
-            check(ColgramTelegramWsBridge.racePoolMaxThreadsForTest() == 48, "RACE_POOL must be 48");
-            check(ColgramTelegramWsBridge.tcpRacePoolMaxThreadsForTest() == 64, "TCP_RACE_POOL must be 64");
+            // 5. Right-sized pools (CG47: RACE_POOL=16, TCP_RACE_POOL=24 with bounded queues)
+            check(ColgramTelegramWsBridge.racePoolMaxThreadsForTest() == 16, "RACE_POOL must be 16");
+            check(ColgramTelegramWsBridge.tcpRacePoolMaxThreadsForTest() == 24, "TCP_RACE_POOL must be 24");
             check(ColgramTelegramWsBridge.prewarmPoolMaxThreadsForTest() == 4, "PREWARM_POOL must be 4");
         } finally {
             ColgramTelegramWsBridge.setRawPrewarmHealthProbeForTest(null);

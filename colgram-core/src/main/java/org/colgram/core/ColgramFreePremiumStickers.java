@@ -35,11 +35,11 @@ public final class ColgramFreePremiumStickers {
     public static final double MIN_VIDEO_DURATION_SEC = 0.1d;
     public static final double MAX_VIDEO_DURATION_SEC = 3.0d;
     public static final double DEFAULT_VIDEO_DURATION_SEC = 2.0d;
-    public static final long DOWNLOAD_WAIT_TIMEOUT_MS = 8_000L;
+    public static final long DOWNLOAD_WAIT_TIMEOUT_MS = 15_000L;
 
     public static final String CACHE_FILE_PREFIX = "colgram_free_sticker_";
     public static final long CACHE_MAX_AGE_MS = 30L * 60L * 1000L;
-    public static final int CACHE_MAX_FILES = 24;
+    public static final int CACHE_MAX_FILES = 96;
     public static final int MAX_ALT_LENGTH = 16;
     public static final String DEFAULT_STICKER_ALT = "\u2B50";
 

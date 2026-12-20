@@ -237,19 +237,18 @@ public final class ColgramCg45NetworkStabilityTest {
     private static void test2U2RuLteCgnatKeepalivesAndWatchdogResponsiveness() {
         resetState();
 
-        // 1. RU LTE CGNAT-safe cellular keepalive constants (< 28s)
+        // 1. Battery-safe cellular keepalive constants (24s FG active, 90s screen-off eco, 120s Doze)
         check(ColgramDpiBypass.ACTIVE_KEEPALIVE_IDLE_SEC <= 24
                         && ColgramDpiBypass.ACTIVE_KEEPALIVE_IDLE_SEC > 0,
                 "ACTIVE_KEEPALIVE_IDLE_SEC must be <= 24s, got " + ColgramDpiBypass.ACTIVE_KEEPALIVE_IDLE_SEC);
-        check(ColgramDpiBypass.ECO_KEEPALIVE_IDLE_SEC <= 28
-                        && ColgramDpiBypass.ECO_KEEPALIVE_IDLE_SEC > 0,
-                "ECO_KEEPALIVE_IDLE_SEC must be <= 28s, got " + ColgramDpiBypass.ECO_KEEPALIVE_IDLE_SEC);
+        checkEq(90, ColgramDpiBypass.ECO_KEEPALIVE_IDLE_SEC,
+                "ECO_KEEPALIVE_IDLE_SEC must be 90s to stop 27s radio wakeups");
 
         int[] cellActive = ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_ACTIVE);
         int[] cellEco = ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_ECO);
         int[] cellDoze = ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_DOZE);
-        check(cellActive[0] < 28 && cellEco[0] < 28,
-                "Cellular ACTIVE and ECO keepalive idles must stay < 28s for RU LTE CGNAT: active="
+        check(cellActive[0] < 28 && cellEco[0] == 90,
+                "Cellular ACTIVE < 28s and ECO == 90s: active="
                         + cellActive[0] + " eco=" + cellEco[0]);
         checkEq(120, cellDoze[0], "Deep OS Doze cellular keepalive remains 120s");
 
@@ -273,23 +272,22 @@ public final class ColgramCg45NetworkStabilityTest {
         // 1. Keepalive intervals prevent RU LTE CGNAT 30-60s carrier drops
         check(ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.H2_INTERACTIVE_THROTTLED_PING_INTERVAL_MS <= 25_000L,
                 "Interactive H2 keepalive must be <= 25_000L");
-        check(ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.H2_IDLE_PING_INTERVAL_MS <= 28_000L,
-                "Background cellular H2 keepalive must be <= 28_000L");
-        check(ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.H2_DEEP_DOZE_PING_INTERVAL_MS > 30_000L,
-                "Deep screen-off thermal/Doze H2 keepalive relaxes above 30s");
+        checkEq(45_000L, ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.H2_IDLE_PING_INTERVAL_MS,
+                "Screen-off H2 keepalive must be 45_000L");
+        checkEq(120_000L, ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.H2_DEEP_DOZE_PING_INTERVAL_MS,
+                "Deep screen-off thermal/Doze H2 keepalive must be 120_000L");
         check(ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.H2_PING_ACK_TIMEOUT_MS >= 9_000L,
                 "H2_PING_ACK_TIMEOUT_MS must be >= 9_000L");
         checkEq(8_000L, ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.H2_PING_RECENT_RX_GRACE_MS,
                 "Recent carrier RX grace window is 8_000L");
 
-        // Never 75_000L under warmOrHotThermal / screen ON / background cellular!
         check(ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.computeH2PingIntervalMs(true, true, true) <= 25_000L,
-                "Screen-ON throttled H2 PING never hits 75s (<= 25s)");
-        check(ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.computeH2PingIntervalMs(true, false, true, false) <= 28_000L,
-                "Background cellular non-Doze H2 PING stays <= 28s");
-        checkEq(45_000L,
+                "Screen-ON throttled H2 PING stays <= 25s");
+        checkEq(45_000L, ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.computeH2PingIntervalMs(true, false, true, false),
+                "Screen-off non-Doze H2 PING is 45s");
+        checkEq(120_000L,
                 ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.computeH2PingIntervalMs(true, false, true, true),
-                "Deep screen-off thermal/Doze allows 45s H2 PING");
+                "Deep screen-off thermal/Doze relaxes H2 PING to 120s");
 
         // 2. Bufferbloat tolerance during media burst: recent RX < 8_000ms tolerates 1st missed ack!
         ColgramWarpMasqueTunnel.LocalMasqueH2Bridge bridge =

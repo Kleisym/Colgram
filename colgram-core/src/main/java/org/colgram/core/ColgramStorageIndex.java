@@ -10,6 +10,7 @@ import java.io.OutputStreamWriter;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -90,37 +91,87 @@ public final class ColgramStorageIndex {
         }
     }
 
-    public static final int MAX_INDEX_ENTRIES = 20_000;
+    public static final int MAX_INDEX_ENTRIES = 100_000;
     private static final Object IO_LOCK = new Object();
+    private static final Object LRU_LOCK = new Object();
     private static final ConcurrentHashMap<String, Entry> entriesByPath = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, Entry> entriesByFileName = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, String> canonicalPathBySha256 = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, Set<String>> refsBySha256 = new ConcurrentHashMap<>();
+    /**
+     * Deterministic access-order LRU queues for evictable entries only:
+     * evict oldest STATE_SKIPPED_OPTIMAL before oldest non-exempt entries (e.g. STATE_DEHYDRATED).
+     * STATE_COMPRESSED and STATE_DEDUP_* entries are strictly exempt from eviction so
+     * FileLoadOperation never mistakes an in-place compressed or deduplicated file for corruption.
+     */
+    private static final LinkedHashMap<String, Boolean> skippedLruOrder = new LinkedHashMap<>(1024, 0.75f, true);
+    private static final LinkedHashMap<String, Boolean> activeLruOrder = new LinkedHashMap<>(1024, 0.75f, true);
+
+    public static boolean isEvictionExemptState(int state) {
+        return state == STATE_COMPRESSED
+                || state == STATE_DEDUP_LINK
+                || state == STATE_DEDUP_CAS;
+    }
+
+    private static void trackLruLocked(String normPath, int state) {
+        if (isEvictionExemptState(state)) {
+            skippedLruOrder.remove(normPath);
+            activeLruOrder.remove(normPath);
+        } else if (state == STATE_SKIPPED_OPTIMAL) {
+            activeLruOrder.remove(normPath);
+            skippedLruOrder.put(normPath, Boolean.TRUE);
+        } else {
+            skippedLruOrder.remove(normPath);
+            activeLruOrder.put(normPath, Boolean.TRUE);
+        }
+    }
+
+    private static void removeLruLocked(String normPath) {
+        skippedLruOrder.remove(normPath);
+        activeLruOrder.remove(normPath);
+    }
+
+    private static void touchLru(String normPath) {
+        if (normPath == null || normPath.isEmpty()) return;
+        synchronized (LRU_LOCK) {
+            if (skippedLruOrder.containsKey(normPath)) {
+                skippedLruOrder.get(normPath);
+            } else if (activeLruOrder.containsKey(normPath)) {
+                activeLruOrder.get(normPath);
+            }
+        }
+    }
 
     private static void enforceIndexMemoryCap() {
         if (entriesByPath.size() <= MAX_INDEX_ENTRIES) return;
-        int excess = entriesByPath.size() - MAX_INDEX_ENTRIES;
-        int removed = 0;
-        // Evict STATE_SKIPPED_OPTIMAL entries first so compressed/dedup/dehydrated records stay intact.
-        for (java.util.Map.Entry<String, Entry> e : entriesByPath.entrySet()) {
-            if (removed >= excess) break;
-            Entry val = e.getValue();
-            if (val != null && val.state == STATE_SKIPPED_OPTIMAL) {
-                if (entriesByPath.remove(e.getKey(), val)) {
-                    cleanupSecondaryRefs(e.getKey(), val);
-                    removed++;
+        synchronized (LRU_LOCK) {
+            // Evict oldest/LRU STATE_SKIPPED_OPTIMAL entries first so compressed/dedup/dehydrated records stay intact.
+            while (entriesByPath.size() > MAX_INDEX_ENTRIES && !skippedLruOrder.isEmpty()) {
+                java.util.Iterator<String> it = skippedLruOrder.keySet().iterator();
+                String oldestKey = it.next();
+                it.remove();
+                Entry existing = entriesByPath.get(oldestKey);
+                if (existing != null && isEvictionExemptState(existing.state)) {
+                    continue;
+                }
+                Entry removed = entriesByPath.remove(oldestKey);
+                if (removed != null) {
+                    cleanupSecondaryRefs(oldestKey, removed);
                 }
             }
-        }
-        if (entriesByPath.size() > MAX_INDEX_ENTRIES) {
-            int rem = entriesByPath.size() - MAX_INDEX_ENTRIES;
-            java.util.Iterator<java.util.Map.Entry<String, Entry>> it = entriesByPath.entrySet().iterator();
-            while (rem > 0 && it.hasNext()) {
-                java.util.Map.Entry<String, Entry> e = it.next();
-                Entry val = e.getValue();
+            // If still over cap, evict oldest/LRU non-skipped, non-exempt entries (e.g. STATE_DEHYDRATED) deterministically.
+            while (entriesByPath.size() > MAX_INDEX_ENTRIES && !activeLruOrder.isEmpty()) {
+                java.util.Iterator<String> it = activeLruOrder.keySet().iterator();
+                String oldestKey = it.next();
                 it.remove();
-                cleanupSecondaryRefs(e.getKey(), val);
-                rem--;
+                Entry existing = entriesByPath.get(oldestKey);
+                if (existing != null && isEvictionExemptState(existing.state)) {
+                    continue;
+                }
+                Entry removed = entriesByPath.remove(oldestKey);
+                if (removed != null) {
+                    cleanupSecondaryRefs(oldestKey, removed);
+                }
             }
         }
     }
@@ -224,13 +275,8 @@ public final class ColgramStorageIndex {
 
         String norm = normalizePath(file);
         Entry e = entriesByPath.get(norm);
-        if (e == null) {
-            String name = fileNameOf(norm);
-            if (!name.isEmpty()) {
-                e = entriesByFileName.get(name);
-            }
-        }
         if (e != null) {
+            touchLru(norm);
             if ((e.state == STATE_COMPRESSED || e.state == STATE_DEDUP_LINK || e.state == STATE_DEDUP_CAS)
                     && e.storedSize == currentLen) {
                 return true;
@@ -255,18 +301,25 @@ public final class ColgramStorageIndex {
         ensureLazyLoadedFromCandidate(file);
         String norm = normalizePath(file);
         Entry e = entriesByPath.get(norm);
+        if (e != null) touchLru(norm);
         return e != null && e.matchesFileOnDisk(file);
     }
 
     public static Entry getEntry(File file) {
         if (file == null) return null;
         ensureLazyLoadedFromCandidate(file);
-        return entriesByPath.get(normalizePath(file));
+        String norm = normalizePath(file);
+        Entry e = entriesByPath.get(norm);
+        if (e != null) touchLru(norm);
+        return e;
     }
 
     public static Entry getEntry(String path) {
         if (path == null || path.isEmpty()) return null;
-        return entriesByPath.get(normalizePath(path));
+        String norm = normalizePath(path);
+        Entry e = entriesByPath.get(norm);
+        if (e != null) touchLru(norm);
+        return e;
     }
 
     public static void recordEntry(File file, long origSize, long storedSize, String sha256, int state) {
@@ -285,6 +338,9 @@ public final class ColgramStorageIndex {
         Entry entry = new Entry(norm, origSize, storedSize, mtime, sha256, state,
                 System.currentTimeMillis(), dialogId, msgId, previewPath);
         entriesByPath.put(norm, entry);
+        synchronized (LRU_LOCK) {
+            trackLruLocked(norm, state);
+        }
         String name = fileNameOf(norm);
         if (!name.isEmpty()) {
             entriesByFileName.put(name, entry);
@@ -427,6 +483,9 @@ public final class ColgramStorageIndex {
         String norm = normalizePath(path);
         if (norm.isEmpty()) return;
         Entry removed = entriesByPath.remove(norm);
+        synchronized (LRU_LOCK) {
+            removeLruLocked(norm);
+        }
         String name = fileNameOf(norm);
         if (!name.isEmpty()) {
             entriesByFileName.remove(name, removed);
@@ -478,6 +537,7 @@ public final class ColgramStorageIndex {
 
     private static void loadLocked(File file) {
         if (file == null || !file.isFile()) return;
+        List<Entry> loadedEntries = new ArrayList<>();
         try (BufferedReader br = new BufferedReader(
                 new InputStreamReader(new GZIPInputStream(new FileInputStream(file)), StandardCharsets.UTF_8))) {
             String line;
@@ -522,7 +582,19 @@ public final class ColgramStorageIndex {
                     }
                 }
                 Entry e = new Entry(path, origSize, storedSize, mtime, sha, state, updated, dialogId, msgId, previewPath);
+                loadedEntries.add(e);
+            }
+        } catch (Throwable ignored) {
+        }
+        // Sort oldest-first before populating LRU queues so restarts preserve deterministic eviction order.
+        loadedEntries.sort((a, b) -> {
+            int cmp = Long.compare(a.updatedAtMs, b.updatedAtMs);
+            return cmp != 0 ? cmp : a.path.compareTo(b.path);
+        });
+        synchronized (LRU_LOCK) {
+            for (Entry e : loadedEntries) {
                 entriesByPath.put(e.path, e);
+                trackLruLocked(e.path, e.state);
                 String fn = fileNameOf(e.path);
                 if (!fn.isEmpty()) {
                     entriesByFileName.put(fn, e);
@@ -533,8 +605,8 @@ public final class ColgramStorageIndex {
                             .add(e.path);
                 }
             }
-        } catch (Throwable ignored) {
         }
+        enforceIndexMemoryCap();
     }
 
     private static void saveLocked(File file) {
@@ -616,6 +688,10 @@ public final class ColgramStorageIndex {
             entriesByFileName.clear();
             canonicalPathBySha256.clear();
             refsBySha256.clear();
+            synchronized (LRU_LOCK) {
+                skippedLruOrder.clear();
+                activeLruOrder.clear();
+            }
             indexFile = null;
             loaded = false;
             dirty = false;

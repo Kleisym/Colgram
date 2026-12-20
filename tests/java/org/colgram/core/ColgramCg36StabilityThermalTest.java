@@ -183,7 +183,7 @@ public final class ColgramCg36StabilityThermalTest {
                 "quietSnapshots exceeded cap: " + engine.getQuietSnapshotsCount());
         check(engine.getFolderTargetsCacheSize() <= ColgramColemailerEngine.MAX_FOLDER_TARGETS_CACHE,
                 "folderTargetsCache exceeded cap: " + engine.getFolderTargetsCacheSize());
-        check(engine.getDeliveryLogSize() <= 128,
+        check(engine.getDeliveryLogSize() <= 1024,
                 "deliveryLog exceeded cap: " + engine.getDeliveryLogSize());
         check(engine.getRpcHistorySize() <= 64,
                 "rpcHistory exceeded cap: " + engine.getRpcHistorySize());

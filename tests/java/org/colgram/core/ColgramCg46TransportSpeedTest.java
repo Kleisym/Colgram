@@ -172,22 +172,26 @@ public final class ColgramCg46TransportSpeedTest {
             awaitCount(cbCount, 1, 1500L);
             checkEq(1, cbCount.get(), "Health callback count must increment to 1");
 
-            // Throttled within 10s cooldown
+            // Throttled within exponential cooldown (10s -> 20s after streak 1!)
             check(!ColgramDpiBypass.checkIdleMainDcKeepaliveAt(base + 49_000L, true),
-                    "Proactive health callback must throttle within 10s cooldown");
-            checkEq(1, cbCount.get(), "Health callback count must remain 1 during 10s cooldown");
+                    "Proactive health callback must throttle within cooldown");
+            check(!ColgramDpiBypass.checkIdleMainDcKeepaliveAt(base + 52_000L, true),
+                    "Proactive health callback must back off to 20s on streak=1");
+            checkEq(1, cbCount.get(), "Health callback count must remain 1 during 20s backed-off cooldown");
 
-            // Fires again once 10s cooldown expires while still idle
-            check(ColgramDpiBypass.checkIdleMainDcKeepaliveAt(base + 52_000L, true),
-                    "Proactive health callback must re-fire after 10s cooldown while still idle");
+            // Fires again once 20s cooldown expires while still idle
+            check(ColgramDpiBypass.checkIdleMainDcKeepaliveAt(base + 62_000L, true),
+                    "Proactive health callback must re-fire after 20s backed-off cooldown while still idle");
             awaitCount(cbCount, 2, 1500L);
-            checkEq(2, cbCount.get(), "Health callback count must reach 2 after cooldown");
+            checkEq(2, cbCount.get(), "Health callback count must reach 2 after backed-off cooldown");
 
-            // Control RX shifts the 42s idle deadline forward
+            // Control RX shifts the 42s idle deadline forward (and resets cooldown after real RX)
             tracked.onUpstreamControlRx(base + 45_000L);
             check(!ColgramDpiBypass.checkIdleMainDcKeepaliveAt(base + 86_999L, true),
                     "Control RX must extend the 42s idle window relative to latest activity");
-            check(ColgramDpiBypass.checkIdleMainDcKeepaliveAt(base + 87_000L, true),
+            check(!ColgramDpiBypass.checkIdleMainDcKeepaliveAt(base + 87_000L, true),
+                    "Backed-off 40s cooldown suppresses immediate re-fire without payload RX reset");
+            check(ColgramDpiBypass.checkIdleMainDcKeepaliveAt(base + 102_000L, true),
                     "Idle threshold must trigger again 42s after control RX");
             awaitCount(cbCount, 3, 1500L);
             checkEq(3, cbCount.get(), "Health callback count must reach 3");
@@ -207,17 +211,17 @@ public final class ColgramCg46TransportSpeedTest {
         check(!ColgramDpiBypass.isIdleMainDcWatchdogRunningForTest(),
                 "Idle Main-DC watchdog must stop cleanly once all Main-DC sessions unregister");
 
-        // Keepalive clamping when Always-Background or Main-DC is active (never stretch to 120s+60s=180s)
+        // CG47: Main-DC honors DOZE_KEEPALIVE (120s) during Doze; ECO uses 90s idle
         checkEq(ColgramDpiBypass.KEEPALIVE_MODE_DOZE,
                 ColgramDpiBypass.computeCellularKeepaliveMode(false, false, false, true, false),
-                "Deep Doze allowed only when screen-off, bg=off, Always-Bg=off, no Main-DC");
-        checkEq(ColgramDpiBypass.KEEPALIVE_MODE_ECO,
+                "Deep Doze allowed when screen-off and Doze active");
+        checkEq(ColgramDpiBypass.KEEPALIVE_MODE_DOZE,
                 ColgramDpiBypass.computeCellularKeepaliveMode(false, false, false, true, true),
-                "Always-Bg / live Main-DC must clamp keepalive away from DOZE to ECO");
+                "Always-Bg / live Main-DC honors DOZE_KEEPALIVE (120s) during Doze");
         int[] ecoParams = ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_ECO);
-        check(ecoParams[0] <= 28 && ecoParams[3] <= 35_000,
+        check(ecoParams[0] == 90 && ecoParams[3] == 40_000,
                 "Cellular ECO keepalive idle (" + ecoParams[0] + "s) and userTimeout ("
-                        + ecoParams[3] + "ms) must stay <= 28s / 35s");
+                        + ecoParams[3] + "ms) must be 90s / 40s");
     }
 
     private static void test2AmbiguousPeekFastAndZeroMediaBurstRst() {
@@ -242,16 +246,20 @@ public final class ColgramCg46TransportSpeedTest {
 
         ColgramTelegramWsBridge.setCellularNetwork(true);
         ColgramTrafficSaver.setMode(null, ColgramTrafficSaver.MODE_SMART);
-        for (int dc = 1; dc <= 5; dc++) {
-            checkEq(1, ColgramTelegramWsBridge.hotPoolCapFor(dc, false, true),
-                    "Cellular hot Main-DC" + dc + " cap must be 1 under MODE_SMART");
-            checkEq(1, ColgramTelegramWsBridge.effectivePrewarmCapFor(dc, false),
-                    "Cellular prewarm DC" + dc + " cap must be 1 under MODE_SMART");
+        checkEq(1, ColgramTelegramWsBridge.hotPoolCapFor(2, false, true),
+                "Cellular hot primary Main-DC2 cap must be 1 under MODE_SMART");
+        checkEq(1, ColgramTelegramWsBridge.effectivePrewarmCapFor(2, false),
+                "Cellular prewarm primary Main-DC2 cap must be 1 under MODE_SMART");
+        for (int dc : new int[]{1, 3, 4, 5}) {
+            checkEq(0, ColgramTelegramWsBridge.hotPoolCapFor(dc, false, true),
+                    "Cellular hot non-primary Main-DC" + dc + " cap must be 0 under MODE_SMART");
+            checkEq(0, ColgramTelegramWsBridge.effectivePrewarmCapFor(dc, false),
+                    "Cellular prewarm non-primary Main-DC" + dc + " cap must be 0 under MODE_SMART");
         }
         checkEq(1, ColgramTelegramWsBridge.hotPoolCapFor(2, true, true),
-                "Cellular Media-DC2 cap must be 1 under MODE_SMART");
-        checkEq(1, ColgramTelegramWsBridge.hotPoolCapFor(4, true, true),
-                "Cellular Media-DC4 cap must be 1 under MODE_SMART");
+                "Cellular active Media-DC2 cap must be 1 under MODE_SMART");
+        checkEq(0, ColgramTelegramWsBridge.hotPoolCapFor(4, true, true),
+                "Cellular non-active Media-DC4 cap must be 0 under MODE_SMART");
 
         ColgramTrafficSaver.setMode(null, ColgramTrafficSaver.MODE_ULTRA);
         for (int dc = 1; dc <= 5; dc++) {
@@ -359,17 +367,17 @@ public final class ColgramCg46TransportSpeedTest {
     }
 
     private static void test5ServiceAndManagerStalePushRxRecovery() {
-        check(ColgramForegroundService.PUSH_RX_FRESHNESS_WAKE_MS <= 28_000L,
-                "PUSH_RX_FRESHNESS_WAKE_MS must be <= 28,000ms");
-        check(ColgramForegroundService.ALWAYS_BG_KEEPALIVE_PULSE_MS < 44_000L,
-                "ALWAYS_BG_KEEPALIVE_PULSE_MS must be < 44,000ms");
-        check(ColgramProxyManager.WAKE_MAIN_DC_PUSH_RX_FRESHNESS_MS <= 28_000L,
-                "WAKE_MAIN_DC_PUSH_RX_FRESHNESS_MS must be <= 28,000ms");
+        checkEq(120_000L, ColgramForegroundService.PUSH_RX_FRESHNESS_WAKE_MS,
+                "PUSH_RX_FRESHNESS_WAKE_MS must be 120,000ms");
+        checkEq(300_000L, ColgramForegroundService.ALWAYS_BG_KEEPALIVE_PULSE_MS,
+                "ALWAYS_BG_KEEPALIVE_PULSE_MS must be 300,000ms");
+        checkEq(120_000L, ColgramProxyManager.WAKE_MAIN_DC_PUSH_RX_FRESHNESS_MS,
+                "WAKE_MAIN_DC_PUSH_RX_FRESHNESS_MS must be 120,000ms");
 
         check(ColgramForegroundService.shouldSkipRedundantAccountKick(3, 3, true),
                 "Connected account with fresh Push RX skips redundant kick");
         check(!ColgramForegroundService.shouldSkipRedundantAccountKick(3, 3, false),
-                "Connected account with stale Push RX (>28s) must NOT skip recovery kick");
+                "Connected account with stale Push RX (>120s) must NOT skip recovery kick");
         check(!ColgramForegroundService.shouldSkipRedundantAccountKick(2, 3, true),
                 "Disconnected/connecting account must never skip kick");
 
@@ -378,14 +386,14 @@ public final class ColgramCg46TransportSpeedTest {
         check(!ColgramForegroundService.shouldSkipIdleBackgroundHeartbeatWork(false, false, true, true, false),
                 "Idle background heartbeat must NOT stay quiet when Main-DC/Push RX is stale");
 
-        check(ColgramForegroundService.computeBackgroundHeartbeatMs(false, false, true) < 44_000L,
-                "Always-Background heartbeat interval must stay < 44s");
+        checkEq(300_000L, ColgramForegroundService.computeBackgroundHeartbeatMs(false, false, true),
+                "Always-Background heartbeat interval must be 300,000ms");
 
         // TG_STATE_CONNECTED = 3, TG_STATE_CONNECTING = 1
         check(ColgramProxyManager.shouldRecoverStaleConnectedOnWake(3, false),
-                "Connected state with stale Push RX (>=28s) on wake must trigger recovery");
+                "Connected state with stale Push RX (>=120s) on wake must trigger recovery");
         check(!ColgramProxyManager.shouldRecoverStaleConnectedOnWake(3, true),
-                "Connected state with fresh Push RX (<28s) on wake needs no stale recovery");
+                "Connected state with fresh Push RX (<120s) on wake needs no stale recovery");
         // Non-connected state uses normal reconnect path
         check(!ColgramProxyManager.shouldRecoverStaleConnectedOnWake(1, false),
                 "Non-connected state uses normal reconnect path");

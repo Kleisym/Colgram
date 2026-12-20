@@ -172,13 +172,15 @@ public final class ColgramCg24DefenderMailerTest {
         checkEq(1, rc.failedCount, "failedCount restored");
         checkEq("SLOWMODE_WAIT_120", rc.lastError, "lastError restored");
 
-        // 5. Delivery log ring buffer bounded to 128
-        for (int i = 0; i < 150; i++) {
+        // 5. Delivery log ring buffer bounded to 1024 (MAX_DELIVERY_LOG)
+        int maxLog = 1024;
+        int totalLogs = maxLog + 22;
+        for (int i = 0; i < totalLogs; i++) {
             eng.recordDelivery("spin_guard", -1000L - i, "Chat " + i, ColgramColemailerEngine.DELIVERY_SENT, "ok");
         }
-        List<ColgramColemailerEngine.DeliveryEntry> log = eng.listDeliveryLog(200);
-        checkEq(128, log.size(), "delivery log bounded at 128 entries");
-        checkEq("Chat 149", log.get(0).chatTitle, "newest entry first");
+        List<ColgramColemailerEngine.DeliveryEntry> log = eng.listDeliveryLog(totalLogs + 50);
+        checkEq(maxLog, log.size(), "delivery log bounded at 1024 entries");
+        checkEq("Chat " + (totalLogs - 1), log.get(0).chatTitle, "newest entry first");
         eng.clearDeliveryLog();
         check(eng.listDeliveryLog(10).isEmpty(), "clearDeliveryLog empties buffer");
     }

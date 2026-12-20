@@ -6,6 +6,7 @@ import getpass
 import json
 import os
 from pathlib import Path
+import random
 import re
 import shutil
 import sqlite3
@@ -2998,6 +2999,15 @@ async def authenticate_client(client: TelegramClient, phone_cfg: str, acc_name: 
         password = getpass.getpass(f"[{acc_name}] Введите облачный пароль (2FA): ")
         await client.sign_in(password=password)
 
+_RECONNECT_BACKOFF_STEPS_SEC = (5.0, 15.0, 45.0, 120.0, 300.0)
+
+
+def _reconnect_backoff_delay(attempt: int) -> float:
+    idx = max(0, min(attempt, len(_RECONNECT_BACKOFF_STEPS_SEC) - 1))
+    base = _RECONNECT_BACKOFF_STEPS_SEC[idx]
+    return base + random.uniform(0.0, min(5.0, base * 0.2))
+
+
 async def run_single_account(acc_cfg: Dict[str, Any]):
     acc_name = acc_cfg.get("name", "default")
     api_id = acc_cfg.get("api_id")
@@ -3014,19 +3024,22 @@ async def run_single_account(acc_cfg: Dict[str, Any]):
         api_id,
         api_hash,
         catch_up=False,
-        connection_retries=None,
-        retry_delay=2,
+        connection_retries=3,
+        retry_delay=5,
         auto_reconnect=True,
         timeout=15,
     )
 
+    auth_attempt = 0
     while True:
         try:
             await authenticate_client(client, acc_cfg.get("phone", ""), acc_name=acc_name)
             break
         except (ConnectionError, OSError, asyncio.TimeoutError) as conn_err:
-            log_error(f"[START][{acc_name}] Ошибка сети (нет интернета / VPN): {conn_err}. Повторное подключение через 5с...")
-            await asyncio.sleep(5)
+            delay = _reconnect_backoff_delay(auth_attempt)
+            auth_attempt += 1
+            log_error(f"[START][{acc_name}] Ошибка сети (нет интернета / VPN): {conn_err}. Повторное подключение через {delay:.1f}с...")
+            await asyncio.sleep(delay)
 
     me = await client.get_me()
     username_str = f"@{me.username}" if me.username else me.first_name
@@ -3038,19 +3051,32 @@ async def run_single_account(acc_cfg: Dict[str, Any]):
 
     print(f"✅ Аккаунт [{acc_name}] {username_str} (ID: {me.id}) подключен и запущен 24/7!")
 
+    reconnect_attempt = 0
     try:
         while True:
+            connected_at = time.monotonic()
             try:
                 if not client.is_connected():
                     await client.connect()
                 await client.run_until_disconnected()
+                if time.monotonic() - connected_at >= 30.0:
+                    reconnect_attempt = 0
+                else:
+                    delay = _reconnect_backoff_delay(reconnect_attempt)
+                    reconnect_attempt += 1
+                    log_error(f"[RECONNECT][{acc_name}] Соединение закрыто. Повтор через {delay:.1f}с...")
+                    await asyncio.sleep(delay)
             except (ConnectionError, OSError, asyncio.TimeoutError) as e:
-                log_error(f"[RECONNECT][{acc_name}] Потеря связи (VPN/сеть): {e}. Автоматический реконнект через 3с...")
+                if time.monotonic() - connected_at >= 30.0:
+                    reconnect_attempt = 0
+                delay = _reconnect_backoff_delay(reconnect_attempt)
+                reconnect_attempt += 1
+                log_error(f"[RECONNECT][{acc_name}] Потеря связи (VPN/сеть): {e}. Автоматический реконнект через {delay:.1f}с...")
                 try:
                     await client.disconnect()
                 except Exception:
                     pass
-                await asyncio.sleep(3)
+                await asyncio.sleep(delay)
             except asyncio.CancelledError:
                 break
     finally:

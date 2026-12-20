@@ -683,6 +683,95 @@ public class ColgramUpdater {
         return v != null && v > 0L ? v : -1L;
     }
 
+    public static boolean isFailClosedIntegrityEnforced() {
+        return true;
+    }
+
+    public static boolean isValidSha256Hex(String sha) {
+        if (sha == null || sha.length() != 64) return false;
+        for (int i = 0; i < 64; i++) {
+            char c = sha.charAt(i);
+            boolean hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+            if (!hex) return false;
+        }
+        return true;
+    }
+
+    @SuppressWarnings("deprecation")
+    private static java.util.Set<String> extractSigningCertDigests(android.content.pm.PackageInfo pi) {
+        java.util.Set<String> out = new java.util.HashSet<>();
+        if (pi == null) return out;
+        try {
+            android.content.pm.Signature[] sigs = null;
+            if (Build.VERSION.SDK_INT >= 28 && pi.signingInfo != null) {
+                sigs = pi.signingInfo.hasMultipleSigners()
+                        ? pi.signingInfo.getApkContentsSigners()
+                        : pi.signingInfo.getSigningCertificateHistory();
+            }
+            if ((sigs == null || sigs.length == 0) && pi.signatures != null) {
+                sigs = pi.signatures;
+            }
+            if (sigs == null) return out;
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+            for (android.content.pm.Signature sig : sigs) {
+                if (sig == null) continue;
+                byte[] digest = md.digest(sig.toByteArray());
+                md.reset();
+                StringBuilder hex = new StringBuilder(digest.length * 2);
+                for (byte b : digest) {
+                    hex.append(String.format(java.util.Locale.US, "%02x", b & 0xFF));
+                }
+                out.add(hex.toString());
+            }
+        } catch (Throwable ignored) {}
+        return out;
+    }
+
+    @SuppressWarnings("deprecation")
+    static boolean verifyApkSignerMatchesInstalled(Context ctx, File apkFile) {
+        if (ctx == null || apkFile == null || !apkFile.isFile()) return false;
+        try {
+            android.content.pm.PackageManager pm = ctx.getPackageManager();
+            int flags = Build.VERSION.SDK_INT >= 28
+                    ? (android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES
+                            | android.content.pm.PackageManager.GET_SIGNATURES)
+                    : android.content.pm.PackageManager.GET_SIGNATURES;
+            android.content.pm.PackageInfo installed = pm.getPackageInfo(ctx.getPackageName(), flags);
+            android.content.pm.PackageInfo archive = pm.getPackageArchiveInfo(apkFile.getAbsolutePath(), flags);
+            if (installed == null || archive == null) return false;
+            if (archive.packageName != null && !archive.packageName.equals(ctx.getPackageName())) {
+                return false;
+            }
+            java.util.Set<String> installedDigests = extractSigningCertDigests(installed);
+            java.util.Set<String> archiveDigests = extractSigningCertDigests(archive);
+            if (installedDigests.isEmpty() || archiveDigests.isEmpty()) return false;
+            for (String d : archiveDigests) {
+                if (installedDigests.contains(d)) {
+                    return true;
+                }
+            }
+            return false;
+        } catch (Throwable t) {
+            try {
+                android.util.Log.w("ColgramUpdater", "verifyApkSignerMatchesInstalled failed: " + t.getMessage());
+            } catch (Throwable ignored) {}
+            return false;
+        }
+    }
+
+    public static boolean hasUnverifiedPendingApk(Context ctx) {
+        if (ctx == null) return false;
+        try {
+            SharedPreferences sp = ctx.getApplicationContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            String path = sp.getString(KEY_PENDING_APK_PATH, null);
+            if (path == null || path.isEmpty()) return false;
+            String sha = sp.getString(KEY_PENDING_APK_SHA256, null);
+            return !isValidSha256Hex(sha);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     /** Resumes package installation if user just granted unknown-app-sources permission on resume. */
     public static boolean resumePendingInstallIfAllowed(Context context) {
         if (context == null) return false;
@@ -708,35 +797,39 @@ public class ColgramUpdater {
             if (Build.VERSION.SDK_INT >= 26 && !appCtx.getPackageManager().canRequestPackageInstalls()) {
                 return false;
             }
-            if (expectedSha != null && !expectedSha.isEmpty()) {
-                if (!PENDING_INSTALL_VERIFYING.compareAndSet(false, true)) {
-                    return false;
-                }
-                try {
-                    executor.execute(() -> {
-                        try {
-                            String actual = sha256Hex(apk);
-                            if (actual == null || !actual.equalsIgnoreCase(expectedSha)) {
-                                //noinspection ResultOfMethodCallIgnored
-                                apk.delete();
-                                clearPendingInstallPrefs(sp);
-                                return;
-                            }
-                            clearPendingInstallPrefs(sp);
-                            postToMain(() -> launchApkInstallerIntent(appCtx, apk));
-                        } catch (Throwable ignored) {
-                        } finally {
-                            PENDING_INSTALL_VERIFYING.set(false);
-                        }
-                    });
-                    return true;
-                } catch (Throwable ignored) {
-                    PENDING_INSTALL_VERIFYING.set(false);
-                    return false;
-                }
+            if (!isValidSha256Hex(expectedSha)) {
+                // Fail closed: never launch PackageInstaller for an unverified APK.
+                //noinspection ResultOfMethodCallIgnored
+                apk.delete();
+                clearPendingInstallPrefs(sp);
+                return false;
             }
-            clearPendingInstallPrefs(sp);
-            return launchApkInstallerIntent(appCtx, apk);
+            if (!PENDING_INSTALL_VERIFYING.compareAndSet(false, true)) {
+                return false;
+            }
+            try {
+                executor.execute(() -> {
+                    try {
+                        String actual = sha256Hex(apk);
+                        if (actual == null || !actual.equalsIgnoreCase(expectedSha)
+                                || !verifyApkSignerMatchesInstalled(appCtx, apk)) {
+                            //noinspection ResultOfMethodCallIgnored
+                            apk.delete();
+                            clearPendingInstallPrefs(sp);
+                            return;
+                        }
+                        clearPendingInstallPrefs(sp);
+                        postToMain(() -> launchApkInstallerIntent(appCtx, apk));
+                    } catch (Throwable ignored) {
+                    } finally {
+                        PENDING_INSTALL_VERIFYING.set(false);
+                    }
+                });
+                return true;
+            } catch (Throwable ignored) {
+                PENDING_INSTALL_VERIFYING.set(false);
+                return false;
+            }
         } catch (Throwable ignored) {
             return false;
         }
@@ -1029,24 +1122,57 @@ public class ColgramUpdater {
                 notifyListenerDetailedProgress(100, doneSize, doneSize, 0L, result.streamCount,
                         verifyPrimary, "Проверка целостности SHA-256…");
                 updateProgressNotification(ctx, versionName, 100, "Проверка SHA-256…", true);
-                if (expectedSha != null && !expectedSha.isEmpty()) {
-                    String actual = sha256Hex(partFile);
-                    if (actual == null || !actual.equalsIgnoreCase(expectedSha)) {
-                        //noinspection ResultOfMethodCallIgnored
-                        partFile.delete();
-                        //noinspection ResultOfMethodCallIgnored
-                        stateFile.delete();
-                        updateProgressNotification(ctx, versionName, 0, "Ошибка SHA-256: файл повреждён", false);
-                        ColgramNotificationCenter.notifyOtaEvent(
-                                "Ошибка обновления Colgram " + versionName,
-                                "Контрольная сумма SHA-256 не совпала");
-                        notifyListenerComplete(false, null, "Контрольная сумма SHA-256 не совпала");
-                        if (activeProgressListener == null) {
-                            postToMain(() -> Toast.makeText(
-                                    ctx, "Ошибка SHA-256: файл обновления повреждён", Toast.LENGTH_LONG).show());
-                        }
-                        return;
+                if (!isValidSha256Hex(expectedSha)) {
+                    // Fail closed: refuse to install an APK without an expected SHA-256 digest.
+                    //noinspection ResultOfMethodCallIgnored
+                    partFile.delete();
+                    //noinspection ResultOfMethodCallIgnored
+                    stateFile.delete();
+                    updateProgressNotification(ctx, versionName, 0, "Отклонено: отсутствует SHA-256", false);
+                    ColgramNotificationCenter.notifyOtaEvent(
+                            "Обновление Colgram " + versionName + " отклонено",
+                            "Релиз не содержит контрольной суммы SHA-256");
+                    boolean hadListener = notifyListenerComplete(false, null,
+                            "Обновление отклонено: отсутствует контрольная сумма SHA-256");
+                    if (!hadListener) {
+                        postToMain(() -> Toast.makeText(
+                                ctx, "Обновление отклонено: отсутствует SHA-256", Toast.LENGTH_LONG).show());
                     }
+                    return;
+                }
+                String actual = sha256Hex(partFile);
+                if (actual == null || !actual.equalsIgnoreCase(expectedSha)) {
+                    //noinspection ResultOfMethodCallIgnored
+                    partFile.delete();
+                    //noinspection ResultOfMethodCallIgnored
+                    stateFile.delete();
+                    updateProgressNotification(ctx, versionName, 0, "Ошибка SHA-256: файл повреждён", false);
+                    ColgramNotificationCenter.notifyOtaEvent(
+                            "Ошибка обновления Colgram " + versionName,
+                            "Контрольная сумма SHA-256 не совпала");
+                    boolean hadListener = notifyListenerComplete(false, null, "Контрольная сумма SHA-256 не совпала");
+                    if (!hadListener) {
+                        postToMain(() -> Toast.makeText(
+                                ctx, "Ошибка SHA-256: файл обновления повреждён", Toast.LENGTH_LONG).show());
+                    }
+                    return;
+                }
+                if (!verifyApkSignerMatchesInstalled(ctx, partFile)) {
+                    //noinspection ResultOfMethodCallIgnored
+                    partFile.delete();
+                    //noinspection ResultOfMethodCallIgnored
+                    stateFile.delete();
+                    updateProgressNotification(ctx, versionName, 0, "Ошибка подписи APK", false);
+                    ColgramNotificationCenter.notifyOtaEvent(
+                            "Ошибка обновления Colgram " + versionName,
+                            "Подпись загруженного APK не совпадает с установленным приложением");
+                    boolean hadListener = notifyListenerComplete(false, null,
+                            "Подпись APK не совпадает с установленным приложением");
+                    if (!hadListener) {
+                        postToMain(() -> Toast.makeText(
+                                ctx, "Ошибка безопасности: подпись APK не совпадает", Toast.LENGTH_LONG).show());
+                    }
+                    return;
                 }
                 if (finalApk.exists() && !finalApk.delete()) {
                     throw new IOException("Не удалось заменить " + finalApk.getName());
@@ -1071,8 +1197,8 @@ public class ColgramUpdater {
                     ColgramNotificationCenter.notifyOtaEvent(
                             "Ошибка обновления Colgram " + versionName,
                             "Загрузка не завершилась: " + msg);
-                    notifyListenerComplete(false, null, "Загрузка не завершилась: " + msg);
-                    if (activeProgressListener == null) {
+                    boolean hadListener = notifyListenerComplete(false, null, "Загрузка не завершилась: " + msg);
+                    if (!hadListener) {
                         postToMain(() -> Toast.makeText(
                                 ctx, "Загрузка обновления не завершилась: " + msg, Toast.LENGTH_LONG).show());
                     }
@@ -1115,15 +1241,16 @@ public class ColgramUpdater {
         });
     }
 
-    private static void notifyListenerComplete(boolean success, File apk, String msg) {
+    private static boolean notifyListenerComplete(boolean success, File apk, String msg) {
         DownloadProgressListener l = activeProgressListener;
         activeProgressListener = null;
-        if (l == null) return;
+        if (l == null) return false;
         postToMain(() -> {
             try {
                 l.onComplete(success, apk, msg);
             } catch (Throwable ignored) {}
         });
+        return true;
     }
 
     private static final java.util.concurrent.atomic.AtomicBoolean OTA_CHANNEL_CREATED =

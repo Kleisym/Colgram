@@ -831,7 +831,10 @@ public final class ColgramAiSheet {
                 }
             }
         }));
-        startDotPulse();
+        // Keep status dot static while idle (0 infinite idle animators; animated only when busyGenerating).
+        if (liveDot != null) {
+            liveDot.setAlpha(1.0f);
+        }
         sheet.setCustomView(root);
         final Runnable cleanupAction = () -> {
             if (cleanedUp.compareAndSet(false, true)) {
@@ -1879,11 +1882,12 @@ public final class ColgramAiSheet {
 
     private void startDotPulse() {
         stopDotPulse();
-        Context ctx = liveDot != null ? liveDot.getContext() : null;
-        if (!ColgramMenuChrome.canRunRichMotion(ctx)
-                || org.colgram.core.ColgramPowerGuard.isThermalThrottled(ctx)
+        if (liveDot == null) return;
+        Context ctx = liveDot.getContext();
+        if (!busyGenerating
+                || !ColgramMenuChrome.canRunRichMotion(ctx)
                 || ApplicationLoader.mainInterfacePaused) {
-            if (liveDot != null) liveDot.setAlpha(1.0f);
+            liveDot.setAlpha(1.0f);
             return;
         }
         final long[] lastDotFrameMs = new long[]{0L};
@@ -1893,11 +1897,17 @@ public final class ColgramAiSheet {
         dotPulseAnimator.setRepeatCount(ValueAnimator.INFINITE);
         dotPulseAnimator.setInterpolator(new LinearInterpolator());
         dotPulseAnimator.addUpdateListener(a -> {
-            if (liveDot == null || liveDot.getWindowVisibility() != View.VISIBLE || ApplicationLoader.mainInterfacePaused) {
+            if (liveDot == null || !busyGenerating
+                    || liveDot.getWindowVisibility() != View.VISIBLE
+                    || ApplicationLoader.mainInterfacePaused
+                    || !org.colgram.core.ColgramOptimizer.snapshotMotionState(liveDot.getContext())) {
+                stopDotPulse();
+                if (liveDot != null) liveDot.setAlpha(1.0f);
                 return;
             }
+            long stepMs = Math.max(50L, org.colgram.core.ColgramOptimizer.cachedUiMotionFrameIntervalMs(liveDot.getContext()));
             long now = android.os.SystemClock.uptimeMillis();
-            if (now - lastDotFrameMs[0] < 50L) return;
+            if (now - lastDotFrameMs[0] < stepMs) return;
             lastDotFrameMs[0] = now;
             float v = (float) a.getAnimatedValue();
             liveDot.setAlpha(v);
@@ -1917,7 +1927,6 @@ public final class ColgramAiSheet {
         Context ctx = target != null ? target.getContext() : null;
         if (target == null
                 || !ColgramMenuChrome.canRunRichMotion(ctx)
-                || org.colgram.core.ColgramPowerGuard.isThermalThrottled(ctx)
                 || ApplicationLoader.mainInterfacePaused) {
             if (target != null) target.setAlpha(1.0f);
             return;
@@ -1928,11 +1937,16 @@ public final class ColgramAiSheet {
         thinkingPulseAnimator.setRepeatMode(ValueAnimator.REVERSE);
         thinkingPulseAnimator.setRepeatCount(ValueAnimator.INFINITE);
         thinkingPulseAnimator.addUpdateListener(a -> {
-            if (target.getWindowVisibility() != View.VISIBLE || ApplicationLoader.mainInterfacePaused) {
+            if (target.getWindowVisibility() != View.VISIBLE
+                    || ApplicationLoader.mainInterfacePaused
+                    || !org.colgram.core.ColgramOptimizer.snapshotMotionState(target.getContext())) {
+                stopThinkingPulse();
+                target.setAlpha(1.0f);
                 return;
             }
+            long stepMs = Math.max(50L, org.colgram.core.ColgramOptimizer.cachedUiMotionFrameIntervalMs(target.getContext()));
             long now = android.os.SystemClock.uptimeMillis();
-            if (now - lastFrameMs[0] < 50L) return;
+            if (now - lastFrameMs[0] < stepMs) return;
             lastFrameMs[0] = now;
             target.setAlpha((float) a.getAnimatedValue());
         });
@@ -1951,6 +1965,12 @@ public final class ColgramAiSheet {
         sendButton.setImageResource(busy ? R.drawable.msg_cancel : R.drawable.msg_send);
         if (liveDot.getBackground() instanceof GradientDrawable) {
             ((GradientDrawable) liveDot.getBackground()).setColor(busy ? 0xFF38BDF8 : ACCENT_EMERALD);
+        }
+        if (busy) {
+            startDotPulse();
+        } else {
+            stopDotPulse();
+            if (liveDot != null) liveDot.setAlpha(1.0f);
         }
     }
 

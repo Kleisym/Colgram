@@ -135,7 +135,7 @@ class Cg36StabilityThermalContractsTest(unittest.TestCase):
             "ColgramCrashGuard.recordNonFatal(",
         ):
             self.assertIn(sym, hh, f"ColgramHookHandler missing {sym}")
-        self.assertEqual(hh.count("THREAD_PRIORITY_BACKGROUND"), 3)
+        self.assertEqual(hh.count("THREAD_PRIORITY_BACKGROUND"), 4)
 
         db_path = CORE / "ColgramDatabase.java"
         _assert_eol(self, db_path, expect_crlf=False)
@@ -191,7 +191,7 @@ class Cg36StabilityThermalContractsTest(unittest.TestCase):
         si_path = CORE / "ColgramStorageIndex.java"
         _assert_eol(self, si_path, expect_crlf=False)
         si = _read(si_path)
-        self.assertIn("MAX_INDEX_ENTRIES = 20_000", si)
+        self.assertIn("MAX_INDEX_ENTRIES = 100_000", si)
         self.assertIn("enforceIndexMemoryCap()", si)
 
         pbb_path = TEMPLATES / "ColgramPostButtonsBridge.java"

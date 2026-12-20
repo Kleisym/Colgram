@@ -44,7 +44,7 @@ public final class ColgramLocalStt {
 
     private static final String TAG = "ColgramLocalStt";
     private static final int TARGET_SAMPLE_RATE = 16000;
-    private static final int MAX_DECODE_SECONDS = 90;
+    private static final int MAX_DECODE_SECONDS = 300;
 
     public interface SttCallback {
         void onResult(boolean ok, String text, String sourceOrReason);
@@ -65,8 +65,8 @@ public final class ColgramLocalStt {
         return t;
     });
 
-    private static final long MAX_DECODE_WALL_MS = 15_000L;
-    private static final int MAX_DECODE_ITERATIONS = 8_000;
+    private static final long MAX_DECODE_WALL_MS = 45_000L;
+    private static final int MAX_DECODE_ITERATIONS = 32_000;
     private static final int MAX_CONSECUTIVE_STALLS = 150;
 
     private ColgramLocalStt() {}
@@ -205,7 +205,8 @@ public final class ColgramLocalStt {
                     callback.onResult(false, "", "timeout");
                 }
             };
-            handler.postDelayed(timeoutTask, 45_000L);
+            long recognizerTimeoutMs = Math.min(120_000L, Math.max(45_000L, (pcm16k.length / 32_000L) * 1000L));
+            handler.postDelayed(timeoutTask, recognizerTimeoutMs);
 
             recognizer.setRecognitionListener(new RecognitionListener() {
                 @Override public void onReadyForSpeech(Bundle params) {}

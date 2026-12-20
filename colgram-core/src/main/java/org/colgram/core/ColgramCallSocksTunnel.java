@@ -10,6 +10,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
@@ -24,8 +25,86 @@ public final class ColgramCallSocksTunnel {
     private static final String DPI = "colgram-call-dpi";
     private static final String SYSTEM_DPI = "colgram-system-dpi";
     private static final int SOCKET_TIMEOUT_MS = 2500;
+    private static final Object SERVICE_CACHE_LOCK = new Object();
+
+    private static final class ServiceMethods {
+        final Class<?> serviceClass;
+        final Method status1;
+        final Method status2;
+        final Method stopProfile2;
+        final Method stopProfile3;
+        final Method isSystemDpiLiveOrStopping;
+        final Method forceStopAll;
+        final Method stop;
+        final Method lastError;
+        final Method activeState;
+        final Method startAppProfile;
+
+        ServiceMethods(Class<?> cls) {
+            this.serviceClass = cls;
+            this.status1 = findMethod(cls, "status", String.class);
+            this.status2 = findMethod(cls, "status", String.class, long.class);
+            this.stopProfile2 = findMethod(cls, "stopProfile", Context.class, String.class);
+            this.stopProfile3 = findMethod(cls, "stopProfile", Context.class, String.class, long.class);
+            this.isSystemDpiLiveOrStopping = findMethod(cls, "isSystemDpiLiveOrStopping");
+            this.forceStopAll = findMethod(cls, "forceStopAll", Context.class);
+            this.stop = findMethod(cls, "stop", Context.class);
+            this.lastError = findMethod(cls, "lastError");
+            this.activeState = findMethod(cls, "activeState");
+            this.startAppProfile = findMethod(cls, "startAppProfile", Context.class,
+                    String.class, String.class, Consumer.class, Runnable.class);
+        }
+
+        private static Method findMethod(Class<?> cls, String name, Class<?>... params) {
+            try {
+                return cls.getMethod(name, params);
+            } catch (NoSuchMethodException | LinkageError ignored) {
+                return null;
+            }
+        }
+    }
+
+    private static volatile ServiceMethods cachedServiceMethods;
+    private static volatile ClassLoader lastMissedLoader;
+
+    static {
+        ClassLoader defaultLoader = ColgramCallSocksTunnel.class.getClassLoader();
+        try {
+            Class<?> cls = Class.forName(SERVICE, true, defaultLoader);
+            cachedServiceMethods = new ServiceMethods(cls);
+        } catch (Throwable ignored) {
+            lastMissedLoader = defaultLoader;
+        }
+    }
 
     private ColgramCallSocksTunnel() { }
+
+    private static ServiceMethods serviceMethods(Context context) {
+        ServiceMethods cached = cachedServiceMethods;
+        if (cached != null) return cached;
+        if (context == null) return null;
+        ClassLoader loader = context.getClassLoader();
+        if (loader != null && loader == lastMissedLoader) {
+            return null;
+        }
+        synchronized (SERVICE_CACHE_LOCK) {
+            cached = cachedServiceMethods;
+            if (cached != null) return cached;
+            if (loader != null && loader == lastMissedLoader) {
+                return null;
+            }
+            try {
+                Class<?> cls = Class.forName(SERVICE, true, loader);
+                cached = new ServiceMethods(cls);
+                cachedServiceMethods = cached;
+                lastMissedLoader = null;
+                return cached;
+            } catch (Throwable unavailable) {
+                lastMissedLoader = loader;
+                return null;
+            }
+        }
+    }
 
     /**
      * Resolve and check the exact chosen SOCKS5 endpoint before capturing traffic.
@@ -95,7 +174,9 @@ public final class ColgramCallSocksTunnel {
     public static String systemDpiStatus(Context context) {
         if (context == null) return "unavailable";
         try {
-            Object st = service(context).getMethod("status", String.class).invoke(null, SYSTEM_DPI);
+            ServiceMethods sm = serviceMethods(context);
+            if (sm == null || sm.status1 == null) return "unavailable";
+            Object st = sm.status1.invoke(null, SYSTEM_DPI);
             return st instanceof String ? (String) st : "unavailable";
         } catch (Throwable unavailable) {
             return "unavailable";
@@ -126,8 +207,11 @@ public final class ColgramCallSocksTunnel {
             return true;
         }
         try {
-            Object live = service(context).getMethod("isSystemDpiLiveOrStopping").invoke(null);
-            if (Boolean.TRUE.equals(live)) return true;
+            ServiceMethods sm = serviceMethods(context);
+            if (sm != null && sm.isSystemDpiLiveOrStopping != null) {
+                Object live = sm.isSystemDpiLiveOrStopping.invoke(null);
+                if (Boolean.TRUE.equals(live)) return true;
+            }
         } catch (ReflectiveOperationException | LinkageError ignored) {}
         return false;
     }
@@ -142,8 +226,13 @@ public final class ColgramCallSocksTunnel {
             return;
         }
         try {
-            service(context).getMethod("stopProfile", Context.class, String.class)
-                    .invoke(null, context.getApplicationContext(), SYSTEM_DPI);
+            ServiceMethods sm = serviceMethods(context);
+            if (sm == null || sm.stopProfile2 == null) {
+                ColgramDpiBypass.setActiveSystemDpiVpn(null);
+                ColgramDpiBypass.closeActiveSystemDpiListener();
+                return;
+            }
+            sm.stopProfile2.invoke(null, context.getApplicationContext(), SYSTEM_DPI);
         } catch (ReflectiveOperationException | LinkageError unavailable) {
             // Backend unavailable: still clean up any orphan listener/reference.
             ColgramDpiBypass.setActiveSystemDpiVpn(null);
@@ -169,11 +258,12 @@ public final class ColgramCallSocksTunnel {
             Context app = context.getApplicationContext();
             Context target = app != null ? app : context;
             try {
-                service(target).getMethod("forceStopAll", Context.class).invoke(null, target);
-            } catch (NoSuchMethodException olderBackend) {
-                try {
-                    service(target).getMethod("stop", Context.class).invoke(null, target);
-                } catch (ReflectiveOperationException | LinkageError ignored) {}
+                ServiceMethods sm = serviceMethods(target);
+                if (sm != null && sm.forceStopAll != null) {
+                    sm.forceStopAll.invoke(null, target);
+                } else if (sm != null && sm.stop != null) {
+                    sm.stop.invoke(null, target);
+                }
             } catch (ReflectiveOperationException | LinkageError ignored) {}
         }
         ColgramDpiBypass.setActiveSystemDpiVpn(null);
@@ -183,7 +273,9 @@ public final class ColgramCallSocksTunnel {
     public static String systemDpiLastError(Context context) {
         if (context == null) return null;
         try {
-            Object err = service(context).getMethod("lastError").invoke(null);
+            ServiceMethods sm = serviceMethods(context);
+            if (sm == null || sm.lastError == null) return null;
+            Object err = sm.lastError.invoke(null);
             return err == null ? null : String.valueOf(err);
         } catch (ReflectiveOperationException | LinkageError unavailable) {
             return null;
@@ -197,9 +289,12 @@ public final class ColgramCallSocksTunnel {
         while (true) {
             boolean serviceBusy = false;
             try {
-                Object stObj = service(app).getMethod("activeState").invoke(null);
-                String st = stObj == null ? "stopped" : String.valueOf(stObj);
-                serviceBusy = "starting".equals(st) || "running".equals(st) || "stopping".equals(st);
+                ServiceMethods sm = serviceMethods(app);
+                if (sm != null && sm.activeState != null) {
+                    Object stObj = sm.activeState.invoke(null);
+                    String st = stObj == null ? "stopped" : String.valueOf(stObj);
+                    serviceBusy = "starting".equals(st) || "running".equals(st) || "stopping".equals(st);
+                }
             } catch (ReflectiveOperationException | LinkageError ignored) {}
             boolean warpBusy = ColgramWarpTunnel.isUp();
             boolean vpnTransportUp = hasActiveVpnTransport(app);
@@ -246,10 +341,13 @@ public final class ColgramCallSocksTunnel {
     public static String status(Context context, boolean localDpi, long generation) {
         if (context == null) return "unavailable";
         try {
-            Class<?> service = service(context);
+            ServiceMethods sm = serviceMethods(context);
+            if (sm == null) return "unavailable";
             String id = localDpi ? DPI : SOCKS;
-            return generation < 0 ? (String) service.getMethod("status", String.class).invoke(null, id)
-                    : (String) service.getMethod("status", String.class, long.class).invoke(null, id, generation);
+            Method m = generation < 0 ? sm.status1 : sm.status2;
+            if (m == null) return "unavailable";
+            return generation < 0 ? (String) m.invoke(null, id)
+                    : (String) m.invoke(null, id, generation);
         } catch (ReflectiveOperationException | LinkageError unavailable) {
             return "unavailable";
         }
@@ -267,12 +365,14 @@ public final class ColgramCallSocksTunnel {
     public static void stop(Context context, boolean localDpi, long generation) {
         if (context == null) return;
         try {
-            Class<?> service = service(context);
+            ServiceMethods sm = serviceMethods(context);
+            if (sm == null) return;
             String id = localDpi ? DPI : SOCKS;
-            if (generation < 0) service.getMethod("stopProfile", Context.class, String.class)
-                    .invoke(null, context.getApplicationContext(), id);
-            else service.getMethod("stopProfile", Context.class, String.class, long.class)
-                    .invoke(null, context.getApplicationContext(), id, generation);
+            if (generation < 0) {
+                if (sm.stopProfile2 != null) sm.stopProfile2.invoke(null, context.getApplicationContext(), id);
+            } else {
+                if (sm.stopProfile3 != null) sm.stopProfile3.invoke(null, context.getApplicationContext(), id, generation);
+            }
         } catch (ReflectiveOperationException | LinkageError unavailable) {
             // A build without the backend cannot own this tunnel.
         }
@@ -307,10 +407,6 @@ public final class ColgramCallSocksTunnel {
         return app;
     }
 
-    private static Class<?> service(Context context) throws ClassNotFoundException {
-        return Class.forName(SERVICE, true, context.getClassLoader());
-    }
-
     private static long launchIfCurrent(long route, Context app, String id, String json,
             Consumer<VpnService> attach, Runnable close) throws IOException {
         final long[] result = {-1L};
@@ -318,9 +414,11 @@ public final class ColgramCallSocksTunnel {
         if (!ColgramRouteEpoch.runIfCurrent(route, () -> {
             try {
                 requireAvailable(app);
-                result[0] = ((Number) service(app).getMethod("startAppProfile", Context.class,
-                        String.class, String.class, Consumer.class, Runnable.class)
-                        .invoke(null, app, id, json, attach, close)).longValue();
+                ServiceMethods sm = serviceMethods(app);
+                if (sm == null || sm.startAppProfile == null) {
+                    throw new ClassNotFoundException(SERVICE);
+                }
+                result[0] = ((Number) sm.startAppProfile.invoke(null, app, id, json, attach, close)).longValue();
             } catch (InvocationTargetException busy) {
                 String code = systemDpiLastError(app);
                 if ((code == null || code.isEmpty()) && busy.getCause() != null) {

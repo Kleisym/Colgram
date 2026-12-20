@@ -219,7 +219,7 @@ class TestCg41FakeChatMailerContracts(unittest.TestCase):
             '"[Видеосообщение]"',
             '"[Аудио: "',
             '"[Файл: "',
-            '"[Опрос]"',
+            "ColgramFakeChatStore.MEDIA_POLL",
             '"[Геолокация]"',
             "TLRPC.TL_messageMediaGeo",
             "TLRPC.TL_messageMediaVenue",

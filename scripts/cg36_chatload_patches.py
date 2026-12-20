@@ -1422,18 +1422,25 @@ def _patch_messages_controller(repo_path: str, eol_patch_fn=None) -> bool:
                 "        if (shortPollChannels.size() != 0) {\n"
                 "            for (int a = 0; a < shortPollChannels.size(); a++) {"
             ),
+            (
+                "        // colgram-cg45-responsive-short-poll\n"
+                "        final boolean colgramPollActive = !ApplicationLoader.mainInterfacePaused\n"
+                "                || org.colgram.core.ColgramUiBridge.isForegroundOrLaunching()\n"
+                "                || (ApplicationLoader.isScreenOn && org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled());\n"
+                "        if (colgramPollActive && shortPollChannels.size() != 0) {\n"
+                "            for (int a = 0; a < shortPollChannels.size(); a++) {"
+            ),
         ],
         (
             "        // colgram-cg45-responsive-short-poll\n"
-            "        final boolean colgramPollActive = !ApplicationLoader.mainInterfacePaused\n"
-            "                || org.colgram.core.ColgramUiBridge.isForegroundOrLaunching()\n"
-            "                || (ApplicationLoader.isScreenOn && org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled());\n"
+            "        // colgram-cg47-short-poll-fg-only\n"
+            "        final boolean colgramPollActive = !ApplicationLoader.mainInterfacePaused;\n"
             "        if (colgramPollActive && shortPollChannels.size() != 0) {\n"
             "            for (int a = 0; a < shortPollChannels.size(); a++) {"
         ),
-        "MessagesController.updateTimerProc keep shortPollChannels active during foreground transitions and screen-on always-background (CG45)",
+        "MessagesController.updateTimerProc gate shortPollChannels strictly on !mainInterfacePaused (CG47)",
         eol_patch_fn=eol_patch_fn,
-        marker="// colgram-cg45-responsive-short-poll",
+        marker="// colgram-cg47-short-poll-fg-only",
     )
 
     # 6-8. Post-CG29 MessagesController upgrades (safe no-op on fresh CI until apply_post_cg29 runs after cg29_fixes_patches;
@@ -1462,8 +1469,7 @@ def _patch_messages_controller_post_cg29(repo_path: str, eol_patch_fn=None) -> b
     changed = False
     mc_cur_norm = _read_norm(path)[0]
 
-    # 6. CG41: Eliminate 5-minute getDifference incoming-message sync blackout on transient network stalls
-    #    (keep 5m lockout strictly for actual 401 auth errors or bots; use bounded short backoff for network stalls)
+    # 6. CG41+CG47: Eliminate 5-minute getDifference blackout and use exponential stall backoff (3s->6s->15s->30s->60s)
     if "if (colgramIsBot || colgramStalls >= 3)" in mc_cur_norm or "// colgram-cg41-no-5m-diff-stall-blackout" in mc_cur_norm:
         changed |= _patch_eol_variants(
             path,
@@ -1477,8 +1483,6 @@ def _patch_messages_controller_post_cg29(repo_path: str, eol_patch_fn=None) -> b
                 "                } else {\n"
                 "                    Utilities.stageQueue.postRunnable(this::getDifference, 600);\n"
                 "                }",
-            ],
-            (
                 "                // colgram-cg41-no-5m-diff-stall-blackout\n"
                 "                int colgramStalls = ++colgramConsecutiveDiffStalls;\n"
                 "                boolean colgramIsBot = getUserConfig().getCurrentUser() != null && getUserConfig().getCurrentUser().bot;\n"
@@ -1489,11 +1493,25 @@ def _patch_messages_controller_post_cg29(repo_path: str, eol_patch_fn=None) -> b
                 "                } else {\n"
                 "                    long colgramStallBackoffMs = colgramStalls <= 2 ? 600L : Math.min(15_000L, 3_000L * (colgramStalls - 1));\n"
                 "                    Utilities.stageQueue.postRunnable(this::getDifference, colgramStallBackoffMs);\n"
+                "                }",
+            ],
+            (
+                "                // colgram-cg41-no-5m-diff-stall-blackout\n"
+                "                // colgram-cg47-getdiff-exp-backoff\n"
+                "                int colgramStalls = ++colgramConsecutiveDiffStalls;\n"
+                "                boolean colgramIsBot = getUserConfig().getCurrentUser() != null && getUserConfig().getCurrentUser().bot;\n"
+                "                if (colgramIsBot) {\n"
+                "                    colgramDiffAuthRevokedAtMs = colgramWatchNow;\n"
+                "                    FileLog.w(\"colgram: pausing bot getDifference retries for 5m after \" + colgramStalls\n"
+                "                            + \" stalls (slot=\" + currentAccount + \")\");\n"
+                "                } else {\n"
+                "                    long colgramStallBackoffMs = colgramStalls <= 1 ? 3_000L : (colgramStalls == 2 ? 6_000L : (colgramStalls == 3 ? 15_000L : (colgramStalls == 4 ? 30_000L : 60_000L)));\n"
+                "                    Utilities.stageQueue.postRunnable(this::getDifference, colgramStallBackoffMs);\n"
                 "                }"
             ),
-            "MessagesController avoid 5m getDifference blackout on transient network stalls (CG41)",
+            "MessagesController exponential getDifference stall backoff 3s->6s->15s->30s->60s (CG41+CG47)",
             eol_patch_fn=eol_patch_fn,
-            marker="// colgram-cg41-no-5m-diff-stall-blackout",
+            marker="// colgram-cg47-getdiff-exp-backoff",
         )
 
     # 7. CG41: Serialize resetDialogs RPC callbacks onto Utilities.stageQueue so watchdog never races resetDialogsPinned/resetDialogsAll
@@ -4902,11 +4920,6 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn=None) -> bool:
         [
             "        } else if (id == NotificationCenter.didUpdateConnectionState) {\n"
             "            int state = ConnectionsManager.getInstance(account).getConnectionState();\n"
-            "        } else if (id == NotificationCenter.chatOnlineCountDidLoad) {",
-        ],
-        (
-            "        } else if (id == NotificationCenter.didUpdateConnectionState) {\n"
-            "            int state = ConnectionsManager.getInstance(account).getConnectionState();\n"
             "            // colgram-cg36-retry-on-connect\n"
             "            if (state == ConnectionsManager.ConnectionStateConnected\n"
             "                    && !finishing && !forceHistoryEmpty\n"
@@ -4924,11 +4937,53 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn=None) -> bool:
             "                colgramEmptyLoadRetryCount = 0;\n"
             "                colgramScheduleEmptyChatHistoryReload(true);\n"
             "            }\n"
+            "        } else if (id == NotificationCenter.chatOnlineCountDidLoad) {",
+            "        } else if (id == NotificationCenter.didUpdateConnectionState) {\n"
+            "            int state = ConnectionsManager.getInstance(account).getConnectionState();\n"
+            "            // colgram-cg36-retry-on-connect\n"
+            "            if (state == ConnectionsManager.ConnectionStateConnected\n"
+            "                    && !finishing && !forceHistoryEmpty\n"
+            "                    && messages.isEmpty()\n"
+            "                    && currentEncryptedChat == null\n"
+            "                    && (chatMode == 0 || chatMode == MODE_SAVED)\n"
+            "                    && (colgramRetryHistoryOnConnect || (endReached[0] && loadsCount == 0) || (loading && waitingForLoad.isEmpty()))) {\n"
+            "                colgramEmptyLoadRetryCount = 0;\n"
+            "                colgramScheduleEmptyChatHistoryReload(true);\n"
+            "            }\n"
+            "        } else if (id == NotificationCenter.chatOnlineCountDidLoad) {",
+            "        } else if (id == NotificationCenter.didUpdateConnectionState) {\n"
+            "            int state = ConnectionsManager.getInstance(account).getConnectionState();\n"
+            "        } else if (id == NotificationCenter.chatOnlineCountDidLoad) {",
+        ],
+        (
+            "        } else if (id == NotificationCenter.didUpdateConnectionState) {\n"
+            "            int state = ConnectionsManager.getInstance(account).getConnectionState();\n"
+            "            // colgram-cg36-retry-on-connect\n"
+            "            // colgram-cg47-seal-retry-on-connect\n"
+            "            if (state == ConnectionsManager.ConnectionStateConnected\n"
+            "                    && !finishing && !forceHistoryEmpty\n"
+            "                    && colgramAwaitingChannelAccessHash\n"
+            "                    && (colgramRetryChannelResolveOnConnect || !colgramChannelResolveInFlight)\n"
+            "                    && dialog_id < 0) {\n"
+            "                colgramRetryChannelResolveOnConnect = false;\n"
+            "                colgramChannelResolveRetryCount = 0;\n"
+            "                colgramStartSafeChannelAccessResolve(-dialog_id);\n"
+            "            }\n"
+            "            if (state == ConnectionsManager.ConnectionStateConnected\n"
+            "                    && !finishing && !forceHistoryEmpty\n"
+            "                    && messages.isEmpty()\n"
+            "                    && currentEncryptedChat == null\n"
+            "                    && (chatMode == 0 || chatMode == MODE_SAVED)\n"
+            "                    && (colgramRetryHistoryOnConnect || (endReached[0] && loadsCount == 0) || (loading && waitingForLoad.isEmpty()))) {\n"
+            "                boolean colgramForceResetStale = !colgramAwaitingChannelAccessHash && colgramRetryHistoryOnConnect && !waitingForLoad.isEmpty();\n"
+            "                colgramEmptyLoadRetryCount = 0;\n"
+            "                colgramScheduleEmptyChatHistoryReload(true, colgramForceResetStale);\n"
+            "            }\n"
             "        } else if (id == NotificationCenter.chatOnlineCountDidLoad) {"
         ),
-        "ChatActivity auto-retry empty chat history on ConnectionStateConnected (CG36)",
+        "ChatActivity auto-retry empty chat history on ConnectionStateConnected (CG36+CG47)",
         eol_patch_fn=eol_patch_fn,
-        marker="// colgram-cg36-retry-on-connect",
+        marker="// colgram-cg47-seal-retry-on-connect",
     )
 
     return changed
@@ -5840,11 +5895,12 @@ def _patch_connections_manager(repo_path: str, eol_patch_fn=None) -> bool:
             "        // colgram-cg42-setapppaused-safe-push\n"
             "        // colgram-cg43-setapppaused-broadcast-safe-push\n"
             "        // colgram-cg44-smart-bg-pause\n"
+            "        // colgram-cg47-nonempty-bot-token\n"
             "        if (appResumeCount == 0 && !value && byScreenState) {\n"
             "            android.content.Context colgramWakeCtx = ApplicationLoader.applicationContext;\n"
             "            boolean colgramBroadcastWake = org.colgram.core.ColgramColemailerEngine.isBackgroundBroadcastActive();\n"
             "            boolean colgramWakeHasBots = (getUserConfig().getCurrentUser() != null && getUserConfig().getCurrentUser().bot)\n"
-            "                    || (colgramWakeCtx != null && org.colgram.core.ColgramBotSync.getBotToken(colgramWakeCtx, currentAccount) != null);\n"
+            "                    || (colgramWakeCtx != null && !android.text.TextUtils.isEmpty(org.colgram.core.ColgramBotSync.getBotToken(colgramWakeCtx, currentAccount)));\n"
             "            boolean colgramAlwaysBgWake = org.colgram.core.ColgramOptimizer.shouldKeepBackgroundNetwork(\n"
             "                    colgramWakeCtx, colgramWakeHasBots, colgramBroadcastWake);\n"
             "            if (colgramAlwaysBgWake) {\n"
@@ -5871,15 +5927,12 @@ def _patch_connections_manager(repo_path: str, eol_patch_fn=None) -> bool:
             "            android.content.Context colgramPauseCtx = ApplicationLoader.applicationContext;\n"
             "            boolean colgramBroadcastActive = org.colgram.core.ColgramColemailerEngine.isBackgroundBroadcastActive();\n"
             "            boolean colgramHasBots = (getUserConfig().getCurrentUser() != null && getUserConfig().getCurrentUser().bot)\n"
-            "                    || (colgramPauseCtx != null && org.colgram.core.ColgramBotSync.getBotToken(colgramPauseCtx, currentAccount) != null);\n"
-            "            // colgram-cg46-screenon-alwaysbg-keepalive\n"
-            "            boolean colgramScreenOnAlwaysBg = ApplicationLoader.isScreenOn\n"
-            "                    && org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled()\n"
-            "                    && !org.colgram.core.ColgramPowerGuard.shouldThrottle(colgramPauseCtx);\n"
-            "            boolean colgramKeepGenericAlive = colgramScreenOnAlwaysBg\n"
-            "                    || (org.colgram.core.ColgramOptimizer.shouldKeepBackgroundNetwork(\n"
-            "                            colgramPauseCtx, colgramHasBots, colgramBroadcastActive)\n"
-            "                        && (colgramBroadcastActive || (!byScreenState && ApplicationLoader.isScreenOn)));\n"
+            "                    || (colgramPauseCtx != null && !android.text.TextUtils.isEmpty(org.colgram.core.ColgramBotSync.getBotToken(colgramPauseCtx, currentAccount)));\n"
+            "            // colgram-cg47-pause-generic-in-bg\n"
+            "            boolean colgramKeepGenericAlive = colgramBroadcastActive\n"
+            "                    || (colgramHasBots\n"
+            "                        && org.colgram.core.ColgramOptimizer.shouldKeepBackgroundNetwork(\n"
+            "                                colgramPauseCtx, true, false));\n"
             "            if (!colgramKeepGenericAlive) {\n"
             "                if (lastPauseTime == 0) {\n"
             "                    lastPauseTime = System.currentTimeMillis();\n"
@@ -5909,6 +5962,34 @@ def _patch_connections_manager(repo_path: str, eol_patch_fn=None) -> bool:
         "ConnectionsManager set lastPauseTime only when calling native_pauseNetwork, deduplicate push enables & gate background wake/pause via ColgramOptimizer (CG42+CG43+CG44)",
         eol_patch_fn=eol_patch_fn,
         marker="// colgram-cg44-smart-bg-pause",
+    )
+    changed |= _patch_eol_variants(
+        path,
+        [
+            "            boolean colgramWakeHasBots = (getUserConfig().getCurrentUser() != null && getUserConfig().getCurrentUser().bot)\n"
+            "                    || (colgramWakeCtx != null && org.colgram.core.ColgramBotSync.getBotToken(colgramWakeCtx, currentAccount) != null);",
+        ],
+        (
+            "            boolean colgramWakeHasBots = (getUserConfig().getCurrentUser() != null && getUserConfig().getCurrentUser().bot)\n"
+            "                    || (colgramWakeCtx != null && !android.text.TextUtils.isEmpty(org.colgram.core.ColgramBotSync.getBotToken(colgramWakeCtx, currentAccount)));"
+        ),
+        "ConnectionsManager fix wake getBotToken != null bug -> !TextUtils.isEmpty (CG47)",
+        eol_patch_fn=eol_patch_fn,
+        marker="!android.text.TextUtils.isEmpty(org.colgram.core.ColgramBotSync.getBotToken(colgramWakeCtx",
+    )
+    changed |= _patch_eol_variants(
+        path,
+        [
+            "            boolean colgramHasBots = (getUserConfig().getCurrentUser() != null && getUserConfig().getCurrentUser().bot)\n"
+            "                    || (colgramPauseCtx != null && org.colgram.core.ColgramBotSync.getBotToken(colgramPauseCtx, currentAccount) != null);",
+        ],
+        (
+            "            boolean colgramHasBots = (getUserConfig().getCurrentUser() != null && getUserConfig().getCurrentUser().bot)\n"
+            "                    || (colgramPauseCtx != null && !android.text.TextUtils.isEmpty(org.colgram.core.ColgramBotSync.getBotToken(colgramPauseCtx, currentAccount)));"
+        ),
+        "ConnectionsManager fix pause getBotToken != null bug -> !TextUtils.isEmpty (CG47)",
+        eol_patch_fn=eol_patch_fn,
+        marker="!android.text.TextUtils.isEmpty(org.colgram.core.ColgramBotSync.getBotToken(colgramPauseCtx",
     )
 
     return changed
@@ -6560,6 +6641,10 @@ def _patch_cg46_connections_manager(repo_path: str, eol_patch_fn=None) -> bool:
             "        }\n"
             "    }\n\n"
             "    private static void colgramProbeSingleAccountHealth(final int targetAcc, final org.telegram.messenger.UserConfig uc, final ConnectionsManager cm, final boolean idleKeepalive) {\n"
+            "        // colgram-cg47-idle-keepalive-no-getdiff\n"
+            "        if (idleKeepalive && cm.getConnectionState() == ConnectionStateConnected) {\n"
+            "            return;\n"
+            "        }\n"
             "        cm.resumeNetworkMaybe();\n"
             "        if (cm.getConnectionState() != ConnectionStateConnected) {\n"
             "            cm.checkConnection();\n"
@@ -6629,6 +6714,96 @@ def _patch_cg46_connections_manager(repo_path: str, eol_patch_fn=None) -> bool:
     changed |= _patch_eol_variants(
         path,
         [
+            (
+                "            long colgramNowMs = android.os.SystemClock.elapsedRealtime();\n"
+                "            long colgramPrevMs = colgramLastInternalPushMs.get(currentAccount);\n"
+                "            boolean colgramCooldownOk = colgramPrevMs <= 0L || colgramNowMs < colgramPrevMs || (colgramNowMs - colgramPrevMs) >= 5_000L;\n"
+                "            if (!colgramHealthy) {\n"
+                "                cm.resumeNetworkMaybe();\n"
+                "                cm.checkConnection();\n"
+                "            }\n"
+                "            if (!colgramHealthy || colgramCooldownOk) {\n"
+                "                colgramLastInternalPushMs.set(currentAccount, colgramNowMs);\n"
+                "                org.telegram.messenger.Utilities.stageQueue.postRunnable(() -> {\n"
+                "                    if (org.telegram.messenger.UserConfig.getInstance(currentAccount).isClientActivated()) {\n"
+                "                        org.telegram.messenger.MessagesController mc = org.telegram.messenger.MessagesController.getInstance(currentAccount);\n"
+                "                        mc.getDifference();\n"
+                "                        if (!ApplicationLoader.mainInterfacePaused) {\n"
+                "                            mc.colgramKickActiveShortPollChannels();\n"
+                "                        }\n"
+                "                    }\n"
+                "                });\n"
+                "            }"
+            ),
+        ],
+        (
+            "            long colgramNowMs = android.os.SystemClock.elapsedRealtime();\n"
+            "            long colgramPrevMs = colgramLastInternalPushMs.get(currentAccount);\n"
+            "            // colgram-cg47-push-wake-1s\n"
+            "            boolean colgramFirstAfterIdle = colgramPrevMs <= 0L || colgramNowMs < colgramPrevMs || (colgramNowMs - colgramPrevMs) >= 5_000L;\n"
+            "            boolean colgramCooldownOk = colgramPrevMs <= 0L || colgramNowMs < colgramPrevMs || (colgramNowMs - colgramPrevMs) >= 1_000L;\n"
+            "            if (!colgramHealthy) {\n"
+            "                cm.resumeNetworkMaybe();\n"
+            "                cm.checkConnection();\n"
+            "            } else if (colgramFirstAfterIdle) {\n"
+            "                cm.resumeNetworkMaybe();\n"
+            "            }\n"
+            "            if (!colgramHealthy || colgramCooldownOk) {\n"
+            "                colgramLastInternalPushMs.set(currentAccount, colgramNowMs);\n"
+            "                org.telegram.messenger.Utilities.stageQueue.postRunnable(() -> {\n"
+            "                    if (org.telegram.messenger.UserConfig.getInstance(currentAccount).isClientActivated()) {\n"
+            "                        org.telegram.messenger.MessagesController mc = org.telegram.messenger.MessagesController.getInstance(currentAccount);\n"
+            "                        mc.getDifference();\n"
+            "                        if (!ApplicationLoader.mainInterfacePaused) {\n"
+            "                            mc.colgramKickActiveShortPollChannels();\n"
+            "                        } else if (org.colgram.core.ColgramConfig.isAntiDeleteEnabled()\n"
+            "                                && org.colgram.core.ColgramTrafficSaver.isPreserveAntiDeleteMedia(ApplicationLoader.applicationContext)) {\n"
+            "                            org.telegram.messenger.AndroidUtilities.runOnUIThread(() -> {\n"
+            "                                org.telegram.messenger.DownloadController.getInstance(currentAccount).colgramTriggerAntiDeleteDownloads(\n"
+            "                                        org.telegram.messenger.DownloadController.AUTODOWNLOAD_TYPE_PHOTO\n"
+            "                                                | org.telegram.messenger.DownloadController.AUTODOWNLOAD_TYPE_AUDIO\n"
+            "                                                | org.telegram.messenger.DownloadController.AUTODOWNLOAD_TYPE_VIDEO);\n"
+            "                            });\n"
+            "                        }\n"
+            "                    }\n"
+            "                });\n"
+            "            }"
+        ),
+        "ConnectionsManager instant first push wake (0ms), 1s back-to-back throttle, and background Anti-Delete download nudge (CG47)",
+        eol_patch_fn=eol_patch_fn,
+        marker="// colgram-cg47-push-wake-1s",
+    )
+    changed |= _patch_eol_variants(
+        path,
+        [
+            "DownloadController.getInstance(currentAccount).newDownloadObjectsAvailable(",
+        ],
+        "DownloadController.getInstance(currentAccount).colgramTriggerAntiDeleteDownloads(",
+        "ConnectionsManager call public colgramTriggerAntiDeleteDownloads helper (CG47)",
+        eol_patch_fn=eol_patch_fn,
+        marker="DownloadController.getInstance(currentAccount).colgramTriggerAntiDeleteDownloads(",
+    )
+    changed |= _patch_eol_variants(
+        path,
+        [
+            "    private static void colgramProbeSingleAccountHealth(final int targetAcc, final org.telegram.messenger.UserConfig uc, final ConnectionsManager cm, final boolean idleKeepalive) {\n"
+            "        cm.resumeNetworkMaybe();",
+        ],
+        (
+            "    private static void colgramProbeSingleAccountHealth(final int targetAcc, final org.telegram.messenger.UserConfig uc, final ConnectionsManager cm, final boolean idleKeepalive) {\n"
+            "        // colgram-cg47-idle-keepalive-no-getdiff\n"
+            "        if (idleKeepalive && cm.getConnectionState() == ConnectionStateConnected) {\n"
+            "            return;\n"
+            "        }\n"
+            "        cm.resumeNetworkMaybe();"
+        ),
+        "ConnectionsManager skip idleKeepalive getDifference/resumeNetworkMaybe when already connected (CG47)",
+        eol_patch_fn=eol_patch_fn,
+        marker="// colgram-cg47-idle-keepalive-no-getdiff",
+    )
+    changed |= _patch_eol_variants(
+        path,
+        [
             "        native_init(currentAccount, version, layer, apiId, deviceModel, systemVersion, appVersion, langCode, systemLangCode, configPath, logPath, regId, cFingerprint, installer, packageId, timezoneOffset, userId, userPremium, effectivePush, ApplicationLoader.isNetworkOnline(), ApplicationLoader.getCurrentNetworkType(), perfClass);",
         ],
         (
@@ -6648,20 +6823,27 @@ def _patch_cg46_connections_manager(repo_path: str, eol_patch_fn=None) -> bool:
                 "                    colgramPauseCtx, colgramHasBots, colgramBroadcastActive)\n"
                 "                    && (colgramBroadcastActive || (!byScreenState && ApplicationLoader.isScreenOn));"
             ),
+            (
+                "            // colgram-cg46-screenon-alwaysbg-keepalive\n"
+                "            boolean colgramScreenOnAlwaysBg = ApplicationLoader.isScreenOn\n"
+                "                    && org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled()\n"
+                "                    && !org.colgram.core.ColgramPowerGuard.shouldThrottle(colgramPauseCtx);\n"
+                "            boolean colgramKeepGenericAlive = colgramScreenOnAlwaysBg\n"
+                "                    || (org.colgram.core.ColgramOptimizer.shouldKeepBackgroundNetwork(\n"
+                "                            colgramPauseCtx, colgramHasBots, colgramBroadcastActive)\n"
+                "                        && (colgramBroadcastActive || (!byScreenState && ApplicationLoader.isScreenOn)));"
+            ),
         ],
         (
-            "            // colgram-cg46-screenon-alwaysbg-keepalive\n"
-            "            boolean colgramScreenOnAlwaysBg = ApplicationLoader.isScreenOn\n"
-            "                    && org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled()\n"
-            "                    && !org.colgram.core.ColgramPowerGuard.shouldThrottle(colgramPauseCtx);\n"
-            "            boolean colgramKeepGenericAlive = colgramScreenOnAlwaysBg\n"
-            "                    || (org.colgram.core.ColgramOptimizer.shouldKeepBackgroundNetwork(\n"
-            "                            colgramPauseCtx, colgramHasBots, colgramBroadcastActive)\n"
-            "                        && (colgramBroadcastActive || (!byScreenState && ApplicationLoader.isScreenOn)));"
+            "            // colgram-cg47-pause-generic-in-bg\n"
+            "            boolean colgramKeepGenericAlive = colgramBroadcastActive\n"
+            "                    || (colgramHasBots\n"
+            "                        && org.colgram.core.ColgramOptimizer.shouldKeepBackgroundNetwork(\n"
+            "                                colgramPauseCtx, true, false));"
         ),
-        "ConnectionsManager setAppPaused never pause network when screen ON and Always-Background enabled (CG46)",
+        "ConnectionsManager setAppPaused pause generic tgnet when backgrounded without active broadcast/bots (CG47)",
         eol_patch_fn=eol_patch_fn,
-        marker="// colgram-cg46-screenon-alwaysbg-keepalive",
+        marker="// colgram-cg47-pause-generic-in-bg",
     )
     changed |= _patch_eol_variants(
         path,
@@ -7579,12 +7761,12 @@ def _patch_cg46_messages_controller(repo_path: str, eol_patch_fn=None) -> bool:
             "                                    });\n"
             "                                }\n"
             "                            }\n"
-            "                        }, ConnectionsManager.RequestFlagFailOnServerErrors | ConnectionsManager.RequestFlagDoNotWaitFloodWait);\n"
+            "                        }, ConnectionsManager.RequestFlagFailOnServerErrors);\n"
             "                        getConnectionsManager().bindRequestToGuid(colgramPeerDialogsReqId, classGuid);\n"
             "                    }\n"
             "                }"
         ),
-        "MessagesController add fail-fast flags and zero-access_hash guard to getPeerDialogs (CG46)",
+        "MessagesController add fail-fast flags and zero-access_hash guard to getPeerDialogs (CG46+CG47)",
         eol_patch_fn=eol_patch_fn,
         marker="// colgram-cg46-peer-dialogs-failfast-flags",
     )
@@ -7646,6 +7828,14 @@ def _patch_cg46_messages_controller(repo_path: str, eol_patch_fn=None) -> bool:
                 "                            AndroidUtilities.runOnUIThread(() -> getNotificationCenter().postNotificationName(NotificationCenter.loadingMessagesFailed, classGuid, req, error));\n"
                 "                        }\n"
                 "                    }\n"
+                "                }, ConnectionsManager.RequestFlagFailOnServerErrors | ConnectionsManager.RequestFlagDoNotWaitFloodWait);\n"
+                "                getConnectionsManager().bindRequestToGuid(reqId, classGuid);"
+            ),
+            (
+                "                        if (!colgramParallelPeerDialogs || colgramFailureEmitted.compareAndSet(false, true)) {\n"
+                "                            AndroidUtilities.runOnUIThread(() -> getNotificationCenter().postNotificationName(NotificationCenter.loadingMessagesFailed, classGuid, req, error));\n"
+                "                        }\n"
+                "                    }\n"
                 "                });\n"
                 "                getConnectionsManager().bindRequestToGuid(reqId, classGuid);"
             ),
@@ -7655,12 +7845,12 @@ def _patch_cg46_messages_controller(repo_path: str, eol_patch_fn=None) -> bool:
             "                            AndroidUtilities.runOnUIThread(() -> getNotificationCenter().postNotificationName(NotificationCenter.loadingMessagesFailed, classGuid, req, error));\n"
             "                        }\n"
             "                    }\n"
-            "                }, ConnectionsManager.RequestFlagFailOnServerErrors | ConnectionsManager.RequestFlagDoNotWaitFloodWait);\n"
+            "                }, ConnectionsManager.RequestFlagFailOnServerErrors);\n"
             "                getConnectionsManager().bindRequestToGuid(reqId, classGuid);"
         ),
-        "MessagesController pass RequestFlagFailOnServerErrors | RequestFlagDoNotWaitFloodWait on TL_messages_getHistory (CG46)",
+        "MessagesController pass RequestFlagFailOnServerErrors on TL_messages_getHistory (CG46+CG47)",
         eol_patch_fn=eol_patch_fn,
-        marker="}, ConnectionsManager.RequestFlagFailOnServerErrors | ConnectionsManager.RequestFlagDoNotWaitFloodWait);\n                getConnectionsManager().bindRequestToGuid(reqId, classGuid);",
+        marker="}, ConnectionsManager.RequestFlagFailOnServerErrors);\n                getConnectionsManager().bindRequestToGuid(reqId, classGuid);",
     )
     changed |= _patch_eol_variants(
         path,

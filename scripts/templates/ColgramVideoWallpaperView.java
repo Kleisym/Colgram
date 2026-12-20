@@ -56,8 +56,23 @@ public final class ColgramVideoWallpaperView extends TextureView implements Text
             return value == null ? 1 : Math.max(1, value.getByteCount() / 1024);
         }
     };
+    private static final int MAX_PATH_META_CACHE = 256;
     private static final ConcurrentHashMap<String, Boolean> FILE_EXISTS_CACHE = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, String> VIDEO_POSTER_PATH_CACHE = new ConcurrentHashMap<>();
+    private static void cacheFileExists(String key, boolean exists) {
+        if (key == null || key.isEmpty()) return;
+        if (FILE_EXISTS_CACHE.size() >= MAX_PATH_META_CACHE && !FILE_EXISTS_CACHE.containsKey(key)) {
+            FILE_EXISTS_CACHE.clear();
+        }
+        FILE_EXISTS_CACHE.put(key, exists);
+    }
+    private static void cachePosterPath(String key, String poster) {
+        if (key == null || key.isEmpty() || poster == null || poster.isEmpty()) return;
+        if (VIDEO_POSTER_PATH_CACHE.size() >= MAX_PATH_META_CACHE && !VIDEO_POSTER_PATH_CACHE.containsKey(key)) {
+            VIDEO_POSTER_PATH_CACHE.clear();
+        }
+        VIDEO_POSTER_PATH_CACHE.put(key, poster);
+    }
     private static final DispatchQueue RELEASE_QUEUE = new DispatchQueue("ColgramVideoReleaseQueue");
     private static final long BACKGROUND_RELEASE_GRACE_MS = 1500L;
 
@@ -116,7 +131,7 @@ public final class ColgramVideoWallpaperView extends TextureView implements Text
         final int checkGen = pendingFileCheckGen;
         Utilities.globalQueue.postRunnable(() -> {
             boolean exists = new File(clean).isFile();
-            FILE_EXISTS_CACHE.put(clean, exists);
+            cacheFileExists(clean, exists);
             AndroidUtilities.runOnUIThread(() -> {
                 if (checkGen != pendingFileCheckGen || !clean.equals(videoPath)) {
                     return;
@@ -192,12 +207,10 @@ public final class ColgramVideoWallpaperView extends TextureView implements Text
                 && windowVisible
                 && isAttachedToWindow()
                 && getVisibility() == View.VISIBLE
+                && isShown()
                 && videoPath != null
                 && !videoPath.isEmpty()
-                && !org.colgram.core.ColgramPowerGuard.isPowerSaveMode(ctx)
-                && !org.colgram.core.ColgramPowerGuard.isThermalThrottled(ctx)
-                && !org.colgram.core.ColgramPowerGuard.shouldThrottle(ctx)
-                && !org.colgram.core.ColgramOptimizer.shouldUseLowPowerUiMotion(ctx);
+                && org.colgram.core.ColgramOptimizer.snapshotMotionState(ctx);
     }
 
     private void cancelDelayedRelease() {
@@ -553,6 +566,18 @@ public final class ColgramVideoWallpaperView extends TextureView implements Text
     }
 
     @Override
+    protected void onVisibilityChanged(@NonNull View changedView, int visibility) {
+        super.onVisibilityChanged(changedView, visibility);
+        if (visibility != View.VISIBLE || !isShown()) {
+            pausePlaybackOnly();
+            scheduleDelayedRelease();
+        } else if (windowVisible && !pausedByHost) {
+            cancelDelayedRelease();
+            resumePlaybackIfReady();
+        }
+    }
+
+    @Override
     public void setVisibility(int visibility) {
         int prev = getVisibility();
         super.setVisibility(visibility);
@@ -598,8 +623,15 @@ public final class ColgramVideoWallpaperView extends TextureView implements Text
     @Override
     public void onSurfaceTextureUpdated(@NonNull SurfaceTexture surface) {
         firstFrameRendered = true;
-        if (mediaPlayer != null && shouldBePlaying() && getAlpha() < 1f) {
-            setAlpha(1f);
+        if (mediaPlayer != null) {
+            if (!shouldBePlaying()) {
+                pausePlaybackOnly();
+                scheduleDelayedRelease();
+                return;
+            }
+            if (getAlpha() < 1f) {
+                setAlpha(1f);
+            }
         }
     }
 
@@ -693,7 +725,7 @@ public final class ColgramVideoWallpaperView extends TextureView implements Text
             String loadedPath = null;
             if (!cleanVid.isEmpty()) {
                 hasVid = new File(cleanVid).isFile();
-                FILE_EXISTS_CACHE.put(cleanVid, hasVid);
+                cacheFileExists(cleanVid, hasVid);
                 if (hasVid) {
                     String posterPath = getOrCreateVideoPosterPath(cleanVid);
                     if (!posterPath.isEmpty()) {
@@ -704,7 +736,7 @@ public final class ColgramVideoWallpaperView extends TextureView implements Text
             }
             if (!hasVid && !cleanImg.isEmpty()) {
                 boolean hasImg = new File(cleanImg).isFile();
-                FILE_EXISTS_CACHE.put(cleanImg, hasImg);
+                cacheFileExists(cleanImg, hasImg);
                 if (hasImg) {
                     drawable = loadScaledImageDrawable(appCtx, cleanImg);
                     if (drawable != null) {
@@ -771,7 +803,7 @@ public final class ColgramVideoWallpaperView extends TextureView implements Text
         String dstPath = dst.getAbsolutePath();
         ColgramConfig.setChatImageWallpaper(dialogId, dstPath);
         ColgramConfig.setChatVideoWallpaper(dialogId, "");
-        FILE_EXISTS_CACHE.put(dstPath, Boolean.TRUE);
+        cacheFileExists(dstPath, true);
         invalidatePathCaches(prevImg);
         invalidatePathCaches(prevVid);
         Utilities.globalQueue.postRunnable(() -> {
@@ -875,7 +907,7 @@ public final class ColgramVideoWallpaperView extends TextureView implements Text
         }
         ColgramConfig.setChatVideoWallpaper(dialogId, dstPath);
         ColgramConfig.setChatImageWallpaper(dialogId, "");
-        FILE_EXISTS_CACHE.put(dstPath, Boolean.TRUE);
+        cacheFileExists(dstPath, true);
         invalidatePathCaches(prevVid);
         invalidatePathCaches(prevImg);
         cleanupPreviousWallpaper(prevVid, dstPath);
@@ -898,15 +930,15 @@ public final class ColgramVideoWallpaperView extends TextureView implements Text
         }
         File vf = new File(videoPath);
         if (!vf.isFile() || vf.length() <= 0) {
-            FILE_EXISTS_CACHE.put(videoPath, Boolean.FALSE);
+            cacheFileExists(videoPath, false);
             return "";
         }
-        FILE_EXISTS_CACHE.put(videoPath, Boolean.TRUE);
+        cacheFileExists(videoPath, true);
         File poster = new File(videoPath + ".poster.jpg");
         if (poster.isFile() && poster.length() > 0) {
             String abs = poster.getAbsolutePath();
-            FILE_EXISTS_CACHE.put(abs, Boolean.TRUE);
-            VIDEO_POSTER_PATH_CACHE.put(videoPath, abs);
+            cacheFileExists(abs, true);
+            cachePosterPath(videoPath, abs);
             return abs;
         }
         MediaMetadataRetriever mmr = new MediaMetadataRetriever();
@@ -930,8 +962,8 @@ public final class ColgramVideoWallpaperView extends TextureView implements Text
                 frame.recycle();
                 if (poster.isFile() && poster.length() > 0) {
                     String abs = poster.getAbsolutePath();
-                    FILE_EXISTS_CACHE.put(abs, Boolean.TRUE);
-                    VIDEO_POSTER_PATH_CACHE.put(videoPath, abs);
+                    cacheFileExists(abs, true);
+                    cachePosterPath(videoPath, abs);
                     return abs;
                 }
             }
@@ -970,10 +1002,10 @@ public final class ColgramVideoWallpaperView extends TextureView implements Text
         }
         File f = new File(path);
         if (!f.isFile() || f.length() <= 0) {
-            FILE_EXISTS_CACHE.put(path, Boolean.FALSE);
+            cacheFileExists(path, false);
             return null;
         }
-        FILE_EXISTS_CACHE.put(path, Boolean.TRUE);
+        cacheFileExists(path, true);
         try {
             BitmapFactory.Options bounds = new BitmapFactory.Options();
             bounds.inJustDecodeBounds = true;

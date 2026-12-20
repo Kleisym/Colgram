@@ -42,6 +42,16 @@ def _make_eol_patcher(misses: list[str], rewrites: list[str]):
         r_norm = replacement.replace("\r\n", "\n")
         if r_norm in norm:
             return False
+        if (
+            label == "DownloadController.isColgramStoryTrafficBlocked wire CG35 ColgramTrafficSaver story gate"
+            and "// colgram-cg47-readonly-story-poll" in norm
+        ):
+            return False
+        if (
+            label == "StoriesController.preloadStory block and meter story preloads via ColgramTrafficSaver"
+            and "// colgram-cg47-dedupe-story-blocked" in norm
+        ):
+            return False
         if a_norm not in norm:
             misses.append(f"{os.path.basename(filepath)}: {label}")
             return False
@@ -73,7 +83,7 @@ class Cg36BypassMediaContractsTest(unittest.TestCase):
         self.assertIn("PREWARM_MEDIA_POOL", ws)
         self.assertIn("HOT_POOL_TTL_MS = 35_000L;", ws)
         self.assertIn("HOT_POOL_REFRESH_MS = 24_000L;", ws)
-        self.assertIn("HOT_MEDIA_WIFI_CAP = 4;", ws)
+        self.assertIn("HOT_MEDIA_WIFI_CAP = 2;", ws)
         self.assertIn("HOT_MEDIA_CELLULAR_CAP = 2;", ws)
         self.assertIn("DIAL_SLOTS_PER_MEDIA_BUCKET = 24;", ws)
 

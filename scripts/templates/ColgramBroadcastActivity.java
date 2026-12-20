@@ -113,7 +113,7 @@ public class ColgramBroadcastActivity extends BaseFragment {
     private static final int MENU_START = 1;
     private static final int MENU_HELP = 2;
     private static final int REQ_PICK_MEDIA = 4912;
-    private static final long MAX_MEDIA_COPY_BYTES = 50L * 1024L * 1024L;
+    private static final long MAX_MEDIA_COPY_BYTES = 256L * 1024L * 1024L;
 
     private static final int ROW_HERO = 0;
     private static final int ROW_PROGRESS = 1;
@@ -1025,6 +1025,21 @@ public class ColgramBroadcastActivity extends BaseFragment {
     }
 
     @Override
+    public void onPause() {
+        if (listView != null) {
+            for (int i = 0; i < listView.getChildCount(); i++) {
+                View ch = listView.getChildAt(i);
+                if (ch instanceof ColgramMenuChrome.HeroBannerCell) {
+                    ((ColgramMenuChrome.HeroBannerCell) ch).setLivePulse(false, 0);
+                } else if (ch instanceof SavedCampaignRowCell) {
+                    ((SavedCampaignRowCell) ch).statusPulseDot.stopAnim();
+                }
+            }
+        }
+        super.onPause();
+    }
+
+    @Override
     public void onResume() {
         super.onResume();
         if (!destroyed && listAdapter != null) {
@@ -1540,7 +1555,7 @@ public class ColgramBroadcastActivity extends BaseFragment {
         final java.util.LinkedHashSet<Long> draftInclude = new java.util.LinkedHashSet<>(camp.includeChatIds);
         final java.util.LinkedHashSet<Long> draftExclude = new java.util.LinkedHashSet<>(camp.excludeChatIds);
 
-        int cap = Math.min(all.size(), 60);
+        int cap = Math.min(all.size(), 200);
         for (int i = 0; i < cap; i++) {
             final ColgramColemailerEngine.DialogCandidate c = all.get(i);
             final TextSettingsCell cell = new TextSettingsCell(act, resourceProvider);
@@ -3431,19 +3446,38 @@ public class ColgramBroadcastActivity extends BaseFragment {
             invalidate();
         }
 
+        private long lastPulseFrameMs;
+
         private void syncAnim() {
+            Context ctx = getContext();
             boolean run = pulseEnabled
                     && isAttachedToWindow()
                     && getVisibility() == VISIBLE
                     && getWindowVisibility() == VISIBLE
-                    && ColgramMenuChrome.Motion.isMotionAllowed(getContext());
+                    && !org.telegram.messenger.ApplicationLoader.mainInterfacePaused
+                    && org.colgram.core.ColgramOptimizer.snapshotMotionState(ctx)
+                    && ColgramMenuChrome.Motion.isMotionAllowed(ctx);
             if (run) {
                 if (pulseAnim == null) {
+                    lastPulseFrameMs = 0L;
                     pulseAnim = ValueAnimator.ofFloat(0f, 1f);
                     pulseAnim.setDuration(1800L);
                     pulseAnim.setRepeatCount(ValueAnimator.INFINITE);
                     pulseAnim.setInterpolator(new LinearInterpolator());
                     pulseAnim.addUpdateListener(a -> {
+                        Context c = getContext();
+                        if (!isAttachedToWindow()
+                                || org.telegram.messenger.ApplicationLoader.mainInterfacePaused
+                                || !org.colgram.core.ColgramOptimizer.snapshotMotionState(c)) {
+                            stopAnim();
+                            return;
+                        }
+                        long stepMs = Math.max(33L, org.colgram.core.ColgramOptimizer.cachedUiMotionFrameIntervalMs(c));
+                        long nowMs = android.os.SystemClock.uptimeMillis();
+                        if (nowMs - lastPulseFrameMs < stepMs) {
+                            return;
+                        }
+                        lastPulseFrameMs = nowMs;
                         pulsePhase = (float) a.getAnimatedValue();
                         invalidate();
                     });

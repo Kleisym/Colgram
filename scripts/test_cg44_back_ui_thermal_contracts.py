@@ -222,8 +222,7 @@ class TestCg44BackUiThermalContracts(unittest.TestCase):
         blur_fn = _extract_method(news, "private void blur3_InvalidateBlurNow()")
         self.assertIn("!SharedConfig.chatBlurEnabled()", blur_fn)
         self.assertIn("computeBlurStateHash(", news)
-        self.assertIn("ColgramOptimizer.shouldUseLowPowerUiMotion(", news)
-        self.assertIn("ColgramOptimizer.getUiMotionFrameIntervalMs(", news)
+        self.assertIn("ColgramOptimizer.cachedUiMotionFrameIntervalMs(", news)
         self.assertIn("lastBlurStateHash", news)
 
         bind_media = _extract_method(news, "private static void bindMediaToImageView(")
@@ -234,47 +233,42 @@ class TestCg44BackUiThermalContracts(unittest.TestCase):
     def test_04_ui_motion_thermal_wallpaper_and_settings_unification(self):
         chrome = _read(TEMPLATES / "ColgramMenuChrome.java")
         rich_fn = _extract_method(chrome, "public static boolean canRunRichMotion(Context ctx)")
-        self.assertIn("ColgramPowerGuard.isThermalThrottled(ctx)", rich_fn)
-        self.assertIn("ColgramPowerGuard.shouldThrottle(ctx)", rich_fn)
-        self.assertIn("ColgramOptimizer.shouldUseLowPowerUiMotion(ctx)", rich_fn)
+        self.assertIn("ColgramOptimizer.snapshotMotionState(ctx)", rich_fn)
         self.assertEqual(len(re.findall(r"ValueAnimator\.areAnimatorsEnabled\(\)", chrome)), 2)
 
         typing_cls = chrome[chrome.index("public static final class TypingWaveView") : chrome.index("public static final class HeroBannerCell")]
         self.assertIn("lastFrameStepMs", typing_cls)
-        self.assertIn("ColgramOptimizer.getUiMotionFrameIntervalMs(", typing_cls)
+        self.assertIn("ColgramOptimizer.cachedUiMotionFrameIntervalMs(", typing_cls)
 
         hero_cls = chrome[chrome.index("public static final class HeroBannerCell") :]
         self.assertIn("lastPulseFrameMs", hero_cls)
-        self.assertIn("ColgramOptimizer.getUiMotionFrameIntervalMs(", hero_cls)
+        self.assertIn("ColgramOptimizer.cachedUiMotionFrameIntervalMs(", hero_cls)
 
         uikit = _read(TEMPLATES / "ColgramUiKit.java")
         self.assertEqual(len(re.findall(r"ValueAnimator\.areAnimatorsEnabled\(\)", uikit)), 1)
         self.assertIn("lastShimmerFrameMs", uikit)
         self.assertIn("lastPulseFrameMs", uikit)
-        self.assertIn("REFRESH_INTERVAL_THROTTLED_MS = 6000L;", uikit)
-        self.assertIn("ColgramOptimizer.getUiMotionFrameIntervalMs(", uikit)
+        self.assertIn("REFRESH_INTERVAL_THROTTLED_MS = 10000L;", uikit)
+        self.assertIn("ColgramOptimizer.cachedUiMotionFrameIntervalMs(", uikit)
 
         ov = _read(TEMPLATES / "ColgramSpotlightOverlay.java")
         self.assertIn("lastPulseFrameMs", ov)
-        self.assertIn("ColgramPowerGuard.isThermalThrottled(", ov)
-        self.assertIn("ColgramOptimizer.shouldUseLowPowerUiMotion(", ov)
+        self.assertIn("ColgramOptimizer.snapshotMotionState(", ov)
+        self.assertIn("ColgramOptimizer.cachedUiMotionFrameIntervalMs(", ov)
 
         stage = _read(TEMPLATES / "ColgramGuideStageView.java")
         self.assertIn("lastStageFrameMs", stage)
-        self.assertIn("ColgramPowerGuard.isThermalThrottled(", stage)
-        self.assertIn("ColgramOptimizer.shouldUseLowPowerUiMotion(", stage)
+        self.assertIn("ColgramOptimizer.snapshotMotionState(", stage)
+        self.assertIn("ColgramOptimizer.cachedUiMotionFrameIntervalMs(", stage)
 
         orb = _read(TEMPLATES / "ColgramGlobalOrbController.java")
         self.assertEqual(len(re.findall(r"ValueAnimator\.areAnimatorsEnabled\(\)", orb)), 1)
-        self.assertIn("ColgramOptimizer.shouldUseLowPowerUiMotion(activity)", orb)
-        self.assertIn("ColgramOptimizer.getUiMotionFrameIntervalMs(activity)", orb)
+        self.assertIn("ColgramOptimizer.snapshotMotionState(activity)", orb)
+        self.assertIn("ColgramOptimizer.cachedUiMotionFrameIntervalMs(activity)", orb)
 
         wp = _read(TEMPLATES / "ColgramVideoWallpaperView.java")
         should_play = _extract_method(wp, "private boolean shouldBePlaying()")
-        self.assertIn("ColgramPowerGuard.isPowerSaveMode(ctx)", should_play)
-        self.assertIn("ColgramPowerGuard.isThermalThrottled(ctx)", should_play)
-        self.assertIn("ColgramPowerGuard.shouldThrottle(ctx)", should_play)
-        self.assertIn("ColgramOptimizer.shouldUseLowPowerUiMotion(ctx)", should_play)
+        self.assertIn("ColgramOptimizer.snapshotMotionState(ctx)", should_play)
 
         settings = _read(TEMPLATES / "ColgramSettingsActivity.java")
         update_rows = _extract_method(settings, "private void updateRows()")
@@ -285,7 +279,7 @@ class TestCg44BackUiThermalContracts(unittest.TestCase):
         self.assertIn('"Умная экономия батареи и трафика"', picker_fn)
         self.assertIn("ColgramTrafficSaver.setMode(act, idx);", picker_fn)
         self.assertIn("ColgramOptimizer.setEcoMode(act, idx);", picker_fn)
-        self.assertIn("NETWORK_STATE_POLL_THROTTLED_MS = 8000L;", settings)
+        self.assertIn("NETWORK_STATE_POLL_THROTTLED_MS = 10000L;", settings)
         self.assertIn("ApplicationLoader.mainInterfacePaused", settings)
 
 

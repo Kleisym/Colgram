@@ -289,7 +289,7 @@ class Cg44TgnetSpeedContractsTest(unittest.TestCase):
 
             ae = _read_norm(work / "TMessagesProj/src/main/java/org/telegram/ui/Components/AnimatedEmojiDrawable.java")
             self.assertIn("// colgram-cg44-prewarm-traffic-guard", ae)
-            self.assertIn("ColgramOptimizer.shouldThrottleBackgroundWork(", ae)
+            self.assertIn("// colgram-cg47-seal-prewarm-db-only", ae)
 
             da = _read_norm(work / "TMessagesProj/src/main/java/org/telegram/ui/DialogsActivity.java")
             self.assertIn("// colgram-cg44-blur-adaptive-interval", da)

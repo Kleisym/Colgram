@@ -66,6 +66,8 @@ public final class ColgramMasqueVpnService extends VpnService {
     private Runnable pendingNetworkReconnect;
     private static final int MAX_RECONNECT_FAILURES = 6;
     private static final long NETWORK_RECONNECT_DEBOUNCE_MS = 1_500L;
+    static final long OFFLINE_HEARTBEAT_INTERVAL_MS = 20_000L;
+    static final int RECEIVE_EMPTY_RECONNECT_THRESHOLD = 20;
 
     /**
      * Computes the Doze-aware MASQUE heartbeat / NAT keepalive delay in milliseconds.
@@ -177,7 +179,7 @@ public final class ColgramMasqueVpnService extends VpnService {
                 report(ColgramWarpState.RECONNECTING, "Нет подключения к сети · ожидание…", "offline");
                 foregroundSafe("WARP: ожидание сети…");
                 handler.removeCallbacks(this);
-                handler.postDelayed(this, 3_000L);
+                handler.postDelayed(this, OFFLINE_HEARTBEAT_INTERVAL_MS);
                 return;
             }
             String stage = ColgramMasqueNative.sessionProgress();
@@ -838,7 +840,13 @@ public final class ColgramMasqueVpnService extends VpnService {
         if (consecutiveEmpty == 2) return 2L;
         if (consecutiveEmpty <= 4) return 8L;
         if (consecutiveEmpty <= 8) return 20L;
-        return 50L;
+        if (consecutiveEmpty <= 12) return 50L;
+        if (consecutiveEmpty <= 16) return 250L;
+        return 1_000L;
+    }
+
+    static boolean shouldTriggerReceiveReconnect(int consecutiveRapidNulls) {
+        return consecutiveRapidNulls >= RECEIVE_EMPTY_RECONNECT_THRESHOLD;
     }
 
     private void receive(long attempt, ParcelFileDescriptor descriptor) {
@@ -851,7 +859,17 @@ public final class ColgramMasqueVpnService extends VpnService {
                     // Guard against tight CPU spin if native wait returns immediately while idle/errored.
                     long elapsedMs = (System.nanoTime() - beforeNs) / 1_000_000L;
                     if (elapsedMs < 2L) {
-                        emptyReads = Math.min(16, emptyReads + 1);
+                        emptyReads++;
+                        if (shouldTriggerReceiveReconnect(emptyReads)) {
+                            Log.w(TAG, "WARP receiveIpPacket returned rapid null " + emptyReads + "x; reconnecting");
+                            running = false;
+                            if (!userStopped && !cleanupScheduled.get() && reconnectFailures < MAX_RECONNECT_FAILURES) {
+                                scheduleReconnect("receive-rapid-nulls", 500L);
+                            } else {
+                                fail("Приём WARP: поток пустых пакетов");
+                            }
+                            return;
+                        }
                         long sleepMs = computeReceiveEmptyBackoffMs(emptyReads);
                         if (sleepMs > 0L) {
                             try { Thread.sleep(sleepMs); } catch (InterruptedException ie) {
@@ -986,7 +1004,7 @@ public final class ColgramMasqueVpnService extends VpnService {
                     report(ColgramWarpState.RECONNECTING, "Нет подключения к сети · ожидание…", "offline");
                     foregroundSafe("WARP: ожидание сети…");
                     handler.removeCallbacks(heartbeat);
-                    handler.postDelayed(heartbeat, 3_000L);
+                    handler.postDelayed(heartbeat, OFFLINE_HEARTBEAT_INTERVAL_MS);
                 }
                 return;
             }

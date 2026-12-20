@@ -129,7 +129,7 @@ class Cg34GuidesContractsTest(unittest.TestCase):
             "protected void onWindowVisibilityChanged(int visibility)",
             "cancelAnimator();",
             "cycleAnimator.removeAllUpdateListeners();",
-            "ColgramPowerGuard.isPowerSaveMode(",
+            "ColgramOptimizer.snapshotMotionState(",
             "ApplicationLoader.mainInterfacePaused",
             "ValueAnimator.areAnimatorsEnabled()",
             "ColgramAeroStyler.Palette.resolve(",

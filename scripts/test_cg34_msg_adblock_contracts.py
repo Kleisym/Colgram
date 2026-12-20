@@ -176,7 +176,7 @@ class Cg34MsgAdblockContractsTest(unittest.TestCase):
         for sym in (
             'KEY_MENTION_WM_PREFIX = "mwm_";',
             'KEY_MENTION_IDS_PREFIX = "mids_";',
-            "MAX_READ_MENTION_IDS_PER_DIALOG = 256;",
+            "MAX_READ_MENTION_IDS_PER_DIALOG = 1024;",
             "public static boolean recordLocalMentionRead(",
             "public static boolean recordAllMentionsRead(",
             "public static boolean isMentionLocallyRead(",

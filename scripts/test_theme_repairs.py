@@ -617,13 +617,16 @@ class VideoWallpaperFixesTest(unittest.TestCase):
             path.write_bytes(text.encode("utf-8"))
         return files
 
-    def _assert_fixed_contracts(self, root: Path):
+    def _assert_fixed_contracts(self, root: Path, *, live: bool = False):
         ui = root / TG_UI_REL
         view_src = (ui / "ColgramVideoWallpaperView.java").read_text(encoding="utf-8")
-        self.assertIn("ColgramPowerGuard.isPowerSaveMode(ctx)", view_src)
-        self.assertIn("ColgramPowerGuard.isThermalThrottled(ctx)", view_src)
-        self.assertIn("ColgramPowerGuard.shouldThrottle(ctx)", view_src)
-        self.assertIn("ColgramOptimizer.shouldUseLowPowerUiMotion(ctx)", view_src)
+        if live:
+            self.assertIn("ColgramOptimizer.snapshotMotionState(ctx)", view_src)
+        else:
+            self.assertIn("ColgramPowerGuard.isPowerSaveMode(ctx)", view_src)
+            self.assertIn("ColgramPowerGuard.isThermalThrottled(ctx)", view_src)
+            self.assertIn("ColgramPowerGuard.shouldThrottle(ctx)", view_src)
+            self.assertIn("ColgramOptimizer.shouldUseLowPowerUiMotion(ctx)", view_src)
         self.assertIn("private String activePlayerPath;", view_src)
         self.assertIn("VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING", view_src)
         self.assertIn("(firstFrameRendered || player.isPlaying()) && getAlpha() < 1f", view_src)
@@ -698,7 +701,7 @@ class VideoWallpaperFixesTest(unittest.TestCase):
         if not (repo / TG_UI_REL / "ColgramVideoWallpaperView.java").is_file():
             self.skipTest("Telegram-Src checkout is not installed")
         self.assertEqual([], patch_video_wallpaper_fixes(repo))
-        self._assert_fixed_contracts(repo)
+        self._assert_fixed_contracts(repo, live=True)
         tpl = (ROOT / "scripts" / "templates" / "ColgramVideoWallpaperView.java").read_text(encoding="utf-8")
         synced = (repo / TG_UI_REL / "ColgramVideoWallpaperView.java").read_text(encoding="utf-8")
         self.assertEqual(tpl, synced)

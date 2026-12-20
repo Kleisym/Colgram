@@ -122,13 +122,20 @@ jobs:
             python3 scripts/verify-privacy.py --strict "$DRY_DIR/colgram-core" >> /tmp/dryrun_apply.log 2>&1
             PRIV_RC=$?
           fi
+          echo "=== Feature gate scan & baseline diff ===" >> /tmp/dryrun_apply.log
+          python3 scripts/tg_feature_unlocker.py --scan "$DRY_DIR" --diff-baseline config/tg_feature_gates.json --markdown-out /tmp/tg-gates-report.md >> /tmp/dryrun_apply.log 2>&1
+          GATES_RC=$?
           set -e
           if [ "$APPLY_P1_RC" -eq 0 ] && [ "$APPLY_P2_RC" -eq 0 ] && [ "$PRIV_RC" -eq 0 ]; then
             echo "dry_run_ok=true" >> "$GITHUB_OUTPUT"
-            echo "Dry-run patch (2-pass) & privacy status: PASS (jni_rc=$JNI_RC)" >> /tmp/upstream_report.md
+            echo "Dry-run patch (2-pass) & privacy status: PASS (jni_rc=$JNI_RC, gates_rc=$GATES_RC)" >> /tmp/upstream_report.md
           else
             echo "dry_run_ok=false" >> "$GITHUB_OUTPUT"
-            echo "Dry-run patch status: NEEDS REBASE (p1_rc=$APPLY_P1_RC, p2_rc=$APPLY_P2_RC, privacy_rc=$PRIV_RC, jni_rc=$JNI_RC)" >> /tmp/upstream_report.md
+            echo "Dry-run patch status: NEEDS REBASE (p1_rc=$APPLY_P1_RC, p2_rc=$APPLY_P2_RC, privacy_rc=$PRIV_RC, jni_rc=$JNI_RC, gates_rc=$GATES_RC)" >> /tmp/upstream_report.md
+          fi
+          if [ -f /tmp/tg-gates-report.md ]; then
+            echo "" >> /tmp/upstream_report.md
+            cat /tmp/tg-gates-report.md >> /tmp/upstream_report.md
           fi
           tail -n 80 /tmp/dryrun_apply.log > /tmp/dryrun_report_tail.txt || true
           cat /tmp/upstream_report.md >> "$GITHUB_STEP_SUMMARY"
@@ -157,6 +164,10 @@ jobs:
             echo "\`\`\`bash"
             echo "gh workflow run build-colgram.yml -f telegram_version=${TAG}"
             echo "\`\`\`"
+            if [ -f /tmp/tg-gates-report.md ]; then
+              echo ""
+              cat /tmp/tg-gates-report.md
+            fi
             if [ -f /tmp/dryrun_report_tail.txt ]; then
               echo ""
               echo "<details><summary>Dry-run log tail</summary>"

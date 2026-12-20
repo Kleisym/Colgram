@@ -1054,6 +1054,18 @@ private static volatile String udpRelay;
     }
 
     /**
+     * CG47: Clears carrier reconnect fail streaks after an explicit network recovery or foreground resume
+     * and wakes proactive reconnect if the bridge is alive with no open interactive carrier.
+     */
+    public static void resetLocalBridgeFailStreak(String reason) {
+        localBridgeLastFailAtMs = 0L;
+        LocalMasqueH2Bridge bridge = activeLocalBridge;
+        if (bridge != null && bridge.isAlive()) {
+            bridge.resetFailStreaksForRecovery(reason != null ? reason : "recovery");
+        }
+    }
+
+    /**
      * Force-closes any wedged/stale H2 carrier inside the local WARP MASQUE SOCKS5 bridge and
      * proactively brings up a fresh H2 carrier across {@code H2_EDGE_IPS}.
      */
@@ -1918,8 +1930,8 @@ private static volatile String udpRelay;
         private static final byte[] H2_PREFACE =
                 "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".getBytes(StandardCharsets.US_ASCII);
         static final int MAX_TCP_SEG_PAYLOAD = 1200;
-        static final long MAX_TX_WINDOW_BYTES = 262_144L;
-        static final long BULK_SMALL_CARRIER_TX_WINDOW_BYTES = 32_768L;
+        static final long MAX_TX_WINDOW_BYTES = 524_288L;
+        static final long BULK_SMALL_CARRIER_TX_WINDOW_BYTES = 65_536L;
         static final long BULK_CARRIER_WINDOW_CAP_THRESHOLD_BYTES = 131_072L;
         static final long H2_HIGH_PRIO_WINDOW_RESERVE_BYTES = 8_192L;
         static final int H2_MAX_COALESCED_DATA_FRAME_BYTES = 16_384;
@@ -1949,8 +1961,8 @@ private static volatile String udpRelay;
         static final long H2_PING_INTERVAL_MS = 15_000L;
         static final long H2_INTERACTIVE_THROTTLED_PING_INTERVAL_MS = 25_000L;
         static final long H2_INTERACTIVE_CARRIER_MAX_PING_INTERVAL_MS = 25_000L;
-        static final long H2_IDLE_PING_INTERVAL_MS = 28_000L;
-        static final long H2_DEEP_DOZE_PING_INTERVAL_MS = 45_000L;
+        static final long H2_IDLE_PING_INTERVAL_MS = 45_000L;
+        static final long H2_DEEP_DOZE_PING_INTERVAL_MS = 120_000L;
         static final long H2_PING_ACK_TIMEOUT_MS = 9_000L;
         static final long H2_PING_RECENT_RX_GRACE_MS = 8_000L;
         static final int H2_PING_MISS_STREAK_LIMIT = 2;
@@ -1965,6 +1977,11 @@ private static volatile String udpRelay;
         static final long H2_ORPHAN_UNESTABLISHED_FLOW_TTL_MS = 15_000L;
         static final long H2_CARRIER_WEDGED_HEALTH_MS = 8_000L;
         static final int H2_MAX_HEALTHY_FAIL_STREAK = 4;
+        static final long H2_CARRIER_STABILITY_RESET_MS = 10_000L;
+        static final long[] H2_RECONNECT_BACKOFF_STEPS_MS = {
+                1_000L, 2_000L, 5_000L, 12_000L, 30_000L, 60_000L, 120_000L, 300_000L
+        };
+        static final int H2_MAX_PROACTIVE_RECONNECT_ATTEMPTS = 12;
         static final int H2_TX_QUEUE_CAPACITY = 512;
         static final int H2_MAIN_DC_QUEUE_CAPACITY = 2_048;
         static final int H2_CTRL_QUEUE_CAPACITY = 4_096;
@@ -2248,6 +2265,85 @@ private static volatile String udpRelay;
             this.consecutiveCarrierFailStreak.set(Math.max(0, streak));
         }
 
+        int consecutiveCarrierFailStreakForTest() {
+            return this.consecutiveCarrierFailStreak.get();
+        }
+
+        int consecutiveBulkCarrierFailStreakForTest() {
+            return this.consecutiveBulkCarrierFailStreak.get();
+        }
+
+        void onCarrierClosedForTest(H2Carrier dead) {
+            onCarrierClosed(dead);
+        }
+
+        static long computeCarrierReconnectBackoffMs(int failStreak) {
+            int idx = Math.max(0, Math.min(Math.max(0, failStreak - 1), H2_RECONNECT_BACKOFF_STEPS_MS.length - 1));
+            return H2_RECONNECT_BACKOFF_STEPS_MS[idx];
+        }
+
+        static long computeCarrierReconnectDelayWithJitterMs(int failStreak, double unitRandom) {
+            return computeCarrierReconnectDelayWithJitterMs(failStreak, unitRandom, false);
+        }
+
+        static long computeCarrierReconnectDelayWithJitterMs(int failStreak, double unitRandom, boolean screenInteractive) {
+            long base = computeCarrierReconnectBackoffMs(failStreak);
+            if (screenInteractive) {
+                base = Math.min(60_000L, base);
+            }
+            double clamped = Math.max(0.0, Math.min(1.0, unitRandom));
+            long maxJitter = Math.min(15_000L, base / 4L);
+            long delayed = base + Math.round(maxJitter * clamped);
+            return screenInteractive ? Math.min(60_000L, delayed) : delayed;
+        }
+
+        void resetFailStreaksForRecovery(String reason) {
+            consecutiveCarrierFailStreak.set(0);
+            consecutiveBulkCarrierFailStreak.set(0);
+            boolean needInteractive;
+            boolean needBulk;
+            synchronized (carrierLock) {
+                needInteractive = !closed && identity != null
+                        && (interactiveCarrier == null || !interactiveCarrier.isOpen())
+                        && inFlightDial == null;
+                needBulk = !closed && bulkIdentity != null
+                        && (bulkCarrier == null || !bulkCarrier.isOpen())
+                        && inFlightBulkDial == null;
+            }
+            if (needInteractive) {
+                scheduleProactiveReconnect("reset:" + reason);
+            }
+            if (needBulk) {
+                scheduleProactiveBulkReconnect("reset:" + reason);
+            }
+        }
+
+        static boolean shouldPauseAutoCarrierReconnect(
+                int failStreak,
+                boolean networkOffline,
+                boolean screenInteractive,
+                boolean deviceIdle,
+                boolean appInForeground,
+                boolean hasActiveFlows) {
+            if (networkOffline) return true;
+            if (failStreak >= H2_MAX_PROACTIVE_RECONNECT_ATTEMPTS) return true;
+            if (!hasActiveFlows && (!screenInteractive || deviceIdle || !appInForeground)) return true;
+            return false;
+        }
+
+        private void confirmCarrierHealth(H2Carrier carrier, boolean fromStabilityTimer) {
+            if (carrier == null || !carrier.markHealthConfirmed()) return;
+            synchronized (carrierLock) {
+                if (carrier == interactiveCarrier) {
+                    consecutiveCarrierFailStreak.set(0);
+                } else if (carrier == bulkCarrier) {
+                    consecutiveBulkCarrierFailStreak.set(0);
+                } else if (!fromStabilityTimer) {
+                    return;
+                }
+            }
+        }
+
         void setBoundForTest(ServerSocket ss) {
             this.server = ss;
             this.boundPort = (ss != null && !ss.isClosed()) ? ss.getLocalPort() : 0;
@@ -2307,9 +2403,6 @@ private static volatile String udpRelay;
 
         static long computeH2PingIntervalMs(boolean flowsEmpty, boolean screenInteractive,
                                             boolean throttleNetwork, boolean deepScreenOffThermalOrDoze) {
-            if (!flowsEmpty) {
-                return H2_PING_INTERVAL_MS;
-            }
             if (screenInteractive) {
                 return throttleNetwork ? H2_INTERACTIVE_THROTTLED_PING_INTERVAL_MS : H2_PING_INTERVAL_MS;
             }
@@ -2321,6 +2414,11 @@ private static volatile String udpRelay;
 
         static long computeH2PingIntervalMs(boolean flowsEmpty, boolean screenInteractive, boolean throttleBgWork) {
             return computeH2PingIntervalMs(flowsEmpty, screenInteractive, throttleBgWork, false);
+        }
+
+        boolean isScreenInteractiveNow() {
+            Context ctx = appContext != null ? appContext : resolveAppContext(null);
+            return ColgramPowerGuard.isScreenInteractive(ctx);
         }
 
         long effectiveH2PingIntervalMs() {
@@ -2347,20 +2445,36 @@ private static volatile String udpRelay;
 
         private boolean needsFastTimerTickLocked() {
             if (closed) return false;
-            if (!tcpFlows.isEmpty()) return true;
+            if (!tcpFlows.isEmpty()) {
+                for (MasqueTcpFlow f : tcpFlows.values()) {
+                    if (f != null && !f.isClosed() && f.needsFastTimerTick()) {
+                        return true;
+                    }
+                }
+            }
             return carrierNeedsFastTick(interactiveCarrier) || carrierNeedsFastTick(bulkCarrier);
+        }
+
+        private long nextCarrierPingDelayMsLocked(H2Carrier c, long now) {
+            if (c == null || !c.isOpen()) return -1L;
+            long pingIntervalMs = c.effectiveH2PingIntervalMs();
+            long lastRx = c.lastRxFrameAtMs();
+            long elapsed = (lastRx > 0L && now >= lastRx) ? (now - lastRx) : 0L;
+            long remaining = pingIntervalMs - elapsed;
+            return Math.max(BRIDGE_TIMER_IDLE_SWEEP_MS, remaining);
         }
 
         private long computeNextTimerDelayMsLocked() {
             if (needsFastTimerTickLocked()) {
                 return BRIDGE_TIMER_TICK_MS;
             }
-            H2Carrier c = interactiveCarrier;
-            H2Carrier b = bulkCarrier;
-            if ((c != null && c.isOpen()) || (b != null && b.isOpen())) {
-                return BRIDGE_TIMER_IDLE_SWEEP_MS;
+            long now = nowMs();
+            long dInt = nextCarrierPingDelayMsLocked(interactiveCarrier, now);
+            long dBulk = nextCarrierPingDelayMsLocked(bulkCarrier, now);
+            if (dInt > 0L && dBulk > 0L) {
+                return Math.min(dInt, dBulk);
             }
-            return -1L;
+            return dInt > 0L ? dInt : dBulk;
         }
 
         void wakeRtoTimer() {
@@ -2450,7 +2564,9 @@ private static volatile String udpRelay;
                 inFlightDial = null;
             }
             detachRecycledCarrier(dead, cancelledDial, "recycle:" + reason);
-            consecutiveCarrierFailStreak.set(0);
+            if (dead != null && (dead.isHealthConfirmed() || dead.hasSurvivedStabilityAt(nowMs()))) {
+                consecutiveCarrierFailStreak.set(0);
+            }
             scheduleProactiveReconnect("recycle:" + reason);
         }
 
@@ -2466,7 +2582,9 @@ private static volatile String udpRelay;
                 inFlightBulkDial = null;
             }
             detachRecycledCarrier(dead, cancelledDial, "recycle-bulk:" + reason);
-            consecutiveBulkCarrierFailStreak.set(0);
+            if (dead != null && (dead.isHealthConfirmed() || dead.hasSurvivedStabilityAt(nowMs()))) {
+                consecutiveBulkCarrierFailStreak.set(0);
+            }
             if (bulkIdentity != null) {
                 scheduleProactiveBulkReconnect("recycle-bulk:" + reason);
             }
@@ -2669,7 +2787,8 @@ private static volatile String udpRelay;
                         } else {
                             interactiveCarrier = opened;
                         }
-                        failStreak.set(0);
+                        // Never reset failStreak on TLS+H2 open() alone: only valid PING ACK,
+                        // valid DATA frame, or >= 10s stability resets the backoff streak.
                         installed = true;
                     }
                 }
@@ -2873,21 +2992,42 @@ private static volatile String udpRelay;
         private void scheduleProactiveReconnectInternal(final boolean bulk, final String reason) {
             MasqueIdentity targetId = bulk ? bulkIdentity : identity;
             if (closed || targetId == null) return;
+            AtomicInteger streakCounter = bulk ? consecutiveBulkCarrierFailStreak : consecutiveCarrierFailStreak;
+            int streakSnapshot = streakCounter.get();
+            Context ctx = appContext != null ? appContext : resolveAppContext(null);
+            boolean offline = ColgramProxyManager.isNetworkOffline();
+            boolean screenOn = ctx == null || ColgramPowerGuard.isScreenInteractive(ctx);
+            boolean doze = ctx != null && ColgramPowerGuard.isDeviceIdle(ctx);
+            boolean fg = ColgramUiBridge.isForegroundOrLaunching();
+            boolean hasFlows = !tcpFlows.isEmpty();
+            if (shouldPauseAutoCarrierReconnect(streakSnapshot, offline, screenOn, doze, fg, hasFlows)) {
+                safeLogI("LocalMasqueH2Bridge pausing proactive " + (bulk ? "bulk " : "")
+                        + "reconnect (" + reason + ") streak=" + streakSnapshot
+                        + " offline=" + offline + " screenOn=" + screenOn + " doze=" + doze
+                        + " fg=" + fg + " flows=" + hasFlows);
+                return;
+            }
             AtomicBoolean inFlight = bulk ? proactiveBulkReconnectInFlight : proactiveReconnectInFlight;
             if (!inFlight.compareAndSet(false, true)) return;
-            AtomicInteger streakCounter = bulk ? consecutiveBulkCarrierFailStreak : consecutiveCarrierFailStreak;
             Thread t = new Thread(() -> {
                 try {
                     if (closed) return;
                     int streak = streakCounter.get();
-                    if (streak > 0) {
-                        long delay = Math.min(3_000L, 250L << Math.min(4, streak));
-                        try { Thread.sleep(delay); } catch (InterruptedException ie) {
-                            Thread.currentThread().interrupt();
-                            return;
-                        }
+                    long delay = computeCarrierReconnectDelayWithJitterMs(streak, Math.random(), screenOn);
+                    try { Thread.sleep(delay); } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        return;
                     }
                     if (closed) return;
+                    Context curCtx = appContext != null ? appContext : resolveAppContext(null);
+                    boolean curOffline = ColgramProxyManager.isNetworkOffline();
+                    boolean curScreenOn = curCtx == null || ColgramPowerGuard.isScreenInteractive(curCtx);
+                    boolean curDoze = curCtx != null && ColgramPowerGuard.isDeviceIdle(curCtx);
+                    boolean curFg = ColgramUiBridge.isForegroundOrLaunching();
+                    if (shouldPauseAutoCarrierReconnect(
+                            streakCounter.get(), curOffline, curScreenOn, curDoze, curFg, !tcpFlows.isEmpty())) {
+                        return;
+                    }
                     ensureCarrierInternal(bulk, 5_000L);
                     safeLogI("LocalMasqueH2Bridge " + (bulk ? "bulk " : "")
                             + "carrier reconnected proactively (" + reason + ")");
@@ -2914,6 +3054,24 @@ private static volatile String udpRelay;
                 if (bulkCarrier == dead) {
                     bulkCarrier = null;
                     detachedBulk = true;
+                }
+            }
+            long now = nowMs();
+            if (dead != null) {
+                boolean confirmedOrStable = dead.isHealthConfirmed() || dead.hasSurvivedStabilityAt(now);
+                if (detachedInteractive) {
+                    if (confirmedOrStable) {
+                        consecutiveCarrierFailStreak.set(0);
+                    } else {
+                        consecutiveCarrierFailStreak.incrementAndGet();
+                    }
+                }
+                if (detachedBulk) {
+                    if (confirmedOrStable) {
+                        consecutiveBulkCarrierFailStreak.set(0);
+                    } else {
+                        consecutiveBulkCarrierFailStreak.incrementAndGet();
+                    }
                 }
             }
             for (MasqueTcpFlow flow : tcpFlows.values()) {
@@ -3318,10 +3476,16 @@ private static volatile String udpRelay;
                 long now = nowMs();
                 H2Carrier c0 = interactiveCarrier;
                 if (c0 != null) {
+                    if (c0.isOpen() && c0.hasSurvivedStabilityAt(now)) {
+                        confirmCarrierHealth(c0, true);
+                    }
                     c0.checkWatchdogAt(now);
                 }
                 H2Carrier b0 = bulkCarrier;
                 if (b0 != null && b0 != c0) {
+                    if (b0.isOpen() && b0.hasSurvivedStabilityAt(now)) {
+                        confirmCarrierHealth(b0, true);
+                    }
                     b0.checkWatchdogAt(now);
                 }
                 if (!tcpFlows.isEmpty()) {
@@ -3451,6 +3615,8 @@ private static volatile String udpRelay;
             private final Object txWakeLock = new Object();
             private volatile boolean open = true;
             private volatile boolean asyncTxActive = false;
+            private volatile long openedAtMs;
+            private final AtomicBoolean healthConfirmed = new AtomicBoolean(false);
             private volatile long writeInFlightSinceMs = 0L;
             private volatile long peerWindowStalledSinceMs = 0L;
             private volatile long lastRxFrameAtMs;
@@ -3481,8 +3647,20 @@ private static volatile String udpRelay;
                 this.sslSock = sslSock;
                 this.in = in;
                 this.out = out;
-                this.lastRxFrameAtMs = nowMs();
+                long now = nowMs();
+                this.openedAtMs = now;
+                this.lastRxFrameAtMs = now;
             }
+
+            boolean isHealthConfirmed() { return healthConfirmed.get(); }
+
+            boolean markHealthConfirmed() { return healthConfirmed.compareAndSet(false, true); }
+
+            boolean hasSurvivedStabilityAt(long now) {
+                return openedAtMs > 0L && now >= openedAtMs && (now - openedAtMs) >= H2_CARRIER_STABILITY_RESET_MS;
+            }
+
+            void setOpenedAtMsForTest(long ts) { this.openedAtMs = ts; }
 
             static H2Carrier createForTest(LocalMasqueH2Bridge owner, Socket rawSock,
                                            InputStream in, OutputStream out,
@@ -3626,6 +3804,9 @@ private static volatile String udpRelay;
                 pingAckTimeoutOverrideMs = 0L;
                 consecutiveMissedPingAcks.set(0);
                 lastRxFrameAtMs = now;
+                if (owner != null) {
+                    owner.confirmCarrierHealth(this, false);
+                }
                 if (sentAt > 0L && now >= sentAt) {
                     long rtt = now - sentAt;
                     lastPingRttMs = rtt;
@@ -4221,7 +4402,7 @@ private static volatile String udpRelay;
             long effectiveH2PingIntervalMs() {
                 if (owner == null) return H2_PING_INTERVAL_MS;
                 long base = owner.effectiveH2PingIntervalMs();
-                if (this == owner.interactiveCarrier) {
+                if (this == owner.interactiveCarrier && owner.isScreenInteractiveNow()) {
                     return Math.min(base, H2_INTERACTIVE_CARRIER_MAX_PING_INTERVAL_MS);
                 }
                 return base;
@@ -4281,6 +4462,9 @@ private static volatile String udpRelay;
                     return false;
                 }
                 if (data.length > 0) {
+                    if (owner != null) {
+                        owner.confirmCarrierHealth(this, false);
+                    }
                     appendCapsuleBytes(data);
                     drainCapsules();
                 }
@@ -4753,6 +4937,12 @@ private static volatile String udpRelay;
                 synchronized (lock) { return pendingAckSegs; }
             }
 
+            boolean needsFastTimerTick() {
+                synchronized (lock) {
+                    return !closed && (!txUnacked.isEmpty() || pendingAckSegs > 0 || !synAcked);
+                }
+            }
+
             boolean inFastRecoveryForTest() {
                 synchronized (lock) { return inFastRecovery; }
             }
@@ -4935,11 +5125,15 @@ private static volatile String udpRelay;
                         txUnacked.addLast(new TxSeg(segSeq, segData, 0x18, nowMs()));
                         emitSegmentLocked(segSeq, segData, 0x18, false);
                     }
+                    if (owner != null) {
+                        owner.wakeRtoTimer();
+                    }
                     pos += segData.length;
                 }
             }
 
             void sendFin() {
+                boolean wakeTimer = false;
                 synchronized (lock) {
                     if (closed || finSent || !synAcked) return;
                     finSent = true;
@@ -4947,9 +5141,13 @@ private static volatile String udpRelay;
                     sndNxt = (sndNxt + 1L) & 0xffffffffL;
                     // CG41: Queue FIN in txUnacked so lost FIN segments are retransmitted by RTO.
                     txUnacked.addLast(new TxSeg(seq, null, 0x11, nowMs()));
+                    wakeTimer = true;
                     try {
                         emitSegmentLocked(seq, null, 0x11, false);
                     } catch (Throwable ignored) {}
+                }
+                if (wakeTimer && owner != null) {
+                    owner.wakeRtoTimer();
                 }
             }
 
@@ -5051,6 +5249,7 @@ private static volatile String udpRelay;
             }
 
             void onInboundSegment(byte[] ip, int ihl) {
+                boolean wakeTimer = false;
                 int tcpOff = ihl;
                 if (ip.length < tcpOff + 20) return;
                 long seq = readUint32(ip, tcpOff + 4);
@@ -5177,12 +5376,17 @@ private static volatile String udpRelay;
                                 pendingAckSegs = 0;
                                 pendingAckSinceMs = 0L;
                                 try { emitSegmentLocked(sndNxt, null, 0x10, false); } catch (Throwable ignored) {}
+                            } else {
+                                wakeTimer = true;
                             }
                         }
                         if (delivered || rxEof) {
                             lock.notifyAll();
                         }
                     }
+                }
+                if (wakeTimer && owner != null) {
+                    owner.wakeRtoTimer();
                 }
             }
 

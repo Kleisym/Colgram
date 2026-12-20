@@ -518,8 +518,8 @@ public final class ColgramCg40MasqueWarpTest {
         // 1. Constants check: 1200B seg payload, 256KB TX window, 512KB RX ring, <=50ms timer tick
         check(ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.MAX_TCP_SEG_PAYLOAD == 1200,
                 "MAX_TCP_SEG_PAYLOAD must be raised to 1200");
-        check(ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.MAX_TX_WINDOW_BYTES == 262_144L,
-                "MAX_TX_WINDOW_BYTES must be raised to 262_144 (256KB)");
+        check(ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.MAX_TX_WINDOW_BYTES == 524_288L,
+                "MAX_TX_WINDOW_BYTES must be raised to 524_288 (512KB)");
         check(ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.RX_BUF_CAPACITY == 524_288,
                 "RX_BUF_CAPACITY must be raised to 524_288 (512KB)");
         check(ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.BRIDGE_TIMER_TICK_MS <= 50L,

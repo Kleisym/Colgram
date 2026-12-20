@@ -206,8 +206,8 @@ public final class ColgramCg46HardeningTest {
     }
 
     private static void testDpiPoolsHeadroomAndTlsPrefix() {
-        checkEq(48, ColgramDpiBypass.maxWorkerPoolThreadsForTest(), "workerPool=48");
-        checkEq(48, ColgramDpiBypass.overflowWorkerPoolCapacityForTest(), "overflowWorkerPool=48");
+        checkEq(24, ColgramDpiBypass.maxWorkerPoolThreadsForTest(), "workerPool=24");
+        checkEq(24, ColgramDpiBypass.overflowWorkerPoolCapacityForTest(), "overflowWorkerPool=24");
         checkEq(128, ColgramDpiBypass.maxSystemWideWorkerThreadsForTest(), "sysWideWorkerPool=128");
         checkEq(24, ColgramDpiBypass.maxHandshakePoolThreadsForTest(), "handshakePool=24");
         checkEq(24, ColgramDpiBypass.handshakeSlotsCapForTest(), "HANDSHAKE_SLOTS==24");

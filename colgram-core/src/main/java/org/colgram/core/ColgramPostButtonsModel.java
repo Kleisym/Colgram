@@ -579,8 +579,17 @@ public final class ColgramPostButtonsModel {
     }
 
     public static ButtonSpec defaultNewButton(int rowNumber, int colNumber) {
+        boolean ru = false;
+        try {
+            String lang = Locale.getDefault().getLanguage();
+            ru = "ru".equalsIgnoreCase(lang) || "be".equalsIgnoreCase(lang) || "uk".equalsIgnoreCase(lang);
+        } catch (Throwable ignored) {}
+        return defaultNewButton(rowNumber, colNumber, ru);
+    }
+
+    public static ButtonSpec defaultNewButton(int rowNumber, int colNumber, boolean ru) {
         return new ButtonSpec(
-                "Кнопка " + rowNumber + "." + colNumber,
+                (ru ? "Кнопка " : "Button ") + rowNumber + "." + colNumber,
                 ButtonType.URL,
                 "https://t.me/",
                 ButtonStyle.PRIMARY,
@@ -664,8 +673,71 @@ public final class ColgramPostButtonsModel {
         if (slash >= 0 && slash < end) end = slash;
         if (q >= 0 && q < end) end = q;
         if (hash >= 0 && hash < end) end = hash;
-        String host = rest.substring(0, end);
-        return !host.isEmpty() && (host.indexOf('.') >= 0 || host.indexOf(':') >= 0);
+        String authority = rest.substring(0, end);
+        if (authority.isEmpty() || authority.indexOf('@') >= 0) return false;
+        if (authority.startsWith("[")) {
+            int closeBracket = authority.indexOf(']');
+            if (closeBracket <= 1) return false;
+            String ipv6 = authority.substring(1, closeBracket);
+            if (ipv6.indexOf(':') < 0) return false;
+            for (int i = 0; i < ipv6.length(); i++) {
+                char c = ipv6.charAt(i);
+                boolean hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || c == ':' || c == '.';
+                if (!hex) return false;
+            }
+            String portPart = authority.substring(closeBracket + 1);
+            if (portPart.isEmpty()) return true;
+            return portPart.startsWith(":") && isValidPort(portPart.substring(1));
+        }
+        String host = authority;
+        int colon = authority.indexOf(':');
+        if (colon >= 0) {
+            if (authority.indexOf(':', colon + 1) >= 0) return false;
+            host = authority.substring(0, colon);
+            if (!isValidPort(authority.substring(colon + 1))) return false;
+        }
+        if (host.isEmpty() || host.startsWith(".") || host.endsWith(".") || host.contains("..")) return false;
+        String[] labels = host.split("\\.", -1);
+        if (labels.length < 2) return false;
+        for (String label : labels) {
+            if (label.isEmpty() || label.length() > 63) return false;
+            if (label.startsWith("-") || label.endsWith("-")) return false;
+            for (int i = 0; i < label.length(); i++) {
+                char c = label.charAt(i);
+                boolean ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-';
+                if (!ok) return false;
+            }
+        }
+        String tld = labels[labels.length - 1];
+        return tld.length() >= 2 && !allDigits(tld) || isValidIpv4(labels);
+    }
+
+    private static boolean isValidPort(String s) {
+        if (s == null || s.isEmpty() || s.length() > 5) return false;
+        int val = 0;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c < '0' || c > '9') return false;
+            val = val * 10 + (c - '0');
+        }
+        return val >= 1 && val <= 65535;
+    }
+
+    private static boolean allDigits(String s) {
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c < '0' || c > '9') return false;
+        }
+        return !s.isEmpty();
+    }
+
+    private static boolean isValidIpv4(String[] labels) {
+        if (labels.length != 4) return false;
+        for (String label : labels) {
+            if (!allDigits(label) || label.length() > 3) return false;
+            if (Integer.parseInt(label) > 255) return false;
+        }
+        return true;
     }
 
     private static boolean containsWhitespace(String s) {

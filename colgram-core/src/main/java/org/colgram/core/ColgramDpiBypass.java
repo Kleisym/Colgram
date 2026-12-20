@@ -132,12 +132,12 @@ public class ColgramDpiBypass {
         }
     }
 
-    private static final int MAX_WORKER_POOL_THREADS = 48;
+    private static final int MAX_WORKER_POOL_THREADS = 24;
     private static final ExecutorService workerPool =
             createBoundedDaemonPool(MAX_WORKER_POOL_THREADS, 90L, "colgram-dpi-worker-",
                     android.os.Process.THREAD_PRIORITY_LESS_FAVORABLE);
 
-    private static final int MAX_OVERFLOW_WORKER_THREADS = 48;
+    private static final int MAX_OVERFLOW_WORKER_THREADS = 24;
     private static final ExecutorService overflowWorkerPool =
             createBoundedDaemonPool(MAX_OVERFLOW_WORKER_THREADS, 45L, "colgram-dpi-worker-burst-",
                     android.os.Process.THREAD_PRIORITY_LESS_FAVORABLE);
@@ -300,6 +300,8 @@ public class ColgramDpiBypass {
     private static volatile Runnable mainDcHealthCallback;
     private static final java.util.concurrent.atomic.AtomicLong lastMainDcProactiveHealthCallbackAtMs =
             new java.util.concurrent.atomic.AtomicLong(0L);
+    private static final java.util.concurrent.atomic.AtomicInteger mainDcProactiveCallbackStreak =
+            new java.util.concurrent.atomic.AtomicInteger(0);
     private static final java.util.concurrent.atomic.AtomicLong lastMainDcImmediateHealthCallbackAtMs =
             new java.util.concurrent.atomic.AtomicLong(0L);
     private static final ExecutorService MAIN_DC_HEALTH_CALLBACK_EXECUTOR =
@@ -389,8 +391,8 @@ public class ColgramDpiBypass {
 
     private static final String[] RU_WHITELIST_PROBE_HOSTS = {"vk.com", "ya.ru"};
     private static final String[] RU_WHITELIST_FALLBACK_IPS = {"87.240.132.72", "77.88.55.242"};
-    private static final long L3_WHITELIST_CACHE_MS = 20_000L;
-    private static final long L3_WHITELIST_DETECTED_CACHE_MS = 30_000L;
+    private static final long L3_WHITELIST_CACHE_MS = 90_000L;
+    private static final long L3_WHITELIST_DETECTED_CACHE_MS = 180_000L;
     private static final long L3_RELAY_ACTIVE_WINDOW_MS = 90_000L;
     private static final long L3_RELAY_PENALTY_MS = 180_000L;
     private static final int L3_RELAY_CONNECT_TIMEOUT_MS = 2500;
@@ -833,13 +835,36 @@ public class ColgramDpiBypass {
     static final long MAIN_DC_STALLED_REAP_QUIET_RX_MS = 20_000L;
     /** CG37: Targeted Main-DC wedged-Updating silent-RX threshold (TCP RST only the wedged socket). */
     static final long UPDATING_WEDGED_MAIN_DC_SILENT_RX_MS = 8_000L;
-    /** CG45: 0Hz when idle; 1Hz ticker ONLY while an active session has unanswered TX >= 48B. */
+    /** CG47: One-shot deadline-driven silent-write watchdog (0Hz idle, zero 1Hz polling). */
     static final long SILENT_WRITE_WATCHDOG_PERIOD_MS = 1_000L;
+    static final long SILENT_WRITE_MIN_RESCHEDULE_MS = 100L;
     static final long SILENT_WRITE_MIN_TX_BYTES = 48L;
-    /** CG46: Sub-57s /apiws & CGNAT idle Main-DC/Push keepalive threshold (fires at 42s idle). */
+    /** CG47: Sub-57s /apiws check in FG; >=120s screen-off, >=300s Doze, 10s->60s exponential cooldown. */
     static final long IDLE_MAIN_DC_KEEPALIVE_THRESHOLD_MS = 42_000L;
+    static final long IDLE_MAIN_DC_SCREEN_OFF_THRESHOLD_MS = 120_000L;
+    static final long IDLE_MAIN_DC_DOZE_THRESHOLD_MS = 300_000L;
     static final long MAIN_DC_KEEPALIVE_CALLBACK_COOLDOWN_MS = 10_000L;
+    static final long MAIN_DC_KEEPALIVE_CALLBACK_MAX_COOLDOWN_MS = 60_000L;
     static final long MAIN_DC_IMMEDIATE_CALLBACK_COOLDOWN_MS = 2_500L;
+
+    static long computeMainDcProactiveCooldownMs(int streak) {
+        if (streak <= 0) return MAIN_DC_KEEPALIVE_CALLBACK_COOLDOWN_MS;
+        int shift = Math.min(streak, 4);
+        return Math.min(MAIN_DC_KEEPALIVE_CALLBACK_MAX_COOLDOWN_MS,
+                MAIN_DC_KEEPALIVE_CALLBACK_COOLDOWN_MS << shift);
+    }
+
+    static long effectiveIdleMainDcThresholdMs(boolean screenInteractive, boolean deviceIdle) {
+        if (deviceIdle) return IDLE_MAIN_DC_DOZE_THRESHOLD_MS;
+        if (!screenInteractive) return IDLE_MAIN_DC_SCREEN_OFF_THRESHOLD_MS;
+        return IDLE_MAIN_DC_KEEPALIVE_THRESHOLD_MS;
+    }
+
+    private static long currentIdleMainDcThresholdMs() {
+        android.content.Context ctx = appContext;
+        boolean doze = ctx != null && ColgramPowerGuard.isDeviceIdle(ctx);
+        return effectiveIdleMainDcThresholdMs(isScreenInteractiveForKeepalive(), doze);
+    }
     static final long SILENT_WRITE_MAIN_DC_DIRECT_PROBE_MS = 2_500L;
     static final long SILENT_WRITE_MAIN_DC_L3_PROBE_MS = 3_000L;
     static final long SILENT_WRITE_STALLED_MAIN_DC_DIRECT_MS = 2_500L;
@@ -1032,8 +1057,7 @@ public class ColgramDpiBypass {
             if (!hasExplicitTxSizes && firstUnansweredTxAtMs == 0L) {
                 firstUnansweredTxAtMs = nowMs;
             }
-            if (manageWatchdog && telegram && !systemWide && firstUnansweredTxAtMs > 0L
-                    && !isSilentWriteWatchdogRunningForTest()) {
+            if (manageWatchdog && telegram && !systemWide && firstUnansweredTxAtMs > 0L) {
                 scheduleSilentWriteWatchdogIfNeeded();
             }
         }
@@ -1059,8 +1083,7 @@ public class ColgramDpiBypass {
                         || this.txBytesSinceReply >= MIN_ESTABLISHED_REPLY_EXPECTING_TX_BYTES)) {
                 pendingReplySinceMs = nowMs;
             }
-            if (manageWatchdog && telegram && !systemWide && firstUnansweredTxAtMs > 0L
-                    && !isSilentWriteWatchdogRunningForTest()) {
+            if (manageWatchdog && telegram && !systemWide && firstUnansweredTxAtMs > 0L) {
                 scheduleSilentWriteWatchdogIfNeeded();
             }
         }
@@ -1094,6 +1117,7 @@ public class ColgramDpiBypass {
                 if (mainDc) {
                     lastMainDcRxTimestampMs.set(nowMs);
                     lastMainDcOrPushRxTimestampMs.set(nowMs);
+                    mainDcProactiveCallbackStreak.set(0);
                 }
                 if (manageWatchdog && telegram && isSilentWriteWatchdogRunningForTest()) {
                     maybeStopSilentWriteWatchdogIfIdle();
@@ -1294,6 +1318,7 @@ public class ColgramDpiBypass {
     private static final Object SILENT_WRITE_WATCHDOG_LOCK = new Object();
     private static volatile java.util.concurrent.ScheduledThreadPoolExecutor silentWriteScheduler;
     private static volatile java.util.concurrent.ScheduledFuture<?> silentWriteWatchdogTask;
+    private static volatile long silentWriteNextDeadlineMs = 0L;
 
     static boolean hasPendingSilentWriteSession() {
         if (ACTIVE_SESSIONS.isEmpty()) return false;
@@ -1310,43 +1335,82 @@ public class ColgramDpiBypass {
         return false;
     }
 
+    static long computeNextSilentWriteCheckDelayMs(long nowMs) {
+        if (ACTIVE_SESSIONS.isEmpty()) return -1L;
+        long earliestDeadlineMs = Long.MAX_VALUE;
+        for (ActiveSession s : ACTIVE_SESSIONS) {
+            if (s == null || !s.telegram || s.systemWide) continue;
+            if (!s.hasReceivedUpstreamRx && !s.mainDc) continue;
+            if (s.client == null || s.client.isClosed()) continue;
+            long unansweredSince = s.firstUnansweredTxAtMs;
+            if (unansweredSince <= 0L) continue;
+            if (s.hasExplicitTxSizes && s.txBytesSinceReply < SILENT_WRITE_MIN_TX_BYTES) continue;
+            if (s.hasReceivedUpstreamRx && s.lastRxAtMs >= unansweredSince) continue;
+            boolean kernelStalled = !s.writingUpstream && isSessionUpstreamTcpStalled(s);
+            long deadlineMs = unansweredSince + silentWriteThresholdMs(
+                    s.mainDc, s.viaL3Relay, s.hasReceivedUpstreamRx, kernelStalled);
+            if (s.mainDc && s.silentProbeFiredForTxAtMs != unansweredSince) {
+                long probeDeadlineMs = unansweredSince + silentWritePreReapProbeThresholdMs(s.viaL3Relay);
+                if (probeDeadlineMs < deadlineMs) {
+                    deadlineMs = probeDeadlineMs;
+                }
+            }
+            if (deadlineMs < earliestDeadlineMs) {
+                earliestDeadlineMs = deadlineMs;
+            }
+        }
+        if (earliestDeadlineMs == Long.MAX_VALUE) {
+            return -1L;
+        }
+        return Math.max(SILENT_WRITE_MIN_RESCHEDULE_MS, earliestDeadlineMs - nowMs);
+    }
+
     static void scheduleSilentWriteWatchdogIfNeeded() {
-        if (!hasPendingSilentWriteSession()) {
+        long now = safeElapsedRealtime();
+        long delayMs = computeNextSilentWriteCheckDelayMs(now);
+        if (delayMs < 0L) {
             maybeStopSilentWriteWatchdogIfIdle();
             return;
         }
-        ensureSilentWriteWatchdogStarted();
+        ensureSilentWriteWatchdogStarted(now, delayMs);
     }
 
-    private static void ensureSilentWriteWatchdogStarted() {
+    private static void ensureSilentWriteWatchdogStarted(long nowMs, long delayMs) {
         if (ACTIVE_SESSIONS.isEmpty()) return;
-        if (!hasPendingSilentWriteSession()) return;
+        long targetDeadlineMs = nowMs + delayMs;
         synchronized (SILENT_WRITE_WATCHDOG_LOCK) {
-            if (ACTIVE_SESSIONS.isEmpty() || !hasPendingSilentWriteSession()) return;
+            if (ACTIVE_SESSIONS.isEmpty()) return;
             java.util.concurrent.ScheduledFuture<?> existing = silentWriteWatchdogTask;
             if (existing != null && !existing.isCancelled() && !existing.isDone()) {
-                return;
+                if (silentWriteNextDeadlineMs > 0L && targetDeadlineMs >= silentWriteNextDeadlineMs - 200L) {
+                    return;
+                }
+                existing.cancel(false);
             }
-            java.util.concurrent.ScheduledThreadPoolExecutor sched = silentWriteScheduler;
-            if (sched == null || sched.isShutdown()) {
-                sched = new java.util.concurrent.ScheduledThreadPoolExecutor(1, r -> {
-                    Thread t = new Thread(r, "colgram-silent-tx-wd");
-                    t.setDaemon(true);
-                    t.setUncaughtExceptionHandler((th, ex) ->
-                            safeLogW("Silent-write watchdog uncaught: " + ex));
-                    return t;
-                });
-                sched.setKeepAliveTime(5L, java.util.concurrent.TimeUnit.SECONDS);
-                sched.allowCoreThreadTimeOut(true);
-                sched.setRemoveOnCancelPolicy(true);
-                silentWriteScheduler = sched;
-            }
-            silentWriteWatchdogTask = sched.scheduleWithFixedDelay(
-                    ColgramDpiBypass::runSilentWriteWatchdogTick,
-                    SILENT_WRITE_WATCHDOG_PERIOD_MS,
-                    SILENT_WRITE_WATCHDOG_PERIOD_MS,
-                    java.util.concurrent.TimeUnit.MILLISECONDS);
+            scheduleSilentWriteOneShotLocked(targetDeadlineMs, delayMs);
         }
+    }
+
+    private static void scheduleSilentWriteOneShotLocked(long targetDeadlineMs, long delayMs) {
+        java.util.concurrent.ScheduledThreadPoolExecutor sched = silentWriteScheduler;
+        if (sched == null || sched.isShutdown()) {
+            sched = new java.util.concurrent.ScheduledThreadPoolExecutor(1, r -> {
+                Thread t = new Thread(r, "colgram-silent-tx-wd");
+                t.setDaemon(true);
+                t.setUncaughtExceptionHandler((th, ex) ->
+                        safeLogW("Silent-write watchdog uncaught: " + ex));
+                return t;
+            });
+            sched.setKeepAliveTime(5L, java.util.concurrent.TimeUnit.SECONDS);
+            sched.allowCoreThreadTimeOut(true);
+            sched.setRemoveOnCancelPolicy(true);
+            silentWriteScheduler = sched;
+        }
+        silentWriteNextDeadlineMs = targetDeadlineMs;
+        silentWriteWatchdogTask = sched.schedule(
+                ColgramDpiBypass::runSilentWriteWatchdogTick,
+                Math.max(SILENT_WRITE_MIN_RESCHEDULE_MS, delayMs),
+                java.util.concurrent.TimeUnit.MILLISECONDS);
     }
 
     private static void maybeStopSilentWriteWatchdogIfIdle() {
@@ -1355,6 +1419,7 @@ public class ColgramDpiBypass {
             if (hasPendingSilentWriteSession()) return;
             java.util.concurrent.ScheduledFuture<?> task = silentWriteWatchdogTask;
             silentWriteWatchdogTask = null;
+            silentWriteNextDeadlineMs = 0L;
             if (task != null) {
                 task.cancel(false);
             }
@@ -1373,8 +1438,15 @@ public class ColgramDpiBypass {
                 return;
             }
             reapSilentWriteDeadSessions();
-            if (!hasPendingSilentWriteSession()) {
-                maybeStopSilentWriteWatchdogIfIdle();
+            long now = safeElapsedRealtime();
+            long nextDelayMs = computeNextSilentWriteCheckDelayMs(now);
+            synchronized (SILENT_WRITE_WATCHDOG_LOCK) {
+                if (nextDelayMs < 0L) {
+                    silentWriteWatchdogTask = null;
+                    silentWriteNextDeadlineMs = 0L;
+                    return;
+                }
+                scheduleSilentWriteOneShotLocked(now + nextDelayMs, nextDelayMs);
             }
         } catch (Throwable ignored) {}
     }
@@ -1394,9 +1466,17 @@ public class ColgramDpiBypass {
     }
 
     static boolean isInteractiveOrAlwaysBackgroundActive() {
-        return ColgramConfig.isAlwaysBackgroundEnabled()
-                || isScreenInteractiveForKeepalive()
-                || ColgramUiBridge.isAppInForeground();
+        if (ColgramUiBridge.isAppInForeground()) {
+            return true;
+        }
+        if (!isScreenInteractiveForKeepalive()) {
+            return false;
+        }
+        android.content.Context ctx = appContext;
+        if (ctx != null && (ColgramPowerGuard.isDeviceIdle(ctx) || ColgramPowerGuard.shouldThrottle(ctx))) {
+            return false;
+        }
+        return ColgramConfig.isAlwaysBackgroundEnabled() || isScreenInteractiveForKeepalive();
     }
 
     private static long sessionLatestActivityMs(ActiveSession s) {
@@ -1409,8 +1489,9 @@ public class ColgramDpiBypass {
     }
 
     private static long computeNextIdleMainDcCheckDelayMs(long nowMs) {
+        long thresholdMs = currentIdleMainDcThresholdMs();
         if (isOverlayVpnActive() || !isInteractiveOrAlwaysBackgroundActive()) {
-            return IDLE_MAIN_DC_KEEPALIVE_THRESHOLD_MS;
+            return thresholdMs;
         }
         long maxRemaining = Long.MIN_VALUE;
         boolean anyLive = false;
@@ -1428,16 +1509,16 @@ public class ColgramDpiBypass {
             anyLive = true;
             long latest = sessionLatestActivityMs(s);
             long elapsed = (latest > 0L && nowMs >= latest) ? (nowMs - latest) : 0L;
-            long remaining = IDLE_MAIN_DC_KEEPALIVE_THRESHOLD_MS - elapsed;
+            long remaining = thresholdMs - elapsed;
             if (remaining > maxRemaining) {
                 maxRemaining = remaining;
             }
         }
         if (!anyLive || maxRemaining == Long.MIN_VALUE) {
-            return IDLE_MAIN_DC_KEEPALIVE_THRESHOLD_MS;
+            return thresholdMs;
         }
         if (maxRemaining <= 0L) {
-            return MAIN_DC_KEEPALIVE_CALLBACK_COOLDOWN_MS;
+            return computeMainDcProactiveCooldownMs(mainDcProactiveCallbackStreak.get());
         }
         return Math.max(IDLE_MAIN_DC_MIN_RESCHEDULE_MS, maxRemaining);
     }
@@ -1527,6 +1608,7 @@ public class ColgramDpiBypass {
         if (isOverlayVpnActive() || !interactiveOrAlwaysBg) return false;
         boolean anyLive = false;
         boolean allIdle = true;
+        long thresholdMs = currentIdleMainDcThresholdMs();
         for (ActiveSession s : ACTIVE_SESSIONS) {
             if (s == null || !s.telegram || s.systemWide || !s.mainDc) continue;
             if (s.client != null && s.client.isClosed()) {
@@ -1541,7 +1623,7 @@ public class ColgramDpiBypass {
             anyLive = true;
             long latestActivityMs = sessionLatestActivityMs(s);
             if (latestActivityMs <= 0L || nowMs < latestActivityMs
-                    || (nowMs - latestActivityMs) < IDLE_MAIN_DC_KEEPALIVE_THRESHOLD_MS) {
+                    || (nowMs - latestActivityMs) < thresholdMs) {
                 allIdle = false;
             }
         }
@@ -1564,11 +1646,13 @@ public class ColgramDpiBypass {
                 lastMainDcImmediateHealthCallbackAtMs.set(nowMs);
             } else {
                 long prev = lastMainDcProactiveHealthCallbackAtMs.get();
+                long cooldownMs = computeMainDcProactiveCooldownMs(mainDcProactiveCallbackStreak.get());
                 if (prev > 0L && nowMs >= prev
-                        && (nowMs - prev) < MAIN_DC_KEEPALIVE_CALLBACK_COOLDOWN_MS) {
+                        && (nowMs - prev) < cooldownMs) {
                     return false;
                 }
                 lastMainDcProactiveHealthCallbackAtMs.set(nowMs);
+                mainDcProactiveCallbackStreak.incrementAndGet();
             }
         }
         return submitToPool(MAIN_DC_HEALTH_CALLBACK_EXECUTOR, () -> {
@@ -1905,6 +1989,7 @@ public class ColgramDpiBypass {
         lastMainDcRxTimestampMs.set(0L);
         lastMainDcOrPushRxTimestampMs.set(0L);
         lastMainDcProactiveHealthCallbackAtMs.set(0L);
+        mainDcProactiveCallbackStreak.set(0);
         int closed = ColgramTelegramWsBridge.drainPrewarmedPool();
         for (ActiveSession s : ACTIVE_SESSIONS) {
             if (s != null && s.closeNow()) {
@@ -2854,6 +2939,9 @@ public class ColgramDpiBypass {
 
     static void triggerL3WhitelistProbeAsync() {
         if (isOverlayVpnActive()) return;
+        if (ColgramProxyManager.isNetworkOffline()) return;
+        android.content.Context ctx = appContext;
+        if (ctx != null && ColgramPowerGuard.isDeviceIdle(ctx)) return;
         if (isDirectAlreadyWorkingOnEpoch(currentNetworkEpoch())) return;
         long now = safeElapsedRealtime();
         long cacheWindow = strictL3WhitelistDetected ? L3_WHITELIST_DETECTED_CACHE_MS : L3_WHITELIST_CACHE_MS;
@@ -3388,11 +3476,11 @@ public class ColgramDpiBypass {
         private volatile boolean closed;
 
         CallListener() throws java.io.IOException {
-            this(false, 64, 32);
+            this(false, 128, 64);
         }
 
         CallListener(boolean systemWide) throws java.io.IOException {
-            this(systemWide, systemWide ? SYSTEM_WIDE_CLIENT_CAP : 64, systemWide ? 256 : 32);
+            this(systemWide, systemWide ? SYSTEM_WIDE_CLIENT_CAP : 128, systemWide ? 256 : 64);
         }
 
         CallListener(int clientCap, int acceptBacklog) throws java.io.IOException {
@@ -5670,7 +5758,7 @@ public class ColgramDpiBypass {
     static int computeCellularKeepaliveMode(boolean screenInteractive, boolean foregroundOrSystemWide,
                                             boolean shouldThrottle, boolean deviceIdle,
                                             boolean alwaysBgOrMainDcActive) {
-        if (deviceIdle && !alwaysBgOrMainDcActive && !foregroundOrSystemWide) {
+        if (deviceIdle && !screenInteractive) {
             return KEEPALIVE_MODE_DOZE;
         }
         if (screenInteractive && foregroundOrSystemWide && !shouldThrottle) {
@@ -5683,10 +5771,10 @@ public class ColgramDpiBypass {
     static final int ACTIVE_KEEPALIVE_INTVL_SEC = 6;
     static final int ACTIVE_KEEPALIVE_CNT = 3;
     static final int ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 25_000;
-    static final int ECO_KEEPALIVE_IDLE_SEC = 27;
-    static final int ECO_KEEPALIVE_INTVL_SEC = 8;
+    static final int ECO_KEEPALIVE_IDLE_SEC = 90;
+    static final int ECO_KEEPALIVE_INTVL_SEC = 15;
     static final int ECO_KEEPALIVE_CNT = 3;
-    static final int ECO_KEEPALIVE_USER_TIMEOUT_MS = 28_000;
+    static final int ECO_KEEPALIVE_USER_TIMEOUT_MS = 40_000;
     static final int DOZE_KEEPALIVE_IDLE_SEC = 120;
     static final int DOZE_KEEPALIVE_INTVL_SEC = 20;
     static final int DOZE_KEEPALIVE_CNT = 3;
@@ -5759,7 +5847,7 @@ public class ColgramDpiBypass {
     private static boolean retuneSessionKeepalive(ActiveSession s, int mode) {
         Socket sock = extractUpstreamSocket(s.upstream);
         if (sock == null || sock.isClosed()) return false;
-        int effectiveMode = (s.mainDc && mode == KEEPALIVE_MODE_DOZE) ? KEEPALIVE_MODE_ECO : mode;
+        int effectiveMode = mode;
         try {
             int[] p = keepaliveParamsForMode(cellularNetwork, effectiveMode);
             return ColgramNativeDesync.applySocketKeepalive(sock, p[0], p[1], p[2], p[3]);
@@ -8389,6 +8477,7 @@ public class ColgramDpiBypass {
 
     static void resetMainDcHealthCallbackStateForTest() {
         lastMainDcProactiveHealthCallbackAtMs.set(0L);
+        mainDcProactiveCallbackStreak.set(0);
         lastMainDcImmediateHealthCallbackAtMs.set(0L);
         lastMainDcControlRxTimestampMs.set(0L);
     }
@@ -8425,6 +8514,7 @@ public class ColgramDpiBypass {
         lastMainDcRxTimestampMs.set(0L);
         lastMainDcOrPushRxTimestampMs.set(0L);
         lastMainDcProactiveHealthCallbackAtMs.set(0L);
+        mainDcProactiveCallbackStreak.set(0);
     }
 
     public static void resetRawFailureState() {

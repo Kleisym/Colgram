@@ -166,6 +166,13 @@ public class ColgramFakeChatListActivity extends BaseFragment implements Colgram
         super();
     }
 
+    private void safeRunIo(Runnable task) {
+        if (destroyed || task == null || ioExec.isShutdown()) return;
+        try {
+            ioExec.execute(task);
+        } catch (Throwable ignored) {}
+    }
+
     @Override
     public boolean onFragmentCreate() {
         ColgramFakeChatStore.addListener(this);
@@ -558,16 +565,17 @@ public class ColgramFakeChatListActivity extends BaseFragment implements Colgram
                 act, resourceProvider, R.drawable.msg_download,
                 "Импорт фейк-чата (JSON)",
                 "Вставьте JSON-резервную копию фейк-чата, экспортированную ранее.",
-                "{\"schema\":2,\"thread\":...}",
+                "{\"schema\":3,\"thread\":...}",
                 "",
                 InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE,
                 false, false, false, "Импортировать",
                 val -> {
                     final String json = val == null ? "" : val.trim();
-                    if (json.isEmpty() || destroyed || ioExec.isShutdown()) return;
+                    if (json.isEmpty() || destroyed) return;
                     final int acc = currentAccount;
-                    ioExec.execute(() -> {
-                        ColgramFakeChatStore.FakeThread imported = ColgramFakeChatStore.importThreadFromJson(act, acc, json);
+                    final Context appCtx = act.getApplicationContext();
+                    safeRunIo(() -> {
+                        ColgramFakeChatStore.FakeThread imported = ColgramFakeChatStore.importThreadFromJson(appCtx, acc, json);
                         AndroidUtilities.runOnUIThread(() -> {
                             if (destroyed) return;
                             if (imported != null) {
@@ -614,11 +622,12 @@ public class ColgramFakeChatListActivity extends BaseFragment implements Colgram
     }
 
     private void togglePinInListAsync(final ColgramFakeChatStore.FakeThread thread) {
-        final Context ctx = getParentActivity();
-        if (destroyed || ctx == null || thread == null || ioExec.isShutdown()) return;
+        final Context rawCtx = getParentActivity();
+        if (destroyed || rawCtx == null || thread == null) return;
+        final Context appCtx = rawCtx.getApplicationContext();
         final boolean next = !thread.pinnedInList;
-        ioExec.execute(() -> {
-            ColgramFakeChatStore.setThreadPinnedInList(ctx, thread.id, next);
+        safeRunIo(() -> {
+            ColgramFakeChatStore.setThreadPinnedInList(appCtx, thread.id, next);
             AndroidUtilities.runOnUIThread(() -> {
                 if (!destroyed) reloadThreadsAsync();
             });
@@ -626,10 +635,11 @@ public class ColgramFakeChatListActivity extends BaseFragment implements Colgram
     }
 
     private void exportThreadJsonAsync(final long threadId) {
-        final Context ctx = getParentActivity();
-        if (destroyed || ctx == null || ioExec.isShutdown()) return;
-        ioExec.execute(() -> {
-            final String json = ColgramFakeChatStore.exportThreadToJson(ctx, threadId);
+        final Context rawCtx = getParentActivity();
+        if (destroyed || rawCtx == null) return;
+        final Context appCtx = rawCtx.getApplicationContext();
+        safeRunIo(() -> {
+            final String json = ColgramFakeChatStore.exportThreadToJson(appCtx, threadId);
             AndroidUtilities.runOnUIThread(() -> {
                 if (destroyed) return;
                 if (!TextUtils.isEmpty(json)) {
@@ -643,10 +653,11 @@ public class ColgramFakeChatListActivity extends BaseFragment implements Colgram
     }
 
     private void duplicateThreadAsync(final long threadId) {
-        final Context ctx = getParentActivity();
-        if (destroyed || ctx == null || ioExec.isShutdown()) return;
-        ioExec.execute(() -> {
-            ColgramFakeChatStore.FakeThread copy = ColgramFakeChatStore.duplicateThread(ctx, threadId);
+        final Context rawCtx = getParentActivity();
+        if (destroyed || rawCtx == null) return;
+        final Context appCtx = rawCtx.getApplicationContext();
+        safeRunIo(() -> {
+            ColgramFakeChatStore.FakeThread copy = ColgramFakeChatStore.duplicateThread(appCtx, threadId);
             AndroidUtilities.runOnUIThread(() -> {
                 if (destroyed) return;
                 if (copy != null) {
@@ -660,46 +671,42 @@ public class ColgramFakeChatListActivity extends BaseFragment implements Colgram
     private void confirmClearMessages(final ColgramFakeChatStore.FakeThread thread) {
         Activity act = getParentActivity();
         if (act == null || thread == null) return;
+        final Context appCtx = act.getApplicationContext();
         ColgramUiKit.showConfirmSheet(
                 act, resourceProvider, R.drawable.msg_clear,
                 "Очистить сообщения?",
                 "Все сообщения и локальные медиафайлы в чате «" + resolveThreadTitle(thread) + "» будут удалены.",
                 "Очистить", true,
-                () -> {
-                    if (destroyed || ioExec.isShutdown()) return;
-                    ioExec.execute(() -> {
-                        ColgramFakeChatStore.clearMessages(act, thread.id);
-                        AndroidUtilities.runOnUIThread(() -> {
-                            if (!destroyed) {
-                                ColgramUiKit.showNotice(this, R.drawable.msg_clear, "Сообщения очищены", false);
-                                reloadThreadsAsync();
-                            }
-                        });
+                () -> safeRunIo(() -> {
+                    ColgramFakeChatStore.clearMessages(appCtx, thread.id);
+                    AndroidUtilities.runOnUIThread(() -> {
+                        if (!destroyed) {
+                            ColgramUiKit.showNotice(this, R.drawable.msg_clear, "Сообщения очищены", false);
+                            reloadThreadsAsync();
+                        }
                     });
-                },
+                }),
                 LocaleController.getString(R.string.Cancel), null);
     }
 
     private void confirmDeleteThread(final ColgramFakeChatStore.FakeThread thread) {
         Activity act = getParentActivity();
         if (act == null || thread == null) return;
+        final Context appCtx = act.getApplicationContext();
         ColgramUiKit.showConfirmSheet(
                 act, resourceProvider, R.drawable.msg_delete,
                 "Удалить фейк-чат?",
                 "Чат «" + resolveThreadTitle(thread) + "» и все его локальные файлы будут удалены безвозвратно.",
                 "Удалить", true,
-                () -> {
-                    if (destroyed || ioExec.isShutdown()) return;
-                    ioExec.execute(() -> {
-                        ColgramFakeChatStore.deleteThread(act, thread.id);
-                        AndroidUtilities.runOnUIThread(() -> {
-                            if (!destroyed) {
-                                ColgramUiKit.showNotice(this, R.drawable.msg_delete, "Фейк-чат удалён", false);
-                                reloadThreadsAsync();
-                            }
-                        });
+                () -> safeRunIo(() -> {
+                    ColgramFakeChatStore.deleteThread(appCtx, thread.id);
+                    AndroidUtilities.runOnUIThread(() -> {
+                        if (!destroyed) {
+                            ColgramUiKit.showNotice(this, R.drawable.msg_delete, "Фейк-чат удалён", false);
+                            reloadThreadsAsync();
+                        }
                     });
-                },
+                }),
                 LocaleController.getString(R.string.Cancel), null);
     }
 
@@ -1401,17 +1408,10 @@ public class ColgramFakeChatListActivity extends BaseFragment implements Colgram
                                 String relocated = ColgramFakeChatStore.copyFileToThreadMedia(appCtx, createdRef.id, staged, "avatar");
                                 if (!TextUtils.isEmpty(relocated)) {
                                     createdRef.customAvatarPath = relocated;
-                                    ColgramFakeChatStore.updateThread(appCtx, createdRef);
+                                    ColgramFakeChatStore.updateThreadAvatarPath(appCtx, createdRef.id, relocated);
                                     if (ColgramFakeChatStore.isPathInsideMediaRoot(appCtx, staged.getAbsolutePath())
                                             && !relocated.equals(staged.getAbsolutePath())) {
                                         try { staged.delete(); } catch (Throwable ignored) {}
-                                    }
-                                    if (savedCallback != null) {
-                                        AndroidUtilities.runOnUIThread(() -> {
-                                            if (!fragment.isFinishing() && fragment.getParentActivity() != null) {
-                                                savedCallback.onSaved(createdRef, false);
-                                            }
-                                        });
                                     }
                                 }
                             }

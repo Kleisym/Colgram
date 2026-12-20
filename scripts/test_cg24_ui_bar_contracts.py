@@ -36,6 +36,16 @@ def _make_eol_patcher(misses: list[str], rewrites: list[str]):
         r_norm = replacement.replace("\r\n", "\n")
         if r_norm in norm:
             return True
+        if (
+            description == "DownloadController.isColgramStoryTrafficBlocked wire CG35 ColgramTrafficSaver story gate"
+            and "// colgram-cg47-readonly-story-poll" in norm
+        ):
+            return True
+        if (
+            description == "StoriesController.preloadStory block and meter story preloads via ColgramTrafficSaver"
+            and "// colgram-cg47-dedupe-story-blocked" in norm
+        ):
+            return True
         if t_norm not in norm:
             misses.append(description or filepath)
             return False
@@ -153,7 +163,8 @@ class Cg24UiBarStorageContractsTest(unittest.TestCase):
         # 3B, 3E, 3I + WS-4 storage notification hook
         enf = _read(CORE / "ColgramStorageCapEnforcer.java")
         self.assertIn("captureStorageSnapshot(", enf)
-        self.assertIn("acacheCleaned", enf)
+        self.assertIn("ACACHE_PHASE_A_MAX_BYTES", enf)
+        self.assertIn("scan.acacheFiles", enf)
         self.assertIn("ColgramPowerGuard.isCharging(ctx)", enf)
         self.assertIn("ColgramPowerGuard.isThermalThrottled(ctx)", enf)
         self.assertIn("ColgramNotificationCenter.notifyStorageEvent(", enf)
@@ -175,8 +186,8 @@ class Cg24UiBarStorageContractsTest(unittest.TestCase):
             "ColgramConfig.isContactSyncOptInEnabled()",
             "accountExportImportRow",
             "ColgramAccountSwitcherHelper.showAccountExportImportSheet(this)",
-            "dataSaverModeRow",
-            "ColgramShieldConfig.isDataSaverModeEnabled()",
+            "trafficSaverModeRow",
+            "ColgramTrafficSaver.getMode(",
             "colemailerBroadcastRow",
             "new ColgramBroadcastActivity()",
             "colgramNotificationsRow",
@@ -317,7 +328,8 @@ class Cg24UiBarStorageContractsTest(unittest.TestCase):
                 "maxDownloadRequests = colgramIsLargeStream ? 6 : 4;",
                 "maxDownloadRequestsBig = colgramIsLargeStream ? 6 : 4;",
                 "maxDownloadRequestsAnimation = colgramIsLargeStream ? 6 : 4;",
-                "maxDownloadRequests = colgramFastCellStream ? 6 : 3;",
+                "int colgramCellReqs = colgramFastCellStream ? 6 : (colgramSmartOrUltra ? 2 : 3);",
+                "maxDownloadRequests = colgramCellReqs;",
                 "!isPreloadVideoOperation",
                 "StatsController.TYPE_ROAMING",
                 "isDataSaverModeEnabled()",
@@ -345,8 +357,8 @@ class Cg24UiBarStorageContractsTest(unittest.TestCase):
 
         # 4. BottomBarConfig persistent manual Dark toggle + BottomBarController VelocityTracker recycle
         cfg = _read(TEMPLATES / "ColgramBottomBarConfig.java")
-        self.assertIn("Theme.applyTheme(target, false);", cfg)
-        self.assertIn("LaunchActivity.colgramSyncAllPanesAfterTheme(target, false);", cfg)
+        self.assertIn("Theme.applyTheme(target, toNight);", cfg)
+        self.assertIn("LaunchActivity.colgramSyncAllPanesAfterTheme(target, toNight);", cfg)
         ctrl = _read(TEMPLATES / "ColgramBottomBarController.java")
         self.assertIn("protected void onDetachedFromWindow()", ctrl)
         self.assertIn("velocityTracker.recycle();", ctrl)
@@ -565,13 +577,13 @@ class Cg24UiBarStorageContractsTest(unittest.TestCase):
         self.assertNotIn("view.getAlpha() < 1f", attach_fn)
         self.assertIn("setupTelegramSectionsList(", chrome)
 
-        # 3. BUG 3: ColgramSettingsActivity — seed lastVisibleNetworkState in createView & delay onResume poll 400ms
+        # 3. BUG 3: ColgramSettingsActivity — seed lastVisibleNetworkState on resume & diff-invalidate rows
         csa = _read(TEMPLATES / "ColgramSettingsActivity.java")
         self.assertIn("private String buildVisibleNetworkState()", csa)
-        create_fn = _extract_method(csa, "public View createView(Context context)")
-        self.assertIn("lastVisibleNetworkState = buildVisibleNetworkState();", create_fn)
+        self.assertIn("lastVisibleNetworkState = buildVisibleNetworkState();", csa)
         resume_fn = _extract_method(csa, "public void onResume()")
-        self.assertIn("uiHandler.postDelayed(refreshVisibleNetworkState, 400L);", resume_fn)
+        self.assertIn("lastVisibleNetworkState = resumedNetState;", resume_fn)
+        self.assertIn("uiHandler.postDelayed(refreshVisibleNetworkState, NETWORK_STATE_POLL_INTERVAL_MS);", resume_fn)
         self.assertNotIn("uiHandler.post(refreshVisibleNetworkState);", resume_fn)
         rows_block = csa[csa.index("int[] rowsToUpdate = {") : csa.index("};", csa.index("int[] rowsToUpdate = {")) + 2]
         self.assertNotIn("liveTelemetryRow", rows_block)

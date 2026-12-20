@@ -195,7 +195,7 @@ public class ColgramBotSync {
     private static final java.util.Set<Integer> mtprotoDialogRefreshPending =
             java.util.Collections.newSetFromMap(new ConcurrentHashMap<Integer, Boolean>());
 
-    private static final String[] cachedBotTokens = new String[5];
+    private static final String[] cachedBotTokens = new String[8];
     private static volatile Context cachedBotTokenContext;
 
     private static volatile Class<?> cachedUserConfigClass;
@@ -407,15 +407,24 @@ public class ColgramBotSync {
         if (context == null || token == null) return;
         token = token.trim();
         SharedPreferences prefs = context.getSharedPreferences("colgram_bot_account_" + account, Context.MODE_PRIVATE);
-        prefs.edit().putString("bot_token", token.isEmpty() ? "" : ColgramConfig.sealBotSecret(token)).apply();
+        String oldToken = "";
+        try {
+            oldToken = getBotToken(context, account);
+        } catch (Throwable ignored) {}
+        boolean tokenChanged = !token.equals(oldToken);
+        SharedPreferences.Editor ed = prefs.edit()
+                .putString("bot_token", token.isEmpty() ? "" : ColgramConfig.sealBotSecret(token));
+        if (tokenChanged) {
+            ed.remove("last_update_id")
+                    .remove("bot_self_id")
+                    .remove("bot_self_username");
+        }
+        ed.apply();
 
         // Remove any legacy duplicate plaintext copy in colgram_bot_tokens_global.
         SharedPreferences globalPrefs = context.getSharedPreferences("colgram_bot_tokens_global", Context.MODE_PRIVATE);
         globalPrefs.edit().remove("token_account_" + account).apply();
 
-        // A new token invalidates the previous poller (it was polling with the old one), so
-        // explicitly re-arm rather than relying on the rate-limited timer. Without this the
-        // fresh token would not take effect for up to POLLER_REARM_MS.
         synchronized (ColgramBotSync.class) {
             Context appCtx = context.getApplicationContext() != null ? context.getApplicationContext() : context;
             if (cachedBotTokenContext != appCtx) {
@@ -424,6 +433,9 @@ public class ColgramBotSync {
             }
             if (account >= 0 && account < cachedBotTokens.length) {
                 cachedBotTokens[account] = token;
+            }
+            if (tokenChanged) {
+                lastUpdateIds.remove(account);
             }
             botPollerSpawned.remove(account);
             botPollerLastSpawnAt.remove(account);
@@ -714,7 +726,7 @@ public class ColgramBotSync {
             {
                 // Consume up to and including the terminating blank line. Bounded so a
                 // malformed or hostile stream cannot make this loop unbounded.
-                int c, hdrGuard = 0, run = 0;
+                int c, hdrGuard = 0, run = 1;
                 while ((c = cin.read()) != -1 && hdrGuard++ < 16384) {
                     if (!isConnect) rest.write(c);
                     if (c == '\n') {
@@ -1148,19 +1160,21 @@ public class ColgramBotSync {
                         new java.net.InetSocketAddress("127.0.0.1", ColgramDpiBypass.activePort())));
             }
             addRung(rungs, ColgramHttp.pickSafeBotApiProxy());
-            java.net.Proxy front = ColgramEndpoints.frontProxy();
-            if (front != null && ColgramEndpoints.select(host, port) != null) {
-                addRung(rungs, front);
-            }
-            if (colgramShouldTryDirect()) {
-                int ipv4Port = colgramIpv4ProxyPort();
-                if (ipv4Port > 0) {
-                    addRung(rungs, new java.net.Proxy(java.net.Proxy.Type.HTTP,
-                            new java.net.InetSocketAddress("127.0.0.1", ipv4Port)));
+            if (!strictOrMaxAnon) {
+                java.net.Proxy front = ColgramEndpoints.frontProxy();
+                if (front != null && ColgramEndpoints.select(host, port) != null) {
+                    addRung(rungs, front);
                 }
-                if (!strictOrMaxAnon || rungs.isEmpty()) {
+                if (colgramShouldTryDirect()) {
+                    int ipv4Port = colgramIpv4ProxyPort();
+                    if (ipv4Port > 0) {
+                        addRung(rungs, new java.net.Proxy(java.net.Proxy.Type.HTTP,
+                                new java.net.InetSocketAddress("127.0.0.1", ipv4Port)));
+                    }
                     addRung(rungs, java.net.Proxy.NO_PROXY);
                 }
+            } else if (externalVpn) {
+                addRung(rungs, java.net.Proxy.NO_PROXY);
             }
         } else {
             boolean tryDirect = colgramShouldTryDirect();
@@ -1185,7 +1199,9 @@ public class ColgramBotSync {
                 addRung(rungs, java.net.Proxy.NO_PROXY);
             }
         }
-        if (rungs.isEmpty()) addRung(rungs, java.net.Proxy.NO_PROXY);
+        if (rungs.isEmpty() && (!strictOrMaxAnon || externalVpn)) {
+            addRung(rungs, java.net.Proxy.NO_PROXY);
+        }
         return rungs;
     }
 
@@ -1193,11 +1209,13 @@ public class ColgramBotSync {
     private static HttpURLConnection openVia(URL url, java.net.Proxy rung, int readTimeoutMs,
                                              int connectTimeoutMs) throws Exception {
         boolean isDirect = rung == null || java.net.Proxy.NO_PROXY.equals(rung);
+        boolean externalVpn = ColgramHttp.isExternalAnonymizingVpnActive();
         if (ColgramConfig.isMaxAnonymityEnabled()) {
-            boolean externalVpn = ColgramHttp.isExternalAnonymizingVpnActive();
             if ((isDirect || isLoopbackProxy(rung)) && !externalVpn) {
                 throw new java.io.IOException("Blocked direct Bot API call under max-anonymity policy");
             }
+        } else if (ColgramConfig.isStrictProxySecurityEnabled() && isDirect && !externalVpn) {
+            throw new java.io.IOException("Blocked direct Bot API call under strict proxy policy");
         }
         HttpURLConnection conn;
         if (isDirect) {
@@ -1221,6 +1239,7 @@ public class ColgramBotSync {
                         (javax.net.ssl.HttpsURLConnection) conn, url, null, rung);
             }
         }
+        conn.setInstanceFollowRedirects(false);
         conn.setConnectTimeout(connectTimeoutMs);
         conn.setReadTimeout(readTimeoutMs);
         return conn;
@@ -1247,6 +1266,30 @@ public class ColgramBotSync {
      * decision.
      */
     private static volatile boolean colgramIpv4Forced = false;
+    private static final java.util.concurrent.atomic.AtomicBoolean colgramIpv4InitStarted =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+
+    private static String readBoundedUtf8(InputStream is, int maxChars) throws java.io.IOException {
+        StringBuilder sb = new StringBuilder();
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(is, "UTF-8"))) {
+            char[] buf = new char[4096];
+            int n;
+            while ((n = reader.read(buf)) != -1) {
+                if (sb.length() + n > maxChars) {
+                    throw new java.io.IOException("Bot API response exceeded max size");
+                }
+                sb.append(buf, 0, n);
+            }
+        }
+        return sb.toString();
+    }
+
+    private static String truncateCodePoints(String s, int maxCodePoints) {
+        if (s == null || maxCodePoints <= 0) return "";
+        if (s.codePointCount(0, s.length()) <= maxCodePoints) return s;
+        int endIndex = s.offsetByCodePoints(0, maxCodePoints);
+        return s.substring(0, endIndex);
+    }
 
     /**
      * Apply the IPv4 policy as early as possible, from ApplicationLoader.onCreate.
@@ -1261,13 +1304,9 @@ public class ColgramBotSync {
      * Failure is non-fatal: on any error we fall through to the per-request path.
      */
     public static void applyIpv4Policy() {
-        // Log FIRST, before anything that can throw. The whole body used to sit inside one
-        // try/catch that logged only on failure, and the caller
-        // (ApplicationLoader) wraps the call in `catch (Throwable ignore) {}` - so when this
-        // method failed early there was NO trace of it in logcat at all, and the symptom was
-        // merely "IPv6 attempts keep timing out". Observed exactly that: 1695 AAAA connects
-        // against 339 IPv4, with zero policy logging. An entry marker makes the difference
-        // between "policy ran and chose IPv4" and "policy never ran" visible at a glance.
+        if (colgramIpv4Forced || !colgramIpv4InitStarted.compareAndSet(false, true)) {
+            return;
+        }
         Log.i(TAG, "applyIpv4Policy: entry");
         try {
             // Install the dial-level IPv4 pin unconditionally. It is a no-op on a host with a
@@ -1466,12 +1505,8 @@ public class ColgramBotSync {
             conn = openConnection(
                     "https://api.telegram.org/bot" + token + "/getWebhookInfo", 10000);
             if (conn.getResponseCode() != 200) return false;
-            StringBuilder sb = new StringBuilder();
-            try (BufferedReader reader = new BufferedReader(new InputStreamReader(conn.getInputStream(), "UTF-8"))) {
-                String line;
-                while ((line = reader.readLine()) != null) sb.append(line);
-            }
-            JSONObject root = new JSONObject(sb.toString());
+            String body = readBoundedUtf8(conn.getInputStream(), 1024 * 1024);
+            JSONObject root = new JSONObject(body);
             if (!root.optBoolean("ok", false)) return false;
             JSONObject result = root.optJSONObject("result");
             if (result == null) return false;
@@ -1510,7 +1545,7 @@ public class ColgramBotSync {
                 JSONObject resp = botApiPost(token, "deleteWebhook", body);
                 Log.d(TAG, "deleteWebhook result: " + (resp == null ? "no answer" : resp.optBoolean("ok", false)));
             } catch (Throwable t) {
-                Log.w(TAG, "deleteWebhook error: " + t.getMessage());
+                Log.w(TAG, "deleteWebhook error: " + ColgramSessionHygiene.redactBotToken(String.valueOf(t.getMessage())));
             }
         });
     }
@@ -1859,7 +1894,10 @@ public class ColgramBotSync {
                         return;
                     }
 
-                    deleteWebhook(token, true);
+                    if (hasActiveWebhook(token)) {
+                        Log.w(TAG, "active webhook detected on bot token; leaving webhook untouched and skipping getUpdates");
+                        return;
+                    }
                 } else {
                     return;
                 }
@@ -1922,14 +1960,7 @@ public class ColgramBotSync {
                             conn = openConnection(urlStr, currentOffset == 0 ? 10000 : ((pollTimeoutSec + 8) * 1000));
                             responseCode = conn.getResponseCode();
                             if (responseCode == 200) {
-                                StringBuilder sb = new StringBuilder();
-                                try (BufferedReader reader = new BufferedReader(new InputStreamReader(conn.getInputStream(), "UTF-8"))) {
-                                    String line;
-                                    while ((line = reader.readLine()) != null) {
-                                        sb.append(line);
-                                    }
-                                }
-                                pollBody = sb.toString();
+                                pollBody = readBoundedUtf8(conn.getInputStream(), 8 * 1024 * 1024);
                             }
                         } finally {
                             if (conn != null) {
@@ -2135,7 +2166,7 @@ public class ColgramBotSync {
             if (userInitiated) refreshMtprotoBotDialogs(context.getApplicationContext(), account);
             if (getBotToken(context, account).isEmpty()) {
                 if (userInitiated) {
-                    Toast.makeText(context, "Синхронизирую чаты по MTProto", Toast.LENGTH_SHORT).show();
+                    mainHandler.post(() -> Toast.makeText(context, "Синхронизирую чаты по MTProto", Toast.LENGTH_SHORT).show());
                 }
                 return;
             }
@@ -2194,7 +2225,7 @@ public class ColgramBotSync {
                 && !isPassiveBotMode(context, account);
 
         if (userInitiated) {
-            Toast.makeText(context, "🔄 Синхронизация чатов бота...", Toast.LENGTH_SHORT).show();
+            mainHandler.post(() -> Toast.makeText(context, "🔄 Синхронизация чатов бота...", Toast.LENGTH_SHORT).show());
         }
 
         executor.execute(() -> {
@@ -2453,8 +2484,11 @@ public class ColgramBotSync {
                     resolvedDialogId = chatId;
                 }
 
-                topMessageMap.put(chatId, msgId);
-                lastDateMap.put(chatId, date);
+                Integer prevTop = topMessageMap.get(chatId);
+                if (prevTop == null || msgId >= prevTop) {
+                    topMessageMap.put(chatId, msgId);
+                    lastDateMap.put(chatId, date);
+                }
                 if (chatObj != null && chatId < 0) {
                     chatObjCache.put(chatId, chatObj);
                     String t = chatObj.optString("title", "");
@@ -3291,7 +3325,7 @@ public class ColgramBotSync {
         if (last instanceof javax.net.ssl.SSLException) {
             return transportFailure("ошибка TLS — соединение перехвачено или заблокировано");
         }
-        return transportFailure(connectionHint(reasonOf(last)));
+        return transportFailure(connectionHint(ColgramSessionHygiene.redactBotToken(reasonOf(last))));
     }
 
     /**
@@ -3553,12 +3587,12 @@ public class ColgramBotSync {
                 if (e1 != null) firstError = e1;
 
                 JSONObject shortDesc = new JSONObject();
-                shortDesc.put("short_description", newBio);
+                shortDesc.put("short_description", truncateCodePoints(newBio, 120));
                 String e2 = botApiError(botApiPost(token, "setMyShortDescription", shortDesc));
                 if (e2 != null && firstError == null) firstError = e2;
             } catch (Throwable t) {
                 Log.e(TAG, "Error setMyDescription", t);
-                if (firstError == null) firstError = t.getMessage();
+                if (firstError == null) firstError = ColgramSessionHygiene.redactBotToken(String.valueOf(t.getMessage()));
             }
 
             final String finalError = firstError;
@@ -4924,7 +4958,7 @@ public class ColgramBotSync {
             if (dir == null) return false;
             String ext = fileName.contains(".") ? fileName.substring(fileName.lastIndexOf('.'))
                     : (isVoice ? ".ogg" : (isAudio ? ".mp3" : ".bin"));
-            if (ext.length() > 8) ext = ".bin";
+            if (!ext.matches("^\\.[A-Za-z0-9]{1,7}$")) ext = ".bin";
             File dest = new File(dir, docId + ext);
             boolean ok = dest.exists() && dest.length() > 16;
             if (!ok) {
@@ -5067,9 +5101,20 @@ public class ColgramBotSync {
                 if (token != null && !token.isEmpty()) {
                     String url = "https://api.telegram.org/bot" + token + "/getStickerSet?name="
                             + java.net.URLEncoder.encode(shortName.trim(), "UTF-8");
-                    ColgramHttp.Response resp = ColgramHttp.get(url);
-                    if (resp != null && resp.code == 200 && resp.body != null) {
-                        JSONObject root = new JSONObject(resp.body);
+                    HttpURLConnection stickerConn = null;
+                    String respBody = null;
+                    int respCode = 0;
+                    try {
+                        stickerConn = openConnection(url, 15000);
+                        respCode = stickerConn.getResponseCode();
+                        if (respCode == 200) {
+                            respBody = readBoundedUtf8(stickerConn.getInputStream(), 4 * 1024 * 1024);
+                        }
+                    } finally {
+                        if (stickerConn != null) try { stickerConn.disconnect(); } catch (Throwable ignored) {}
+                    }
+                    if (respCode == 200 && respBody != null) {
+                        JSONObject root = new JSONObject(respBody);
                         if (root.optBoolean("ok", false) && root.has("result")) {
                             JSONObject res = root.getJSONObject("result");
                             Class<?> resSetCls = Class.forName("org.telegram.tgnet.TLRPC$TL_messages_stickerSet");
@@ -5100,7 +5145,7 @@ public class ColgramBotSync {
                             @SuppressWarnings("unchecked")
                             ArrayList<Object> packs = (ArrayList<Object>) resSetCls.getField("packs").get(tlRes);
                             File dir = getBotCacheDir(context, isCustomEmojiSet ? "emoji" : "stickers");
-                            int count = stickers != null ? Math.min(stickers.length(), isCustomEmojiSet ? 64 : 40) : 0;
+                            int count = stickers != null ? Math.min(stickers.length(), isCustomEmojiSet ? 512 : 256) : 0;
                             setCls.getField("count").setInt(tlSet, count);
                             final ArrayList<Object[]> deferredDownloads = new ArrayList<>();
                             final boolean unmeteredWifi = isUnmeteredOrWifi(context);
@@ -5933,7 +5978,7 @@ public class ColgramBotSync {
 
     private static JSONObject postBotMultipart(String token, String method, java.util.Map<String, String> fields,
                                                String fileField, File file) {
-        String boundary = "----ColgramBoundary" + System.currentTimeMillis();
+        String boundary = ColgramBotApiPayload.newMultipartBoundary();
         try {
             URL url = new URL("https://api.telegram.org/bot" + token + "/" + method);
             List<java.net.Proxy> rungs = transportLadder(url.getHost(), 443);
@@ -5943,36 +5988,32 @@ public class ColgramBotSync {
                     conn = openVia(url, rung, 30000, Math.min(COLGRAM_CONNECT_TIMEOUT_MS, 5000));
                     conn.setRequestMethod("POST");
                     conn.setDoOutput(true);
+                    conn.setChunkedStreamingMode(65536);
                     conn.setRequestProperty("Content-Type", "multipart/form-data; boundary=" + boundary);
                     try (OutputStream os = conn.getOutputStream()) {
                         for (java.util.Map.Entry<String, String> e : fields.entrySet()) {
-                            String part = "--" + boundary + "\r\n"
-                                    + "Content-Disposition: form-data; name=\"" + e.getKey() + "\"\r\n\r\n"
-                                    + e.getValue() + "\r\n";
-                            os.write(part.getBytes("UTF-8"));
+                            String key = ColgramBotApiPayload.sanitizeDispositionToken(e.getKey(), "field");
+                            os.write(ColgramBotApiPayload.buildTextFieldPart(boundary, key, e.getValue()));
                         }
-                        String fileHdr = "--" + boundary + "\r\n"
-                                + "Content-Disposition: form-data; name=\"" + fileField + "\"; filename=\"" + file.getName() + "\"\r\n"
-                                + "Content-Type: application/octet-stream\r\n\r\n";
-                        os.write(fileHdr.getBytes("UTF-8"));
+                        os.write(ColgramBotApiPayload.buildFilePartHeader(
+                                boundary,
+                                ColgramBotApiPayload.sanitizeDispositionToken(fileField, "file"),
+                                ColgramBotApiPayload.sanitizeDispositionToken(file.getName(), "file.bin"),
+                                "application/octet-stream"));
                         try (java.io.FileInputStream fis = new java.io.FileInputStream(file)) {
                             byte[] buf = new byte[16384];
                             int n;
                             while ((n = fis.read(buf)) > 0) os.write(buf, 0, n);
                         }
-                        os.write(("\r\n--" + boundary + "--\r\n").getBytes("UTF-8"));
+                        os.write(ColgramBotApiPayload.buildMultipartFooter(boundary));
                         os.flush();
                     }
                     int code = conn.getResponseCode();
                     InputStream is = (code >= 200 && code < 300) ? conn.getInputStream() : conn.getErrorStream();
                     if (is != null) {
-                        StringBuilder sb = new StringBuilder();
-                        try (BufferedReader br = new BufferedReader(new InputStreamReader(is, "UTF-8"))) {
-                            String line;
-                            while ((line = br.readLine()) != null) sb.append(line);
-                        }
+                        String respBody = readBoundedUtf8(is, 4 * 1024 * 1024);
                         if (code >= 200 && code < 300) ColgramEndpoints.noteSuccess(url.getHost(), 443);
-                        return new JSONObject(sb.toString());
+                        return new JSONObject(respBody);
                     }
                 } catch (Throwable ignored) {
                 } finally {
@@ -6325,7 +6366,7 @@ public class ColgramBotSync {
             if (parent != null && !parent.exists()) {
                 parent.mkdirs();
             }
-            File tmp = new File(destFile.getAbsolutePath() + ".tmp");
+            File tmp = File.createTempFile("colgram_bot_", ".tmp", parent);
             for (java.net.Proxy rung : withBestRungRetry(rungs)) {
                 HttpURLConnection conn = null;
                 try {
@@ -6336,15 +6377,24 @@ public class ColgramBotSync {
                              FileOutputStream fos = new FileOutputStream(tmp)) {
                             byte[] buf = new byte[8192];
                             int read;
-                            int total = 0;
+                            long total = 0L;
+                            final long maxBytes = 64L * 1024L * 1024L;
                             while ((read = is.read(buf)) != -1) {
-                                fos.write(buf, 0, read);
                                 total += read;
+                                if (total > maxBytes) {
+                                    throw new java.io.IOException("Bot file download exceeded 64 MB cap");
+                                }
+                                fos.write(buf, 0, read);
                             }
                             fos.flush();
                             if (total > 32) {
-                                if (destFile.exists()) destFile.delete();
-                                if (tmp.renameTo(destFile)) {
+                                boolean moved = tmp.renameTo(destFile);
+                                if (!moved && destFile.exists()) {
+                                    //noinspection ResultOfMethodCallIgnored
+                                    destFile.delete();
+                                    moved = tmp.renameTo(destFile);
+                                }
+                                if (moved) {
                                     ColgramEndpoints.noteSuccess(url.getHost(), 443);
                                     return true;
                                 }
@@ -6486,10 +6536,18 @@ public class ColgramBotSync {
                 } catch (Throwable ignored) {}
             }
 
-            if (query.matches("^\\d+$")) {
-                long userId = Long.parseLong(query);
+            if (query.matches("^-?\\d+$")) {
+                long rawId = Long.parseLong(query);
                 Bundle args = new Bundle();
-                args.putLong("user_id", userId);
+                if (rawId < 0L) {
+                    if (query.startsWith("-100") && query.length() > 4) {
+                        args.putLong("chat_id", Long.parseLong(query.substring(4)));
+                    } else {
+                        args.putLong("chat_id", -rawId);
+                    }
+                } else {
+                    args.putLong("user_id", rawId);
+                }
                 Constructor<?> ctor = chatActivityClass.getConstructor(Bundle.class);
                 Object chatFrag = ctor.newInstance(args);
 

@@ -191,10 +191,10 @@ class Cg30PerfBatteryContractsTest(unittest.TestCase):
         # 6. ColgramSettingsActivity.java: 3000ms poll + 8000ms throttled poll, pure CRLF
         csa = _read(TEMPLATES / "ColgramSettingsActivity.java")
         _assert_uniform_eol(self, TEMPLATES / "ColgramSettingsActivity.java", expect_crlf=True)
-        self.assertIn("NETWORK_STATE_POLL_INTERVAL_MS = 3000L", csa)
-        self.assertIn("NETWORK_STATE_POLL_THROTTLED_MS = 8000L", csa)
-        self.assertIn("ColgramPowerGuard.isPowerSaveMode(pollCtx)", csa)
-        self.assertIn("uiHandler.postDelayed(this, throttled ? NETWORK_STATE_POLL_THROTTLED_MS : NETWORK_STATE_POLL_INTERVAL_MS);", csa)
+        self.assertIn("NETWORK_STATE_POLL_INTERVAL_MS = 5000L", csa)
+        self.assertIn("NETWORK_STATE_POLL_THROTTLED_MS = 10000L", csa)
+        self.assertIn("ColgramOptimizer.snapshotMotionState(pollCtx)", csa)
+        self.assertIn("uiHandler.postDelayed(this, richAllowed ? NETWORK_STATE_POLL_INTERVAL_MS : NETWORK_STATE_POLL_THROTTLED_MS);", csa)
         self.assertNotIn("uiHandler.postDelayed(this, 1500L);", csa)
 
         # 7. Patch scripts pure LF
@@ -259,7 +259,7 @@ class Cg30PerfBatteryContractsTest(unittest.TestCase):
 
         fpq = _read(repo_root / "TMessagesProj/src/main/java/org/telegram/messenger/FileLoaderPriorityQueue.java")
         self.assertIn("(ApplicationLoader.isConnectedToWiFi() ? 10 : 16)", fpq)
-        self.assertIn("? (type == TYPE_LARGE ? 3 : 6)", fpq)
+        self.assertIn("? (type == TYPE_LARGE ? 4 : 8)", fpq)
         self.assertIn(": (type == TYPE_LARGE ? 2 : 4));", fpq)
 
         il = _read(repo_root / "TMessagesProj/src/main/java/org/telegram/messenger/ImageLoader.java")

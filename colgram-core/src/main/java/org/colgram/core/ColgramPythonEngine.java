@@ -47,9 +47,19 @@ public class ColgramPythonEngine {
                     t.setDaemon(true);
                     return t;
                 },
-                new ThreadPoolExecutor.DiscardOldestPolicy());
+                new ThreadPoolExecutor.AbortPolicy());
         pool.allowCoreThreadTimeOut(true);
         return pool;
+    }
+
+    private static boolean runPyTask(Runnable task) {
+        try {
+            pyExecutor.execute(task);
+            return true;
+        } catch (java.util.concurrent.RejectedExecutionException rex) {
+            Log.w(TAG, "pyExecutor rejected task: " + rex.getMessage());
+            return false;
+        }
     }
     private static volatile Handler mainHandler;
 
@@ -140,7 +150,7 @@ public class ColgramPythonEngine {
         if (appContext == null) return;
         pythonStarting = true;
 
-        pyExecutor.execute(() -> {
+        if (!runPyTask(() -> {
             try {
                 // Settle delay: keep the interpreter out of the window in which
                 // the MTProto socket layer is still bringing its connections up.
@@ -177,8 +187,8 @@ public class ColgramPythonEngine {
                 // was still dormant (plugin directories from ColgramPluginManager.init).
                 applyPendingPaths();
 
-                pythonInitialized = true;
                 wireShimBridge();
+                pythonInitialized = true;
                 ColgramPluginManager.syncActiveExteraPlugins();
                 Log.d(TAG, "Full Mobile CPython 3.11 (Chaquopy) initialized successfully!");
 
@@ -191,7 +201,9 @@ public class ColgramPythonEngine {
                 // we allow a future entry point to retry.
                 pythonStarting = false;
             }
-        });
+        })) {
+            pythonStarting = false;
+        }
     }
 
     /** True once the embedded interpreter is live and usable. */
@@ -244,6 +256,7 @@ public class ColgramPythonEngine {
                 "#\n" +
                 "# The location comes from `_colgram_plugins_dir`, injected below as a\n" +
                 "# Python global — os.environ cannot see a Java system property.\n" +
+                "_colgram_shim_error = None\n" +
                 "try:\n" +
                 "    import types as _types, os as _os\n" +
                 "    _shim_path = _os.path.join(_colgram_plugins_dir, 'extera_compat.py') if _colgram_plugins_dir else ''\n" +
@@ -251,10 +264,15 @@ public class ColgramPythonEngine {
                 "        with open(_shim_path, 'r', encoding='utf-8') as _fh:\n" +
                 "            _shim_src = _fh.read()\n" +
                 "        _ext = _types.ModuleType('exteraPlugins')\n" +
-                "        exec(compile(_shim_src, _shim_path, 'exec'), _ext.__dict__)\n" +
+                "        _ext.__file__ = _shim_path\n" +
                 "        sys.modules['exteraPlugins'] = _ext\n" +
+                "        try:\n" +
+                "            exec(compile(_shim_src, _shim_path, 'exec'), _ext.__dict__)\n" +
+                "        except Exception:\n" +
+                "            sys.modules.pop('exteraPlugins', None)\n" +
+                "            raise\n" +
                 "except Exception as _e:\n" +
-                "    pass\n";
+                "    _colgram_shim_error = repr(_e)\n";
 
             // Inject the plugins directory as a Python global before the bootstrap runs,
             // so the shim loader above can find extera_compat.py.
@@ -266,6 +284,12 @@ public class ColgramPythonEngine {
             // bootstrap that consumes it.
             callAttrMethod.invoke(builtinsMod, "exec", new Object[]{ prelude });
             callAttrMethod.invoke(builtinsMod, "exec", new Object[]{ bootstrap });
+            try {
+                Object shimErr = getAttrMethod.invoke(builtinsMod, "_colgram_shim_error");
+                if (shimErr != null && !"None".equals(String.valueOf(shimErr))) {
+                    Log.e(TAG, "Failed to load extera_compat.py: " + shimErr);
+                }
+            } catch (Throwable ignored) {}
 
         } catch (Throwable t) {
             Log.e(TAG, "Failed to bootstrap Python runner", t);
@@ -312,11 +336,20 @@ public class ColgramPythonEngine {
             return;
         }
         try {
+            Object builtinsMod = getModuleMethod.invoke(pythonInstance, "builtins");
+            if (builtinsMod != null) {
+                String code = "import sys\n_p = " + pyStr(path) + "\nif _p not in sys.path:\n    sys.path.append(_p)\n";
+                callAttrMethod.invoke(builtinsMod, "exec", new Object[]{ code });
+                return;
+            }
             Object sysMod = getModuleMethod.invoke(pythonInstance, "sys");
             if (sysMod == null) return;
             Object pathObj = getAttrMethod.invoke(sysMod, "path");
             if (pathObj != null) {
-                callAttrMethod.invoke(pathObj, "append", new Object[]{ path });
+                Object contains = callAttrMethod.invoke(pathObj, "__contains__", new Object[]{ path });
+                if (!Boolean.parseBoolean(String.valueOf(contains))) {
+                    callAttrMethod.invoke(pathObj, "append", new Object[]{ path });
+                }
             }
         } catch (Throwable t) {
             Log.w(TAG, "appendToSysPath failed for " + path + ": " + t.getMessage());
@@ -453,7 +486,7 @@ public class ColgramPythonEngine {
     }
 
     private static void wireShimBridge() {
-        if (!pythonInitialized || pythonInstance == null) return;
+        if (pythonInstance == null) return;
         try {
             Object mod = getModuleMethod.invoke(pythonInstance, "exteraPlugins");
             if (mod != null) {
@@ -465,7 +498,7 @@ public class ColgramPythonEngine {
 
     /** Synchronize active ExteraGram BasePlugin instances on the current background/Python thread. */
     public static void syncExteraPluginsAsync(final java.util.List<String> enabledModules) {
-        pyExecutor.execute(() -> {
+        runPyTask(() -> {
             ensureInitialized();
             if (!pythonInitialized || pythonInstance == null) return;
             try {
@@ -542,7 +575,7 @@ public class ColgramPythonEngine {
      * Executes arbitrary Python code or plugin script asynchronously.
      */
     public static void executeScript(final String script, final ScriptCallback callback) {
-        pyExecutor.execute(() -> {
+        if (!runPyTask(() -> {
             try {
                 final String result = runPythonCode(script);
                 if (callback != null) {
@@ -553,7 +586,11 @@ public class ColgramPythonEngine {
                     postToMain(() -> callback.onError(t.getMessage()));
                 }
             }
-        });
+        })) {
+            if (callback != null) {
+                postToMain(() -> callback.onError("Python executor queue is full"));
+            }
+        }
     }
 
     /**

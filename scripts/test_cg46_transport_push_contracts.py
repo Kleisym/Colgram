@@ -134,15 +134,15 @@ class TestCg46TransportPushContracts(unittest.TestCase):
 
     def test_05_service_and_proxy_manager_rx_verified_wake(self) -> None:
         fg = (CORE_DIR / "ColgramForegroundService.java").read_text(encoding="utf-8")
-        self.assertIn("PUSH_RX_FRESHNESS_WAKE_MS = 28_000L;", fg)
-        self.assertIn("ALWAYS_BG_KEEPALIVE_PULSE_MS = 40_000L;", fg)
+        self.assertIn("PUSH_RX_FRESHNESS_WAKE_MS = 120_000L;", fg)
+        self.assertIn("ALWAYS_BG_KEEPALIVE_PULSE_MS = 300_000L;", fg)
         kick_fn = _extract_method(fg, "static void kickActiveHumanAccounts(")
         self.assertIn("ColgramDpiBypass.hasRecentMainDcOrPushRxWithin(PUSH_RX_FRESHNESS_WAKE_MS)", kick_fn)
         doze_fn = _extract_method(fg, "static void handleDozeKeepalivePulse(")
         self.assertIn("hasRecentMainDcOrPushRxWithin(PUSH_RX_FRESHNESS_WAKE_MS)", doze_fn)
 
         pm = (CORE_DIR / "ColgramProxyManager.java").read_text(encoding="utf-8")
-        self.assertIn("WAKE_MAIN_DC_PUSH_RX_FRESHNESS_MS = 28_000L;", pm)
+        self.assertIn("WAKE_MAIN_DC_PUSH_RX_FRESHNESS_MS = 120_000L;", pm)
         self.assertIn("static boolean shouldRecoverStaleConnectedOnWake(", pm)
         for fn_name in ("onScreenTurnedOn()", "onAppForegrounded()"):
             fn_body = _extract_method(pm, f"public static void {fn_name}")
@@ -159,8 +159,8 @@ class TestCg46TransportPushContracts(unittest.TestCase):
         for sym in (
             "AMBIGUOUS_HOST_FIRST_BYTE_TIMEOUT_MS = 150;",
             "MAIN_DC_IMMEDIATE_CALLBACK_COOLDOWN_MS = 2_500L;",
-            "MAX_WORKER_POOL_THREADS = 48;",
-            "MAX_OVERFLOW_WORKER_THREADS = 48;",
+            "MAX_WORKER_POOL_THREADS = 24;",
+            "MAX_OVERFLOW_WORKER_THREADS = 24;",
             "MAX_SYSTEM_WIDE_WORKER_THREADS = 128;",
             "MAX_HANDSHAKE_POOL_THREADS = 24;",
             "MAX_SYSTEM_WIDE_HANDSHAKE_THREADS = 32;",
@@ -214,7 +214,9 @@ class TestCg46TransportPushContracts(unittest.TestCase):
         cfg = (CORE_DIR / "ColgramConfig.java").read_text(encoding="utf-8")
         self.assertIn("exclude_stock_tg_from_vpn", cfg)
         self.assertIn("filter_other_tg_apps", cfg)
-        self.assertNotIn(".commit()", cfg)
+        # CG47: exactly 1 .commit() helper (persistSync) reserved for crash-safe Ghost/Stealth toggles.
+        self.assertEqual(cfg.count(".commit()"), 1)
+        self.assertIn("private static void persistSync(SharedPreferences.Editor ed)", cfg)
 
         nf = (CORE_DIR / "ColgramNotificationFilter.java").read_text(encoding="utf-8")
         self.assertIn("OWN_PACKAGES", nf)

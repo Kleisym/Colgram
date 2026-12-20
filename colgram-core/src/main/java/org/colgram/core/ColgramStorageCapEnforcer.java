@@ -37,8 +37,8 @@ import java.util.zip.GZIPOutputStream;
 public final class ColgramStorageCapEnforcer {
 
     public static final long MB = 1024L * 1024L;
-    public static final long ACACHE_PHASE_A_MAX_BYTES = 32L * MB;
-    public static final long ACACHE_PHASE_A_MAX_AGE_MS = 24L * 3600_000L;
+    public static final long ACACHE_PHASE_A_MAX_BYTES = 64L * MB;
+    public static final long ACACHE_PHASE_A_MAX_AGE_MS = 7L * 24L * 3600_000L;
     public static final long UPDATE_APK_MAX_AGE_MS = 30L * 60_000L;
     public static final long LOGS_PHASE_A_MAX_BYTES = 8L * MB;
     public static final long LOGS_MAX_AGE_MS = 24L * 3600_000L;
@@ -49,6 +49,7 @@ public final class ColgramStorageCapEnforcer {
     public static final long MALFORMED_DB_MAX_AGE_MS = 24L * 3600_000L;
     public static final long AI_PARTIAL_MAX_AGE_MS = 24L * 3600_000L;
     public static final long MESSAGES_LOG_ROTATE_BYTES = 8L * MB;
+    public static final int MESSAGES_LOG_ROTATE_SLOTS = 3;
     public static final long IMAGE_COMPRESS_MIN_BYTES = 120L * 1024L;
     public static final long TEXT_COMPRESS_MIN_BYTES = 32L * 1024L;
     public static final long CACHE_HOG_THRESHOLD_BYTES = 10L * MB;
@@ -132,12 +133,36 @@ public final class ColgramStorageCapEnforcer {
         final boolean isHog;
         final boolean isUiAsset;
 
-        EvictCandidate(File file, long size, long lruTimestamp) {
+        EvictCandidate(File file, long size, long lruTimestamp, boolean isUiAsset) {
             this.file = file;
             this.size = size;
             this.lruTimestamp = lruTimestamp;
             this.isHog = size >= CACHE_HOG_THRESHOLD_BYTES;
-            this.isUiAsset = isUiEssentialCacheAsset(file);
+            this.isUiAsset = isUiAsset;
+        }
+    }
+
+    private static final class RootScanResult {
+        long totalBytes;
+        long skippedYoungBytes;
+        final Set<String> seenFiles = new HashSet<>();
+        final List<File> acacheFiles = new ArrayList<>();
+        final List<File> logsFiles = new ArrayList<>();
+        final Set<String> seenCasKeys = new HashSet<>();
+        final List<File> casDirs = new ArrayList<>();
+        final List<File> staleTempFiles = new ArrayList<>();
+        final List<File> downloadApks = new ArrayList<>();
+        final List<File> phaseBCandidates = new ArrayList<>();
+        final List<EvictCandidate> evictCandidates = new ArrayList<>();
+
+        long subtractIfCounted(File f, long deletedBytes) {
+            if (f == null || deletedBytes <= 0L) return 0L;
+            String norm = ColgramStorageIndex.normalizePath(f);
+            if (seenFiles.remove(norm)) {
+                totalBytes = Math.max(0L, totalBytes - deletedBytes);
+                return deletedBytes;
+            }
+            return 0L;
         }
     }
 
@@ -449,20 +474,21 @@ public final class ColgramStorageCapEnforcer {
             ColgramStorageIndex.init(appCtx.getFilesDir());
             long nowMs = System.currentTimeMillis();
             lastEnforceAtMs = nowMs;
-            long configuredCap = ColgramShieldConfig.getStorageHardCapBytes();
-            long targetCapBytes = configuredCap > 0L
-                    ? configuredCap
-                    : (long) ColgramShieldConfig.DEFAULT_STORAGE_HARD_CAP_MB * MB;
+            boolean uncapped = ColgramShieldConfig.isExplicitlyUncapped();
+            long configuredCap = uncapped ? 0L : ColgramShieldConfig.getStorageHardCapBytes();
+            long targetCapBytes = configuredCap > 0L ? configuredCap : 0L;
+            boolean allowEvict = targetCapBytes > 0L;
             List<File> roots = collectAllManagedRoots(appCtx);
             File shadowDir = ColgramStorageSandbox.getShadowPreviewsDir(appCtx);
             File extInbox = appCtx.getExternalFilesDir("colgram_inbox");
             Set<String> activePaths = ColgramStorageOptimizer.getActiveTelegramFilePaths();
-            ColgramStorageOptimizer.ImageTranscoder transcoder =
-                    ColgramUnlimitedMemory.createWebpTranscoder(78, 1920);
+            ColgramStorageOptimizer.ImageTranscoder transcoder = allowEvict
+                    ? ColgramUnlimitedMemory.createWebpTranscoder(78, 1920)
+                    : null;
             EnforcementReport rep = enforceCapSyncInternal(
                     roots, appCtx.getFilesDir(), extInbox, shadowDir, targetCapBytes, activePaths,
                     transcoder, isDeviceCharging(appCtx), isThermalSevere(appCtx),
-                    true, nowMs, true, SINGULAR_VACUUM_YOUNG_GRACE_MS, 0.70d, appCtx);
+                    allowEvict, nowMs, allowEvict, SINGULAR_VACUUM_YOUNG_GRACE_MS, 0.70d, appCtx);
             lastFullDiskScanAtMs = nowMs;
             dirtySinceLastScan.set(false);
             trackedCacheBytes.set(rep.bytesAfter);
@@ -484,10 +510,11 @@ public final class ColgramStorageCapEnforcer {
                                                           long capBytes,
                                                           Set<String> activePaths,
                                                           long nowMs) {
-        long effectiveCap = capBytes > 0L ? capBytes : (long) ColgramShieldConfig.DEFAULT_STORAGE_HARD_CAP_MB * MB;
+        long effectiveCap = capBytes > 0L ? capBytes : 0L;
+        boolean allowEvict = effectiveCap > 0L;
         return enforceCapSyncInternal(
                 dedupRoots(roots), filesDir, externalInboxDir, shadowPreviewsDir, effectiveCap,
-                activePaths, null, false, false, true, nowMs, true,
+                activePaths, null, false, false, allowEvict, nowMs, allowEvict,
                 SINGULAR_VACUUM_YOUNG_GRACE_MS, 0.70d, null);
     }
 
@@ -709,22 +736,28 @@ public final class ColgramStorageCapEnforcer {
         List<File> safeRoots = dedupRoots(roots);
         Set<String> safeActive = activePaths == null ? Collections.emptySet() : activePaths;
         long shadowBytes = computeDirBytes(shadowPreviewsDir);
-        report.bytesBefore = computeManagedBytes(safeRoots, filesDir, safeActive) + shadowBytes;
+        long effectiveTempGrace = youngGraceMs > 0L ? youngGraceMs : YOUNG_FILE_GRACE_MS;
+
+        // Single-pass scan over all managed roots: computes physical size AND collects Phase A/B/C lists in 1 walk!
+        RootScanResult scan = scanManagedRootsOnce(
+                safeRoots, filesDir, safeActive, nowMs, youngGraceMs, effectiveTempGrace,
+                !thermalThrottled, evictEnabled && capBytes > 0L, appCtx == null);
+        report.bytesBefore = scan.totalBytes + shadowBytes;
+        report.skippedYoungBytes = scan.skippedYoungBytes;
 
         long highWatermark = capBytes > 0L ? (long) (capBytes * 0.85d) : Long.MAX_VALUE;
         long targetBytes = capBytes > 0L ? (long) (capBytes * targetRatio) : Long.MAX_VALUE;
         boolean overWatermark = evictEnabled && capBytes > 0L && report.bytesBefore >= highWatermark;
 
-        // Phase A (<20ms, unconditional even in uncapped mode): prune stale OTA APKs, >3h inbox,
-        // acache >32MB/>24h, stale .temp/.preload/.cgtmp, logs >8MB, tts >16MB, bot_cache >32MB,
-        // media_history >64MB, abandoned AI .part/.unpack/.copy, orphan CAS, and rotate messages_log.jsonl.
+        // Phase A: prune stale OTA APKs, >3h inbox, acache >64MB/>7d, stale .temp/.preload/.cgtmp,
+        // logs >8MB, tts >16MB, bot_cache >32MB, abandoned AI partials, orphan CAS, and rotate
+        // messages_log.jsonl across 3 slots (1..3). media_history 64 MB cap is enforced ONLY when
+        // capBytes > 0 (honoring explicit uncapped/unlimited mode while always skipping Anti-Delete pins).
         report.phaseAReclaimedBytes += runPhaseA(
-                safeRoots, filesDir, externalInboxDir, safeActive, nowMs, youngGraceMs, appCtx, report);
+                scan, filesDir, externalInboxDir, capBytes, safeActive, nowMs, effectiveTempGrace, appCtx, report);
 
-        long afterA = report.phaseAReclaimedBytes > 0L
-                ? (computeManagedBytes(safeRoots, filesDir, safeActive) + shadowBytes)
-                : report.bytesBefore;
-        boolean shadowOverHard = shadowPreviewsDir != null && shadowPreviewsDir.isDirectory()
+        long afterA = scan.totalBytes + shadowBytes;
+        boolean shadowOverHard = capBytes > 0L && shadowPreviewsDir != null && shadowPreviewsDir.isDirectory()
                 && shadowBytes > resolveShadowHardCap(capBytes);
 
         if (!overWatermark && !runCompressionEvenUnderCap && !shadowOverHard) {
@@ -738,38 +771,148 @@ public final class ColgramStorageCapEnforcer {
         }
         report.triggered = true;
 
-        // Phase B (Tier 1): Battery-safe compression (Bitmap transcode ONLY while charging or manual!) + Shadow cap
-        boolean phaseBModified = false;
-        if (!thermalThrottled && (overWatermark || runCompressionEvenUnderCap || shadowOverHard)) {
-            long prevSaved = report.phaseBCompressedSavedBytes;
-            int prevCompacted = report.shadowPreviewsCompacted;
-            long prevShadowEvicted = report.shadowPreviewsEvictedBytes;
-            runPhaseB(safeRoots, shadowPreviewsDir, capBytes, safeActive, imageTranscoder,
-                    isCharging, runCompressionEvenUnderCap, nowMs, appCtx, report);
-            phaseBModified = report.phaseBCompressedSavedBytes != prevSaved
-                    || report.shadowPreviewsCompacted != prevCompacted
-                    || report.shadowPreviewsEvictedBytes != prevShadowEvicted;
+        // Phase B (Tier 1): Skip gzip/walk on battery (!isCharging) unless over 100% cap or manual!
+        boolean overHardCap = evictEnabled && capBytes > 0L && afterA > capBytes;
+        boolean allowPhaseBWork = !thermalThrottled
+                && (isCharging || runCompressionEvenUnderCap || overHardCap);
+        long shadowDelta = 0L;
+        if (allowPhaseBWork || shadowOverHard) {
+            shadowDelta = runPhaseB(
+                    scan, shadowPreviewsDir, shadowBytes, capBytes, safeActive, imageTranscoder,
+                    isCharging, runCompressionEvenUnderCap, allowPhaseBWork, nowMs, appCtx, report);
         }
 
-        // Phase C (Tier 0 + 2): Smart dehydration stub catalog + Hard LRU eviction down to targetRatio
-        long afterAB = phaseBModified
-                ? (computeManagedBytes(safeRoots, filesDir, safeActive) + computeDirBytes(shadowPreviewsDir))
-                : afterA;
+        // Phase C (Tier 0 + 2): Smart dehydration stub catalog + age-weighted LRU eviction down to targetRatio
+        long afterAB = Math.max(0L, scan.totalBytes + Math.max(0L, shadowBytes + shadowDelta));
         long phaseCFreed = 0L;
         if (evictEnabled && capBytes > 0L && afterAB > targetBytes) {
-            long[] skippedYoung = new long[]{0L};
-            phaseCFreed = runPhaseCEviction(safeRoots, afterAB - targetBytes, afterAB, capBytes,
-                    safeActive, nowMs, youngGraceMs, report, skippedYoung);
+            phaseCFreed = runPhaseCEviction(scan, afterAB - targetBytes, afterAB, capBytes,
+                    safeActive, nowMs, report);
             report.phaseCEvictedBytes += phaseCFreed;
-            report.skippedYoungBytes = skippedYoung[0];
         }
 
         ColgramStorageIndex.flush();
-        report.bytesAfter = phaseCFreed > 0L
-                ? (computeManagedBytes(safeRoots, filesDir, safeActive) + computeDirBytes(shadowPreviewsDir))
-                : afterAB;
+        report.bytesAfter = Math.max(0L, scan.totalBytes + Math.max(0L, shadowBytes + shadowDelta));
         notifyStorageCleanupIfNeeded(appCtx, report);
         return report;
+    }
+
+    private static RootScanResult scanManagedRootsOnce(List<File> roots, File filesDir,
+                                                       Set<String> activePaths, long nowMs,
+                                                       long youngGraceMs, long tempGraceMs,
+                                                       boolean collectPhaseB, boolean collectPhaseC,
+                                                       boolean collectDownloadApks) {
+        RootScanResult scan = new RootScanResult();
+        long effectiveEvictGrace = youngGraceMs >= 0L ? youngGraceMs : YOUNG_FILE_GRACE_MS;
+        for (File root : roots) {
+            if (root == null || !root.isDirectory()) continue;
+            String rootName = root.getName().toLowerCase(Locale.ROOT);
+            boolean isAcacheRoot = "acache".equals(rootName);
+            boolean isLogsRoot = "logs".equals(rootName);
+            boolean isDownloadRoot = collectDownloadApks && "download".equals(rootName);
+            scanDirRecursiveOnce(root, 0, activePaths, nowMs, effectiveEvictGrace, tempGraceMs,
+                    isAcacheRoot, isLogsRoot, isDownloadRoot, collectPhaseB, collectPhaseC, scan);
+        }
+        if (filesDir != null) {
+            File log = new File(filesDir, "messages_log.jsonl");
+            if (log.isFile()) {
+                String norm = ColgramStorageIndex.normalizePath(log);
+                if (scan.seenFiles.add(norm)) {
+                    scan.totalBytes += Math.max(0L, log.length());
+                }
+            }
+            for (int slot = 1; slot <= MESSAGES_LOG_ROTATE_SLOTS; slot++) {
+                File logGz = new File(filesDir, "messages_log." + slot + ".jsonl.gz");
+                if (logGz.isFile()) {
+                    String norm = ColgramStorageIndex.normalizePath(logGz);
+                    if (scan.seenFiles.add(norm)) {
+                        scan.totalBytes += Math.max(0L, logGz.length());
+                    }
+                }
+            }
+        }
+        return scan;
+    }
+
+    private static void scanDirRecursiveOnce(File dir, int depth, Set<String> activePaths,
+                                             long nowMs, long youngGraceMs, long tempGraceMs,
+                                             boolean inAcache, boolean inLogs, boolean inDownloadRoot,
+                                             boolean collectPhaseB, boolean collectPhaseC,
+                                             RootScanResult scan) {
+        if (dir == null || !dir.isDirectory() || depth > 10) return;
+        String dirName = dir.getName();
+        if (".colgram_cas".equalsIgnoreCase(dirName)) {
+            String ck = canonicalKey(dir);
+            if (scan.seenCasKeys.add(ck)) {
+                scan.casDirs.add(dir);
+            }
+            return;
+        }
+        if (isProtectedDirectoryName(dirName)) {
+            return;
+        }
+        File[] children = dir.listFiles();
+        if (children == null) return;
+        for (File child : children) {
+            if (child == null) continue;
+            if (child.isDirectory()) {
+                String childName = child.getName();
+                boolean nextAcache = inAcache || "acache".equalsIgnoreCase(childName);
+                boolean nextLogs = inLogs || "logs".equalsIgnoreCase(childName);
+                scanDirRecursiveOnce(child, depth + 1, activePaths, nowMs, youngGraceMs, tempGraceMs,
+                        nextAcache, nextLogs, false, collectPhaseB, collectPhaseC, scan);
+            } else {
+                String norm = ColgramStorageIndex.normalizePath(child);
+                if (!scan.seenFiles.add(norm)) continue;
+                long len = Math.max(0L, child.length());
+                scan.totalBytes += len;
+
+                String name = child.getName();
+                String lower = name.toLowerCase(Locale.ROOT);
+                long mtime = child.lastModified();
+                long age = (nowMs > 0L && mtime > 0L) ? (nowMs - mtime) : Long.MAX_VALUE;
+
+                if (inDownloadRoot && name.startsWith("Colgram-Update")
+                        && (name.endsWith(".apk") || name.endsWith(".apk.tmp"))) {
+                    scan.downloadApks.add(child);
+                }
+                if (inAcache) {
+                    if (depth <= 10) scan.acacheFiles.add(child);
+                    continue;
+                }
+                if (inLogs) {
+                    scan.logsFiles.add(child);
+                }
+
+                boolean isTemp = lower.endsWith(".temp") || lower.endsWith(".preload")
+                        || lower.endsWith(".cgtmp") || lower.endsWith(".cglink");
+                if (isTemp && age >= tempGraceMs && !ColgramStorageOptimizer.isPathActive(child, activePaths)) {
+                    scan.staleTempFiles.add(child);
+                    continue;
+                }
+
+                if (!collectPhaseB && !collectPhaseC) continue;
+                if (len <= 0L || isProtectedFile(child, activePaths, nowMs, false)) continue;
+
+                if (collectPhaseB && age >= PHASE_B_SETTLE_MS
+                        && ((isImageName(lower) && len >= IMAGE_COMPRESS_MIN_BYTES)
+                                || (isCompressibleLogFile(child) && len >= TEXT_COMPRESS_MIN_BYTES))) {
+                    scan.phaseBCandidates.add(child);
+                }
+
+                if (collectPhaseC) {
+                    if (youngGraceMs > 0L && nowMs > 0L && mtime > 0L && (nowMs - mtime) < youngGraceMs) {
+                        scan.skippedYoungBytes += len;
+                        continue;
+                    }
+                    boolean isUiAsset = isUiEssentialCacheAsset(child);
+                    ColgramStorageIndex.Entry entry = ColgramStorageIndex.getEntry(norm);
+                    long indexedTime = entry != null ? entry.updatedAtMs : 0L;
+                    long lru = Math.max(indexedTime, mtime);
+                    scan.evictCandidates.add(new EvictCandidate(child, len, lru, isUiAsset));
+                }
+            }
+        }
     }
 
     private static void notifyStorageCleanupIfNeeded(Context appCtx, EnforcementReport report) {
@@ -786,51 +929,52 @@ public final class ColgramStorageCapEnforcer {
         } catch (Throwable ignored) {}
     }
 
-    private static long runPhaseA(List<File> roots, File filesDir, File externalInboxDir,
-                                  Set<String> activePaths, long nowMs, long tempGraceMs,
+    private static long runPhaseA(RootScanResult scan, File filesDir, File externalInboxDir,
+                                  long capBytes, Set<String> activePaths, long nowMs, long tempGraceMs,
                                   Context appCtx, EnforcementReport report) {
         long reclaimed = 0L;
-        Set<File> casCleaned = new HashSet<>();
-        Set<String> logsCleaned = new HashSet<>();
-        Set<String> acacheCleaned = new HashSet<>();
+        Set<String> casCleaned = new HashSet<>();
         long effectiveTempGrace = tempGraceMs > 0L ? tempGraceMs : YOUNG_FILE_GRACE_MS;
 
         if (appCtx != null) {
             long apkGrace = effectiveTempGrace < YOUNG_FILE_GRACE_MS ? effectiveTempGrace : UPDATE_APK_MAX_AGE_MS;
             reclaimed += ColgramUpdater.cleanupStaleUpdateApks(appCtx, apkGrace);
-        }
-
-        for (File root : roots) {
-            if (root == null || !root.isDirectory()) continue;
-            String rootName = root.getName().toLowerCase(Locale.ROOT);
-            if ("acache".equals(rootName)) {
-                String ak = canonicalKey(root);
-                if (acacheCleaned.add(ak)) {
-                    reclaimed += pruneDirByAgeAndLruCap(
-                            root, activePaths, nowMs, ACACHE_PHASE_A_MAX_AGE_MS, ACACHE_PHASE_A_MAX_BYTES, 3, null);
-                }
-            } else {
-                File acache = new File(root, "acache");
-                if (acache.isDirectory()) {
-                    String ak = canonicalKey(acache);
-                    if (acacheCleaned.add(ak)) {
-                        reclaimed += pruneDirByAgeAndLruCap(
-                                acache, activePaths, nowMs, ACACHE_PHASE_A_MAX_AGE_MS, ACACHE_PHASE_A_MAX_BYTES, 3, null);
+        } else if (!scan.downloadApks.isEmpty() && !ColgramUpdater.isDownloadActive()) {
+            for (File f : scan.downloadApks) {
+                if (f == null || !f.isFile()) continue;
+                long age = (nowMs > 0L && f.lastModified() > 0L) ? (nowMs - f.lastModified()) : Long.MAX_VALUE;
+                if (age >= UPDATE_APK_MAX_AGE_MS) {
+                    long len = f.length();
+                    if (f.delete()) {
+                        reclaimed += len;
+                        scan.subtractIfCounted(f, len);
                     }
                 }
             }
-            if ("logs".equals(rootName)) {
-                String k = ColgramStorageIndex.normalizePath(root);
-                if (logsCleaned.add(k)) {
-                    reclaimed += pruneDirByAgeAndLruCap(
-                            root, activePaths, nowMs, LOGS_MAX_AGE_MS, LOGS_PHASE_A_MAX_BYTES, 2, null);
-                }
-            } else if ("download".equals(rootName) && appCtx == null) {
-                reclaimed += pruneUpdateApksInDir(root, nowMs, UPDATE_APK_MAX_AGE_MS);
+        }
+
+        if (!scan.acacheFiles.isEmpty()) {
+            reclaimed += pruneFileListByAgeAndLruCap(
+                    scan.acacheFiles, activePaths, nowMs, ACACHE_PHASE_A_MAX_AGE_MS, ACACHE_PHASE_A_MAX_BYTES,
+                    false, null, scan);
+        }
+        if (!scan.logsFiles.isEmpty()) {
+            reclaimed += pruneFileListByAgeAndLruCap(
+                    scan.logsFiles, activePaths, nowMs, LOGS_MAX_AGE_MS, LOGS_PHASE_A_MAX_BYTES,
+                    false, null, scan);
+        }
+        for (File f : scan.staleTempFiles) {
+            if (f == null || !f.isFile()) continue;
+            if (ColgramStorageOptimizer.isPathActive(f, activePaths)) continue;
+            long len = f.length();
+            if (f.delete()) {
+                reclaimed += len;
+                scan.subtractIfCounted(f, len);
+                ColgramStorageIndex.removeEntry(f.getAbsolutePath());
             }
-            reclaimed += pruneStaleTempRecursive(root, 0, activePaths, nowMs, effectiveTempGrace, acacheCleaned);
-            File cas = new File(root, ".colgram_cas");
-            if (cas.isDirectory() && casCleaned.add(cas)) {
+        }
+        for (File cas : scan.casDirs) {
+            if (cas != null && cas.isDirectory() && casCleaned.add(canonicalKey(cas))) {
                 reclaimed += ColgramStorageOptimizer.pruneOrphanCasBlobs(cas);
             }
         }
@@ -838,40 +982,55 @@ public final class ColgramStorageCapEnforcer {
         if (filesDir != null) {
             File inbox = new File(filesDir, "colgram_inbox");
             reclaimed += pruneAbandonedInbox(inbox, activePaths, nowMs, effectiveTempGrace);
+            File filesLogs = new File(filesDir, "logs");
+            if (scan.logsFiles.isEmpty() && filesLogs.isDirectory()) {
+                reclaimed += pruneDirByAgeAndLruCap(
+                        filesLogs, activePaths, nowMs, LOGS_MAX_AGE_MS, LOGS_PHASE_A_MAX_BYTES, 2, false, null, scan);
+            }
             reclaimed += pruneDirByAgeAndLruCap(
-                    new File(filesDir, "logs"), activePaths, nowMs, LOGS_MAX_AGE_MS, LOGS_PHASE_A_MAX_BYTES, 2, null);
+                    new File(filesDir, "koliti_tts"), activePaths, nowMs, KOLITI_TTS_MAX_AGE_MS, KOLITI_TTS_MAX_BYTES, 2, false, null, scan);
             reclaimed += pruneDirByAgeAndLruCap(
-                    new File(filesDir, "koliti_tts"), activePaths, nowMs, KOLITI_TTS_MAX_AGE_MS, KOLITI_TTS_MAX_BYTES, 2, null);
+                    new File(filesDir, "colgram_bot_cache"), activePaths, nowMs, 0L, BOT_CACHE_MAX_BYTES, 3, false, null, scan);
             reclaimed += pruneDirByAgeAndLruCap(
-                    new File(filesDir, "colgram_bot_cache"), activePaths, nowMs, 0L, BOT_CACHE_MAX_BYTES, 3, null);
-            reclaimed += pruneDirByAgeAndLruCap(
-                    new File(filesDir, "malformed_database"), activePaths, nowMs, MALFORMED_DB_MAX_AGE_MS, 16L * MB, 2, null);
+                    new File(filesDir, "malformed_database"), activePaths, nowMs, MALFORMED_DB_MAX_AGE_MS, 16L * MB, 2, false, null, scan);
             reclaimed += pruneAbandonedAiModelPartials(new File(filesDir, "colgram_ai_models"), nowMs);
             if (appCtx == null) {
-                reclaimed += pruneUpdateApksInDir(new File(filesDir, "cache"), nowMs, UPDATE_APK_MAX_AGE_MS);
+                reclaimed += pruneUpdateApksInDir(new File(filesDir, "cache"), nowMs, UPDATE_APK_MAX_AGE_MS, scan);
             }
 
-            List<String> prunedMediaPaths = new ArrayList<>();
-            long mediaPruned = pruneDirByAgeAndLruCap(
-                    new File(filesDir, "media_history"), activePaths, nowMs, 0L, MEDIA_HISTORY_MAX_BYTES, 2, prunedMediaPaths);
-            if (mediaPruned > 0L) {
-                reclaimed += mediaPruned;
-                if (report != null) {
-                    report.mediaHistoryPrunedBytes += mediaPruned;
-                }
-                if (appCtx != null && !prunedMediaPaths.isEmpty()) {
-                    try {
-                        ColgramDatabase db = ColgramDatabase.getInstance(appCtx);
-                        if (db != null) db.clearMediaRevisionLocalPaths(prunedMediaPaths);
-                    } catch (Throwable ignored) {}
+            // Skip media_history cap pruning in explicit uncapped mode (capBytes <= 0), and always
+            // skip Anti-Delete pinned files inside media_history so pinned media is NEVER silently wiped!
+            if (capBytes > 0L) {
+                List<String> prunedMediaPaths = new ArrayList<>();
+                long mediaPruned = pruneDirByAgeAndLruCap(
+                        new File(filesDir, "media_history"), activePaths, nowMs, 0L, MEDIA_HISTORY_MAX_BYTES, 2, true, prunedMediaPaths, scan);
+                if (mediaPruned > 0L) {
+                    reclaimed += mediaPruned;
+                    if (report != null) {
+                        report.mediaHistoryPrunedBytes += mediaPruned;
+                    }
+                    if (appCtx != null && !prunedMediaPaths.isEmpty()) {
+                        try {
+                            ColgramDatabase db = ColgramDatabase.getInstance(appCtx);
+                            if (db != null) db.clearMediaRevisionLocalPaths(prunedMediaPaths);
+                        } catch (Throwable ignored) {}
+                    }
                 }
             }
 
             File rootCas = new File(filesDir, ".colgram_cas");
-            if (rootCas.isDirectory() && casCleaned.add(rootCas)) {
+            if (rootCas.isDirectory() && casCleaned.add(canonicalKey(rootCas))) {
                 reclaimed += ColgramStorageOptimizer.pruneOrphanCasBlobs(rootCas);
             }
-            long rotated = rotateMessagesLogIfNeeded(filesDir) + rotateMessagesLogIfNeeded(new File(filesDir, "Colgram"));
+            long rotFilesDir = rotateMessagesLogIfNeeded(filesDir);
+            if (rotFilesDir > 0L) {
+                scan.totalBytes = Math.max(0L, scan.totalBytes - rotFilesDir);
+            }
+            long rotColgramDir = rotateMessagesLogIfNeeded(new File(filesDir, "Colgram"));
+            if (rotColgramDir > 0L) {
+                scan.totalBytes = Math.max(0L, scan.totalBytes - rotColgramDir);
+            }
+            long rotated = rotFilesDir + rotColgramDir;
             reclaimed += rotated;
             if (report != null) {
                 report.logRotatedSavedBytes += rotated;
@@ -883,7 +1042,7 @@ public final class ColgramStorageCapEnforcer {
         return reclaimed;
     }
 
-    private static long pruneUpdateApksInDir(File dir, long nowMs, long maxAgeMs) {
+    private static long pruneUpdateApksInDir(File dir, long nowMs, long maxAgeMs, RootScanResult scan) {
         if (dir == null || !dir.isDirectory() || ColgramUpdater.isDownloadActive()) return 0L;
         File[] files = dir.listFiles();
         if (files == null) return 0L;
@@ -897,6 +1056,7 @@ public final class ColgramStorageCapEnforcer {
                 long len = f.length();
                 if (f.delete()) {
                     reclaimed += len;
+                    if (scan != null) scan.subtractIfCounted(f, len);
                 }
             }
         }
@@ -946,12 +1106,19 @@ public final class ColgramStorageCapEnforcer {
     /** Prunes expired files (>= maxAgeMs if >0) and trims oldest LRU survivors down to maxBytes (if >0). */
     private static long pruneDirByAgeAndLruCap(File dir, Set<String> activePaths, long nowMs,
                                               long maxAgeMs, long maxBytes, int maxDepth,
-                                              List<String> deletedPathsOut) {
+                                              boolean skipPinned, List<String> deletedPathsOut,
+                                              RootScanResult scan) {
         if (dir == null || !dir.isDirectory()) return 0L;
         List<File> collected = new ArrayList<>();
         collectFilesRecursive(dir, 0, maxDepth, collected);
         if (collected.isEmpty()) return 0L;
+        return pruneFileListByAgeAndLruCap(collected, activePaths, nowMs, maxAgeMs, maxBytes,
+                skipPinned, deletedPathsOut, scan);
+    }
 
+    private static long pruneFileListByAgeAndLruCap(List<File> collected, Set<String> activePaths, long nowMs,
+                                                    long maxAgeMs, long maxBytes, boolean skipPinned,
+                                                    List<String> deletedPathsOut, RootScanResult scan) {
         long reclaimed = 0L;
         List<File> surviving = new ArrayList<>();
         long survivingBytes = 0L;
@@ -959,7 +1126,8 @@ public final class ColgramStorageCapEnforcer {
             if (f == null || !f.isFile()) continue;
             String name = f.getName();
             if (".nomedia".equals(name) || "colgram_storage_index_v1.tsv.gz".equals(name)) continue;
-            if (ColgramStorageOptimizer.isPathActive(f, activePaths)) {
+            if (ColgramStorageOptimizer.isPathActive(f, activePaths)
+                    || (skipPinned && ColgramInfiniteStorage.isAntiDeletePinned(f))) {
                 survivingBytes += f.length();
                 continue;
             }
@@ -968,6 +1136,7 @@ public final class ColgramStorageCapEnforcer {
             if (maxAgeMs > 0L && age >= maxAgeMs) {
                 if (f.delete()) {
                     reclaimed += len;
+                    if (scan != null) scan.subtractIfCounted(f, len);
                     ColgramStorageIndex.removeEntry(f.getAbsolutePath());
                     if (deletedPathsOut != null) deletedPathsOut.add(f.getAbsolutePath());
                 } else {
@@ -984,10 +1153,12 @@ public final class ColgramStorageCapEnforcer {
             for (File f : surviving) {
                 if (survivingBytes <= maxBytes) break;
                 if (!f.isFile()) continue;
+                if (skipPinned && ColgramInfiniteStorage.isAntiDeletePinned(f)) continue;
                 long len = f.length();
                 if (f.delete()) {
                     survivingBytes -= len;
                     reclaimed += len;
+                    if (scan != null) scan.subtractIfCounted(f, len);
                     ColgramStorageIndex.removeEntry(f.getAbsolutePath());
                     if (deletedPathsOut != null) deletedPathsOut.add(f.getAbsolutePath());
                 }
@@ -1035,14 +1206,14 @@ public final class ColgramStorageCapEnforcer {
         return reclaimed;
     }
 
-    /** Rotates files/messages_log.jsonl into compressed messages_log.1.jsonl.gz when >= 8 MB. */
+    /** Rotates files/messages_log.jsonl across 3 compressed archive slots (messages_log.1..3.jsonl.gz) when >= 8 MB. */
     public static long rotateMessagesLogIfNeeded(File filesDir) {
         if (filesDir == null || !filesDir.isDirectory()) return 0L;
         File logFile = new File(filesDir, "messages_log.jsonl");
         if (!logFile.isFile()) return 0L;
         long origLen = logFile.length();
         if (origLen < MESSAGES_LOG_ROTATE_BYTES) return 0L;
-        File gzTarget = new File(filesDir, "messages_log.1.jsonl.gz");
+        File gzSlot1 = new File(filesDir, "messages_log.1.jsonl.gz");
         File gzTmp = new File(filesDir, "messages_log.1.jsonl.gz.cgtmp");
         try (FileInputStream in = new FileInputStream(logFile);
              GZIPOutputStream gzos = new GZIPOutputStream(new FileOutputStream(gzTmp))) {
@@ -1059,7 +1230,21 @@ public final class ColgramStorageCapEnforcer {
             return 0L;
         }
         long gzLen = gzTmp.isFile() ? gzTmp.length() : origLen;
-        if (!ColgramStorageOptimizer.atomicReplaceFile(gzTmp, gzTarget)) {
+        // Shift older archive slots right (slot 2 -> slot 3, slot 1 -> slot 2) before replacing slot 1.
+        for (int slot = MESSAGES_LOG_ROTATE_SLOTS; slot >= 2; slot--) {
+            File prevSlot = new File(filesDir, "messages_log." + (slot - 1) + ".jsonl.gz");
+            File curSlot = new File(filesDir, "messages_log." + slot + ".jsonl.gz");
+            if (prevSlot.isFile()) {
+                if (curSlot.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    curSlot.delete();
+                }
+                if (!prevSlot.renameTo(curSlot)) {
+                    ColgramStorageOptimizer.atomicReplaceFile(prevSlot, curSlot);
+                }
+            }
+        }
+        if (!ColgramStorageOptimizer.atomicReplaceFile(gzTmp, gzSlot1)) {
             //noinspection ResultOfMethodCallIgnored
             gzTmp.delete();
             return 0L;
@@ -1074,170 +1259,172 @@ public final class ColgramStorageCapEnforcer {
         return Math.max(0L, origLen - gzLen);
     }
 
-    private static long pruneStaleTempRecursive(File dir, int depth, Set<String> activePaths,
-                                                long nowMs, long tempGraceMs, Set<String> acacheCleaned) {
-        if (dir == null || !dir.isDirectory() || depth > 10) return 0L;
-        if (isProtectedDirectoryName(dir.getName())) {
-            return 0L;
-        }
-        File[] children = dir.listFiles();
-        if (children == null) return 0L;
-        long reclaimed = 0L;
-        for (File f : children) {
-            if (f == null) continue;
-            if (f.isDirectory()) {
-                if ("acache".equalsIgnoreCase(f.getName())) {
-                    String ak = canonicalKey(f);
-                    if (acacheCleaned == null || acacheCleaned.add(ak)) {
-                        reclaimed += pruneDirByAgeAndLruCap(
-                                f, activePaths, nowMs, ACACHE_PHASE_A_MAX_AGE_MS, ACACHE_PHASE_A_MAX_BYTES, 3, null);
-                    }
-                } else {
-                    reclaimed += pruneStaleTempRecursive(f, depth + 1, activePaths, nowMs, tempGraceMs, acacheCleaned);
-                }
-            } else {
-                String lower = f.getName().toLowerCase(Locale.ROOT);
-                boolean isTemp = lower.endsWith(".temp") || lower.endsWith(".preload")
-                        || lower.endsWith(".cgtmp") || lower.endsWith(".cglink");
-                if (!isTemp) continue;
-                if (ColgramStorageOptimizer.isPathActive(f, activePaths)) continue;
-                long age = (nowMs > 0L && f.lastModified() > 0L) ? (nowMs - f.lastModified()) : Long.MAX_VALUE;
-                if (age >= tempGraceMs) {
-                    long len = f.length();
-                    if (f.delete()) {
-                        reclaimed += len;
-                        ColgramStorageIndex.removeEntry(f.getAbsolutePath());
-                    }
-                }
+    private static boolean isRotatedMessagesLogName(String lowerName) {
+        if (lowerName == null) return false;
+        for (int slot = 1; slot <= MESSAGES_LOG_ROTATE_SLOTS; slot++) {
+            if (("messages_log." + slot + ".jsonl.gz").equals(lowerName)) {
+                return true;
             }
         }
-        return reclaimed;
+        return false;
     }
 
     private static long resolveShadowSoftCap(long capBytes) {
         return capBytes > 0L
                 ? Math.min(SHADOW_PREVIEW_SOFT_CAP_BYTES, Math.max(8L * MB, (long) (capBytes * 0.06d)))
-                : SHADOW_PREVIEW_SOFT_CAP_BYTES;
+                : Long.MAX_VALUE;
     }
 
     private static long resolveShadowHardCap(long capBytes) {
         return capBytes > 0L
                 ? Math.min(SHADOW_PREVIEW_HARD_CAP_BYTES, Math.max(12L * MB, (long) (capBytes * 0.10d)))
-                : SHADOW_PREVIEW_HARD_CAP_BYTES;
+                : Long.MAX_VALUE;
     }
 
-    private static void runPhaseB(List<File> roots,
+    private static long runPhaseB(RootScanResult scan,
                                   File shadowPreviewsDir,
+                                  long initialShadowBytes,
                                   long capBytes,
                                   Set<String> activePaths,
                                   ColgramStorageOptimizer.ImageTranscoder imageTranscoder,
                                   boolean isCharging,
                                   boolean manualCompression,
+                                  boolean allowFilePhaseB,
                                   long nowMs,
                                   Context appCtx,
                                   EnforcementReport report) {
-        boolean allowBitmapTranscode = isCharging || manualCompression;
+        // Never perform lossy in-place JPEG re-encoding in explicit uncapped/unlimited mode (capBytes <= 0).
+        boolean allowBitmapTranscode = capBytes > 0L && (isCharging || manualCompression);
         int maxFiles = isCharging ? CHARGER_PHASE_B_MAX_FILES : BATTERY_PHASE_B_MAX_FILES;
         long yieldMs = isCharging ? 0L : BATTERY_PHASE_B_YIELD_MS;
         int processed = 0;
 
         // 1. Incremental image compression (>120 KB, strictly when charging or manual) + gzip logs (>32 KB)
-        List<File> candidates = new ArrayList<>();
-        for (File root : roots) {
-            collectPhaseBCandidates(root, 0, activePaths, nowMs, candidates);
-        }
-        Collections.sort(candidates, (a, b) -> Long.compare(b.length(), a.length()));
+        // Completely skipped on battery (!isCharging) unless over 100% cap or manual!
+        if (allowFilePhaseB && !scan.phaseBCandidates.isEmpty()) {
+            Collections.sort(scan.phaseBCandidates, (a, b) -> Long.compare(b.length(), a.length()));
 
-        for (File f : candidates) {
-            if (processed >= maxFiles) break;
-            if (ColgramStorageOptimizer.isPathActive(f, activePaths)) continue;
-            String lower = f.getName().toLowerCase(Locale.ROOT);
-            if (allowBitmapTranscode && isImageName(lower) && imageTranscoder != null && f.length() >= IMAGE_COMPRESS_MIN_BYTES) {
-                if (!ColgramStorageIndex.isAlreadyProcessed(f)) {
-                    long origLen = f.length();
-                    long mtime = f.lastModified();
-                    File tmp = new File(f.getAbsolutePath() + ".cgtmp");
-                    try {
-                        boolean ok = imageTranscoder.transcode(f, tmp, ColgramStorageOptimizer.PRESET_BALANCED);
-                        long newLen = (ok && tmp.isFile()) ? tmp.length() : 0L;
-                        if (ok && newLen > 4096L && newLen <= (origLen * 88L) / 100L) {
-                            if (ColgramStorageOptimizer.atomicReplaceFile(tmp, f)) {
-                                if (mtime > 0L) {
-                                    //noinspection ResultOfMethodCallIgnored
-                                    f.setLastModified(mtime);
+            for (File f : scan.phaseBCandidates) {
+                if (processed >= maxFiles) break;
+                if (f == null || !f.isFile() || ColgramStorageOptimizer.isPathActive(f, activePaths)) continue;
+                String lower = f.getName().toLowerCase(Locale.ROOT);
+                if (allowBitmapTranscode && isImageName(lower) && imageTranscoder != null && f.length() >= IMAGE_COMPRESS_MIN_BYTES) {
+                    if (!ColgramStorageIndex.isAlreadyProcessed(f)) {
+                        long origLen = f.length();
+                        long mtime = f.lastModified();
+                        File tmp = new File(f.getAbsolutePath() + ".cgtmp");
+                        try {
+                            boolean ok = imageTranscoder.transcode(f, tmp, ColgramStorageOptimizer.PRESET_BALANCED);
+                            long newLen = (ok && tmp.isFile()) ? tmp.length() : 0L;
+                            if (ok && newLen > 4096L && newLen <= (origLen * 88L) / 100L) {
+                                if (ColgramStorageOptimizer.atomicReplaceFile(tmp, f)) {
+                                    if (mtime > 0L) {
+                                        //noinspection ResultOfMethodCallIgnored
+                                        f.setLastModified(mtime);
+                                    }
+                                    long finalLen = f.length();
+                                    long saved = Math.max(0L, origLen - finalLen);
+                                    scan.totalBytes = Math.max(0L, scan.totalBytes - saved);
+                                    ColgramStorageIndex.recordEntry(f, origLen, finalLen, "",
+                                            ColgramStorageIndex.STATE_COMPRESSED);
+                                    report.compressedFilesCount++;
+                                    report.phaseBCompressedSavedBytes += saved;
+                                } else {
+                                    ColgramStorageIndex.recordEntry(f, origLen, origLen, "",
+                                            ColgramStorageIndex.STATE_SKIPPED_OPTIMAL);
                                 }
-                                long finalLen = f.length();
-                                ColgramStorageIndex.recordEntry(f, origLen, finalLen, "",
-                                        ColgramStorageIndex.STATE_COMPRESSED);
-                                report.compressedFilesCount++;
-                                report.phaseBCompressedSavedBytes += Math.max(0L, origLen - finalLen);
                             } else {
                                 ColgramStorageIndex.recordEntry(f, origLen, origLen, "",
                                         ColgramStorageIndex.STATE_SKIPPED_OPTIMAL);
                             }
-                        } else {
+                        } catch (Throwable ignored) {
                             ColgramStorageIndex.recordEntry(f, origLen, origLen, "",
                                     ColgramStorageIndex.STATE_SKIPPED_OPTIMAL);
+                        } finally {
+                            if (tmp.exists()) {
+                                //noinspection ResultOfMethodCallIgnored
+                                tmp.delete();
+                            }
                         }
-                    } catch (Throwable ignored) {
-                        ColgramStorageIndex.recordEntry(f, origLen, origLen, "",
-                                ColgramStorageIndex.STATE_SKIPPED_OPTIMAL);
-                    } finally {
-                        if (tmp.exists()) {
-                            //noinspection ResultOfMethodCallIgnored
-                            tmp.delete();
-                        }
+                        processed++;
+                        sleepYield(yieldMs);
                     }
-                    processed++;
-                    sleepYield(yieldMs);
-                }
-            } else if (isCompressibleLogFile(f) && f.length() >= TEXT_COMPRESS_MIN_BYTES) {
-                if (compressTextFileWithGzip(f, report)) {
-                    processed++;
-                    sleepYield(yieldMs);
+                } else if (isCompressibleLogFile(f) && f.length() >= TEXT_COMPRESS_MIN_BYTES) {
+                    long saved = compressTextFileWithGzip(f, report);
+                    if (saved > 0L) {
+                        scan.totalBytes = Math.max(0L, scan.totalBytes - saved);
+                        processed++;
+                        sleepYield(yieldMs);
+                    }
                 }
             }
         }
 
-        // 2. Progressive Shadow Micro-Vault compaction (bitmap compaction only while charging/manual; hard LRU cap always enforced)
+        // 2. Progressive Shadow Micro-Vault compaction (skip Anti-Delete pins!; bitmap compaction only while charging/manual)
+        long shadowDelta = 0L;
         if (shadowPreviewsDir != null && shadowPreviewsDir.isDirectory()) {
-            compactShadowPreviews(
+            shadowDelta = compactShadowPreviews(
                     shadowPreviewsDir,
+                    initialShadowBytes,
                     resolveShadowSoftCap(capBytes),
                     resolveShadowHardCap(capBytes),
                     allowBitmapTranscode ? imageTranscoder : null,
                     appCtx,
                     report);
         }
+        return shadowDelta;
     }
 
     static long[] parseShadowPreviewKey(String filename) {
+        long[] full = parseShadowPreviewKeyWithAccount(filename);
+        return full != null ? new long[]{full[1], full[2]} : null;
+    }
+
+    static long[] parseShadowPreviewKeyWithAccount(String filename) {
         if (filename == null || filename.isEmpty()) return null;
         int dot = filename.lastIndexOf('.');
         String base = dot > 0 ? filename.substring(0, dot) : filename;
+        int account = 0;
+        if (base.length() > 3 && base.charAt(0) == 'a') {
+            int firstSep = base.indexOf('_');
+            if (firstSep > 1 && firstSep < base.length() - 1) {
+                try {
+                    int parsedAcc = Integer.parseInt(base.substring(1, firstSep));
+                    if (parsedAcc >= 0) {
+                        account = parsedAcc;
+                        base = base.substring(firstSep + 1);
+                    }
+                } catch (NumberFormatException ignored) {
+                    // Not an a<acc>_ prefix; fall through to standard parsing.
+                }
+            }
+        }
         int sep = base.lastIndexOf('_');
         if (sep <= 0 || sep >= base.length() - 1) return null;
         try {
             long dialogId = Long.parseLong(base.substring(0, sep));
             int messageId = Integer.parseInt(base.substring(sep + 1));
-            if (dialogId == 0L || messageId <= 0) return null;
-            return new long[]{dialogId, messageId};
+            if (dialogId == 0L || messageId == 0
+                    || (messageId < 0 && !ColgramHookHandler.isEncryptedDialogId(dialogId))) return null;
+            return new long[]{account, dialogId, messageId};
         } catch (Throwable ignored) {
             return null;
         }
     }
 
-    private static void compactShadowPreviews(File shadowDir,
+    private static long compactShadowPreviews(File shadowDir,
+                                              long initialBytes,
                                               long softCapBytes,
                                               long hardCapBytes,
                                               ColgramStorageOptimizer.ImageTranscoder transcoder,
                                               Context appCtx,
                                               EnforcementReport report) {
-        long current = computeDirBytes(shadowDir);
-        if (current <= softCapBytes) return;
+        long current = initialBytes >= 0L ? initialBytes : computeDirBytes(shadowDir);
+        if (current <= softCapBytes) return 0L;
+        long startBytes = current;
 
         File[] files = shadowDir.listFiles();
-        if (files == null || files.length == 0) return;
+        if (files == null || files.length == 0) return 0L;
         List<File> previews = new ArrayList<>();
         for (File f : files) {
             if (f != null && f.isFile() && !".nomedia".equals(f.getName())) {
@@ -1245,12 +1432,13 @@ public final class ColgramStorageCapEnforcer {
             }
         }
 
-        // Pass 1: Compact larger micro-previews (>22 KB) to smaller density when over softCap
+        // Pass 1: Compact larger micro-previews (>22 KB) to smaller density when over softCap (skip pinned!)
         if (transcoder != null) {
             previews.sort((a, b) -> Long.compare(b.length(), a.length()));
             int tier1Budget = 64;
             for (File f : previews) {
                 if (current <= softCapBytes || tier1Budget <= 0) break;
+                if (ColgramInfiniteStorage.isAntiDeletePinned(f)) continue;
                 long orig = f.length();
                 if (orig <= 22L * 1024L) continue;
                 File tmp = new File(f.getAbsolutePath() + ".cgtmp");
@@ -1276,7 +1464,7 @@ public final class ColgramStorageCapEnforcer {
             }
         }
 
-        // Pass 2: Hard LRU eviction of oldest micro-previews ONLY if still above hardCapBytes
+        // Pass 2: Hard LRU eviction of oldest micro-previews ONLY if still above hardCapBytes (skip pinned!)
         if (current > hardCapBytes) {
             previews.sort((a, b) -> Long.compare(a.lastModified(), b.lastModified()));
             ColgramDatabase db = null;
@@ -1287,33 +1475,34 @@ public final class ColgramStorageCapEnforcer {
             }
             for (File f : previews) {
                 if (current <= hardCapBytes) break;
-                if (!f.isFile()) continue;
+                if (!f.isFile() || ColgramInfiniteStorage.isAntiDeletePinned(f)) continue;
                 long len = f.length();
                 String fileName = f.getName();
                 if (f.delete()) {
                     current -= len;
                     report.shadowPreviewsEvictedBytes += len;
                     if (db != null) {
-                        long[] parsed = parseShadowPreviewKey(fileName);
+                        long[] parsed = parseShadowPreviewKeyWithAccount(fileName);
                         if (parsed != null) {
                             try {
-                                db.clearShadowPreviewPath(parsed[0], (int) parsed[1]);
+                                db.clearShadowPreviewPath((int) parsed[0], parsed[1], (int) parsed[2]);
                             } catch (Throwable ignored) {}
                         }
                     }
                 }
             }
         }
+        return current - startBytes;
     }
 
-    private static boolean compressTextFileWithGzip(File file, EnforcementReport report) {
-        if (file == null || !file.isFile()) return false;
-        if (file.getName().toLowerCase(Locale.ROOT).endsWith(".gz")) return false;
+    private static long compressTextFileWithGzip(File file, EnforcementReport report) {
+        if (file == null || !file.isFile()) return 0L;
+        if (file.getName().toLowerCase(Locale.ROOT).endsWith(".gz")) return 0L;
         long origLen = file.length();
-        if (origLen < TEXT_COMPRESS_MIN_BYTES || isGzipFile(file)) return false;
+        if (origLen < TEXT_COMPRESS_MIN_BYTES || isGzipFile(file)) return 0L;
 
         File targetGz = new File(file.getAbsolutePath() + ".gz");
-        if (targetGz.exists()) return false;
+        if (targetGz.exists()) return 0L;
         File tmpGz = new File(file.getAbsolutePath() + ".gz.cgtmp");
         try (FileInputStream in = new FileInputStream(file);
              GZIPOutputStream gzos = new GZIPOutputStream(new FileOutputStream(tmpGz)) {
@@ -1331,18 +1520,18 @@ public final class ColgramStorageCapEnforcer {
         } catch (Throwable ignored) {
             //noinspection ResultOfMethodCallIgnored
             tmpGz.delete();
-            return false;
+            return 0L;
         }
         long gzLen = tmpGz.isFile() ? tmpGz.length() : origLen;
         if (gzLen <= 0L || gzLen > (origLen * 85L) / 100L) {
             //noinspection ResultOfMethodCallIgnored
             tmpGz.delete();
-            return false;
+            return 0L;
         }
         if (!ColgramStorageOptimizer.atomicReplaceFile(tmpGz, targetGz)) {
             //noinspection ResultOfMethodCallIgnored
             tmpGz.delete();
-            return false;
+            return 0L;
         }
         long mtime = file.lastModified();
         if (mtime > 0L) {
@@ -1351,10 +1540,11 @@ public final class ColgramStorageCapEnforcer {
         }
         //noinspection ResultOfMethodCallIgnored
         file.delete();
+        long saved = Math.max(0L, origLen - gzLen);
         ColgramStorageIndex.recordEntry(targetGz, origLen, gzLen, "", ColgramStorageIndex.STATE_COMPRESSED);
         report.compressedFilesCount++;
-        report.phaseBCompressedSavedBytes += Math.max(0L, origLen - gzLen);
-        return true;
+        report.phaseBCompressedSavedBytes += saved;
+        return saved;
     }
 
     private static boolean isGzipFile(File file) {
@@ -1374,50 +1564,29 @@ public final class ColgramStorageCapEnforcer {
         }
     }
 
-    private static void collectPhaseBCandidates(File dir, int depth, Set<String> activePaths,
-                                                long nowMs, List<File> out) {
-        if (dir == null || !dir.isDirectory() || depth > 10) return;
-        if (isProtectedDirectory(dir, depth)) return;
-        File[] children = dir.listFiles();
-        if (children == null) return;
-        for (File child : children) {
-            if (child == null) continue;
-            if (child.isDirectory()) {
-                collectPhaseBCandidates(child, depth + 1, activePaths, nowMs, out);
-            } else {
-                if (isProtectedFile(child, activePaths, nowMs, false)) continue;
-                long age = (nowMs > 0L && child.lastModified() > 0L) ? (nowMs - child.lastModified()) : Long.MAX_VALUE;
-                if (age < PHASE_B_SETTLE_MS) continue;
-                String lower = child.getName().toLowerCase(Locale.ROOT);
-                if ((isImageName(lower) && child.length() >= IMAGE_COMPRESS_MIN_BYTES)
-                        || (isCompressibleLogFile(child) && child.length() >= TEXT_COMPRESS_MIN_BYTES)) {
-                    out.add(child);
-                }
-            }
-        }
+    private static double evictionScore(EvictCandidate c, long nowMs) {
+        long ageMs = (nowMs > 0L && c.lruTimestamp > 0L)
+                ? Math.max(1L, nowMs - c.lruTimestamp)
+                : 1L;
+        // Age-weighted LRU: months-old 9 MB files evict far before recently viewed >=10 MB clips,
+        // while same-age or 18 MB 1h-old hogs still evict ahead of tiny 80 KB 2h-old thumbnails.
+        return (double) ageMs * (double) Math.max(1L, c.size);
     }
 
-    private static long runPhaseCEviction(List<File> roots,
+    private static long runPhaseCEviction(RootScanResult scan,
                                           long bytesToFree,
                                           long currentTotalBytes,
                                           long capBytes,
                                           Set<String> activePaths,
                                           long nowMs,
-                                          long youngGraceMs,
-                                          EnforcementReport report,
-                                          long[] skippedYoungBytesOut) {
+                                          EnforcementReport report) {
         if (bytesToFree <= 0L) return 0L;
         long emergencyCeilingBytes = capBytes > 0L
                 ? (long) (capBytes * PHASE_C_EMERGENCY_CAP_MULTIPLIER)
                 : Long.MAX_VALUE;
         boolean allowEmergencyUiEviction = capBytes > 0L && currentTotalBytes > emergencyCeilingBytes;
-        List<EvictCandidate> candidates = new ArrayList<>();
-        Set<String> seenPaths = new HashSet<>();
-        for (File root : roots) {
-            collectEvictCandidates(root, 0, activePaths, nowMs, youngGraceMs,
-                    allowEmergencyUiEviction, seenPaths, candidates, skippedYoungBytesOut);
-        }
-        // Always evict non-UI cache files first (large >10 MB hogs, then LRU), preserving small
+        List<EvictCandidate> candidates = scan.evictCandidates;
+        // Always evict non-UI cache files first (age-weighted LRU), preserving small
         // avatars/custom emojis/stickers unless hard emergency ceiling (>115% cap) remains breached.
         Collections.sort(candidates, new Comparator<EvictCandidate>() {
             @Override
@@ -1425,9 +1594,8 @@ public final class ColgramStorageCapEnforcer {
                 if (a.isUiAsset != b.isUiAsset) {
                     return a.isUiAsset ? 1 : -1;
                 }
-                if (a.isHog != b.isHog) {
-                    return a.isHog ? -1 : 1;
-                }
+                int scoreCmp = Double.compare(evictionScore(b, nowMs), evictionScore(a, nowMs));
+                if (scoreCmp != 0) return scoreCmp;
                 int cmp = Long.compare(a.lruTimestamp, b.lruTimestamp);
                 if (cmp != 0) return cmp;
                 return Long.compare(b.size, a.size);
@@ -1448,57 +1616,23 @@ public final class ColgramStorageCapEnforcer {
                     break;
                 }
             }
-            if (!c.file.isFile() || ColgramStorageOptimizer.isPathActive(c.file, activePaths)) continue;
+            if (!c.file.isFile() || ColgramStorageOptimizer.isPathActive(c.file, activePaths)
+                    || ColgramInfiniteStorage.isAntiDeletePinned(c.file)) continue;
             long len = c.file.length();
             if (len <= 0L) continue;
             ColgramStorageIndex.Entry existing = ColgramStorageIndex.getEntry(c.file);
             long virtualOrigSize = existing != null ? Math.max(existing.origSize, len) : len;
+            long prevDialogId = existing != null ? existing.dialogId : 0L;
+            int prevMsgId = existing != null ? existing.msgId : 0;
+            String prevPreviewPath = existing != null ? existing.previewPath : "";
             if (c.file.delete()) {
-                ColgramStorageIndex.markDehydrated(c.file, virtualOrigSize, 0L, 0, "");
+                ColgramStorageIndex.markDehydrated(c.file, virtualOrigSize, prevDialogId, prevMsgId, prevPreviewPath);
+                scan.subtractIfCounted(c.file, len);
                 freed += len;
                 report.dehydratedStubsRecorded++;
             }
         }
         return freed;
-    }
-
-    private static void collectEvictCandidates(File dir, int depth, Set<String> activePaths,
-                                               long nowMs, long youngGraceMs,
-                                               boolean allowEmergencyUiEviction,
-                                               Set<String> seenPaths, List<EvictCandidate> out,
-                                               long[] skippedYoungBytesOut) {
-        if (dir == null || !dir.isDirectory() || depth > 10) return;
-        if (isProtectedDirectory(dir, depth)) return;
-        File[] children = dir.listFiles();
-        if (children == null) return;
-        long effectiveGrace = youngGraceMs >= 0L ? youngGraceMs : YOUNG_FILE_GRACE_MS;
-        for (File child : children) {
-            if (child == null) continue;
-            if (child.isDirectory()) {
-                collectEvictCandidates(child, depth + 1, activePaths, nowMs, effectiveGrace,
-                        allowEmergencyUiEviction, seenPaths, out, skippedYoungBytesOut);
-            } else {
-                if (isProtectedFile(child, activePaths, nowMs, false)) continue;
-                if (effectiveGrace > 0L && nowMs > 0L) {
-                    long mtime = child.lastModified();
-                    if (mtime > 0L && (nowMs - mtime) < effectiveGrace) {
-                        if (skippedYoungBytesOut != null && skippedYoungBytesOut.length > 0) {
-                            skippedYoungBytesOut[0] += Math.max(0L, child.length());
-                        }
-                        continue;
-                    }
-                }
-                if (!allowEmergencyUiEviction && isUiEssentialCacheAsset(child)) continue;
-                String norm = ColgramStorageIndex.normalizePath(child);
-                if (!seenPaths.add(norm)) continue;
-                long len = child.length();
-                if (len <= 0L) continue;
-                ColgramStorageIndex.Entry entry = ColgramStorageIndex.getEntry(norm);
-                long indexedTime = entry != null ? entry.updatedAtMs : 0L;
-                long lru = Math.max(indexedTime, child.lastModified());
-                out.add(new EvictCandidate(child, len, lru));
-            }
-        }
     }
 
     /** Protects small custom emojis/stickers (.tgs/.webp <= 128 KB) and Cache avatars/thumbs (.jpg <= 64 KB) from churn. */
@@ -1525,7 +1659,7 @@ public final class ColgramStorageCapEnforcer {
         if (".nomedia".equals(lowerName)
                 || "colgram_storage_index_v1.tsv.gz".equals(lowerName)
                 || "messages_log.jsonl".equals(lowerName)
-                || "messages_log.1.jsonl.gz".equals(lowerName)
+                || isRotatedMessagesLogName(lowerName)
                 || "colgram_config.xml".equals(lowerName)) {
             return true;
         }
@@ -1556,6 +1690,7 @@ public final class ColgramStorageCapEnforcer {
                 || normLower.contains("/colgram_wallpapers/")
                 || normLower.contains("/media_history/")
                 || normLower.contains("/colgram_preserved/")
+                || normLower.contains("/exports/")
                 || normLower.contains("/koliti_models/")
                 || normLower.contains("/colgram_ai_models/")
                 || normLower.contains("/models/")
@@ -1598,6 +1733,7 @@ public final class ColgramStorageCapEnforcer {
                 || "colgram_wallpapers".equals(lower)
                 || "media_history".equals(lower)
                 || "colgram_preserved".equals(lower)
+                || "exports".equals(lower)
                 || "koliti_models".equals(lower)
                 || "colgram_ai_models".equals(lower)
                 || "models".equals(lower)
@@ -1639,9 +1775,11 @@ public final class ColgramStorageCapEnforcer {
             if (log.isFile() && seen.add(ColgramStorageIndex.normalizePath(log))) {
                 total += log.length();
             }
-            File logGz = new File(filesDir, "messages_log.1.jsonl.gz");
-            if (logGz.isFile() && seen.add(ColgramStorageIndex.normalizePath(logGz))) {
-                total += logGz.length();
+            for (int slot = 1; slot <= MESSAGES_LOG_ROTATE_SLOTS; slot++) {
+                File logGz = new File(filesDir, "messages_log." + slot + ".jsonl.gz");
+                if (logGz.isFile() && seen.add(ColgramStorageIndex.normalizePath(logGz))) {
+                    total += logGz.length();
+                }
             }
         }
         return total;
@@ -1806,7 +1944,7 @@ public final class ColgramStorageCapEnforcer {
                     String rl = rf.getName().toLowerCase(Locale.ROOT);
                     if (rl.contains(".db") || rl.endsWith(".sqlite") || rl.endsWith(".sqlite3")
                             || rl.startsWith("messages_log") || rl.endsWith(".log")) {
-                        boolean isManagedLog = "messages_log.jsonl".equals(rl) || "messages_log.1.jsonl.gz".equals(rl);
+                        boolean isManagedLog = "messages_log.jsonl".equals(rl) || isRotatedMessagesLogName(rl);
                         classifyFileIntoBreakdown(rf, seen, bd, isManagedLog, shadowCanon, extInboxCanon, shadowStatsOut);
                     }
                 }

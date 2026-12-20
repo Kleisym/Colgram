@@ -1723,10 +1723,7 @@ public final class ColgramUiKit {
                     && getVisibility() == VISIBLE
                     && getWindowVisibility() == VISIBLE
                     && !ApplicationLoader.mainInterfacePaused
-                    && !org.colgram.core.ColgramPowerGuard.isPowerSaveMode(ctx)
-                    && !org.colgram.core.ColgramPowerGuard.isThermalThrottled(ctx)
-                    && !org.colgram.core.ColgramPowerGuard.shouldThrottle(ctx)
-                    && !org.colgram.core.ColgramOptimizer.shouldUseLowPowerUiMotion(ctx)
+                    && org.colgram.core.ColgramOptimizer.snapshotMotionState(ctx)
                     && (Build.VERSION.SDK_INT < 26 || ValueAnimator.areAnimatorsEnabled());
             if (shouldRun && shimmerAnim == null) {
                 lastShimmerFrameMs = 0L;
@@ -1736,15 +1733,11 @@ public final class ColgramUiKit {
                 shimmerAnim.setInterpolator(new LinearInterpolator());
                 shimmerAnim.addUpdateListener(a -> {
                     Context c = getContext();
-                    if (!isAttachedToWindow()
-                            || org.colgram.core.ColgramPowerGuard.isPowerSaveMode(c)
-                            || org.colgram.core.ColgramPowerGuard.isThermalThrottled(c)
-                            || org.colgram.core.ColgramPowerGuard.shouldThrottle(c)
-                            || org.colgram.core.ColgramOptimizer.shouldUseLowPowerUiMotion(c)) {
+                    if (!isAttachedToWindow() || !org.colgram.core.ColgramOptimizer.snapshotMotionState(c)) {
                         syncShimmerAnim();
                         return;
                     }
-                    long stepMs = Math.max(24L, org.colgram.core.ColgramOptimizer.getUiMotionFrameIntervalMs(c));
+                    long stepMs = Math.max(24L, org.colgram.core.ColgramOptimizer.cachedUiMotionFrameIntervalMs(c));
                     long nowMs = android.os.SystemClock.uptimeMillis();
                     if (nowMs - lastShimmerFrameMs < stepMs) {
                         return;
@@ -2667,26 +2660,31 @@ public final class ColgramUiKit {
 
         private long lastPulseFrameMs;
 
+        private int lastAnimatedState = -1;
+
         private boolean canAnimate() {
             Context ctx = getContext();
             return isAttachedToWindow()
                     && getVisibility() == VISIBLE
                     && getWindowVisibility() == VISIBLE
                     && !ApplicationLoader.mainInterfacePaused
-                    && !org.colgram.core.ColgramPowerGuard.isPowerSaveMode(ctx)
-                    && !org.colgram.core.ColgramPowerGuard.isThermalThrottled(ctx)
-                    && !org.colgram.core.ColgramPowerGuard.shouldThrottle(ctx)
-                    && !org.colgram.core.ColgramOptimizer.shouldUseLowPowerUiMotion(ctx)
+                    && org.colgram.core.ColgramOptimizer.snapshotMotionState(ctx)
                     && ColgramMenuChrome.Motion.isMotionAllowed(ctx);
         }
 
         private void syncAnim() {
-            if (canAnimate()) {
-                if (pulseAnim == null) {
+            boolean stateChanged = (lastAnimatedState != state);
+            lastAnimatedState = state;
+            if (!canAnimate()) {
+                stopAnimations();
+                return;
+            }
+            if (state == STATE_CONNECTING) {
+                if (pulseAnim == null || pulseAnim.getRepeatCount() != ValueAnimator.INFINITE) {
+                    stopAnimations();
                     lastPulseFrameMs = 0L;
-                    long dur = (state == STATE_CONNECTING) ? 1350L : (state == STATE_CONNECTED ? 2200L : 2800L);
                     pulseAnim = ValueAnimator.ofFloat(0f, 1f);
-                    pulseAnim.setDuration(dur);
+                    pulseAnim.setDuration(1350L);
                     pulseAnim.setRepeatCount(ValueAnimator.INFINITE);
                     pulseAnim.setInterpolator(new LinearInterpolator());
                     pulseAnim.addUpdateListener(a -> {
@@ -2694,7 +2692,7 @@ public final class ColgramUiKit {
                             stopAnimations();
                             return;
                         }
-                        long stepMs = Math.max(24L, org.colgram.core.ColgramOptimizer.getUiMotionFrameIntervalMs(getContext()));
+                        long stepMs = Math.max(24L, org.colgram.core.ColgramOptimizer.cachedUiMotionFrameIntervalMs(getContext()));
                         long nowMs = android.os.SystemClock.uptimeMillis();
                         if (nowMs - lastPulseFrameMs < stepMs) {
                             return;
@@ -2705,7 +2703,40 @@ public final class ColgramUiKit {
                     });
                     pulseAnim.start();
                 }
-            } else {
+            } else if (stateChanged) {
+                // Single one-shot transition pulse on steady STATE_CONNECTED / STATE_IDLE (0 idle burn).
+                stopAnimations();
+                lastPulseFrameMs = 0L;
+                pulseAnim = ValueAnimator.ofFloat(0f, 1f);
+                pulseAnim.setDuration(750L);
+                pulseAnim.setInterpolator(new LinearInterpolator());
+                pulseAnim.addUpdateListener(a -> {
+                    if (!canAnimate()) {
+                        stopAnimations();
+                        return;
+                    }
+                    long stepMs = Math.max(24L, org.colgram.core.ColgramOptimizer.cachedUiMotionFrameIntervalMs(getContext()));
+                    long nowMs = android.os.SystemClock.uptimeMillis();
+                    if (nowMs - lastPulseFrameMs < stepMs) {
+                        return;
+                    }
+                    lastPulseFrameMs = nowMs;
+                    pulsePhase = (float) a.getAnimatedValue();
+                    invalidate();
+                });
+                pulseAnim.addListener(new android.animation.AnimatorListenerAdapter() {
+                    @Override
+                    public void onAnimationEnd(android.animation.Animator animation) {
+                        if (pulseAnim == animation) {
+                            pulseAnim.removeAllUpdateListeners();
+                            pulseAnim = null;
+                        }
+                        pulsePhase = 0f;
+                        invalidate();
+                    }
+                });
+                pulseAnim.start();
+            } else if (pulseAnim != null && pulseAnim.getRepeatCount() == ValueAnimator.INFINITE) {
                 stopAnimations();
             }
         }
@@ -2842,8 +2873,8 @@ public final class ColgramUiKit {
      * no infinite idle animators; auto-refresh runs ONLY while attached & visible).
      */
     public static final class LiveTelemetryCardView extends FrameLayout {
-        private static final long REFRESH_INTERVAL_MS = 2500L;
-        private static final long REFRESH_INTERVAL_THROTTLED_MS = 6000L;
+        private static final long REFRESH_INTERVAL_MS = 5000L;
+        private static final long REFRESH_INTERVAL_THROTTLED_MS = 10000L;
 
         private final LinearLayout card;
         private final BypassShieldPulseView shieldPulseView;
@@ -2855,11 +2886,18 @@ public final class ColgramUiKit {
         private final TextView lineStealth;
         private final TextView lineBridge;
         private final Handler refreshHandler = new Handler(Looper.getMainLooper());
+        private boolean externalDriven;
+        private int lastPillColor = 0;
+        private int lastPillBgAlpha = -1;
+        private String lastPillText;
+        private String lastRttText;
+        private String lastSniText;
+        private String lastSessionsText;
+        private String lastStealthText;
+        private String lastBridgeText;
         private long getRefreshIntervalMs() {
             Context c = getContext();
-            if (c != null && (org.colgram.core.ColgramPowerGuard.shouldThrottle(c)
-                    || org.colgram.core.ColgramPowerGuard.isThermalThrottled(c)
-                    || org.colgram.core.ColgramOptimizer.shouldUseLowPowerUiMotion(c))) {
+            if (c != null && !org.colgram.core.ColgramOptimizer.snapshotMotionState(c)) {
                 return REFRESH_INTERVAL_THROTTLED_MS;
             }
             return REFRESH_INTERVAL_MS;
@@ -2867,6 +2905,9 @@ public final class ColgramUiKit {
         private final Runnable refreshTick = new Runnable() {
             @Override
             public void run() {
+                if (!isVisibleOnScreen()) {
+                    return;
+                }
                 refreshTelemetry();
                 if (isVisibleOnScreen()) {
                     refreshHandler.postDelayed(this, getRefreshIntervalMs());
@@ -3035,21 +3076,46 @@ public final class ColgramUiKit {
                     ? pal.semanticEmerald
                     : (bound ? pal.semanticAmber : pal.semanticCrimson);
             shieldPulseView.setState(shieldState, pillColor);
-            modePill.setText(!TextUtils.isEmpty(unifiedStatus)
+            String pillText = !TextUtils.isEmpty(unifiedStatus)
                     ? unifiedStatus
-                    : (TextUtils.isEmpty(modeLabel) ? (bound ? "АКТИВЕН" : "ПОДКЛЮЧЕНИЕ") : modeLabel));
-            modePill.setTextColor(pillColor);
-            modePill.setBackground(makeRoundedBg(withAlpha(pillColor, pal.dark ? 0x26 : 0x16),
-                    PILL_RADIUS_DP, 0, 0f));
+                    : (TextUtils.isEmpty(modeLabel) ? (bound ? "АКТИВЕН" : "ПОДКЛЮЧЕНИЕ") : modeLabel);
+            if (!TextUtils.equals(pillText, lastPillText)) {
+                lastPillText = pillText;
+                modePill.setText(pillText);
+            }
+            int pillBgAlpha = pal.dark ? 0x26 : 0x16;
+            if (pillColor != lastPillColor || pillBgAlpha != lastPillBgAlpha) {
+                lastPillColor = pillColor;
+                lastPillBgAlpha = pillBgAlpha;
+                modePill.setTextColor(pillColor);
+                modePill.setBackground(makeRoundedBg(withAlpha(pillColor, pillBgAlpha),
+                        PILL_RADIUS_DP, 0, 0f));
+            }
 
-            chipRtt.setText(rttMs >= 0 ? ("RTT " + rttMs + (isRu() ? "мс" : "ms")) : "RTT —");
-            chipSni.setText("SNI " + sniCount);
-            chipSessions.setText((isRu() ? "Конн " : "Conn ") + activeSessions + (prewarmed > 0 ? ("+" + prewarmed) : ""));
+            String rttText = rttMs >= 0 ? ("RTT " + rttMs + (isRu() ? "мс" : "ms")) : "RTT —";
+            if (!TextUtils.equals(rttText, lastRttText)) {
+                lastRttText = rttText;
+                chipRtt.setText(rttText);
+            }
+            String sniText = "SNI " + sniCount;
+            if (!TextUtils.equals(sniText, lastSniText)) {
+                lastSniText = sniText;
+                chipSni.setText(sniText);
+            }
+            String sessionsText = (isRu() ? "Конн " : "Conn ") + activeSessions + (prewarmed > 0 ? ("+" + prewarmed) : "");
+            if (!TextUtils.equals(sessionsText, lastSessionsText)) {
+                lastSessionsText = sessionsText;
+                chipSessions.setText(sessionsText);
+            }
 
             String flags = (ColgramConfig.isDohEnabled() ? "DoH" : "DNS")
                     + " · " + (warpActive ? "WARP" : (sysWideActive ? (isRu() ? "Все приложения" : "All apps") : "Telegram"))
                     + (ColgramConfig.isAntiDeleteEnabled() ? " · AntiDel" : "");
-            lineStealth.setText(stealthSummary + " · " + flags);
+            String stealthText = stealthSummary + " · " + flags;
+            if (!TextUtils.equals(stealthText, lastStealthText)) {
+                lastStealthText = stealthText;
+                lineStealth.setText(stealthText);
+            }
 
             String plainRoute;
             if (warpActive) {
@@ -3069,7 +3135,18 @@ public final class ColgramUiKit {
             } else {
                 plainRoute = isRu() ? "Подключение к Telegram…" : "Connecting to Telegram…";
             }
-            lineBridge.setText(plainRoute + (bound && port > 0 ? (" · 127.0.0.1:" + port) : ""));
+            String bridgeText = plainRoute + (bound && port > 0 ? (" · 127.0.0.1:" + port) : "");
+            if (!TextUtils.equals(bridgeText, lastBridgeText)) {
+                lastBridgeText = bridgeText;
+                lineBridge.setText(bridgeText);
+            }
+        }
+
+        /** When true, the host screen owns the refresh cadence and invokes {@link #refreshTelemetry()} directly. */
+        public void setExternalDriven(boolean external) {
+            if (externalDriven == external) return;
+            externalDriven = external;
+            syncPolling();
         }
 
         private boolean isVisibleOnScreen() {
@@ -3077,11 +3154,17 @@ public final class ColgramUiKit {
                     && getWindowVisibility() == VISIBLE
                     && getVisibility() == VISIBLE
                     && !ApplicationLoader.mainInterfacePaused
-                    && !org.colgram.core.ColgramPowerGuard.isPowerSaveMode(getContext());
+                    && org.colgram.core.ColgramOptimizer.snapshotMotionState(getContext());
         }
 
         private void syncPolling() {
             refreshHandler.removeCallbacks(refreshTick);
+            if (externalDriven) {
+                if (isVisibleOnScreen()) {
+                    refreshTelemetry();
+                }
+                return;
+            }
             if (isVisibleOnScreen()) {
                 refreshTelemetry();
                 refreshHandler.postDelayed(refreshTick, getRefreshIntervalMs());

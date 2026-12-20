@@ -111,6 +111,7 @@ public final class ColgramPostButtonsSheet {
     private final boolean ru;
     private final int mode;
     private final int currentAccount;
+    private final long ownerUserId;
     private final long dialogId;
     private final MessageObject editTargetMessage;
     private final ColgramPostButtonsBridge.DeliveryMode deliveryMode;
@@ -221,6 +222,11 @@ public final class ColgramPostButtonsSheet {
         this.currentAccount = chatActivity != null
                 ? chatActivity.getCurrentAccount()
                 : (hostFragment != null ? hostFragment.getCurrentAccount() : org.telegram.messenger.UserConfig.selectedAccount);
+        long resolvedOwner = 0L;
+        try {
+            resolvedOwner = org.telegram.messenger.UserConfig.getInstance(this.currentAccount).getClientUserId();
+        } catch (Throwable ignored) {}
+        this.ownerUserId = resolvedOwner;
         this.dialogId = chatActivity != null ? chatActivity.getDialogId() : 0L;
         this.editTargetMessage = editTargetMessage;
         this.deliveryMode = chatActivity != null
@@ -255,7 +261,7 @@ public final class ColgramPostButtonsSheet {
         }
         if (this.grid.isEmpty()) {
             this.grid = ColgramPostButtonsModel.Grid.of(
-                    ColgramPostButtonsModel.RowSpec.of(ColgramPostButtonsModel.defaultNewButton(1, 1)));
+                    ColgramPostButtonsModel.RowSpec.of(ColgramPostButtonsModel.defaultNewButton(1, 1, this.ru)));
         }
         if (!TextUtils.isEmpty(initialMediaPath)) {
             File f = new File(initialMediaPath);
@@ -279,8 +285,9 @@ public final class ColgramPostButtonsSheet {
         }
         Context appCtx = ApplicationLoader.applicationContext;
         if (!ColgramPostButtonsBridge.isBotAccount(currentAccount) && appCtx != null) {
-            this.botScopePerChannel = dialogId != 0L && ColgramPostButtonsStore.hasChannelOverride(appCtx, dialogId);
-            ColgramPostButtonsStore.BotRecord eff = ColgramPostButtonsStore.resolveEffectiveBot(appCtx, dialogId);
+            boolean allowLegacy = (currentAccount == 0);
+            this.botScopePerChannel = dialogId != 0L && ColgramPostButtonsStore.hasChannelOverride(appCtx, ownerUserId, dialogId, allowLegacy);
+            ColgramPostButtonsStore.BotRecord eff = ColgramPostButtonsStore.resolveEffectiveBot(appCtx, ownerUserId, dialogId, allowLegacy);
             this.botPanelExpanded = (mode == MODE_GLOBAL_SETUP) || (eff == null || !eff.hasValidToken());
         }
     }
@@ -614,7 +621,7 @@ public final class ColgramPostButtonsSheet {
             if (cur == ColgramPostButtonsSheet.this) {
                 activeSheetRef = null;
             }
-            if (!ColgramPostButtonsBridge.isFileReferencedByAnyDraft(stagedMediaFile)) {
+            if (!busy.get() && !ColgramPostButtonsBridge.isFileReferencedByAnyDraft(stagedMediaFile)) {
                 deleteStagedFileQuietly(stagedMediaFile);
             }
             stagedMediaFile = null;
@@ -1338,6 +1345,7 @@ public final class ColgramPostButtonsSheet {
                 activity, ru ? "Убрать" : "Clear",
                 pal.chipSurface, pal.semanticCrimson, 0);
         mediaClearBtn.setOnClickListener(v -> {
+            if (busy.get()) return;
             if (!ColgramPostButtonsBridge.isFileReferencedByAnyDraft(stagedMediaFile)) {
                 deleteStagedFileQuietly(stagedMediaFile);
             }
@@ -1432,9 +1440,13 @@ public final class ColgramPostButtonsSheet {
             return;
         }
         Context ctx = ApplicationLoader.applicationContext;
-        ColgramPostButtonsStore.BotRecord eff = ctx != null ? ColgramPostButtonsStore.resolveEffectiveBot(ctx, dialogId) : null;
+        boolean allowLegacy = (currentAccount == 0);
+        ColgramPostButtonsStore.BotRecord eff = ctx != null
+                ? ColgramPostButtonsStore.resolveEffectiveBot(ctx, ownerUserId, dialogId, allowLegacy) : null;
         ColgramPostButtonsStore.BotRecord scoped = ctx != null
-                ? (botScopePerChannel ? ColgramPostButtonsStore.getChannelBot(ctx, dialogId) : ColgramPostButtonsStore.getGlobalBot(ctx))
+                ? (botScopePerChannel
+                        ? ColgramPostButtonsStore.getChannelBot(ctx, ownerUserId, dialogId, allowLegacy)
+                        : ColgramPostButtonsStore.getGlobalBot(ctx, ownerUserId, allowLegacy))
                 : null;
 
         if (botStatusPill != null) {
@@ -1950,6 +1962,7 @@ public final class ColgramPostButtonsSheet {
                 : null;
         ColgramPostButtonsBridge.verifyAndSavePosterBot(
                 ApplicationLoader.applicationContext,
+                currentAccount,
                 rawToken,
                 dialogId,
                 botScopePerChannel,
@@ -1976,9 +1989,15 @@ public final class ColgramPostButtonsSheet {
         Context ctx = ApplicationLoader.applicationContext;
         if (ctx == null) return;
         if (botScopePerChannel && dialogId != 0L) {
-            ColgramPostButtonsStore.clearChannelBot(ctx, dialogId);
+            ColgramPostButtonsStore.clearChannelBot(ctx, ownerUserId, dialogId);
+            if (currentAccount == 0 && ownerUserId > 0L) {
+                ColgramPostButtonsStore.clearChannelBot(ctx, 0L, dialogId);
+            }
         } else {
-            ColgramPostButtonsStore.clearGlobalBot(ctx);
+            ColgramPostButtonsStore.clearGlobalBot(ctx, ownerUserId);
+            if (currentAccount == 0 && ownerUserId > 0L) {
+                ColgramPostButtonsStore.clearGlobalBot(ctx, 0L);
+            }
         }
         refreshBotSection();
         showSheetFeedback(
@@ -2105,19 +2124,31 @@ public final class ColgramPostButtonsSheet {
         Paint.FontMetricsInt richFm = (postTextInput != null && postTextInput.getPaint() != null)
                 ? postTextInput.getPaint().getFontMetricsInt() : null;
         final SpannableStringBuilder richText = cloneRichTextForTarget(rawRich, richFm, false);
+        final File uploadMedia = stagedMediaFile;
+        if (uploadMedia != null) {
+            ColgramPostButtonsBridge.markMediaUploadInFlight(uploadMedia);
+        }
         setBusyUi(true, primaryCta, ru ? "Публикация…" : "Publishing…");
         ColgramPostButtonsBridge.publishPost(
                 chatActivity,
                 richText,
-                stagedMediaFile,
+                uploadMedia,
                 stagedMediaName,
                 stagedMediaMime,
                 grid,
                 options,
                 (success, notModified, needBotToken, message) -> {
                     busy.set(false);
+                    if (uploadMedia != null) {
+                        ColgramPostButtonsBridge.unmarkMediaUploadInFlight(uploadMedia);
+                    }
                     setBusyUi(false, primaryCta, ru ? "Опубликовать пост" : "Publish Post");
-                    if (dismissed.get()) return;
+                    if (dismissed.get()) {
+                        if (uploadMedia != null && (success || !ColgramPostButtonsBridge.isFileReferencedByAnyDraft(uploadMedia))) {
+                            deleteStagedFileQuietly(uploadMedia);
+                        }
+                        return;
+                    }
                     if (success) {
                         ColgramPostButtonsBridge.clearDraft(currentAccount, dialogId);
                         stagedMediaFile = null;
@@ -2261,7 +2292,7 @@ public final class ColgramPostButtonsSheet {
                     sheet.dismiss();
                 }
             } catch (Throwable ignored) {}
-            if (!ColgramPostButtonsBridge.isFileReferencedByAnyDraft(stagedMediaFile)) {
+            if (!busy.get() && !ColgramPostButtonsBridge.isFileReferencedByAnyDraft(stagedMediaFile)) {
                 deleteStagedFileQuietly(stagedMediaFile);
             }
             stagedMediaFile = null;
@@ -2477,21 +2508,42 @@ public final class ColgramPostButtonsSheet {
 
     private static void removeQuoteSpans(Editable ed, QuoteSpan.QuoteStyleSpan[] spans) {
         if (ed == null || spans == null) return;
+        java.util.List<int[]> removedRanges = new java.util.ArrayList<>(spans.length);
         for (QuoteSpan.QuoteStyleSpan qs : spans) {
             if (qs == null) continue;
+            int ss = ed.getSpanStart(qs);
+            int se = ed.getSpanEnd(qs);
+            if (ss >= 0 && se >= ss) {
+                removedRanges.add(new int[]{ss, se});
+            }
             ed.removeSpan(qs);
             if (qs.span != null) {
+                int bs = ed.getSpanStart(qs.span);
+                int be = ed.getSpanEnd(qs.span);
+                if (bs >= 0 && be >= bs) {
+                    removedRanges.add(new int[]{bs, be});
+                }
                 ed.removeSpan(qs.span);
                 if (qs.span.collapsedSpan != null) {
                     ed.removeSpan(qs.span.collapsedSpan);
                 }
             }
         }
+        if (removedRanges.isEmpty()) return;
         QuoteSpan.QuoteButtonNewLineSpan[] hacks = ed.getSpans(0, ed.length(), QuoteSpan.QuoteButtonNewLineSpan.class);
         if (hacks != null) {
             for (int i = hacks.length - 1; i >= 0; i--) {
                 int hs = ed.getSpanStart(hacks[i]);
                 int he = ed.getSpanEnd(hacks[i]);
+                boolean intersects = false;
+                for (int r = 0; r < removedRanges.size(); r++) {
+                    int[] range = removedRanges.get(r);
+                    if (he > range[0] && hs <= range[1]) {
+                        intersects = true;
+                        break;
+                    }
+                }
+                if (!intersects) continue;
                 ed.removeSpan(hacks[i]);
                 if (hs >= 0 && he > hs && he <= ed.length()) {
                     ed.delete(hs, he);

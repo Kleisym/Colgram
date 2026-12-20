@@ -128,6 +128,7 @@ public final class ColgramAiOrbView extends View {
             if (customPath != null && !customPath.isEmpty()) {
                 final int gen = avatarLoadGen;
                 final Context appCtx = getContext() != null ? getContext().getApplicationContext() : ApplicationLoader.applicationContext;
+                final java.lang.ref.WeakReference<ColgramAiOrbView> selfRef = new java.lang.ref.WeakReference<>(this);
                 Utilities.globalQueue.postRunnable(() -> {
                     Bitmap loaded = null;
                     try {
@@ -135,8 +136,9 @@ public final class ColgramAiOrbView extends View {
                     } catch (Throwable ignored) {}
                     final Bitmap finalLoaded = loaded;
                     AndroidUtilities.runOnUIThread(() -> {
-                        if (gen != avatarLoadGen) return;
-                        applyLoadedAvatarBitmap(finalLoaded);
+                        ColgramAiOrbView target = selfRef.get();
+                        if (target == null || gen != target.avatarLoadGen) return;
+                        target.applyLoadedAvatarBitmap(finalLoaded);
                     });
                 });
                 return;
@@ -246,8 +248,14 @@ public final class ColgramAiOrbView extends View {
             orbAnimator.setRepeatCount(ValueAnimator.INFINITE);
             orbAnimator.setInterpolator(new LinearInterpolator());
             orbAnimator.addUpdateListener(a -> {
+                Context c = getContext();
+                if (!org.colgram.core.ColgramOptimizer.snapshotMotionState(c)) {
+                    syncAnimatorState();
+                    return;
+                }
+                long stepMs = Math.max(24L, org.colgram.core.ColgramOptimizer.cachedUiMotionFrameIntervalMs(c));
                 long nowMs = android.os.SystemClock.uptimeMillis();
-                if (nowMs - lastFrameInvalidateMs < 24L) {
+                if (nowMs - lastFrameInvalidateMs < stepMs) {
                     return;
                 }
                 lastFrameInvalidateMs = nowMs;

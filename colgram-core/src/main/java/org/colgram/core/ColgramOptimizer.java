@@ -24,11 +24,15 @@ public final class ColgramOptimizer {
 
     private static final String PREFS_NAME = "colgram_optimizer";
     private static final String KEY_ECO_MODE = "eco_mode";
+    private static final long MOTION_SNAPSHOT_CACHE_MS = 5_000L;
 
     private static final AtomicBoolean started = new AtomicBoolean();
     private static volatile long startupAt = elapsedMs();
     private static volatile SharedPreferences prefs;
     private static volatile int ecoMode = ECO_SMART;
+    private static volatile long cachedMotionSnapshotAtMs = 0L;
+    private static volatile boolean cachedMotionRichAllowed = true;
+    private static volatile long cachedMotionFrameIntervalMs = 16L;
     private static final ScheduledExecutorService housekeeping = Executors.newSingleThreadScheduledExecutor(task -> {
         Thread thread = new Thread(task, "colgram-housekeeping");
         thread.setDaemon(true);
@@ -88,6 +92,7 @@ public final class ColgramOptimizer {
         if (context != null) init(context);
         int clamped = clampEcoMode(mode);
         ecoMode = clamped;
+        invalidateMotionSnapshot();
         SharedPreferences sp = prefs;
         if (sp != null) {
             sp.edit().putInt(KEY_ECO_MODE, clamped).apply();
@@ -128,6 +133,47 @@ public final class ColgramOptimizer {
                 ColgramPowerGuard.isPowerSaveMode(ctx),
                 ColgramPowerGuard.isThermalThrottled(ctx),
                 ColgramPowerGuard.isWarmOrHotThermal(ctx));
+    }
+
+    static boolean evaluateRichMotionAllowed(int mode, boolean powerSaveMode,
+                                             boolean thermalThrottled, boolean warmOrHotThermal,
+                                             boolean deviceIdle) {
+        return !deviceIdle && !shouldUseLowPowerUiMotion(mode, powerSaveMode, thermalThrottled, warmOrHotThermal);
+    }
+
+    /** Clears the 5s motion snapshot cache immediately after eco/power/Doze transitions. */
+    public static void invalidateMotionSnapshot() {
+        cachedMotionSnapshotAtMs = 0L;
+    }
+
+    /**
+     * Zero-Binder-IPC per-frame motion gate cached with a 5s volatile TTL.
+     * Returns {@code true} when rich UI animations are allowed, {@code false} when power-save,
+     * warm/hot thermal, Doze/device-idle, or ECO_ULTRA is active.
+     */
+    public static boolean snapshotMotionState(Context ctx) {
+        long now = elapsedMs();
+        long prev = cachedMotionSnapshotAtMs;
+        if (prev > 0L && now >= prev && (now - prev) < MOTION_SNAPSHOT_CACHE_MS) {
+            return cachedMotionRichAllowed;
+        }
+        int mode = getEcoMode(ctx);
+        boolean richAllowed = evaluateRichMotionAllowed(
+                mode,
+                ctx != null && ColgramPowerGuard.isPowerSaveMode(ctx),
+                ctx != null && ColgramPowerGuard.isThermalThrottled(ctx),
+                ctx != null && ColgramPowerGuard.isWarmOrHotThermal(ctx),
+                ctx != null && ColgramPowerGuard.isDeviceIdle(ctx));
+        cachedMotionRichAllowed = richAllowed;
+        cachedMotionFrameIntervalMs = richAllowed ? 16L : 33L;
+        cachedMotionSnapshotAtMs = now > 0L ? now : 1L;
+        return richAllowed;
+    }
+
+    /** Cached UI motion frame interval (16ms rich / 33ms low-power) sharing the 5s motion snapshot TTL. */
+    public static long cachedUiMotionFrameIntervalMs(Context ctx) {
+        snapshotMotionState(ctx);
+        return cachedMotionFrameIntervalMs;
     }
 
     /** Target UI motion frame interval in milliseconds: 33ms (~30fps) under low-power/warm state, 16ms normal. */
@@ -201,6 +247,9 @@ public final class ColgramOptimizer {
     public static void resetForTest() {
         prefs = null;
         ecoMode = ECO_SMART;
+        cachedMotionSnapshotAtMs = 0L;
+        cachedMotionRichAllowed = true;
+        cachedMotionFrameIntervalMs = 16L;
         started.set(false);
     }
 }

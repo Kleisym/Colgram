@@ -84,7 +84,7 @@ class Cg44BypassSpeedColdContractsTest(unittest.TestCase):
             self.assertIn(sym, dpi, f"Missing CG44 ColgramDpiBypass symbol: {sym}")
 
         sched_fn = _extract_method(dpi, "static void scheduleSilentWriteWatchdogIfNeeded()")
-        self.assertIn("hasPendingSilentWriteSession()", sched_fn)
+        self.assertIn("computeNextSilentWriteCheckDelayMs(", sched_fn)
         self.assertIn("maybeStopSilentWriteWatchdogIfIdle()", sched_fn)
 
         stop_fn = _extract_method(dpi, "private static void maybeStopSilentWriteWatchdogIfIdle()")
@@ -119,7 +119,7 @@ class Cg44BypassSpeedColdContractsTest(unittest.TestCase):
             "BRIDGE_TIMER_TICK_MS = 25L;",
             "BRIDGE_TIMER_IDLE_SWEEP_MS = 1_000L;",
             "H2_PING_INTERVAL_MS = 15_000L;",
-            "H2_IDLE_PING_INTERVAL_MS = 28_000L;",
+            "H2_IDLE_PING_INTERVAL_MS = 45_000L;",
             "static long computeH2PingIntervalMs(",
             "static boolean isInteractiveDestination(byte[] dstIpv4, int dstPort, boolean mainDcHint)",
         ):

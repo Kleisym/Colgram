@@ -26,10 +26,11 @@ import java.util.zip.Inflater;
  */
 public class ColgramDatabase extends SQLiteOpenHelper {
     private static final String DATABASE_NAME = "colgram_vault.db";
-    private static final int DATABASE_VERSION = 9;
+    private static final int DATABASE_VERSION = 10;
 
     public static final int MAX_COLLAPSED_SPAM_ROWS = 2000;
     public static final int MAX_SHADOW_MESSAGES_ROWS = 15000;
+    public static final long[] DB_RETRY_BACKOFF_MS = new long[]{15L, 40L, 100L, 250L};
 
     // Shared account isolation column across all 7 vault tables (CG28)
     public static final String COL_ACCOUNT = "account";
@@ -106,6 +107,37 @@ public class ColgramDatabase extends SQLiteOpenHelper {
     public static final String COL_SHADOW_DEHYDRATED = "dehydrated";
     public static final String COL_SHADOW_CAPTURED_AT = "captured_at";
 
+    // Table: Peer Profile History (avatar / name / username / bio changes)
+    public static final String TABLE_PROFILE_HISTORY = "profile_history";
+    public static final String COL_PROF_ID = "id";
+    public static final String COL_PROF_PEER_ID = "peer_id";
+    public static final String COL_PROF_NAME = "name";
+    public static final String COL_PROF_USERNAME = "username";
+    public static final String COL_PROF_ABOUT = "about";
+    public static final String COL_PROF_PHOTO_ID = "photo_id";
+    public static final String COL_PROF_CAPTURED_AT = "captured_at";
+
+    public static final class ProfileHistoryEntry {
+        public final int account;
+        public final long peerId;
+        public final String name;
+        public final String username;
+        public final String about;
+        public final long photoId;
+        public final long capturedAtMs;
+
+        public ProfileHistoryEntry(int account, long peerId, String name, String username,
+                                   String about, long photoId, long capturedAtMs) {
+            this.account = normAccount(account);
+            this.peerId = peerId;
+            this.name = name == null ? "" : name;
+            this.username = username == null ? "" : username;
+            this.about = about == null ? "" : about;
+            this.photoId = photoId;
+            this.capturedAtMs = capturedAtMs;
+        }
+    }
+
     public static final class ShadowMessageRecord {
         public final int account;
         public final long dialogId;
@@ -147,8 +179,29 @@ public class ColgramDatabase extends SQLiteOpenHelper {
 
     private final ConcurrentHashMap<String, Set<Integer>> deletedMessagesByDialog = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, ConcurrentHashMap<Integer, String>> collapsedSpamByDialog = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<String, String> shadowPreviewCache = new ConcurrentHashMap<>();
     private static final int MAX_SHADOW_PREVIEW_CACHE_RAM = 4096;
+    private final java.util.Map<String, String> shadowPreviewCache =
+            Collections.synchronizedMap(new java.util.LinkedHashMap<String, String>(256, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(java.util.Map.Entry<String, String> eldest) {
+                    return size() > MAX_SHADOW_PREVIEW_CACHE_RAM;
+                }
+            });
+    private final java.util.Map<String, Boolean> shadowPreviewKnownMissing =
+            Collections.synchronizedMap(new java.util.LinkedHashMap<String, Boolean>(128, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(java.util.Map.Entry<String, Boolean> eldest) {
+                    return size() > MAX_SHADOW_PREVIEW_CACHE_RAM;
+                }
+            });
+    private static final int MAX_PROFILE_SNAPSHOT_CACHE_RAM = 2048;
+    private final java.util.Map<String, ProfileHistoryEntry> latestProfileCache =
+            Collections.synchronizedMap(new java.util.LinkedHashMap<String, ProfileHistoryEntry>(128, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(java.util.Map.Entry<String, ProfileHistoryEntry> eldest) {
+                    return size() > MAX_PROFILE_SNAPSHOT_CACHE_RAM;
+                }
+            });
     private static final int MAX_COLLAPSED_SPAM_DIALOGS_RAM = 256;
     private static final int MAX_COLLAPSED_SPAM_PER_DIALOG_RAM = 128;
     private static final int MAX_PENDING_PURGES_LOAD = 4096;
@@ -331,10 +384,16 @@ public class ColgramDatabase extends SQLiteOpenHelper {
         }
     }
 
+    /** Validates messageId for dialogId: positive IDs always valid; negative IDs valid for Secret Chats. */
+    public static boolean isValidMessageIdForDialog(long dialogId, int messageId) {
+        if (dialogId == 0L || messageId == 0) return false;
+        return messageId > 0 || ColgramHookHandler.isEncryptedDialogId(dialogId);
+    }
+
     /**
-     * Non-destructively peeks poisoned non-positive message_id tombstones (mid <= 0)
-     * so every Telegram account database (accounts 0..4) can scrub its own messages_v2 /
-     * messages_topics before purgePoisonedNonPositiveEntries() clears TABLE_DELETED.
+     * Non-destructively peeks poisoned non-positive message_id tombstones (mid == 0, or mid < 0
+     * for non-encrypted dialogs) so every Telegram account database (accounts 0..4) can scrub its
+     * own messages_v2 / messages_topics without touching legitimate Secret Chat negative IDs.
      */
     public java.util.List<long[]> peekPoisonedNonPositiveEntries() {
         java.util.List<long[]> poisoned = new java.util.ArrayList<>();
@@ -346,7 +405,11 @@ public class ColgramDatabase extends SQLiteOpenHelper {
                         COL_DEL_MSG_ID + " <= 0",
                         null, null, null, null)) {
                     while (c != null && c.moveToNext()) {
-                        poisoned.add(new long[]{c.getLong(0), c.getInt(1)});
+                        long did = c.getLong(0);
+                        int mid = c.getInt(1);
+                        if (!isValidMessageIdForDialog(did, mid)) {
+                            poisoned.add(new long[]{did, mid});
+                        }
                     }
                 }
             } catch (Throwable ignored) {
@@ -355,19 +418,22 @@ public class ColgramDatabase extends SQLiteOpenHelper {
         return poisoned;
     }
 
-    /** Deletes poisoned non-positive tombstones (mid <= 0) from TABLE_DELETED once all accounts are cleaned. */
+    /** Deletes poisoned non-positive tombstones from TABLE_DELETED while preserving Secret Chat negative IDs. */
     public void purgePoisonedNonPositiveEntries() {
         synchronized (cacheLoadLock) {
             try {
                 SQLiteDatabase db = getWritableDatabase();
-                db.delete(TABLE_DELETED, COL_DEL_MSG_ID + " <= 0", null);
+                // Encrypted dialog IDs have bit 62 set and bit 63 clear (>= 0x4000000000000000L).
+                db.delete(TABLE_DELETED,
+                        COL_DEL_MSG_ID + " = 0 OR (" + COL_DEL_MSG_ID + " < 0 AND " + COL_DEL_DIALOG_ID + " < ?)",
+                        new String[]{String.valueOf(0x4000000000000000L)});
             } catch (Throwable ignored) {
             }
         }
     }
 
     /**
-     * Drains and removes poisoned non-positive message_id tombstones (mid <= 0).
+     * Drains and removes poisoned non-positive message_id tombstones (excluding Secret Chat negative IDs).
      */
     public java.util.List<long[]> drainPoisonedNonPositiveEntries() {
         java.util.List<long[]> poisoned = peekPoisonedNonPositiveEntries();
@@ -394,11 +460,11 @@ public class ColgramDatabase extends SQLiteOpenHelper {
                             int acc = normAccount(msgCur.getInt(0));
                             long did = msgCur.getLong(1);
                             int mid = msgCur.getInt(2);
-                            if (mid <= 0) {
+                            if (!isValidMessageIdForDialog(did, mid)) {
                                 continue;
                             }
-                            if (did == 0L || (!pendingPurgesDuringLoad.isEmpty()
-                                    && pendingPurgesDuringLoad.contains(accountMsgKey(acc, did, mid)))) {
+                            if (!pendingPurgesDuringLoad.isEmpty()
+                                    && pendingPurgesDuringLoad.contains(accountMsgKey(acc, did, mid))) {
                                 continue;
                             }
                             tmpMsgs.computeIfAbsent(accountDialogKey(acc, did), k -> ConcurrentHashMap.newKeySet()).add(mid);
@@ -412,7 +478,7 @@ public class ColgramDatabase extends SQLiteOpenHelper {
                     Set<Integer> liveSet = deletedMessagesByDialog
                             .computeIfAbsent(accDidKey, k -> ConcurrentHashMap.newKeySet());
                     for (Integer midVal : entry.getValue()) {
-                        if (midVal != null && midVal > 0
+                        if (midVal != null && midVal != 0
                                 && (pendingPurgesDuringLoad.isEmpty()
                                         || !pendingPurgesDuringLoad.contains(accDidKey + ":" + midVal))) {
                             liveSet.add(midVal);
@@ -581,6 +647,22 @@ public class ColgramDatabase extends SQLiteOpenHelper {
                 + ");");
 
         createV7Tables(db);
+        createV10Tables(db);
+    }
+
+    private static void createV10Tables(SQLiteDatabase db) {
+        db.execSQL("CREATE TABLE IF NOT EXISTS " + TABLE_PROFILE_HISTORY + " ("
+                + COL_PROF_ID + " INTEGER PRIMARY KEY AUTOINCREMENT, "
+                + COL_ACCOUNT + " INTEGER NOT NULL DEFAULT 0, "
+                + COL_PROF_PEER_ID + " INTEGER NOT NULL, "
+                + COL_PROF_NAME + " TEXT, "
+                + COL_PROF_USERNAME + " TEXT, "
+                + COL_PROF_ABOUT + " TEXT, "
+                + COL_PROF_PHOTO_ID + " INTEGER NOT NULL DEFAULT 0, "
+                + COL_PROF_CAPTURED_AT + " INTEGER NOT NULL"
+                + ");");
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_profile_history_lookup ON " + TABLE_PROFILE_HISTORY
+                + " (" + COL_ACCOUNT + ", " + COL_PROF_PEER_ID + ", " + COL_PROF_ID + ");");
     }
 
     private static void createV7Tables(SQLiteDatabase db) {
@@ -676,6 +758,10 @@ public class ColgramDatabase extends SQLiteOpenHelper {
         // v8 -> v9: strict per-account isolation across all 7 vault tables (CG28)
         if (oldVersion < 9) {
             migrateToV9AccountScoped(db);
+        }
+        // v9 -> v10: peer profile change history table (name/username/about/avatar)
+        if (oldVersion < 10) {
+            createV10Tables(db);
         }
     }
 
@@ -850,16 +936,15 @@ public class ColgramDatabase extends SQLiteOpenHelper {
         if (userId == 0) return;
         int acc = normAccount(account);
         synchronized (blockedCacheLock) {
-            try {
+            runWithDbRetry("db_block_notify", () -> {
                 SQLiteDatabase db = getWritableDatabase();
                 ContentValues values = new ContentValues();
                 values.put(COL_ACCOUNT, acc);
                 values.put(COL_BLOCK_USER_ID, userId);
                 values.put(COL_BLOCK_ADDED_AT, System.currentTimeMillis());
                 db.insertWithOnConflict(TABLE_BLOCKED_USERS, null, values, SQLiteDatabase.CONFLICT_REPLACE);
-            } catch (Throwable t) {
-                ColgramCrashGuard.recordNonFatal("db_block_notify", t);
-            }
+                return Boolean.TRUE;
+            }, Boolean.FALSE);
         }
     }
 
@@ -886,13 +971,12 @@ public class ColgramDatabase extends SQLiteOpenHelper {
         if (userId == 0) return;
         int acc = normAccount(account);
         synchronized (blockedCacheLock) {
-            try {
+            runWithDbRetry("db_unblock_notify", () -> {
                 getWritableDatabase().delete(TABLE_BLOCKED_USERS,
                         COL_ACCOUNT + "=? AND " + COL_BLOCK_USER_ID + "=?",
                         new String[]{String.valueOf(acc), String.valueOf(userId)});
-            } catch (Exception e) {
-                // Silently handle
-            }
+                return Boolean.TRUE;
+            }, Boolean.FALSE);
         }
     }
 
@@ -959,12 +1043,23 @@ public class ColgramDatabase extends SQLiteOpenHelper {
     }
 
     public void markMessageDeleted(int account, long dialogId, int messageId) {
-        if (dialogId == 0L || messageId <= 0) return;
+        if (!isValidMessageIdForDialog(dialogId, messageId)) return;
+        markMessageDeletedMemoryOnly(account, dialogId, messageId);
+        markMessageDeletedDiskOnly(account, dialogId, messageId);
+    }
+
+    public void markMessageDeletedMemoryOnly(int account, long dialogId, int messageId) {
+        if (!isValidMessageIdForDialog(dialogId, messageId)) return;
         int acc = normAccount(account);
         deletedMessagesByDialog
                 .computeIfAbsent(accountDialogKey(acc, dialogId), k -> ConcurrentHashMap.newKeySet())
                 .add(messageId);
-        try {
+    }
+
+    public void markMessageDeletedDiskOnly(int account, long dialogId, int messageId) {
+        if (!isValidMessageIdForDialog(dialogId, messageId)) return;
+        int acc = normAccount(account);
+        runWithDbRetry("db_mark_msg_deleted", () -> {
             SQLiteDatabase db = getWritableDatabase();
             ContentValues values = new ContentValues();
             values.put(COL_ACCOUNT, acc);
@@ -972,9 +1067,90 @@ public class ColgramDatabase extends SQLiteOpenHelper {
             values.put(COL_DEL_MSG_ID, messageId);
             values.put(COL_DEL_TIMESTAMP, System.currentTimeMillis());
             db.insertWithOnConflict(TABLE_DELETED, null, values, SQLiteDatabase.CONFLICT_IGNORE);
-        } catch (Exception e) {
-            // Silently fail to avoid crashing Telegram message loop
+            return Boolean.TRUE;
+        }, Boolean.FALSE);
+    }
+
+    @FunctionalInterface
+    private interface DbAction<T> {
+        T run() throws Exception;
+    }
+
+    private static boolean isRetryableSqliteFailure(Throwable t) {
+        if (t == null) return false;
+        if (t instanceof android.database.sqlite.SQLiteDatabaseLockedException
+                || t instanceof android.database.sqlite.SQLiteTableLockedException) {
+            return true;
         }
+        String clsName = t.getClass().getSimpleName();
+        if (clsName != null && (clsName.contains("Locked") || clsName.contains("Busy"))) {
+            return true;
+        }
+        String msg = t.getMessage();
+        if (msg != null) {
+            String lower = msg.toLowerCase(java.util.Locale.ROOT);
+            return lower.contains("locked") || lower.contains("busy");
+        }
+        return false;
+    }
+
+    private static boolean retrySleepWithBackoff(long delayMs) {
+        if (isMainThreadSafe()) {
+            return false;
+        }
+        if (delayMs <= 0L) {
+            return true;
+        }
+        try {
+            Thread.sleep(delayMs);
+            return true;
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
+    private <T> T runWithDbRetry(String errorTag, DbAction<T> action, T fallback) {
+        Throwable lastErr = null;
+        int maxAttempts = DB_RETRY_BACKOFF_MS.length;
+        for (int attempt = 0; attempt < maxAttempts; attempt++) {
+            try {
+                return action.run();
+            } catch (Throwable t) {
+                lastErr = t;
+                boolean canRetry = (attempt + 1 < maxAttempts)
+                        && (isRetryableSqliteFailure(t) || attempt == 0)
+                        && retrySleepWithBackoff(DB_RETRY_BACKOFF_MS[attempt]);
+                if (!canRetry) {
+                    break;
+                }
+            }
+        }
+        if (lastErr != null) {
+            ColgramCrashGuard.recordNonFatal(errorTag, lastErr);
+        }
+        return fallback;
+    }
+
+    /** Pure-JVM testable exponential-backoff retry executor (4 tries: 15/40/100/250ms, never sleeps on main thread). */
+    static <T> T executeWithBackoffForTest(long[] backoffsMs, java.util.concurrent.Callable<T> action) throws Exception {
+        long[] schedule = (backoffsMs != null && backoffsMs.length > 0) ? backoffsMs : DB_RETRY_BACKOFF_MS;
+        Exception lastErr = null;
+        for (int attempt = 0; attempt < schedule.length; attempt++) {
+            try {
+                return action.call();
+            } catch (Exception e) {
+                lastErr = e;
+                boolean canRetry = (attempt + 1 < schedule.length)
+                        && isRetryableSqliteFailure(e)
+                        && retrySleepWithBackoff(schedule[attempt]);
+                if (!canRetry) {
+                    throw e;
+                }
+            }
+        }
+        if (lastErr != null) throw lastErr;
+        return null;
     }
 
     /**
@@ -987,50 +1163,62 @@ public class ColgramDatabase extends SQLiteOpenHelper {
 
     public void markMessagesDeleted(int account, long dialogId, Collection<Integer> messageIds) {
         if (dialogId == 0L || messageIds == null || messageIds.isEmpty()) return;
+        if (!markMessagesDeletedMemoryOnly(account, dialogId, messageIds)) return;
+        markMessagesDeletedDiskOnly(account, dialogId, messageIds);
+    }
+
+    public boolean markMessagesDeletedMemoryOnly(int account, long dialogId, Collection<Integer> messageIds) {
+        if (dialogId == 0L || messageIds == null || messageIds.isEmpty()) return false;
         int acc = normAccount(account);
         String accDidKey = accountDialogKey(acc, dialogId);
         Set<Integer> dialogSet = null;
         boolean hasAny = false;
         for (Integer id : messageIds) {
-            if (id == null || id <= 0) continue;
+            if (id == null || !isValidMessageIdForDialog(dialogId, id)) continue;
             if (dialogSet == null) {
                 dialogSet = deletedMessagesByDialog.computeIfAbsent(accDidKey, k -> ConcurrentHashMap.newKeySet());
             }
             dialogSet.add(id);
             hasAny = true;
         }
-        if (!hasAny) return;
-        SQLiteDatabase db = null;
-        SQLiteStatement stmt = null;
-        boolean inTx = false;
-        try {
-            db = getWritableDatabase();
-            long now = System.currentTimeMillis();
-            stmt = db.compileStatement("INSERT OR IGNORE INTO " + TABLE_DELETED + " ("
-                    + COL_ACCOUNT + ", " + COL_DEL_DIALOG_ID + ", " + COL_DEL_MSG_ID + ", " + COL_DEL_TIMESTAMP
-                    + ") VALUES (?, ?, ?, ?)");
-            db.beginTransaction();
-            inTx = true;
-            for (Integer id : messageIds) {
-                if (id == null || id <= 0) continue;
-                stmt.clearBindings();
-                stmt.bindLong(1, acc);
-                stmt.bindLong(2, dialogId);
-                stmt.bindLong(3, id);
-                stmt.bindLong(4, now);
-                stmt.executeInsert();
+        return hasAny;
+    }
+
+    public void markMessagesDeletedDiskOnly(int account, long dialogId, Collection<Integer> messageIds) {
+        if (dialogId == 0L || messageIds == null || messageIds.isEmpty()) return;
+        int acc = normAccount(account);
+        runWithDbRetry("db_mark_msgs_deleted", () -> {
+            SQLiteDatabase db = null;
+            SQLiteStatement stmt = null;
+            boolean inTx = false;
+            try {
+                db = getWritableDatabase();
+                long now = System.currentTimeMillis();
+                stmt = db.compileStatement("INSERT OR IGNORE INTO " + TABLE_DELETED + " ("
+                        + COL_ACCOUNT + ", " + COL_DEL_DIALOG_ID + ", " + COL_DEL_MSG_ID + ", " + COL_DEL_TIMESTAMP
+                        + ") VALUES (?, ?, ?, ?)");
+                db.beginTransaction();
+                inTx = true;
+                for (Integer id : messageIds) {
+                    if (id == null || !isValidMessageIdForDialog(dialogId, id)) continue;
+                    stmt.clearBindings();
+                    stmt.bindLong(1, acc);
+                    stmt.bindLong(2, dialogId);
+                    stmt.bindLong(3, id);
+                    stmt.bindLong(4, now);
+                    stmt.executeInsert();
+                }
+                db.setTransactionSuccessful();
+                return Boolean.TRUE;
+            } finally {
+                if (stmt != null) {
+                    try { stmt.close(); } catch (Throwable ignored) {}
+                }
+                if (db != null && inTx) {
+                    try { db.endTransaction(); } catch (Throwable ignored) {}
+                }
             }
-            db.setTransactionSuccessful();
-        } catch (Exception e) {
-            // Silently fail to avoid crashing Telegram message loop
-        } finally {
-            if (stmt != null) {
-                try { stmt.close(); } catch (Throwable ignored) {}
-            }
-            if (db != null && inTx) {
-                try { db.endTransaction(); } catch (Throwable ignored) {}
-            }
-        }
+        }, Boolean.FALSE);
     }
 
     /** Removes a message from the deleted tombstone cache and DB (e.g. local self-delete or double-delete purge). */
@@ -1063,13 +1251,12 @@ public class ColgramDatabase extends SQLiteOpenHelper {
     public void removeMessageDeletedDiskOnly(int account, long dialogId, int messageId) {
         if (dialogId == 0L || messageId == 0) return;
         int acc = normAccount(account);
-        try {
+        runWithDbRetry("db_remove_deleted", () -> {
             getWritableDatabase().delete(TABLE_DELETED,
                     COL_ACCOUNT + "=? AND " + COL_DEL_DIALOG_ID + "=? AND " + COL_DEL_MSG_ID + "=?",
                     new String[]{String.valueOf(acc), String.valueOf(dialogId), String.valueOf(messageId)});
-        } catch (Throwable t) {
-            ColgramCrashGuard.recordNonFatal("db_remove_deleted", t);
-        }
+            return Boolean.TRUE;
+        }, Boolean.FALSE);
     }
 
     /**
@@ -1136,101 +1323,103 @@ public class ColgramDatabase extends SQLiteOpenHelper {
         if (dialogId == 0L || messageIds == null || messageIds.isEmpty()) return;
         int acc = normAccount(account);
         List<String> previewPathsToDelete = new ArrayList<>();
-        SQLiteDatabase db = null;
-        SQLiteStatement delStmt = null;
-        SQLiteStatement editStmt = null;
-        SQLiteStatement mediaStmt = null;
-        SQLiteStatement spamStmt = null;
-        SQLiteStatement shadowStmt = null;
-        boolean inTx = false;
-        try {
-            db = getWritableDatabase();
-            for (Integer id : messageIds) {
-                if (id == null || id == 0) continue;
-                try (Cursor c = db.query(TABLE_SHADOW_MESSAGES,
-                        new String[]{COL_SHADOW_PREVIEW_PATH},
-                        COL_ACCOUNT + "=? AND " + COL_SHADOW_DIALOG_ID + "=? AND " + COL_SHADOW_MSG_ID + "=?",
-                        new String[]{String.valueOf(acc), String.valueOf(dialogId), String.valueOf(id)},
-                        null, null, null, "1")) {
-                    if (c != null && c.moveToFirst() && !c.isNull(0)) {
-                        String p = c.getString(0);
-                        if (p != null && !p.isEmpty()) {
-                            previewPathsToDelete.add(p);
+        runWithDbRetry("db_purge_disk", () -> {
+            previewPathsToDelete.clear();
+            SQLiteDatabase db = null;
+            SQLiteStatement delStmt = null;
+            SQLiteStatement editStmt = null;
+            SQLiteStatement mediaStmt = null;
+            SQLiteStatement spamStmt = null;
+            SQLiteStatement shadowStmt = null;
+            boolean inTx = false;
+            try {
+                db = getWritableDatabase();
+                for (Integer id : messageIds) {
+                    if (id == null || id == 0) continue;
+                    try (Cursor c = db.query(TABLE_SHADOW_MESSAGES,
+                            new String[]{COL_SHADOW_PREVIEW_PATH},
+                            COL_ACCOUNT + "=? AND " + COL_SHADOW_DIALOG_ID + "=? AND " + COL_SHADOW_MSG_ID + "=?",
+                            new String[]{String.valueOf(acc), String.valueOf(dialogId), String.valueOf(id)},
+                            null, null, null, "1")) {
+                        if (c != null && c.moveToFirst() && !c.isNull(0)) {
+                            String p = c.getString(0);
+                            if (p != null && !p.isEmpty()) {
+                                previewPathsToDelete.add(p);
+                            }
                         }
-                    }
-                } catch (Throwable ignored) {}
-                try (Cursor mc = db.query(TABLE_MEDIA,
-                        new String[]{COL_MEDIA_PATH},
-                        COL_ACCOUNT + "=? AND " + COL_MEDIA_DIALOG_ID + "=? AND " + COL_MEDIA_MSG_ID + "=?",
-                        new String[]{String.valueOf(acc), String.valueOf(dialogId), String.valueOf(id)},
-                        null, null, null)) {
-                    if (mc != null) {
-                        while (mc.moveToNext()) {
-                            if (!mc.isNull(0)) {
-                                String mp = mc.getString(0);
-                                if (mp != null && !mp.isEmpty()) {
-                                    previewPathsToDelete.add(mp);
+                    } catch (Throwable ignored) {}
+                    try (Cursor mc = db.query(TABLE_MEDIA,
+                            new String[]{COL_MEDIA_PATH},
+                            COL_ACCOUNT + "=? AND " + COL_MEDIA_DIALOG_ID + "=? AND " + COL_MEDIA_MSG_ID + "=?",
+                            new String[]{String.valueOf(acc), String.valueOf(dialogId), String.valueOf(id)},
+                            null, null, null)) {
+                        if (mc != null) {
+                            while (mc.moveToNext()) {
+                                if (!mc.isNull(0)) {
+                                    String mp = mc.getString(0);
+                                    if (mp != null && !mp.isEmpty()) {
+                                        previewPathsToDelete.add(mp);
+                                    }
                                 }
                             }
                         }
-                    }
-                } catch (Throwable ignored) {}
+                    } catch (Throwable ignored) {}
+                }
+                delStmt = db.compileStatement("DELETE FROM " + TABLE_DELETED + " WHERE "
+                        + COL_ACCOUNT + "=? AND " + COL_DEL_DIALOG_ID + "=? AND " + COL_DEL_MSG_ID + "=?");
+                editStmt = db.compileStatement("DELETE FROM " + TABLE_EDITS + " WHERE "
+                        + COL_ACCOUNT + "=? AND " + COL_EDIT_DIALOG_ID + "=? AND " + COL_EDIT_MSG_ID + "=?");
+                mediaStmt = db.compileStatement("DELETE FROM " + TABLE_MEDIA + " WHERE "
+                        + COL_ACCOUNT + "=? AND " + COL_MEDIA_DIALOG_ID + "=? AND " + COL_MEDIA_MSG_ID + "=?");
+                spamStmt = db.compileStatement("DELETE FROM " + TABLE_COLLAPSED_SPAM + " WHERE "
+                        + COL_ACCOUNT + "=? AND " + COL_SPAM_DIALOG_ID + "=? AND " + COL_SPAM_MSG_ID + "=?");
+                shadowStmt = db.compileStatement("DELETE FROM " + TABLE_SHADOW_MESSAGES + " WHERE "
+                        + COL_ACCOUNT + "=? AND " + COL_SHADOW_DIALOG_ID + "=? AND " + COL_SHADOW_MSG_ID + "=?");
+                db.beginTransaction();
+                inTx = true;
+                for (Integer id : messageIds) {
+                    if (id == null || id == 0) continue;
+                    delStmt.clearBindings();
+                    delStmt.bindLong(1, acc);
+                    delStmt.bindLong(2, dialogId);
+                    delStmt.bindLong(3, id);
+                    delStmt.executeUpdateDelete();
+
+                    editStmt.clearBindings();
+                    editStmt.bindLong(1, acc);
+                    editStmt.bindLong(2, dialogId);
+                    editStmt.bindLong(3, id);
+                    editStmt.executeUpdateDelete();
+
+                    mediaStmt.clearBindings();
+                    mediaStmt.bindLong(1, acc);
+                    mediaStmt.bindLong(2, dialogId);
+                    mediaStmt.bindLong(3, id);
+                    mediaStmt.executeUpdateDelete();
+
+                    spamStmt.clearBindings();
+                    spamStmt.bindLong(1, acc);
+                    spamStmt.bindLong(2, dialogId);
+                    spamStmt.bindLong(3, id);
+                    spamStmt.executeUpdateDelete();
+
+                    shadowStmt.clearBindings();
+                    shadowStmt.bindLong(1, acc);
+                    shadowStmt.bindLong(2, dialogId);
+                    shadowStmt.bindLong(3, id);
+                    shadowStmt.executeUpdateDelete();
+                }
+                db.setTransactionSuccessful();
+                return Boolean.TRUE;
+            } finally {
+                if (delStmt != null) try { delStmt.close(); } catch (Throwable ignored) {}
+                if (editStmt != null) try { editStmt.close(); } catch (Throwable ignored) {}
+                if (mediaStmt != null) try { mediaStmt.close(); } catch (Throwable ignored) {}
+                if (spamStmt != null) try { spamStmt.close(); } catch (Throwable ignored) {}
+                if (shadowStmt != null) try { shadowStmt.close(); } catch (Throwable ignored) {}
+                if (db != null && inTx) try { db.endTransaction(); } catch (Throwable ignored) {}
             }
-            delStmt = db.compileStatement("DELETE FROM " + TABLE_DELETED + " WHERE "
-                    + COL_ACCOUNT + "=? AND " + COL_DEL_DIALOG_ID + "=? AND " + COL_DEL_MSG_ID + "=?");
-            editStmt = db.compileStatement("DELETE FROM " + TABLE_EDITS + " WHERE "
-                    + COL_ACCOUNT + "=? AND " + COL_EDIT_DIALOG_ID + "=? AND " + COL_EDIT_MSG_ID + "=?");
-            mediaStmt = db.compileStatement("DELETE FROM " + TABLE_MEDIA + " WHERE "
-                    + COL_ACCOUNT + "=? AND " + COL_MEDIA_DIALOG_ID + "=? AND " + COL_MEDIA_MSG_ID + "=?");
-            spamStmt = db.compileStatement("DELETE FROM " + TABLE_COLLAPSED_SPAM + " WHERE "
-                    + COL_ACCOUNT + "=? AND " + COL_SPAM_DIALOG_ID + "=? AND " + COL_SPAM_MSG_ID + "=?");
-            shadowStmt = db.compileStatement("DELETE FROM " + TABLE_SHADOW_MESSAGES + " WHERE "
-                    + COL_ACCOUNT + "=? AND " + COL_SHADOW_DIALOG_ID + "=? AND " + COL_SHADOW_MSG_ID + "=?");
-            db.beginTransaction();
-            inTx = true;
-            for (Integer id : messageIds) {
-                if (id == null || id == 0) continue;
-                delStmt.clearBindings();
-                delStmt.bindLong(1, acc);
-                delStmt.bindLong(2, dialogId);
-                delStmt.bindLong(3, id);
-                delStmt.executeUpdateDelete();
-
-                editStmt.clearBindings();
-                editStmt.bindLong(1, acc);
-                editStmt.bindLong(2, dialogId);
-                editStmt.bindLong(3, id);
-                editStmt.executeUpdateDelete();
-
-                mediaStmt.clearBindings();
-                mediaStmt.bindLong(1, acc);
-                mediaStmt.bindLong(2, dialogId);
-                mediaStmt.bindLong(3, id);
-                mediaStmt.executeUpdateDelete();
-
-                spamStmt.clearBindings();
-                spamStmt.bindLong(1, acc);
-                spamStmt.bindLong(2, dialogId);
-                spamStmt.bindLong(3, id);
-                spamStmt.executeUpdateDelete();
-
-                shadowStmt.clearBindings();
-                shadowStmt.bindLong(1, acc);
-                shadowStmt.bindLong(2, dialogId);
-                shadowStmt.bindLong(3, id);
-                shadowStmt.executeUpdateDelete();
-            }
-            db.setTransactionSuccessful();
-        } catch (Throwable t) {
-            ColgramCrashGuard.recordNonFatal("db_purge_disk", t);
-        } finally {
-            if (delStmt != null) try { delStmt.close(); } catch (Throwable ignored) {}
-            if (editStmt != null) try { editStmt.close(); } catch (Throwable ignored) {}
-            if (mediaStmt != null) try { mediaStmt.close(); } catch (Throwable ignored) {}
-            if (spamStmt != null) try { spamStmt.close(); } catch (Throwable ignored) {}
-            if (shadowStmt != null) try { shadowStmt.close(); } catch (Throwable ignored) {}
-            if (db != null && inTx) try { db.endTransaction(); } catch (Throwable ignored) {}
-        }
+        }, Boolean.FALSE);
         for (String p : previewPathsToDelete) {
             deleteShadowPreviewFileSafe(p);
         }
@@ -1245,7 +1434,7 @@ public class ColgramDatabase extends SQLiteOpenHelper {
     }
 
     public boolean isMessageDeleted(int account, long dialogId, int messageId) {
-        if (dialogId == 0L || messageId <= 0) return false;
+        if (!isValidMessageIdForDialog(dialogId, messageId)) return false;
         prepareCacheForLookup();
         Set<Integer> dialogSet = deletedMessagesByDialog.get(accountDialogKey(account, dialogId));
         return dialogSet != null && dialogSet.contains(messageId);
@@ -1278,7 +1467,7 @@ public class ColgramDatabase extends SQLiteOpenHelper {
                 try {
                     while (c.moveToNext()) {
                         int mid = c.getInt(0);
-                        if (mid > 0) {
+                        if (isValidMessageIdForDialog(dialogId, mid)) {
                             ids.add(mid);
                         }
                     }
@@ -1297,9 +1486,19 @@ public class ColgramDatabase extends SQLiteOpenHelper {
 
     public void markDialogDeleted(int account, long dialogId, String title) {
         if (dialogId == 0) return;
+        markDialogDeletedMemoryOnly(account, dialogId, title);
+        markDialogDeletedDiskOnly(account, dialogId, title);
+    }
+
+    public void markDialogDeletedMemoryOnly(int account, long dialogId, String title) {
+        if (dialogId == 0) return;
+        deletedDialogsCache.add(accountDialogKey(normAccount(account), dialogId));
+    }
+
+    public void markDialogDeletedDiskOnly(int account, long dialogId, String title) {
+        if (dialogId == 0) return;
         int acc = normAccount(account);
-        deletedDialogsCache.add(accountDialogKey(acc, dialogId));
-        try {
+        runWithDbRetry("db_mark_dlg_deleted", () -> {
             SQLiteDatabase db = getWritableDatabase();
             ContentValues values = new ContentValues();
             values.put(COL_ACCOUNT, acc);
@@ -1307,9 +1506,8 @@ public class ColgramDatabase extends SQLiteOpenHelper {
             values.put(COL_DEL_DLG_TIMESTAMP, System.currentTimeMillis());
             values.put(COL_DEL_DLG_TITLE, title == null ? "" : title);
             db.insertWithOnConflict(TABLE_DELETED_DIALOGS, null, values, SQLiteDatabase.CONFLICT_REPLACE);
-        } catch (Throwable t) {
-            ColgramCrashGuard.recordNonFatal("db_mark_dlg_deleted", t);
-        }
+            return Boolean.TRUE;
+        }, Boolean.FALSE);
     }
 
     /** Clears the preserved-deleted marker from a dialog when the user dismisses it locally. */
@@ -1331,13 +1529,12 @@ public class ColgramDatabase extends SQLiteOpenHelper {
     public void clearDialogDeletedDiskOnly(int account, long dialogId) {
         if (dialogId == 0) return;
         int acc = normAccount(account);
-        try {
+        runWithDbRetry("db_clear_dlg_deleted", () -> {
             getWritableDatabase().delete(TABLE_DELETED_DIALOGS,
                     COL_ACCOUNT + "=? AND " + COL_DEL_DLG_ID + "=?",
                     new String[]{String.valueOf(acc), String.valueOf(dialogId)});
-        } catch (Throwable t) {
-            ColgramCrashGuard.recordNonFatal("db_clear_dlg_deleted", t);
-        }
+            return Boolean.TRUE;
+        }, Boolean.FALSE);
     }
 
     /** Returns true if this dialog is preserved locally after remote deletion in O(1) memory. */
@@ -1368,10 +1565,11 @@ public class ColgramDatabase extends SQLiteOpenHelper {
     }
 
     public void saveMessageEdit(int account, long dialogId, int messageId, String previousText, String previousEntitiesJson, long editTimestamp) {
-        if (dialogId == 0L || messageId == 0 || previousText == null || previousText.trim().isEmpty()) return;
+        // Allow blank previousText (e.g. "") so first caption additions on media messages record timestamps cleanly.
+        if (dialogId == 0L || messageId == 0 || previousText == null) return;
         int acc = normAccount(account);
 
-        try {
+        runWithDbRetry("db_save_edit", () -> {
             SQLiteDatabase db = getWritableDatabase();
             long tsMs = normalizeEpochMillis(editTimestamp);
             String normEntities = previousEntitiesJson == null ? "" : previousEntitiesJson;
@@ -1387,7 +1585,7 @@ public class ColgramDatabase extends SQLiteOpenHelper {
                     long lastTs = normalizeEpochMillis(last.getLong(1));
                     String existingEnt = last.isNull(2) ? "" : last.getString(2);
                     if (previousText.equals(existing) && normEntities.equals(existingEnt)) {
-                        return;
+                        return Boolean.TRUE;
                     }
                     if (tsMs <= lastTs) {
                         tsMs = lastTs + 1L;
@@ -1405,9 +1603,8 @@ public class ColgramDatabase extends SQLiteOpenHelper {
                 values.put(COL_EDIT_ENTITIES, normEntities);
             }
             db.insert(TABLE_EDITS, null, values);
-        } catch (Throwable t) {
-            ColgramCrashGuard.recordNonFatal("db_save_edit", t);
-        }
+            return Boolean.TRUE;
+        }, Boolean.FALSE);
     }
 
     public static class MessageEditEntry {
@@ -1504,16 +1701,24 @@ public class ColgramDatabase extends SQLiteOpenHelper {
                                   String localPath, String fileName, long fileSize,
                                   String mimeType, long remoteId, long capturedAt,
                                   String mediaTlB64) {
+        saveMediaRevision(account, dialogId, messageId, mediaType, localPath, fileName, fileSize,
+                mimeType, remoteId, capturedAt, mediaTlB64, localPath != null && !localPath.isEmpty());
+    }
+
+    public void saveMediaRevision(int account, long dialogId, int messageId, int mediaType,
+                                  String localPath, String fileName, long fileSize,
+                                  String mimeType, long remoteId, long capturedAt,
+                                  String mediaTlB64, boolean incomingFileVerified) {
         if (messageId == 0 || dialogId == 0) return;
         int acc = normAccount(account);
 
-        try {
+        runWithDbRetry("db_save_media_rev", () -> {
             SQLiteDatabase db = getWritableDatabase();
             long tsMs = normalizeEpochMillis(capturedAt);
             String cleanTl = (mediaTlB64 != null && !mediaTlB64.isEmpty()) ? mediaTlB64 : null;
 
             // Dedupe against the newest inserted revision by _id DESC so rapid <1s media swaps preserve order,
-            // while allowing local_path / media_tl backfill when an earlier rapid capture had null or thumb-only path!
+            // while allowing local_path / media_tl backfill without filesystem File.isFile() inside SQLite write path.
             try (Cursor last = db.query(TABLE_MEDIA,
                     new String[]{COL_MEDIA_ID, COL_MEDIA_REMOTE_ID, COL_MEDIA_FILE_NAME,
                             COL_MEDIA_TIMESTAMP, COL_MEDIA_PATH, COL_MEDIA_TL},
@@ -1532,11 +1737,9 @@ public class ColgramDatabase extends SQLiteOpenHelper {
                             || (remoteId == 0 && existingName != null && existingName.equals(fileName));
                     if (sameRemote) {
                         ContentValues patch = new ContentValues();
-                        boolean existingValidFile = existingPath != null && !existingPath.isEmpty()
-                                && new java.io.File(existingPath).isFile();
-                        boolean existingThumbOnly = existingPath != null && existingPath.contains("_thumb_");
-                        boolean incomingValidFile = localPath != null && !localPath.isEmpty()
-                                && new java.io.File(localPath).isFile();
+                        boolean existingValidFile = existingPath != null && !existingPath.isEmpty();
+                        boolean existingThumbOnly = existingValidFile && existingPath.contains("_thumb_");
+                        boolean incomingValidFile = incomingFileVerified && localPath != null && !localPath.isEmpty();
                         boolean incomingFullFile = incomingValidFile && !localPath.contains("_thumb_");
                         if ((!existingValidFile && incomingValidFile) || (existingThumbOnly && incomingFullFile)) {
                             patch.put(COL_MEDIA_PATH, localPath);
@@ -1551,7 +1754,7 @@ public class ColgramDatabase extends SQLiteOpenHelper {
                             db.update(TABLE_MEDIA, patch, COL_MEDIA_ID + "=?",
                                     new String[]{String.valueOf(existingRowId)});
                         }
-                        return;
+                        return Boolean.TRUE;
                     }
                     if (tsMs <= lastTs) {
                         tsMs = lastTs + 1L;
@@ -1579,9 +1782,8 @@ public class ColgramDatabase extends SQLiteOpenHelper {
                     mediaRevisionProbeCache.put(accountMsgKey(acc, dialogId, messageId), Boolean.TRUE);
                 }
             }
-        } catch (Throwable t) {
-            ColgramCrashGuard.recordNonFatal("db_save_media_rev", t);
-        }
+            return Boolean.TRUE;
+        }, Boolean.FALSE);
     }
 
     /** Backfills local_path (and file_size) once hot pre-fetch or on-demand download completes. */
@@ -1596,7 +1798,7 @@ public class ColgramDatabase extends SQLiteOpenHelper {
             return false;
         }
         int acc = normAccount(account);
-        try {
+        return Boolean.TRUE.equals(runWithDbRetry("db_update_media_path", () -> {
             SQLiteDatabase db = getWritableDatabase();
             ContentValues cv = new ContentValues();
             cv.put(COL_MEDIA_PATH, localPath);
@@ -1614,9 +1816,7 @@ public class ColgramDatabase extends SQLiteOpenHelper {
                         new String[]{String.valueOf(acc), String.valueOf(dialogId), String.valueOf(messageId)});
                 return updated > 0;
             }
-        } catch (Exception e) {
-            return false;
-        }
+        }, Boolean.FALSE));
     }
 
     /** All stored media revisions for a message, oldest first. */
@@ -1707,9 +1907,12 @@ public class ColgramDatabase extends SQLiteOpenHelper {
                     try { new java.io.File(r.localPath).delete(); } catch (Throwable ignore) {}
                 }
             }
-            getWritableDatabase().delete(TABLE_MEDIA,
-                    COL_ACCOUNT + "=? AND " + COL_MEDIA_DIALOG_ID + "=? AND " + COL_MEDIA_MSG_ID + "=?",
-                    new String[]{String.valueOf(acc), String.valueOf(dialogId), String.valueOf(messageId)});
+            runWithDbRetry("db_del_media_rev", () -> {
+                getWritableDatabase().delete(TABLE_MEDIA,
+                        COL_ACCOUNT + "=? AND " + COL_MEDIA_DIALOG_ID + "=? AND " + COL_MEDIA_MSG_ID + "=?",
+                        new String[]{String.valueOf(acc), String.valueOf(dialogId), String.valueOf(messageId)});
+                return Boolean.TRUE;
+            }, Boolean.FALSE);
         } catch (Throwable t) {
             ColgramCrashGuard.recordNonFatal("db_del_media_rev", t);
         }
@@ -1718,25 +1921,27 @@ public class ColgramDatabase extends SQLiteOpenHelper {
     /** Clears local_path on evicted media_history files while preserving revision metadata rows. */
     public void clearMediaRevisionLocalPaths(java.util.Collection<String> paths) {
         if (paths == null || paths.isEmpty()) return;
-        SQLiteDatabase db = null;
-        boolean inTx = false;
-        try {
-            db = getWritableDatabase();
-            db.beginTransaction();
-            inTx = true;
-            ContentValues cv = new ContentValues();
-            cv.putNull(COL_MEDIA_PATH);
-            for (String p : paths) {
-                if (p == null || p.isEmpty()) continue;
-                db.update(TABLE_MEDIA, cv, COL_MEDIA_PATH + "=?", new String[]{p});
+        runWithDbRetry("db_clear_media_rev_paths", () -> {
+            SQLiteDatabase db = null;
+            boolean inTx = false;
+            try {
+                db = getWritableDatabase();
+                db.beginTransaction();
+                inTx = true;
+                ContentValues cv = new ContentValues();
+                cv.putNull(COL_MEDIA_PATH);
+                for (String p : paths) {
+                    if (p == null || p.isEmpty()) continue;
+                    db.update(TABLE_MEDIA, cv, COL_MEDIA_PATH + "=?", new String[]{p});
+                }
+                db.setTransactionSuccessful();
+                return Boolean.TRUE;
+            } finally {
+                if (db != null && inTx) {
+                    try { db.endTransaction(); } catch (Throwable ignored) {}
+                }
             }
-            db.setTransactionSuccessful();
-        } catch (Throwable ignored) {
-        } finally {
-            if (db != null && inTx) {
-                try { db.endTransaction(); } catch (Throwable ignored) {}
-            }
-        }
+        }, Boolean.FALSE);
     }
 
     /**
@@ -1806,7 +2011,7 @@ public class ColgramDatabase extends SQLiteOpenHelper {
         if (dialogId == 0L || messageId == 0) return;
         int acc = normAccount(account);
         String safeReason = (reason == null || reason.isEmpty()) ? "spam" : reason;
-        try {
+        runWithDbRetry("db_record_spam", () -> {
             SQLiteDatabase db = getWritableDatabase();
             ContentValues v = new ContentValues();
             v.put(COL_ACCOUNT, acc);
@@ -1819,7 +2024,8 @@ public class ColgramDatabase extends SQLiteOpenHelper {
             if ((collapsedInsertTick.incrementAndGet() & 63) == 0) {
                 pruneCollapsedSpamOverflow(db);
             }
-        } catch (Throwable ignored) {}
+            return Boolean.TRUE;
+        }, Boolean.FALSE);
     }
 
     private void pruneCollapsedSpamOverflow(SQLiteDatabase db) {
@@ -1931,7 +2137,7 @@ public class ColgramDatabase extends SQLiteOpenHelper {
     public void upsertShadowMessage(int account, long dialogId, int messageId, long senderId, int dateSec,
                                     int mediaType, long mediaSize, String metaJson,
                                     String previewPath, boolean dehydrated) {
-        if (dialogId == 0L || messageId <= 0) return;
+        if (!isValidMessageIdForDialog(dialogId, messageId)) return;
         upsertShadowMessagesBatch(Collections.singletonList(new ShadowMessageRecord(
                 account, dialogId, messageId, senderId, dateSec, mediaType, mediaSize,
                 metaJson, previewPath, dehydrated, System.currentTimeMillis())));
@@ -1942,149 +2148,185 @@ public class ColgramDatabase extends SQLiteOpenHelper {
         if (records == null || records.isEmpty()) return;
         for (int i = 0; i < records.size(); i++) {
             ShadowMessageRecord r = records.get(i);
-            if (r != null && r.dialogId != 0L && r.messageId > 0 && r.previewPath != null && !r.previewPath.isEmpty()) {
+            if (r != null && isValidMessageIdForDialog(r.dialogId, r.messageId)
+                    && r.previewPath != null && !r.previewPath.isEmpty()) {
                 String skey = accountMsgKey(r.account, r.dialogId, r.messageId);
-                if (shadowPreviewCache.size() >= MAX_SHADOW_PREVIEW_CACHE_RAM && !shadowPreviewCache.containsKey(skey)) {
-                    int toDrop = Math.max(1, shadowPreviewCache.size() - MAX_SHADOW_PREVIEW_CACHE_RAM + 64);
-                    java.util.Iterator<String> it = shadowPreviewCache.keySet().iterator();
-                    while (toDrop > 0 && it.hasNext()) {
-                        it.next();
-                        it.remove();
-                        toDrop--;
+                if (shadowPreviewCache != null) {
+                    shadowPreviewCache.put(skey, r.previewPath);
+                }
+                if (shadowPreviewKnownMissing != null) {
+                    shadowPreviewKnownMissing.remove(skey);
+                }
+            }
+        }
+        int written = runWithDbRetry("db_upsert_shadow_batch", () -> {
+            SQLiteDatabase db = null;
+            SQLiteStatement updWithPreview = null;
+            SQLiteStatement updKeepPreview = null;
+            SQLiteStatement insStmt = null;
+            boolean inTx = false;
+            int localWritten = 0;
+            try {
+                db = getWritableDatabase();
+                updWithPreview = db.compileStatement("UPDATE " + TABLE_SHADOW_MESSAGES + " SET "
+                        + COL_SHADOW_SENDER_ID + "=?, " + COL_SHADOW_DATE_SEC + "=?, "
+                        + COL_SHADOW_MEDIA_TYPE + "=?, " + COL_SHADOW_MEDIA_SIZE + "=?, "
+                        + COL_SHADOW_META_ZLIB + "=COALESCE(?, " + COL_SHADOW_META_ZLIB + "), "
+                        + COL_SHADOW_PREVIEW_PATH + "=?, "
+                        + COL_SHADOW_DEHYDRATED + "=?, " + COL_SHADOW_CAPTURED_AT + "=? "
+                        + "WHERE " + COL_ACCOUNT + "=? AND " + COL_SHADOW_DIALOG_ID + "=? AND " + COL_SHADOW_MSG_ID + "=?");
+                updKeepPreview = db.compileStatement("UPDATE " + TABLE_SHADOW_MESSAGES + " SET "
+                        + COL_SHADOW_SENDER_ID + "=?, " + COL_SHADOW_DATE_SEC + "=?, "
+                        + COL_SHADOW_MEDIA_TYPE + "=?, " + COL_SHADOW_MEDIA_SIZE + "=?, "
+                        + COL_SHADOW_META_ZLIB + "=COALESCE(?, " + COL_SHADOW_META_ZLIB + "), "
+                        + COL_SHADOW_DEHYDRATED + "=?, " + COL_SHADOW_CAPTURED_AT + "=? "
+                        + "WHERE " + COL_ACCOUNT + "=? AND " + COL_SHADOW_DIALOG_ID + "=? AND " + COL_SHADOW_MSG_ID + "=?");
+                insStmt = db.compileStatement("INSERT OR IGNORE INTO " + TABLE_SHADOW_MESSAGES + " ("
+                        + COL_ACCOUNT + ", " + COL_SHADOW_DIALOG_ID + ", " + COL_SHADOW_MSG_ID + ", "
+                        + COL_SHADOW_SENDER_ID + ", " + COL_SHADOW_DATE_SEC + ", "
+                        + COL_SHADOW_MEDIA_TYPE + ", " + COL_SHADOW_MEDIA_SIZE + ", "
+                        + COL_SHADOW_META_ZLIB + ", " + COL_SHADOW_PREVIEW_PATH + ", "
+                        + COL_SHADOW_DEHYDRATED + ", " + COL_SHADOW_CAPTURED_AT
+                        + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+                db.beginTransaction();
+                inTx = true;
+                long defaultNow = System.currentTimeMillis();
+                for (int i = 0; i < records.size(); i++) {
+                    ShadowMessageRecord r = records.get(i);
+                    if (r == null || !isValidMessageIdForDialog(r.dialogId, r.messageId)) continue;
+                    int acc = normAccount(r.account);
+                    byte[] metaBytes = (r.metaJson != null && !r.metaJson.isEmpty())
+                            ? zlibCompressBytes(r.metaJson.getBytes(StandardCharsets.UTF_8))
+                            : null;
+                    boolean hasPreview = r.previewPath != null && !r.previewPath.isEmpty();
+                    long capTs = r.capturedAtMs > 0L ? r.capturedAtMs : defaultNow;
+                    int dehyd = r.dehydrated ? 1 : 0;
+                    int updatedRows;
+                    if (hasPreview) {
+                        updWithPreview.clearBindings();
+                        updWithPreview.bindLong(1, r.senderId);
+                        updWithPreview.bindLong(2, r.dateSec);
+                        updWithPreview.bindLong(3, r.mediaType);
+                        updWithPreview.bindLong(4, r.mediaSize);
+                        if (metaBytes != null && metaBytes.length > 0) updWithPreview.bindBlob(5, metaBytes);
+                        else updWithPreview.bindNull(5);
+                        updWithPreview.bindString(6, r.previewPath);
+                        updWithPreview.bindLong(7, dehyd);
+                        updWithPreview.bindLong(8, capTs);
+                        updWithPreview.bindLong(9, acc);
+                        updWithPreview.bindLong(10, r.dialogId);
+                        updWithPreview.bindLong(11, r.messageId);
+                        updatedRows = updWithPreview.executeUpdateDelete();
+                    } else {
+                        updKeepPreview.clearBindings();
+                        updKeepPreview.bindLong(1, r.senderId);
+                        updKeepPreview.bindLong(2, r.dateSec);
+                        updKeepPreview.bindLong(3, r.mediaType);
+                        updKeepPreview.bindLong(4, r.mediaSize);
+                        if (metaBytes != null && metaBytes.length > 0) updKeepPreview.bindBlob(5, metaBytes);
+                        else updKeepPreview.bindNull(5);
+                        updKeepPreview.bindLong(6, dehyd);
+                        updKeepPreview.bindLong(7, capTs);
+                        updKeepPreview.bindLong(8, acc);
+                        updKeepPreview.bindLong(9, r.dialogId);
+                        updKeepPreview.bindLong(10, r.messageId);
+                        updatedRows = updKeepPreview.executeUpdateDelete();
                     }
+                    if (updatedRows == 0) {
+                        insStmt.clearBindings();
+                        insStmt.bindLong(1, acc);
+                        insStmt.bindLong(2, r.dialogId);
+                        insStmt.bindLong(3, r.messageId);
+                        insStmt.bindLong(4, r.senderId);
+                        insStmt.bindLong(5, r.dateSec);
+                        insStmt.bindLong(6, r.mediaType);
+                        insStmt.bindLong(7, r.mediaSize);
+                        if (metaBytes != null && metaBytes.length > 0) insStmt.bindBlob(8, metaBytes);
+                        else insStmt.bindNull(8);
+                        if (hasPreview) insStmt.bindString(9, r.previewPath);
+                        else insStmt.bindNull(9);
+                        insStmt.bindLong(10, dehyd);
+                        insStmt.bindLong(11, capTs);
+                        insStmt.executeInsert();
+                    }
+                    localWritten++;
                 }
-                shadowPreviewCache.put(skey, r.previewPath);
+                db.setTransactionSuccessful();
+                return localWritten;
+            } finally {
+                if (updWithPreview != null) try { updWithPreview.close(); } catch (Throwable ignored) {}
+                if (updKeepPreview != null) try { updKeepPreview.close(); } catch (Throwable ignored) {}
+                if (insStmt != null) try { insStmt.close(); } catch (Throwable ignored) {}
+                if (db != null && inTx) try { db.endTransaction(); } catch (Throwable ignored) {}
             }
-        }
-        SQLiteDatabase db = null;
-        SQLiteStatement updWithPreview = null;
-        SQLiteStatement updKeepPreview = null;
-        SQLiteStatement insStmt = null;
-        boolean inTx = false;
-        int written = 0;
-        try {
-            db = getWritableDatabase();
-            updWithPreview = db.compileStatement("UPDATE " + TABLE_SHADOW_MESSAGES + " SET "
-                    + COL_SHADOW_SENDER_ID + "=?, " + COL_SHADOW_DATE_SEC + "=?, "
-                    + COL_SHADOW_MEDIA_TYPE + "=?, " + COL_SHADOW_MEDIA_SIZE + "=?, "
-                    + COL_SHADOW_META_ZLIB + "=COALESCE(?, " + COL_SHADOW_META_ZLIB + "), "
-                    + COL_SHADOW_PREVIEW_PATH + "=?, "
-                    + COL_SHADOW_DEHYDRATED + "=?, " + COL_SHADOW_CAPTURED_AT + "=? "
-                    + "WHERE " + COL_ACCOUNT + "=? AND " + COL_SHADOW_DIALOG_ID + "=? AND " + COL_SHADOW_MSG_ID + "=?");
-            updKeepPreview = db.compileStatement("UPDATE " + TABLE_SHADOW_MESSAGES + " SET "
-                    + COL_SHADOW_SENDER_ID + "=?, " + COL_SHADOW_DATE_SEC + "=?, "
-                    + COL_SHADOW_MEDIA_TYPE + "=?, " + COL_SHADOW_MEDIA_SIZE + "=?, "
-                    + COL_SHADOW_META_ZLIB + "=COALESCE(?, " + COL_SHADOW_META_ZLIB + "), "
-                    + COL_SHADOW_DEHYDRATED + "=?, " + COL_SHADOW_CAPTURED_AT + "=? "
-                    + "WHERE " + COL_ACCOUNT + "=? AND " + COL_SHADOW_DIALOG_ID + "=? AND " + COL_SHADOW_MSG_ID + "=?");
-            insStmt = db.compileStatement("INSERT OR IGNORE INTO " + TABLE_SHADOW_MESSAGES + " ("
-                    + COL_ACCOUNT + ", " + COL_SHADOW_DIALOG_ID + ", " + COL_SHADOW_MSG_ID + ", "
-                    + COL_SHADOW_SENDER_ID + ", " + COL_SHADOW_DATE_SEC + ", "
-                    + COL_SHADOW_MEDIA_TYPE + ", " + COL_SHADOW_MEDIA_SIZE + ", "
-                    + COL_SHADOW_META_ZLIB + ", " + COL_SHADOW_PREVIEW_PATH + ", "
-                    + COL_SHADOW_DEHYDRATED + ", " + COL_SHADOW_CAPTURED_AT
-                    + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
-            db.beginTransaction();
-            inTx = true;
-            long defaultNow = System.currentTimeMillis();
-            for (int i = 0; i < records.size(); i++) {
-                ShadowMessageRecord r = records.get(i);
-                if (r == null || r.dialogId == 0L || r.messageId <= 0) continue;
-                int acc = normAccount(r.account);
-                byte[] metaBytes = (r.metaJson != null && !r.metaJson.isEmpty())
-                        ? zlibCompressBytes(r.metaJson.getBytes(StandardCharsets.UTF_8))
-                        : null;
-                boolean hasPreview = r.previewPath != null && !r.previewPath.isEmpty();
-                long capTs = r.capturedAtMs > 0L ? r.capturedAtMs : defaultNow;
-                int dehyd = r.dehydrated ? 1 : 0;
-                int updatedRows;
-                if (hasPreview) {
-                    updWithPreview.clearBindings();
-                    updWithPreview.bindLong(1, r.senderId);
-                    updWithPreview.bindLong(2, r.dateSec);
-                    updWithPreview.bindLong(3, r.mediaType);
-                    updWithPreview.bindLong(4, r.mediaSize);
-                    if (metaBytes != null && metaBytes.length > 0) updWithPreview.bindBlob(5, metaBytes);
-                    else updWithPreview.bindNull(5);
-                    updWithPreview.bindString(6, r.previewPath);
-                    updWithPreview.bindLong(7, dehyd);
-                    updWithPreview.bindLong(8, capTs);
-                    updWithPreview.bindLong(9, acc);
-                    updWithPreview.bindLong(10, r.dialogId);
-                    updWithPreview.bindLong(11, r.messageId);
-                    updatedRows = updWithPreview.executeUpdateDelete();
-                } else {
-                    updKeepPreview.clearBindings();
-                    updKeepPreview.bindLong(1, r.senderId);
-                    updKeepPreview.bindLong(2, r.dateSec);
-                    updKeepPreview.bindLong(3, r.mediaType);
-                    updKeepPreview.bindLong(4, r.mediaSize);
-                    if (metaBytes != null && metaBytes.length > 0) updKeepPreview.bindBlob(5, metaBytes);
-                    else updKeepPreview.bindNull(5);
-                    updKeepPreview.bindLong(6, dehyd);
-                    updKeepPreview.bindLong(7, capTs);
-                    updKeepPreview.bindLong(8, acc);
-                    updKeepPreview.bindLong(9, r.dialogId);
-                    updKeepPreview.bindLong(10, r.messageId);
-                    updatedRows = updKeepPreview.executeUpdateDelete();
-                }
-                if (updatedRows == 0) {
-                    insStmt.clearBindings();
-                    insStmt.bindLong(1, acc);
-                    insStmt.bindLong(2, r.dialogId);
-                    insStmt.bindLong(3, r.messageId);
-                    insStmt.bindLong(4, r.senderId);
-                    insStmt.bindLong(5, r.dateSec);
-                    insStmt.bindLong(6, r.mediaType);
-                    insStmt.bindLong(7, r.mediaSize);
-                    if (metaBytes != null && metaBytes.length > 0) insStmt.bindBlob(8, metaBytes);
-                    else insStmt.bindNull(8);
-                    if (hasPreview) insStmt.bindString(9, r.previewPath);
-                    else insStmt.bindNull(9);
-                    insStmt.bindLong(10, dehyd);
-                    insStmt.bindLong(11, capTs);
-                    insStmt.executeInsert();
-                }
-                written++;
-            }
-            db.setTransactionSuccessful();
-        } catch (Throwable ignored) {
-        } finally {
-            if (updWithPreview != null) try { updWithPreview.close(); } catch (Throwable ignored) {}
-            if (updKeepPreview != null) try { updKeepPreview.close(); } catch (Throwable ignored) {}
-            if (insStmt != null) try { insStmt.close(); } catch (Throwable ignored) {}
-            if (db != null && inTx) try { db.endTransaction(); } catch (Throwable ignored) {}
-        }
-        if (written > 0 && db != null && (shadowInsertTick.addAndGet(written) & 127) < written) {
-            pruneShadowOverflow(db);
+        }, 0);
+        if (written > 0 && (shadowInsertTick.addAndGet(written) & 127) < written) {
+            try {
+                pruneShadowOverflow(getWritableDatabase());
+            } catch (Throwable ignored) {}
         }
     }
 
     private void pruneShadowOverflow(SQLiteDatabase db) {
         if (db == null) return;
+        List<Long> evictRowIds = new ArrayList<>();
         List<long[]> evictedKeys = new ArrayList<>();
         List<String> evictedPaths = new ArrayList<>();
+        // NEVER evict shadow rows belonging to deleted messages (TABLE_DELETED) or Anti-Delete pinned previews!
         try (Cursor c = db.rawQuery(
-                "SELECT " + COL_ACCOUNT + ", " + COL_SHADOW_DIALOG_ID + ", " + COL_SHADOW_MSG_ID + ", " + COL_SHADOW_PREVIEW_PATH
-                        + " FROM " + TABLE_SHADOW_MESSAGES
-                        + " ORDER BY " + COL_SHADOW_CAPTURED_AT + " DESC LIMIT -1 OFFSET " + MAX_SHADOW_MESSAGES_ROWS,
+                "SELECT s.rowid, s." + COL_ACCOUNT + ", s." + COL_SHADOW_DIALOG_ID + ", s." + COL_SHADOW_MSG_ID
+                        + ", s." + COL_SHADOW_PREVIEW_PATH
+                        + " FROM " + TABLE_SHADOW_MESSAGES + " s"
+                        + " WHERE NOT EXISTS ("
+                        + "   SELECT 1 FROM " + TABLE_DELETED + " d"
+                        + "   WHERE d." + COL_ACCOUNT + " = s." + COL_ACCOUNT
+                        + "     AND d." + COL_DEL_DIALOG_ID + " = s." + COL_SHADOW_DIALOG_ID
+                        + "     AND d." + COL_DEL_MSG_ID + " = s." + COL_SHADOW_MSG_ID
+                        + " )"
+                        + " ORDER BY s." + COL_SHADOW_CAPTURED_AT + " DESC LIMIT -1 OFFSET " + MAX_SHADOW_MESSAGES_ROWS,
                 null)) {
             while (c != null && c.moveToNext()) {
-                evictedKeys.add(new long[]{c.getInt(0), c.getLong(1), c.getInt(2)});
-                String p = c.isNull(3) ? "" : c.getString(3);
+                long rowId = c.getLong(0);
+                int acc = normAccount(c.getInt(1));
+                long did = c.getLong(2);
+                int mid = c.getInt(3);
+                String p = c.isNull(4) ? "" : c.getString(4);
+                if (isMessageDeleted(acc, did, mid)) {
+                    continue;
+                }
+                if (p != null && !p.isEmpty() && ColgramInfiniteStorage.isAntiDeletePinned(p)) {
+                    continue;
+                }
+                evictRowIds.add(rowId);
+                evictedKeys.add(new long[]{acc, did, mid});
                 if (p != null && !p.isEmpty()) {
                     evictedPaths.add(p);
                 }
             }
         } catch (Throwable ignored) {}
-        if (evictedKeys.isEmpty()) return;
+        if (evictRowIds.isEmpty()) return;
+        SQLiteStatement delStmt = null;
+        boolean inTx = false;
         try {
-            db.execSQL("DELETE FROM " + TABLE_SHADOW_MESSAGES + " WHERE rowid IN ("
-                    + "SELECT rowid FROM " + TABLE_SHADOW_MESSAGES
-                    + " ORDER BY " + COL_SHADOW_CAPTURED_AT + " DESC LIMIT -1 OFFSET " + MAX_SHADOW_MESSAGES_ROWS + ");");
-        } catch (Throwable ignored) {}
+            delStmt = db.compileStatement("DELETE FROM " + TABLE_SHADOW_MESSAGES + " WHERE rowid=?");
+            db.beginTransaction();
+            inTx = true;
+            for (int i = 0; i < evictRowIds.size(); i++) {
+                delStmt.clearBindings();
+                delStmt.bindLong(1, evictRowIds.get(i));
+                delStmt.executeUpdateDelete();
+            }
+            db.setTransactionSuccessful();
+        } catch (Throwable ignored) {
+            return;
+        } finally {
+            if (delStmt != null) try { delStmt.close(); } catch (Throwable ignored) {}
+            if (inTx) try { db.endTransaction(); } catch (Throwable ignored) {}
+        }
         for (long[] triple : evictedKeys) {
-            shadowPreviewCache.remove(accountMsgKey((int) triple[0], triple[1], (int) triple[2]));
+            String k = accountMsgKey((int) triple[0], triple[1], (int) triple[2]);
+            if (shadowPreviewCache != null) shadowPreviewCache.remove(k);
+            if (shadowPreviewKnownMissing != null) shadowPreviewKnownMissing.remove(k);
         }
         for (String p : evictedPaths) {
             deleteShadowPreviewFileSafe(p);
@@ -2095,6 +2337,7 @@ public class ColgramDatabase extends SQLiteOpenHelper {
         if (previewPath == null || previewPath.isEmpty()) return;
         try {
             if (!previewPath.contains("shadow_previews")) return;
+            if (ColgramInfiniteStorage.isAntiDeletePinned(previewPath)) return;
             java.io.File f = new java.io.File(previewPath);
             if (f.isFile()) {
                 //noinspection ResultOfMethodCallIgnored
@@ -2108,16 +2351,19 @@ public class ColgramDatabase extends SQLiteOpenHelper {
     }
 
     public void clearShadowPreviewPath(int account, long dialogId, int messageId) {
-        if (dialogId == 0L || messageId <= 0) return;
+        if (!isValidMessageIdForDialog(dialogId, messageId)) return;
         int acc = normAccount(account);
-        shadowPreviewCache.remove(accountMsgKey(acc, dialogId, messageId));
-        try {
+        String key = accountMsgKey(acc, dialogId, messageId);
+        if (shadowPreviewCache != null) shadowPreviewCache.remove(key);
+        if (shadowPreviewKnownMissing != null) shadowPreviewKnownMissing.put(key, Boolean.TRUE);
+        runWithDbRetry("db_clear_shadow_preview", () -> {
             ContentValues cv = new ContentValues();
             cv.putNull(COL_SHADOW_PREVIEW_PATH);
             getWritableDatabase().update(TABLE_SHADOW_MESSAGES, cv,
                     COL_ACCOUNT + "=? AND " + COL_SHADOW_DIALOG_ID + "=? AND " + COL_SHADOW_MSG_ID + "=?",
                     new String[]{String.valueOf(acc), String.valueOf(dialogId), String.valueOf(messageId)});
-        } catch (Throwable ignored) {}
+            return Boolean.TRUE;
+        }, Boolean.FALSE);
     }
 
     public void markShadowDehydrated(long dialogId, int messageId, boolean dehydrated) {
@@ -2125,26 +2371,60 @@ public class ColgramDatabase extends SQLiteOpenHelper {
     }
 
     public void markShadowDehydrated(int account, long dialogId, int messageId, boolean dehydrated) {
-        if (dialogId == 0L || messageId <= 0) return;
+        if (!isValidMessageIdForDialog(dialogId, messageId)) return;
         int acc = normAccount(account);
-        try {
+        runWithDbRetry("db_mark_shadow_dehyd", () -> {
             ContentValues v = new ContentValues();
             v.put(COL_SHADOW_DEHYDRATED, dehydrated ? 1 : 0);
             getWritableDatabase().update(TABLE_SHADOW_MESSAGES, v,
                     COL_ACCOUNT + "=? AND " + COL_SHADOW_DIALOG_ID + "=? AND " + COL_SHADOW_MSG_ID + "=?",
                     new String[]{String.valueOf(acc), String.valueOf(dialogId), String.valueOf(messageId)});
-        } catch (Throwable ignored) {}
+            return Boolean.TRUE;
+        }, Boolean.FALSE);
     }
 
-    /** O(1) UI-safe lookup for Lazy Shadow Vault WebP micro-preview path. */
+    /** O(1) UI-safe access-order LRU lookup for Lazy Shadow Vault WebP micro-preview path with SQLite fallback on miss. */
     public String getShadowPreviewPath(long dialogId, int messageId) {
         return getShadowPreviewPath(0, dialogId, messageId);
     }
 
     public String getShadowPreviewPath(int account, long dialogId, int messageId) {
-        if (dialogId == 0L || messageId <= 0) return null;
+        if (!isValidMessageIdForDialog(dialogId, messageId)) return null;
         prepareCacheForLookup();
-        return shadowPreviewCache.get(accountMsgKey(account, dialogId, messageId));
+        int acc = normAccount(account);
+        String key = accountMsgKey(acc, dialogId, messageId);
+        String cached = shadowPreviewCache != null ? shadowPreviewCache.get(key) : null;
+        if (cached != null) {
+            return cached.isEmpty() ? null : cached;
+        }
+        if (shadowPreviewKnownMissing != null && Boolean.TRUE.equals(shadowPreviewKnownMissing.get(key))) {
+            return null;
+        }
+        if (isMainThreadSafe()) {
+            // Never block UI thread on SQLite; warm cache asynchronously for subsequent binds.
+            ColgramHookHandler.runOnHookIo(() -> lookupShadowPreviewFromSqlite(acc, dialogId, messageId, key));
+            return null;
+        }
+        return lookupShadowPreviewFromSqlite(acc, dialogId, messageId, key);
+    }
+
+    private String lookupShadowPreviewFromSqlite(int acc, long dialogId, int messageId, String key) {
+        try (Cursor c = getReadableDatabase().query(TABLE_SHADOW_MESSAGES,
+                new String[]{COL_SHADOW_PREVIEW_PATH},
+                COL_ACCOUNT + "=? AND " + COL_SHADOW_DIALOG_ID + "=? AND " + COL_SHADOW_MSG_ID + "=?",
+                new String[]{String.valueOf(acc), String.valueOf(dialogId), String.valueOf(messageId)},
+                null, null, null, "1")) {
+            if (c != null && c.moveToFirst() && !c.isNull(0)) {
+                String path = c.getString(0);
+                if (path != null && !path.isEmpty() && new java.io.File(path).isFile()) {
+                    if (shadowPreviewCache != null) shadowPreviewCache.put(key, path);
+                    if (shadowPreviewKnownMissing != null) shadowPreviewKnownMissing.remove(key);
+                    return path;
+                }
+            }
+            if (shadowPreviewKnownMissing != null) shadowPreviewKnownMissing.put(key, Boolean.TRUE);
+        } catch (Throwable ignored) {}
+        return null;
     }
 
     public ShadowMessageRecord getShadowMessageRecord(long dialogId, int messageId) {
@@ -2152,7 +2432,7 @@ public class ColgramDatabase extends SQLiteOpenHelper {
     }
 
     public ShadowMessageRecord getShadowMessageRecord(int account, long dialogId, int messageId) {
-        if (dialogId == 0L || messageId <= 0) return null;
+        if (!isValidMessageIdForDialog(dialogId, messageId)) return null;
         int acc = normAccount(account);
         try (Cursor c = getReadableDatabase().query(TABLE_SHADOW_MESSAGES,
                 new String[]{COL_SHADOW_SENDER_ID, COL_SHADOW_DATE_SEC, COL_SHADOW_MEDIA_TYPE,
@@ -2177,6 +2457,121 @@ public class ColgramDatabase extends SQLiteOpenHelper {
             }
         } catch (Throwable ignored) {}
         return null;
+    }
+
+    // --- Peer Profile History (name / username / bio / avatar diffs) ---
+
+    public boolean recordPeerProfileSnapshot(int account, long peerId, String name,
+                                             String username, String about, long photoId) {
+        return recordPeerProfileSnapshot(account, peerId, name, username, about, photoId, System.currentTimeMillis());
+    }
+
+    /**
+     * Records a peer profile snapshot into {@link #TABLE_PROFILE_HISTORY} ONLY when at least one
+     * tracked field (name, username, about, photoId) changed from the newest stored snapshot.
+     * Null string fields inherit the previous snapshot's value (partial Telegram updates).
+     */
+    public boolean recordPeerProfileSnapshot(int account, long peerId, String name,
+                                             String username, String about, long photoId, long capturedAtMs) {
+        if (peerId == 0L) return false;
+        int acc = normAccount(account);
+        String key = accountDialogKey(acc, peerId);
+        ProfileHistoryEntry cached = latestProfileCache != null ? latestProfileCache.get(key) : null;
+        if (cached != null) {
+            String effName = name != null ? name : cached.name;
+            String effUser = username != null ? username : cached.username;
+            String effAbout = about != null ? about : cached.about;
+            long effPhoto = photoId >= 0L ? photoId : cached.photoId;
+            if (effName.equals(cached.name)
+                    && effUser.equals(cached.username)
+                    && effAbout.equals(cached.about)
+                    && effPhoto == cached.photoId) {
+                return false;
+            }
+        }
+        return Boolean.TRUE.equals(runWithDbRetry("db_record_profile_hist", () -> {
+            SQLiteDatabase db = getWritableDatabase();
+            String prevName = "";
+            String prevUser = "";
+            String prevAbout = "";
+            long prevPhoto = 0L;
+            boolean hasPrev = false;
+            try (Cursor c = db.query(TABLE_PROFILE_HISTORY,
+                    new String[]{COL_PROF_NAME, COL_PROF_USERNAME, COL_PROF_ABOUT, COL_PROF_PHOTO_ID},
+                    COL_ACCOUNT + "=? AND " + COL_PROF_PEER_ID + "=?",
+                    new String[]{String.valueOf(acc), String.valueOf(peerId)},
+                    null, null, COL_PROF_ID + " DESC", "1")) {
+                if (c != null && c.moveToFirst()) {
+                    hasPrev = true;
+                    prevName = c.isNull(0) ? "" : c.getString(0);
+                    prevUser = c.isNull(1) ? "" : c.getString(1);
+                    prevAbout = c.isNull(2) ? "" : c.getString(2);
+                    prevPhoto = c.getLong(3);
+                }
+            }
+            String effName = name != null ? name : (hasPrev ? prevName : "");
+            String effUser = username != null ? username : (hasPrev ? prevUser : "");
+            String effAbout = about != null ? about : (hasPrev ? prevAbout : "");
+            long effPhoto = photoId >= 0L ? photoId : (hasPrev ? prevPhoto : 0L);
+
+            if (hasPrev
+                    && effName.equals(prevName)
+                    && effUser.equals(prevUser)
+                    && effAbout.equals(prevAbout)
+                    && effPhoto == prevPhoto) {
+                if (latestProfileCache != null) {
+                    latestProfileCache.put(key, new ProfileHistoryEntry(
+                            acc, peerId, prevName, prevUser, prevAbout, prevPhoto, normalizeEpochMillis(capturedAtMs)));
+                }
+                return Boolean.FALSE;
+            }
+            long tsMs = normalizeEpochMillis(capturedAtMs);
+            ContentValues cv = new ContentValues();
+            cv.put(COL_ACCOUNT, acc);
+            cv.put(COL_PROF_PEER_ID, peerId);
+            cv.put(COL_PROF_NAME, effName);
+            cv.put(COL_PROF_USERNAME, effUser);
+            cv.put(COL_PROF_ABOUT, effAbout);
+            cv.put(COL_PROF_PHOTO_ID, effPhoto);
+            cv.put(COL_PROF_CAPTURED_AT, tsMs);
+            db.insert(TABLE_PROFILE_HISTORY, null, cv);
+            if (latestProfileCache != null) {
+                latestProfileCache.put(key, new ProfileHistoryEntry(
+                        acc, peerId, effName, effUser, effAbout, effPhoto, tsMs));
+            }
+            return Boolean.TRUE;
+        }, Boolean.FALSE));
+    }
+
+    public List<ProfileHistoryEntry> getPeerProfileHistory(long peerId) {
+        return getPeerProfileHistory(0, peerId);
+    }
+
+    public List<ProfileHistoryEntry> getPeerProfileHistory(int account, long peerId) {
+        List<ProfileHistoryEntry> out = new ArrayList<>();
+        if (peerId == 0L) return out;
+        int acc = normAccount(account);
+        try (Cursor c = getReadableDatabase().query(TABLE_PROFILE_HISTORY,
+                new String[]{COL_PROF_NAME, COL_PROF_USERNAME, COL_PROF_ABOUT, COL_PROF_PHOTO_ID, COL_PROF_CAPTURED_AT},
+                COL_ACCOUNT + "=? AND " + COL_PROF_PEER_ID + "=?",
+                new String[]{String.valueOf(acc), String.valueOf(peerId)},
+                null, null, COL_PROF_CAPTURED_AT + " ASC, " + COL_PROF_ID + " ASC")) {
+            if (c != null) {
+                while (c.moveToNext()) {
+                    out.add(new ProfileHistoryEntry(
+                            acc,
+                            peerId,
+                            c.isNull(0) ? "" : c.getString(0),
+                            c.isNull(1) ? "" : c.getString(1),
+                            c.isNull(2) ? "" : c.getString(2),
+                            c.getLong(3),
+                            normalizeEpochMillis(c.getLong(4))));
+                }
+            }
+        } catch (Throwable t) {
+            ColgramCrashGuard.recordNonFatal("db_get_profile_hist", t);
+        }
+        return out;
     }
 
     public int getShadowMessageCount() {

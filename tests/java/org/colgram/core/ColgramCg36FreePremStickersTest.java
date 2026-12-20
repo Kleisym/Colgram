@@ -237,19 +237,20 @@ public final class ColgramCg36FreePremStickersTest {
             long now = System.currentTimeMillis();
             unrelated.setLastModified(now - 2L * 3600L * 1000L);
 
-            for (int i = 0; i < 30; i++) {
+            int totalFiles = ColgramFreePremiumStickers.CACHE_MAX_FILES + 6;
+            for (int i = 0; i < totalFiles; i++) {
                 File f = new File(tmpDir, ColgramFreePremiumStickers.buildSanitizedCacheFileName(1000L + i, "webp", now + i));
                 try (FileOutputStream fos = new FileOutputStream(f)) {
                     fos.write(payload);
                 }
                 long mtime = (i < 4)
                         ? (now - ColgramFreePremiumStickers.CACHE_MAX_AGE_MS - 60_000L)
-                        : (now - (30 - i) * 1000L);
+                        : (now - (totalFiles - i) * 1000L);
                 f.setLastModified(mtime);
             }
 
             int pruned = ColgramFreePremiumStickers.pruneStaleCacheFiles(tmpDir, now);
-            check(pruned >= 7, "pruneStaleCacheFiles must trim expired + >24 overflow (pruned=" + pruned + ")");
+            check(pruned >= 6, "pruneStaleCacheFiles must trim expired + >CACHE_MAX_FILES overflow (pruned=" + pruned + ")");
             check(unrelated.isFile(), "unrelated Telegram cache files must NEVER be deleted");
 
             File[] remaining = tmpDir.listFiles((d, n) -> n.startsWith(ColgramFreePremiumStickers.CACHE_FILE_PREFIX));

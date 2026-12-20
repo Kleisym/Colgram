@@ -68,6 +68,20 @@ public final class ColgramAiAgentTools {
 
     private ColgramAiAgentTools() {}
 
+    private static void triggerGhostOfflineAllAccountsReflective() {
+        try {
+            Class<?> qb = Class.forName("org.telegram.ui.ColgramQuickBarView");
+            qb.getMethod("triggerGhostOfflineAllAccounts").invoke(null);
+        } catch (Throwable ignored) {}
+    }
+
+    private static void flushPendingLocalReadsAllAccountsReflective() {
+        try {
+            Class<?> qb = Class.forName("org.telegram.ui.ColgramQuickBarView");
+            qb.getMethod("flushPendingLocalReadsAllAccounts").invoke(null);
+        } catch (Throwable ignored) {}
+    }
+
     public static boolean looksLikeSettingsStatusQuery(String rawQuery) {
         if (rawQuery == null || rawQuery.trim().isEmpty()) return false;
         String l = rawQuery.trim().toLowerCase(Locale.ROOT);
@@ -180,6 +194,11 @@ public final class ColgramAiAgentTools {
                 ColgramConfig.setGhostTypingEnabled(state);
                 ColgramConfig.setGhostOnlineEnabled(state);
                 ColgramConfig.setStealthStoriesEnabled(state);
+                if (state) {
+                    triggerGhostOfflineAllAccountsReflective();
+                } else {
+                    flushPendingLocalReadsAllAccountsReflective();
+                }
                 return new DirectCommandResult(true, verb + " полный режим призрака (скрыты онлайн, прочтение, печать и просмотр сторис).", "");
             }
             if (containsAny(l, "скрыть печать", "не показывать печать", "печать")) {
@@ -188,10 +207,16 @@ public final class ColgramAiAgentTools {
             }
             if (containsAny(l, "скрыть прочтен", "не читать", "галочки прочт")) {
                 ColgramConfig.setGhostReadEnabled(state);
+                if (!state) {
+                    flushPendingLocalReadsAllAccountsReflective();
+                }
                 return new DirectCommandResult(true, verb + " скрытие прочтения сообщений.", "");
             }
             if (containsAny(l, "скрыть онлайн", "офлайн режим", "статус онлайн")) {
                 ColgramConfig.setGhostOnlineEnabled(state);
+                if (state) {
+                    triggerGhostOfflineAllAccountsReflective();
+                }
                 return new DirectCommandResult(true, verb + " скрытие статуса «в сети».", "");
             }
             if (containsAny(l, "антиудал", "anti-delete", "antidelete", "сохранение удал")) {
@@ -208,6 +233,11 @@ public final class ColgramAiAgentTools {
             }
             if (containsAny(l, "максимальн", "анонимност")) {
                 ColgramConfig.setMaxAnonymityEnabled(state);
+                if (state) {
+                    triggerGhostOfflineAllAccountsReflective();
+                } else if (!ColgramConfig.isGhostReadEnabled()) {
+                    flushPendingLocalReadsAllAccountsReflective();
+                }
                 return new DirectCommandResult(true, verb + " максимальную анонимность Colgram.", "");
             }
             if (containsAny(l, "dpi", "обход блокир", "обходник")) {

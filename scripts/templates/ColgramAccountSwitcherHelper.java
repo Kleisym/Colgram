@@ -660,8 +660,63 @@ public final class ColgramAccountSwitcherHelper {
         fragment.showDialog(sheet);
     }
 
+    private static final java.util.concurrent.atomic.AtomicBoolean VAULT_RESTORE_IN_PROGRESS =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+
+    private static void performLogoutAndDrain(int targetSlot) {
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            MessagesController.getInstance(targetSlot).performLogout(0);
+            return;
+        }
+        final java.util.concurrent.CountDownLatch logoutLatch = new java.util.concurrent.CountDownLatch(1);
+        AndroidUtilities.runOnUIThread(() -> {
+            try {
+                MessagesController.getInstance(targetSlot).performLogout(0);
+            } finally {
+                logoutLatch.countDown();
+            }
+        });
+        try {
+            logoutLatch.await(3, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        }
+        final java.util.concurrent.CountDownLatch storageLatch = new java.util.concurrent.CountDownLatch(1);
+        try {
+            org.telegram.messenger.MessagesStorage.getInstance(targetSlot).getStorageQueue()
+                    .postRunnable(storageLatch::countDown);
+            storageLatch.await(2, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (Throwable ignored) {
+            storageLatch.countDown();
+        }
+        final java.util.concurrent.CountDownLatch stageLatch = new java.util.concurrent.CountDownLatch(1);
+        try {
+            org.telegram.messenger.Utilities.stageQueue.postRunnable(stageLatch::countDown);
+            stageLatch.await(1, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (Throwable ignored) {
+            stageLatch.countDown();
+        }
+    }
+
+    private static void clearPendingExportPassphrase() {
+        char[] prev = pendingExportPassphrase;
+        pendingExportPassphrase = null;
+        if (prev != null) {
+            java.util.Arrays.fill(prev, '\0');
+        }
+    }
+
+    private static void clearPendingSingleExportBytes() {
+        byte[] prev = pendingSingleExportBytes;
+        pendingSingleExportBytes = null;
+        if (prev != null) {
+            java.util.Arrays.fill(prev, (byte) 0);
+        }
+    }
+
     private static void restoreVaultAccountAndRelaunch(Activity activity, ColgramAccountManager.VaultEntry entry) {
-        Context ctx = activity.getApplicationContext();
+        if (activity == null || entry == null) return;
+        final Context ctx = activity.getApplicationContext();
         // If already present in a native slot, switch cleanly without restart.
         for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
             UserConfig cfg = UserConfig.getInstance(a);
@@ -675,53 +730,76 @@ public final class ColgramAccountSwitcherHelper {
                 }
             }
         }
-
-        Integer freeSlot = findFreeNativeSlot();
-        int targetSlot;
-        if (freeSlot != null) {
-            targetSlot = freeSlot;
-        } else {
-            boolean[] pinned = new boolean[UserConfig.MAX_ACCOUNT_COUNT];
-            long[] lastUsed = new long[UserConfig.MAX_ACCOUNT_COUNT];
-            for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
-                UserConfig cfg = UserConfig.getInstance(a);
-                long uid = cfg.getCurrentUser() != null ? cfg.getCurrentUser().id : cfg.getClientUserId();
-                pinned[a] = ColgramAccountManager.isAccountPinned(ctx, uid, a);
-                lastUsed[a] = cfg.loginTime;
-            }
-            targetSlot = ColgramAccountVaultPolicy.pickEvictableSlotAllowPinnedFallback(
-                    pinned, lastUsed, UserConfig.selectedAccount);
-        }
-
-        ColgramAccountManager.VaultBundle bundle = ColgramAccountManager.readVaultBundle(ctx, entry.vaultKey);
-        if (bundle == null) {
-            ColgramUiKit.showNotice(ctx, R.drawable.msg_info, "Ошибка расшифровки аккаунта", true);
+        if (!VAULT_RESTORE_IN_PROGRESS.compareAndSet(false, true)) {
+            ColgramUiKit.showNotice(ctx, R.drawable.msg_info, "Переключение аккаунта уже выполняется…", false);
             return;
         }
+        org.telegram.messenger.Utilities.globalQueue.postRunnable(() -> {
+            try {
+                Integer freeSlot = findFreeNativeSlot();
+                int targetSlot;
+                if (freeSlot != null) {
+                    targetSlot = freeSlot;
+                } else {
+                    boolean[] pinned = new boolean[UserConfig.MAX_ACCOUNT_COUNT];
+                    long[] lastUsed = new long[UserConfig.MAX_ACCOUNT_COUNT];
+                    for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
+                        UserConfig cfg = UserConfig.getInstance(a);
+                        long uid = cfg.getCurrentUser() != null ? cfg.getCurrentUser().id : cfg.getClientUserId();
+                        pinned[a] = ColgramAccountManager.isAccountPinned(ctx, uid, a);
+                        lastUsed[a] = cfg.loginTime;
+                    }
+                    targetSlot = ColgramAccountVaultPolicy.pickEvictableSlotAllowPinnedFallback(
+                            pinned, lastUsed, UserConfig.selectedAccount);
+                }
 
-        if (UserConfig.getInstance(targetSlot).isClientActivated()) {
-            if (!archiveNativeSlot(ctx, targetSlot)) {
-                ColgramUiKit.showNotice(ctx, R.drawable.msg_info, "Не удалось сохранить текущий слот", true);
-                return;
+                ColgramAccountManager.VaultBundle bundle = ColgramAccountManager.readVaultBundle(ctx, entry.vaultKey);
+                if (bundle == null) {
+                    AndroidUtilities.runOnUIThread(() ->
+                            ColgramUiKit.showNotice(ctx, R.drawable.msg_info, "Ошибка расшифровки аккаунта", true));
+                    return;
+                }
+
+                if (UserConfig.getInstance(targetSlot).isClientActivated()) {
+                    if (!archiveNativeSlot(ctx, targetSlot)) {
+                        AndroidUtilities.runOnUIThread(() ->
+                                ColgramUiKit.showNotice(ctx, R.drawable.msg_info, "Не удалось сохранить текущий слот", true));
+                        return;
+                    }
+                    performLogoutAndDrain(targetSlot);
+                    ColgramAccountManager.clearBotTokenForSlot(ctx, targetSlot);
+                    ColgramPostButtonsBridge.clearAllForAccount(targetSlot);
+                }
+
+                if (!ColgramAccountManager.writeVaultBundleToSlot(ctx, bundle, targetSlot)) {
+                    AndroidUtilities.runOnUIThread(() ->
+                            ColgramUiKit.showNotice(ctx, R.drawable.msg_info, "Ошибка записи сессии в слот", true));
+                    return;
+                }
+
+                AndroidUtilities.runOnUIThread(() -> {
+                    ColgramUiKit.showNotice(ctx, R.drawable.msg_secret, "Переключение на " + entry.name + "...", false);
+                    try {
+                        Intent relaunch = ctx.getPackageManager().getLaunchIntentForPackage(ctx.getPackageName());
+                        if (relaunch != null) {
+                            relaunch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
+                            if (!activity.isFinishing() && !activity.isDestroyed()) {
+                                activity.startActivity(relaunch);
+                            } else {
+                                ctx.startActivity(relaunch);
+                            }
+                        }
+                    } catch (Throwable ignored) {}
+                    AndroidUtilities.runOnUIThread(() ->
+                            android.os.Process.killProcess(android.os.Process.myPid()), 220L);
+                });
+            } catch (Throwable t) {
+                AndroidUtilities.runOnUIThread(() ->
+                        ColgramUiKit.showNotice(ctx, R.drawable.msg_info, "Ошибка переключения: " + t.getMessage(), true));
+            } finally {
+                VAULT_RESTORE_IN_PROGRESS.set(false);
             }
-            MessagesController.getInstance(targetSlot).performLogout(0);
-            ColgramAccountManager.clearBotTokenForSlot(ctx, targetSlot);
-            ColgramPostButtonsBridge.clearAllForAccount(targetSlot);
-        }
-
-        if (!ColgramAccountManager.writeVaultBundleToSlot(ctx, bundle, targetSlot)) {
-            ColgramUiKit.showNotice(ctx, R.drawable.msg_info, "Ошибка записи сессии в слот", true);
-            return;
-        }
-
-        ColgramUiKit.showNotice(ctx, R.drawable.msg_secret, "Переключение на " + entry.name + "...", false);
-        Intent relaunch = ctx.getPackageManager().getLaunchIntentForPackage(ctx.getPackageName());
-        if (relaunch != null) {
-            relaunch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
-            activity.startActivity(relaunch);
-        }
-        AndroidUtilities.runOnUIThread(() ->
-                android.os.Process.killProcess(android.os.Process.myPid()), 90);
+        });
     }
 
     private static Integer findFreeNativeSlot() {
@@ -1123,7 +1201,11 @@ public final class ColgramAccountSwitcherHelper {
     }
 
     private static void launchSingleAccountSaveIntent(Activity activity, byte[] encryptedBytes, String fileName) {
-        if (activity == null || activity.isFinishing()) return;
+        if (activity == null || activity.isFinishing()) {
+            if (encryptedBytes != null) java.util.Arrays.fill(encryptedBytes, (byte) 0);
+            return;
+        }
+        clearPendingSingleExportBytes();
         pendingSingleExportBytes = encryptedBytes;
         try {
             Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
@@ -1132,7 +1214,7 @@ public final class ColgramAccountSwitcherHelper {
             intent.putExtra(Intent.EXTRA_TITLE, fileName);
             activity.startActivityForResult(intent, REQ_EXPORT_SINGLE_ACCOUNT);
         } catch (Throwable t) {
-            pendingSingleExportBytes = null;
+            clearPendingSingleExportBytes();
             ColgramUiKit.showNotice(activity.getApplicationContext(), R.drawable.msg_info,
                     "Не удалось открыть сохранение файла: " + t.getMessage(), true);
         }
@@ -1264,23 +1346,7 @@ public final class ColgramAccountSwitcherHelper {
             if (!archiveNativeSlot(ctx, targetSlot)) {
                 throw new IllegalStateException("Не удалось зашифровать занятый слот в сейф");
             }
-            if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
-                MessagesController.getInstance(targetSlot).performLogout(0);
-            } else {
-                final java.util.concurrent.CountDownLatch logoutLatch = new java.util.concurrent.CountDownLatch(1);
-                AndroidUtilities.runOnUIThread(() -> {
-                    try {
-                        MessagesController.getInstance(targetSlot).performLogout(0);
-                    } finally {
-                        logoutLatch.countDown();
-                    }
-                });
-                try {
-                    logoutLatch.await(3, java.util.concurrent.TimeUnit.SECONDS);
-                } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
-                }
-            }
+            performLogoutAndDrain(targetSlot);
             ColgramAccountManager.clearBotTokenForSlot(ctx, targetSlot);
             ColgramPostButtonsBridge.clearAllForAccount(targetSlot);
         }
@@ -1316,6 +1382,7 @@ public final class ColgramAccountSwitcherHelper {
     /** Opens Android SAF save dialog to export a portable passphrase-encrypted full backup. */
     public static void launchPersistentBackupExport(Activity activity, char[] optionalPassphrase) {
         if (activity == null || activity.isFinishing()) return;
+        clearPendingExportPassphrase();
         pendingExportPassphrase = optionalPassphrase != null && optionalPassphrase.length > 0
                 ? java.util.Arrays.copyOf(optionalPassphrase, optionalPassphrase.length) : null;
         try {
@@ -1323,7 +1390,7 @@ public final class ColgramAccountSwitcherHelper {
                     ColgramPersistentBackup.buildCreateBackupIntent(),
                     ColgramPersistentBackup.REQ_EXPORT_PERSISTENT_BACKUP);
         } catch (Throwable t) {
-            pendingExportPassphrase = null;
+            clearPendingExportPassphrase();
             ColgramUiKit.showNotice(activity.getApplicationContext(), R.drawable.msg_info,
                     "Не удалось открыть сохранение файла: " + t.getMessage(), true);
         }
@@ -1335,6 +1402,7 @@ public final class ColgramAccountSwitcherHelper {
             final byte[] payload = pendingSingleExportBytes;
             pendingSingleExportBytes = null;
             if (activity == null || resultCode != Activity.RESULT_OK || data == null || data.getData() == null || payload == null) {
+                if (payload != null) java.util.Arrays.fill(payload, (byte) 0);
                 return true;
             }
             final android.net.Uri uri = data.getData();
@@ -1349,6 +1417,8 @@ public final class ColgramAccountSwitcherHelper {
                 } catch (Throwable t) {
                     AndroidUtilities.runOnUIThread(() ->
                             ColgramUiKit.showNotice(appCtx, R.drawable.msg_info, "Ошибка записи .colgram-acc: " + t.getMessage(), true));
+                } finally {
+                    java.util.Arrays.fill(payload, (byte) 0);
                 }
             });
             return true;
@@ -1427,7 +1497,7 @@ public final class ColgramAccountSwitcherHelper {
                                     "Введите пароль для расшифровки .colgram-settings",
                                     "Пароль", null,
                                     android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD,
-                                    true, false, true, "Импортировать",
+                                    true, !org.colgram.core.ColgramHookHandler.shouldBypassFlagSecure(), true, "Импортировать",
                                     rawPass -> {
                                         if (rawPass == null || rawPass.isEmpty()) return;
                                         final char[] chars = rawPass.toCharArray();
@@ -1473,7 +1543,7 @@ public final class ColgramAccountSwitcherHelper {
             return false;
         }
         if (activity == null || resultCode != Activity.RESULT_OK || data == null || data.getData() == null) {
-            pendingExportPassphrase = null;
+            clearPendingExportPassphrase();
             return true;
         }
         final android.net.Uri uri = data.getData();

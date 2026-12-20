@@ -345,6 +345,8 @@ def _patch_profile_activity(repo_path: str, eol_patch_fn) -> None:
                 "                if (!colgramFromFakeChat\n"
                 "                        && org.colgram.core.ColgramConfig.isFakeChatEnabled()\n"
                 "                        && !isBot\n"
+                "                        && userId != 0\n"
+                "                        && userId != getUserConfig().getClientUserId()\n"
                 "                        && currentEncryptedChat == null\n"
                 "                        && userId != UserObject.VERIFY\n"
                 "                        && userId != UserObject.REPLY_BOT) {\n"
@@ -355,6 +357,31 @@ def _patch_profile_activity(repo_path: str, eol_patch_fn) -> None:
         "ProfileActivity.java 3-dot menu item colgram_open_fake_chat (stealth-hidden from fake chat)",
         eol_patch_fn,
         marker="// colgram-fake-chat-profile-menu",
+    )
+    # Upgrade already-patched ProfileActivity menu guard to exclude self/zero userId
+    _patch_first_matching(
+        profile,
+        [
+            (
+                "                if (!colgramFromFakeChat\n"
+                "                        && org.colgram.core.ColgramConfig.isFakeChatEnabled()\n"
+                "                        && !isBot\n"
+                "                        && currentEncryptedChat == null\n"
+                "                        && userId != UserObject.VERIFY\n"
+                "                        && userId != UserObject.REPLY_BOT) {",
+                "                if (!colgramFromFakeChat\n"
+                "                        && org.colgram.core.ColgramConfig.isFakeChatEnabled()\n"
+                "                        && !isBot\n"
+                "                        && userId != 0\n"
+                "                        && userId != getUserConfig().getClientUserId()\n"
+                "                        && currentEncryptedChat == null\n"
+                "                        && userId != UserObject.VERIFY\n"
+                "                        && userId != UserObject.REPLY_BOT) {",
+            ),
+        ],
+        "ProfileActivity.java upgrade fakechat menu guard (self/zero check)",
+        eol_patch_fn,
+        marker="",
     )
 
     # 3b. 3-dot menu shortcut for groups & channels (chatId != 0), stealth-hidden from fake chat
@@ -421,6 +448,9 @@ def _patch_launch_activity_debug_preview(repo_path: str, eol_patch_fn) -> None:
         "                    presentFragment(new ProxyListActivity());\n"
         "                    return true;\n"
         "                case \"fakechat\":\n"
+        "                    if (!org.colgram.core.ColgramConfig.isFakeChatEnabled()) {\n"
+        "                        return false;\n"
+        "                    }\n"
         "                    presentFragment(new ColgramFakeChatListActivity());\n"
         "                    return true;\n"
         "                case \"fakechat-demo\":\n"
@@ -470,6 +500,26 @@ def _patch_launch_activity_debug_preview(repo_path: str, eol_patch_fn) -> None:
         "LaunchActivity.java colgram://fakechat + debug-only fakechat-demo preview route",
         eol_patch_fn,
         marker="// colgram-fakechat-debug-preview-v3",
+    )
+    # Upgrade already-patched LaunchActivity colgram://fakechat route to gate on isFakeChatEnabled()
+    _patch_first_matching(
+        launch,
+        [
+            (
+                "                case \"fakechat\":\n"
+                "                    presentFragment(new ColgramFakeChatListActivity());\n"
+                "                    return true;",
+                "                case \"fakechat\":\n"
+                "                    if (!org.colgram.core.ColgramConfig.isFakeChatEnabled()) {\n"
+                "                        return false;\n"
+                "                    }\n"
+                "                    presentFragment(new ColgramFakeChatListActivity());\n"
+                "                    return true;",
+            ),
+        ],
+        "LaunchActivity.java gate colgram://fakechat on ColgramConfig.isFakeChatEnabled()",
+        eol_patch_fn,
+        marker="",
     )
 
 

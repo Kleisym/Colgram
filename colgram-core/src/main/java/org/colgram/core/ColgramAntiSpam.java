@@ -129,11 +129,13 @@ public final class ColgramAntiSpam {
 
     public static void saveCredentials(Context context, int account, String apiId, String apiHash,
                                        String phone, String password) {
+        String cleanHash = apiHash == null ? "" : apiHash.trim();
+        String rawPass = password == null ? "" : password;
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
                 .putString(KEY_API_ID + account, apiId == null ? "" : apiId.trim())
-                .putString(KEY_API_HASH + account, apiHash == null ? "" : apiHash.trim())
+                .putString(KEY_API_HASH + account, cleanHash.isEmpty() ? "" : ColgramConfig.sealBotSecret(cleanHash))
                 .putString(KEY_PHONE + account, phone == null ? "" : phone.trim())
-                .putString(KEY_PASSWORD + account, password == null ? "" : password)
+                .putString(KEY_PASSWORD + account, rawPass.isEmpty() ? "" : ColgramConfig.sealBotSecret(rawPass))
                 .apply();
     }
 
@@ -142,7 +144,7 @@ public final class ColgramAntiSpam {
     }
 
     public static String getApiHash(Context context, int account) {
-        return prefs(context).getString(KEY_API_HASH + account, "");
+        return ColgramConfig.unsealBotSecret(prefs(context).getString(KEY_API_HASH + account, ""));
     }
 
     public static String getPhone(Context context, int account) {
@@ -150,7 +152,7 @@ public final class ColgramAntiSpam {
     }
 
     public static String getPassword(Context context, int account) {
-        return prefs(context).getString(KEY_PASSWORD + account, "");
+        return ColgramConfig.unsealBotSecret(prefs(context).getString(KEY_PASSWORD + account, ""));
     }
 
     /** Whether the userbot should be auto-started on next launch. */
@@ -233,6 +235,9 @@ public final class ColgramAntiSpam {
                 out = ColgramPythonEngine.executeCode(
                         "import colgram_antispam as _a\nprint(_a.stop())\n");
             }
+            if (out == null) {
+                return "CPython еще не готов, не удалось остановить анти-спам";
+            }
             setEnabled(context, account, false);
             Log.i(TAG, "anti-spam stop requested: " + out);
             return null;
@@ -263,11 +268,11 @@ public final class ColgramAntiSpam {
     /** Push the login code or 2FA password that a parked provider is waiting for. */
     public static boolean submitCredentials(String code, String password) {
         try {
-            ColgramPythonEngine.executeCode(
+            String out = ColgramPythonEngine.executeCode(
                     "import colgram_antispam as _a\n"
                             + "_a.submit_credentials(code=" + pyJavaString(code) + ", password="
                             + pyJavaString(password) + ")\n");
-            return true;
+            return out != null;
         } catch (Throwable t) {
             Log.w(TAG, "submitCredentials failed: " + t.getMessage());
             return false;

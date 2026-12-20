@@ -178,9 +178,9 @@ class Cg36WarpUiStateContractsTest(unittest.TestCase):
             "detailCell.setAlpha(1.0f);",
         ):
             self.assertIn(sym, settings_src, f"Missing ColgramSettingsActivity invariant: {sym}")
-        # Verify onResume refreshes cloudflareWarpRow & reconciles live state
+        # Verify onResume refreshes cloudflareWarpRow & reconciles live state via buildVisibleNetworkState()
         on_resume = _extract_method(settings_src, "public void onResume()")
-        self.assertIn("ColgramWarpTunnel.verifyLiveState(getContext())", on_resume)
+        self.assertIn("buildVisibleNetworkState()", on_resume)
         self.assertIn("if (cloudflareWarpRow >= 0) listAdapter.notifyItemChanged(cloudflareWarpRow);", on_resume)
 
         # Ensure cg34_settings_patches (invoked unconditionally by apply-patches.py after

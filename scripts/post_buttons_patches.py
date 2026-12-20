@@ -755,26 +755,55 @@ def _patch_chat_activity_enter_view(repo_path: str, eol_patch_fn) -> None:
     )
 
     # 5. Mode B dispatch handoff + empty-text staged-media send in processSendingText
-    _upgrade_or_replace(
+    _upgrade_any(
         enter,
         (
             "        int maxLength = accountInstance.getMessagesController().getMaxMessageLength();\n"
             "        if (text.length() != 0) {"
         ),
         (
-            "        int maxLength = accountInstance.getMessagesController().getMaxMessageLength();\n"
-            "        if (text.length() != 0) {\n"
-            "            // colgram-post-buttons-mode-b-handoff\n"
-            "            if (parentFragment != null && parentFragment.colgramHasPendingPostButtons()\n"
-            "                    && !org.telegram.ui.ColgramPostButtonsBridge.isBotAccount(currentAccount)) {\n"
-            "                if (parentFragment.colgramSendTextWithPendingButtons(text, notify, (scheduleDate != 0 || isInScheduleMode()) ? Math.max(1, scheduleDate) : 0, this::colgramUpdatePostButtonsBadge)) {\n"
-            "                    if (delegate != null && parentFragment != null && (scheduleDate != 0) == parentFragment.isInScheduleMode()) {\n"
-            "                        delegate.prepareMessageSending();\n"
-            "                    }\n"
-            "                    return true;\n"
-            "                }\n"
-            "                return false;\n"
-            "            }"
+            (
+                "        int maxLength = accountInstance.getMessagesController().getMaxMessageLength();\n"
+                "        if (text.length() != 0) {\n"
+                "            // colgram-post-buttons-mode-b-handoff\n"
+                "            if (parentFragment != null && parentFragment.colgramHasPendingPostButtons()\n"
+                "                    && !org.telegram.ui.ColgramPostButtonsBridge.isBotAccount(currentAccount)) {\n"
+                "                if (parentFragment.colgramSendTextWithPendingButtons(text, notify, (scheduleDate != 0 || isInScheduleMode()) ? Math.max(1, scheduleDate) : 0, this::colgramUpdatePostButtonsBadge)) {\n"
+                "                    if (delegate != null && parentFragment != null && (scheduleDate != 0) == parentFragment.isInScheduleMode()) {\n"
+                "                        delegate.prepareMessageSending();\n"
+                "                    }\n"
+                "                    return true;\n"
+                "                }\n"
+                "                return false;\n"
+                "            }"
+            ),
+            (
+                "        int maxLength = accountInstance.getMessagesController().getMaxMessageLength();\n"
+                "        // colgram-post-buttons-mode-b-handoff\n"
+                "        if (parentFragment != null && parentFragment.colgramHasPendingPostButtons()\n"
+                "                && (text.length() != 0 || parentFragment.colgramHasPendingStagedMedia())) {\n"
+                "            if (!org.telegram.ui.ColgramPostButtonsBridge.isBotAccount(currentAccount)) {\n"
+                "                if (parentFragment.colgramSendTextWithPendingButtons(text, notify, (scheduleDate != 0 || isInScheduleMode()) ? Math.max(1, scheduleDate) : 0, this::colgramUpdatePostButtonsBadge)) {\n"
+                "                    colgramDeferClearOnExternalSend = true;\n"
+                "                    if (delegate != null && parentFragment != null && (scheduleDate != 0) == parentFragment.isInScheduleMode()) {\n"
+                "                        delegate.prepareMessageSending();\n"
+                "                    }\n"
+                "                    return true;\n"
+                "                }\n"
+                "                return false;\n"
+                "            } else if (text.length() == 0 && parentFragment.colgramHasPendingStagedMedia()) {\n"
+                "                if (org.telegram.ui.ColgramPostButtonsBridge.sendStagedBotMediaFromDraft(parentFragment, text, notify)) {\n"
+                "                    colgramDeferClearOnExternalSend = true;\n"
+                "                    if (delegate != null && parentFragment != null && (scheduleDate != 0) == parentFragment.isInScheduleMode()) {\n"
+                "                        delegate.prepareMessageSending();\n"
+                "                    }\n"
+                "                    return true;\n"
+                "                }\n"
+                "                return false;\n"
+                "            }\n"
+                "        }\n"
+                "        if (text.length() != 0) {"
+            ),
         ),
         (
             "        int maxLength = accountInstance.getMessagesController().getMaxMessageLength();\n"
@@ -782,12 +811,16 @@ def _patch_chat_activity_enter_view(repo_path: str, eol_patch_fn) -> None:
             "        if (parentFragment != null && parentFragment.colgramHasPendingPostButtons()\n"
             "                && (text.length() != 0 || parentFragment.colgramHasPendingStagedMedia())) {\n"
             "            if (!org.telegram.ui.ColgramPostButtonsBridge.isBotAccount(currentAccount)) {\n"
+            "                boolean colgramWasSending = org.telegram.ui.ColgramPostButtonsBridge.isSending(currentAccount, dialog_id);\n"
             "                if (parentFragment.colgramSendTextWithPendingButtons(text, notify, (scheduleDate != 0 || isInScheduleMode()) ? Math.max(1, scheduleDate) : 0, this::colgramUpdatePostButtonsBadge)) {\n"
-            "                    colgramDeferClearOnExternalSend = true;\n"
-            "                    if (delegate != null && parentFragment != null && (scheduleDate != 0) == parentFragment.isInScheduleMode()) {\n"
-            "                        delegate.prepareMessageSending();\n"
+            "                    boolean colgramDispatched = !colgramWasSending && org.telegram.ui.ColgramPostButtonsBridge.isSending(currentAccount, dialog_id);\n"
+            "                    if (colgramDispatched) {\n"
+            "                        colgramDeferClearOnExternalSend = true;\n"
+            "                        if (delegate != null && parentFragment != null && (scheduleDate != 0) == parentFragment.isInScheduleMode()) {\n"
+            "                            delegate.prepareMessageSending();\n"
+            "                        }\n"
             "                    }\n"
-            "                    return true;\n"
+            "                    return colgramDispatched;\n"
             "                }\n"
             "                return false;\n"
             "            } else if (text.length() == 0 && parentFragment.colgramHasPendingStagedMedia()) {\n"
@@ -1758,7 +1791,7 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn) -> None:
     )
 
     # 11. Paperclip / Document picker intercept in ChatActivity.didSelectFiles
-    _eol_replace(
+    _upgrade_or_replace(
         chat,
         (
             "            if (hasFiles) {\n"
@@ -1770,6 +1803,21 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn) -> None:
             "                // colgram-post-buttons-did-select-files\n"
             "                if (editingMessageObject == null && ColgramPostButtonsBridge.interceptComposerMediaSend(ChatActivity.this, files, null, caption, captionEntities, true, notify, scheduleDate, invertMedia)) {\n"
             "                    if (hasForwardMessages) {\n"
+            "                        afterMessageSend();\n"
+            "                    }\n"
+            "                    return;\n"
+            "                }\n"
+            "                colgramArmBotMediaIfPending();\n"
+            "                SendMessagesHelper.prepareSendingDocuments(getAccountInstance(), files, files, null, caption, captionEntities, null, dialog_id, replyingMessageObject, getThreadMessage(), null, replyingQuote, editingMessageObject, notify, scheduleDate, scheduleRepeatPeriod, null, getMessageChatSendParams(), effectId, invertMedia, payStars, getSendMonoForumPeerId(), getSendMessageSuggestionParams());\n"
+            "            }"
+        ),
+        (
+            "            if (hasFiles) {\n"
+            "                // colgram-post-buttons-did-select-files\n"
+            "                boolean colgramWasSending = ColgramPostButtonsBridge.isSending(currentAccount, dialog_id);\n"
+            "                if (editingMessageObject == null && ColgramPostButtonsBridge.interceptComposerMediaSend(ChatActivity.this, files, null, caption, captionEntities, true, notify, scheduleDate, invertMedia)) {\n"
+            "                    boolean colgramDispatched = !colgramWasSending && ColgramPostButtonsBridge.isSending(currentAccount, dialog_id);\n"
+            "                    if (colgramDispatched && hasForwardMessages) {\n"
             "                        afterMessageSend();\n"
             "                    }\n"
             "                    return;\n"

@@ -14610,11 +14610,15 @@ _PRE_BYPASS_BG_SPECS = [
 
 
 _SUPERSEDED_PERF_MARKERS = {
-    "MessagesController.java perf #2": "hookShouldPreventDeleteBatch(targetDid, freshKeep",
+    "MessagesController.java perf #2": (
+        "hookShouldPreventDeleteBatch(targetDid, freshKeep",
+        "hookShouldPreventDeleteBatch(currentAccount, targetDid, freshKeep",
+    ),
     "MessagesController.java perf #4": "// Colgram S2: overflow-only local pin order",
     "MessagesController.java perf #5": "// Colgram S2: overflow-only folder pins",
     "MessagesController.java perf #6": "// Colgram S2: overflow-only apply folder pins",
     "MessagesController.java perf #7": "// Colgram S2: clear local pin on server success",
+    "MessagesController.java perf #8": "hookOnMessageEditedWithNewAsync(",
     "MessagesController.java perf #9": "colgramTriggerHotMediaPrefetch(",
     "MessagesStorage.java perf #1": (
         'hookShouldPreventDialogDelete(did, "", colgramDialogMuted);',
@@ -16305,6 +16309,31 @@ def inject_cg42_tgnet_chatload_patches(repo_path):
         new_override = (
             "        // colgram-cg42-keep-cellular-download-cap\n"
             "        // colgram-cg46-media-hol-fix\n"
+            "        // colgram-cg47-smart-cell-chunk-gate\n"
+            "        boolean colgramSmartOrUltraCell = !colgramWifi\n"
+            "                && org.colgram.core.ColgramTrafficSaver.isSmartOrUltraSaverActive(ApplicationLoader.applicationContext);\n"
+            "        if (boost && !forceSmallChunk && !colgramWifi\n"
+            "                && !isSmallOrThumbOrAvatar && !isPreloadVideoOperation\n"
+            "                && totalBytesCount > 1024L * 1024L\n"
+            "                && !ApplicationLoader.isConnectionSlow()\n"
+            "                && priority > FileLoader.PRIORITY_LOW\n"
+            "                && !colgramSmartOrUltraCell) {\n"
+            "            downloadChunkSize = 1024 * 64;\n"
+            "            downloadChunkSizeBig = totalBytesCount >= 1024 * 1024 ? 1024 * 256 : 1024 * 128;\n"
+            "            maxDownloadRequests = 6;\n"
+            "            maxDownloadRequestsBig = 6;\n"
+            "            maxDownloadRequestsAnimation = 6;\n"
+            "        } else if (!colgramWifi && colgramSmartOrUltraCell && !forceSmallChunk) {\n"
+            "            downloadChunkSize = 1024 * 64;\n"
+            "            downloadChunkSizeBig = 1024 * 128;\n"
+            "            maxDownloadRequests = 2;\n"
+            "            maxDownloadRequestsBig = 2;\n"
+            "            maxDownloadRequestsAnimation = 2;\n"
+            "        }"
+        )
+        prev_cg46_v2 = (
+            "        // colgram-cg42-keep-cellular-download-cap\n"
+            "        // colgram-cg46-media-hol-fix\n"
             "        if (boost && !forceSmallChunk && !colgramWifi\n"
             "                && !isSmallOrThumbOrAvatar && !isPreloadVideoOperation\n"
             "                && totalBytesCount > 1024L * 1024L\n"
@@ -16331,14 +16360,42 @@ def inject_cg42_tgnet_chatload_patches(repo_path):
             "        }"
         )
         updated = flo_norm
+        old_cell_branch = (
+            "            } else {\n"
+            "                boolean colgramFastCellStream = colgramIsLargeStream && !ApplicationLoader.isConnectionSlow();\n"
+            "                downloadChunkSize = 1024 * 64;\n"
+            "                downloadChunkSizeBig = colgramFastCellStream ? 1024 * 256 : 1024 * 128;\n"
+            "                maxDownloadRequests = colgramFastCellStream ? 6 : 3;\n"
+            "                maxDownloadRequestsBig = colgramFastCellStream ? 6 : 3;\n"
+            "                maxDownloadRequestsAnimation = colgramFastCellStream ? 6 : 3;\n"
+            "            }"
+        )
+        new_cell_branch = (
+            "            } else {\n"
+            "                boolean colgramSmartOrUltra = org.colgram.core.ColgramTrafficSaver.isSmartOrUltraSaverActive(ApplicationLoader.applicationContext);\n"
+            "                boolean colgramFastCellStream = colgramIsLargeStream && !ApplicationLoader.isConnectionSlow()\n"
+            "                        && priority > FileLoader.PRIORITY_LOW && !colgramSmartOrUltra;\n"
+            "                downloadChunkSize = 1024 * 64;\n"
+            "                downloadChunkSizeBig = colgramFastCellStream ? 1024 * 256 : 1024 * 128;\n"
+            "                int colgramCellReqs = colgramFastCellStream ? 6 : (colgramSmartOrUltra ? 2 : 3);\n"
+            "                maxDownloadRequests = colgramCellReqs;\n"
+            "                maxDownloadRequestsBig = colgramCellReqs;\n"
+            "                maxDownloadRequestsAnimation = colgramCellReqs;\n"
+            "            }"
+        )
+        if old_cell_branch in updated:
+            updated = updated.replace(old_cell_branch, new_cell_branch, 1)
         if "// colgram-cg46-media-hol-fix" in updated:
-            if prev_cg46 in updated:
-                updated = updated.replace(prev_cg46, new_override, 1)
+            if "// colgram-cg47-smart-cell-chunk-gate" not in updated:
+                if prev_cg46_v2 in updated:
+                    updated = updated.replace(prev_cg46_v2, new_override, 1)
+                elif prev_cg46 in updated:
+                    updated = updated.replace(prev_cg46, new_override, 1)
             if stale_cg24_dup in updated:
                 updated = updated.replace(stale_cg24_dup, "", 1)
             if updated != flo_norm:
                 write_text_if_changed(flo_path, updated.replace("\n", flo_eol))
-                print(" [+] Cleaned up FileLoadOperation CG46 marker line (prevents cg24 Pass-2 re-injection)")
+                print(" [+] Upgraded FileLoadOperation CG46/CG47 cellular chunk gate (2x128KB on Smart/Ultra or LOW priority)")
         else:
             old_overrides = (
                 (
@@ -20745,6 +20802,1708 @@ def inject_cg28_visual_ui_patches(repo_path):
     print(" [+] Applied CG28 Visual/Theme/DialogCell/QuickBar patches")
 
 
+def inject_cg47_ui_storage_traffic_patches(repo_path):
+    """CG47: Multi-account Anti-Delete, KeepMedia pin guard, deduped Traffic Saver stats, LaunchActivity orb pause hook."""
+    def _rewrite_cg47(rel_path, transform, label):
+        full = os.path.join(repo_path, *rel_path.split("/"))
+        if not os.path.isfile(full):
+            return
+        with open(full, "r", encoding="utf-8", errors="ignore", newline="") as f:
+            orig = f.read()
+        eol = "\r\n" if "\r\n" in orig else "\n"
+        norm = orig.replace("\r\n", "\n")
+        updated = transform(norm)
+        if updated != norm:
+            write_text_if_changed(full, updated.replace("\n", eol))
+            print(f" [+] {label}")
+
+    # 1. MessagesController.java: pass currentAccount at all 10 account-less ColgramHookHandler call sites.
+    def _patch_mc_multiacct(c):
+        repls = [
+            (
+                "                    if (colgramHasPositivePurge) {\n"
+                "                        org.colgram.core.ColgramHookHandler.purgeMessagesCompletely(targetDid, alreadyDeletedPurge);\n"
+                "                        if (dialogId != targetDid) {\n"
+                "                            org.colgram.core.ColgramHookHandler.purgeMessagesCompletely(dialogId, alreadyDeletedPurge);\n"
+                "                        }\n"
+                "                    }",
+                "                    if (colgramHasPositivePurge) {\n"
+                "                        org.colgram.core.ColgramHookHandler.purgeMessagesCompletely(currentAccount, targetDid, alreadyDeletedPurge);\n"
+                "                        if (dialogId != targetDid) {\n"
+                "                            org.colgram.core.ColgramHookHandler.purgeMessagesCompletely(currentAccount, dialogId, alreadyDeletedPurge);\n"
+                "                        }\n"
+                "                    }",
+            ),
+            (
+                "                if (!freshKeep.isEmpty()) {\n"
+                "                    org.colgram.core.ColgramHookHandler.hookShouldPreventDeleteBatch(targetDid, freshKeep, colgramTargetMuted);",
+                "                if (!freshKeep.isEmpty()) {\n"
+                "                    org.colgram.core.ColgramHookHandler.hookShouldPreventDeleteBatch(currentAccount, targetDid, freshKeep, colgramTargetMuted);",
+            ),
+            (
+                "            org.colgram.core.ColgramHookHandler.recordLiveMediaSnapshot(did, msg.id, mType, localPath, fName, fSize, mime, rid, tlB64);",
+                "            org.colgram.core.ColgramHookHandler.recordLiveMediaSnapshot(currentAccount, did, msg.id, mType, localPath, fName, fSize, mime, rid, tlB64);",
+            ),
+            (
+                "                            org.colgram.core.ColgramHookHandler.recordLiveMessageSnapshot(colgramNewDid, message.id, message.message);",
+                "                            org.colgram.core.ColgramHookHandler.recordLiveMessageSnapshot(currentAccount, colgramNewDid, message.id, message.message, null);",
+            ),
+            (
+                "                        org.colgram.core.ColgramHookHandler.hookOnMessageEditedWithNewAsync(\n"
+                "                                did, colgramEditMsg.id, colgramFallbackPrev, colgramFallbackEnt,\n"
+                "                                colgramEditMsg.message, colgramNewEnt, colgramEditTsMs);",
+                "                        org.colgram.core.ColgramHookHandler.hookOnMessageEditedWithNewAsync(\n"
+                "                                currentAccount, did, colgramEditMsg.id, colgramFallbackPrev, colgramFallbackEnt,\n"
+                "                                colgramEditMsg.message, colgramNewEnt, colgramEditTsMs);",
+            ),
+            (
+                "                            org.colgram.core.ColgramHookHandler.LiveMediaSnapshot colgramLiveSnap =\n"
+                "                                    org.colgram.core.ColgramHookHandler.peekLiveMediaSnapshot(did, colgramEditMsg.id);",
+                "                            org.colgram.core.ColgramHookHandler.LiveMediaSnapshot colgramLiveSnap =\n"
+                "                                    org.colgram.core.ColgramHookHandler.peekLiveMediaSnapshot(currentAccount, did, colgramEditMsg.id);",
+            ),
+            (
+                "                                org.colgram.core.ColgramHookHandler.hookOnMediaReplacedAsync(\n"
+                "                                        did, colgramEditMsg.id, colgramType,\n"
+                "                                        colgramPath, colgramName, colgramSize,\n"
+                "                                        colgramMime, colgramOldId, colgramEditTsMs, colgramMediaTlB64);",
+                "                                org.colgram.core.ColgramHookHandler.hookOnMediaReplacedAsync(\n"
+                "                                        currentAccount, did, colgramEditMsg.id, colgramType,\n"
+                "                                        colgramPath, colgramName, colgramSize,\n"
+                "                                        colgramMime, colgramOldId, colgramEditTsMs, colgramMediaTlB64);",
+            ),
+            (
+                "                                if (org.colgram.core.ColgramConfig.isAntiDeleteEnabled() && (chat.kicked || chat instanceof TLRPC.TL_channelForbidden)) {\n"
+                "                                    org.colgram.core.ColgramHookHandler.hookShouldPreventDialogDelete(dialog.id, chat.title);",
+                "                                if (org.colgram.core.ColgramConfig.isAntiDeleteEnabled() && (chat.kicked || chat instanceof TLRPC.TL_channelForbidden)) {\n"
+                "                                    org.colgram.core.ColgramHookHandler.hookShouldPreventDialogDelete(currentAccount, dialog.id, chat.title, isDialogMuted(dialog.id, 0));",
+            ),
+            (
+                "                                if (org.colgram.core.ColgramConfig.isAntiDeleteEnabled()) {\n"
+                "                                    org.colgram.core.ColgramHookHandler.hookShouldPreventDialogDelete(dialog.id, chat.title);",
+                "                                if (org.colgram.core.ColgramConfig.isAntiDeleteEnabled()) {\n"
+                "                                    org.colgram.core.ColgramHookHandler.hookShouldPreventDialogDelete(currentAccount, dialog.id, chat.title, isDialogMuted(dialog.id, 0));",
+            ),
+        ]
+        for old_s, new_s in repls:
+            if old_s in c:
+                c = c.replace(old_s, new_s, 1)
+        return c
+
+    _rewrite_cg47(
+        "TMessagesProj/src/main/java/org/telegram/messenger/MessagesController.java",
+        _patch_mc_multiacct,
+        "MessagesController.java pass currentAccount at all 10 Anti-Delete/Edit-History hook sites (CG47)",
+    )
+
+    # 1b. MessagesController.java: seal live text+entity+media snapshots on processUpdateArray,
+    #     getDifference, and getChannelDifference before async storageQueue/other_updates run, and
+    #     keep Anti-Delete PM/small-chat/TTL media enqueue mask active even when mobile preset is off.
+    def _patch_mc_antidelete_seal(c):
+        old_new_snap = (
+            "                        if (message.message != null && !message.message.isEmpty()) {\n"
+            "                            org.colgram.core.ColgramHookHandler.recordLiveMessageSnapshot(currentAccount, colgramNewDid, message.id, message.message, null);\n"
+            "                        }"
+        )
+        new_new_snap = (
+            "                        if (message.message != null && !message.message.isEmpty()) {\n"
+            "                            // colgram-cg47-seal-new-entities\n"
+            "                            String colgramNewEnt = (message.entities != null && !message.entities.isEmpty())\n"
+            "                                    ? org.colgram.core.ColgramBotSync.serializeTlEntitiesToJsonString(message.entities) : null;\n"
+            "                            org.colgram.core.ColgramHookHandler.recordLiveMessageSnapshot(currentAccount, colgramNewDid, message.id, message.message, colgramNewEnt);\n"
+            "                        }"
+        )
+        if old_new_snap in c and "// colgram-cg47-seal-new-entities" not in c:
+            c = c.replace(old_new_snap, new_new_snap, 1)
+
+        old_ch_diff = (
+            "                                    if (message instanceof TLRPC.TL_messageEmpty) {\n"
+            "                                        continue;\n"
+            "                                    }\n"
+            "                                    message.unread = !(channelFinal != null && channelFinal.left || (message.out ? outboxValue : inboxValue) >= message.id || message.action instanceof TLRPC.TL_messageActionChannelCreate);"
+        )
+        new_ch_diff = (
+            "                                    if (message instanceof TLRPC.TL_messageEmpty) {\n"
+            "                                        continue;\n"
+            "                                    }\n"
+            "                                    // colgram-cg47-seal-chdiff-snapshot\n"
+            "                                    try {\n"
+            "                                        long colgramChDiffDid = -channelId;\n"
+            "                                        if (colgramChDiffDid != 0L && message.id > 0) {\n"
+            "                                            if (message.message != null && !message.message.isEmpty()) {\n"
+            "                                                String colgramChDiffEnt = (message.entities != null && !message.entities.isEmpty())\n"
+            "                                                        ? org.colgram.core.ColgramBotSync.serializeTlEntitiesToJsonString(message.entities) : null;\n"
+            "                                                org.colgram.core.ColgramHookHandler.recordLiveMessageSnapshot(\n"
+            "                                                        currentAccount, colgramChDiffDid, message.id, message.message, colgramChDiffEnt);\n"
+            "                                            }\n"
+            "                                            if (message.media != null) {\n"
+            "                                                colgramSnapshotLiveMessageMedia(colgramChDiffDid, message);\n"
+            "                                            }\n"
+            "                                        }\n"
+            "                                    } catch (Throwable ignored) {}\n"
+            "                                    message.unread = !(channelFinal != null && channelFinal.left || (message.out ? outboxValue : inboxValue) >= message.id || message.action instanceof TLRPC.TL_messageActionChannelCreate);"
+        )
+        if old_ch_diff in c and "// colgram-cg47-seal-chdiff-snapshot" not in c:
+            c = c.replace(old_ch_diff, new_ch_diff, 1)
+
+        old_diff = (
+            "                                    colgramRecordObservedFromMessage(message);\n"
+            "                                    ColgramNativeColemailerBridge.interceptIncomingSpamPing(currentAccount, message);"
+        )
+        new_diff = (
+            "                                    // colgram-cg47-seal-diff-snapshot\n"
+            "                                    try {\n"
+            "                                        if (message.dialog_id != 0L && message.id > 0) {\n"
+            "                                            if (message.message != null && !message.message.isEmpty()) {\n"
+            "                                                String colgramDiffEnt = (message.entities != null && !message.entities.isEmpty())\n"
+            "                                                        ? org.colgram.core.ColgramBotSync.serializeTlEntitiesToJsonString(message.entities) : null;\n"
+            "                                                org.colgram.core.ColgramHookHandler.recordLiveMessageSnapshot(\n"
+            "                                                        currentAccount, message.dialog_id, message.id, message.message, colgramDiffEnt);\n"
+            "                                            }\n"
+            "                                            if (message.media != null) {\n"
+            "                                                colgramSnapshotLiveMessageMedia(message.dialog_id, message);\n"
+            "                                            }\n"
+            "                                        }\n"
+            "                                    } catch (Throwable ignored) {}\n"
+            "                                    colgramRecordObservedFromMessage(message);\n"
+            "                                    ColgramNativeColemailerBridge.interceptIncomingSpamPing(currentAccount, message);"
+        )
+        if old_diff in c and "// colgram-cg47-seal-diff-snapshot" not in c:
+            c = c.replace(old_diff, new_diff, 1)
+
+        mask_expr = (
+            "(getDownloadController().getAutodownloadMask() | (org.colgram.core.ColgramConfig.isAntiDeleteEnabled() "
+            "&& org.colgram.core.ColgramTrafficSaver.isPreserveAntiDeleteMedia(ApplicationLoader.applicationContext) "
+            "? (DownloadController.AUTODOWNLOAD_TYPE_PHOTO | DownloadController.AUTODOWNLOAD_TYPE_AUDIO | DownloadController.AUTODOWNLOAD_TYPE_VIDEO) : 0))"
+        )
+        for old_put, new_put in (
+            (
+                "getMessagesStorage().putMessages(res.new_messages, true, false, false, getDownloadController().getAutodownloadMask(), 0, 0);",
+                "getMessagesStorage().putMessages(res.new_messages, true, false, false, " + mask_expr + ", 0, 0);",
+            ),
+            (
+                "getMessagesStorage().putMessages(messagesArr, true, true, false, getDownloadController().getAutodownloadMask(), 0, 0);",
+                "getMessagesStorage().putMessages(messagesArr, true, true, false, " + mask_expr + ", 0, 0);",
+            ),
+        ):
+            if old_put in c:
+                c = c.replace(old_put, new_put)
+        return c
+
+    _rewrite_cg47(
+        "TMessagesProj/src/main/java/org/telegram/messenger/MessagesController.java",
+        _patch_mc_antidelete_seal,
+        "MessagesController.java seal text/entity/media snapshots on diff/new updates & preserve Anti-Delete enqueue mask (CG47)",
+    )
+
+    # 2. AutoDeleteMediaTask.java: protect Anti-Delete pinned media in time-based keep_media loop.
+    _rewrite_cg47(
+        "TMessagesProj/src/main/java/org/telegram/messenger/AutoDeleteMediaTask.java",
+        lambda c: c.replace(
+            "                            boolean needDelete = lastUsageTime > 316000000 && lastUsageTime < timeLocal && !usingFilePaths.contains(file.file.getPath());",
+            "                            // colgram-cg47-keepmedia-protect-antidelete\n"
+            "                            boolean needDelete = lastUsageTime > 316000000 && lastUsageTime < timeLocal\n"
+            "                                    && !usingFilePaths.contains(file.file.getPath())\n"
+            "                                    && !org.colgram.core.ColgramStorageCapEnforcer.isProtectedFile(file.file, usingFilePaths, System.currentTimeMillis(), false);",
+            1,
+        ) if "// colgram-cg47-keepmedia-protect-antidelete" not in c else c,
+        "AutoDeleteMediaTask.java protect Anti-Delete pinned media from time-based KeepMedia purge (CG47)",
+    )
+
+    # 3. DownloadController.java: replace per-poll/scroll recordBlockedBytes with deduped recordBlockedOnce / read-only checks.
+    def _patch_dc_dedupe(c):
+        old_auto = (
+            "        if (org.colgram.core.ColgramTrafficSaver.shouldBlockAutoDownload(\n"
+            "                colgramKind, sz, colgramWifi, colgramFg, colgramPmOrSmall, colgramTtl, colgramAntiDel)) {\n"
+            "            return true;\n"
+            "        }"
+        )
+        new_auto = (
+            "        // colgram-cg47-dedupe-blocked-stats\n"
+            "        if (org.colgram.core.ColgramTrafficSaver.canBlockAutoDownload(\n"
+            "                colgramKind, sz, colgramWifi, colgramFg, colgramPmOrSmall, colgramTtl, colgramAntiDel)) {\n"
+            "            String colgramBlkPrefix = colgramKind == org.colgram.core.ColgramTrafficSaver.MEDIA_VIDEO\n"
+            "                    ? \"video:\" : (colgramKind == org.colgram.core.ColgramTrafficSaver.MEDIA_GIF\n"
+            "                    ? \"gif:\" : (colgramKind == org.colgram.core.ColgramTrafficSaver.MEDIA_STORY ? \"story:\" : \"doc:\"));\n"
+            "            org.colgram.core.ColgramTrafficSaver.recordBlockedOnce(\n"
+            "                    ApplicationLoader.applicationContext, colgramBlkPrefix + colgramDid + \":\" + messageObject.getId(), sz);\n"
+            "            return true;\n"
+            "        }"
+        )
+        if old_auto in c and "// colgram-cg47-dedupe-blocked-stats" not in c:
+            c = c.replace(old_auto, new_auto, 1)
+        old_story_poll = (
+            "        if (org.colgram.core.ColgramTrafficSaver.shouldBlockStoryPreload(\n"
+            "                true, 0L, ApplicationLoader.getAutodownloadNetworkType() == StatsController.TYPE_WIFI)) {\n"
+            "            return true;\n"
+            "        }"
+        )
+        new_story_poll = (
+            "        // colgram-cg47-readonly-story-poll\n"
+            "        if (org.colgram.core.ColgramTrafficSaver.canBlockStoryPreload(\n"
+            "                true, 0L, ApplicationLoader.getAutodownloadNetworkType() == StatsController.TYPE_WIFI)) {\n"
+            "            return true;\n"
+            "        }"
+        )
+        if old_story_poll in c and "// colgram-cg47-readonly-story-poll" not in c:
+            c = c.replace(old_story_poll, new_story_poll, 1)
+        return c
+
+    _rewrite_cg47(
+        "TMessagesProj/src/main/java/org/telegram/messenger/DownloadController.java",
+        _patch_dc_dedupe,
+        "DownloadController.java use read-only Traffic Saver checks + deduped recordBlockedOnce (CG47)",
+    )
+
+    # 4. StoriesController.java: dedupe story preload blocked bytes per (dialogId, storyId).
+    _rewrite_cg47(
+        "TMessagesProj/src/main/java/org/telegram/ui/Stories/StoriesController.java",
+        lambda c: c.replace(
+            "        if (org.colgram.core.ColgramTrafficSaver.shouldBlockStoryPreload(colgramStoryIsVideo, colgramStoryBytes, colgramStoryWifi)) {\n"
+            "            return;\n"
+            "        }",
+            "        // colgram-cg47-dedupe-story-blocked\n"
+            "        if (org.colgram.core.ColgramTrafficSaver.canBlockStoryPreload(colgramStoryIsVideo, colgramStoryBytes, colgramStoryWifi)) {\n"
+            "            org.colgram.core.ColgramTrafficSaver.recordBlockedOnce(\n"
+            "                    ApplicationLoader.applicationContext, \"story:\" + dialogId + \":\" + storyItem.id, colgramStoryBytes);\n"
+            "            return;\n"
+            "        }",
+            1,
+        ) if "// colgram-cg47-dedupe-story-blocked" not in c else c,
+        "StoriesController.java use canBlockStoryPreload + deduped recordBlockedOnce (CG47)",
+    )
+
+    # 5. FileLoader.java: offload Anti-Delete auto-pinning off fileLoaderQueue (non-blocking & budgeted).
+    _rewrite_cg47(
+        "TMessagesProj/src/main/java/org/telegram/messenger/FileLoader.java",
+        lambda c: c.replace(
+            "                    if ((colgramPmOrSmall || colgramTtl)\n"
+            "                            && finalFile.length() <= org.colgram.core.ColgramTrafficSaver.ANTI_DELETE_MAX_VIDEO_BYTES) {\n"
+            "                        org.colgram.core.ColgramInfiniteStorage.pinAntiDeleteMedia(\n"
+            "                                ApplicationLoader.applicationContext, colgramDid, colgramMo.getId(), finalFile);\n"
+            "                    }",
+            "                    // colgram-cg47-nonblocking-antidelete-pin\n"
+            "                    long colgramPinLen = finalFile.length();\n"
+            "                    if ((colgramPmOrSmall || colgramTtl)\n"
+            "                            && colgramPinLen > 0L\n"
+            "                            && colgramPinLen <= org.colgram.core.ColgramTrafficSaver.ANTI_DELETE_MAX_VIDEO_BYTES) {\n"
+            "                        final File colgramPinFile = finalFile;\n"
+            "                        final int colgramPinMid = colgramMo.getId();\n"
+            "                        Utilities.globalQueue.postRunnable(() -> org.colgram.core.ColgramInfiniteStorage.pinAntiDeleteMedia(\n"
+            "                                ApplicationLoader.applicationContext, colgramDid, colgramPinMid, colgramPinFile));\n"
+            "                    }",
+            1,
+        ) if "// colgram-cg47-nonblocking-antidelete-pin" not in c else c,
+        "FileLoader.java offload Anti-Delete auto-pinning off fileLoaderQueue (CG47)",
+    )
+
+    # 6. LaunchActivity.java: ensure ColgramGlobalOrbController.setHostPaused(true/false) is wired on fresh & existing trees.
+    def _patch_launch_orb_pause(c):
+        if "ColgramGlobalOrbController.getInstance().setHostPaused(true);" not in c:
+            anchor_pause = "        SpoilerEffect2.pause(true);\n"
+            if anchor_pause in c:
+                c = c.replace(
+                    anchor_pause,
+                    anchor_pause
+                    + "        if (ColgramGlobalOrbController.getInstance() != null) {\n"
+                    + "            ColgramGlobalOrbController.getInstance().setHostPaused(true);\n"
+                    + "        }\n",
+                    1,
+                )
+        if "ColgramGlobalOrbController.getInstance().setHostPaused(false);" not in c:
+            anchor_resume = "        ConnectionsManager.getInstance(currentAccount).setAppPaused(false, false);\n"
+            if anchor_resume in c:
+                c = c.replace(
+                    anchor_resume,
+                    "        if (ColgramGlobalOrbController.getInstance() != null) {\n"
+                    + "            ColgramGlobalOrbController.getInstance().setHostPaused(false);\n"
+                    + "        }\n"
+                    + anchor_resume,
+                    1,
+                )
+        return c
+
+    _rewrite_cg47(
+        "TMessagesProj/src/main/java/org/telegram/ui/LaunchActivity.java",
+        _patch_launch_orb_pause,
+        "LaunchActivity.java ensure ColgramGlobalOrbController.setHostPaused(true/false) wiring (CG47)",
+    )
+
+
+def inject_cg47_ghost_hardening_patches(repo_path):
+    """CG47: Leak-proof Ghost Mode (stageQueue serialization, resend gen counter, backoff retry, reconnect re-offline, RPCs, firewall, UI clamp)."""
+    def _rewrite_ghost(rel_path, transform, label):
+        full = os.path.join(repo_path, *rel_path.split("/"))
+        if not os.path.isfile(full):
+            return
+        with open(full, "r", encoding="utf-8", errors="ignore", newline="") as f:
+            orig = f.read()
+        eol = "\r\n" if "\r\n" in orig else "\n"
+        norm = orig.replace("\r\n", "\n")
+        updated = transform(norm)
+        if updated != norm:
+            write_text_if_changed(full, updated.replace("\n", eol))
+            print(f" [+] {label}")
+
+    def _patch_mc_ghost(c):
+        if "// colgram-cg47-ghost-hardening" not in c:
+            old_block = (
+                "    private int statusRequest;\n"
+                "    private int statusSettingState;\n"
+                "    private boolean offlineSent;\n"
+                "    private final Runnable colgramGhostOfflineRunnable = () -> sendColgramGhostOfflineNow();\n"
+                "    private long colgramLastGhostOfflineAtMs;\n"
+                "\n"
+                "    /**\n"
+                "     * Re-asserts {@code account.updateStatus(offline=true)} after sending activity using a single\n"
+                "     * debounced timer with a >=5s minimum cooldown to prevent redundant status RPC floods.\n"
+                "     */\n"
+                "    public void scheduleGhostOfflineAfterActivity() {\n"
+                "        if (!getUserConfig().isClientActivated()) {\n"
+                "            return;\n"
+                "        }\n"
+                "        if (!org.colgram.core.ColgramHookHandler.shouldStayOffline()) {\n"
+                "            return;\n"
+                "        }\n"
+                "        offlineSent = false;\n"
+                "        statusSettingState = 0;\n"
+                "        long nowMs = android.os.SystemClock.elapsedRealtime();\n"
+                "        long elapsedMs = colgramLastGhostOfflineAtMs > 0L ? Math.max(0L, nowMs - colgramLastGhostOfflineAtMs) : 5000L;\n"
+                "        long delayMs = Math.max(1200L, 5000L - elapsedMs);\n"
+                "        Utilities.stageQueue.cancelRunnable(colgramGhostOfflineRunnable);\n"
+                "        Utilities.stageQueue.postRunnable(colgramGhostOfflineRunnable, delayMs);\n"
+                "    }\n"
+                "\n"
+                "    private void sendColgramGhostOfflineNow() {\n"
+                "        if (!getUserConfig().isClientActivated()) {\n"
+                "            return;\n"
+                "        }\n"
+                "        if (!org.colgram.core.ColgramHookHandler.shouldStayOffline()) {\n"
+                "            return;\n"
+                "        }\n"
+                "        if (statusRequest != 0) {\n"
+                "            return;\n"
+                "        }\n"
+                "        colgramLastGhostOfflineAtMs = android.os.SystemClock.elapsedRealtime();\n"
+                "        statusSettingState = 2;\n"
+                "        TL_account.updateStatus req = new TL_account.updateStatus();\n"
+                "        req.offline = true;\n"
+                "        statusRequest = getConnectionsManager().sendRequest(req, (response, error) -> {\n"
+                "            if (error == null) {\n"
+                "                offlineSent = true;\n"
+                "            }\n"
+                "            statusSettingState = 0;\n"
+                "            statusRequest = 0;\n"
+                "        });\n"
+                "    }"
+            )
+            new_block = (
+                "    // colgram-cg47-ghost-hardening\n"
+                "    private volatile int statusRequest;\n"
+                "    private volatile int statusSettingState;\n"
+                "    private volatile boolean offlineSent;\n"
+                "    private final Runnable colgramGhostOfflineRunnable = () -> sendColgramGhostOfflineNow();\n"
+                "    private volatile long colgramLastGhostOfflineAtMs;\n"
+                "    private static final long[] COLGRAM_GHOST_OFFLINE_BACKOFF_MS = {2000L, 5000L, 15000L, 30000L};\n"
+                "    private volatile boolean colgramPendingGhostOfflineResend;\n"
+                "    private int colgramGhostOfflineGen;\n"
+                "    private int colgramGhostOfflineRetryAttempt;\n"
+                "\n"
+                "    /**\n"
+                "     * Re-asserts {@code account.updateStatus(offline=true)} strictly on Utilities.stageQueue\n"
+                "     * with fast 200ms reaction (1s coalesce), pending-resend tracking, and bounded retries.\n"
+                "     */\n"
+                "    public void scheduleGhostOfflineAfterActivity() {\n"
+                "        if (!getUserConfig().isClientActivated() || !org.colgram.core.ColgramHookHandler.shouldStayOffline()) {\n"
+                "            return;\n"
+                "        }\n"
+                "        if (Utilities.stageQueue == null) {\n"
+                "            return;\n"
+                "        }\n"
+                "        Utilities.stageQueue.postRunnable(() -> {\n"
+                "            if (!getUserConfig().isClientActivated() || !org.colgram.core.ColgramHookHandler.shouldStayOffline()) {\n"
+                "                return;\n"
+                "            }\n"
+                "            offlineSent = false;\n"
+                "            statusSettingState = 0;\n"
+                "            colgramGhostOfflineRetryAttempt = 0;\n"
+                "            if (statusRequest != 0) {\n"
+                "                colgramPendingGhostOfflineResend = true;\n"
+                "            }\n"
+                "            long nowMs = android.os.SystemClock.elapsedRealtime();\n"
+                "            long elapsedMs = colgramLastGhostOfflineAtMs > 0L ? Math.max(0L, nowMs - colgramLastGhostOfflineAtMs) : 1000L;\n"
+                "            long delayMs = Math.max(200L, 1000L - elapsedMs);\n"
+                "            Utilities.stageQueue.cancelRunnable(colgramGhostOfflineRunnable);\n"
+                "            Utilities.stageQueue.postRunnable(colgramGhostOfflineRunnable, delayMs);\n"
+                "        });\n"
+                "    }\n"
+                "\n"
+                "    public void colgramOnConnectedGhostOffline() {\n"
+                "        if (!getUserConfig().isClientActivated() || !org.colgram.core.ColgramHookHandler.shouldStayOffline()) {\n"
+                "            return;\n"
+                "        }\n"
+                "        offlineSent = false;\n"
+                "        colgramGhostOfflineRetryAttempt = 0;\n"
+                "        if (statusRequest != 0) {\n"
+                "            colgramPendingGhostOfflineResend = true;\n"
+                "            return;\n"
+                "        }\n"
+                "        statusSettingState = 0;\n"
+                "        Utilities.stageQueue.cancelRunnable(colgramGhostOfflineRunnable);\n"
+                "        sendColgramGhostOfflineNow();\n"
+                "    }\n"
+                "\n"
+                "    private void sendColgramGhostOfflineNow() {\n"
+                "        if (!getUserConfig().isClientActivated() || !org.colgram.core.ColgramHookHandler.shouldStayOffline()) {\n"
+                "            return;\n"
+                "        }\n"
+                "        if (statusRequest != 0) {\n"
+                "            colgramPendingGhostOfflineResend = true;\n"
+                "            return;\n"
+                "        }\n"
+                "        final int reqGen = ++colgramGhostOfflineGen;\n"
+                "        colgramPendingGhostOfflineResend = false;\n"
+                "        colgramLastGhostOfflineAtMs = android.os.SystemClock.elapsedRealtime();\n"
+                "        statusSettingState = 2;\n"
+                "        TL_account.updateStatus req = new TL_account.updateStatus();\n"
+                "        req.offline = true;\n"
+                "        statusRequest = getConnectionsManager().sendRequest(req, (response, error) -> Utilities.stageQueue.postRunnable(() -> {\n"
+                "            if (reqGen != colgramGhostOfflineGen) {\n"
+                "                return;\n"
+                "            }\n"
+                "            statusSettingState = 0;\n"
+                "            statusRequest = 0;\n"
+                "            if (!getUserConfig().isClientActivated() || !org.colgram.core.ColgramHookHandler.shouldStayOffline()) {\n"
+                "                colgramPendingGhostOfflineResend = false;\n"
+                "                colgramGhostOfflineRetryAttempt = 0;\n"
+                "                return;\n"
+                "            }\n"
+                "            if (colgramPendingGhostOfflineResend) {\n"
+                "                colgramPendingGhostOfflineResend = false;\n"
+                "                colgramGhostOfflineRetryAttempt = 0;\n"
+                "                Utilities.stageQueue.cancelRunnable(colgramGhostOfflineRunnable);\n"
+                "                sendColgramGhostOfflineNow();\n"
+                "                return;\n"
+                "            }\n"
+                "            if (error == null) {\n"
+                "                offlineSent = true;\n"
+                "                colgramGhostOfflineRetryAttempt = 0;\n"
+                "            } else {\n"
+                "                offlineSent = false;\n"
+                "                if (colgramGhostOfflineRetryAttempt < COLGRAM_GHOST_OFFLINE_BACKOFF_MS.length) {\n"
+                "                    long retryMs = COLGRAM_GHOST_OFFLINE_BACKOFF_MS[colgramGhostOfflineRetryAttempt++];\n"
+                "                    Utilities.stageQueue.cancelRunnable(colgramGhostOfflineRunnable);\n"
+                "                    Utilities.stageQueue.postRunnable(colgramGhostOfflineRunnable, retryMs);\n"
+                "                }\n"
+                "            }\n"
+                "        }));\n"
+                "    }"
+            )
+            if old_block in c:
+                c = c.replace(old_block, new_block, 1)
+        old_ao_cancel = (
+            "                if (statusRequest != 0) {\n"
+            "                    getConnectionsManager().cancelRequest(statusRequest, true);\n"
+            "                }\n"
+            "                TL_account.updateStatus req = new TL_account.updateStatus();\n"
+            "                req.offline = false;"
+        )
+        new_ao_cancel = (
+            "                colgramGhostOfflineGen++;\n"
+            "                colgramPendingGhostOfflineResend = false;\n"
+            "                colgramGhostOfflineRetryAttempt = 0;\n"
+            "                if (statusRequest != 0) {\n"
+            "                    getConnectionsManager().cancelRequest(statusRequest, true);\n"
+            "                }\n"
+            "                TL_account.updateStatus req = new TL_account.updateStatus();\n"
+            "                req.offline = false;"
+        )
+        if old_ao_cancel in c and "colgramGhostOfflineGen++;" not in c:
+            c = c.replace(old_ao_cancel, new_ao_cancel, 1)
+        old_timer_ghost = (
+            "                if (statusSettingState != 2 && !offlineSent) {\n"
+            "                    statusSettingState = 2;\n"
+            "                    if (statusRequest != 0) {\n"
+            "                        getConnectionsManager().cancelRequest(statusRequest, true);\n"
+            "                    }\n"
+            "                    TL_account.updateStatus req = new TL_account.updateStatus();\n"
+            "                    req.offline = true;\n"
+            "                    statusRequest = getConnectionsManager().sendRequest(req, (response, error) -> {\n"
+            "                        if (error == null) {\n"
+            "                            offlineSent = true;\n"
+            "                        }\n"
+            "                        statusSettingState = 0;\n"
+            "                        statusRequest = 0;\n"
+            "                    });\n"
+            "                }"
+        )
+        new_timer_ghost = (
+            "                // colgram-cg47-timer-ghost-unified\n"
+            "                if (statusSettingState != 2 && !offlineSent) {\n"
+            "                    sendColgramGhostOfflineNow();\n"
+            "                }"
+        )
+        if old_timer_ghost in c and "// colgram-cg47-timer-ghost-unified" not in c:
+            c = c.replace(old_timer_ghost, new_timer_ghost, 1)
+        return c
+
+    _rewrite_ghost(
+        "TMessagesProj/src/main/java/org/telegram/messenger/MessagesController.java",
+        _patch_mc_ghost,
+        "MessagesController.java harden Ghost offline scheduling, resend gen, and retry backoff (CG47)",
+    )
+
+    def _patch_cm_ghost(c):
+        old_online_rpcs = (
+            "                || object instanceof TLRPC.TL_messages_deleteMessages\n"
+            "                || object instanceof TLRPC.TL_channels_deleteMessages;\n"
+            "    }"
+        )
+        new_online_rpcs = (
+            "                // colgram-cg47-ghost-rpcs\n"
+            "                || object instanceof TLRPC.TL_messages_deleteMessages\n"
+            "                || object instanceof TLRPC.TL_channels_deleteMessages\n"
+            "                || object instanceof TLRPC.TL_messages_saveDraft\n"
+            "                || object instanceof TLRPC.TL_messages_addPollAnswer\n"
+            "                || object instanceof TLRPC.TL_messages_deletePollAnswer\n"
+            "                || object instanceof TLRPC.TL_messages_getBotCallbackAnswer\n"
+            "                || object instanceof TLRPC.TL_messages_toggleTodoCompleted\n"
+            "                || object instanceof TLRPC.TL_messages_sendQuickReplyMessages\n"
+            "                || object instanceof TLRPC.TL_messages_sendWebViewData\n"
+            "                || object instanceof TLRPC.TL_channels_joinChannel\n"
+            "                || object instanceof TLRPC.TL_messages_importChatInvite;\n"
+            "    }"
+        )
+        if old_online_rpcs in c and "// colgram-cg47-ghost-rpcs" not in c:
+            c = c.replace(old_online_rpcs, new_online_rpcs, 1)
+        old_typing_fw = (
+            "        if (org.colgram.core.ColgramConfig.isGhostTypingEnabled()\n"
+            "                && object instanceof TLRPC.TL_messages_setTyping) {\n"
+            "            return true;\n"
+            "        }"
+        )
+        new_typing_fw = (
+            "        // colgram-cg47-ghost-fw-typing-draft\n"
+            "        if (org.colgram.core.ColgramConfig.isGhostTypingEnabled()\n"
+            "                && (object instanceof TLRPC.TL_messages_setTyping\n"
+            "                        || object instanceof TLRPC.TL_messages_setEncryptedTyping)) {\n"
+            "            return true;\n"
+            "        }\n"
+            "        if ((org.colgram.core.ColgramConfig.isGhostTypingEnabled()\n"
+            "                || org.colgram.core.ColgramConfig.isGhostOnlineEnabled())\n"
+            "                && object instanceof TLRPC.TL_messages_saveDraft) {\n"
+            "            return true;\n"
+            "        }"
+        )
+        if old_typing_fw in c and "// colgram-cg47-ghost-fw-typing-draft" not in c:
+            c = c.replace(old_typing_fw, new_typing_fw, 1)
+        old_views = (
+            "        if (object instanceof TLRPC.TL_messages_getMessagesViews\n"
+            "                && org.colgram.core.ColgramConfig.isGhostReadEnabled()) {\n"
+            "            ((TLRPC.TL_messages_getMessagesViews) object).increment = false;\n"
+            "        }"
+        )
+        new_views = (
+            "        // colgram-cg47-ghost-views-online\n"
+            "        if (object instanceof TLRPC.TL_messages_getMessagesViews\n"
+            "                && (org.colgram.core.ColgramConfig.isGhostReadEnabled()\n"
+            "                        || org.colgram.core.ColgramConfig.isGhostOnlineEnabled())) {\n"
+            "            ((TLRPC.TL_messages_getMessagesViews) object).increment = false;\n"
+            "        }"
+        )
+        if old_views in c and "// colgram-cg47-ghost-views-online" not in c:
+            c = c.replace(old_views, new_views, 1)
+        old_session = (
+            "    public static void onSessionCreated(final int currentAccount) {\n"
+            "        if (ColgramGuestProxyService.inProbeProcess()) return;\n"
+            "        Utilities.stageQueue.postRunnable(() -> AccountInstance.getInstance(currentAccount).getMessagesController().getDifference());\n"
+            "    }"
+        )
+        new_session = (
+            "    public static void onSessionCreated(final int currentAccount) {\n"
+            "        if (ColgramGuestProxyService.inProbeProcess()) return;\n"
+            "        // colgram-cg47-ghost-session-offline\n"
+            "        Utilities.stageQueue.postRunnable(() -> {\n"
+            "            MessagesController colgramMc = AccountInstance.getInstance(currentAccount).getMessagesController();\n"
+            "            colgramMc.getDifference();\n"
+            "            colgramMc.colgramOnConnectedGhostOffline();\n"
+            "        });\n"
+            "    }"
+        )
+        if old_session in c and "// colgram-cg47-ghost-session-offline" not in c:
+            c = c.replace(old_session, new_session, 1)
+        old_conn = (
+            "                MessagesController colgramMc = AccountInstance.getInstance(currentAccount).getMessagesController();\n"
+            "                colgramMc.colgramEnsureAlwaysOnlineTick();\n"
+            "                colgramMc.colgramFlushPendingLocalReadsIfGhostOff();"
+        )
+        new_conn = (
+            "                // colgram-cg47-ghost-connected-offline\n"
+            "                MessagesController colgramMc = AccountInstance.getInstance(currentAccount).getMessagesController();\n"
+            "                colgramMc.colgramOnConnectedGhostOffline();\n"
+            "                colgramMc.colgramEnsureAlwaysOnlineTick();\n"
+            "                colgramMc.colgramFlushPendingLocalReadsIfGhostOff();"
+        )
+        if old_conn in c and "// colgram-cg47-ghost-connected-offline" not in c:
+            c = c.replace(old_conn, new_conn, 1)
+        return c
+
+    _rewrite_ghost(
+        "TMessagesProj/src/main/java/org/telegram/tgnet/ConnectionsManager.java",
+        _patch_cm_ghost,
+        "ConnectionsManager.java harden Ghost online RPCs, draft/encrypted-typing firewall, views, and reconnect offline (CG47)",
+    )
+
+    def _patch_chat_mentions_clamp(c):
+        old_clamp = (
+            "            newMentionsCount = colgramTooLongMentions;\n"
+            "            if (prevSetUnreadCount != newUnreadMessageCount) {\n"
+            "                if (sideControlsButtonsLayout != null) {\n"
+            "                    sideControlsButtonsLayout.setButtonCount(ChatActivitySideControlsButtonsLayout.BUTTON_PAGE_DOWN,  newUnreadMessageCount, openAnimationEnded);\n"
+            "                }\n"
+            "                prevSetUnreadCount = newUnreadMessageCount;\n"
+            "                updatePagedownButtonVisibility(true);\n"
+            "            }\n"
+            "            if (newMentionsCount != differenceTooLong.dialog.unread_mentions_count) {\n"
+            "                newMentionsCount = differenceTooLong.dialog.unread_mentions_count;"
+        )
+        new_clamp = (
+            "            // colgram-cg47-keep-clamped-mentions\n"
+            "            int colgramPrevMentionsCount = newMentionsCount;\n"
+            "            newMentionsCount = colgramTooLongMentions;\n"
+            "            if (prevSetUnreadCount != newUnreadMessageCount) {\n"
+            "                if (sideControlsButtonsLayout != null) {\n"
+            "                    sideControlsButtonsLayout.setButtonCount(ChatActivitySideControlsButtonsLayout.BUTTON_PAGE_DOWN,  newUnreadMessageCount, openAnimationEnded);\n"
+            "                }\n"
+            "                prevSetUnreadCount = newUnreadMessageCount;\n"
+            "                updatePagedownButtonVisibility(true);\n"
+            "            }\n"
+            "            if (colgramPrevMentionsCount != colgramTooLongMentions) {\n"
+            "                newMentionsCount = colgramTooLongMentions;"
+        )
+        if old_clamp in c and "// colgram-cg47-keep-clamped-mentions" not in c:
+            c = c.replace(old_clamp, new_clamp, 1)
+        return c
+
+    _rewrite_ghost(
+        "TMessagesProj/src/main/java/org/telegram/ui/ChatActivity.java",
+        _patch_chat_mentions_clamp,
+        "ChatActivity.java preserve Ghost-Read clamped newMentionsCount on differenceTooLong (CG47)",
+    )
+
+
+def inject_cg47_seal_net_news_patches(repo_path):
+    """CG47 seal: blank-shimmer channel resolve, News/emoji starvation, Ghost/noforwards/FLAG_SECURE/Secret/TTL/STT/Translator."""
+    def _rewrite_seal(rel_path, transform, label):
+        full = os.path.join(repo_path, *rel_path.split("/"))
+        if not os.path.isfile(full):
+            return
+        with open(full, "r", encoding="utf-8", errors="ignore", newline="") as f:
+            orig = f.read()
+        eol = "\r\n" if "\r\n" in orig else "\n"
+        norm = orig.replace("\r\n", "\n")
+        updated = transform(norm)
+        if updated != norm:
+            write_text_if_changed(full, updated.replace("\n", eol))
+            print(f" [+] {label}")
+
+    # 1. ChatActivity.java: resolve retry on connect, forceReset stale waitingForLoad, shortPoll guid cleanup, retry budget 4, noforwards unify.
+    def _patch_chat_seal(c):
+        if "// colgram-cg47-seal-retry-on-connect" not in c:
+            old_conn_v1 = (
+                "        } else if (id == NotificationCenter.didUpdateConnectionState) {\n"
+                "            int state = ConnectionsManager.getInstance(account).getConnectionState();\n"
+                "            // colgram-cg36-retry-on-connect\n"
+                "            if (state == ConnectionsManager.ConnectionStateConnected\n"
+                "                    && !finishing && !forceHistoryEmpty\n"
+                "                    && messages.isEmpty()\n"
+                "                    && currentEncryptedChat == null\n"
+                "                    && (chatMode == 0 || chatMode == MODE_SAVED)\n"
+                "                    && (colgramRetryHistoryOnConnect || (endReached[0] && loadsCount == 0) || (loading && waitingForLoad.isEmpty()))) {\n"
+                "                colgramEmptyLoadRetryCount = 0;\n"
+                "                colgramScheduleEmptyChatHistoryReload(true);\n"
+                "            }"
+            )
+            old_conn_v2 = (
+                "        } else if (id == NotificationCenter.didUpdateConnectionState) {\n"
+                "            int state = ConnectionsManager.getInstance(account).getConnectionState();\n"
+                "            // colgram-cg36-retry-on-connect\n"
+                "            if (state == ConnectionsManager.ConnectionStateConnected\n"
+                "                    && !finishing && !forceHistoryEmpty\n"
+                "                    && colgramAwaitingChannelAccessHash && colgramRetryChannelResolveOnConnect\n"
+                "                    && dialog_id < 0) {\n"
+                "                colgramRetryChannelResolveOnConnect = false;\n"
+                "                colgramStartSafeChannelAccessResolve(-dialog_id);\n"
+                "            }\n"
+                "            if (state == ConnectionsManager.ConnectionStateConnected\n"
+                "                    && !finishing && !forceHistoryEmpty\n"
+                "                    && messages.isEmpty()\n"
+                "                    && currentEncryptedChat == null\n"
+                "                    && (chatMode == 0 || chatMode == MODE_SAVED)\n"
+                "                    && (colgramRetryHistoryOnConnect || (endReached[0] && loadsCount == 0) || (loading && waitingForLoad.isEmpty()))) {\n"
+                "                colgramEmptyLoadRetryCount = 0;\n"
+                "                colgramScheduleEmptyChatHistoryReload(true);\n"
+                "            }"
+            )
+            new_conn = (
+                "        } else if (id == NotificationCenter.didUpdateConnectionState) {\n"
+                "            int state = ConnectionsManager.getInstance(account).getConnectionState();\n"
+                "            // colgram-cg36-retry-on-connect\n"
+                "            // colgram-cg47-seal-retry-on-connect\n"
+                "            if (state == ConnectionsManager.ConnectionStateConnected\n"
+                "                    && !finishing && !forceHistoryEmpty\n"
+                "                    && colgramAwaitingChannelAccessHash\n"
+                "                    && (colgramRetryChannelResolveOnConnect || !colgramChannelResolveInFlight)\n"
+                "                    && dialog_id < 0) {\n"
+                "                colgramRetryChannelResolveOnConnect = false;\n"
+                "                colgramChannelResolveRetryCount = 0;\n"
+                "                colgramStartSafeChannelAccessResolve(-dialog_id);\n"
+                "            }\n"
+                "            if (state == ConnectionsManager.ConnectionStateConnected\n"
+                "                    && !finishing && !forceHistoryEmpty\n"
+                "                    && messages.isEmpty()\n"
+                "                    && currentEncryptedChat == null\n"
+                "                    && (chatMode == 0 || chatMode == MODE_SAVED)\n"
+                "                    && (colgramRetryHistoryOnConnect || (endReached[0] && loadsCount == 0) || (loading && waitingForLoad.isEmpty()))) {\n"
+                "                boolean colgramForceResetStale = !colgramAwaitingChannelAccessHash && colgramRetryHistoryOnConnect && !waitingForLoad.isEmpty();\n"
+                "                colgramEmptyLoadRetryCount = 0;\n"
+                "                colgramScheduleEmptyChatHistoryReload(true, colgramForceResetStale);\n"
+                "            }"
+            )
+            if old_conn_v2 in c:
+                c = c.replace(old_conn_v2, new_conn, 1)
+            elif old_conn_v1 in c:
+                c = c.replace(old_conn_v1, new_conn, 1)
+
+        if "// colgram-cg47-seal-shortpoll-guid" not in c:
+            old_guid = (
+                "                try {\n"
+                "                    getMessagesStorage().cancelTasksForGuid(classGuid);\n"
+                "                } catch (Throwable ignored) {}\n"
+                "                classGuid = ConnectionsManager.generateClassGuid();"
+            )
+            new_guid = (
+                "                try {\n"
+                "                    getMessagesStorage().cancelTasksForGuid(classGuid);\n"
+                "                } catch (Throwable ignored) {}\n"
+                "                // colgram-cg47-seal-shortpoll-guid\n"
+                "                final int colgramOldGuid = classGuid;\n"
+                "                if (currentChat != null && ChatObject.isChannel(currentChat)) {\n"
+                "                    getMessagesController().startShortPoll(currentChat, colgramOldGuid, true);\n"
+                "                }\n"
+                "                classGuid = ConnectionsManager.generateClassGuid();\n"
+                "                if (currentChat != null && ChatObject.isChannel(currentChat)) {\n"
+                "                    getMessagesController().startShortPoll(currentChat, classGuid, false);\n"
+                "                }"
+            )
+            if old_guid in c:
+                c = c.replace(old_guid, new_guid, 1)
+
+        if "// colgram-cg47-seal-retry-budget4" not in c:
+            old_r1 = (
+                "                        && (!waitingForLoad.isEmpty() || colgramKnownNonEmpty)\n"
+                "                        && colgramEmptyLoadRetryCount < 2;"
+            )
+            new_r1 = (
+                "                        // colgram-cg47-seal-retry-budget4\n"
+                "                        && (!waitingForLoad.isEmpty() || colgramKnownNonEmpty)\n"
+                "                        && colgramEmptyLoadRetryCount < 4;"
+            )
+            old_r2 = "|| (colgramAroundFallbackTried && colgramEmptyLoadRetryCount < 2));"
+            new_r2 = "|| (colgramAroundFallbackTried && colgramEmptyLoadRetryCount < 4));"
+            old_r3 = (
+                "                        && (chatMode == 0 || chatMode == MODE_SAVED)\n"
+                "                        && colgramEmptyLoadRetryCount < 2) {"
+            )
+            new_r3 = (
+                "                        && (chatMode == 0 || chatMode == MODE_SAVED)\n"
+                "                        && colgramEmptyLoadRetryCount < 4) {"
+            )
+            if old_r1 in c:
+                c = c.replace(old_r1, new_r1, 1)
+            if old_r2 in c:
+                c = c.replace(old_r2, new_r2, 1)
+            if old_r3 in c:
+                c = c.replace(old_r3, new_r3, 1)
+
+        if "// colgram-cg47-seal-noforwards-chat" not in c:
+            old_copy = "        actionMode.setItemVisibility(copy, !isPeerNoForwards() && selectedMessagesCanCopyIds[0].size() + selectedMessagesCanCopyIds[1].size() != 0 ? View.VISIBLE : View.GONE);"
+            new_copy = (
+                "        // colgram-cg47-seal-noforwards-chat\n"
+                "        actionMode.setItemVisibility(copy, (!isPeerNoForwards() || (org.colgram.core.ColgramHookHandler.shouldBypassNoForwards() && getDialogId() != UserObject.VERIFY)) && selectedMessagesCanCopyIds[0].size() + selectedMessagesCanCopyIds[1].size() != 0 ? View.VISIBLE : View.GONE);"
+            )
+            if old_copy in c:
+                c = c.replace(old_copy, new_copy, 1)
+            old_fwd = "    private void openForward(boolean fromActionBar) {\n        if (isPeerNoForwards() || hasSelectedNoforwardsMessage()) {"
+            new_fwd = (
+                "    private void openForward(boolean fromActionBar) {\n"
+                "        if (!(org.colgram.core.ColgramHookHandler.shouldBypassNoForwards() && getDialogId() != UserObject.VERIFY) && (isPeerNoForwards() || hasSelectedNoforwardsMessage())) {"
+            )
+            if old_fwd in c:
+                c = c.replace(old_fwd, new_fwd, 1)
+            old_hint = "    private void showTextSelectionHint(MessageObject messageObject) {\n        if (getParentActivity() == null || getMessagesController().isPeerNoForwards(messageObject.getDialogId()) || (messageObject != null && messageObject.messageOwner != null && messageObject.messageOwner.noforwards)) {"
+            new_hint = (
+                "    private void showTextSelectionHint(MessageObject messageObject) {\n"
+                "        if (getParentActivity() == null || (!(org.colgram.core.ColgramHookHandler.shouldBypassNoForwards() && getDialogId() != UserObject.VERIFY) && (getMessagesController().isPeerNoForwards(messageObject.getDialogId()) || (messageObject != null && messageObject.messageOwner != null && messageObject.messageOwner.noforwards)))) {"
+            )
+            if old_hint in c:
+                c = c.replace(old_hint, new_hint, 1)
+            old_sel_nf = (
+                "                    boolean colgramUnlockMedia = org.colgram.core.ColgramHookHandler.shouldUnlockOneTimeMedia();\n"
+                "                    boolean noforwards = !colgramUnlockMedia && isPeerNoForwards();"
+            )
+            new_sel_nf = (
+                "                    boolean colgramUnlockMedia = org.colgram.core.ColgramHookHandler.shouldUnlockOneTimeMedia();\n"
+                "                    boolean noforwards = !(colgramUnlockMedia || (org.colgram.core.ColgramHookHandler.shouldBypassNoForwards() && getDialogId() != UserObject.VERIFY)) && isPeerNoForwards();"
+            )
+            if c.count(old_sel_nf) >= 1:
+                c = c.replace(old_sel_nf, new_sel_nf)
+            old_copy_id = "&& (org.colgram.core.ColgramHookHandler.shouldUnlockOneTimeMedia() && !messageObject.hasExtendedMediaPreview() || !(messageObject.messageOwner != null && messageObject.messageOwner.noforwards))) {"
+            new_copy_id = "&& ((org.colgram.core.ColgramHookHandler.shouldUnlockOneTimeMedia() || (org.colgram.core.ColgramHookHandler.shouldBypassNoForwards() && getDialogId() != UserObject.VERIFY)) && !messageObject.hasExtendedMediaPreview() || !(messageObject.messageOwner != null && messageObject.messageOwner.noforwards))) {"
+            if old_copy_id in c:
+                c = c.replace(old_copy_id, new_copy_id, 1)
+        return c
+
+    _rewrite_seal(
+        "TMessagesProj/src/main/java/org/telegram/ui/ChatActivity.java",
+        _patch_chat_seal,
+        "ChatActivity.java seal channel resolve reconnect, forceReset, shortPoll guid, retry=4, noforwards (CG47)",
+    )
+
+    # 2. MessagesController.java: drop DoNotWaitFloodWait on peerDialogs/getHistory, protect TTL tombstones, secret unsent, selectedAccount->currentAccount, profile snapshots.
+    def _patch_mc_seal(c):
+        if "// colgram-cg47-seal-no-dnw-floodwait" not in c:
+            old_pd = "                        }, ConnectionsManager.RequestFlagFailOnServerErrors | ConnectionsManager.RequestFlagDoNotWaitFloodWait);\n                        getConnectionsManager().bindRequestToGuid(colgramPeerDialogsReqId, classGuid);"
+            new_pd = "                        // colgram-cg47-seal-no-dnw-floodwait\n                        }, ConnectionsManager.RequestFlagFailOnServerErrors);\n                        getConnectionsManager().bindRequestToGuid(colgramPeerDialogsReqId, classGuid);"
+            old_gh = "                }, ConnectionsManager.RequestFlagFailOnServerErrors | ConnectionsManager.RequestFlagDoNotWaitFloodWait);\n                getConnectionsManager().bindRequestToGuid(reqId, classGuid);"
+            new_gh = "                }, ConnectionsManager.RequestFlagFailOnServerErrors);\n                getConnectionsManager().bindRequestToGuid(reqId, classGuid);"
+            if old_pd in c:
+                c = c.replace(old_pd, new_pd, 1)
+            if old_gh in c:
+                c = c.replace(old_gh, new_gh, 1)
+
+        if "// colgram-cg47-seal-ttl-tombstone" not in c:
+            old_ttl = (
+                "                if (task != null) {\n"
+                "                    for (int a = 0, N = task.size(); a < N; a++) {\n"
+                "                        ArrayList<Integer> mids = task.valueAt(a);\n"
+                "                        deleteMessages(mids, null, null, task.keyAt(a), 0, true, 0, !mids.isEmpty() && mids.get(0) > 0);\n"
+                "                    }\n"
+                "                }"
+            )
+            new_ttl = (
+                "                if (task != null) {\n"
+                "                    // colgram-cg47-seal-ttl-tombstone\n"
+                "                    for (int a = 0, N = task.size(); a < N; a++) {\n"
+                "                        long colgramTtlDid = task.keyAt(a);\n"
+                "                        if (org.colgram.core.ColgramHookHandler.shouldUnlockOneTimeMedia()\n"
+                "                                || org.colgram.core.ColgramHookHandler.shouldPreserveDeletedForDialog(colgramTtlDid, isDialogMuted(colgramTtlDid, 0))) {\n"
+                "                            continue;\n"
+                "                        }\n"
+                "                        ArrayList<Integer> mids = task.valueAt(a);\n"
+                "                        deleteMessages(mids, null, null, colgramTtlDid, 0, true, 0, !mids.isEmpty() && mids.get(0) > 0);\n"
+                "                    }\n"
+                "                }"
+            )
+            if old_ttl in c:
+                c = c.replace(old_ttl, new_ttl, 1)
+
+        if "// colgram-cg47-seal-secret-unsent" not in c:
+            old_unsent = (
+                "                        boolean isUnsent = id <= 0 || (delObj != null && (delObj.isSending()\n"
+                "                                || (delObj.messageOwner != null && delObj.messageOwner.send_state != 0 && delObj.messageOwner.send_state != 3)));"
+            )
+            new_unsent = (
+                "                        // colgram-cg47-seal-secret-unsent\n"
+                "                        boolean isUnsent = (!DialogObject.isEncryptedDialog(targetDid) && id <= 0) || (delObj != null && (delObj.isSending()\n"
+                "                                || (delObj.messageOwner != null && delObj.messageOwner.send_state != 0 && delObj.messageOwner.send_state != 3)));"
+            )
+            if old_unsent in c:
+                c = c.replace(old_unsent, new_unsent, 1)
+
+        if "// colgram-cg47-seal-typing-account" not in c:
+            old_acc = (
+                "        if (action < 0 || action >= sendingTypings.length || dialogId == 0) {\n"
+                "            return false;\n"
+                "        }\n"
+                "        final long selfId = UserConfig.getInstance(UserConfig.selectedAccount).getClientUserId();"
+            )
+            new_acc = (
+                "        if (action < 0 || action >= sendingTypings.length || dialogId == 0) {\n"
+                "            return false;\n"
+                "        }\n"
+                "        // colgram-cg47-seal-typing-account\n"
+                "        final long selfId = UserConfig.getInstance(currentAccount).getClientUserId();"
+            )
+            if old_acc in c:
+                c = c.replace(old_acc, new_acc, 1)
+
+        if "// colgram-cg47-seal-profile-snap" not in c:
+            old_pu = (
+                "            TLRPC.User user = users.get(a);\n"
+                "            if (putUser(user, fromCache)) {\n"
+                "                updateStatus = true;\n"
+                "            }"
+            )
+            new_pu = (
+                "            TLRPC.User user = users.get(a);\n"
+                "            if (putUser(user, fromCache)) {\n"
+                "                updateStatus = true;\n"
+                "            }\n"
+                "            // colgram-cg47-seal-profile-snap\n"
+                "            if (!fromCache && user != null && !user.min && org.colgram.core.ColgramConfig.isAntiDeleteEnabled()) {\n"
+                "                String colgramName = ((user.first_name != null ? user.first_name : \"\") + (user.last_name != null && !user.last_name.isEmpty() ? \" \" + user.last_name : \"\")).trim();\n"
+                "                String colgramUn = UserObject.getPublicUsername(user);\n"
+                "                org.colgram.core.ColgramHookHandler.recordPeerProfileSnapshot(currentAccount, user.id, colgramName, colgramUn != null ? colgramUn : \"\", null, user.photo != null ? user.photo.photo_id : 0L);\n"
+                "            }"
+            )
+            old_pc = (
+                "            TLRPC.Chat chat = chats.get(a);\n"
+                "            putChat(chat, fromCache);"
+            )
+            new_pc = (
+                "            TLRPC.Chat chat = chats.get(a);\n"
+                "            putChat(chat, fromCache);\n"
+                "            if (!fromCache && chat != null && !chat.min && org.colgram.core.ColgramConfig.isAntiDeleteEnabled()) {\n"
+                "                String colgramTitle = chat.title != null ? chat.title : \"\";\n"
+                "                String colgramUn = ChatObject.getPublicUsername(chat);\n"
+                "                org.colgram.core.ColgramHookHandler.recordPeerProfileSnapshot(currentAccount, -chat.id, colgramTitle, colgramUn != null ? colgramUn : \"\", null, chat.photo != null ? chat.photo.photo_id : 0L);\n"
+                "            }"
+            )
+            if old_pu in c:
+                c = c.replace(old_pu, new_pu, 1)
+            if old_pc in c:
+                c = c.replace(old_pc, new_pc, 1)
+        return c
+
+    _rewrite_seal(
+        "TMessagesProj/src/main/java/org/telegram/messenger/MessagesController.java",
+        _patch_mc_seal,
+        "MessagesController.java seal floodwait flags, TTL tombstones, secret unsent, account, profile snapshots (CG47)",
+    )
+
+    # 3. FileLoaderPriorityQueue.java: keep TYPE_SMALL unpaused while activeCount < max, Wi-Fi boost 4/8.
+    def _patch_flpq_seal(c):
+        if "// colgram-cg47-seal-small-no-starve" not in c:
+            old_pause = (
+                "                if (lastPriority > PRIORITY_VALUE_LOW && operation.getPriority() == PRIORITY_VALUE_LOW) {\n"
+                "                    pauseAllNextOperations = true;\n"
+                "                }"
+            )
+            new_pause = (
+                "                // colgram-cg47-seal-small-no-starve\n"
+                "                if (lastPriority > PRIORITY_VALUE_LOW && operation.getPriority() == PRIORITY_VALUE_LOW\n"
+                "                        && (type != TYPE_SMALL || activeCount >= max)) {\n"
+                "                    pauseAllNextOperations = true;\n"
+                "                }"
+            )
+            if old_pause in c:
+                c = c.replace(old_pause, new_pause, 1)
+        old_cap = (
+            "            max = Math.max(max, colgramWifiQueue\n"
+            "                    ? (type == TYPE_LARGE ? 3 : 6)\n"
+            "                    : (type == TYPE_LARGE ? 2 : 4));"
+        )
+        new_cap = (
+            "            max = Math.max(max, colgramWifiQueue\n"
+            "                    ? (type == TYPE_LARGE ? 4 : 8)\n"
+            "                    : (type == TYPE_LARGE ? 2 : 4));"
+        )
+        if old_cap in c:
+            c = c.replace(old_cap, new_cap, 1)
+        return c
+
+    _rewrite_seal(
+        "TMessagesProj/src/main/java/org/telegram/messenger/FileLoaderPriorityQueue.java",
+        _patch_flpq_seal,
+        "FileLoaderPriorityQueue.java keep TYPE_SMALL active and raise Wi-Fi boost 4/8 (CG47)",
+    )
+
+    # 4. AnimatedEmojiDrawable.java: DB prewarm gated on userUnlocked only; re-queue failed IDs on reconnect.
+    def _patch_emoji_seal(c):
+        if "// colgram-cg47-seal-prewarm-db-only" not in c:
+            old_pw = (
+                "            android.content.Context ctx = org.telegram.messenger.ApplicationLoader.applicationContext;\n"
+                "            if (org.colgram.core.ColgramShieldConfig.isDataSaverModeEnabled()\n"
+                "                    || (!org.telegram.messenger.ApplicationLoader.isConnectedToWiFi()\n"
+                "                            && org.colgram.core.ColgramTrafficSaver.isSmartOrUltraSaverActive(ctx))\n"
+                "                    || (ctx != null && (org.colgram.core.ColgramOptimizer.shouldThrottleBackgroundWork(ctx)\n"
+                "                            || org.colgram.core.ColgramPowerGuard.shouldThrottle(ctx)))) {\n"
+                "                return;\n"
+                "            }"
+            )
+            new_pw = (
+                "            // colgram-cg47-seal-prewarm-db-only\n"
+                "            android.content.Context ctx = org.telegram.messenger.ApplicationLoader.applicationContext;\n"
+                "            if (android.os.Build.VERSION.SDK_INT >= 24 && ctx != null) {\n"
+                "                android.os.UserManager um = (android.os.UserManager) ctx.getSystemService(android.content.Context.USER_SERVICE);\n"
+                "                if (um != null && !um.isUserUnlocked()) {\n"
+                "                    return;\n"
+                "                }\n"
+                "            }"
+            )
+            if old_pw in c:
+                c = c.replace(old_pw, new_pw, 1)
+
+        if c.count("private HashMap<Long, Integer> colgramRetryCounts;") > 1:
+            _dup_start = c.find("        private HashMap<Long, Integer> colgramRetryCounts;")
+            _dup_second = c.find("        private HashMap<Long, Integer> colgramRetryCounts;", _dup_start + 1)
+            if _dup_start >= 0 and _dup_second > _dup_start:
+                c = c[:_dup_start] + c[_dup_second:]
+        if "// colgram-cg47-seal-emoji-requeue" not in c:
+            old_obs = (
+                "                        if (colgramReconnectPendingIds != null && !colgramReconnectPendingIds.isEmpty()) {\n"
+                "                            ArrayList<Long> retryIds = new ArrayList<>(colgramReconnectPendingIds);\n"
+                "                            colgramReconnectPendingIds.clear();\n"
+                "                            loadFromServer(retryIds);\n"
+                "                        }"
+            )
+            new_obs = (
+                "                        if (colgramReconnectPendingIds != null && !colgramReconnectPendingIds.isEmpty()) {\n"
+                "                            ArrayList<Long> retryIds = new ArrayList<>(colgramReconnectPendingIds);\n"
+                "                            colgramReconnectPendingIds.clear();\n"
+                "                            if (colgramRetryCounts != null) {\n"
+                "                                for (int ri = 0; ri < retryIds.size(); ri++) {\n"
+                "                                    colgramRetryCounts.remove(retryIds.get(ri));\n"
+                "                                }\n"
+                "                            }\n"
+                "                            loadFromServer(retryIds);\n"
+                "                        }"
+            )
+            if old_obs in c:
+                c = c.replace(old_obs, new_obs, 1)
+            old_drop = (
+                "                } else {\n"
+                "                    colgramRetryCounts.remove(docId);\n"
+                "                    if (colgramReconnectPendingIds != null) {\n"
+                "                        colgramReconnectPendingIds.remove(docId);\n"
+                "                    }\n"
+                "                    if (loadingDocuments != null) {\n"
+                "                        loadingDocuments.remove(docId);\n"
+                "                    }\n"
+                "                }"
+            )
+            new_drop = (
+                "                } else if (stillWaiting) {\n"
+                "                    // colgram-cg47-seal-emoji-requeue\n"
+                "                    colgramRetryCounts.remove(docId);\n"
+                "                    if (colgramReconnectPendingIds == null) {\n"
+                "                        colgramReconnectPendingIds = new HashSet<>();\n"
+                "                    }\n"
+                "                    colgramReconnectPendingIds.add(docId);\n"
+                "                    colgramEnsureConnObserver();\n"
+                "                } else {\n"
+                "                    colgramRetryCounts.remove(docId);\n"
+                "                    if (colgramReconnectPendingIds != null) {\n"
+                "                        colgramReconnectPendingIds.remove(docId);\n"
+                "                    }\n"
+                "                }"
+            )
+            if old_drop in c:
+                c = c.replace(old_drop, new_drop, 1)
+        return c
+
+    _rewrite_seal(
+        "TMessagesProj/src/main/java/org/telegram/ui/Components/AnimatedEmojiDrawable.java",
+        _patch_emoji_seal,
+        "AnimatedEmojiDrawable.java local DB prewarm and reconnect requeue (CG47)",
+    )
+
+    # 5. SecretChatHelper.java: screenshot notify guard (idempotent on clean & patched trees).
+    def _patch_secret_seal(c):
+        if "ColgramHookHandler.shouldHideScreenshotNotify()" not in c:
+            old_ss = (
+                "    public void sendScreenshotMessage(TLRPC.EncryptedChat encryptedChat, ArrayList<Long> random_ids, TLRPC.Message resendMessage) {\n"
+                "        if (!(encryptedChat instanceof TLRPC.TL_encryptedChat)) {"
+            )
+            new_ss = (
+                "    public void sendScreenshotMessage(TLRPC.EncryptedChat encryptedChat, ArrayList<Long> random_ids, TLRPC.Message resendMessage) {\n"
+                "        if (org.colgram.core.ColgramHookHandler.shouldHideScreenshotNotify()) {\n"
+                "            return;\n"
+                "        }\n"
+                "        if (!(encryptedChat instanceof TLRPC.TL_encryptedChat)) {"
+            )
+            if old_ss in c:
+                c = c.replace(old_ss, new_ss, 1)
+        return c
+
+    _rewrite_seal(
+        "TMessagesProj/src/main/java/org/telegram/messenger/SecretChatHelper.java",
+        _patch_secret_seal,
+        "SecretChatHelper.java guard sendScreenshotMessage (CG47)",
+    )
+
+    # 6. ConnectionsManager.java: typing online-triggers + clickSponsoredMessage/reportReadMetrics/reportMessagesDelivery firewall.
+    def _patch_cm_seal(c):
+        if "// colgram-cg47-seal-typing-online" not in c:
+            old_ot = (
+                "                || object instanceof TLRPC.TL_channels_joinChannel\n"
+                "                || object instanceof TLRPC.TL_messages_importChatInvite;"
+            )
+            new_ot = (
+                "                || object instanceof TLRPC.TL_channels_joinChannel\n"
+                "                || object instanceof TLRPC.TL_messages_importChatInvite\n"
+                "                // colgram-cg47-seal-typing-online\n"
+                "                || object instanceof TLRPC.TL_messages_setTyping\n"
+                "                || object instanceof TLRPC.TL_messages_setEncryptedTyping;"
+            )
+            if old_ot in c:
+                c = c.replace(old_ot, new_ot, 1)
+        if "// colgram-cg47-seal-fw-telemetry" not in c:
+            old_fw = (
+                "        if ((object instanceof TLRPC.TL_messages_getSponsoredMessages\n"
+                "                || object instanceof TLRPC.TL_contacts_getSponsoredPeers)\n"
+                "                && org.colgram.core.ColgramPremiumConfig.isBlockSponsoredAdsEnabled()) {\n"
+                "            return true;\n"
+                "        }"
+            )
+            new_fw = (
+                "        // colgram-cg47-seal-fw-telemetry\n"
+                "        if ((object instanceof TLRPC.TL_messages_getSponsoredMessages\n"
+                "                || object instanceof TLRPC.TL_contacts_getSponsoredPeers\n"
+                "                || object instanceof TLRPC.TL_messages_clickSponsoredMessage)\n"
+                "                && org.colgram.core.ColgramPremiumConfig.isBlockSponsoredAdsEnabled()) {\n"
+                "            return true;\n"
+                "        }\n"
+                "        if (object instanceof TLRPC.TL_messages_reportReadMetrics\n"
+                "                && (org.colgram.core.ColgramConfig.isGhostReadEnabled()\n"
+                "                        || org.colgram.core.ColgramConfig.isMaxAnonymityEnabled())) {\n"
+                "            return true;\n"
+                "        }\n"
+                "        if (object instanceof TLRPC.TL_reportMessagesDelivery\n"
+                "                && (org.colgram.core.ColgramConfig.isGhostReadEnabled()\n"
+                "                        || org.colgram.core.ColgramConfig.isGhostOnlineEnabled())) {\n"
+                "            return true;\n"
+                "        }"
+            )
+            if old_fw in c:
+                c = c.replace(old_fw, new_fw, 1)
+        return c
+
+    _rewrite_seal(
+        "TMessagesProj/src/main/java/org/telegram/tgnet/ConnectionsManager.java",
+        _patch_cm_seal,
+        "ConnectionsManager.java seal typing online-trigger and telemetry firewall RPCs (CG47)",
+    )
+
+    # 7. DownloadController.java & FileLoader.java: include encrypted dialogs + honor getAntiDeleteMaxMediaMb (0 = unlimited).
+    def _patch_dc_seal(c):
+        if "// colgram-cg47-seal-dc-antidelete" not in c:
+            old_safety = (
+                "    private static boolean colgramIsAntiDeleteMediaSafetyBlocked(String fileName, String mimeType, long size, boolean isWifi) {\n"
+                "        org.colgram.core.ColgramShieldConfig.init(ApplicationLoader.applicationContext);\n"
+                "        long capBytes = org.colgram.core.ColgramShieldConfig.isStorageCapEnabled()\n"
+                "                ? org.colgram.core.ColgramShieldConfig.getStorageHardCapBytes() : 0L;\n"
+                "        return org.colgram.core.ColgramFileSafetyPolicy.assess(\n"
+                "                fileName, mimeType, size, isWifi, 20, 20, capBytes,\n"
+                "                org.colgram.core.ColgramShieldConfig.isMalwareDownloadShieldEnabled()).autoDownloadBlocked;\n"
+                "    }"
+            )
+            new_safety = (
+                "    private static boolean colgramIsAntiDeleteMediaSafetyBlocked(String fileName, String mimeType, long size, boolean isWifi) {\n"
+                "        // colgram-cg47-seal-dc-antidelete\n"
+                "        org.colgram.core.ColgramShieldConfig.init(ApplicationLoader.applicationContext);\n"
+                "        boolean shieldOn = org.colgram.core.ColgramShieldConfig.isMalwareDownloadShieldEnabled();\n"
+                "        if (shieldOn && org.colgram.core.ColgramFileSafetyPolicy.assess(\n"
+                "                fileName, mimeType, size, isWifi, 150, 150, 0L, true).isDangerousType) {\n"
+                "            return true;\n"
+                "        }\n"
+                "        int maxMb = org.colgram.core.ColgramConfig.getAntiDeleteMaxMediaMb();\n"
+                "        if (maxMb <= 0) {\n"
+                "            return false;\n"
+                "        }\n"
+                "        return size > 0L && size > maxMb * 1024L * 1024L;\n"
+                "    }"
+            )
+            if old_safety in c:
+                c = c.replace(old_safety, new_safety, 1)
+            old_pm1 = "            return mo.getDialogId() > 0L\n                    || (mo.messageOwner != null && mo.messageOwner.peer_id instanceof TLRPC.TL_peerChat);"
+            new_pm1 = "            return mo.getDialogId() > 0L\n                    || org.colgram.core.ColgramHookHandler.isEncryptedDialogId(mo.getDialogId())\n                    || (mo.messageOwner != null && mo.messageOwner.peer_id instanceof TLRPC.TL_peerChat);"
+            if old_pm1 in c:
+                c = c.replace(old_pm1, new_pm1, 1)
+            old_pm2 = "        boolean colgramPmOrSmall = colgramDid > 0L\n                || (messageObject.messageOwner != null && messageObject.messageOwner.peer_id instanceof TLRPC.TL_peerChat);"
+            new_pm2 = "        boolean colgramPmOrSmall = colgramDid > 0L\n                || org.colgram.core.ColgramHookHandler.isEncryptedDialogId(colgramDid)\n                || (messageObject.messageOwner != null && messageObject.messageOwner.peer_id instanceof TLRPC.TL_peerChat);"
+            if old_pm2 in c:
+                c = c.replace(old_pm2, new_pm2, 1)
+            old_pin = "                                if (colgramPinLen > 0L && colgramPinLen <= org.colgram.core.ColgramTrafficSaver.ANTI_DELETE_MAX_VIDEO_BYTES) {"
+            new_pin = "                                int colgramMaxMb = org.colgram.core.ColgramConfig.getAntiDeleteMaxMediaMb();\n                                if (colgramPinLen > 0L && (colgramMaxMb <= 0 || colgramPinLen <= colgramMaxMb * 1024L * 1024L)) {"
+            if old_pin in c:
+                c = c.replace(old_pin, new_pin, 1)
+        return c
+
+    _rewrite_seal(
+        "TMessagesProj/src/main/java/org/telegram/messenger/DownloadController.java",
+        _patch_dc_seal,
+        "DownloadController.java seal encrypted dialogs and configurable Anti-Delete media MB cap (CG47)",
+    )
+
+    def _patch_fl_seal(c):
+        if "// colgram-cg47-seal-fl-antidelete" not in c:
+            old_pm = "            pmOrSmall = did > 0L || (mo.messageOwner != null && mo.messageOwner.peer_id instanceof TLRPC.TL_peerChat);"
+            new_pm = "            pmOrSmall = did > 0L || org.colgram.core.ColgramHookHandler.isEncryptedDialogId(did) || (mo.messageOwner != null && mo.messageOwner.peer_id instanceof TLRPC.TL_peerChat);"
+            c = c.replace(old_pm, new_pm)
+            old_safety = (
+                "        if (isColgramAntiDeleteDocExempt(document, parentObject, cacheType)) {\n"
+                "            org.colgram.core.ColgramShieldConfig.init(ApplicationLoader.applicationContext);\n"
+                "            boolean isWifi = ApplicationLoader.getAutodownloadNetworkType() == StatsController.TYPE_WIFI;\n"
+                "            long capBytes = org.colgram.core.ColgramShieldConfig.isStorageCapEnabled()\n"
+                "                    ? org.colgram.core.ColgramShieldConfig.getStorageHardCapBytes() : 0L;\n"
+                "            return org.colgram.core.ColgramFileSafetyPolicy.assess(\n"
+                "                    getDocumentFileName(document), document.mime_type, document.size, isWifi, 20, 20, capBytes,\n"
+                "                    org.colgram.core.ColgramShieldConfig.isMalwareDownloadShieldEnabled()).autoDownloadBlocked;\n"
+                "        }"
+            )
+            new_safety = (
+                "        if (isColgramAntiDeleteDocExempt(document, parentObject, cacheType)) {\n"
+                "            // colgram-cg47-seal-fl-antidelete\n"
+                "            org.colgram.core.ColgramShieldConfig.init(ApplicationLoader.applicationContext);\n"
+                "            boolean isWifi = ApplicationLoader.getAutodownloadNetworkType() == StatsController.TYPE_WIFI;\n"
+                "            boolean shieldOn = org.colgram.core.ColgramShieldConfig.isMalwareDownloadShieldEnabled();\n"
+                "            if (shieldOn && org.colgram.core.ColgramFileSafetyPolicy.assess(\n"
+                "                    getDocumentFileName(document), document.mime_type, document.size, isWifi, 150, 150, 0L, true).isDangerousType) {\n"
+                "                return true;\n"
+                "            }\n"
+                "            int maxMb = org.colgram.core.ColgramConfig.getAntiDeleteMaxMediaMb();\n"
+                "            return maxMb > 0 && document.size > 0L && document.size > maxMb * 1024L * 1024L;\n"
+                "        }"
+            )
+            if old_safety in c:
+                c = c.replace(old_safety, new_safety, 1)
+            old_pin_pm = (
+                "                    boolean colgramPmOrSmall = colgramDid > 0L\n"
+                "                            || (colgramMo.messageOwner != null && colgramMo.messageOwner.peer_id instanceof TLRPC.TL_peerChat);"
+            )
+            new_pin_pm = (
+                "                    boolean colgramPmOrSmall = colgramDid > 0L\n"
+                "                            || org.colgram.core.ColgramHookHandler.isEncryptedDialogId(colgramDid)\n"
+                "                            || (colgramMo.messageOwner != null && colgramMo.messageOwner.peer_id instanceof TLRPC.TL_peerChat);"
+            )
+            if old_pin_pm in c:
+                c = c.replace(old_pin_pm, new_pin_pm, 1)
+            old_pin = (
+                "                    if ((colgramPmOrSmall || colgramTtl)\n"
+                "                            && colgramPinLen > 0L\n"
+                "                            && colgramPinLen <= org.colgram.core.ColgramTrafficSaver.ANTI_DELETE_MAX_VIDEO_BYTES) {"
+            )
+            new_pin = (
+                "                    int colgramPinMaxMb = org.colgram.core.ColgramConfig.getAntiDeleteMaxMediaMb();\n"
+                "                    if ((colgramPmOrSmall || colgramTtl || org.colgram.core.ColgramConfig.isAntiDeleteGroupsChannelsMediaEnabled())\n"
+                "                            && colgramPinLen > 0L\n"
+                "                            && (colgramPinMaxMb <= 0 || colgramPinLen <= colgramPinMaxMb * 1024L * 1024L)) {"
+            )
+            if old_pin in c:
+                c = c.replace(old_pin, new_pin, 1)
+        return c
+
+    _rewrite_seal(
+        "TMessagesProj/src/main/java/org/telegram/messenger/FileLoader.java",
+        _patch_fl_seal,
+        "FileLoader.java seal encrypted dialogs and configurable Anti-Delete media MB cap (CG47)",
+    )
+
+    # 8. StoryViewer.java: apply colgramAllowScreenshots to surfaceView.setSecure(...)
+    def _patch_sv_seal(c):
+        if "// colgram-cg47-seal-story-surface-secure" not in c:
+            old_sv = (
+                "            if (surfaceView != null) {\n"
+                "                surfaceView.setSecure(!allowScreenshots);\n"
+                "            }\n"
+                "            final boolean colgramAllowScreenshots = allowScreenshots || org.colgram.core.ColgramHookHandler.shouldBypassFlagSecure();"
+            )
+            new_sv = (
+                "            // colgram-cg47-seal-story-surface-secure\n"
+                "            final boolean colgramAllowScreenshots = allowScreenshots || org.colgram.core.ColgramHookHandler.shouldBypassFlagSecure();\n"
+                "            if (surfaceView != null) {\n"
+                "                surfaceView.setSecure(!colgramAllowScreenshots);\n"
+                "            }"
+            )
+            if old_sv in c:
+                c = c.replace(old_sv, new_sv, 1)
+        return c
+
+    _rewrite_seal(
+        "TMessagesProj/src/main/java/org/telegram/ui/Stories/StoryViewer.java",
+        _patch_sv_seal,
+        "StoryViewer.java apply shouldBypassFlagSecure to surfaceView.setSecure (CG47)",
+    )
+
+    # 9. PeerStoriesView.java: honor shouldBypassNoForwards on allowScreenshots() (keeping live protected).
+    def _patch_psv_seal(c):
+        if "// colgram-cg47-seal-peerstory-nf" not in c:
+            old_psv = (
+                "            if (storyItem != null) {\n"
+                "                if (storyItem.noforwards) {"
+            )
+            new_psv = (
+                "            if (storyItem != null) {\n"
+                "                // colgram-cg47-seal-peerstory-nf\n"
+                "                if (!isLive() && org.colgram.core.ColgramHookHandler.shouldBypassNoForwards()) {\n"
+                "                    return true;\n"
+                "                }\n"
+                "                if (storyItem.noforwards) {"
+            )
+            if old_psv in c:
+                c = c.replace(old_psv, new_psv, 1)
+        return c
+
+    _rewrite_seal(
+        "TMessagesProj/src/main/java/org/telegram/ui/Stories/PeerStoriesView.java",
+        _patch_psv_seal,
+        "PeerStoriesView.java honor shouldBypassNoForwards on allowScreenshots (CG47)",
+    )
+
+    # 10. PhotoViewer.java, ProfileActivity.java, MessageObject.java: unify noforwards behind shouldBypassNoForwards().
+    def _patch_pv_seal(c):
+        if "// colgram-cg47-seal-pv-nf" not in c:
+            c = c.replace(
+                "        final boolean colgramBypassNoForwards = org.colgram.core.ColgramHookHandler.shouldUnlockOneTimeMedia();\n"
+                "        final boolean noforwards = !colgramBypassNoForwards && messageObject != null",
+                "        // colgram-cg47-seal-pv-nf\n"
+                "        final boolean colgramBypassNoForwards = org.colgram.core.ColgramHookHandler.shouldBypassNoForwards();\n"
+                "        final boolean noforwards = !colgramBypassNoForwards && messageObject != null",
+                1,
+            )
+            c = c.replace(
+                "            boolean colgramBypassNoForwards = org.colgram.core.ColgramHookHandler.shouldUnlockOneTimeMedia();\n"
+                "            boolean noforwards = !colgramBypassNoForwards && (MessagesController.getInstance(currentAccount).isPeerNoForwards(newMessageObject.getDialogId())",
+                "            boolean colgramBypassNoForwards = org.colgram.core.ColgramHookHandler.shouldBypassNoForwards();\n"
+                "            boolean noforwards = !colgramBypassNoForwards && (MessagesController.getInstance(currentAccount).isPeerNoForwards(newMessageObject.getDialogId())",
+                1,
+            )
+            c = c.replace(
+                "            final boolean noforwards = avatarsDialogId != 0 && MessagesController.getInstance(currentAccount).isPeerNoForwards(avatarsDialogId);",
+                "            final boolean noforwards = !org.colgram.core.ColgramHookHandler.shouldBypassNoForwards() && avatarsDialogId != 0 && MessagesController.getInstance(currentAccount).isPeerNoForwards(avatarsDialogId);",
+                1,
+            )
+            c = c.replace(
+                "            allowShare = !MessagesController.getInstance(currentAccount).isPeerNoForwards(currentDialogId) && (currentMessageObject == null || !currentMessageObject.hasRevealedExtendedMedia());",
+                "            allowShare = org.colgram.core.ColgramHookHandler.shouldBypassNoForwards() || (!MessagesController.getInstance(currentAccount).isPeerNoForwards(currentDialogId) && (currentMessageObject == null || !currentMessageObject.hasRevealedExtendedMedia()));",
+                1,
+            )
+            c = c.replace(
+                "            final boolean noforwards = newMessageObject != null && (MessagesController.getInstance(currentAccount).isPeerNoForwards(newMessageObject.getDialogId()) || (newMessageObject.messageOwner != null && newMessageObject.messageOwner.noforwards) || newMessageObject.hasRevealedExtendedMedia());",
+                "            final boolean noforwards = !org.colgram.core.ColgramHookHandler.shouldBypassNoForwards() && newMessageObject != null && (MessagesController.getInstance(currentAccount).isPeerNoForwards(newMessageObject.getDialogId()) || (newMessageObject.messageOwner != null && newMessageObject.messageOwner.noforwards) || newMessageObject.hasRevealedExtendedMedia());",
+                1,
+            )
+        return c
+
+    _rewrite_seal(
+        "TMessagesProj/src/main/java/org/telegram/ui/PhotoViewer.java",
+        _patch_pv_seal,
+        "PhotoViewer.java unify noforwards bypasses behind shouldBypassNoForwards (CG47)",
+    )
+
+    def _patch_prof_seal(c):
+        if "// colgram-cg47-seal-profile-nf" not in c:
+            old_save1 = "                        if (!isPeerNoForwards()) {\n                            otherItem.showSubItem(gallery_menu_save);"
+            new_save1 = "                        // colgram-cg47-seal-profile-nf\n                        if (!isPeerNoForwards() || org.colgram.core.ColgramHookHandler.shouldBypassNoForwards()) {\n                            otherItem.showSubItem(gallery_menu_save);"
+            old_save2 = "        if (isPeerNoForwards()) {\n            otherItem.hideSubItem(gallery_menu_save);"
+            new_save2 = "        if (isPeerNoForwards() && !org.colgram.core.ColgramHookHandler.shouldBypassNoForwards()) {\n            otherItem.hideSubItem(gallery_menu_save);"
+            if old_save1 in c:
+                c = c.replace(old_save1, new_save1, 1)
+            if old_save2 in c:
+                c = c.replace(old_save2, new_save2, 1)
+        return c
+
+    _rewrite_seal(
+        "TMessagesProj/src/main/java/org/telegram/ui/ProfileActivity.java",
+        _patch_prof_seal,
+        "ProfileActivity.java honor shouldBypassNoForwards for gallery_menu_save (CG47)",
+    )
+
+    def _patch_mo_seal(c):
+        if "// colgram-cg47-seal-mo-code-copy" not in c:
+            old_m1 = (
+                "        boolean noforwards = messageOwner != null && messageOwner.noforwards;\n"
+                "        if (!noforwards) {\n"
+                "            final long dialogId = getDialogId();\n"
+                "            noforwards = MessagesController.getInstance(currentAccount).isPeerNoForwards(dialogId);\n"
+                "        }"
+            )
+            new_m1 = (
+                "        // colgram-cg47-seal-mo-code-copy\n"
+                "        boolean noforwards = !org.colgram.core.ColgramHookHandler.shouldBypassNoForwards() && messageOwner != null && messageOwner.noforwards;\n"
+                "        if (!noforwards && !org.colgram.core.ColgramHookHandler.shouldBypassNoForwards()) {\n"
+                "            final long dialogId = getDialogId();\n"
+                "            noforwards = MessagesController.getInstance(currentAccount).isPeerNoForwards(dialogId);\n"
+                "        }"
+            )
+            old_m2 = (
+                "            boolean noforwards = messageObject != null && messageObject.messageOwner != null && messageObject.messageOwner.noforwards;\n"
+                "            if (messageObject != null && !noforwards) {\n"
+                "                final long dialogId = messageObject.getDialogId();\n"
+                "                noforwards = MessagesController.getInstance(messageObject.currentAccount).isPeerNoForwards(dialogId);\n"
+                "            }"
+            )
+            new_m2 = (
+                "            boolean noforwards = !org.colgram.core.ColgramHookHandler.shouldBypassNoForwards() && messageObject != null && messageObject.messageOwner != null && messageObject.messageOwner.noforwards;\n"
+                "            if (messageObject != null && !noforwards && !org.colgram.core.ColgramHookHandler.shouldBypassNoForwards()) {\n"
+                "                final long dialogId = messageObject.getDialogId();\n"
+                "                noforwards = MessagesController.getInstance(messageObject.currentAccount).isPeerNoForwards(dialogId);\n"
+                "            }"
+            )
+            if old_m1 in c:
+                c = c.replace(old_m1, new_m1, 1)
+            if old_m2 in c:
+                c = c.replace(old_m2, new_m2, 1)
+        return c
+
+    _rewrite_seal(
+        "TMessagesProj/src/main/java/org/telegram/messenger/MessageObject.java",
+        _patch_mo_seal,
+        "MessageObject.java honor shouldBypassNoForwards on code-block Copy button (CG47)",
+    )
+
+    # 11. TranscribeButton.java: synchronize static maps, dynamic premium, auto-trigger local STT on fileLoaded.
+    def _patch_tb_seal(c):
+        if "// colgram-cg47-seal-tb-sync" not in c:
+            c = c.replace(
+                "        if ((premium || org.colgram.core.ColgramPremiumConfig.isLocalVoiceTranscribeEnabled() || canTranscribeTrial(parent.getMessageObject())) && parent.getMessageObject().isSent()) {",
+                "        premium = parent.getMessageObject() != null && UserConfig.getInstance(parent.getMessageObject().currentAccount).isPremium();\n"
+                "        if ((premium || org.colgram.core.ColgramPremiumConfig.isLocalVoiceTranscribeEnabled() || canTranscribeTrial(parent.getMessageObject())) && parent.getMessageObject().isSent()) {",
+                1,
+            )
+            c = c.replace(
+                "        boolean disabled = !premium;",
+                "        premium = parent != null && parent.getMessageObject() != null && UserConfig.getInstance(parent.getMessageObject().currentAccount).isPremium();\n"
+                "        boolean disabled = !premium;",
+                1,
+            )
+            old_maps = (
+                "    private static HashMap<Long, MessageObject> transcribeOperationsById;\n"
+                "    private static HashMap<Integer, MessageObject> transcribeOperationsByDialogPosition;"
+            )
+            new_maps = (
+                "    // colgram-cg47-seal-tb-sync\n"
+                "    private static final Object colgramTranscribeLock = new Object();\n"
+                "    private static final HashMap<String, MessageObject> colgramPendingSttByFileName = new HashMap<>();\n"
+                "    private static final HashMap<Integer, NotificationCenter.NotificationCenterDelegate> colgramSttFileLoadedObservers = new HashMap<>();\n"
+                "    private static HashMap<Long, MessageObject> transcribeOperationsById;\n"
+                "    private static HashMap<Integer, MessageObject> transcribeOperationsByDialogPosition;\n"
+                "    private static void colgramQueueLocalSttOnFileLoaded(final int account, final String fileName, final MessageObject msg) {\n"
+                "        if (TextUtils.isEmpty(fileName) || msg == null) return;\n"
+                "        final String key = account + \":\" + fileName;\n"
+                "        AndroidUtilities.runOnUIThread(() -> {\n"
+                "            synchronized (colgramTranscribeLock) {\n"
+                "                colgramPendingSttByFileName.put(key, msg);\n"
+                "                if (!colgramSttFileLoadedObservers.containsKey(account)) {\n"
+                "                    final NotificationCenter.NotificationCenterDelegate obs = (id, acc, args) -> {\n"
+                "                        if (id != NotificationCenter.fileLoaded || args == null || args.length == 0 || !(args[0] instanceof String)) return;\n"
+                "                        String loadedKey = acc + \":\" + args[0];\n"
+                "                        MessageObject queued = null;\n"
+                "                        boolean accountEmpty = true;\n"
+                "                        NotificationCenter.NotificationCenterDelegate toRemove = null;\n"
+                "                        synchronized (colgramTranscribeLock) {\n"
+                "                            queued = colgramPendingSttByFileName.remove(loadedKey);\n"
+                "                            String prefix = acc + \":\";\n"
+                "                            for (String pendingKey : colgramPendingSttByFileName.keySet()) {\n"
+                "                                if (pendingKey.startsWith(prefix)) {\n"
+                "                                    accountEmpty = false;\n"
+                "                                    break;\n"
+                "                                }\n"
+                "                            }\n"
+                "                            if (accountEmpty) {\n"
+                "                                toRemove = colgramSttFileLoadedObservers.remove(acc);\n"
+                "                            }\n"
+                "                        }\n"
+                "                        if (toRemove != null) {\n"
+                "                            NotificationCenter.getInstance(acc).removeObserver(toRemove, NotificationCenter.fileLoaded);\n"
+                "                        }\n"
+                "                        if (queued != null) {\n"
+                "                            colgramRunLocalStt(queued);\n"
+                "                        }\n"
+                "                    };\n"
+                "                    colgramSttFileLoadedObservers.put(account, obs);\n"
+                "                    NotificationCenter.getInstance(account).addObserver(obs, NotificationCenter.fileLoaded);\n"
+                "                }\n"
+                "            }\n"
+                "        });\n"
+                "    }"
+            )
+            if old_maps in c:
+                c = c.replace(old_maps, new_maps, 1)
+            c = c.replace(
+                "    public static boolean isTranscribing(MessageObject messageObject) {\n"
+                "        return (\n"
+                "            (transcribeOperationsByDialogPosition != null && (transcribeOperationsByDialogPosition.containsValue(messageObject) || transcribeOperationsByDialogPosition.containsKey((Integer) reqInfoHash(messageObject)))) ||\n"
+                "            (transcribeOperationsById != null && messageObject != null && messageObject.messageOwner != null && transcribeOperationsById.containsKey(messageObject.messageOwner.voiceTranscriptionId))\n"
+                "        );\n"
+                "    }",
+                "    public static boolean isTranscribing(MessageObject messageObject) {\n"
+                "        synchronized (colgramTranscribeLock) {\n"
+                "            return (\n"
+                "                (transcribeOperationsByDialogPosition != null && (transcribeOperationsByDialogPosition.containsValue(messageObject) || transcribeOperationsByDialogPosition.containsKey((Integer) reqInfoHash(messageObject)))) ||\n"
+                "                (transcribeOperationsById != null && messageObject != null && messageObject.messageOwner != null && transcribeOperationsById.containsKey(messageObject.messageOwner.voiceTranscriptionId))\n"
+                "            );\n"
+                "        }\n"
+                "    }",
+                1,
+            )
+            c = c.replace(
+                "                if (transcribeOperationsByDialogPosition == null) {\n"
+                "                    transcribeOperationsByDialogPosition = new HashMap<>();\n"
+                "                }\n"
+                "                transcribeOperationsByDialogPosition.put((Integer) reqInfoHash(messageObject), messageObject);",
+                "                synchronized (colgramTranscribeLock) {\n"
+                "                    if (transcribeOperationsByDialogPosition == null) {\n"
+                "                        transcribeOperationsByDialogPosition = new HashMap<>();\n"
+                "                    }\n"
+                "                    transcribeOperationsByDialogPosition.put((Integer) reqInfoHash(messageObject), messageObject);\n"
+                "                }",
+                1,
+            )
+            c = c.replace(
+                "                        if (transcribeOperationsById == null) {\n"
+                "                            transcribeOperationsById = new HashMap<>();\n"
+                "                        }\n"
+                "                        transcribeOperationsById.put(id, messageObject);",
+                "                        synchronized (colgramTranscribeLock) {\n"
+                "                            if (transcribeOperationsById == null) {\n"
+                "                                transcribeOperationsById = new HashMap<>();\n"
+                "                            }\n"
+                "                            transcribeOperationsById.put(id, messageObject);\n"
+                "                        }",
+                1,
+            )
+            c = c.replace(
+                "                                    if (transcribeOperationsByDialogPosition != null) {\n"
+                "                                        transcribeOperationsByDialogPosition.remove((Integer) reqInfoHash(messageObject));\n"
+                "                                    }",
+                "                                    synchronized (colgramTranscribeLock) {\n"
+                "                                        if (transcribeOperationsByDialogPosition != null) {\n"
+                "                                            transcribeOperationsByDialogPosition.remove((Integer) reqInfoHash(messageObject));\n"
+                "                                        }\n"
+                "                                    }",
+                1,
+            )
+            c = c.replace(
+                "            if (transcribeOperationsByDialogPosition != null) {\n"
+                "                transcribeOperationsByDialogPosition.remove((Integer) reqInfoHash(messageObject));\n"
+                "            }\n"
+                "            messageObject.messageOwner.voiceTranscriptionOpen = false;",
+                "            synchronized (colgramTranscribeLock) {\n"
+                "                if (transcribeOperationsByDialogPosition != null) {\n"
+                "                    transcribeOperationsByDialogPosition.remove((Integer) reqInfoHash(messageObject));\n"
+                "                }\n"
+                "            }\n"
+                "            messageObject.messageOwner.voiceTranscriptionOpen = false;",
+                1,
+            )
+            c = c.replace(
+                "        if (transcribeOperationsByDialogPosition == null) {\n"
+                "            transcribeOperationsByDialogPosition = new HashMap<>();\n"
+                "        }\n"
+                "        transcribeOperationsByDialogPosition.put((Integer) reqInfoHash(messageObject), messageObject);\n"
+                "        java.io.File path = org.telegram.messenger.FileLoader.getInstance(account).getPathToMessage(messageObject.messageOwner);\n"
+                "        if (path == null || !path.isFile() || path.length() <= 0L) {\n"
+                "            TLRPC.Document doc = messageObject.getDocument();\n"
+                "            if (doc != null) {\n"
+                "                org.telegram.messenger.FileLoader.getInstance(account).loadFile(doc, messageObject, org.telegram.messenger.FileLoader.PRIORITY_HIGH, 1);\n"
+                "            }\n"
+                "            if (transcribeOperationsByDialogPosition != null) {\n"
+                "                transcribeOperationsByDialogPosition.remove((Integer) reqInfoHash(messageObject));\n"
+                "            }\n"
+                "            org.colgram.core.ColgramUiBridge.postNotice(org.telegram.messenger.ApplicationLoader.applicationContext,\n"
+                "                    \"Скачивание аудио\", \"Загружаю голосовое, нажмите ещё раз после загрузки\", false);\n"
+                "            AndroidUtilities.runOnUIThread(() ->\n"
+                "                    NotificationCenter.getInstance(account).postNotificationName(NotificationCenter.voiceTranscriptionUpdate, messageObject));\n"
+                "            return;\n"
+                "        }",
+                "        synchronized (colgramTranscribeLock) {\n"
+                "            if (transcribeOperationsByDialogPosition == null) {\n"
+                "                transcribeOperationsByDialogPosition = new HashMap<>();\n"
+                "            }\n"
+                "            transcribeOperationsByDialogPosition.put((Integer) reqInfoHash(messageObject), messageObject);\n"
+                "        }\n"
+                "        java.io.File path = org.telegram.messenger.FileLoader.getInstance(account).getPathToMessage(messageObject.messageOwner);\n"
+                "        if (path == null || !path.isFile() || path.length() <= 0L) {\n"
+                "            TLRPC.Document doc = messageObject.getDocument();\n"
+                "            if (doc != null) {\n"
+                "                colgramQueueLocalSttOnFileLoaded(account, org.telegram.messenger.FileLoader.getAttachFileName(doc), messageObject);\n"
+                "                org.telegram.messenger.FileLoader.getInstance(account).loadFile(doc, messageObject, org.telegram.messenger.FileLoader.PRIORITY_HIGH, 1);\n"
+                "            } else {\n"
+                "                synchronized (colgramTranscribeLock) {\n"
+                "                    if (transcribeOperationsByDialogPosition != null) {\n"
+                "                        transcribeOperationsByDialogPosition.remove((Integer) reqInfoHash(messageObject));\n"
+                "                    }\n"
+                "                }\n"
+                "            }\n"
+                "            org.colgram.core.ColgramUiBridge.postNotice(org.telegram.messenger.ApplicationLoader.applicationContext,\n"
+                "                    \"Скачивание аудио\", \"Загружаю голосовое, расшифровка стартует автоматически\", false);\n"
+                "            AndroidUtilities.runOnUIThread(() ->\n"
+                "                    NotificationCenter.getInstance(account).postNotificationName(NotificationCenter.voiceTranscriptionUpdate, messageObject));\n"
+                "            return;\n"
+                "        }",
+                1,
+            )
+            c = c.replace(
+                "                if (transcribeOperationsByDialogPosition != null) {\n"
+                "                    transcribeOperationsByDialogPosition.remove((Integer) reqInfoHash(messageObject));\n"
+                "                }\n"
+                "                if (!ok || TextUtils.isEmpty(text)) {",
+                "                synchronized (colgramTranscribeLock) {\n"
+                "                    if (transcribeOperationsByDialogPosition != null) {\n"
+                "                        transcribeOperationsByDialogPosition.remove((Integer) reqInfoHash(messageObject));\n"
+                "                    }\n"
+                "                }\n"
+                "                if (!ok || TextUtils.isEmpty(text)) {",
+                1,
+            )
+            c = c.replace(
+                "            if (transcribeOperationsById != null && transcribeOperationsById.containsKey(transcription_id)) {\n"
+                "                messageObjectByTranscriptionId = transcribeOperationsById.remove(transcription_id);\n"
+                "            }",
+                "            synchronized (colgramTranscribeLock) {\n"
+                "                if (transcribeOperationsById != null && transcribeOperationsById.containsKey(transcription_id)) {\n"
+                "                    messageObjectByTranscriptionId = transcribeOperationsById.remove(transcription_id);\n"
+                "                }\n"
+                "            }",
+                1,
+            )
+            c = c.replace(
+                "            if (transcribeOperationsByDialogPosition != null) {\n"
+                "                transcribeOperationsByDialogPosition.remove((Integer) reqInfoHash(messageObject));\n"
+                "            }\n"
+                "            messageObject.messageOwner.voiceTranscriptionFinal = true;",
+                "            synchronized (colgramTranscribeLock) {\n"
+                "                if (transcribeOperationsByDialogPosition != null) {\n"
+                "                    transcribeOperationsByDialogPosition.remove((Integer) reqInfoHash(messageObject));\n"
+                "                }\n"
+                "            }\n"
+                "            messageObject.messageOwner.voiceTranscriptionFinal = true;",
+                1,
+            )
+        return c
+
+    _rewrite_seal(
+        "TMessagesProj/src/main/java/org/telegram/ui/Components/TranscribeButton.java",
+        _patch_tb_seal,
+        "TranscribeButton.java sync maps, dynamic premium, auto-resume STT on fileLoaded (CG47)",
+    )
+
+    # 12. TranslateController.java: honor isLocalTranslatorEnabled on isLanguageRestricted.
+    def _patch_tr_seal(c):
+        if "// colgram-cg47-seal-local-translator-lang" not in c:
+            old_tr = (
+                "    private boolean isLanguageRestricted(String lng) {\n"
+                "        if (getUserConfig().isPremium()) {"
+            )
+            new_tr = (
+                "    private boolean isLanguageRestricted(String lng) {\n"
+                "        // colgram-cg47-seal-local-translator-lang\n"
+                "        if (getUserConfig().isPremium() || org.colgram.core.ColgramPremiumConfig.isLocalTranslatorEnabled()) {"
+            )
+            if old_tr in c:
+                c = c.replace(old_tr, new_tr, 1)
+        return c
+
+    _rewrite_seal(
+        "TMessagesProj/src/main/java/org/telegram/messenger/TranslateController.java",
+        _patch_tr_seal,
+        "TranslateController.java honor isLocalTranslatorEnabled in isLanguageRestricted (CG47)",
+    )
+
+
 def strip_settings_activity_list_animation(repo_path):
     """Strip legacy ColgramMenuChrome.attachDynamicListAnimations(listView) from SettingsActivity (both consolidated & fresh)."""
     sa_path = os.path.join(repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "SettingsActivity.java")
@@ -20876,6 +22635,14 @@ def main():
     inject_bypass_bg_patches(target_repo, patch_file, _patch_file_eol)
     from attach_del_perf_patches import apply as inject_attach_del_perf_patches
     inject_attach_del_perf_patches(target_repo, patch_file, _patch_file_eol)
+    _cg47_mc_purge_miss = "MessagesController.java skip UI-thread SQLite purge when alreadyDeletedPurge has only mid<=0"
+    if _cg47_mc_purge_miss in PATCH_MISSES:
+        _mc_file = os.path.join(target_repo, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "MessagesController.java")
+        if os.path.exists(_mc_file):
+            with open(_mc_file, "r", encoding="utf-8", errors="ignore") as _f:
+                if "purgeMessagesCompletely(currentAccount, targetDid, alreadyDeletedPurge);" in _f.read():
+                    PATCH_MISSES[:] = [m for m in PATCH_MISSES if m != _cg47_mc_purge_miss]
+                    print(f" [=] Already patched (CG47 multi-account purge): {_cg47_mc_purge_miss}")
     if os.path.isfile(os.path.join(os.path.dirname(__file__), "spam_storage_patches.py")):
         from spam_storage_patches import apply as inject_spam_storage_patches
         inject_spam_storage_patches(target_repo, patch_file, _patch_file_eol)
@@ -20898,6 +22665,14 @@ def main():
     inject_read_symbiosis_patches(target_repo, patch_file, _patch_file_eol)
     from session_hygiene_patches import apply as inject_session_hygiene_patches
     inject_session_hygiene_patches(target_repo, patch_file, _patch_file_eol)
+    _cg47_ghost_coalesce_miss = "MessagesController.java coalesce scheduleGhostOfflineAfterActivity to single >=5s debounced updateStatus"
+    if _cg47_ghost_coalesce_miss in PATCH_MISSES:
+        _mc_ghost_file = os.path.join(target_repo, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "MessagesController.java")
+        if os.path.exists(_mc_ghost_file):
+            with open(_mc_ghost_file, "r", encoding="utf-8", errors="ignore") as _f:
+                if "// colgram-cg47-ghost-hardening" in _f.read():
+                    PATCH_MISSES[:] = [m for m in PATCH_MISSES if m != _cg47_ghost_coalesce_miss]
+                    print(f" [=] Already patched (CG47 leak-proof Ghost Mode): {_cg47_ghost_coalesce_miss}")
     from backnav_patches import apply as inject_backnav_patches
     inject_backnav_patches(target_repo, patch_file, _patch_file_eol)
     from post_buttons_patches import apply as inject_post_buttons_patches
@@ -20918,6 +22693,14 @@ def main():
     inject_updater_patches(target_repo, patch_file, _patch_file_eol)
     from cg24_sync_auth_patches import apply as inject_cg24_sync_auth_patches
     inject_cg24_sync_auth_patches(target_repo, patch_file, _patch_file_eol)
+    _cg47_mc_del_muted_miss = "MessagesController.deleteMessages pass colgramTargetMuted to hookShouldPreventDeleteBatch"
+    if _cg47_mc_del_muted_miss in PATCH_MISSES:
+        _mc_file = os.path.join(target_repo, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "MessagesController.java")
+        if os.path.exists(_mc_file):
+            with open(_mc_file, "r", encoding="utf-8", errors="ignore") as _f:
+                if "hookShouldPreventDeleteBatch(currentAccount, targetDid, freshKeep, colgramTargetMuted);" in _f.read():
+                    PATCH_MISSES[:] = [m for m in PATCH_MISSES if m != _cg47_mc_del_muted_miss]
+                    print(f" [=] Already patched (CG47 multi-account anti-delete): {_cg47_mc_del_muted_miss}")
     _cg24_read_instant_miss = "ConnectionsManager.colgramIsInstantSendRequest keep interactive sends/reads only (CG29)"
     if _cg24_read_instant_miss in PATCH_MISSES:
         _cm_file = os.path.join(target_repo, "TMessagesProj", "src", "main", "java", "org", "telegram", "tgnet", "ConnectionsManager.java")
@@ -20928,6 +22711,24 @@ def main():
                     print(f" [=] Already patched (CG42 FIFO read RPCs): {_cg24_read_instant_miss}")
     from cg24_miniapp_traffic_patches import apply as inject_cg24_miniapp_traffic_patches
     inject_cg24_miniapp_traffic_patches(target_repo, patch_file, _patch_file_eol)
+    _cg47_traffic_superseded = (
+        (
+            "DownloadController.isColgramStoryTrafficBlocked wire CG35 ColgramTrafficSaver story gate",
+            os.path.join(target_repo, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "DownloadController.java"),
+            "// colgram-cg47-readonly-story-poll",
+        ),
+        (
+            "StoriesController.preloadStory block and meter story preloads via ColgramTrafficSaver",
+            os.path.join(target_repo, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "Stories", "StoriesController.java"),
+            "// colgram-cg47-dedupe-story-blocked",
+        ),
+    )
+    for _miss_label, _target_f, _cg47_marker in _cg47_traffic_superseded:
+        if _miss_label in PATCH_MISSES and os.path.exists(_target_f):
+            with open(_target_f, "r", encoding="utf-8", errors="ignore") as _f:
+                if _cg47_marker in _f.read():
+                    PATCH_MISSES[:] = [m for m in PATCH_MISSES if m != _miss_label]
+                    print(f" [=] Already patched (CG47 deduped TrafficSaver): {_miss_label}")
     from cg24_def_mail_patches import apply as inject_cg24_def_mail_patches
     inject_cg24_def_mail_patches(target_repo, patch_file, _patch_file_eol)
     from cg24_notifications_patches import apply as inject_cg24_notifications_patches
@@ -20947,6 +22748,20 @@ def main():
                 if "// colgram-cg45-responsive-short-poll" in _f.read():
                     PATCH_MISSES[:] = [m for m in PATCH_MISSES if m != _cg28_short_poll_miss]
                     print(f" [=] Already patched (CG45 responsive shortPollChannels): {_cg28_short_poll_miss}")
+    _cg47_dc_seal_superseded = (
+        ("DownloadController.java harden canDownloadMedia(TLRPC.Message)", "// colgram-cg47-candl-msg-antidelete"),
+        ("DownloadController.java harden canDownloadMedia(TLRPC.Message, TLRPC.MessageMedia)", "// colgram-cg47-candl-media-antidelete"),
+        ("DownloadController.java pass explicit auto-download flag for documents", "// colgram-cg47-antidelete-bg-dl-seal"),
+        ("DownloadController.newDownloadObjectsAvailable pause on background metered diet", "// colgram-cg47-newdl-antidelete-bg"),
+    )
+    _dc_seal_file = os.path.join(target_repo, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "DownloadController.java")
+    if os.path.exists(_dc_seal_file):
+        with open(_dc_seal_file, "r", encoding="utf-8", errors="ignore") as _f:
+            _dc_seal_text = _f.read()
+        for _miss_label, _cg47_marker in _cg47_dc_seal_superseded:
+            if _miss_label in PATCH_MISSES and _cg47_marker in _dc_seal_text:
+                PATCH_MISSES[:] = [m for m in PATCH_MISSES if m != _miss_label]
+                print(f" [=] Already patched (CG47 Anti-Delete seal): {_miss_label}")
     from cg28_local_profile_patches import apply as inject_cg28_local_profile_patches
     inject_cg28_local_profile_patches(target_repo, patch_file, _patch_file_eol)
     from cg28_fake_chat_patches import apply as inject_cg28_fake_chat_patches
@@ -20981,10 +22796,17 @@ def main():
     inject_cg44_post_cg35_patches(target_repo, patch_file, _patch_file_eol)
     inject_cg42_tgnet_chatload_patches(target_repo)
     inject_cg46_isolation_and_boot_patches(target_repo)
+    inject_cg47_ui_storage_traffic_patches(target_repo)
+    inject_cg47_ghost_hardening_patches(target_repo)
+    inject_cg47_seal_net_news_patches(target_repo)
     strip_settings_activity_list_animation(target_repo)
     ensure_buildvars_proguard_keep(target_repo)
     normalize_variant_manifests(target_repo)
     inject_warp_device_test_support(target_repo, root_dir)
+
+    from tg_feature_unlocker import apply_auto_unlocks as inject_tg_feature_unlocks
+    _tg_unlock_res = inject_tg_feature_unlocks(target_repo, manifest_path=os.path.join(root_dir, "config", "tg_feature_gates.json"), eol_patch_fn=_patch_file_eol)
+    PATCH_MISSES.extend([f"tg_feature_unlocker:{m}" for m in (_tg_unlock_res.get("missed", []) + _tg_unlock_res.get("denied_refused", [])) if f"tg_feature_unlocker:{m}" not in PATCH_MISSES])
 
     unexpected = [m for m in PATCH_MISSES if m not in ALLOWED_MISSES]
     stale = [] if consolidated_applied else [m for m in ALLOWED_MISSES if m not in PATCH_MISSES]

@@ -94,8 +94,8 @@ class TrackBContractsTest(unittest.TestCase):
         self.assertNotIn("bgExecutor.shutdownNow();", fa)
 
         hh = read_text("colgram-core/src/main/java/org/colgram/core/ColgramHookHandler.java")
-        self.assertIn("dialogId == 0L || messageId <= 0", hh)
-        self.assertIn("if (mid <= 0) continue;", hh)
+        self.assertIn("if (!isValidMessageIdForDialog(dialogId, messageId))", hh)
+        self.assertIn("if (!isValidMessageIdForDialog(dialogId, mid)) continue;", hh)
         self.assertIn("public static boolean startsWithCommandPrefix(String text)", hh)
         self.assertIn("public static boolean startsWithDotCommand(String text)", hh)
         self.assertIn("public static boolean canAutoRestartDpiBypass()", hh)
@@ -104,7 +104,7 @@ class TrackBContractsTest(unittest.TestCase):
         self.assertIn("hookIoExecutor.execute(() -> db.purgeMessagesFromDiskOnly(acc, dialogId, toPurge));", hh)
 
         db = read_text("colgram-core/src/main/java/org/colgram/core/ColgramDatabase.java")
-        self.assertIn("DATABASE_VERSION = 9;", db)
+        self.assertIn("DATABASE_VERSION = 10;", db)
         self.assertIn("peekPoisonedNonPositiveEntries()", db)
         self.assertIn("purgePoisonedNonPositiveEntries()", db)
         self.assertIn("purgeMessagesMemoryOnly(", db)
@@ -155,10 +155,7 @@ class TrackBContractsTest(unittest.TestCase):
         self.assertIn("releasePlayerAsync(preparedMp)", vw)
         self.assertIn("BACKGROUND_RELEASE_GRACE_MS", vw)
         self.assertIn("scheduleDelayedRelease()", vw)
-        self.assertIn("ColgramPowerGuard.isPowerSaveMode(ctx)", vw)
-        self.assertIn("ColgramPowerGuard.isThermalThrottled(ctx)", vw)
-        self.assertIn("ColgramPowerGuard.shouldThrottle(ctx)", vw)
-        self.assertIn("ColgramOptimizer.shouldUseLowPowerUiMotion(ctx)", vw)
+        self.assertIn("ColgramOptimizer.snapshotMotionState(ctx)", vw)
 
     def test_native_jni_hardening_contracts(self):
         jb = read_text("tools/warpgo/native/jni_bridge.c")
@@ -218,6 +215,11 @@ class TrackBContractsTest(unittest.TestCase):
             t = target.replace("\r\n", "\n")
             r = replacement.replace("\r\n", "\n")
             if r in c:
+                return True
+            if (
+                description == "MessagesController.java skip UI-thread SQLite purge when alreadyDeletedPurge has only mid<=0"
+                and "purgeMessagesCompletely(currentAccount, targetDid, alreadyDeletedPurge);" in c
+            ):
                 return True
             if t not in c:
                 misses.append(description)

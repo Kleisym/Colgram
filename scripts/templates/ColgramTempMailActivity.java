@@ -108,6 +108,38 @@ public class ColgramTempMailActivity extends BaseFragment {
     private RecyclerListView listView;
     private ListAdapter listAdapter;
 
+    private static final class MailboxSession {
+        final long epoch;
+        final String provider;
+        final String apiBase;
+        final String email;
+        final String login;
+        final String domain;
+        final String mailTmToken;
+        final String guerrillaToken;
+
+        MailboxSession(long epoch, String provider, String apiBase, String email,
+                       String login, String domain, String mailTmToken, String guerrillaToken) {
+            this.epoch = epoch;
+            this.provider = provider == null ? "" : provider;
+            this.apiBase = apiBase == null ? "" : apiBase;
+            this.email = email == null ? "" : email;
+            this.login = login == null ? "" : login;
+            this.domain = domain == null ? "" : domain;
+            this.mailTmToken = mailTmToken == null ? "" : mailTmToken;
+            this.guerrillaToken = guerrillaToken == null ? "" : guerrillaToken;
+        }
+
+        MailboxSession withMailTmToken(String nextToken) {
+            return new MailboxSession(epoch, provider, apiBase, email, login, domain, nextToken, guerrillaToken);
+        }
+    }
+
+    private static final java.security.SecureRandom SECURE_RANDOM = new java.security.SecureRandom();
+    private final java.util.concurrent.atomic.AtomicLong mailboxEpoch = new java.util.concurrent.atomic.AtomicLong(1L);
+    private final Object sessionLock = new Object();
+    private volatile MailboxSession activeSession = null;
+
     private String currentEmail = "";
     private String currentLogin = "";
     private String currentDomain = "";
@@ -212,10 +244,7 @@ public class ColgramTempMailActivity extends BaseFragment {
                 }
                 DiscoveryResult res = ColgramTempMailDiscovery.discoverProviders(seedSnapshot);
                 if (res != null && !res.workingProviders.isEmpty()) {
-                    synchronized (discoveredProviders) {
-                        discoveredProviders.clear();
-                        discoveredProviders.addAll(res.workingProviders);
-                    }
+                    mergeDiscoveredProviders(res.workingProviders);
                 }
                 final ArrayList<String> extraDomains = fetchSlowFallbackDomains();
                 mainHandler.post(() -> {
@@ -390,13 +419,18 @@ public class ColgramTempMailActivity extends BaseFragment {
                 if (token.isEmpty()) return false;
             }
 
-            provider = savedProvider;
-            currentEmail = address;
-            currentLogin = login;
-            currentDomain = domain;
-            mailTmToken = token;
-            guerrillaToken = !gToken.isEmpty() ? gToken : token;
-            apiBase = prefs.getString("api_base", defaultBaseForProtocol(savedProvider));
+            synchronized (sessionLock) {
+                provider = savedProvider;
+                currentEmail = address;
+                currentLogin = login;
+                currentDomain = domain;
+                mailTmToken = token;
+                guerrillaToken = !gToken.isEmpty() ? gToken : token;
+                apiBase = prefs.getString("api_base", defaultBaseForProtocol(savedProvider));
+                activeSession = new MailboxSession(
+                        mailboxEpoch.incrementAndGet(),
+                        provider, apiBase, currentEmail, currentLogin, currentDomain, mailTmToken, guerrillaToken);
+            }
             return true;
         } catch (Throwable t) {
             Log.w(TAG, "restoreSavedMailboxLocal failed: " + t.getMessage());
@@ -420,6 +454,25 @@ public class ColgramTempMailActivity extends BaseFragment {
         if (ColgramTempMailDiscovery.PROTOCOL_MAILDROP.equals(proto)) return "https://api.maildrop.cc/graphql";
         if (ColgramTempMailDiscovery.PROTOCOL_1SECMAIL.equals(proto)) return "https://www.1secmail.com/api/v1";
         return "https://api.mail.tm";
+    }
+
+    private MailboxSession snapshotSession() {
+        synchronized (sessionLock) {
+            if (activeSession != null && activeSession.epoch == mailboxEpoch.get()) {
+                return activeSession;
+            }
+            activeSession = new MailboxSession(
+                    mailboxEpoch.get(),
+                    provider, apiBase, currentEmail, currentLogin, currentDomain, mailTmToken, guerrillaToken);
+            return activeSession;
+        }
+    }
+
+    private static String generateStrongPassword() {
+        byte[] bytes = new byte[18];
+        SECURE_RANDOM.nextBytes(bytes);
+        return android.util.Base64.encodeToString(
+                bytes, android.util.Base64.URL_SAFE | android.util.Base64.NO_PADDING | android.util.Base64.NO_WRAP);
     }
 
     private boolean hasActiveSession() {
@@ -456,9 +509,10 @@ public class ColgramTempMailActivity extends BaseFragment {
         }
         showToast("Обновление входящих...");
         executeBg(() -> {
-            if (ColgramTempMailDiscovery.PROTOCOL_HYDRA.equals(provider)) {
-                String fresh = refreshMailToken();
-                if (fresh != null || (mailTmToken != null && !mailTmToken.isEmpty())) {
+            final MailboxSession session = snapshotSession();
+            if (ColgramTempMailDiscovery.PROTOCOL_HYDRA.equals(session.provider)) {
+                String fresh = refreshMailToken(session);
+                if (fresh != null || (session.mailTmToken != null && !session.mailTmToken.isEmpty())) {
                     fetchMessages(true);
                 } else {
                     mainHandler.post(() -> {
@@ -627,10 +681,7 @@ public class ColgramTempMailActivity extends BaseFragment {
                 if (isDestroyed) return;
                 discoveryRunning = false;
                 if (finalRes != null) {
-                    synchronized (discoveredProviders) {
-                        discoveredProviders.clear();
-                        discoveredProviders.addAll(finalRes.workingProviders);
-                    }
+                    mergeDiscoveredProviders(finalRes.workingProviders);
                     saveDiscoveryState();
                 }
                 if (listAdapter != null) listAdapter.notifyDataSetChanged();
@@ -733,8 +784,18 @@ public class ColgramTempMailActivity extends BaseFragment {
                 inputRaw -> {
                     String raw = inputRaw == null ? "" : inputRaw.trim();
                     if (raw.isEmpty()) return;
-                    if (!raw.startsWith("https://") && !raw.startsWith("http://")) {
+                    String low = raw.toLowerCase(java.util.Locale.US);
+                    if (low.startsWith("http://")) {
+                        ColgramUiKit.showNotice(this, R.drawable.msg_info,
+                                "В целях безопасности поддерживаются только https:// провайдеры", true);
+                        return;
+                    }
+                    if (!low.contains("://")) {
                         raw = "https://" + raw;
+                    } else if (!low.startsWith("https://")) {
+                        ColgramUiKit.showNotice(this, R.drawable.msg_info,
+                                "Недопустимая схема URL: укажите https://", true);
+                        return;
                     }
                     probeAndSaveCustomUrl(raw);
                 },
@@ -745,6 +806,11 @@ public class ColgramTempMailActivity extends BaseFragment {
 
     private void probeAndSaveCustomUrl(String rawUrl) {
         if (isDestroyed) return;
+        if (rawUrl == null || !rawUrl.toLowerCase(java.util.Locale.US).startsWith("https://")) {
+            ColgramUiKit.showNotice(this, R.drawable.msg_info,
+                    "В целях безопасности поддерживаются только https:// провайдеры", true);
+            return;
+        }
         showToast("Проверка источника " + rawUrl + "...");
         executeBg(() -> {
             synchronized (customSeeds) {
@@ -757,6 +823,9 @@ public class ColgramTempMailActivity extends BaseFragment {
             ProviderSpec verified = null;
             for (String candidateUrl : extracted) {
                 if (isDestroyed) return;
+                if (candidateUrl == null || !candidateUrl.toLowerCase(java.util.Locale.US).startsWith("https://")) {
+                    continue;
+                }
                 ProviderSpec probe = ColgramTempMailDiscovery.probeProvider(
                         new ProviderSpec("custom_" + Integer.toHexString(candidateUrl.hashCode()),
                                 hostOf(candidateUrl), candidateUrl, ColgramTempMailDiscovery.PROTOCOL_HYDRA,
@@ -784,6 +853,31 @@ public class ColgramTempMailActivity extends BaseFragment {
                 }
             });
         });
+    }
+
+    private void mergeDiscoveredProviders(List<ProviderSpec> incoming) {
+        synchronized (discoveredProviders) {
+            java.util.LinkedHashMap<String, ProviderSpec> merged = new java.util.LinkedHashMap<>();
+            if (incoming != null) {
+                for (ProviderSpec p : incoming) {
+                    if (p == null || p.apiBase == null) continue;
+                    String key = normalizeProtocol(p.protocol) + "|" + p.apiBase.toLowerCase(Locale.US);
+                    merged.put(key, p);
+                }
+            }
+            for (ProviderSpec existing : discoveredProviders) {
+                if (existing == null || existing.apiBase == null) continue;
+                boolean isCustom = "custom".equalsIgnoreCase(existing.source)
+                        || (existing.id != null && existing.id.startsWith("custom_"));
+                if (!isCustom) continue;
+                String key = normalizeProtocol(existing.protocol) + "|" + existing.apiBase.toLowerCase(Locale.US);
+                if (!merged.containsKey(key)) {
+                    merged.put(key, existing);
+                }
+            }
+            discoveredProviders.clear();
+            discoveredProviders.addAll(merged.values());
+        }
     }
 
     private void upsertDiscoveredProvider(ProviderSpec spec) {
@@ -1045,11 +1139,17 @@ public class ColgramTempMailActivity extends BaseFragment {
             @Override
             public void run() {
                 if (isDestroyed || !autoRefreshRunning) return;
+                if (org.telegram.messenger.ApplicationLoader.mainInterfacePaused) {
+                    stopAutoRefresh();
+                    return;
+                }
+                Context ctx = getParentActivity();
+                boolean richAllowed = ctx == null || org.colgram.core.ColgramOptimizer.snapshotMotionState(ctx);
                 if (hasActiveSession()) {
                     fetchMessages(false);
                 }
                 if (autoRefreshRunning && !isDestroyed) {
-                    mainHandler.postDelayed(this, 5000);
+                    mainHandler.postDelayed(this, richAllowed ? 5000L : 30000L);
                 }
             }
         };
@@ -1169,7 +1269,7 @@ public class ColgramTempMailActivity extends BaseFragment {
         final String targetDomain = domain;
         final String login = "colgram" + (System.currentTimeMillis() % 1000000L) + (int) (Math.random() * 9000 + 1000);
         final String address = login + "@" + targetDomain;
-        final String password = "Colgram_" + (int) (Math.random() * 900000 + 100000);
+        final String password = generateStrongPassword();
 
         JSONObject create = new JSONObject();
         create.put("address", address);
@@ -1403,13 +1503,18 @@ public class ColgramTempMailActivity extends BaseFragment {
                 }
                 ed.apply();
             }
-            provider = newProvider;
-            apiBase = newBase;
-            currentEmail = address;
-            currentLogin = login;
-            currentDomain = domain;
-            mailTmToken = token;
-            guerrillaToken = gToken;
+            synchronized (sessionLock) {
+                provider = newProvider;
+                apiBase = newBase;
+                currentEmail = address;
+                currentLogin = login;
+                currentDomain = domain;
+                mailTmToken = token;
+                guerrillaToken = gToken;
+                activeSession = new MailboxSession(
+                        mailboxEpoch.incrementAndGet(),
+                        provider, apiBase, currentEmail, currentLogin, currentDomain, mailTmToken, guerrillaToken);
+            }
             mailboxGenerating = false;
             messages.clear();
             cachedBodies.clear();
@@ -1448,26 +1553,30 @@ public class ColgramTempMailActivity extends BaseFragment {
 
     private void fetchMessages(boolean notifyUser) {
         if (isDestroyed || !hasActiveSession()) return;
+        final MailboxSession initialSession = snapshotSession();
         executeBg(() -> {
+            MailboxSession session = initialSession;
             try {
                 List<TempMessage> list;
                 try {
-                    list = loadInbox();
+                    list = loadInbox(session);
                 } catch (Throwable first) {
                     if (isEmptyInboxHttpStatus(first)) {
                         list = new ArrayList<>();
-                    } else if (ColgramTempMailDiscovery.PROTOCOL_HYDRA.equals(provider)
-                            || ColgramTempMailDiscovery.PROTOCOL_MAIL_IO.equals(provider)) {
-                        String refreshed = refreshMailToken();
+                    } else if (ColgramTempMailDiscovery.PROTOCOL_HYDRA.equals(session.provider)) {
+                        String refreshed = refreshMailToken(session);
                         if (refreshed == null) throw first;
-                        list = loadInbox();
+                        session = session.withMailTmToken(refreshed);
+                        list = loadInbox(session);
                     } else {
                         throw first;
                     }
                 }
+                if (session.epoch != mailboxEpoch.get()) return;
+                final long doneEpoch = session.epoch;
                 final List<TempMessage> finalList = list;
                 mainHandler.post(() -> {
-                    if (isDestroyed) return;
+                    if (isDestroyed || doneEpoch != mailboxEpoch.get()) return;
                     boolean changed = !sameInbox(messages, finalList);
                     if (changed) {
                         synchronized (messages) {
@@ -1481,11 +1590,15 @@ public class ColgramTempMailActivity extends BaseFragment {
                     }
                 });
             } catch (Throwable t) {
+                if (session.epoch != mailboxEpoch.get()) return;
+                final long errEpoch = session.epoch;
                 final String msg = humanizeError(t);
                 Log.w(TAG, "fetchMessages failed: " + msg);
                 if (notifyUser) {
                     mainHandler.post(() -> {
-                        if (!isDestroyed) showToast("Ошибка почты: " + msg);
+                        if (!isDestroyed && errEpoch == mailboxEpoch.get()) {
+                            showToast("Ошибка почты: " + msg);
+                        }
                     });
                 }
             }
@@ -1512,39 +1625,39 @@ public class ColgramTempMailActivity extends BaseFragment {
         return false;
     }
 
-    private List<TempMessage> loadInbox() throws Exception {
-        if ("gmail_alias".equals(provider)) {
+    private List<TempMessage> loadInbox(MailboxSession session) throws Exception {
+        if ("gmail_alias".equals(session.provider)) {
             return new ArrayList<>();
         }
-        if (ColgramTempMailDiscovery.PROTOCOL_EMAILNATOR.equals(provider)) {
-            return loadEmailnatorInbox();
+        if (ColgramTempMailDiscovery.PROTOCOL_EMAILNATOR.equals(session.provider)) {
+            return loadEmailnatorInbox(session);
         }
-        if (ColgramTempMailDiscovery.PROTOCOL_INBOXES.equals(provider)) {
-            return loadInboxesInbox();
+        if (ColgramTempMailDiscovery.PROTOCOL_INBOXES.equals(session.provider)) {
+            return loadInboxesInbox(session);
         }
-        if (ColgramTempMailDiscovery.PROTOCOL_GUERRILLA.equals(provider)) {
-            return loadGuerrillaInbox();
+        if (ColgramTempMailDiscovery.PROTOCOL_GUERRILLA.equals(session.provider)) {
+            return loadGuerrillaInbox(session);
         }
-        if (ColgramTempMailDiscovery.PROTOCOL_TEMPMAIL_LOL.equals(provider)) {
-            return loadTempMailLolInbox();
+        if (ColgramTempMailDiscovery.PROTOCOL_TEMPMAIL_LOL.equals(session.provider)) {
+            return loadTempMailLolInbox(session);
         }
-        if (ColgramTempMailDiscovery.PROTOCOL_MAIL_IO.equals(provider)) {
-            return loadTempMailIoInbox();
+        if (ColgramTempMailDiscovery.PROTOCOL_MAIL_IO.equals(session.provider)) {
+            return loadTempMailIoInbox(session);
         }
-        if (ColgramTempMailDiscovery.PROTOCOL_MAILDROP.equals(provider)) {
-            return loadMaildropInbox();
+        if (ColgramTempMailDiscovery.PROTOCOL_MAILDROP.equals(session.provider)) {
+            return loadMaildropInbox(session);
         }
-        if (ColgramTempMailDiscovery.PROTOCOL_1SECMAIL.equals(provider)) {
-            return loadOneSecMailInbox();
+        if (ColgramTempMailDiscovery.PROTOCOL_1SECMAIL.equals(session.provider)) {
+            return loadOneSecMailInbox(session);
         }
-        if (apiBase == null || apiBase.trim().isEmpty()) {
+        if (session.apiBase.trim().isEmpty()) {
             return new ArrayList<>();
         }
-        return loadHydraInbox();
+        return loadHydraInbox(session);
     }
 
-    private List<TempMessage> loadHydraInbox() throws Exception {
-        JSONObject res = httpGetJsonWithAuth(apiBase + "/messages?page=1", mailTmToken);
+    private List<TempMessage> loadHydraInbox(MailboxSession session) throws Exception {
+        JSONObject res = httpGetJsonWithAuth(session.apiBase + "/messages?page=1", session.mailTmToken);
         JSONArray arr = res.optJSONArray("hydra:member");
         List<TempMessage> list = new ArrayList<>();
         if (arr == null) return list;
@@ -1565,8 +1678,8 @@ public class ColgramTempMailActivity extends BaseFragment {
         return list;
     }
 
-    private List<TempMessage> loadGuerrillaInbox() throws Exception {
-        JSONObject res = guerrillaGet("f=check_email&seq=0");
+    private List<TempMessage> loadGuerrillaInbox(MailboxSession session) throws Exception {
+        JSONObject res = guerrillaGet(session, "f=check_email&seq=0");
         JSONArray arr = res.optJSONArray("list");
         List<TempMessage> list = new ArrayList<>();
         if (arr == null) return list;
@@ -1585,9 +1698,9 @@ public class ColgramTempMailActivity extends BaseFragment {
         return list;
     }
 
-    private List<TempMessage> loadTempMailLolInbox() throws Exception {
-        String root = tempMailLolRoot(apiBase);
-        String encoded = URLEncoder.encode(mailTmToken, "UTF-8");
+    private List<TempMessage> loadTempMailLolInbox(MailboxSession session) throws Exception {
+        String root = tempMailLolRoot(session.apiBase);
+        String encoded = URLEncoder.encode(session.mailTmToken, "UTF-8");
         JSONObject res;
         try {
             res = httpGetJson(root + "/v2/inbox?token=" + encoded);
@@ -1609,7 +1722,9 @@ public class ColgramTempMailActivity extends BaseFragment {
             String body = obj.optString("body", "");
             String html = obj.optString("html", "");
             String plain = !body.isEmpty() ? body : ColgramTempMailDiscovery.htmlToPlainText(html);
-            cachedBodies.put(id, new CachedEmailDetail(from, subject, plain));
+            if (session.epoch == mailboxEpoch.get()) {
+                cachedBodies.put(id, new CachedEmailDetail(from, subject, plain));
+            }
             list.add(new TempMessage(
                     id.hashCode() & 0x7fffffff,
                     id,
@@ -1635,23 +1750,23 @@ public class ColgramTempMailActivity extends BaseFragment {
         }
     }
 
-    private List<TempMessage> loadTempMailIoInbox() throws Exception {
-        String pathEmail = encodeEmailForPath(currentEmail);
+    private List<TempMessage> loadTempMailIoInbox(MailboxSession session) throws Exception {
+        String pathEmail = encodeEmailForPath(session.email);
         JSONObject res;
         try {
-            res = httpGetJson(apiBase + "/email/" + pathEmail + "/messages");
+            res = httpGetJson(session.apiBase + "/email/" + pathEmail + "/messages");
         } catch (HttpException he) {
             if (he.code == 400 || he.code == 404) {
                 // Re-register expired temp-mail.io address silently on the free website backend
                 try {
-                    int at = currentEmail.indexOf('@');
-                    if (at > 0 && at < currentEmail.length() - 1) {
+                    int at = session.email.indexOf('@');
+                    if (at > 0 && at < session.email.length() - 1) {
                         JSONObject recreate = new JSONObject();
-                        recreate.put("name", currentEmail.substring(0, at));
-                        recreate.put("domain", currentEmail.substring(at + 1));
-                        httpPostJson(apiBase + "/email/new", recreate.toString());
+                        recreate.put("name", session.email.substring(0, at));
+                        recreate.put("domain", session.email.substring(at + 1));
+                        httpPostJson(session.apiBase + "/email/new", recreate.toString());
                     }
-                    res = httpGetJson(apiBase + "/email/" + pathEmail + "/messages");
+                    res = httpGetJson(session.apiBase + "/email/" + pathEmail + "/messages");
                 } catch (Throwable ignored) {
                     return new ArrayList<>();
                 }
@@ -1673,7 +1788,9 @@ public class ColgramTempMailActivity extends BaseFragment {
             if (body.isEmpty()) {
                 body = ColgramTempMailDiscovery.htmlToPlainText(obj.optString("body_html", ""));
             }
-            cachedBodies.put(id, new CachedEmailDetail(from, subject, body));
+            if (session.epoch == mailboxEpoch.get()) {
+                cachedBodies.put(id, new CachedEmailDetail(from, subject, body));
+            }
             list.add(new TempMessage(
                     id.hashCode() & 0x7fffffff,
                     id,
@@ -1685,10 +1802,10 @@ public class ColgramTempMailActivity extends BaseFragment {
         return list;
     }
 
-    private List<TempMessage> loadMaildropInbox() throws Exception {
-        String mb = escapeGraphQl(currentLogin.isEmpty() ? currentEmail.split("@")[0] : currentLogin);
+    private List<TempMessage> loadMaildropInbox(MailboxSession session) throws Exception {
+        String mb = escapeGraphQl(session.login.isEmpty() ? session.email.split("@")[0] : session.login);
         String payload = "{\"query\":\"query{inbox(mailbox:\\\"" + mb + "\\\"){id headerfrom subject date}}\"}";
-        JSONObject res = httpPostJson(apiBase, payload);
+        JSONObject res = httpPostJson(session.apiBase, payload);
         JSONObject data = res.optJSONObject("data");
         JSONArray arr = data != null ? data.optJSONArray("inbox") : null;
         List<TempMessage> list = new ArrayList<>();
@@ -1713,10 +1830,10 @@ public class ColgramTempMailActivity extends BaseFragment {
         return value.replace("\\", "\\\\").replace("\"", "\\\"");
     }
 
-    private List<TempMessage> loadEmailnatorInbox() throws Exception {
-        String base = (apiBase == null || apiBase.isEmpty()) ? EMAILNATOR_API : apiBase;
+    private List<TempMessage> loadEmailnatorInbox(MailboxSession session) throws Exception {
+        String base = session.apiBase.isEmpty() ? EMAILNATOR_API : session.apiBase;
         JSONObject req = new JSONObject();
-        req.put("email", currentEmail);
+        req.put("email", session.email);
         req.put("limit", 20);
         JSONObject res = httpPostJson(base + "/api/message-list", req.toString());
         JSONArray arr = res.optJSONArray("messages");
@@ -1737,8 +1854,8 @@ public class ColgramTempMailActivity extends BaseFragment {
         return list;
     }
 
-    private List<TempMessage> loadInboxesInbox() throws Exception {
-        String url = apiBase + "/inbox/" + encodeEmailForPath(currentEmail);
+    private List<TempMessage> loadInboxesInbox(MailboxSession session) throws Exception {
+        String url = session.apiBase + "/inbox/" + encodeEmailForPath(session.email);
         JSONObject res = httpGetJson(url);
         JSONArray arr = res.optJSONArray("msgs");
         List<TempMessage> list = new ArrayList<>();
@@ -1755,10 +1872,10 @@ public class ColgramTempMailActivity extends BaseFragment {
         return list;
     }
 
-    private List<TempMessage> loadOneSecMailInbox() throws Exception {
-        String url = apiBase + "/?action=getMessages&login="
-                + URLEncoder.encode(currentLogin, "UTF-8")
-                + "&domain=" + URLEncoder.encode(currentDomain, "UTF-8");
+    private List<TempMessage> loadOneSecMailInbox(MailboxSession session) throws Exception {
+        String url = session.apiBase + "/?action=getMessages&login="
+                + URLEncoder.encode(session.login, "UTF-8")
+                + "&domain=" + URLEncoder.encode(session.domain, "UTF-8");
         JSONObject res = httpGetJson(url);
         JSONArray arr = res.optJSONArray("hydra:member");
         List<TempMessage> list = new ArrayList<>();
@@ -1778,17 +1895,19 @@ public class ColgramTempMailActivity extends BaseFragment {
         return list;
     }
 
-    private JSONObject guerrillaGet(String params) throws Exception {
-        String base = (apiBase == null || apiBase.isEmpty()) ? GUERRILLA_API : apiBase;
+    private JSONObject guerrillaGet(MailboxSession session, String params) throws Exception {
+        String base = session.apiBase.isEmpty() ? GUERRILLA_API : session.apiBase;
         return httpGetJson(base + "?" + params + "&sid_token="
-                + URLEncoder.encode(guerrillaToken, "UTF-8") + "&lang=en");
+                + URLEncoder.encode(session.guerrillaToken, "UTF-8") + "&lang=en");
     }
 
     private void readMessageContent(int messageId) {
         if (isDestroyed || getParentActivity() == null || !hasActiveSession()) return;
+        final MailboxSession session = snapshotSession();
         showToast("Загрузка письма...");
         executeBg(() -> {
             try {
+                if (session.epoch != mailboxEpoch.get()) return;
                 TempMessage target = null;
                 synchronized (messages) {
                     for (TempMessage m : messages) {
@@ -1809,33 +1928,35 @@ public class ColgramTempMailActivity extends BaseFragment {
                     from = cached.from;
                     subject = cached.subject;
                     textBody = cached.plainBody;
-                } else if (ColgramTempMailDiscovery.PROTOCOL_EMAILNATOR.equals(provider)) {
-                    String base = (apiBase == null || apiBase.isEmpty()) ? EMAILNATOR_API : apiBase;
+                } else if (ColgramTempMailDiscovery.PROTOCOL_EMAILNATOR.equals(session.provider)) {
+                    String base = session.apiBase.isEmpty() ? EMAILNATOR_API : session.apiBase;
                     JSONObject obj = httpGetJson(base + "/api/message/" + URLEncoder.encode(target.tmId, "UTF-8"));
                     from = obj.optString("from", target.from);
                     subject = obj.optString("subject", target.subject);
                     String content = obj.optString("content", obj.optString("body", ""));
                     textBody = ColgramTempMailDiscovery.htmlToPlainText(content);
-                    cachedBodies.put(target.tmId, new CachedEmailDetail(from, subject, textBody));
-                } else if (ColgramTempMailDiscovery.PROTOCOL_INBOXES.equals(provider)) {
-                    JSONObject obj = httpGetJson(apiBase + "/message/" + URLEncoder.encode(target.tmId, "UTF-8"));
+                    if (session.epoch == mailboxEpoch.get()) {
+                        cachedBodies.put(target.tmId, new CachedEmailDetail(from, subject, textBody));
+                    }
+                } else if (ColgramTempMailDiscovery.PROTOCOL_INBOXES.equals(session.provider)) {
+                    JSONObject obj = httpGetJson(session.apiBase + "/message/" + URLEncoder.encode(target.tmId, "UTF-8"));
                     from = obj.optString("f", obj.optString("fe", target.from));
                     subject = obj.optString("s", target.subject);
                     textBody = obj.optString("text", "");
                     if (textBody.isEmpty()) {
                         textBody = ColgramTempMailDiscovery.htmlToPlainText(obj.optString("html", ""));
                     }
-                } else if (ColgramTempMailDiscovery.PROTOCOL_GUERRILLA.equals(provider)) {
+                } else if (ColgramTempMailDiscovery.PROTOCOL_GUERRILLA.equals(session.provider)) {
                     int sep = target.tmId.indexOf(':');
                     String gid = sep > 0 ? target.tmId.substring(0, sep) : target.tmId;
-                    JSONObject obj = guerrillaGet("f=fetch_email&email_id=" + URLEncoder.encode(gid, "UTF-8"));
+                    JSONObject obj = guerrillaGet(session, "f=fetch_email&email_id=" + URLEncoder.encode(gid, "UTF-8"));
                     from = obj.optString("mail_from", target.from);
                     subject = obj.optString("mail_subject", target.subject);
                     textBody = ColgramTempMailDiscovery.htmlToPlainText(obj.optString("mail_body", ""));
-                } else if (ColgramTempMailDiscovery.PROTOCOL_1SECMAIL.equals(provider)) {
-                    JSONObject obj = httpGetJson(apiBase + "/?action=readMessage&login="
-                            + URLEncoder.encode(currentLogin, "UTF-8")
-                            + "&domain=" + URLEncoder.encode(currentDomain, "UTF-8")
+                } else if (ColgramTempMailDiscovery.PROTOCOL_1SECMAIL.equals(session.provider)) {
+                    JSONObject obj = httpGetJson(session.apiBase + "/?action=readMessage&login="
+                            + URLEncoder.encode(session.login, "UTF-8")
+                            + "&domain=" + URLEncoder.encode(session.domain, "UTF-8")
                             + "&id=" + URLEncoder.encode(target.tmId, "UTF-8"));
                     from = obj.optString("from", target.from);
                     subject = obj.optString("subject", target.subject);
@@ -1843,18 +1964,18 @@ public class ColgramTempMailActivity extends BaseFragment {
                     if (textBody.isEmpty()) {
                         textBody = ColgramTempMailDiscovery.htmlToPlainText(obj.optString("htmlBody", obj.optString("body", "")));
                     }
-                } else if (ColgramTempMailDiscovery.PROTOCOL_MAIL_IO.equals(provider)) {
-                    JSONObject obj = httpGetJson(apiBase + "/message/" + URLEncoder.encode(target.tmId, "UTF-8"));
+                } else if (ColgramTempMailDiscovery.PROTOCOL_MAIL_IO.equals(session.provider)) {
+                    JSONObject obj = httpGetJson(session.apiBase + "/message/" + URLEncoder.encode(target.tmId, "UTF-8"));
                     from = obj.optString("from", target.from);
                     subject = obj.optString("subject", target.subject);
                     textBody = obj.optString("body_text", "");
                     if (textBody.isEmpty()) {
                         textBody = ColgramTempMailDiscovery.htmlToPlainText(obj.optString("body_html", ""));
                     }
-                } else if (ColgramTempMailDiscovery.PROTOCOL_MAILDROP.equals(provider)) {
-                    String mb = escapeGraphQl(currentLogin.isEmpty() ? currentEmail.split("@")[0] : currentLogin);
+                } else if (ColgramTempMailDiscovery.PROTOCOL_MAILDROP.equals(session.provider)) {
+                    String mb = escapeGraphQl(session.login.isEmpty() ? session.email.split("@")[0] : session.login);
                     String mid = escapeGraphQl(target.tmId);
-                    JSONObject res = httpPostJson(apiBase,
+                    JSONObject res = httpPostJson(session.apiBase,
                             "{\"query\":\"query{message(mailbox:\\\"" + mb + "\\\",id:\\\"" + mid + "\\\"){id headerfrom subject date data html}}\"}");
                     JSONObject dataObj = res.optJSONObject("data");
                     JSONObject msgObj = dataObj != null ? dataObj.optJSONObject("message") : null;
@@ -1866,8 +1987,10 @@ public class ColgramTempMailActivity extends BaseFragment {
                             textBody = ColgramTempMailDiscovery.htmlToPlainText(msgObj.optString("html", ""));
                         }
                     }
-                } else if (ColgramTempMailDiscovery.PROTOCOL_HYDRA.equals(provider)) {
-                    JSONObject obj = httpGetJsonWithAuth(apiBase + "/messages/" + target.tmId, mailTmToken);
+                } else if (ColgramTempMailDiscovery.PROTOCOL_HYDRA.equals(session.provider)) {
+                    JSONObject obj = httpGetJsonWithAuth(
+                            session.apiBase + "/messages/" + URLEncoder.encode(target.tmId, "UTF-8"),
+                            session.mailTmToken);
                     JSONObject fromObj = obj.optJSONObject("from");
                     if (fromObj != null) from = fromObj.optString("address", target.from);
                     subject = obj.optString("subject", target.subject);
@@ -1890,17 +2013,23 @@ public class ColgramTempMailActivity extends BaseFragment {
                     if (textBody.isEmpty()) textBody = obj.optString("intro", "");
                 }
 
+                if (session.epoch != mailboxEpoch.get()) return;
                 String otp = ColgramTempMailDiscovery.extractOtp(subject, textBody);
                 final String fFrom = from;
                 final String fSubject = subject;
                 final String fBody = textBody.isEmpty() ? "(Пустое тело письма)" : textBody;
                 final String fOtp = otp;
                 mainHandler.post(() -> {
-                    if (!isDestroyed) showMessageDialog(fFrom, fSubject, fBody, fOtp);
+                    if (!isDestroyed && session.epoch == mailboxEpoch.get()) {
+                        showMessageDialog(fFrom, fSubject, fBody, fOtp);
+                    }
                 });
             } catch (Throwable t) {
+                if (session.epoch != mailboxEpoch.get()) return;
                 mainHandler.post(() -> {
-                    if (!isDestroyed) showToast("Ошибка чтения: " + humanizeError(t));
+                    if (!isDestroyed && session.epoch == mailboxEpoch.get()) {
+                        showToast("Ошибка чтения: " + humanizeError(t));
+                    }
                 });
             }
         });
@@ -1965,9 +2094,10 @@ public class ColgramTempMailActivity extends BaseFragment {
     private boolean restoreSavedMailbox() {
         try {
             if (!restoreSavedMailboxLocal()) return false;
-            if (ColgramTempMailDiscovery.PROTOCOL_HYDRA.equals(provider)) {
-                String fresh = refreshMailToken();
-                if (fresh == null && (mailTmToken == null || mailTmToken.isEmpty())) return false;
+            MailboxSession session = snapshotSession();
+            if (ColgramTempMailDiscovery.PROTOCOL_HYDRA.equals(session.provider)) {
+                String fresh = refreshMailToken(session);
+                if (fresh == null && session.mailTmToken.isEmpty()) return false;
             }
             fetchMessages(false);
             return true;
@@ -1977,33 +2107,30 @@ public class ColgramTempMailActivity extends BaseFragment {
         }
     }
 
-    private String refreshMailToken() {
+    private String refreshMailToken(MailboxSession session) {
         try {
-            if (!ColgramTempMailDiscovery.PROTOCOL_HYDRA.equals(provider)
-                    && !ColgramTempMailDiscovery.PROTOCOL_MAIL_IO.equals(provider)) {
-                return mailTmToken;
+            if (session == null || session.epoch != mailboxEpoch.get()) return null;
+            if (!ColgramTempMailDiscovery.PROTOCOL_HYDRA.equals(session.provider)) {
+                return session.mailTmToken;
             }
-            if (currentEmail == null || currentEmail.isEmpty()) return null;
+            if (session.email.isEmpty()) return null;
             SharedPreferences prefs = getPrefs();
             String password = prefs != null ? prefs.getString("password", "") : "";
             if (password.isEmpty()) return null;
 
             JSONObject authReq = new JSONObject();
-            if (ColgramTempMailDiscovery.PROTOCOL_MAIL_IO.equals(provider)) {
-                authReq.put("email", currentEmail);
-            } else {
-                authReq.put("address", currentEmail);
-            }
+            authReq.put("address", session.email);
             authReq.put("password", password);
-            String tokenEndpoint = ColgramTempMailDiscovery.PROTOCOL_MAIL_IO.equals(provider)
-                    ? (apiBase + "/accounts/token")
-                    : (apiBase + "/token");
-            JSONObject authRes = httpPostJson(tokenEndpoint, authReq.toString());
+            JSONObject authRes = httpPostJson(session.apiBase + "/token", authReq.toString());
             String newToken = authRes.optString("token", "");
             if (newToken.isEmpty()) return null;
 
-            mailTmToken = newToken;
-            if (prefs != null) prefs.edit().putString("token", newToken).apply();
+            synchronized (sessionLock) {
+                if (session.epoch != mailboxEpoch.get()) return null;
+                mailTmToken = newToken;
+                activeSession = session.withMailTmToken(newToken);
+                if (prefs != null) prefs.edit().putString("token", newToken).apply();
+            }
             return newToken;
         } catch (Throwable t) {
             Log.w(TAG, "token refresh failed: " + t.getMessage());

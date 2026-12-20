@@ -400,6 +400,8 @@ public final class ColgramBottomBarConfig {
             ColgramConfig.setQuickGhostMode(next);
             if (next) {
                 ColgramQuickBarView.triggerGhostOfflineAllAccounts();
+            } else {
+                ColgramQuickBarView.flushPendingLocalReadsAllAccounts();
             }
             if (onUiChanged != null) onUiChanged.run();
             ColgramQuickBarView.notifyExternalStateChanged();
@@ -419,8 +421,9 @@ public final class ColgramBottomBarConfig {
                     target = currentlyDark ? Theme.getTheme("Day") : Theme.getCurrentNightTheme();
                 }
                 if (target != null) {
-                    Theme.applyTheme(target, false);
-                    LaunchActivity.colgramSyncAllPanesAfterTheme(target, false);
+                    boolean toNight = !currentlyDark;
+                    Theme.applyTheme(target, toNight);
+                    LaunchActivity.colgramSyncAllPanesAfterTheme(target, toNight);
                 }
                 if (onUiChanged != null) onUiChanged.run();
                 ColgramUiKit.showNotice(hostFragment, R.drawable.msg_theme,

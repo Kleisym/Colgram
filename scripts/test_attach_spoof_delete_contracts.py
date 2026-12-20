@@ -146,7 +146,7 @@ class AttachSpoofDeleteContractsTest(unittest.TestCase):
 
         hook_handler = read_text(CORE / "ColgramHookHandler.java")
         self.assertIn("public static void purgeMessagesCompletely(long dialogId, java.util.Collection<Integer> messageIds)", hook_handler)
-        self.assertIn("messageId <= 0", hook_handler)
+        self.assertIn("isValidMessageIdForDialog(", hook_handler)
 
         cloak = read_text(CORE / "ColgramCloak.java")
         self.assertNotIn('"iPhone 15 Pro Max"', cloak)

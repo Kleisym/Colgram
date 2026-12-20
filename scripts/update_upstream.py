@@ -355,6 +355,32 @@ def format_markdown_report(report: Dict[str, Any]) -> str:
         lines.append(
             f"- **Local syntax check:** `{'PASS' if report['syntax_check_ok'] else 'FAIL'}`"
         )
+    fg = report.get("feature_gates")
+    if isinstance(fg, dict) and "new_gates" in fg:
+        rs = fg.get("auto_unlock_rule_status") or {}
+        cls_counts = fg.get("classification_counts") or {}
+        new_review = (fg.get("new_classification_counts") or {}).get("NEEDS_REVIEW", 0)
+        lines.extend([
+            "",
+            "### Newly Discovered TG Feature Gates",
+            (
+                f"- **Summary:** `{len(fg['new_gates'])}` new (`{new_review}` needs review) / "
+                f"`{len(rs.get('already_unlocked', []))}` already auto-unlocked / "
+                f"`{len(rs.get('ready_to_apply', []))}` ready to apply / "
+                f"`{cls_counts.get('SERVER_ENFORCED', 0)}` server-enforced / "
+                f"`{cls_counts.get('DENY', 0)}` denied"
+            ),
+            (
+                f"- **Baseline:** `{fg.get('baseline_version', 'unknown')}` "
+                f"(`{fg.get('total_gates', 0)}` total, "
+                f"`{len(fg.get('changed_gates', []))}` changed, "
+                f"`{len(fg.get('disappeared_gates', []))}` disappeared)"
+            ),
+        ])
+    elif "feature_gates_ok" in report:
+        lines.append(
+            f"- **Feature gate scan:** `{'PASS' if report['feature_gates_ok'] else 'FAIL'}`"
+        )
     return "\n".join(lines) + "\n"
 
 
@@ -421,12 +447,64 @@ def run_local_patch_syntax_check(repo_root: str) -> Tuple[bool, str]:
     return proc.returncode == 0, out.strip()
 
 
+def run_feature_gate_scan(
+    repo_root: str,
+    telegram_dir: str,
+    manifest_path: Optional[str] = None,
+) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+    """Runs scripts/tg_feature_unlocker.py --scan --diff-baseline and returns parsed JSON report."""
+    unlocker = os.path.join(repo_root, "scripts", "tg_feature_unlocker.py")
+    if not os.path.isfile(unlocker):
+        unlocker = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tg_feature_unlocker.py")
+    if not os.path.isfile(unlocker):
+        return False, None, f"Scanner not found: {unlocker}"
+    manifest = manifest_path or os.path.join(repo_root, "config", "tg_feature_gates.json")
+    if not os.path.isfile(manifest):
+        manifest = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "config",
+            "tg_feature_gates.json",
+        )
+    if not os.path.isfile(manifest):
+        return False, None, f"Manifest not found: {manifest}"
+    if not os.path.isdir(telegram_dir):
+        return False, None, f"Telegram source directory not found: {telegram_dir}"
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            unlocker,
+            "--scan",
+            telegram_dir,
+            "--diff-baseline",
+            manifest,
+            "--json",
+            "-",
+        ],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        err = ((proc.stdout or "") + (proc.stderr or "")).strip()
+        return False, None, err or f"Scanner exited with code {proc.returncode}"
+    try:
+        parsed = json.loads(proc.stdout or "{}")
+    except ValueError as exc:
+        return False, None, f"Invalid JSON from scanner: {exc}"
+    return isinstance(parsed, dict), parsed if isinstance(parsed, dict) else None, ""
+
+
 def inspect_upstream_status(
     repo_root: str,
     telegram_dir: Optional[str] = None,
     upstream_repo: str = DEFAULT_UPSTREAM_REPO,
     override_remote_tag: Optional[str] = None,
     check_syntax: bool = False,
+    scan_gates: bool = False,
+    gates_manifest: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Computes complete upstream sync report without mutating the repository."""
     tg_dir = telegram_dir or os.path.join(repo_root, "Telegram-Src")
@@ -475,6 +553,17 @@ def inspect_upstream_status(
         ok, output = run_local_patch_syntax_check(repo_root)
         report["syntax_check_ok"] = ok
         report["syntax_check_output"] = output
+    if scan_gates:
+        gates_ok, gates_report, gates_err = run_feature_gate_scan(
+            repo_root=repo_root,
+            telegram_dir=tg_dir,
+            manifest_path=gates_manifest,
+        )
+        report["feature_gates_ok"] = gates_ok
+        if gates_report is not None:
+            report["feature_gates"] = gates_report
+        if gates_err:
+            report["feature_gates_error"] = gates_err
     return report
 
 
@@ -486,6 +575,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--remote-tag", default=None, help="Override remote tag (offline check)")
     parser.add_argument("--resolve-ref", default=None, help="Resolve a tag/version/SHA into a checkoutable ref")
     parser.add_argument("--check", action="store_true", help="Also run colgram-check.py --syntax --core")
+    parser.add_argument(
+        "--scan-gates",
+        action="store_true",
+        help="Also run tg_feature_unlocker.py --scan --diff-baseline config/tg_feature_gates.json",
+    )
+    parser.add_argument(
+        "--gates-manifest",
+        default=None,
+        help="Override manifest path for --scan-gates",
+    )
     parser.add_argument("--json", action="store_true", help="Print structured JSON output")
     parser.add_argument("--markdown-out", default=None, help="Write Markdown summary report to path")
     args = parser.parse_args(argv)
@@ -504,6 +603,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         upstream_repo=args.upstream_repo,
         override_remote_tag=args.remote_tag,
         check_syntax=args.check,
+        scan_gates=args.scan_gates,
+        gates_manifest=args.gates_manifest,
     )
 
     if args.markdown_out:
@@ -521,8 +622,22 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"CI rebuild command  : {report['recommended_ci_command']}")
         if "syntax_check_ok" in report:
             print(f"Local syntax check  : {'PASS' if report['syntax_check_ok'] else 'FAIL'}")
+        if "feature_gates_ok" in report:
+            print(f"Feature gate scan   : {'PASS' if report['feature_gates_ok'] else 'FAIL'}")
+            fg = report.get("feature_gates")
+            if isinstance(fg, dict) and "new_gates" in fg:
+                new_review = (fg.get("new_classification_counts") or {}).get("NEEDS_REVIEW", 0)
+                print(
+                    f"Feature gates diff  : {len(fg['new_gates'])} new ({new_review} needs review), "
+                    f"{len(fg.get('changed_gates', []))} changed, "
+                    f"{len(fg.get('disappeared_gates', []))} disappeared"
+                )
+            elif report.get("feature_gates_error"):
+                print(f"Feature gate error  : {report['feature_gates_error']}")
 
     if args.check and not report.get("syntax_check_ok", False):
+        return 1
+    if args.scan_gates and not report.get("feature_gates_ok", False):
         return 1
     return 0
 

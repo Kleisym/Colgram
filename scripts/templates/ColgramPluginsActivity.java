@@ -19,6 +19,7 @@ import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.SeekBar;
 import android.widget.Spinner;
 import android.widget.ArrayAdapter;
 import android.widget.TextView;
@@ -89,6 +90,17 @@ public class ColgramPluginsActivity extends BaseFragment {
     private boolean catalogLoading = true;
     private boolean catalogIsRemote = false;
 
+    private final ColgramPluginManager.ReloadListener reloadListener = plugins -> {
+        if (destroyed) return;
+        safeExecute(() -> {
+            refreshInstalledCacheOnBg(null);
+            mainHandler.post(() -> {
+                if (destroyed) return;
+                rebuildRows();
+            });
+        });
+    };
+
     private static List<ColgramPluginManager.PluginInfo> snapshotLoadedPlugins() {
         List<ColgramPluginManager.PluginInfo> loaded = ColgramPluginManager.getLoadedPlugins();
         if (loaded == null) return java.util.Collections.emptyList();
@@ -120,6 +132,7 @@ public class ColgramPluginsActivity extends BaseFragment {
     public boolean onFragmentCreate() {
         super.onFragmentCreate();
         ColgramPluginManager.init(getParentActivity());
+        ColgramPluginManager.addReloadListener(reloadListener);
         return true;
     }
 
@@ -241,6 +254,7 @@ public class ColgramPluginsActivity extends BaseFragment {
     @Override
     public void onFragmentDestroy() {
         destroyed = true;
+        ColgramPluginManager.removeReloadListener(reloadListener);
         mainHandler.removeCallbacksAndMessages(null);
         executor.shutdownNow();
         super.onFragmentDestroy();
@@ -574,9 +588,9 @@ public class ColgramPluginsActivity extends BaseFragment {
                 rawUrl -> {
                     String url = rawUrl == null ? "" : rawUrl.trim();
                     if (url.isEmpty()) return;
-                    if (!url.startsWith("http://") && !url.startsWith("https://")) {
+                    if (!url.toLowerCase(java.util.Locale.US).startsWith("https://")) {
                         ColgramUiKit.showNotice(this, R.drawable.msg_info,
-                                "Ссылка должна начинаться с http:// или https://", true);
+                                "В целях безопасности поддерживаются только https:// ссылки", true);
                         return;
                     }
                     safeExecute(() -> {
@@ -773,6 +787,7 @@ public class ColgramPluginsActivity extends BaseFragment {
                     layout.setOrientation(LinearLayout.VERTICAL);
 
                     final java.util.Map<String, Integer> selectorValues = new java.util.HashMap<>();
+                    final java.util.Map<String, String> sliderValues = new java.util.HashMap<>();
                     for (int i = 0; i < arr.length(); i++) {
                         JSONObject item = arr.optJSONObject(i);
                         if (item == null) continue;
@@ -836,6 +851,71 @@ public class ColgramPluginsActivity extends BaseFragment {
                                 });
                                 layout.addView(selCell, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
                             }
+                        } else if ("slider".equals(type) && !key.isEmpty()) {
+                            final double minVal = item.optDouble("min", 0.0);
+                            double rawMax = item.optDouble("max", 100.0);
+                            final double maxVal = rawMax > minVal ? rawMax : (minVal + 100.0);
+                            double rawStep = item.optDouble("step", 1.0);
+                            final double stepVal = rawStep > 0.0 ? rawStep : 1.0;
+                            final boolean isInteger = (Math.floor(minVal) == minVal
+                                    && Math.floor(maxVal) == maxVal
+                                    && Math.floor(stepVal) == stepVal);
+                            double curVal = item.optDouble("value", minVal);
+                            if (Double.isNaN(curVal) || Double.isInfinite(curVal)) curVal = minVal;
+                            curVal = Math.max(minVal, Math.min(maxVal, curVal));
+                            final int steps = Math.max(1, (int) Math.min(10000L, Math.round((maxVal - minVal) / stepVal)));
+                            int initProgress = Math.max(0, Math.min(steps, (int) Math.round((curVal - minVal) / stepVal)));
+                            final double snappedInit = Math.min(maxVal, minVal + initProgress * stepVal);
+                            final String subtext = item.optString("subtext", "");
+                            sliderValues.put(key, formatSliderJson(snappedInit, isInteger));
+
+                            final TextView lbl = new TextView(curActivity);
+                            lbl.setText(text + ": " + formatSliderValue(snappedInit, isInteger));
+                            lbl.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText, resourceProvider));
+                            lbl.setPadding(0, AndroidUtilities.dp(8), 0, AndroidUtilities.dp(2));
+                            layout.addView(lbl);
+                            if (!subtext.isEmpty()) {
+                                TextView subTv = new TextView(curActivity);
+                                subTv.setText(subtext);
+                                subTv.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteGrayText, resourceProvider));
+                                subTv.setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, 12f);
+                                subTv.setPadding(0, 0, 0, AndroidUtilities.dp(2));
+                                layout.addView(subTv);
+                            }
+                            SeekBar sb = new SeekBar(curActivity);
+                            sb.setMax(steps);
+                            sb.setProgress(initProgress);
+                            sb.setTag("slider:" + key);
+                            sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                                @Override
+                                public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                                    double v = Math.min(maxVal, minVal + progress * stepVal);
+                                    lbl.setText(text + ": " + formatSliderValue(v, isInteger));
+                                    sliderValues.put(key, formatSliderJson(v, isInteger));
+                                }
+
+                                @Override
+                                public void onStartTrackingTouch(SeekBar seekBar) {}
+
+                                @Override
+                                public void onStopTrackingTouch(SeekBar seekBar) {}
+                            });
+                            layout.addView(sb, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 4));
+                        } else if ("action".equals(type)) {
+                            String subtext = item.optString("subtext", "");
+                            boolean accent = item.optBoolean("accent", false);
+                            TextDetailSettingsCell actCell = new TextDetailSettingsCell(curActivity);
+                            actCell.setTextAndValue(text, subtext.isEmpty() ? "Действие плагина" : subtext, false);
+                            if (accent) {
+                                actCell.getTextView().setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlueText4, resourceProvider));
+                            }
+                            actCell.setOnClickListener(v -> {
+                                if (!destroyed && getParentActivity() != null) {
+                                    ColgramUiKit.showNotice(this, R.drawable.msg_info,
+                                            "Действие «" + text + "» требует прямого вызова on_click, который пока не поддерживается", false);
+                                }
+                            });
+                            layout.addView(actCell, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
                         } else if ("text".equals(type) || "divider".equals(type)) {
                             if (!text.isEmpty()) {
                                 TextView tv = new TextView(curActivity);
@@ -872,6 +952,12 @@ public class ColgramPluginsActivity extends BaseFragment {
                                         if (idxVal != null) {
                                             pending.add(new String[]{realKey, Integer.toString(idxVal)});
                                         }
+                                    } else if (k.startsWith("slider:")) {
+                                        String realKey = k.substring("slider:".length());
+                                        String rawSliderVal = sliderValues.get(realKey);
+                                        if (rawSliderVal != null) {
+                                            pending.add(new String[]{realKey, rawSliderVal});
+                                        }
                                     }
                                 }
                                 if (pending.isEmpty()) return true;
@@ -898,6 +984,20 @@ public class ColgramPluginsActivity extends BaseFragment {
                 }
             });
         });
+    }
+
+    private static String formatSliderValue(double v, boolean isInteger) {
+        if (isInteger) {
+            return Long.toString(Math.round(v));
+        }
+        return String.format(java.util.Locale.US, "%.2f", v).replaceAll("0+$", "").replaceAll("\\.$", "");
+    }
+
+    private static String formatSliderJson(double v, boolean isInteger) {
+        if (isInteger) {
+            return Long.toString(Math.round(v));
+        }
+        return String.format(java.util.Locale.US, "%.4f", v).replaceAll("0+$", "").replaceAll("\\.$", "");
     }
 
     private void showPluginEditorDialog(String initialName, String initialCode) {

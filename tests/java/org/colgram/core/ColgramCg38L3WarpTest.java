@@ -164,9 +164,9 @@ public final class ColgramCg38L3WarpTest {
             check(!"proxifly".equals(repo), "Wave 0 must not spend a slot on 6500-line proxifly dump");
         }
 
-        // Harvest budget & timeouts raised for cellular LTE
-        check(ColgramProxyManager.MAX_L3_HARVEST_RELAYS_PER_PASS == 96,
-                "MAX_L3_HARVEST_RELAYS_PER_PASS must be 96");
+        // Harvest budget capped to 20 relays/pass (CG47 battery drain fix)
+        check(ColgramProxyManager.MAX_L3_HARVEST_RELAYS_PER_PASS == 20,
+                "MAX_L3_HARVEST_RELAYS_PER_PASS must be 20");
         check(ColgramProxyManager.relayProbeTimeoutMs(true) == 2_500,
                 "SOCKS5 probe timeout must be 2500ms");
         check(ColgramProxyManager.relayProbeTimeoutMs(false) == 2_800,
@@ -182,21 +182,21 @@ public final class ColgramCg38L3WarpTest {
         check(!ColgramProxyManager.shouldUseLoopbackBridgeInL3FastFetch(false, true, true, false),
                 "System VPN active must not use loopback bridge in httpGetL3Fast");
 
-        // Shortened progressive cooldown 10s -> 20s -> 45s -> 60s cap (no 180s/600s lockout)
+        // Exponential cooldown 30s -> 60s -> 180s -> 600s cap (CG47 battery drain fix)
         Field streakField = ColgramProxyManager.class.getDeclaredField("l3ZeroRelayStreak");
         streakField.setAccessible(true);
         int prev = streakField.getInt(null);
         try {
             streakField.setInt(null, 0);
-            check(ColgramProxyManager.l3RelayRefreshCooldownMs() == 10_000L, "streak=0 -> 10s");
+            check(ColgramProxyManager.l3RelayRefreshCooldownMs() == 30_000L, "streak=0 -> 30s");
             streakField.setInt(null, 1);
-            check(ColgramProxyManager.l3RelayRefreshCooldownMs() == 20_000L, "streak=1 -> 20s");
+            check(ColgramProxyManager.l3RelayRefreshCooldownMs() == 60_000L, "streak=1 -> 60s");
             streakField.setInt(null, 2);
-            check(ColgramProxyManager.l3RelayRefreshCooldownMs() == 45_000L, "streak=2 -> 45s");
+            check(ColgramProxyManager.l3RelayRefreshCooldownMs() == 180_000L, "streak=2 -> 180s");
             streakField.setInt(null, 3);
-            check(ColgramProxyManager.l3RelayRefreshCooldownMs() == 60_000L, "streak=3 -> 60s cap");
+            check(ColgramProxyManager.l3RelayRefreshCooldownMs() == 600_000L, "streak=3 -> 600s cap");
             streakField.setInt(null, 12);
-            check(ColgramProxyManager.l3RelayRefreshCooldownMs() == 60_000L, "streak=12 must remain capped at 60s");
+            check(ColgramProxyManager.l3RelayRefreshCooldownMs() == 600_000L, "streak=12 must remain capped at 600s");
         } finally {
             streakField.setInt(null, prev);
         }

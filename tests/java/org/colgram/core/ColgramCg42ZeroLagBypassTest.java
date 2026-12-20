@@ -426,7 +426,7 @@ public final class ColgramCg42ZeroLagBypassTest {
         check(immediateFrame != null && containsSubarray(immediateFrame, mainMsgPkt),
                 "350B Main-DC sendMessage MUST drain immediately from reserved 8KB headroom with 0ms HOL block!");
 
-        // 2. Bulk flow TX window cap to 32,768B when peerConnSendWindow <= 131,072B
+        // 2. Bulk flow TX window cap to BULK_SMALL_CARRIER_TX_WINDOW_BYTES (65,536B) when peerConnSendWindow <= 131,072B
         ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.MasqueTcpFlow bulkFlow =
                 new ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.MasqueTcpFlow(
                         null, carrier, srcIp, mediaIp, 58003, 443, false);
@@ -434,8 +434,8 @@ public final class ColgramCg42ZeroLagBypassTest {
                 new ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.MasqueTcpFlow(
                         null, carrier, srcIp, mainIp, 58004, 443, true);
         carrier.setPeerSendWindowsForTest(65_535L, 65_535L);
-        check(bulkFlow.effectiveMaxTxWindowBytes() == 32_768L,
-                "Bulk flow TX window MUST cap at 32,768B when peerConnSendWindow <= 131,072B, got "
+        check(bulkFlow.effectiveMaxTxWindowBytes() == ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.BULK_SMALL_CARRIER_TX_WINDOW_BYTES,
+                "Bulk flow TX window MUST cap at 65,536B when peerConnSendWindow <= 131,072B, got "
                         + bulkFlow.effectiveMaxTxWindowBytes());
         check(mainFlow.effectiveMaxTxWindowBytes() == ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.MAX_TX_WINDOW_BYTES,
                 "Interactive Main-DC flow retains full 256KB TX window");

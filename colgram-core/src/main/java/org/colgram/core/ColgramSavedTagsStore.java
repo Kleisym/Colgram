@@ -124,6 +124,11 @@ public final class ColgramSavedTagsStore {
 
     private static volatile DbHelper dbHelper;
     private static volatile boolean loadedFromDb = false;
+    private static volatile boolean dbLoadComplete = false;
+    private static final Set<String> PENDING_DELETED_TAGS = ConcurrentHashMap.newKeySet();
+    private static final Set<String> PENDING_DELETED_MSGS = ConcurrentHashMap.newKeySet();
+    private static final Set<String> PENDING_MODIFIED_MSGS = ConcurrentHashMap.newKeySet();
+    private static final Set<String> PENDING_REMOVED_LABELS = ConcurrentHashMap.newKeySet();
 
     private ColgramSavedTagsStore() {}
 
@@ -174,7 +179,12 @@ public final class ColgramSavedTagsStore {
             if (oldVersion < 2) {
                 try {
                     db.execSQL("ALTER TABLE saved_tags ADD COLUMN topic_id INTEGER NOT NULL DEFAULT 0");
-                } catch (Throwable ignored) {}
+                } catch (Throwable err) {
+                    String msg = String.valueOf(err.getMessage()).toLowerCase(java.util.Locale.US);
+                    if (!msg.contains("duplicate column")) {
+                        throw err;
+                    }
+                }
             }
             onCreate(db);
         }
@@ -214,7 +224,8 @@ public final class ColgramSavedTagsStore {
                 String key = normalizeEmojiKey(labelsCursor.getString(1));
                 String lbl = labelsCursor.getString(2);
                 String trimmed = lbl == null ? "" : lbl.trim();
-                if (!key.isEmpty() && !trimmed.isEmpty()) {
+                if (!key.isEmpty() && !trimmed.isEmpty()
+                        && !PENDING_REMOVED_LABELS.contains(acc + ":" + key)) {
                     CUSTOM_LABELS.computeIfAbsent(acc, k -> new ConcurrentHashMap<>()).putIfAbsent(key, trimmed);
                     accounts.add(acc);
                 }
@@ -229,15 +240,27 @@ public final class ColgramSavedTagsStore {
                 String emoji = normalizeEmojiKey(tagsCursor.getString(3));
                 long updatedAt = tagsCursor.getLong(5);
                 if (msgId > 0 && !emoji.isEmpty()) {
+                    String msgKey = acc + ":" + msgId;
+                    if (PENDING_DELETED_MSGS.contains(msgKey)
+                            || PENDING_MODIFIED_MSGS.contains(msgKey)
+                            || PENDING_DELETED_TAGS.contains(msgKey + ":" + emoji)) {
+                        continue;
+                    }
                     // Preserve only explicit user-renamed labels stored in saved_tag_labels; never resurrect v1 preset labels.
                     putInCacheIfAbsent(acc, msgId, topicId, emoji, getTagLabel(acc, emoji), updatedAt);
                     accounts.add(acc);
                 }
             }
+            dbLoadComplete = true;
+            PENDING_DELETED_TAGS.clear();
+            PENDING_DELETED_MSGS.clear();
+            PENDING_MODIFIED_MSGS.clear();
+            PENDING_REMOVED_LABELS.clear();
             for (int acc : accounts) {
                 notifyListeners(acc);
             }
-        } catch (Throwable ignored) {
+        } catch (Throwable err) {
+            dbLoadComplete = true;
         } finally {
             if (labelsCursor != null) {
                 try { labelsCursor.close(); } catch (Throwable ignored) {}
@@ -425,6 +448,9 @@ public final class ColgramSavedTagsStore {
     public static void setMessageTags(Context ctx, int account, int msgId, long topicId, List<String> keys) {
         if (msgId <= 0) return;
         ensureDbSync(ctx);
+        if (!dbLoadComplete) {
+            PENDING_MODIFIED_MSGS.add(account + ":" + msgId);
+        }
         Set<String> dedup = new LinkedHashSet<>();
         if (keys != null) {
             for (String raw : keys) {
@@ -499,8 +525,12 @@ public final class ColgramSavedTagsStore {
         ConcurrentHashMap<String, String> labelsMap =
                 CUSTOM_LABELS.computeIfAbsent(account, k -> new ConcurrentHashMap<>());
         if (trimmed.isEmpty()) {
+            if (!dbLoadComplete) {
+                PENDING_REMOVED_LABELS.add(account + ":" + norm);
+            }
             labelsMap.remove(norm);
         } else {
+            PENDING_REMOVED_LABELS.remove(account + ":" + norm);
             labelsMap.put(norm, trimmed);
         }
         ConcurrentHashMap<Integer, List<TagEntry>> map = CACHE.get(account);
@@ -613,10 +643,17 @@ public final class ColgramSavedTagsStore {
         String norm = normalizeEmoji(emoji);
         if (msgId <= 0 || norm.isEmpty()) return;
         ensureDbSync(ctx);
-        if (!removeFromCache(account, msgId, norm)) {
+        boolean loadedPending = !dbLoadComplete;
+        if (loadedPending) {
+            PENDING_DELETED_TAGS.add(account + ":" + msgId + ":" + normalizeEmojiKey(norm));
+        }
+        boolean removedFromMem = removeFromCache(account, msgId, norm);
+        if (!removedFromMem && !loadedPending) {
             return;
         }
-        notifyListeners(account);
+        if (removedFromMem) {
+            notifyListeners(account);
+        }
         final DbHelper helper = dbHelper;
         if (helper != null) {
             DB_EXEC.execute(() -> {
@@ -643,8 +680,15 @@ public final class ColgramSavedTagsStore {
         for (Integer id : msgIds) {
             if (id != null && id > 0) {
                 validIds.add(id);
-                if (map != null && map.remove(id) != null) {
-                    changed = true;
+                if (!dbLoadComplete) {
+                    PENDING_DELETED_MSGS.add(account + ":" + id);
+                }
+                if (map != null) {
+                    synchronized (map) {
+                        if (map.remove(id) != null) {
+                            changed = true;
+                        }
+                    }
                 }
             }
         }
@@ -798,9 +842,11 @@ public final class ColgramSavedTagsStore {
     public static int importJson(Context ctx, int account, String json) {
         if (json == null || json.trim().isEmpty()) return 0;
         ensureDbSync(ctx);
-        int imported = 0;
+        List<TagEntry> importedTags = new ArrayList<>();
+        Map<String, String> importedLabels = new LinkedHashMap<>();
         int pos = 0;
         int len = json.length();
+        long now = System.currentTimeMillis();
         while (pos < len) {
             int objStart = json.indexOf('{', pos);
             if (objStart < 0) break;
@@ -811,15 +857,63 @@ public final class ColgramSavedTagsStore {
             long topicId = parseJsonLong(obj, "topicId", 0L);
             String emoji = normalizeEmoji(parseJsonString(obj, "emoji"));
             String label = parseJsonString(obj, "label");
+            long updatedAt = parseJsonLong(obj, "updatedAt", now);
+            if (updatedAt <= 0L) updatedAt = now;
             if (msgId > 0 && !emoji.isEmpty()) {
-                addTag(ctx, account, msgId, topicId, emoji, label);
-                imported++;
+                String resolved = resolveLabel(account, emoji, label);
+                if (!dbLoadComplete) {
+                    PENDING_MODIFIED_MSGS.add(account + ":" + msgId);
+                }
+                putInCache(account, msgId, topicId, emoji, resolved, updatedAt);
+                importedTags.add(new TagEntry(msgId, topicId, emoji, resolved, updatedAt));
+                if (explicitNotEmpty(label)) {
+                    importedLabels.put(normalizeEmojiKey(emoji), resolved);
+                }
             } else if (!emoji.isEmpty() && explicitNotEmpty(label)) {
-                setTagLabel(ctx, account, emoji, label);
+                String key = normalizeEmojiKey(emoji);
+                String trimmed = label.trim();
+                CUSTOM_LABELS.computeIfAbsent(account, k -> new ConcurrentHashMap<>()).put(key, trimmed);
+                importedLabels.put(key, trimmed);
             }
             pos = objEnd + 1;
         }
-        return imported;
+        if (!importedTags.isEmpty() || !importedLabels.isEmpty()) {
+            notifyListeners(account);
+            final DbHelper helper = dbHelper;
+            if (helper != null) {
+                DB_EXEC.execute(() -> {
+                    SQLiteDatabase db = null;
+                    try {
+                        db = helper.getWritableDatabase();
+                        db.beginTransaction();
+                        for (TagEntry e : importedTags) {
+                            ContentValues cv = new ContentValues();
+                            cv.put("account", account);
+                            cv.put("msg_id", e.msgId);
+                            cv.put("topic_id", e.topicId);
+                            cv.put("emoji", e.emoji);
+                            cv.put("label", e.label);
+                            cv.put("updated_at", e.updatedAt);
+                            db.insertWithOnConflict("saved_tags", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+                        }
+                        for (Map.Entry<String, String> le : importedLabels.entrySet()) {
+                            ContentValues lv = new ContentValues();
+                            lv.put("account", account);
+                            lv.put("emoji_key", le.getKey());
+                            lv.put("label", le.getValue());
+                            db.insertWithOnConflict("saved_tag_labels", null, lv, SQLiteDatabase.CONFLICT_REPLACE);
+                        }
+                        db.setTransactionSuccessful();
+                    } catch (Throwable ignored) {
+                    } finally {
+                        if (db != null) {
+                            try { db.endTransaction(); } catch (Throwable ignored) {}
+                        }
+                    }
+                });
+            }
+        }
+        return importedTags.size();
     }
 
     private static int findMatchingBrace(String s, int start) {
@@ -910,9 +1004,12 @@ public final class ColgramSavedTagsStore {
             char c = s.charAt(i);
             if (c == '"') out.append("\\\"");
             else if (c == '\\') out.append("\\\\");
+            else if (c == '\b') out.append("\\b");
+            else if (c == '\f') out.append("\\f");
             else if (c == '\n') out.append("\\n");
             else if (c == '\r') out.append("\\r");
             else if (c == '\t') out.append("\\t");
+            else if (c < 0x20) out.append(String.format(java.util.Locale.US, "\\u%04x", (int) c));
             else out.append(c);
         }
         return out.toString();
@@ -924,5 +1021,10 @@ public final class ColgramSavedTagsStore {
         LISTENERS.clear();
         dbHelper = null;
         loadedFromDb = false;
+        dbLoadComplete = false;
+        PENDING_DELETED_TAGS.clear();
+        PENDING_DELETED_MSGS.clear();
+        PENDING_MODIFIED_MSGS.clear();
+        PENDING_REMOVED_LABELS.clear();
     }
 }

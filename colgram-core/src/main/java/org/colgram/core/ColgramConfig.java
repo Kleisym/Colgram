@@ -27,6 +27,16 @@ public class ColgramConfig {
     private static final String KEY_PRESERVE_MEDIA = "preserve_deleted_media";
     private static final String KEY_ANTI_DELETE_WIPE = "anti_delete_wipe_row";
     private static final String KEY_ANTI_DELETE_HIGHLIGHT = "anti_delete_highlight";
+    private static final String KEY_ANTI_DELETE_MAX_MEDIA_MB = "anti_delete_max_media_mb";
+    private static final String KEY_AUTO_PIN_NEVER_EXPIRE = "anti_delete_auto_pin_never_expire";
+    private static final String KEY_ANTI_DELETE_GROUPS_CHANNELS_MEDIA = "anti_delete_groups_channels_media";
+
+    public static final int DEFAULT_ANTI_DELETE_MAX_MEDIA_MB = 50;
+    public static final int MAX_ANTI_DELETE_MAX_MEDIA_MB = 2048;
+
+    // Always-On Background & OTA Throttle (declared here for init/load clarity)
+    private static final String KEY_ALWAYS_BACKGROUND = "always_background_enabled";
+    private static final String KEY_PINNED_BG_NOTIFICATION = "pinned_bg_notification_enabled";
 
     // Ghost Mode
     private static final String KEY_GHOST_READ = "ghost_read_receipts";
@@ -123,6 +133,9 @@ public class ColgramConfig {
     private static volatile boolean antiDeleteWipeEnabled = false;
     private static volatile boolean chatWallpaperEnabled = true;
     private static volatile boolean preserveMediaEnabled = true;
+    private static volatile int antiDeleteMaxMediaMb = DEFAULT_ANTI_DELETE_MAX_MEDIA_MB;
+    private static volatile boolean autoPinNeverExpire = true;
+    private static volatile boolean antiDeleteGroupsChannelsMediaEnabled = false;
     private static volatile boolean ghostReadEnabled = false;
     private static volatile boolean ghostTypingEnabled = false;
     private static volatile boolean ghostOnlineEnabled = false;
@@ -215,6 +228,7 @@ public class ColgramConfig {
     private static volatile boolean singularStorageV5NeedsInitialVacuum = false;
     private static volatile boolean autoCompressStorageEnabled = true;
     private static volatile boolean alwaysBackgroundEnabled = true;
+    private static volatile boolean pinnedBackgroundNotificationEnabled = false;
     private static volatile long lastAutoUpdateCheckMs = 0L;
     private static volatile boolean showMessageSecondsEnabled = false;
     private static volatile boolean showMessageIdEnabled = true;
@@ -258,22 +272,38 @@ public class ColgramConfig {
                     Context appCtx = context.getApplicationContext();
                     if (appCtx == null) appCtx = context;
                     appContextRef = appCtx;
-                    SharedPreferences sp = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
-                    applyStartupMigrations(sp);
-                    loadAllCachedPrefs(sp);
-                    prefs = sp;
-                    if (prefChangeListener == null) {
-                        prefChangeListener = (SharedPreferences.OnSharedPreferenceChangeListener) (sharedPreferences, key) -> {
-                            if (sharedPreferences == null) return;
-                            if (key == null) {
-                                loadAllCachedPrefs(sharedPreferences);
-                            } else {
-                                updateCachedKey(sharedPreferences, key);
-                            }
-                        };
+                    SharedPreferences sp = null;
+                    try {
+                        sp = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+                        prefs = sp;
+                        applyStartupMigrations(sp);
+                    } catch (Throwable migErr) {
+                        logInitFailure("startup migration failed", migErr);
                     }
-                    sp.registerOnSharedPreferenceChangeListener((SharedPreferences.OnSharedPreferenceChangeListener) prefChangeListener);
-                    initialized = true;
+                    if (sp != null) {
+                        try {
+                            loadAllCachedPrefs(sp);
+                        } catch (Throwable loadErr) {
+                            logInitFailure("loadAllCachedPrefs failed", loadErr);
+                            return;
+                        }
+                        try {
+                            if (prefChangeListener == null) {
+                                prefChangeListener = (SharedPreferences.OnSharedPreferenceChangeListener) (sharedPreferences, key) -> {
+                                    if (sharedPreferences == null) return;
+                                    if (key == null) {
+                                        loadAllCachedPrefs(sharedPreferences);
+                                    } else {
+                                        updateCachedKey(sharedPreferences, key);
+                                    }
+                                };
+                            }
+                            sp.registerOnSharedPreferenceChangeListener((SharedPreferences.OnSharedPreferenceChangeListener) prefChangeListener);
+                        } catch (Throwable regErr) {
+                            logInitFailure("registerOnSharedPreferenceChangeListener failed", regErr);
+                        }
+                        initialized = true;
+                    }
                 }
             }
         }
@@ -285,8 +315,16 @@ public class ColgramConfig {
             if (probeCtx == null) probeCtx = context;
             appContextRef = probeCtx;
             ColgramMasqueNative.setProbeContext(probeCtx);
-            ColgramDesignConfig.init(probeCtx);
-            ColgramLocalProfileStore.init(probeCtx);
+            try {
+                ColgramDesignConfig.init(probeCtx);
+            } catch (Throwable t) {
+                logInitFailure("ColgramDesignConfig.init failed", t);
+            }
+            try {
+                ColgramLocalProfileStore.init(probeCtx);
+            } catch (Throwable t) {
+                logInitFailure("ColgramLocalProfileStore.init failed", t);
+            }
         }
     }
 
@@ -478,6 +516,9 @@ public class ColgramConfig {
             stealthStoriesEnabled = false;
             maxAnonymityEnabled = false;
             antiDeleteEnabled = true;
+            antiDeleteMaxMediaMb = DEFAULT_ANTI_DELETE_MAX_MEDIA_MB;
+            autoPinNeverExpire = true;
+            antiDeleteGroupsChannelsMediaEnabled = false;
             ghostReadEnabled = false;
             ghostTypingEnabled = false;
             ghostOnlineEnabled = false;
@@ -508,6 +549,8 @@ public class ColgramConfig {
             explicitUncappedLocalV5 = false;
             singularStorageV5NeedsInitialVacuum = false;
             autoCompressStorageEnabled = true;
+            alwaysBackgroundEnabled = true;
+            pinnedBackgroundNotificationEnabled = false;
             systemDpiVpnEnabled = false;
             fakeChatEnabled = false;
         }
@@ -529,6 +572,9 @@ public class ColgramConfig {
         antiDeleteWipeEnabled = p.getBoolean(KEY_ANTI_DELETE_WIPE, false);
         chatWallpaperEnabled = p.getBoolean(KEY_CHAT_WALLPAPER_ENABLED, true);
         preserveMediaEnabled = p.getBoolean(KEY_PRESERVE_MEDIA, true);
+        antiDeleteMaxMediaMb = clampAntiDeleteMaxMediaMb(p.getInt(KEY_ANTI_DELETE_MAX_MEDIA_MB, DEFAULT_ANTI_DELETE_MAX_MEDIA_MB));
+        autoPinNeverExpire = p.getBoolean(KEY_AUTO_PIN_NEVER_EXPIRE, true);
+        antiDeleteGroupsChannelsMediaEnabled = p.getBoolean(KEY_ANTI_DELETE_GROUPS_CHANNELS_MEDIA, false);
         ghostReadEnabled = p.getBoolean(KEY_GHOST_READ, false);
         ghostTypingEnabled = p.getBoolean(KEY_GHOST_TYPING, false);
         ghostOnlineEnabled = p.getBoolean(KEY_GHOST_ONLINE, false);
@@ -603,6 +649,7 @@ public class ColgramConfig {
         explicitUncappedLocalV5 = p.getBoolean(KEY_EXPLICIT_UNCAPPED_LOCAL_V5, false);
         autoCompressStorageEnabled = p.getBoolean("auto_compress_storage_enabled", true);
         alwaysBackgroundEnabled = p.getBoolean(KEY_ALWAYS_BACKGROUND, true);
+        pinnedBackgroundNotificationEnabled = p.getBoolean(KEY_PINNED_BG_NOTIFICATION, false);
         lastAutoUpdateCheckMs = p.getLong(KEY_LAST_UPDATE_CHECK_MS, 0L);
         showMessageSecondsEnabled = p.getBoolean(KEY_SHOW_MESSAGE_SECONDS, false);
         showMessageIdEnabled = p.getBoolean(KEY_SHOW_MESSAGE_ID, true);
@@ -669,6 +716,15 @@ public class ColgramConfig {
             case KEY_ANTI_DELETE_WIPE: antiDeleteWipeEnabled = p.getBoolean(KEY_ANTI_DELETE_WIPE, false); break;
             case KEY_CHAT_WALLPAPER_ENABLED: chatWallpaperEnabled = p.getBoolean(KEY_CHAT_WALLPAPER_ENABLED, true); break;
             case KEY_PRESERVE_MEDIA: preserveMediaEnabled = p.getBoolean(KEY_PRESERVE_MEDIA, true); break;
+            case KEY_ANTI_DELETE_MAX_MEDIA_MB:
+                antiDeleteMaxMediaMb = clampAntiDeleteMaxMediaMb(p.getInt(KEY_ANTI_DELETE_MAX_MEDIA_MB, DEFAULT_ANTI_DELETE_MAX_MEDIA_MB));
+                break;
+            case KEY_AUTO_PIN_NEVER_EXPIRE:
+                autoPinNeverExpire = p.getBoolean(KEY_AUTO_PIN_NEVER_EXPIRE, true);
+                break;
+            case KEY_ANTI_DELETE_GROUPS_CHANNELS_MEDIA:
+                antiDeleteGroupsChannelsMediaEnabled = p.getBoolean(KEY_ANTI_DELETE_GROUPS_CHANNELS_MEDIA, false);
+                break;
             case KEY_GHOST_READ: ghostReadEnabled = p.getBoolean(KEY_GHOST_READ, false); break;
             case KEY_GHOST_TYPING: ghostTypingEnabled = p.getBoolean(KEY_GHOST_TYPING, false); break;
             case KEY_GHOST_ONLINE:
@@ -677,6 +733,9 @@ public class ColgramConfig {
                 break;
             case KEY_ALWAYS_ONLINE:
                 alwaysOnlineEnabled = !ghostOnlineEnabled && p.getBoolean(KEY_ALWAYS_ONLINE, false);
+                break;
+            case KEY_PINNED_BG_NOTIFICATION:
+                pinnedBackgroundNotificationEnabled = p.getBoolean(KEY_PINNED_BG_NOTIFICATION, false);
                 break;
             case KEY_OBSERVED_LAST_SEEN:
                 observedLastSeenEnabled = p.getBoolean(KEY_OBSERVED_LAST_SEEN, true);
@@ -1087,6 +1146,71 @@ public class ColgramConfig {
         }
     }
 
+    private static int clampAntiDeleteMaxMediaMb(int mb) {
+        if (mb <= 0) return 0;
+        return Math.min(MAX_ANTI_DELETE_MAX_MEDIA_MB, mb);
+    }
+
+    /** Max size (MB) for Anti-Delete automatic media caching (default 50 MB; 0 = unlimited). */
+    public static int getAntiDeleteMaxMediaMb() {
+        return antiDeleteMaxMediaMb;
+    }
+
+    public static void setAntiDeleteMaxMediaMb(int mb) {
+        int clamped = clampAntiDeleteMaxMediaMb(mb);
+        antiDeleteMaxMediaMb = clamped;
+        if (prefs != null) {
+            prefs.edit().putInt(KEY_ANTI_DELETE_MAX_MEDIA_MB, clamped).apply();
+        }
+    }
+
+    /** Convenience byte representation of {@link #getAntiDeleteMaxMediaMb()} (0 = unlimited). */
+    public static long getAntiDeleteMaxMediaBytes() {
+        int mb = antiDeleteMaxMediaMb;
+        return mb <= 0 ? 0L : ((long) mb * 1024L * 1024L);
+    }
+
+    /**
+     * When true (default), auto-pinned friend/PM Anti-Delete media never silently expires after 7d
+     * or 256 MB (subject to low-disk StatFs safety floor). Promoted/deleted/replaced pins are always
+     * permanent regardless of this setting.
+     */
+    public static boolean isAutoPinNeverExpire() {
+        return autoPinNeverExpire;
+    }
+
+    public static void setAutoPinNeverExpire(boolean enabled) {
+        autoPinNeverExpire = enabled;
+        if (prefs != null) {
+            prefs.edit().putBoolean(KEY_AUTO_PIN_NEVER_EXPIRE, enabled).apply();
+        }
+    }
+
+    /** Opt-in toggle (default false) extending Anti-Delete auto-media caching to groups & channels. */
+    public static boolean isAntiDeleteGroupsChannelsMediaEnabled() {
+        return antiDeleteGroupsChannelsMediaEnabled;
+    }
+
+    public static void setAntiDeleteGroupsChannelsMediaEnabled(boolean enabled) {
+        antiDeleteGroupsChannelsMediaEnabled = enabled;
+        if (prefs != null) {
+            prefs.edit().putBoolean(KEY_ANTI_DELETE_GROUPS_CHANNELS_MEDIA, enabled).apply();
+        }
+    }
+
+    private static void logInitFailure(String message, Throwable err) {
+        try {
+            android.util.Log.e("ColgramConfig", message, err);
+        } catch (Throwable ignored) {}
+    }
+
+    private static void persistSync(SharedPreferences.Editor ed) {
+        if (ed == null) return;
+        try {
+            ed.commit();
+        } catch (Throwable ignored) {}
+    }
+
     // --- Ghost Mode & Presence ---
     public static boolean isGhostReadEnabled() {
         return ghostReadEnabled;
@@ -1095,7 +1219,7 @@ public class ColgramConfig {
     public static void setGhostReadEnabled(boolean enabled) {
         ghostReadEnabled = enabled;
         if (prefs != null) {
-            prefs.edit().putBoolean(KEY_GHOST_READ, enabled).apply();
+            persistSync(prefs.edit().putBoolean(KEY_GHOST_READ, enabled));
         }
     }
 
@@ -1106,7 +1230,7 @@ public class ColgramConfig {
     public static void setGhostTypingEnabled(boolean enabled) {
         ghostTypingEnabled = enabled;
         if (prefs != null) {
-            prefs.edit().putBoolean(KEY_GHOST_TYPING, enabled).apply();
+            persistSync(prefs.edit().putBoolean(KEY_GHOST_TYPING, enabled));
         }
     }
 
@@ -1124,7 +1248,7 @@ public class ColgramConfig {
             if (enabled) {
                 ed.putBoolean(KEY_ALWAYS_ONLINE, false);
             }
-            ed.apply();
+            persistSync(ed);
         }
     }
 
@@ -1142,7 +1266,7 @@ public class ColgramConfig {
             if (enabled) {
                 ed.putBoolean(KEY_GHOST_ONLINE, false);
             }
-            ed.apply();
+            persistSync(ed);
         }
     }
 
@@ -1289,14 +1413,33 @@ public class ColgramConfig {
         return updateRepo;
     }
 
+    private static final java.util.regex.Pattern VALID_UPDATE_REPO_RE =
+            java.util.regex.Pattern.compile("^[A-Za-z0-9][A-Za-z0-9._-]{0,38}/[A-Za-z0-9][A-Za-z0-9._-]{0,99}$");
+
+    public static boolean isValidUpdateRepo(String repo) {
+        if (repo == null) return false;
+        String clean = repo.trim();
+        if (clean.isEmpty() || clean.contains("..")) return false;
+        return VALID_UPDATE_REPO_RE.matcher(clean).matches();
+    }
+
     public static void setUpdateRepo(String repo) {
-        if (prefs == null) return;
         String clean = repo != null ? repo.trim() : "";
         if (clean.isEmpty()) {
             updateRepo = DEFAULT_UPDATE_REPO;
-            prefs.edit().remove(KEY_UPDATE_REPO).apply();
-        } else {
-            updateRepo = clean;
+            if (prefs != null) {
+                prefs.edit().remove(KEY_UPDATE_REPO).apply();
+            }
+            return;
+        }
+        if (!isValidUpdateRepo(clean)) {
+            try {
+                android.util.Log.w("ColgramConfig", "Rejected invalid OTA update repo format");
+            } catch (Throwable ignored) {}
+            return;
+        }
+        updateRepo = clean;
+        if (prefs != null) {
             prefs.edit().putString(KEY_UPDATE_REPO, clean).apply();
         }
     }
@@ -1927,7 +2070,7 @@ public class ColgramConfig {
                     cloakInitVersionBump = next;
                     ed.putInt(KEY_CLOAK_INIT_BUMP, next);
                 }
-                ed.apply();
+                persistSync(ed);
             }
         } else {
             boolean restoredRead = false;
@@ -2043,7 +2186,7 @@ public class ColgramConfig {
                     cloakInitVersionBump = next;
                     ed.putInt(KEY_CLOAK_INIT_BUMP, next);
                 }
-                ed.apply();
+                persistSync(ed);
             }
         }
     }
@@ -2077,7 +2220,7 @@ public class ColgramConfig {
     public static void setStealthStoriesEnabled(boolean enabled) {
         stealthStoriesEnabled = enabled;
         if (prefs != null) {
-            prefs.edit().putBoolean(KEY_STEALTH_STORIES, enabled).apply();
+            persistSync(prefs.edit().putBoolean(KEY_STEALTH_STORIES, enabled));
         }
     }
 
@@ -2547,7 +2690,6 @@ public class ColgramConfig {
     }
 
     // --- Always-On Background & OTA Throttle ---
-    private static final String KEY_ALWAYS_BACKGROUND = "always_background_enabled";
     private static final String KEY_LAST_UPDATE_CHECK_MS = "last_auto_update_check_ms";
     private static final String KEY_SHOW_MESSAGE_SECONDS = "show_message_seconds";
     private static final String KEY_SHOW_MESSAGE_ID = "show_message_id_menu";
@@ -2568,6 +2710,23 @@ public class ColgramConfig {
                     ColgramForegroundService.cancelDozeKeepalive(ctx);
                 }
                 ColgramBootJobService.scheduleProxyRefresh(ctx);
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    public static boolean isPinnedBackgroundNotificationEnabled() {
+        return pinnedBackgroundNotificationEnabled;
+    }
+
+    public static void setPinnedBackgroundNotificationEnabled(boolean enabled) {
+        pinnedBackgroundNotificationEnabled = enabled;
+        if (prefs != null) {
+            persistSync(prefs.edit().putBoolean(KEY_PINNED_BG_NOTIFICATION, enabled));
+        }
+        Context ctx = appContextRef;
+        if (ctx != null) {
+            try {
+                ColgramForegroundService.syncNotificationPolicy(ctx);
             } catch (Throwable ignored) {}
         }
     }
@@ -2850,7 +3009,10 @@ public class ColgramConfig {
     }
 
     public static boolean isQuickGhostActive() {
-        return isGhostOnlineEnabled() || isGhostReadEnabled();
+        return isGhostOnlineEnabled()
+                || isGhostReadEnabled()
+                || isGhostTypingEnabled()
+                || isStealthStoriesEnabled();
     }
 
     public static void setQuickGhostMode(boolean enabled) {
@@ -2870,7 +3032,7 @@ public class ColgramConfig {
             if (enabled) {
                 ed.putBoolean(KEY_ALWAYS_ONLINE, false);
             }
-            ed.apply();
+            persistSync(ed);
         }
     }
 }

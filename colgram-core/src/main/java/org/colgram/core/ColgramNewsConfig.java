@@ -61,84 +61,180 @@ public final class ColgramNewsConfig {
     };
 
     private static final AtomicLong CACHE_EPOCH = new AtomicLong(1L);
+    private static volatile SharedPreferences cachedPrefs;
+    private static volatile boolean cacheLoaded;
+    private static volatile boolean cachedCompactMode = true;
+    private static volatile int cachedDefaultTab = TAB_FOR_YOU;
+    private static volatile boolean cachedAutoTranslate;
+    private static volatile boolean cachedTranslateBannerDismissed;
+    private static volatile boolean cachedShowChannelStrip;
+    private static volatile boolean cachedAddedFilterCustom;
+    private static volatile boolean cachedHideMutedChannels;
+    private static volatile boolean cachedShowArchivedChannels;
+    private static volatile int cachedSelectedFolderId = FOLDER_ALL;
+    private static volatile Set<Long> cachedAddedChannels = Collections.emptySet();
+    private static volatile Set<Long> cachedHiddenChannels = Collections.emptySet();
+    private static volatile Set<String> cachedBookmarkedKeys = Collections.emptySet();
 
     private ColgramNewsConfig() {}
 
     private static SharedPreferences prefs(Context ctx) {
+        SharedPreferences cached = cachedPrefs;
+        if (cached != null) {
+            return cached;
+        }
         if (ctx == null) {
             return null;
         }
-        Context app = ctx.getApplicationContext();
-        return (app != null ? app : ctx).getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        synchronized (ColgramNewsConfig.class) {
+            if (cachedPrefs != null) {
+                return cachedPrefs;
+            }
+            Context app = ctx.getApplicationContext();
+            SharedPreferences sp = (app != null ? app : ctx).getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            if (sp != null) {
+                loadCacheLocked(sp);
+                cachedPrefs = sp;
+            }
+            return sp;
+        }
+    }
+
+    private static void loadCacheLocked(SharedPreferences sp) {
+        cachedCompactMode = sp.getBoolean(KEY_COMPACT_MODE, true);
+        int tab = sp.getInt(KEY_DEFAULT_TAB, TAB_FOR_YOU);
+        cachedDefaultTab = tab == TAB_ADDED ? TAB_ADDED : TAB_FOR_YOU;
+        cachedAutoTranslate = sp.getBoolean(KEY_AUTO_TRANSLATE, false);
+        cachedTranslateBannerDismissed = sp.getBoolean(KEY_TRANSLATE_BANNER_DISMISSED, false);
+        cachedShowChannelStrip = sp.getBoolean(KEY_SHOW_CHANNEL_STRIP, false);
+        cachedAddedFilterCustom = sp.getBoolean(KEY_ADDED_FILTER_CUSTOM, false);
+        cachedHideMutedChannels = sp.getBoolean(KEY_HIDE_MUTED_CHANNELS, false);
+        cachedShowArchivedChannels = sp.getBoolean(KEY_SHOW_ARCHIVED_CHANNELS, false);
+        cachedSelectedFolderId = sp.getInt(KEY_SELECTED_FOLDER_ID, FOLDER_ALL);
+        cachedAddedChannels = Collections.unmodifiableSet(readLongSet(sp, KEY_ADDED_CHANNELS));
+        cachedHiddenChannels = Collections.unmodifiableSet(readLongSet(sp, KEY_HIDDEN_CHANNELS));
+        Set<String> storedBookmarks = sp.getStringSet(KEY_BOOKMARKS, null);
+        cachedBookmarkedKeys = storedBookmarks != null
+                ? Collections.unmodifiableSet(new HashSet<>(storedBookmarks))
+                : Collections.emptySet();
+        cacheLoaded = true;
+    }
+
+    private static boolean ensureCache(Context ctx) {
+        if (cacheLoaded) {
+            return true;
+        }
+        return prefs(ctx) != null && cacheLoaded;
+    }
+
+    /** Pure-JVM test reset for cached SharedPreferences and in-memory preference fields. */
+    public static void resetForTest() {
+        synchronized (ColgramNewsConfig.class) {
+            cachedPrefs = null;
+            cacheLoaded = false;
+            cachedCompactMode = true;
+            cachedDefaultTab = TAB_FOR_YOU;
+            cachedAutoTranslate = false;
+            cachedTranslateBannerDismissed = false;
+            cachedShowChannelStrip = false;
+            cachedAddedFilterCustom = false;
+            cachedHideMutedChannels = false;
+            cachedShowArchivedChannels = false;
+            cachedSelectedFolderId = FOLDER_ALL;
+            cachedAddedChannels = Collections.emptySet();
+            cachedHiddenChannels = Collections.emptySet();
+            cachedBookmarkedKeys = Collections.emptySet();
+        }
     }
 
     public static boolean isCompactMode(Context ctx) {
-        SharedPreferences sp = prefs(ctx);
-        return sp == null || sp.getBoolean(KEY_COMPACT_MODE, true);
+        if (!ensureCache(ctx)) {
+            return true;
+        }
+        return cachedCompactMode;
     }
 
     public static void setCompactMode(Context ctx, boolean compact) {
         SharedPreferences sp = prefs(ctx);
         if (sp != null) {
+            cachedCompactMode = compact;
             sp.edit().putBoolean(KEY_COMPACT_MODE, compact).apply();
         }
     }
 
     public static int getDefaultTab(Context ctx) {
-        SharedPreferences sp = prefs(ctx);
-        int tab = sp != null ? sp.getInt(KEY_DEFAULT_TAB, TAB_FOR_YOU) : TAB_FOR_YOU;
-        return tab == TAB_ADDED ? TAB_ADDED : TAB_FOR_YOU;
+        if (!ensureCache(ctx)) {
+            return TAB_FOR_YOU;
+        }
+        return cachedDefaultTab;
     }
 
     public static void setDefaultTab(Context ctx, int tab) {
         SharedPreferences sp = prefs(ctx);
         if (sp != null) {
-            sp.edit().putInt(KEY_DEFAULT_TAB, tab == TAB_ADDED ? TAB_ADDED : TAB_FOR_YOU).apply();
+            int normalized = tab == TAB_ADDED ? TAB_ADDED : TAB_FOR_YOU;
+            cachedDefaultTab = normalized;
+            sp.edit().putInt(KEY_DEFAULT_TAB, normalized).apply();
         }
     }
 
     public static boolean isAutoTranslateEnabled(Context ctx) {
-        SharedPreferences sp = prefs(ctx);
-        return sp != null && sp.getBoolean(KEY_AUTO_TRANSLATE, false);
+        if (!ensureCache(ctx)) {
+            return false;
+        }
+        return cachedAutoTranslate;
     }
 
     public static void setAutoTranslateEnabled(Context ctx, boolean enabled) {
         SharedPreferences sp = prefs(ctx);
         if (sp != null) {
+            cachedAutoTranslate = enabled;
             sp.edit().putBoolean(KEY_AUTO_TRANSLATE, enabled).apply();
         }
     }
 
     public static boolean isTranslateBannerDismissed(Context ctx) {
-        SharedPreferences sp = prefs(ctx);
-        return sp != null && sp.getBoolean(KEY_TRANSLATE_BANNER_DISMISSED, false);
+        if (!ensureCache(ctx)) {
+            return false;
+        }
+        return cachedTranslateBannerDismissed;
     }
 
     public static void setTranslateBannerDismissed(Context ctx, boolean dismissed) {
         SharedPreferences sp = prefs(ctx);
         if (sp != null) {
+            cachedTranslateBannerDismissed = dismissed;
             sp.edit().putBoolean(KEY_TRANSLATE_BANNER_DISMISSED, dismissed).apply();
         }
     }
 
     public static boolean isChannelStripVisible(Context ctx) {
-        SharedPreferences sp = prefs(ctx);
-        return sp != null && sp.getBoolean(KEY_SHOW_CHANNEL_STRIP, false);
+        if (!ensureCache(ctx)) {
+            return false;
+        }
+        return cachedShowChannelStrip;
     }
 
     public static void setChannelStripVisible(Context ctx, boolean visible) {
         SharedPreferences sp = prefs(ctx);
         if (sp != null) {
+            cachedShowChannelStrip = visible;
             sp.edit().putBoolean(KEY_SHOW_CHANNEL_STRIP, visible).apply();
         }
     }
 
     public static Set<Long> getAddedChannels(Context ctx) {
-        return readLongSet(prefs(ctx), KEY_ADDED_CHANNELS);
+        if (!ensureCache(ctx)) {
+            return new HashSet<>();
+        }
+        return new HashSet<>(cachedAddedChannels);
     }
 
     public static boolean isChannelAdded(Context ctx, long dialogId) {
-        return dialogId != 0L && getAddedChannels(ctx).contains(dialogId);
+        if (dialogId == 0L || !ensureCache(ctx)) {
+            return false;
+        }
+        return cachedAddedChannels.contains(dialogId);
     }
 
     public static void setChannelAdded(Context ctx, long dialogId, boolean added) {
@@ -146,13 +242,16 @@ public final class ColgramNewsConfig {
         if (sp == null || dialogId == 0L) {
             return;
         }
-        Set<Long> cur = readLongSet(sp, KEY_ADDED_CHANNELS);
-        if (added) {
-            cur.add(dialogId);
-        } else {
-            cur.remove(dialogId);
+        synchronized (ColgramNewsConfig.class) {
+            Set<Long> cur = new HashSet<>(cachedAddedChannels);
+            if (added) {
+                cur.add(dialogId);
+            } else {
+                cur.remove(dialogId);
+            }
+            cachedAddedChannels = cur.isEmpty() ? Collections.emptySet() : Collections.unmodifiableSet(cur);
+            writeLongSet(sp, KEY_ADDED_CHANNELS, cur);
         }
-        writeLongSet(sp, KEY_ADDED_CHANNELS, cur);
     }
 
     public static void setAddedChannels(Context ctx, Set<Long> dialogIds) {
@@ -160,30 +259,47 @@ public final class ColgramNewsConfig {
         if (sp == null) {
             return;
         }
-        writeLongSet(sp, KEY_ADDED_CHANNELS, dialogIds != null ? dialogIds : Collections.<Long>emptySet());
+        synchronized (ColgramNewsConfig.class) {
+            Set<Long> next = new HashSet<>();
+            if (dialogIds != null) {
+                for (Long v : dialogIds) {
+                    if (v != null && v != 0L) {
+                        next.add(v);
+                    }
+                }
+            }
+            cachedAddedChannels = next.isEmpty() ? Collections.emptySet() : Collections.unmodifiableSet(next);
+            writeLongSet(sp, KEY_ADDED_CHANNELS, next);
+        }
     }
 
     public static boolean isAddedFilterCustom(Context ctx) {
-        SharedPreferences sp = prefs(ctx);
-        if (sp == null) {
+        if (!ensureCache(ctx)) {
             return false;
         }
-        return sp.getBoolean(KEY_ADDED_FILTER_CUSTOM, false) || !readLongSet(sp, KEY_ADDED_CHANNELS).isEmpty();
+        return cachedAddedFilterCustom || !cachedAddedChannels.isEmpty();
     }
 
     public static void setAddedFilterCustom(Context ctx, boolean custom) {
         SharedPreferences sp = prefs(ctx);
         if (sp != null) {
+            cachedAddedFilterCustom = custom;
             sp.edit().putBoolean(KEY_ADDED_FILTER_CUSTOM, custom).apply();
         }
     }
 
     public static Set<Long> getHiddenChannels(Context ctx) {
-        return readLongSet(prefs(ctx), KEY_HIDDEN_CHANNELS);
+        if (!ensureCache(ctx)) {
+            return new HashSet<>();
+        }
+        return new HashSet<>(cachedHiddenChannels);
     }
 
     public static boolean isChannelHidden(Context ctx, long dialogId) {
-        return dialogId != 0L && getHiddenChannels(ctx).contains(dialogId);
+        if (dialogId == 0L || !ensureCache(ctx)) {
+            return false;
+        }
+        return cachedHiddenChannels.contains(dialogId);
     }
 
     public static void setChannelHidden(Context ctx, long dialogId, boolean hidden) {
@@ -191,33 +307,40 @@ public final class ColgramNewsConfig {
         if (sp == null || dialogId == 0L) {
             return;
         }
-        Set<Long> cur = readLongSet(sp, KEY_HIDDEN_CHANNELS);
-        if (hidden) {
-            cur.add(dialogId);
-        } else {
-            cur.remove(dialogId);
+        synchronized (ColgramNewsConfig.class) {
+            Set<Long> cur = new HashSet<>(cachedHiddenChannels);
+            if (hidden) {
+                cur.add(dialogId);
+            } else {
+                cur.remove(dialogId);
+            }
+            cachedHiddenChannels = cur.isEmpty() ? Collections.emptySet() : Collections.unmodifiableSet(cur);
+            writeLongSet(sp, KEY_HIDDEN_CHANNELS, cur);
         }
-        writeLongSet(sp, KEY_HIDDEN_CHANNELS, cur);
     }
 
     public static void clearHiddenChannels(Context ctx) {
         SharedPreferences sp = prefs(ctx);
         if (sp != null) {
-            sp.edit().remove(KEY_HIDDEN_CHANNELS).apply();
+            synchronized (ColgramNewsConfig.class) {
+                cachedHiddenChannels = Collections.emptySet();
+                sp.edit().remove(KEY_HIDDEN_CHANNELS).apply();
+            }
         }
     }
 
     public static Set<String> getBookmarkedKeys(Context ctx) {
-        SharedPreferences sp = prefs(ctx);
-        if (sp == null) {
+        if (!ensureCache(ctx)) {
             return new HashSet<>();
         }
-        Set<String> stored = sp.getStringSet(KEY_BOOKMARKS, null);
-        return stored != null ? new HashSet<>(stored) : new HashSet<>();
+        return new HashSet<>(cachedBookmarkedKeys);
     }
 
     public static boolean isPostBookmarked(Context ctx, String postKey) {
-        return postKey != null && !postKey.isEmpty() && getBookmarkedKeys(ctx).contains(postKey);
+        if (postKey == null || postKey.isEmpty() || !ensureCache(ctx)) {
+            return false;
+        }
+        return cachedBookmarkedKeys.contains(postKey);
     }
 
     public static boolean togglePostBookmarked(Context ctx, String postKey) {
@@ -225,61 +348,76 @@ public final class ColgramNewsConfig {
         if (sp == null || postKey == null || postKey.isEmpty()) {
             return false;
         }
-        Set<String> cur = getBookmarkedKeys(ctx);
-        boolean nowBookmarked;
-        if (cur.contains(postKey)) {
-            cur.remove(postKey);
-            nowBookmarked = false;
-        } else {
-            if (cur.size() >= 300) {
-                cur.remove(cur.iterator().next());
+        synchronized (ColgramNewsConfig.class) {
+            Set<String> cur = new HashSet<>(cachedBookmarkedKeys);
+            boolean nowBookmarked;
+            if (cur.contains(postKey)) {
+                cur.remove(postKey);
+                nowBookmarked = false;
+            } else {
+                if (cur.size() >= 300) {
+                    cur.remove(cur.iterator().next());
+                }
+                cur.add(postKey);
+                nowBookmarked = true;
             }
-            cur.add(postKey);
-            nowBookmarked = true;
+            cachedBookmarkedKeys = cur.isEmpty() ? Collections.emptySet() : Collections.unmodifiableSet(cur);
+            sp.edit().putStringSet(KEY_BOOKMARKS, new HashSet<>(cur)).apply();
+            return nowBookmarked;
         }
-        sp.edit().putStringSet(KEY_BOOKMARKS, cur).apply();
-        return nowBookmarked;
     }
 
     public static void clearBookmarks(Context ctx) {
         SharedPreferences sp = prefs(ctx);
         if (sp != null) {
-            sp.edit().remove(KEY_BOOKMARKS).apply();
+            synchronized (ColgramNewsConfig.class) {
+                cachedBookmarkedKeys = Collections.emptySet();
+                sp.edit().remove(KEY_BOOKMARKS).apply();
+            }
         }
     }
 
     public static boolean isHideMutedChannels(Context ctx) {
-        SharedPreferences sp = prefs(ctx);
-        return sp != null && sp.getBoolean(KEY_HIDE_MUTED_CHANNELS, false);
+        if (!ensureCache(ctx)) {
+            return false;
+        }
+        return cachedHideMutedChannels;
     }
 
     public static void setHideMutedChannels(Context ctx, boolean hideMuted) {
         SharedPreferences sp = prefs(ctx);
         if (sp != null) {
+            cachedHideMutedChannels = hideMuted;
             sp.edit().putBoolean(KEY_HIDE_MUTED_CHANNELS, hideMuted).apply();
         }
     }
 
     public static boolean isShowArchivedChannels(Context ctx) {
-        SharedPreferences sp = prefs(ctx);
-        return sp != null && sp.getBoolean(KEY_SHOW_ARCHIVED_CHANNELS, false);
+        if (!ensureCache(ctx)) {
+            return false;
+        }
+        return cachedShowArchivedChannels;
     }
 
     public static void setShowArchivedChannels(Context ctx, boolean showArchived) {
         SharedPreferences sp = prefs(ctx);
         if (sp != null) {
+            cachedShowArchivedChannels = showArchived;
             sp.edit().putBoolean(KEY_SHOW_ARCHIVED_CHANNELS, showArchived).apply();
         }
     }
 
     public static int getSelectedFolderId(Context ctx) {
-        SharedPreferences sp = prefs(ctx);
-        return sp != null ? sp.getInt(KEY_SELECTED_FOLDER_ID, FOLDER_ALL) : FOLDER_ALL;
+        if (!ensureCache(ctx)) {
+            return FOLDER_ALL;
+        }
+        return cachedSelectedFolderId;
     }
 
     public static void setSelectedFolderId(Context ctx, int folderId) {
         SharedPreferences sp = prefs(ctx);
         if (sp != null) {
+            cachedSelectedFolderId = folderId;
             sp.edit().putInt(KEY_SELECTED_FOLDER_ID, folderId).apply();
         }
     }

@@ -102,6 +102,9 @@ public final class ColgramFakeChatStore {
     public static final String MEDIA_FILE = "file";
     public static final String MEDIA_AUDIO = "audio";
     public static final String MEDIA_LOCATION = "location";
+    public static final String MEDIA_POLL = "poll";
+    public static final String MEDIA_CONTACT = "contact";
+    public static final String MEDIA_DICE = "dice";
 
     // Service event subtypes
     public static final String SERVICE_CALL_INCOMING = "call_in";
@@ -489,6 +492,9 @@ public final class ColgramFakeChatStore {
         public static final String META_AUDIO_PERFORMER = "audio_performer";
         public static final String META_GEO_LAT = "geo_lat";
         public static final String META_GEO_LNG = "geo_lng";
+        public static final String META_POLL_JSON = "poll_json";
+        public static final String META_CONTACT_JSON = "contact_json";
+        public static final String META_DICE_JSON = "dice_json";
 
         public Map<String, String> getServiceMeta() {
             return deserializeServiceMeta(serviceMetaJson);
@@ -588,6 +594,48 @@ public final class ColgramFakeChatStore {
             Map<String, String> meta = new LinkedHashMap<>(getServiceMeta());
             meta.put(META_GEO_LAT, String.valueOf(lat));
             meta.put(META_GEO_LNG, String.valueOf(lng));
+            setServiceMeta(meta);
+        }
+
+        public PollData getPollData() {
+            return deserializePollData(getServiceMeta().get(META_POLL_JSON));
+        }
+
+        public void setPollData(PollData data) {
+            Map<String, String> meta = new LinkedHashMap<>(getServiceMeta());
+            if (data == null) {
+                meta.remove(META_POLL_JSON);
+            } else {
+                meta.put(META_POLL_JSON, serializePollData(data));
+            }
+            setServiceMeta(meta);
+        }
+
+        public ContactData getContactData() {
+            return deserializeContactData(getServiceMeta().get(META_CONTACT_JSON));
+        }
+
+        public void setContactData(ContactData data) {
+            Map<String, String> meta = new LinkedHashMap<>(getServiceMeta());
+            if (data == null) {
+                meta.remove(META_CONTACT_JSON);
+            } else {
+                meta.put(META_CONTACT_JSON, serializeContactData(data));
+            }
+            setServiceMeta(meta);
+        }
+
+        public DiceData getDiceData() {
+            return deserializeDiceData(getServiceMeta().get(META_DICE_JSON));
+        }
+
+        public void setDiceData(DiceData data) {
+            Map<String, String> meta = new LinkedHashMap<>(getServiceMeta());
+            if (data == null) {
+                meta.remove(META_DICE_JSON);
+            } else {
+                meta.put(META_DICE_JSON, serializeDiceData(data));
+            }
             setServiceMeta(meta);
         }
 
@@ -781,6 +829,61 @@ public final class ColgramFakeChatStore {
     }
 
     /**
+     * Pure-Java structured poll payload stored in `serviceMetaJson["poll_json"]`.
+     */
+    public static final class PollOptionData {
+        public String text = "";
+        public String optionB64 = "";
+        public int voters;
+        public boolean chosen;
+        public boolean correct;
+
+        public byte[] getOptionBytes() {
+            if (optionB64 == null || optionB64.isEmpty()) {
+                return new byte[0];
+            }
+            try {
+                byte[] decoded = ColgramBase64.decode(optionB64);
+                return decoded != null ? decoded : new byte[0];
+            } catch (Throwable ignored) {
+                return new byte[0];
+            }
+        }
+    }
+
+    public static final class PollData {
+        public long id;
+        public String question = "";
+        public boolean closed;
+        public boolean publicVoters;
+        public boolean multipleChoice;
+        public boolean quiz;
+        public int totalVoters;
+        public String solution = "";
+        public List<PollOptionData> options = new ArrayList<>();
+    }
+
+    public static final class ContactData {
+        public String firstName = "";
+        public String lastName = "";
+        public String phoneNumber = "";
+        public String vcard = "";
+        public long userId;
+
+        public String displayName() {
+            String full = ((firstName == null ? "" : firstName.trim()) + " "
+                    + (lastName == null ? "" : lastName.trim())).trim();
+            if (!full.isEmpty()) return full;
+            return phoneNumber == null ? "" : phoneNumber.trim();
+        }
+    }
+
+    public static final class DiceData {
+        public String emoticon = "";
+        public int value;
+    }
+
+    /**
      * Pure-Java descriptor for a scheduled simulated auto-reply from the peer
      * (e.g. show "печатает..." or "записывает голосовое..." for 3s/5s/10s then deliver).
      */
@@ -874,6 +977,13 @@ public final class ColgramFakeChatStore {
             "id, thread_id, is_out, msg_kind, text, entities_json, date_sec, edit_date_sec, "
             + "read_state, reply_to_msg_id, fwd_from_name, fwd_from_user_id, media_type, media_path, "
             + "thumb_path, media_w, media_h, media_duration, media_size, waveform_b64, tl_doc_blob, "
+            + "reactions_json, service_type, service_meta_json, sort_order, "
+            + "sender_user_id, sender_name, views_count";
+
+    private static final String MSG_SUMMARY_COLS =
+            "id, thread_id, is_out, msg_kind, text, entities_json, date_sec, edit_date_sec, "
+            + "read_state, reply_to_msg_id, fwd_from_name, fwd_from_user_id, media_type, media_path, "
+            + "thumb_path, media_w, media_h, media_duration, media_size, waveform_b64, NULL, "
             + "reactions_json, service_type, service_meta_json, sort_order, "
             + "sender_user_id, sender_name, views_count";
 
@@ -1495,6 +1605,21 @@ public final class ColgramFakeChatStore {
         if (MEDIA_LOCATION.equals(m.mediaType)) {
             return body.isEmpty() ? "Геопозиция" : body;
         }
+        if (MEDIA_POLL.equals(m.mediaType)) {
+            PollData pd = m.getPollData();
+            String q = (pd != null && pd.question != null) ? pd.question.trim() : "";
+            return q.isEmpty() ? "📊 Опрос" : ("📊 " + q);
+        }
+        if (MEDIA_CONTACT.equals(m.mediaType)) {
+            ContactData cd = m.getContactData();
+            String cn = cd != null ? cd.displayName() : "";
+            return cn.isEmpty() ? "👤 Контакт" : ("👤 " + cn);
+        }
+        if (MEDIA_DICE.equals(m.mediaType)) {
+            DiceData dd = m.getDiceData();
+            String emo = (dd != null && dd.emoticon != null && !dd.emoticon.isEmpty()) ? dd.emoticon : "🎲";
+            return dd != null && dd.value > 0 ? (emo + " (" + dd.value + ")") : emo;
+        }
         return body.isEmpty() ? "Пустое сообщение" : body;
     }
 
@@ -2091,6 +2216,37 @@ public final class ColgramFakeChatStore {
         }
     }
 
+    public static boolean updateThreadAvatarPath(Context ctx, long threadId, String avatarPath) {
+        if (threadId <= 0L) return false;
+        DbHelper helper = requireHelper(ctx);
+        if (helper == null) return false;
+        Context resolvedCtx = resolveContext(ctx);
+        String safePath = nonNull(avatarPath);
+        if (!safePath.isEmpty() && resolvedCtx != null && !isPathInsideMediaRoot(resolvedCtx, safePath)) {
+            return false;
+        }
+        synchronized (DB_LOCK) {
+            try {
+                SQLiteDatabase db = helper.getWritableDatabase();
+                if (db == null) return false;
+                FakeThread t = getThreadLocked(db, threadId);
+                if (t == null) return false;
+                ContentValues cv = new ContentValues();
+                cv.put("custom_avatar_path", safePath);
+                cv.put("updated_at", System.currentTimeMillis());
+                int rows = db.update("fake_threads", cv, "id = ?", new String[]{String.valueOf(threadId)});
+                if (rows > 0) {
+                    notifyChanged(t.account);
+                    return true;
+                }
+                return false;
+            } catch (Throwable err) {
+                logErrorQuietly("updateThreadAvatarPath", err);
+                return false;
+            }
+        }
+    }
+
     private static void populateThreadSummaryLocked(SQLiteDatabase db, FakeThread t) {
         Cursor c = null;
         try {
@@ -2106,8 +2262,8 @@ public final class ColgramFakeChatStore {
 
         Cursor last = null;
         try {
-            last = db.rawQuery("SELECT " + MSG_SELECT_COLS
-                            + " FROM fake_messages WHERE thread_id = ? ORDER BY sort_order DESC, id DESC LIMIT 1",
+            last = db.rawQuery("SELECT " + MSG_SUMMARY_COLS
+                            + " FROM fake_messages WHERE thread_id = ? ORDER BY date_sec DESC, sort_order DESC, id DESC LIMIT 1",
                     new String[]{String.valueOf(t.id)});
             if (last != null && last.moveToFirst()) {
                 FakeMessage m = readMessageRow(last);
@@ -2182,6 +2338,8 @@ public final class ColgramFakeChatStore {
                 FakeThread thread = getThreadLocked(db, threadId);
                 if (thread == null) return 0;
                 long baseSort = queryNextSortOrderLocked(db, threadId);
+                int maxDateBefore = queryMaxDateSecLocked(db, threadId);
+                int minInsertedDate = Integer.MAX_VALUE;
                 Map<Integer, Long> origToNewId = new HashMap<>();
                 long[] insertedIds = new long[messages.size()];
                 int insertedCount = 0;
@@ -2194,6 +2352,7 @@ public final class ColgramFakeChatStore {
                         nm.threadId = threadId;
                         nm.replyToMsgId = 0L;
                         int dateSec = nm.dateSec > 0 ? nm.dateSec : (int) (System.currentTimeMillis() / 1000L);
+                        if (dateSec < minInsertedDate) minInsertedDate = dateSec;
                         ContentValues cv = messageToContentValues(nm, dateSec, baseSort + i);
                         long rowId = db.insert("fake_messages", null, cv);
                         if (rowId > 0L) {
@@ -2217,6 +2376,9 @@ public final class ColgramFakeChatStore {
                                 }
                             }
                         }
+                    }
+                    if (insertedCount > 0 && maxDateBefore > 0 && minInsertedDate < maxDateBefore) {
+                        resequenceThreadSortOrdersLocked(db, threadId, 0L);
                     }
                     ContentValues tv = new ContentValues();
                     tv.put("updated_at", System.currentTimeMillis());
@@ -2485,6 +2647,54 @@ public final class ColgramFakeChatStore {
         DbHelper helper = requireHelper(ctx);
         if (helper == null) return 0;
         Context resolvedCtx = resolveContext(ctx);
+        // Copy media outside DB_LOCK to prevent blocking UI thread callers during disk I/O.
+        List<FakeMessage> prepared = new ArrayList<>(messages.size());
+        List<String> copiedFiles = new ArrayList<>();
+        int nowSec = (int) (System.currentTimeMillis() / 1000L);
+        for (int i = 0; i < messages.size(); i++) {
+            FakeMessage src = messages.get(i);
+            if (src == null) continue;
+            FakeMessage nm = src.copy();
+            nm.id = 0L;
+            nm.threadId = targetThreadId;
+            nm.isOut = asOut;
+            nm.replyToMsgId = 0L;
+            nm.dateSec = nowSec;
+            nm.readState = READ_READ;
+            if (includeForwardHeader) {
+                if (TextUtilsCompat.isEmpty(nm.fwdFromName) && nm.fwdFromUserId == 0L) {
+                    nm.fwdFromName = nonNull(forwardFromLabel).trim();
+                    nm.fwdFromUserId = forwardFromUserId;
+                }
+            } else {
+                nm.fwdFromName = "";
+                nm.fwdFromUserId = 0L;
+            }
+            nm.mediaPath = "";
+            nm.thumbPath = "";
+            if (resolvedCtx != null && !src.mediaPath.isEmpty() && isPathInsideMediaRoot(resolvedCtx, src.mediaPath)) {
+                File mf = new File(src.mediaPath);
+                if (mf.isFile()) {
+                    nm.mediaPath = copyFileToThreadMedia(resolvedCtx, targetThreadId, mf, "fwd_m");
+                    if (!nm.mediaPath.isEmpty()) copiedFiles.add(nm.mediaPath);
+                }
+            }
+            if (resolvedCtx != null && !src.thumbPath.isEmpty()) {
+                if (src.thumbPath.equals(src.mediaPath)) {
+                    nm.thumbPath = nm.mediaPath;
+                } else if (isPathInsideMediaRoot(resolvedCtx, src.thumbPath)) {
+                    File tf = new File(src.thumbPath);
+                    if (tf.isFile()) {
+                        nm.thumbPath = copyFileToThreadMedia(resolvedCtx, targetThreadId, tf, "fwd_t");
+                        if (!nm.thumbPath.isEmpty()) copiedFiles.add(nm.thumbPath);
+                    }
+                }
+            }
+            prepared.add(nm);
+        }
+        if (prepared.isEmpty()) return 0;
+
+        boolean committed = false;
         synchronized (DB_LOCK) {
             try {
                 SQLiteDatabase db = helper.getWritableDatabase();
@@ -2492,46 +2702,11 @@ public final class ColgramFakeChatStore {
                 FakeThread target = getThreadLocked(db, targetThreadId);
                 if (target == null) return 0;
                 long baseSort = queryNextSortOrderLocked(db, targetThreadId);
-                int nowSec = (int) (System.currentTimeMillis() / 1000L);
                 int inserted = 0;
                 db.beginTransaction();
                 try {
-                    for (int i = 0; i < messages.size(); i++) {
-                        FakeMessage src = messages.get(i);
-                        if (src == null) continue;
-                        FakeMessage nm = src.copy();
-                        nm.id = 0L;
-                        nm.threadId = targetThreadId;
-                        nm.isOut = asOut;
-                        nm.replyToMsgId = 0L;
-                        nm.dateSec = nowSec;
-                        nm.readState = READ_READ;
-                        if (includeForwardHeader) {
-                            if (TextUtilsCompat.isEmpty(nm.fwdFromName) && nm.fwdFromUserId == 0L) {
-                                nm.fwdFromName = nonNull(forwardFromLabel).trim();
-                                nm.fwdFromUserId = forwardFromUserId;
-                            }
-                        } else {
-                            nm.fwdFromName = "";
-                            nm.fwdFromUserId = 0L;
-                        }
-                        if (resolvedCtx != null && !src.mediaPath.isEmpty()) {
-                            File mf = new File(src.mediaPath);
-                            if (mf.isFile()) {
-                                nm.mediaPath = copyFileToThreadMedia(resolvedCtx, targetThreadId, mf, "fwd_m");
-                            }
-                        }
-                        if (resolvedCtx != null && !src.thumbPath.isEmpty()) {
-                            if (src.thumbPath.equals(src.mediaPath)) {
-                                nm.thumbPath = nm.mediaPath;
-                            } else {
-                                File tf = new File(src.thumbPath);
-                                if (tf.isFile()) {
-                                    nm.thumbPath = copyFileToThreadMedia(resolvedCtx, targetThreadId, tf, "fwd_t");
-                                }
-                            }
-                        }
-                        ContentValues cv = messageToContentValues(nm, nowSec, baseSort + i);
+                    for (int i = 0; i < prepared.size(); i++) {
+                        ContentValues cv = messageToContentValues(prepared.get(i), nowSec, baseSort + i);
                         if (db.insert("fake_messages", null, cv) > 0L) {
                             inserted++;
                         }
@@ -2542,6 +2717,7 @@ public final class ColgramFakeChatStore {
                         db.update("fake_threads", tv, "id = ?", new String[]{String.valueOf(targetThreadId)});
                     }
                     db.setTransactionSuccessful();
+                    committed = inserted > 0;
                 } finally {
                     db.endTransaction();
                 }
@@ -2552,6 +2728,12 @@ public final class ColgramFakeChatStore {
             } catch (Throwable err) {
                 logErrorQuietly("forwardMessagesToThread", err);
                 return 0;
+            } finally {
+                if (!committed) {
+                    for (String p : copiedFiles) {
+                        deleteLocalFileIfInsideRoot(resolvedCtx, p);
+                    }
+                }
             }
         }
     }
@@ -2567,33 +2749,49 @@ public final class ColgramFakeChatStore {
         DbHelper helper = requireHelper(ctx);
         if (helper == null) return null;
         Context resolvedCtx = resolveContext(ctx);
+        FakeMessage src;
         synchronized (DB_LOCK) {
             try {
                 SQLiteDatabase db = helper.getWritableDatabase();
                 if (db == null) return null;
-                FakeMessage src = getMessageLocked(db, messageId);
+                src = getMessageLocked(db, messageId);
                 if (src == null) return null;
+            } catch (Throwable err) {
+                logErrorQuietly("duplicateMessage.read", err);
+                return null;
+            }
+        }
+        // Copy media outside DB_LOCK with strict containment check.
+        FakeMessage copy = src.copy();
+        copy.id = 0L;
+        copy.mediaPath = "";
+        copy.thumbPath = "";
+        List<String> copiedFiles = new ArrayList<>(2);
+        if (resolvedCtx != null && !src.mediaPath.isEmpty() && isPathInsideMediaRoot(resolvedCtx, src.mediaPath)) {
+            File mf = new File(src.mediaPath);
+            if (mf.isFile()) {
+                copy.mediaPath = copyFileToThreadMedia(resolvedCtx, src.threadId, mf, "m");
+                if (!copy.mediaPath.isEmpty()) copiedFiles.add(copy.mediaPath);
+            }
+        }
+        if (resolvedCtx != null && !src.thumbPath.isEmpty()) {
+            if (src.thumbPath.equals(src.mediaPath)) {
+                copy.thumbPath = copy.mediaPath;
+            } else if (isPathInsideMediaRoot(resolvedCtx, src.thumbPath)) {
+                File tf = new File(src.thumbPath);
+                if (tf.isFile()) {
+                    copy.thumbPath = copyFileToThreadMedia(resolvedCtx, src.threadId, tf, "t");
+                    if (!copy.thumbPath.isEmpty()) copiedFiles.add(copy.thumbPath);
+                }
+            }
+        }
+        boolean committed = false;
+        synchronized (DB_LOCK) {
+            try {
+                SQLiteDatabase db = helper.getWritableDatabase();
+                if (db == null) return null;
                 FakeThread thread = getThreadLocked(db, src.threadId);
                 if (thread == null) return null;
-
-                FakeMessage copy = src.copy();
-                copy.id = 0L;
-                if (resolvedCtx != null && !src.mediaPath.isEmpty()) {
-                    File mf = new File(src.mediaPath);
-                    if (mf.isFile()) {
-                        copy.mediaPath = copyFileToThreadMedia(resolvedCtx, src.threadId, mf, "m");
-                    }
-                }
-                if (resolvedCtx != null && !src.thumbPath.isEmpty()) {
-                    if (src.thumbPath.equals(src.mediaPath)) {
-                        copy.thumbPath = copy.mediaPath;
-                    } else {
-                        File tf = new File(src.thumbPath);
-                        if (tf.isFile()) {
-                            copy.thumbPath = copyFileToThreadMedia(resolvedCtx, src.threadId, tf, "t");
-                        }
-                    }
-                }
                 long sortOrder = queryNextSortOrderLocked(db, src.threadId);
                 int dateSec = copy.dateSec > 0 ? copy.dateSec : (int) (System.currentTimeMillis() / 1000L);
                 int maxDateBefore = queryMaxDateSecLocked(db, src.threadId);
@@ -2615,11 +2813,18 @@ public final class ColgramFakeChatStore {
                 copy.id = newId;
                 copy.dateSec = dateSec;
                 copy.sortOrder = sortOrder;
+                committed = true;
                 notifyChanged(thread.account);
                 return copy;
             } catch (Throwable err) {
                 logErrorQuietly("duplicateMessage", err);
                 return null;
+            } finally {
+                if (!committed) {
+                    for (String p : copiedFiles) {
+                        deleteLocalFileIfInsideRoot(resolvedCtx, p);
+                    }
+                }
             }
         }
     }
@@ -2702,93 +2907,139 @@ public final class ColgramFakeChatStore {
         DbHelper helper = requireHelper(ctx);
         if (helper == null) return null;
         Context resolvedCtx = resolveContext(ctx);
+        FakeThread src;
+        List<FakeMessage> srcMessages;
         synchronized (DB_LOCK) {
             try {
                 SQLiteDatabase db = helper.getWritableDatabase();
                 if (db == null) return null;
-                FakeThread src = getThreadLocked(db, sourceThreadId);
+                src = getThreadLocked(db, sourceThreadId);
                 if (src == null) return null;
-                List<FakeMessage> srcMessages = listMessages(ctx, sourceThreadId);
+                srcMessages = listMessages(ctx, sourceThreadId);
+            } catch (Throwable err) {
+                logErrorQuietly("duplicateThread.read", err);
+                return null;
+            }
+        }
 
+        // Stage media copies outside DB_LOCK into t_0 with strict media-root containment.
+        List<String> stagedFiles = new ArrayList<>();
+        String stagedAvatar = "";
+        if (resolvedCtx != null && !src.customAvatarPath.isEmpty()
+                && isPathInsideMediaRoot(resolvedCtx, src.customAvatarPath)) {
+            File srcAv = new File(src.customAvatarPath);
+            if (srcAv.isFile()) {
+                stagedAvatar = copyFileToThreadMedia(resolvedCtx, 0L, srcAv, "dup_avatar");
+                if (!stagedAvatar.isEmpty()) stagedFiles.add(stagedAvatar);
+            }
+        }
+        List<FakeMessage> prepared = new ArrayList<>(srcMessages.size());
+        for (int i = 0; i < srcMessages.size(); i++) {
+            FakeMessage sm = srcMessages.get(i);
+            if (sm == null) continue;
+            FakeMessage nm = sm.copy();
+            nm.mediaPath = "";
+            nm.thumbPath = "";
+            if (resolvedCtx != null && !sm.mediaPath.isEmpty() && isPathInsideMediaRoot(resolvedCtx, sm.mediaPath)) {
+                File mf = new File(sm.mediaPath);
+                if (mf.isFile()) {
+                    nm.mediaPath = copyFileToThreadMedia(resolvedCtx, 0L, mf, "dup_m");
+                    if (!nm.mediaPath.isEmpty()) stagedFiles.add(nm.mediaPath);
+                }
+            }
+            if (resolvedCtx != null && !sm.thumbPath.isEmpty()) {
+                if (sm.thumbPath.equals(sm.mediaPath)) {
+                    nm.thumbPath = nm.mediaPath;
+                } else if (isPathInsideMediaRoot(resolvedCtx, sm.thumbPath)) {
+                    File tf = new File(sm.thumbPath);
+                    if (tf.isFile()) {
+                        nm.thumbPath = copyFileToThreadMedia(resolvedCtx, 0L, tf, "dup_t");
+                        if (!nm.thumbPath.isEmpty()) stagedFiles.add(nm.thumbPath);
+                    }
+                }
+            }
+            prepared.add(nm);
+        }
+
+        List<String> finalFiles = new ArrayList<>();
+        boolean committed = false;
+        synchronized (DB_LOCK) {
+            try {
+                SQLiteDatabase db = helper.getWritableDatabase();
+                if (db == null) return null;
                 long now = System.currentTimeMillis();
-                ContentValues tcv = new ContentValues();
-                tcv.put("account", src.account);
-                // Keep real_user_id = 0 for custom duplicate if duplicating real user so duplicate doesn't clash
-                // with findThreadByRealUser; copy display attributes faithfully.
-                tcv.put("real_user_id", 0L);
-                tcv.put("real_dialog_id", 0L);
-                tcv.put("peer_type", normalizePeerType(src.peerType));
-                tcv.put("member_count", Math.max(0, src.memberCount));
-                String baseName = src.displayName();
-                tcv.put("custom_name", baseName + " (копия)");
-                tcv.put("custom_username", nonNull(src.customUsername));
-                tcv.put("custom_avatar_path", "");
-                tcv.put("verified", src.verified ? 1 : 0);
-                tcv.put("premium", src.premium ? 1 : 0);
-                tcv.put("emoji_status_doc_id", src.emojiStatusDocId);
-                tcv.put("status_mode", normalizeStatusMode(src.statusMode));
-                tcv.put("status_custom_text", nonNull(src.statusCustomText));
-                tcv.put("draft_text", nonNull(src.draftText));
-                tcv.put("custom_bio", nonNull(src.customBio));
-                tcv.put("custom_phone", nonNull(src.customPhone));
-                tcv.put("custom_birthday", nonNull(src.customBirthday));
-                tcv.put("custom_channel", nonNull(src.customChannel));
-                tcv.put("badge_type", normalizeBadgeType(src.badgeType));
-                tcv.put("pinned_msg_id", 0L);
-                tcv.put("muted", src.muted ? 1 : 0);
-                tcv.put("pinned_in_list", 0);
-                tcv.put("unread_count", src.unreadCount);
-                tcv.put("profile_customized", 1);
-                tcv.put("updated_at", now);
+                long newThreadId;
+                db.beginTransaction();
+                try {
+                    ContentValues tcv = new ContentValues();
+                    tcv.put("account", src.account);
+                    tcv.put("real_user_id", 0L);
+                    tcv.put("real_dialog_id", 0L);
+                    tcv.put("peer_type", normalizePeerType(src.peerType));
+                    tcv.put("member_count", Math.max(0, src.memberCount));
+                    tcv.put("custom_name", src.displayName() + " (копия)");
+                    tcv.put("custom_username", nonNull(src.customUsername));
+                    tcv.put("custom_avatar_path", "");
+                    tcv.put("verified", src.verified ? 1 : 0);
+                    tcv.put("premium", src.premium ? 1 : 0);
+                    tcv.put("emoji_status_doc_id", src.emojiStatusDocId);
+                    tcv.put("status_mode", normalizeStatusMode(src.statusMode));
+                    tcv.put("status_custom_text", nonNull(src.statusCustomText));
+                    tcv.put("draft_text", nonNull(src.draftText));
+                    tcv.put("custom_bio", nonNull(src.customBio));
+                    tcv.put("custom_phone", nonNull(src.customPhone));
+                    tcv.put("custom_birthday", nonNull(src.customBirthday));
+                    tcv.put("custom_channel", nonNull(src.customChannel));
+                    tcv.put("badge_type", normalizeBadgeType(src.badgeType));
+                    tcv.put("pinned_msg_id", 0L);
+                    tcv.put("muted", src.muted ? 1 : 0);
+                    tcv.put("pinned_in_list", 0);
+                    tcv.put("unread_count", src.unreadCount);
+                    tcv.put("profile_customized", 1);
+                    tcv.put("updated_at", now);
 
-                long newThreadId = db.insert("fake_threads", null, tcv);
-                if (newThreadId <= 0L) return null;
+                    newThreadId = db.insert("fake_threads", null, tcv);
+                    if (newThreadId <= 0L) return null;
 
-                // Clone custom avatar into isolated dir if present
-                if (resolvedCtx != null && !src.customAvatarPath.isEmpty()) {
-                    File srcAv = new File(src.customAvatarPath);
-                    if (srcAv.isFile()) {
-                        String clonedAv = copyFileToThreadMedia(resolvedCtx, newThreadId, srcAv, "avatar");
-                        if (!clonedAv.isEmpty()) {
+                    File targetDir = resolvedCtx != null ? getThreadMediaDir(resolvedCtx, newThreadId) : null;
+                    if (targetDir != null && !stagedAvatar.isEmpty()) {
+                        String movedAv = moveStagedMediaIntoThreadDir(stagedAvatar, targetDir);
+                        if (!movedAv.isEmpty()) {
+                            finalFiles.add(movedAv);
                             ContentValues avCv = new ContentValues();
-                            avCv.put("custom_avatar_path", clonedAv);
+                            avCv.put("custom_avatar_path", movedAv);
                             db.update("fake_threads", avCv, "id = ?", new String[]{String.valueOf(newThreadId)});
                         }
                     }
-                }
 
-                Map<Long, Long> idRemap = new HashMap<>();
-                List<FakeMessage> insertedList = new ArrayList<>(srcMessages.size());
-                db.beginTransaction();
-                try {
-                    for (int i = 0; i < srcMessages.size(); i++) {
-                        FakeMessage sm = srcMessages.get(i);
+                    Map<Long, Long> idRemap = new HashMap<>();
+                    List<FakeMessage> insertedList = new ArrayList<>(prepared.size());
+                    for (int i = 0; i < prepared.size(); i++) {
+                        FakeMessage sm = prepared.get(i);
+                        long origId = sm.id;
+                        long origReplyTo = sm.replyToMsgId;
                         FakeMessage nm = sm.copy();
                         nm.id = 0L;
                         nm.threadId = newThreadId;
-                        nm.replyToMsgId = 0L; // patched in second pass once new IDs exist
-                        if (resolvedCtx != null && !sm.mediaPath.isEmpty()) {
-                            File mf = new File(sm.mediaPath);
-                            if (mf.isFile()) {
-                                nm.mediaPath = copyFileToThreadMedia(resolvedCtx, newThreadId, mf, "m");
-                            }
-                        }
-                        if (resolvedCtx != null && !sm.thumbPath.isEmpty()) {
+                        nm.replyToMsgId = 0L;
+                        if (targetDir != null && !nm.mediaPath.isEmpty()) {
+                            String movedM = moveStagedMediaIntoThreadDir(nm.mediaPath, targetDir);
                             if (sm.thumbPath.equals(sm.mediaPath)) {
-                                nm.thumbPath = nm.mediaPath;
-                            } else {
-                                File tf = new File(sm.thumbPath);
-                                if (tf.isFile()) {
-                                    nm.thumbPath = copyFileToThreadMedia(resolvedCtx, newThreadId, tf, "t");
-                                }
+                                nm.thumbPath = movedM;
                             }
+                            nm.mediaPath = movedM;
+                            if (!movedM.isEmpty()) finalFiles.add(movedM);
+                        }
+                        if (targetDir != null && !nm.thumbPath.isEmpty() && !sm.thumbPath.equals(sm.mediaPath)) {
+                            nm.thumbPath = moveStagedMediaIntoThreadDir(nm.thumbPath, targetDir);
+                            if (!nm.thumbPath.isEmpty()) finalFiles.add(nm.thumbPath);
                         }
                         ContentValues mcv = messageToContentValues(nm, nm.dateSec, i + 1L);
                         long newId = db.insert("fake_messages", null, mcv);
                         if (newId > 0L) {
-                            idRemap.put(sm.id, newId);
+                            if (origId > 0L) idRemap.put(origId, newId);
                             nm.id = newId;
-                            nm.replyToMsgId = sm.replyToMsgId; // keep original to remap below
+                            nm.replyToMsgId = origReplyTo;
                             insertedList.add(nm);
                         }
                     }
@@ -2811,6 +3062,7 @@ public final class ColgramFakeChatStore {
                         }
                     }
                     db.setTransactionSuccessful();
+                    committed = true;
                 } finally {
                     db.endTransaction();
                 }
@@ -2822,8 +3074,28 @@ public final class ColgramFakeChatStore {
             } catch (Throwable err) {
                 logErrorQuietly("duplicateThread", err);
                 return null;
+            } finally {
+                if (!committed) {
+                    for (String p : stagedFiles) {
+                        deleteLocalFileIfInsideRoot(resolvedCtx, p);
+                    }
+                    for (String p : finalFiles) {
+                        deleteLocalFileIfInsideRoot(resolvedCtx, p);
+                    }
+                }
             }
         }
+    }
+
+    private static String moveStagedMediaIntoThreadDir(String stagedPath, File targetDir) {
+        if (stagedPath == null || stagedPath.isEmpty() || targetDir == null) return "";
+        File src = new File(stagedPath);
+        if (!src.isFile()) return "";
+        File dest = new File(targetDir, src.getName());
+        if (src.renameTo(dest)) {
+            return dest.getAbsolutePath();
+        }
+        return stagedPath;
     }
 
     // -------------------------------------------------------------------------
@@ -2898,6 +3170,19 @@ public final class ColgramFakeChatStore {
         } catch (Throwable ignored) {
             return "";
         }
+    }
+
+    private static void deleteLocalFileIfInsideRoot(Context ctx, String path) {
+        if (ctx == null || path == null || path.isEmpty() || !isPathInsideMediaRoot(ctx, path)) {
+            return;
+        }
+        try {
+            File f = new File(path);
+            if (f.isFile()) {
+                //noinspection ResultOfMethodCallIgnored
+                f.delete();
+            }
+        } catch (Throwable ignored) {}
     }
 
     public static void deleteDirRecursive(File dir) {
@@ -3124,23 +3409,22 @@ public final class ColgramFakeChatStore {
 
     private static String buildPersistedServiceMetaJson(FakeMessage msg) {
         if (msg == null) return "{}";
-        if (msg.documentId == 0L
-                && msg.accessHash == 0L
-                && (msg.fileReferenceB64 == null || msg.fileReferenceB64.isEmpty())
-                && msg.dcId == 0
-                && (msg.mimeType == null || msg.mimeType.isEmpty())
-                && (msg.stickerAlt == null || msg.stickerAlt.isEmpty())) {
-            return (msg.serviceMetaJson == null || msg.serviceMetaJson.isEmpty()) ? "{}" : msg.serviceMetaJson;
-        }
         Map<String, String> meta = new LinkedHashMap<>(msg.getServiceMeta());
         if (msg.documentId != 0L) meta.put(FakeMessage.META_DOC_ID, String.valueOf(msg.documentId));
+        else meta.remove(FakeMessage.META_DOC_ID);
         if (msg.accessHash != 0L) meta.put(FakeMessage.META_DOC_ACCESS_HASH, String.valueOf(msg.accessHash));
+        else meta.remove(FakeMessage.META_DOC_ACCESS_HASH);
         if (msg.fileReferenceB64 != null && !msg.fileReferenceB64.isEmpty()) {
             meta.put(FakeMessage.META_DOC_FILE_REF_B64, msg.fileReferenceB64);
+        } else {
+            meta.remove(FakeMessage.META_DOC_FILE_REF_B64);
         }
         if (msg.dcId != 0) meta.put(FakeMessage.META_DOC_DC_ID, String.valueOf(msg.dcId));
+        else meta.remove(FakeMessage.META_DOC_DC_ID);
         if (msg.mimeType != null && !msg.mimeType.isEmpty()) meta.put(FakeMessage.META_DOC_MIME_TYPE, msg.mimeType);
+        else meta.remove(FakeMessage.META_DOC_MIME_TYPE);
         if (msg.stickerAlt != null && !msg.stickerAlt.isEmpty()) meta.put(FakeMessage.META_STICKER_ALT, msg.stickerAlt);
+        else meta.remove(FakeMessage.META_STICKER_ALT);
         return serializeServiceMeta(meta);
     }
 
@@ -3368,6 +3652,128 @@ public final class ColgramFakeChatStore {
         return out;
     }
 
+    public static String serializePollData(PollData data) {
+        if (data == null) return "";
+        StringBuilder sb = new StringBuilder(192);
+        sb.append("{\"id\":").append(data.id);
+        sb.append(",\"q\":"); appendJsonString(sb, data.question == null ? "" : data.question);
+        sb.append(",\"cl\":").append(data.closed ? 1 : 0);
+        sb.append(",\"pv\":").append(data.publicVoters ? 1 : 0);
+        sb.append(",\"mc\":").append(data.multipleChoice ? 1 : 0);
+        sb.append(",\"qz\":").append(data.quiz ? 1 : 0);
+        sb.append(",\"tv\":").append(Math.max(0, data.totalVoters));
+        if (data.solution != null && !data.solution.isEmpty()) {
+            sb.append(",\"sol\":"); appendJsonString(sb, data.solution);
+        }
+        sb.append(",\"opts\":[");
+        List<PollOptionData> opts = data.options == null ? Collections.emptyList() : data.options;
+        for (int i = 0; i < opts.size(); i++) {
+            PollOptionData o = opts.get(i);
+            if (o == null) continue;
+            if (i > 0) sb.append(',');
+            sb.append("{\"t\":"); appendJsonString(sb, o.text == null ? "" : o.text);
+            sb.append(",\"b\":"); appendJsonString(sb, o.optionB64 == null ? "" : o.optionB64);
+            sb.append(",\"v\":").append(Math.max(0, o.voters));
+            if (o.chosen) sb.append(",\"ch\":1");
+            if (o.correct) sb.append(",\"ok\":1");
+            sb.append('}');
+        }
+        sb.append("]}");
+        return sb.toString();
+    }
+
+    @SuppressWarnings("unchecked")
+    public static PollData deserializePollData(String json) {
+        if (json == null || json.trim().isEmpty()) return null;
+        try {
+            Object parsed = JsonParser.parse(json);
+            if (!(parsed instanceof Map<?, ?>)) return null;
+            Map<String, Object> m = (Map<String, Object>) parsed;
+            PollData d = new PollData();
+            d.id = asLong(m.get("id"), 0L);
+            d.question = asString(m.get("q"));
+            d.closed = asBool(m.get("cl"), false);
+            d.publicVoters = asBool(m.get("pv"), false);
+            d.multipleChoice = asBool(m.get("mc"), false);
+            d.quiz = asBool(m.get("qz"), false);
+            d.totalVoters = Math.max(0, asInt(m.get("tv"), 0));
+            d.solution = asString(m.get("sol"));
+            Object optsObj = m.get("opts");
+            if (optsObj instanceof List<?>) {
+                for (Object item : (List<?>) optsObj) {
+                    if (!(item instanceof Map<?, ?>)) continue;
+                    Map<String, Object> om = (Map<String, Object>) item;
+                    PollOptionData o = new PollOptionData();
+                    o.text = asString(om.get("t"));
+                    o.optionB64 = asString(om.get("b"));
+                    o.voters = Math.max(0, asInt(om.get("v"), 0));
+                    o.chosen = asBool(om.get("ch"), false);
+                    o.correct = asBool(om.get("ok"), false);
+                    d.options.add(o);
+                }
+            }
+            return d;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    public static String serializeContactData(ContactData data) {
+        if (data == null) return "";
+        StringBuilder sb = new StringBuilder(128);
+        sb.append("{\"fn\":"); appendJsonString(sb, data.firstName == null ? "" : data.firstName);
+        sb.append(",\"ln\":"); appendJsonString(sb, data.lastName == null ? "" : data.lastName);
+        sb.append(",\"ph\":"); appendJsonString(sb, data.phoneNumber == null ? "" : data.phoneNumber);
+        if (data.vcard != null && !data.vcard.isEmpty()) {
+            sb.append(",\"vc\":"); appendJsonString(sb, data.vcard);
+        }
+        sb.append(",\"uid\":").append(data.userId).append('}');
+        return sb.toString();
+    }
+
+    @SuppressWarnings("unchecked")
+    public static ContactData deserializeContactData(String json) {
+        if (json == null || json.trim().isEmpty()) return null;
+        try {
+            Object parsed = JsonParser.parse(json);
+            if (!(parsed instanceof Map<?, ?>)) return null;
+            Map<String, Object> m = (Map<String, Object>) parsed;
+            ContactData d = new ContactData();
+            d.firstName = asString(m.get("fn"));
+            d.lastName = asString(m.get("ln"));
+            d.phoneNumber = asString(m.get("ph"));
+            d.vcard = asString(m.get("vc"));
+            d.userId = asLong(m.get("uid"), 0L);
+            return d;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    public static String serializeDiceData(DiceData data) {
+        if (data == null) return "";
+        StringBuilder sb = new StringBuilder(48);
+        sb.append("{\"e\":"); appendJsonString(sb, data.emoticon == null ? "" : data.emoticon);
+        sb.append(",\"v\":").append(Math.max(0, data.value)).append('}');
+        return sb.toString();
+    }
+
+    @SuppressWarnings("unchecked")
+    public static DiceData deserializeDiceData(String json) {
+        if (json == null || json.trim().isEmpty()) return null;
+        try {
+            Object parsed = JsonParser.parse(json);
+            if (!(parsed instanceof Map<?, ?>)) return null;
+            Map<String, Object> m = (Map<String, Object>) parsed;
+            DiceData d = new DiceData();
+            d.emoticon = asString(m.get("e"));
+            d.value = Math.max(0, asInt(m.get("v"), 0));
+            return d;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
     public static String serializeServiceMeta(Map<String, String> meta) {
         if (meta == null || meta.isEmpty()) return "{}";
         StringBuilder sb = new StringBuilder(meta.size() * 32);
@@ -3522,7 +3928,11 @@ public final class ColgramFakeChatStore {
             Map<String, Object> tm = (Map<String, Object>) threadObj;
 
             ThreadBackupBundle bundle = new ThreadBackupBundle();
-            bundle.schemaVersion = Math.max(1, asInt(root.get("schema"), 1));
+            int schema = asInt(root.get("schema"), 1);
+            if (schema < 1 || schema > BACKUP_SCHEMA_VERSION) {
+                return null;
+            }
+            bundle.schemaVersion = schema;
 
             FakeThread t = new FakeThread();
             t.realUserId = Math.max(0L, asLong(tm.get("realUserId"), 0L));
@@ -3658,49 +4068,85 @@ public final class ColgramFakeChatStore {
         if (bundle == null || bundle.thread == null) return null;
         DbHelper helper = requireHelper(ctx);
         if (helper == null) return null;
+        Context resolvedCtx = resolveContext(ctx);
+        long now = System.currentTimeMillis();
+        int nowSec = (int) (now / 1000L);
+        List<FakeMessage> normalized = new ArrayList<>(bundle.messages.size());
+        for (FakeMessage sm : bundle.messages) {
+            if (sm == null) continue;
+            FakeMessage nm = sm.copy();
+            if (nm.dateSec <= 0) {
+                nm.dateSec = nowSec;
+            }
+            if (!nm.mediaPath.isEmpty()) {
+                if (resolvedCtx == null || !isPathInsideMediaRoot(resolvedCtx, nm.mediaPath)
+                        || !new File(nm.mediaPath).isFile()) {
+                    nm.mediaPath = "";
+                }
+            }
+            if (!nm.thumbPath.isEmpty()) {
+                if (resolvedCtx == null || !isPathInsideMediaRoot(resolvedCtx, nm.thumbPath)
+                        || !new File(nm.thumbPath).isFile()) {
+                    nm.thumbPath = "";
+                }
+            }
+            normalized.add(nm);
+        }
+        normalizeChronologicalSortOrders(normalized);
+        normalized.sort((a, b) -> {
+            int cmp = Integer.compare(a.dateSec, b.dateSec);
+            if (cmp != 0) return cmp;
+            cmp = Long.compare(a.sortOrder, b.sortOrder);
+            if (cmp != 0) return cmp;
+            return Long.compare(a.id, b.id);
+        });
+
         synchronized (DB_LOCK) {
             try {
                 SQLiteDatabase db = helper.getWritableDatabase();
                 if (db == null) return null;
                 FakeThread src = bundle.thread;
-                long now = System.currentTimeMillis();
 
-                ContentValues tcv = new ContentValues();
-                tcv.put("account", account);
-                tcv.put("real_user_id", 0L);
-                tcv.put("real_dialog_id", 0L);
-                tcv.put("peer_type", normalizePeerType(src.peerType));
-                tcv.put("member_count", Math.max(0, src.memberCount)); // imported backup creates standalone thread so it never collides
-                tcv.put("custom_name", nonNull(src.customName).trim().isEmpty() ? "Импортированный чат" : src.customName.trim());
-                tcv.put("custom_username", normalizeUsername(src.customUsername));
-                tcv.put("custom_avatar_path", "");
-                tcv.put("verified", src.verified ? 1 : 0);
-                tcv.put("premium", src.premium ? 1 : 0);
-                tcv.put("emoji_status_doc_id", src.emojiStatusDocId);
-                tcv.put("status_mode", normalizeStatusMode(src.statusMode));
-                tcv.put("status_custom_text", nonNull(src.statusCustomText));
-                tcv.put("draft_text", "");
-                tcv.put("custom_bio", nonNull(src.customBio));
-                tcv.put("custom_phone", nonNull(src.customPhone));
-                tcv.put("custom_birthday", nonNull(src.customBirthday));
-                tcv.put("custom_channel", nonNull(src.customChannel));
-                tcv.put("badge_type", normalizeBadgeType(src.badgeType));
-                tcv.put("pinned_msg_id", 0L);
-                tcv.put("muted", src.muted ? 1 : 0);
-                tcv.put("pinned_in_list", src.pinnedInList ? 1 : 0);
-                tcv.put("unread_count", Math.max(0, src.unreadCount));
-                tcv.put("profile_customized", 1);
-                tcv.put("updated_at", now);
-
-                long newThreadId = db.insert("fake_threads", null, tcv);
-                if (newThreadId <= 0L) return null;
-
-                Map<Long, Long> idRemap = new HashMap<>();
-                List<FakeMessage> insertedList = new ArrayList<>(bundle.messages.size());
+                long newThreadId;
                 db.beginTransaction();
                 try {
-                    for (int i = 0; i < bundle.messages.size(); i++) {
-                        FakeMessage sm = bundle.messages.get(i);
+                    ContentValues tcv = new ContentValues();
+                    tcv.put("account", account);
+                    tcv.put("real_user_id", 0L);
+                    tcv.put("real_dialog_id", 0L);
+                    tcv.put("peer_type", normalizePeerType(src.peerType));
+                    tcv.put("member_count", Math.max(0, src.memberCount));
+                    tcv.put("custom_name", nonNull(src.customName).trim().isEmpty() ? "Импортированный чат" : src.customName.trim());
+                    tcv.put("custom_username", normalizeUsername(src.customUsername));
+                    tcv.put("custom_avatar_path", "");
+                    tcv.put("verified", src.verified ? 1 : 0);
+                    tcv.put("premium", src.premium ? 1 : 0);
+                    tcv.put("emoji_status_doc_id", src.emojiStatusDocId);
+                    tcv.put("status_mode", normalizeStatusMode(src.statusMode));
+                    tcv.put("status_custom_text", nonNull(src.statusCustomText));
+                    tcv.put("draft_text", "");
+                    tcv.put("custom_bio", nonNull(src.customBio));
+                    tcv.put("custom_phone", nonNull(src.customPhone));
+                    tcv.put("custom_birthday", nonNull(src.customBirthday));
+                    tcv.put("custom_channel", nonNull(src.customChannel));
+                    tcv.put("badge_type", normalizeBadgeType(src.badgeType));
+                    tcv.put("pinned_msg_id", 0L);
+                    tcv.put("muted", src.muted ? 1 : 0);
+                    tcv.put("pinned_in_list", src.pinnedInList ? 1 : 0);
+                    tcv.put("unread_count", Math.max(0, src.unreadCount));
+                    tcv.put("profile_customized", 1);
+                    tcv.put("updated_at", now);
+
+                    newThreadId = db.insert("fake_threads", null, tcv);
+                    if (newThreadId <= 0L) return null;
+
+                    Map<Long, Long> idRemap = new HashMap<>();
+                    Set<Long> duplicateSrcIds = new HashSet<>();
+                    List<FakeMessage> insertedList = new ArrayList<>(normalized.size());
+                    for (int i = 0; i < normalized.size(); i++) {
+                        FakeMessage sm = normalized.get(i);
+                        long origId = sm.id;
+                        long origReplyTo = sm.replyToMsgId;
                         FakeMessage nm = sm.copy();
                         nm.id = 0L;
                         nm.threadId = newThreadId;
@@ -3708,9 +4154,16 @@ public final class ColgramFakeChatStore {
                         ContentValues mcv = messageToContentValues(nm, nm.dateSec, i + 1L);
                         long newId = db.insert("fake_messages", null, mcv);
                         if (newId > 0L) {
-                            idRemap.put(sm.id, newId);
+                            if (origId > 0L) {
+                                if (duplicateSrcIds.contains(origId) || idRemap.containsKey(origId)) {
+                                    idRemap.remove(origId);
+                                    duplicateSrcIds.add(origId);
+                                } else {
+                                    idRemap.put(origId, newId);
+                                }
+                            }
                             nm.id = newId;
-                            nm.replyToMsgId = sm.replyToMsgId;
+                            nm.replyToMsgId = origReplyTo;
                             insertedList.add(nm);
                         }
                     }
@@ -3861,6 +4314,7 @@ public final class ColgramFakeChatStore {
             }
             while (pos < src.length()) {
                 skipWs();
+                if (pos >= src.length()) throw new IllegalArgumentException("unterminated object");
                 if (src.charAt(pos) != '"') throw new IllegalArgumentException("expected key string at " + pos);
                 String key = readString();
                 skipWs();
@@ -3957,10 +4411,17 @@ public final class ColgramFakeChatStore {
                 }
             }
             String token = src.substring(start, pos);
+            if (!token.matches("-?(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")) {
+                throw new IllegalArgumentException("invalid number token: " + token);
+            }
             if (isFloat) {
                 return Double.parseDouble(token);
             }
-            return Long.parseLong(token);
+            try {
+                return Long.parseLong(token);
+            } catch (NumberFormatException nfe) {
+                return Double.parseDouble(token);
+            }
         }
     }
 
@@ -4506,8 +4967,19 @@ public final class ColgramFakeChatStore {
         }
         boolean added;
         if (foundIdx >= 0) {
-            list.remove(foundIdx);
-            added = false;
+            FakeReaction existing = list.get(foundIdx);
+            if (existing.chosen) {
+                existing.chosen = false;
+                existing.count = existing.count - 1;
+                if (existing.count <= 0) {
+                    list.remove(foundIdx);
+                }
+                added = false;
+            } else {
+                existing.chosen = true;
+                existing.count = Math.max(1, existing.count + 1);
+                added = true;
+            }
         } else {
             FakeReaction nr = documentId != 0L
                     ? FakeReaction.customEmoji(documentId, 1, true)

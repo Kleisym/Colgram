@@ -182,22 +182,24 @@ public final class ColgramCg25SpeedBypassTest {
         ColgramTelegramWsBridge.setCellularNetwork(true);
         ColgramTelegramWsBridge.setForegroundOverrideForTest(Boolean.TRUE);
         ColgramTrafficSaver.setMode(null, ColgramTrafficSaver.MODE_SMART);
-        for (int dc : new int[]{1, 2, 3, 4, 5}) {
-            check(ColgramTelegramWsBridge.effectivePrewarmCapFor(dc, false) == 1,
-                    "Cellular control effectivePrewarmCapFor(" + dc + ",false) == 1 across all 5 DCs");
+        check(ColgramTelegramWsBridge.effectivePrewarmCapFor(2, false) == 1,
+                "Cellular MODE_SMART primary Main-DC2 effectivePrewarmCapFor(2,false) == 1");
+        for (int dc : new int[]{1, 3, 4, 5}) {
+            check(ColgramTelegramWsBridge.effectivePrewarmCapFor(dc, false) == 0,
+                    "Cellular MODE_SMART non-primary Main-DC" + dc + " effectivePrewarmCapFor == 0");
         }
         check(ColgramTelegramWsBridge.effectivePrewarmCapFor(2, true) == 1,
-                "Cellular MODE_SMART primary media effectivePrewarmCapFor(2,true) == 1");
-        check(ColgramTelegramWsBridge.effectivePrewarmCapFor(4, true) == 1,
-                "Cellular MODE_SMART primary media effectivePrewarmCapFor(4,true) == 1");
+                "Cellular MODE_SMART active media effectivePrewarmCapFor(2,true) == 1");
+        check(ColgramTelegramWsBridge.effectivePrewarmCapFor(4, true) == 0,
+                "Cellular MODE_SMART non-active media effectivePrewarmCapFor(4,true) == 0");
         ColgramTrafficSaver.setMode(null, ColgramTrafficSaver.MODE_OFF);
         check(ColgramTelegramWsBridge.effectivePrewarmCapFor(2, true) == 1,
                 "MODE_OFF cellular foreground media effectivePrewarmCapFor(2,true) == 1");
-        ColgramTrafficSaver.resetForTest();
         check(ColgramTelegramWsBridge.effectivePrewarmCapFor(4, false) == 1,
-                "Cellular DC4 control effectivePrewarmCapFor(4,false) == 1 across all 5 DCs");
+                "MODE_OFF cellular DC4 control effectivePrewarmCapFor(4,false) == 1");
         check(ColgramTelegramWsBridge.effectivePrewarmCapFor(4, true) == 1,
-                "Cellular DC4 media effectivePrewarmCapFor(4,true) == 1");
+                "MODE_OFF cellular DC4 media effectivePrewarmCapFor(4,true) == 1");
+        ColgramTrafficSaver.resetForTest();
         ColgramTelegramWsBridge.setForegroundOverrideForTest(null);
         ColgramTelegramWsBridge.setCellularNetwork(false);
 

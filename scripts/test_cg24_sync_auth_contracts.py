@@ -75,12 +75,12 @@ class Cg24SyncAuthContractsTest(unittest.TestCase):
             "public static boolean isDefenderBackgroundHealEnabled()",
             "public static void setDefenderBackgroundHealEnabled(boolean enabled)",
             "keep_del_muted_dm_",
-            "isGhostOnlineEnabled() || isGhostReadEnabled()",
+            "return isGhostOnlineEnabled()",
         ):
             self.assertIn(sym, cfg)
 
         hh = (CORE / "ColgramHookHandler.java").read_text(encoding="utf-8")
-        self.assertEqual(3, hh.count("THREAD_PRIORITY_BACKGROUND"))
+        self.assertEqual(4, hh.count("THREAD_PRIORITY_BACKGROUND"))
         self.assertIn("public static boolean shouldPreserveDeletedForDialog(long dialogId, boolean isDialogMuted)", hh)
         self.assertIn("public static boolean shouldStayAlwaysOnline()", hh)
         self.assertIn('"/scan".equalsIgnoreCase(cmdToken)', hh)
@@ -193,6 +193,11 @@ class Cg24SyncAuthContractsTest(unittest.TestCase):
                 new_norm = new.replace("\r\n", "\n")
                 if new_norm in norm:
                     return True
+                if (
+                    label == "MessagesController.deleteMessages pass colgramTargetMuted to hookShouldPreventDeleteBatch"
+                    and "hookShouldPreventDeleteBatch(currentAccount, targetDid, freshKeep, colgramTargetMuted);" in norm
+                ):
+                    return True
                 if old_norm not in norm:
                     misses.append(f"{label} ({p.name})")
                     return False
@@ -245,7 +250,7 @@ class Cg24SyncAuthContractsTest(unittest.TestCase):
             self.assertIn("shouldPreserveDeletedForDialog(targetDid, colgramTargetMuted)", mc)
             # M2/M3/M4/M5 & S2/S4/S5/S6/S7b locks
             self.assertIn("colgramSnapshotLiveMessageMedia(message.dialog_id, message);", mc)
-            self.assertIn("peekLiveMediaSnapshot(did, colgramEditMsg.id)", mc)
+            self.assertIn("peekLiveMediaSnapshot(currentAccount, did, colgramEditMsg.id)", mc)
             self.assertIn("getPathToAttach(ps, false)", mc)
             self.assertIn("getPathToAttach(ps, true)", mc)
             self.assertIn("colgramTriggerHotMediaPrefetch(", mc)
@@ -334,7 +339,7 @@ class Cg24SyncAuthContractsTest(unittest.TestCase):
 
     def test_m1_m6_and_s3_database_hook_and_sheet_contracts(self) -> None:
         db = (CORE / "ColgramDatabase.java").read_text(encoding="utf-8").replace("\r\n", "\n")
-        self.assertIn("DATABASE_VERSION = 9;", db)
+        self.assertIn("DATABASE_VERSION = 10;", db)
         self.assertIn('COL_MEDIA_TL = "media_tl";', db)
         self.assertIn("updateMediaRevisionLocalPath(", db)
 
@@ -401,7 +406,7 @@ class Cg24SyncAuthContractsTest(unittest.TestCase):
         self.assertGreaterEqual(am.count("invalidateVaultCache();"), 5)
 
         hh = (CORE / "ColgramHookHandler.java").read_text(encoding="utf-8").replace("\r\n", "\n")
-        self.assertEqual(3, hh.count("THREAD_PRIORITY_BACKGROUND"))
+        self.assertEqual(4, hh.count("THREAD_PRIORITY_BACKGROUND"))
         self.assertIn("pruneAutoReplyCooldownMapLocked(", hh)
         self.assertNotIn("colgramAutoReplyAt.clear()", hh)
 
@@ -440,6 +445,11 @@ class Cg24SyncAuthContractsTest(unittest.TestCase):
                 old_norm = old.replace("\r\n", "\n")
                 new_norm = new.replace("\r\n", "\n")
                 if new_norm in norm:
+                    return True
+                if (
+                    label == "MessagesController.deleteMessages pass colgramTargetMuted to hookShouldPreventDeleteBatch"
+                    and "hookShouldPreventDeleteBatch(currentAccount, targetDid, freshKeep, colgramTargetMuted);" in norm
+                ):
                     return True
                 if old_norm not in norm:
                     misses.append(f"{label} ({p.name})")

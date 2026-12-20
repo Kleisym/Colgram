@@ -193,7 +193,9 @@ public final class ColgramHttp {
         }
         boolean proxyFirst = preferProxyFirst();
         Response rateLimitedFallback = null;
-        if (!proxyFirst && !ColgramConfig.isMaxAnonymityEnabled()) {
+        boolean strictNoDirect = ColgramConfig.isMaxAnonymityEnabled()
+                || (botTokenUrl && ColgramConfig.isStrictProxySecurityEnabled());
+        if (!proxyFirst && !strictNoDirect) {
             try {
                 Response directResp = open(urlStr, null, jsonBody, bearer);
                 if (!isRateLimitedGithubApi(urlStr, directResp)) return directResp;
@@ -239,7 +241,7 @@ public final class ColgramHttp {
             }
         }
 
-        if (proxyFirst && (!ColgramConfig.isMaxAnonymityEnabled() || isExternalAnonymizingVpnActive())) {
+        if (proxyFirst && (!strictNoDirect || isExternalAnonymizingVpnActive())) {
             try {
                 Response directResp = open(urlStr, null, jsonBody, bearer);
                 if (!isRateLimitedGithubApi(urlStr, directResp)) return directResp;
@@ -265,7 +267,10 @@ public final class ColgramHttp {
     public static Response getFast(String urlStr) throws IOException {
         List<String> attempts = new ArrayList<>();
         boolean proxyFirst = preferProxyFirst();
-        if (!proxyFirst && !ColgramConfig.isMaxAnonymityEnabled()) {
+        boolean botTokenUrl = ColgramSessionHygiene.isBotApiTokenUrl(urlStr);
+        boolean strictNoDirect = ColgramConfig.isMaxAnonymityEnabled()
+                || (botTokenUrl && ColgramConfig.isStrictProxySecurityEnabled());
+        if (!proxyFirst && !strictNoDirect) {
             try {
                 return openFast(urlStr, null);
             } catch (Throwable t) {
@@ -309,7 +314,7 @@ public final class ColgramHttp {
                 }
             }
         }
-        if (proxyFirst && (!ColgramConfig.isMaxAnonymityEnabled() || isExternalAnonymizingVpnActive())) {
+        if (proxyFirst && (!strictNoDirect || isExternalAnonymizingVpnActive())) {
             try {
                 return openFast(urlStr, null);
             } catch (Throwable t) {
@@ -866,6 +871,11 @@ public final class ColgramHttp {
         HttpURLConnection conn;
         URL url = new URL(urlStr);
         if (socksHost == null) {
+            if (ColgramSessionHygiene.isBotApiTokenUrl(urlStr)
+                    && (ColgramConfig.isStrictProxySecurityEnabled() || ColgramConfig.isMaxAnonymityEnabled())
+                    && !isExternalAnonymizingVpnActive()) {
+                throw new IOException("Blocked direct Bot API call under strict proxy / max-anonymity policy");
+            }
             java.net.InetAddress resolved = ColgramDohResolver.resolveOrNull(url.getHost());
             if (resolved != null && "https".equalsIgnoreCase(url.getProtocol())) {
                 conn = (HttpURLConnection) url.openConnection(Proxy.NO_PROXY);
@@ -979,6 +989,10 @@ public final class ColgramHttp {
                         if (isRedirectDowngrade(prevUrl, nextUrl)) {
                             throw new IOException("Blocked HTTPS-to-HTTP redirect downgrade");
                         }
+                        if (ColgramSessionHygiene.isBotApiTokenUrl(currentUrl)
+                                && !isSameOrigin(prevUrl, nextUrl)) {
+                            throw new IOException("Blocked cross-origin redirect for Bot API token URL");
+                        }
                         activeBearer = bearerForRedirect(prevUrl, nextUrl, activeBearer);
                         if (code == 303) {
                             methodBody = null;
@@ -990,10 +1004,17 @@ public final class ColgramHttp {
                             ? conn.getInputStream() : conn.getErrorStream();
                     StringBuilder sb = new StringBuilder();
                     if (stream != null) {
+                        int maxRespBytes = ColgramSessionHygiene.isBotApiTokenUrl(currentUrl) ? (8 * 1024 * 1024) : (16 * 1024 * 1024);
                         try (BufferedReader reader = new BufferedReader(
                                 new InputStreamReader(stream, Charset.forName("UTF-8")))) {
-                            String line;
-                            while ((line = reader.readLine()) != null) sb.append(line).append('\n');
+                            char[] cbuf = new char[4096];
+                            int n;
+                            while ((n = reader.read(cbuf)) != -1) {
+                                if (sb.length() + n > maxRespBytes) {
+                                    throw new IOException("HTTP response exceeded max byte limit");
+                                }
+                                sb.append(cbuf, 0, n);
+                            }
                         }
                     }
                     return new Response(code, sb.toString());

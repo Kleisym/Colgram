@@ -118,10 +118,10 @@ class Cg46PipelineNewsContractsTest(unittest.TestCase):
         self.assertGreaterEqual(cm.count("colgramEnsureMainDcHealthCallback();"), 2)
 
         paused_fn = _extract_method(cm, "public void setAppPaused(")
-        self.assertIn("// colgram-cg46-screenon-alwaysbg-keepalive", paused_fn)
-        self.assertIn("ApplicationLoader.isScreenOn", paused_fn)
-        self.assertIn("ColgramConfig.isAlwaysBackgroundEnabled()", paused_fn)
-        self.assertIn("ColgramPowerGuard.shouldThrottle(", paused_fn)
+        self.assertIn("// colgram-cg47-pause-generic-in-bg", paused_fn)
+        self.assertIn("colgramBroadcastActive", paused_fn)
+        self.assertIn("colgramHasBots", paused_fn)
+        self.assertIn("native_pauseNetwork(currentAccount);", paused_fn)
 
     def test_02_updates_queue_250ms_no_channel_drop_and_short_poll_cap(self):
         mc = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/messenger/MessagesController.java")
@@ -245,10 +245,9 @@ class Cg46PipelineNewsContractsTest(unittest.TestCase):
         self.assertIn("// colgram-cg46-peer-dialogs-failfast-flags", load_internal)
         self.assertIn("// colgram-cg46-gethistory-no-zero-accesshash", load_internal)
         self.assertIn("// colgram-cg46-gethistory-failfast-flags", load_internal)
-        self.assertEqual(
-            load_internal.count("ConnectionsManager.RequestFlagFailOnServerErrors | ConnectionsManager.RequestFlagDoNotWaitFloodWait"),
-            2,
-        )
+        self.assertIn("// colgram-cg47-seal-no-dnw-floodwait", load_internal)
+        self.assertIn("ConnectionsManager.RequestFlagFailOnServerErrors", load_internal)
+        self.assertNotIn("RequestFlagDoNotWaitFloodWait", load_internal)
 
         check_open = _extract_method(mc, "public boolean checkCanOpenChat(Bundle bundle, BaseFragment fragment, MessageObject originalMessage, Browser.Progress")
         self.assertIn("// colgram-cg46-check-can-open-chat-error-dismiss", check_open)
@@ -328,7 +327,7 @@ class Cg46PipelineNewsContractsTest(unittest.TestCase):
 
         fpq = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/messenger/FileLoaderPriorityQueue.java")
         fpq_blk = _extract_block(fpq, "boolean colgramWifiQueue = ApplicationLoader.isConnectedToWiFi()", 400)
-        self.assertIn("? (type == TYPE_LARGE ? 3 : 6)", fpq_blk)
+        self.assertIn("? (type == TYPE_LARGE ? 4 : 8)", fpq_blk)
         self.assertIn(": (type == TYPE_LARGE ? 2 : 4));", fpq_blk)
 
         il = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/messenger/ImageLoader.java")

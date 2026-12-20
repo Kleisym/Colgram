@@ -110,6 +110,13 @@ public class ColgramPluginManager {
         return false;
     }
 
+    private static final int PLUGIN_TASK_QUEUE_CAPACITY = 256;
+    private static final AtomicInteger droppedPluginTasks = new AtomicInteger(0);
+
+    public static int getDroppedPluginTaskCount() {
+        return droppedPluginTasks.get();
+    }
+
     private static ExecutorService createBoundedPluginExecutor() {
         AtomicInteger seq = new AtomicInteger(1);
         ThreadPoolExecutor pool = new ThreadPoolExecutor(
@@ -117,7 +124,7 @@ public class ColgramPluginManager {
                 3,
                 30L,
                 TimeUnit.SECONDS,
-                new LinkedBlockingQueue<>(32),
+                new LinkedBlockingQueue<>(PLUGIN_TASK_QUEUE_CAPACITY),
                 r -> {
                     Thread t = new Thread(() -> {
                         try {
@@ -128,9 +135,24 @@ public class ColgramPluginManager {
                     t.setDaemon(true);
                     return t;
                 },
-                new ThreadPoolExecutor.DiscardOldestPolicy());
+                new ThreadPoolExecutor.AbortPolicy());
         pool.allowCoreThreadTimeOut(true);
         return pool;
+    }
+
+    private static void runPluginTask(Runnable task) {
+        try {
+            PLUGIN_TASK_EXECUTOR.execute(task);
+        } catch (java.util.concurrent.RejectedExecutionException rex) {
+            int dropped = droppedPluginTasks.incrementAndGet();
+            Log.w(TAG, "PLUGIN_TASK_EXECUTOR queue full (cap=" + PLUGIN_TASK_QUEUE_CAPACITY
+                    + "), dropped task #" + dropped + ": " + rex.getMessage());
+            if (dropped == 1 || dropped % 10 == 0) {
+                try {
+                    ColgramCrashGuard.recordNonFatal("plugin_task_dropped", rex);
+                } catch (Throwable ignored) {}
+            }
+        }
     }
 
     private static android.os.Handler getMainHandlerSafe() {
@@ -162,6 +184,7 @@ public class ColgramPluginManager {
         }
         appContext = nextCtx;
         internalPluginsDir = nextInternalDir;
+        System.setProperty("COLGRAM_PLUGINS_DIR", nextInternalDir.getAbsolutePath());
         // Defer filesystem setup, shim writes, and plugin directory scanning off the cold-start UI thread.
         Thread t = new Thread(() -> {
             try {
@@ -497,7 +520,7 @@ public class ColgramPluginManager {
             handleSpamCommand(safeAcc, dialogId, args);
             return true;
         } else if ("export".equals(cmd)) {
-            handleExportCommand(dialogId);
+            handleExportCommand(safeAcc, dialogId);
             return true;
         } else if ("info".equals(cmd)) {
             handleInfoCommand(safeAcc, dialogId);
@@ -505,7 +528,7 @@ public class ColgramPluginManager {
         } else if ("calc".equals(cmd) || "py".equals(cmd) || "eval".equals(cmd)) {
             final long targetDialog = dialogId;
             final String codeArg = args;
-            PLUGIN_TASK_EXECUTOR.execute(() -> {
+            runPluginTask(() -> {
                 try {
                     String res = ColgramPythonEngine.executePluginCode(codeArg);
                     if (res == null) {
@@ -531,7 +554,7 @@ public class ColgramPluginManager {
         }
 
         if (ColgramPythonEngine.isPythonReady() && ColgramPythonEngine.isShimCommandRegistered(cmd)) {
-            PLUGIN_TASK_EXECUTOR.execute(() -> dispatchExteraShimCommand(safeAcc, dialogId, cmd, args));
+            runPluginTask(() -> dispatchExteraShimCommand(safeAcc, dialogId, cmd, args));
             return true;
         }
 
@@ -634,7 +657,7 @@ public class ColgramPluginManager {
     }
 
     private static void handleSpamCommand(int account, long dialogId, String args) {
-        PLUGIN_TASK_EXECUTOR.execute(() -> {
+        runPluginTask(() -> {
             try {
                 String[] parts = args.split("\\s+", 2);
                 int count = Integer.parseInt(parts[0]);
@@ -653,10 +676,10 @@ public class ColgramPluginManager {
     /**
      * Built-in chat export (the former chat_exporter.py plugin, now native).
      */
-    private static void handleExportCommand(long dialogId) {
+    private static void handleExportCommand(int account, long dialogId) {
         toast("Собираю экспорт диалога…");
-        PLUGIN_TASK_EXECUTOR.execute(() -> {
-            final java.io.File file = ColgramChatExport.exportDialog(dialogId);
+        runPluginTask(() -> {
+            final java.io.File file = ColgramChatExport.exportDialog(account, dialogId);
             if (file != null) {
                 toast("Экспорт готов: " + file.getAbsolutePath());
             } else {
@@ -819,9 +842,37 @@ public class ColgramPluginManager {
      *
      * Looks in assets/plugins/ for the given name.
      */
+    private static boolean isSafePluginFileName(String fileName) {
+        if (fileName == null || fileName.isEmpty()) return false;
+        if (fileName.contains("/") || fileName.contains("\\") || fileName.contains("..")
+                || fileName.indexOf('\0') >= 0) {
+            return false;
+        }
+        for (int i = 0; i < fileName.length(); i++) {
+            if (fileName.charAt(i) < 0x20) return false;
+        }
+        return true;
+    }
+
+    private static File resolveChildInDir(File dir, String name) {
+        if (dir == null || !isSafePluginFileName(name)) return null;
+        try {
+            File canonicalDir = dir.getCanonicalFile();
+            File candidate = new File(canonicalDir, name).getCanonicalFile();
+            if (!canonicalDir.equals(candidate.getParentFile())) {
+                return null;
+            }
+            return candidate;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
     public static boolean installBundledPlugin(String fileName) {
         if (internalPluginsDir == null || fileName == null || fileName.trim().isEmpty()) return false;
-        String storedName = canonicalName(fileName);
+        String trimmed = fileName.trim();
+        if (!isSafePluginFileName(trimmed)) return false;
+        String storedName = canonicalName(trimmed);
         if (storedName == null) return false;
         // 1. Offline starter scripts embedded directly in ColgramPluginManager (never collide with built-in features).
         String offlineCode = BUILTIN_OFFLINE_PLUGINS.get(storedName);
@@ -832,7 +883,7 @@ public class ColgramPluginManager {
         if (appContext == null) return false;
         try {
             String code;
-            try (InputStream in = appContext.getAssets().open("plugins/" + fileName);
+            try (InputStream in = appContext.getAssets().open("plugins/" + trimmed);
                  java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream()) {
                 byte[] buf = new byte[4096];
                 int n;
@@ -840,45 +891,34 @@ public class ColgramPluginManager {
                 code = new String(bos.toByteArray(), "UTF-8");
             }
             if (code.trim().isEmpty()) return false;
-            return installPluginInternal(true, fileName, code);
+            return installPluginInternal(true, storedName, code);
         } catch (Throwable t) {
-            Log.w(TAG, "installBundledPlugin(" + fileName + ") failed: " + t.getMessage());
+            Log.w(TAG, "installBundledPlugin(" + trimmed + ") failed: " + t.getMessage());
             return false;
         }
     }
 
     public static boolean deletePlugin(String fileName) {
         try {
-            if (isBundledFeature(fileName) || "extera_compat.py".equals(fileName)) return false;
-            String mod = moduleNameFor(fileName);
+            if (!isSafePluginFileName(fileName)) return false;
+            String canonical = canonicalName(fileName);
+            if (canonical == null || isBundledFeature(canonical) || "extera_compat.py".equals(canonical)
+                    || isBundledFeature(fileName) || "extera_compat.py".equalsIgnoreCase(fileName)) {
+                return false;
+            }
+            String mod = moduleNameFor(canonical);
             if (mod != null) {
                 ColgramPythonEngine.unloadExteraPluginAsync(mod);
             }
             boolean deleted = false;
             // Delete BOTH extensions of the base name, not just the one the caller named.
-            //
-            // A plugin imported as .plugin is stored twice: the .plugin the user picked and the .py
-            // twin the interpreter imports, because the extension is rewritten on install. The
-            // listing carries the .py name - it is the one that was scanned - so deleting the name the
-            // caller happened to use removed a file and left the plugin alive:
-            //
-            //   a plugin that was just deleted is still listed: colgram_import_probe.py
-            //
-            // which is a switch on the plugins screen that turns something back on. The twins are
-            // created together and have to die together.
             for (String name : twinNames(fileName)) {
-                if (internalPluginsDir != null) {
-                    File f = new File(internalPluginsDir, name);
-                    if (f.exists()) deleted |= f.delete();
-                }
-                if (externalPluginsDir != null) {
-                    File f2 = new File(externalPluginsDir, name);
-                    if (f2.exists()) deleted |= f2.delete();
-                }
-                if (legacyPublicPluginsDir != null) {
-                    File f3 = new File(legacyPublicPluginsDir, name);
-                    if (f3.exists()) deleted |= f3.delete();
-                }
+                File f = resolveChildInDir(internalPluginsDir, name);
+                if (f != null && f.exists()) deleted |= f.delete();
+                File f2 = resolveChildInDir(externalPluginsDir, name);
+                if (f2 != null && f2.exists()) deleted |= f2.delete();
+                File f3 = resolveChildInDir(legacyPublicPluginsDir, name);
+                if (f3 != null && f3.exists()) deleted |= f3.delete();
             }
             reloadPlugins();
             return deleted;
@@ -896,6 +936,7 @@ public class ColgramPluginManager {
      * being a second source of truth, so there are exactly two files and no chain.
      */
     private static String[] twinNames(String fileName) {
+        if (!isSafePluginFileName(fileName)) return new String[0];
         String lower = fileName.toLowerCase();
         String base;
         if (lower.endsWith(".plugin")) {
@@ -1032,20 +1073,14 @@ public class ColgramPluginManager {
      * made "edit", "is it installed" and "delete" disagree with "import".
      */
     private static File findPluginFile(String fileName) {
-        if (fileName == null || fileName.trim().isEmpty()) return null;
+        if (fileName == null || fileName.trim().isEmpty() || !isSafePluginFileName(fileName)) return null;
         for (String name : twinNames(fileName)) {
-            if (internalPluginsDir != null) {
-                File f = new File(internalPluginsDir, name);
-                if (f.exists()) return f;
-            }
-            if (externalPluginsDir != null) {
-                File f = new File(externalPluginsDir, name);
-                if (f.exists()) return f;
-            }
-            if (legacyPublicPluginsDir != null) {
-                File f = new File(legacyPublicPluginsDir, name);
-                if (f.exists()) return f;
-            }
+            File f = resolveChildInDir(internalPluginsDir, name);
+            if (f != null && f.exists()) return f;
+            File f2 = resolveChildInDir(externalPluginsDir, name);
+            if (f2 != null && f2.exists()) return f2;
+            File f3 = resolveChildInDir(legacyPublicPluginsDir, name);
+            if (f3 != null && f3.exists()) return f3;
         }
         return null;
     }
@@ -1415,9 +1450,14 @@ public class ColgramPluginManager {
      */
     public static boolean installPluginFromUrl(String url) {
         if (url == null || url.trim().isEmpty()) return false;
-        String code = httpGet(url);
+        String trimmed = url.trim();
+        if (!trimmed.toLowerCase(java.util.Locale.US).startsWith("https://")) {
+            Log.w(TAG, "Blocked non-HTTPS plugin install URL");
+            return false;
+        }
+        String code = httpGet(trimmed);
         if (code == null || code.trim().isEmpty()) return false;
-        String fileName = fileNameFromUrl(url);
+        String fileName = fileNameFromUrl(trimmed);
         if (fileName == null) return false;
         return installPlugin(fileName, code);
     }

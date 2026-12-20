@@ -23,7 +23,7 @@ public final class ColgramFileSafetyPolicy {
             ".ps1", ".psm1", ".sh", ".bash", ".csh", ".ksh", ".zsh",
             ".jar", ".dex", ".so", ".dll", ".elf", ".lnk", ".hta", ".reg",
             ".iso", ".img", ".cab", ".dmg", ".pkg", ".deb", ".rpm", ".appimage",
-            ".wsf", ".wsh", ".vb", ".py", ".pyw"
+            ".wsf", ".wsh", ".vb", ".py", ".pyw", ".plugin"
     )));
 
     private static final Set<String> ARCHIVE_EXTENSIONS = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
@@ -193,6 +193,24 @@ public final class ColgramFileSafetyPolicy {
         return cap;
     }
 
+    /**
+     * Effective auto-download size cap honoring Anti-Delete exemption:
+     * when {@code antiDeleteExempt} is true, {@code maxAntiDeleteMediaMb == 0} means unlimited
+     * ({@link Long#MAX_VALUE}), bypassing {@code HARD_CEILING_*} and {@code storageCapBytes / 4}.
+     */
+    public static long effectiveAutoDownloadCapBytes(boolean isWifi, int maxMobileMb, int maxWifiMb,
+                                                     long storageCapBytes, boolean antiDeleteExempt,
+                                                     int maxAntiDeleteMediaMb) {
+        if (antiDeleteExempt) {
+            if (maxAntiDeleteMediaMb <= 0) {
+                return Long.MAX_VALUE;
+            }
+            int safeMb = Math.min(ColgramConfig.MAX_ANTI_DELETE_MAX_MEDIA_MB, maxAntiDeleteMediaMb);
+            return (long) safeMb * 1024L * 1024L;
+        }
+        return effectiveAutoDownloadCapBytes(isWifi, maxMobileMb, maxWifiMb, storageCapBytes);
+    }
+
     public static SafetyAssessment assess(String fileName,
                                           String mimeType,
                                           long totalSizeBytes,
@@ -201,6 +219,33 @@ public final class ColgramFileSafetyPolicy {
                                           int maxWifiMb,
                                           long storageCapBytes,
                                           boolean shieldEnabled) {
+        return assess(fileName, mimeType, totalSizeBytes, isWifi, maxMobileMb, maxWifiMb,
+                storageCapBytes, shieldEnabled, false, 0);
+    }
+
+    public static SafetyAssessment assess(String fileName,
+                                          String mimeType,
+                                          long totalSizeBytes,
+                                          boolean isWifi,
+                                          int maxMobileMb,
+                                          int maxWifiMb,
+                                          long storageCapBytes,
+                                          boolean shieldEnabled,
+                                          boolean antiDeleteExempt) {
+        return assess(fileName, mimeType, totalSizeBytes, isWifi, maxMobileMb, maxWifiMb,
+                storageCapBytes, shieldEnabled, antiDeleteExempt, ColgramConfig.getAntiDeleteMaxMediaMb());
+    }
+
+    public static SafetyAssessment assess(String fileName,
+                                          String mimeType,
+                                          long totalSizeBytes,
+                                          boolean isWifi,
+                                          int maxMobileMb,
+                                          int maxWifiMb,
+                                          long storageCapBytes,
+                                          boolean shieldEnabled,
+                                          boolean antiDeleteExempt,
+                                          int maxAntiDeleteMediaMb) {
         boolean bidiSpoof = hasBidiSpoofChars(fileName);
         String ext = extractFinalExtension(fileName);
         boolean doubleExt = isDoubleExtensionSpoof(fileName);
@@ -209,14 +254,21 @@ public final class ColgramFileSafetyPolicy {
         boolean isArchive = isArchiveExtension(ext);
         boolean dangerousType = dangerousExt || dangerousMime || bidiSpoof || doubleExt;
 
-        long autoCap = effectiveAutoDownloadCapBytes(isWifi, maxMobileMb, maxWifiMb, storageCapBytes);
-        boolean exceedsAutoCap = totalSizeBytes > 0L && totalSizeBytes > autoCap;
-        boolean exceedsQuarterCap = storageCapBytes > 0L && totalSizeBytes > Math.max(1024L * 1024L, storageCapBytes / 4L);
+        long autoCap = effectiveAutoDownloadCapBytes(
+                isWifi, maxMobileMb, maxWifiMb, storageCapBytes, antiDeleteExempt, maxAntiDeleteMediaMb);
+        boolean exceedsAutoCap = autoCap != Long.MAX_VALUE && totalSizeBytes > 0L && totalSizeBytes > autoCap;
+        boolean exceedsQuarterCap = !antiDeleteExempt
+                && storageCapBytes > 0L
+                && totalSizeBytes > Math.max(1024L * 1024L, storageCapBytes / 4L);
         boolean hugeManual = totalSizeBytes >= MANUAL_HUGE_FILE_BYTES
                 || (storageCapBytes > 0L && totalSizeBytes > Math.max(100L * 1024L * 1024L, storageCapBytes / 2L));
 
         boolean blockAuto;
-        if (shieldEnabled) {
+        if (antiDeleteExempt) {
+            // Anti-Delete exempt media honors maxAntiDeleteMediaMb (0 = unlimited, bypassing HARD_CEILING_*
+            // and storageCapBytes / 4) while STILL blocking executable, double-extension, and Bidi malware.
+            blockAuto = dangerousType || exceedsAutoCap;
+        } else if (shieldEnabled) {
             blockAuto = dangerousType || exceedsAutoCap || exceedsQuarterCap || (isArchive && exceedsAutoCap);
         } else {
             // Even when malware shield is off, respect storage cap 25% boundary if a finite cap is set.
@@ -236,6 +288,26 @@ public final class ColgramFileSafetyPolicy {
                                                   long totalSizeBytes,
                                                   boolean isWifi,
                                                   long storageCapBytes) {
+        return shouldBlockAutoDownload(fileName, mimeType, totalSizeBytes, isWifi, storageCapBytes, false);
+    }
+
+    public static boolean shouldBlockAutoDownload(String fileName,
+                                                  String mimeType,
+                                                  long totalSizeBytes,
+                                                  boolean isWifi,
+                                                  long storageCapBytes,
+                                                  boolean antiDeleteExempt) {
+        return shouldBlockAutoDownload(fileName, mimeType, totalSizeBytes, isWifi, storageCapBytes,
+                antiDeleteExempt, ColgramConfig.getAntiDeleteMaxMediaMb());
+    }
+
+    public static boolean shouldBlockAutoDownload(String fileName,
+                                                  String mimeType,
+                                                  long totalSizeBytes,
+                                                  boolean isWifi,
+                                                  long storageCapBytes,
+                                                  boolean antiDeleteExempt,
+                                                  int maxAntiDeleteMediaMb) {
         SafetyAssessment res = assess(
                 fileName,
                 mimeType,
@@ -244,7 +316,9 @@ public final class ColgramFileSafetyPolicy {
                 ColgramShieldConfig.getAutoDownloadMaxMobileMb(),
                 ColgramShieldConfig.getAutoDownloadMaxWifiMb(),
                 storageCapBytes,
-                ColgramShieldConfig.isMalwareDownloadShieldEnabled()
+                ColgramShieldConfig.isMalwareDownloadShieldEnabled(),
+                antiDeleteExempt,
+                maxAntiDeleteMediaMb
         );
         return res.autoDownloadBlocked;
     }

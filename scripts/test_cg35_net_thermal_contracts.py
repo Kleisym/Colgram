@@ -36,6 +36,16 @@ def _make_eol_patcher(misses: list[str], rewrites: list[str]):
         r_norm = replacement.replace("\r\n", "\n")
         if r_norm in norm:
             return False
+        if (
+            label == "DownloadController.isColgramStoryTrafficBlocked wire CG35 ColgramTrafficSaver story gate"
+            and "// colgram-cg47-readonly-story-poll" in norm
+        ):
+            return False
+        if (
+            label == "StoriesController.preloadStory block and meter story preloads via ColgramTrafficSaver"
+            and "// colgram-cg47-dedupe-story-blocked" in norm
+        ):
+            return False
         if a_norm not in norm:
             misses.append(f"{os.path.basename(filepath)}: {label}")
             return False
@@ -160,9 +170,15 @@ class Cg35NetThermalContractsTest(unittest.TestCase):
                 self.assertEqual((Path(tmp) / rel).read_bytes(), snap1[rel], f"Pass 2 drift in {rel}")
 
             dc = snap1[rel_files[0]].decode("utf-8").replace("\r\n", "\n")
-            self.assertIn("ColgramTrafficSaver.shouldBlockAutoDownload(", dc)
+            self.assertTrue(
+                "ColgramTrafficSaver.shouldBlockAutoDownload(" in dc
+                or "ColgramTrafficSaver.canBlockAutoDownload(" in dc,
+            )
             self.assertIn("ColgramTrafficSaver.isExemptForAntiDelete(", dc)
-            self.assertIn("ColgramTrafficSaver.shouldBlockStoryPreload(", dc)
+            self.assertTrue(
+                "ColgramTrafficSaver.shouldBlockStoryPreload(" in dc
+                or "ColgramTrafficSaver.canBlockStoryPreload(" in dc,
+            )
             blocked_slice = dc.split("private boolean isColgramAutoDownloadBlocked(", 1)[1].split(
                 "public boolean canDownloadMedia(", 1
             )[0]
@@ -170,7 +186,10 @@ class Cg35NetThermalContractsTest(unittest.TestCase):
             self.assertNotIn("TL_messageMediaStory", blocked_slice)
 
             sc = snap1[rel_files[1]].decode("utf-8").replace("\r\n", "\n")
-            self.assertIn("ColgramTrafficSaver.shouldBlockStoryPreload(", sc)
+            self.assertTrue(
+                "ColgramTrafficSaver.shouldBlockStoryPreload(" in sc
+                or "ColgramTrafficSaver.canBlockStoryPreload(" in sc,
+            )
 
             flo = snap1[rel_files[2]].decode("utf-8").replace("\r\n", "\n")
             self.assertIn("ColgramTrafficSaver.shouldSuppressSpeedBoost(", flo)

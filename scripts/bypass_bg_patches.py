@@ -3051,6 +3051,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                 maxDownloadRequestsAnimation = colgramFastCellStream ? 6 : 3;
             }""",
         "FileLoadOperation.java HOL-safe tiered depth (small/avatar/thumb 2x32KB, active >1MB streams 6, other 3/4)",
+        superseded_marker="// colgram-cg47-smart-cell-chunk-gate",
     )
     eol_patch_fn(
         file_load_op,
@@ -3339,7 +3340,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             """            boolean colgramWifiQueue = ApplicationLoader.isConnectedToWiFi()
                     && !org.colgram.core.ColgramPowerGuard.shouldThrottle(ApplicationLoader.applicationContext);
             max = Math.max(max, colgramWifiQueue
-                    ? (type == TYPE_LARGE ? 4 : 8)
+                    ? (type == TYPE_LARGE ? 3 : 6)
                     : (type == TYPE_LARGE ? 2 : 4));""",
             """            boolean colgramWifiQueue = ApplicationLoader.isConnectedToWiFi()
                     && !org.colgram.core.ColgramPowerGuard.shouldThrottle(ApplicationLoader.applicationContext);
@@ -3350,9 +3351,9 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         """            boolean colgramWifiQueue = ApplicationLoader.isConnectedToWiFi()
                     && !org.colgram.core.ColgramPowerGuard.shouldThrottle(ApplicationLoader.applicationContext);
             max = Math.max(max, colgramWifiQueue
-                    ? (type == TYPE_LARGE ? 3 : 6)
+                    ? (type == TYPE_LARGE ? 4 : 8)
                     : (type == TYPE_LARGE ? 2 : 4));""",
-        "FileLoaderPriorityQueue.java balanced concurrency for tgnet DOWNLOAD_CONNECTIONS_COUNT=2 (Wi-Fi 3/6, cellular 2/4)",
+        "FileLoaderPriorityQueue.java balanced concurrency (CG47: Wi-Fi 4/8, cellular 2/4)",
     )
 
     # 10. ImageLoader.java: cacheOutQueue/cacheThumbOutQueue threads (3/2) + dedicated Lottie queue.
@@ -3861,6 +3862,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             }
         }""",
         "AnimatedEmojiDrawable.java add bounded retry and reconnect observer fields",
+        superseded_marker="// colgram-cg47-seal-emoji-requeue",
     )
     _patch_eol_variants(
         eol_patch_fn,
@@ -4244,16 +4246,6 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         anim_emoji,
         [
             """        public void colgramPrewarmFromDatabaseIfAllowed() {
-            if (colgramPrewarmScheduled) {
-                return;
-            }
-            android.content.Context ctx = org.telegram.messenger.ApplicationLoader.applicationContext;
-            if (org.colgram.core.ColgramShieldConfig.isDataSaverModeEnabled()
-                    || (ctx != null && org.colgram.core.ColgramPowerGuard.shouldThrottle(ctx))) {
-                return;
-            }""",
-        ],
-        """        public void colgramPrewarmFromDatabaseIfAllowed() {
             // colgram-cg44-prewarm-traffic-guard
             if (colgramPrewarmScheduled) {
                 return;
@@ -4266,8 +4258,31 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                             || org.colgram.core.ColgramPowerGuard.shouldThrottle(ctx)))) {
                 return;
             }""",
-        "AnimatedEmojiDrawable.java gate colgramPrewarmFromDatabaseIfAllowed via ColgramTrafficSaver + ColgramOptimizer (CG44)",
-        superseded_marker="// colgram-cg44-prewarm-traffic-guard",
+            """        public void colgramPrewarmFromDatabaseIfAllowed() {
+            if (colgramPrewarmScheduled) {
+                return;
+            }
+            android.content.Context ctx = org.telegram.messenger.ApplicationLoader.applicationContext;
+            if (org.colgram.core.ColgramShieldConfig.isDataSaverModeEnabled()
+                    || (ctx != null && org.colgram.core.ColgramPowerGuard.shouldThrottle(ctx))) {
+                return;
+            }""",
+        ],
+        """        public void colgramPrewarmFromDatabaseIfAllowed() {
+            // colgram-cg44-prewarm-traffic-guard
+            // colgram-cg47-seal-prewarm-db-only
+            if (colgramPrewarmScheduled) {
+                return;
+            }
+            android.content.Context ctx = org.telegram.messenger.ApplicationLoader.applicationContext;
+            if (android.os.Build.VERSION.SDK_INT >= 24 && ctx != null) {
+                android.os.UserManager um = (android.os.UserManager) ctx.getSystemService(android.content.Context.USER_SERVICE);
+                if (um != null && !um.isUserUnlocked()) {
+                    return;
+                }
+            }""",
+        "AnimatedEmojiDrawable.java gate colgramPrewarmFromDatabaseIfAllowed only on user unlock / non-null DB (CG47)",
+        superseded_marker="// colgram-cg47-seal-prewarm-db-only",
     )
     _patch_eol_variants(
         eol_patch_fn,
@@ -8553,6 +8568,731 @@ def apply_post_cg35(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         "DownloadController.processDownloadObjects enforce ColgramTrafficSaver while keeping Anti-Delete PM/TTL exempt (CG44)",
         superseded_marker="// colgram-cg44-downloadcontroller-trafficsaver-v2",
     )
+    _safe_patch_eol_variants(
+        eol_patch_fn,
+        dl_ctrl,
+        [
+            """            if (downloadObject.object instanceof TLRPC.Document) {
+                TLRPC.Document document = (TLRPC.Document) downloadObject.object;
+                // colgram-cg44-downloadcontroller-trafficsaver-v2
+                org.colgram.core.ColgramTrafficSaver.init(ApplicationLoader.applicationContext);
+                boolean colgramWifiDl = ApplicationLoader.getAutodownloadNetworkType() == StatsController.TYPE_WIFI;
+                boolean colgramFgDl = !ApplicationLoader.mainInterfacePaused || org.colgram.core.ColgramUiBridge.isForegroundOrLaunching();
+                int colgramDlKind = type == AUTODOWNLOAD_TYPE_AUDIO
+                        ? org.colgram.core.ColgramTrafficSaver.MEDIA_VOICE_AUDIO
+                        : (type == AUTODOWNLOAD_TYPE_VIDEO ? org.colgram.core.ColgramTrafficSaver.MEDIA_VIDEO : org.colgram.core.ColgramTrafficSaver.MEDIA_DOCUMENT);
+                boolean colgramDlPm = downloadObject.id > 0L;
+                boolean colgramDlAntiDel = org.colgram.core.ColgramConfig.isAntiDeleteEnabled();
+                if (org.colgram.core.ColgramTrafficSaver.shouldBlockAutoDownload(
+                        colgramDlKind, document.size, colgramWifiDl, colgramFgDl, colgramDlPm, downloadObject.secret, colgramDlAntiDel)
+                        || isColgramAutoDownloadSizeOrPolicyBlocked(FileLoader.getDocumentFileName(document), document.mime_type, document.size)) {
+                    continue;
+                }
+                path = FileLoader.getAttachFileName(document);""",
+        ],
+        """            if (downloadObject.object instanceof TLRPC.Document) {
+                TLRPC.Document document = (TLRPC.Document) downloadObject.object;
+                // colgram-cg44-downloadcontroller-trafficsaver-v2
+                // colgram-cg47-dl-photo-gif-sticker-gate
+                org.colgram.core.ColgramTrafficSaver.init(ApplicationLoader.applicationContext);
+                boolean colgramWifiDl = ApplicationLoader.getAutodownloadNetworkType() == StatsController.TYPE_WIFI;
+                boolean colgramFgDl = !ApplicationLoader.mainInterfacePaused || org.colgram.core.ColgramUiBridge.isForegroundOrLaunching();
+                int colgramDlKind;
+                if (type == AUTODOWNLOAD_TYPE_AUDIO) {
+                    colgramDlKind = org.colgram.core.ColgramTrafficSaver.MEDIA_VOICE_AUDIO;
+                } else if (MessageObject.isRoundVideoDocument(document)) {
+                    colgramDlKind = org.colgram.core.ColgramTrafficSaver.MEDIA_ROUND_VIDEO;
+                } else if (MessageObject.isGifDocument(document)) {
+                    colgramDlKind = org.colgram.core.ColgramTrafficSaver.MEDIA_GIF;
+                } else if (MessageObject.isAnimatedStickerDocument(document, true)
+                        || MessageObject.isVideoStickerDocument(document)
+                        || MessageObject.isStickerDocument(document)) {
+                    colgramDlKind = org.colgram.core.ColgramTrafficSaver.MEDIA_STICKER;
+                } else if (type == AUTODOWNLOAD_TYPE_VIDEO) {
+                    colgramDlKind = org.colgram.core.ColgramTrafficSaver.MEDIA_VIDEO;
+                } else {
+                    colgramDlKind = org.colgram.core.ColgramTrafficSaver.MEDIA_DOCUMENT;
+                }
+                boolean colgramDlPm = downloadObject.id > 0L;
+                boolean colgramDlAntiDel = org.colgram.core.ColgramConfig.isAntiDeleteEnabled();
+                if (org.colgram.core.ColgramTrafficSaver.canBlockAutoDownload(
+                        colgramDlKind, document.size, colgramWifiDl, colgramFgDl, colgramDlPm, downloadObject.secret, colgramDlAntiDel)) {
+                    String colgramPrefix = colgramDlKind == org.colgram.core.ColgramTrafficSaver.MEDIA_VIDEO
+                            ? "video:" : (colgramDlKind == org.colgram.core.ColgramTrafficSaver.MEDIA_GIF ? "gif:" : "doc:");
+                    org.colgram.core.ColgramTrafficSaver.recordBlockedOnce(
+                            ApplicationLoader.applicationContext, colgramPrefix + document.id, document.size);
+                    continue;
+                }
+                if (isColgramAutoDownloadSizeOrPolicyBlocked(FileLoader.getDocumentFileName(document), document.mime_type, document.size)) {
+                    continue;
+                }
+                path = FileLoader.getAttachFileName(document);""",
+        "DownloadController.processDownloadObjects classify GIF/RoundVideo/Sticker and dedupe blocked bytes (CG47)",
+        superseded_marker="// colgram-cg47-dl-photo-gif-sticker-gate",
+    )
+    _safe_patch_eol_variants(
+        eol_patch_fn,
+        dl_ctrl,
+        [
+            """            } else if (downloadObject.object instanceof TLRPC.Photo) {
+                TLRPC.Photo photo = (TLRPC.Photo) downloadObject.object;
+                photoSize = FileLoader.getClosestPhotoSizeWithSize(photo.sizes, AndroidUtilities.getPhotoSize());
+                path = FileLoader.getAttachFileName(photoSize);
+            } else {""",
+        ],
+        """            } else if (downloadObject.object instanceof TLRPC.Photo) {
+                TLRPC.Photo photo = (TLRPC.Photo) downloadObject.object;
+                photoSize = FileLoader.getClosestPhotoSizeWithSize(photo.sizes, AndroidUtilities.getPhotoSize());
+                // colgram-cg47-dl-photo-gate
+                if (photoSize != null) {
+                    org.colgram.core.ColgramTrafficSaver.init(ApplicationLoader.applicationContext);
+                    boolean colgramWifiPh = ApplicationLoader.getAutodownloadNetworkType() == StatsController.TYPE_WIFI;
+                    boolean colgramFgPh = !ApplicationLoader.mainInterfacePaused || org.colgram.core.ColgramUiBridge.isForegroundOrLaunching();
+                    boolean colgramPmPh = downloadObject.id > 0L;
+                    boolean colgramAntiDelPh = org.colgram.core.ColgramConfig.isAntiDeleteEnabled();
+                    long colgramPhSize = photoSize.size > 0 ? photoSize.size : 0L;
+                    String colgramPhName = FileLoader.getAttachFileName(photoSize);
+                    if (org.colgram.core.ColgramTrafficSaver.canBlockAutoDownload(
+                            org.colgram.core.ColgramTrafficSaver.MEDIA_PHOTO, colgramPhSize, colgramWifiPh, colgramFgPh, colgramPmPh, downloadObject.secret, colgramAntiDelPh)) {
+                        org.colgram.core.ColgramTrafficSaver.recordBlockedOnce(
+                                ApplicationLoader.applicationContext, "doc:photo:" + photo.id, colgramPhSize);
+                        continue;
+                    }
+                    if (isColgramAutoDownloadSizeOrPolicyBlocked(colgramPhName, "image/jpeg", colgramPhSize)) {
+                        continue;
+                    }
+                }
+                path = FileLoader.getAttachFileName(photoSize);
+            } else {""",
+        "DownloadController.processDownloadObjects gate TLRPC.Photo via ColgramTrafficSaver & ColgramFileSafetyPolicy (CG47)",
+        superseded_marker="// colgram-cg47-dl-photo-gate",
+    )
+    # CG47 Anti-Delete Seal: zero-gap background LTE + Traffic Saver preservation for PM/small-chat/TTL media,
+    # accurate sent_0_<mid>_<did> peer classification (fixing downloadObject.id > 0L bug!), PRIORITY_NORMAL/HIGH
+    # enqueue (bypassing FileLoaderPriorityQueue PRIORITY_VALUE_LOW pause), 20 MB safety ceiling, and auto-pin on finish.
+    _safe_patch_eol_variants(
+        eol_patch_fn,
+        dl_ctrl,
+        [
+            """    public static boolean isColgramBackgroundMeteredDietActive() {
+        return (ApplicationLoader.mainInterfacePaused || !org.colgram.core.ColgramUiBridge.isAppInForeground())
+                && ApplicationLoader.getAutodownloadNetworkType() != StatsController.TYPE_WIFI;
+    }""",
+        ],
+        """    public static boolean isColgramBackgroundMeteredDietActive() {
+        return (ApplicationLoader.mainInterfacePaused || !org.colgram.core.ColgramUiBridge.isAppInForeground())
+                && ApplicationLoader.getAutodownloadNetworkType() != StatsController.TYPE_WIFI;
+    }
+
+    // colgram-cg47-antidelete-seal-helpers
+    public void colgramTriggerAntiDeleteDownloads(int downloadMask) {
+        newDownloadObjectsAvailable(downloadMask);
+    }
+
+    private static boolean colgramIsAntiDeleteMediaPreserveEnabled() {
+        org.colgram.core.ColgramTrafficSaver.init(ApplicationLoader.applicationContext);
+        return org.colgram.core.ColgramConfig.isAntiDeleteEnabled()
+                && org.colgram.core.ColgramTrafficSaver.isPreserveAntiDeleteMedia();
+    }
+
+    private static boolean colgramIsAntiDeleteMediaSafetyBlocked(String fileName, String mimeType, long size, boolean isWifi) {
+        org.colgram.core.ColgramShieldConfig.init(ApplicationLoader.applicationContext);
+        long capBytes = org.colgram.core.ColgramShieldConfig.isStorageCapEnabled()
+                ? org.colgram.core.ColgramShieldConfig.getStorageHardCapBytes() : 0L;
+        return org.colgram.core.ColgramFileSafetyPolicy.assess(
+                fileName, mimeType, size, isWifi, 20, 20, capBytes,
+                org.colgram.core.ColgramShieldConfig.isMalwareDownloadShieldEnabled()).autoDownloadBlocked;
+    }
+
+    private static boolean colgramIsDownloadPmOrSmall(DownloadObject downloadObject) {
+        if (downloadObject == null || downloadObject.parent == null) {
+            return false;
+        }
+        Object colgramParent = downloadObject.parent;
+        if (colgramParent instanceof TLRPC.Message) {
+            TLRPC.Peer peer = ((TLRPC.Message) colgramParent).peer_id;
+            return peer instanceof TLRPC.TL_peerUser || peer instanceof TLRPC.TL_peerChat;
+        }
+        if (colgramParent instanceof MessageObject) {
+            MessageObject mo = (MessageObject) colgramParent;
+            return mo.getDialogId() > 0L
+                    || (mo.messageOwner != null && mo.messageOwner.peer_id instanceof TLRPC.TL_peerChat);
+        }
+        if (colgramParent instanceof String) {
+            String s = (String) colgramParent;
+            if (s.startsWith("sent_")) {
+                String[] parts = s.split("_");
+                return parts.length >= 4 && "0".equals(parts[1]) && !"0".equals(parts[3]);
+            }
+        }
+        return false;
+    }
+
+    private static long colgramParseDownloadDialogId(Object parent) {
+        if (parent instanceof MessageObject) {
+            return ((MessageObject) parent).getDialogId();
+        }
+        if (parent instanceof TLRPC.Message) {
+            return MessageObject.getDialogId((TLRPC.Message) parent);
+        }
+        if (parent instanceof String) {
+            String s = (String) parent;
+            if (s.startsWith("sent_")) {
+                String[] parts = s.split("_");
+                if (parts.length >= 4) {
+                    try {
+                        return Long.parseLong(parts[3]);
+                    } catch (NumberFormatException ignored) {}
+                }
+            }
+        }
+        return 0L;
+    }
+
+    private static int colgramParseDownloadMessageId(Object parent) {
+        if (parent instanceof MessageObject) {
+            return ((MessageObject) parent).getId();
+        }
+        if (parent instanceof TLRPC.Message) {
+            return ((TLRPC.Message) parent).id;
+        }
+        if (parent instanceof String) {
+            String s = (String) parent;
+            if (s.startsWith("sent_")) {
+                String[] parts = s.split("_");
+                if (parts.length >= 4) {
+                    try {
+                        return Integer.parseInt(parts[2]);
+                    } catch (NumberFormatException ignored) {}
+                }
+            }
+        }
+        return 0;
+    }
+
+    private boolean isColgramRawMessageAntiDeleteExempt(TLRPC.Message message, TLRPC.MessageMedia media) {
+        if (message == null || !colgramIsAntiDeleteMediaPreserveEnabled()) {
+            return false;
+        }
+        TLRPC.Document doc = media != null ? media.document : MessageObject.getDocument(message);
+        TLRPC.MessageMedia effMedia = media != null ? media : message.media;
+        long sz = media != null ? MessageObject.getMediaSize(media) : MessageObject.getMessageSize(message);
+        boolean pmOrSmall = message.peer_id instanceof TLRPC.TL_peerUser
+                || message.peer_id instanceof TLRPC.TL_peerChat;
+        boolean ttl = message.ttl > 0 || (effMedia != null && effMedia.ttl_seconds > 0);
+        int kind;
+        if (MessageObject.isVoiceDocument(doc)) {
+            kind = org.colgram.core.ColgramTrafficSaver.MEDIA_VOICE_AUDIO;
+        } else if (MessageObject.isRoundVideoDocument(doc)) {
+            kind = org.colgram.core.ColgramTrafficSaver.MEDIA_ROUND_VIDEO;
+        } else if (MessageObject.isGifDocument(doc)) {
+            kind = org.colgram.core.ColgramTrafficSaver.MEDIA_GIF;
+        } else if (doc != null && ("application/x-tgsticker".equals(doc.mime_type) || "video/webm".equals(doc.mime_type))) {
+            kind = org.colgram.core.ColgramTrafficSaver.MEDIA_STICKER;
+        } else if (MessageObject.isVideoDocument(doc)) {
+            kind = org.colgram.core.ColgramTrafficSaver.MEDIA_VIDEO;
+        } else if (effMedia instanceof TLRPC.TL_messageMediaPhoto) {
+            kind = org.colgram.core.ColgramTrafficSaver.MEDIA_PHOTO;
+        } else {
+            kind = org.colgram.core.ColgramTrafficSaver.MEDIA_DOCUMENT;
+        }
+        return org.colgram.core.ColgramTrafficSaver.isExemptForAntiDelete(kind, sz, pmOrSmall, ttl, true);
+    }""",
+        "DownloadController add CG47 Anti-Delete seal helpers for sent_0 peer classification and 20 MB safety gate",
+        superseded_marker="// colgram-cg47-antidelete-seal-helpers",
+    )
+    _safe_patch_eol_variants(
+        eol_patch_fn,
+        dl_ctrl,
+        [
+            """        if (org.colgram.core.ColgramTrafficSaver.isExemptForAntiDelete(
+                colgramKind, sz, colgramPmOrSmall, colgramTtl, colgramAntiDel)) {
+            long capBytes = org.colgram.core.ColgramShieldConfig.isStorageCapEnabled()
+                    ? org.colgram.core.ColgramShieldConfig.getStorageHardCapBytes() : 0L;
+            return org.colgram.core.ColgramFileSafetyPolicy.shouldBlockAutoDownload(
+                    name, mime, sz, colgramWifi, capBytes);
+        }
+        return isColgramAutoDownloadSizeOrPolicyBlocked(name, mime, sz);
+    }
+
+    private boolean isColgramRawMessageBlocked(TLRPC.Message message, TLRPC.MessageMedia media) {""",
+        ],
+        """        if (org.colgram.core.ColgramTrafficSaver.isExemptForAntiDelete(
+                colgramKind, sz, colgramPmOrSmall, colgramTtl, colgramAntiDel)) {
+            // colgram-cg47-exempt-20mb-msgobj
+            return colgramIsAntiDeleteMediaSafetyBlocked(name, mime, sz, colgramWifi);
+        }
+        return isColgramAutoDownloadSizeOrPolicyBlocked(name, mime, sz);
+    }
+
+    private boolean isColgramRawMessageBlocked(TLRPC.Message message, TLRPC.MessageMedia media) {""",
+        "DownloadController.isColgramAutoDownloadBlocked use 20 MB Anti-Delete safety cap",
+        superseded_marker="// colgram-cg47-exempt-20mb-msgobj",
+    )
+    _safe_patch_eol_variants(
+        eol_patch_fn,
+        dl_ctrl,
+        [
+            """        if (org.colgram.core.ColgramTrafficSaver.isExemptForAntiDelete(
+                colgramKind, sz, colgramPmOrSmall, colgramTtl, colgramAntiDel)) {
+            long capBytes = org.colgram.core.ColgramShieldConfig.isStorageCapEnabled()
+                    ? org.colgram.core.ColgramShieldConfig.getStorageHardCapBytes() : 0L;
+            return org.colgram.core.ColgramFileSafetyPolicy.shouldBlockAutoDownload(
+                    name, mime, sz, colgramWifi, capBytes);
+        }
+        return isColgramAutoDownloadSizeOrPolicyBlocked(name, mime, sz);
+    }
+
+    public boolean canDownloadMedia(MessageObject messageObject) {""",
+        ],
+        """        if (org.colgram.core.ColgramTrafficSaver.isExemptForAntiDelete(
+                colgramKind, sz, colgramPmOrSmall, colgramTtl, colgramAntiDel)) {
+            // colgram-cg47-exempt-20mb-raw
+            return colgramIsAntiDeleteMediaSafetyBlocked(name, mime, sz, colgramWifi);
+        }
+        return isColgramAutoDownloadSizeOrPolicyBlocked(name, mime, sz);
+    }
+
+    public boolean canDownloadMedia(MessageObject messageObject) {""",
+        "DownloadController.isColgramRawMessageBlocked use 20 MB Anti-Delete safety cap",
+        superseded_marker="// colgram-cg47-exempt-20mb-raw",
+    )
+    _safe_patch_eol_variants(
+        eol_patch_fn,
+        dl_ctrl,
+        [
+            """    public int canDownloadMedia(TLRPC.Message message) {
+        if (isColgramRawMessageBlocked(message, null)) {
+            return 0;
+        }
+        if (message == null || message.media instanceof TLRPC.TL_messageMediaStory) {""",
+        ],
+        """    public int canDownloadMedia(TLRPC.Message message) {
+        if (isColgramRawMessageBlocked(message, null)) {
+            return 0;
+        }
+        // colgram-cg47-candl-msg-antidelete
+        if (isColgramRawMessageAntiDeleteExempt(message, null)) {
+            return 1;
+        }
+        if (message == null || message.media instanceof TLRPC.TL_messageMediaStory) {""",
+        "DownloadController.canDownloadMedia(Message) allow Anti-Delete exempt PM/small-chat/TTL media past mobile/roaming caps",
+        superseded_marker="// colgram-cg47-candl-msg-antidelete",
+    )
+    _safe_patch_eol_variants(
+        eol_patch_fn,
+        dl_ctrl,
+        [
+            """    public int canDownloadMedia(TLRPC.Message message, TLRPC.MessageMedia media) {
+        if (isColgramRawMessageBlocked(message, media)) {
+            return 0;
+        }
+        if (message == null || media instanceof TLRPC.TL_messageMediaStory) {""",
+        ],
+        """    public int canDownloadMedia(TLRPC.Message message, TLRPC.MessageMedia media) {
+        if (isColgramRawMessageBlocked(message, media)) {
+            return 0;
+        }
+        // colgram-cg47-candl-media-antidelete
+        if (isColgramRawMessageAntiDeleteExempt(message, media)) {
+            return 1;
+        }
+        if (message == null || media instanceof TLRPC.TL_messageMediaStory) {""",
+        "DownloadController.canDownloadMedia(Message, MessageMedia) allow Anti-Delete exempt PM/small-chat/TTL media past mobile/roaming caps",
+        superseded_marker="// colgram-cg47-candl-media-antidelete",
+    )
+    _safe_patch_eol_variants(
+        eol_patch_fn,
+        dl_ctrl,
+        [
+            """    protected void processDownloadObjects(int type, ArrayList<DownloadObject> objects) {
+        if (objects.isEmpty() || isColgramBackgroundMeteredDietActive()) {
+            return;
+        }
+        // colgram-cg47-antidelete-bg-dl-seal""",
+        ],
+        """    protected void processDownloadObjects(int type, ArrayList<DownloadObject> objects) {
+        if (objects.isEmpty()) {
+            return;
+        }
+        // colgram-cg47-antidelete-bg-dl-seal""",
+        "DownloadController.processDownloadObjects keep CG47 Anti-Delete background exemption across pass 2",
+        superseded_marker="if (objects.isEmpty()) {\n            return;\n        }\n        // colgram-cg47-antidelete-bg-dl-seal",
+    )
+    _safe_patch_eol_variants(
+        eol_patch_fn,
+        dl_ctrl,
+        [
+            """    protected void processDownloadObjects(int type, ArrayList<DownloadObject> objects) {
+        if (objects.isEmpty() || isColgramBackgroundMeteredDietActive()) {
+            return;
+        }
+        ArrayList<DownloadObject> queue;
+        if (type == AUTODOWNLOAD_TYPE_PHOTO) {
+            queue = photoDownloadQueue;
+        } else if (type == AUTODOWNLOAD_TYPE_AUDIO) {
+            queue = audioDownloadQueue;
+        } else if (type == AUTODOWNLOAD_TYPE_VIDEO) {
+            queue = videoDownloadQueue;
+        } else {
+            queue = documentDownloadQueue;
+        }
+        for (int a = 0; a < objects.size(); a++) {
+            DownloadObject downloadObject = objects.get(a);
+            String path;
+            TLRPC.PhotoSize photoSize = null;
+            if (downloadObject.object instanceof TLRPC.Document) {
+                TLRPC.Document document = (TLRPC.Document) downloadObject.object;
+                // colgram-cg44-downloadcontroller-trafficsaver-v2
+                // colgram-cg47-dl-photo-gif-sticker-gate
+                org.colgram.core.ColgramTrafficSaver.init(ApplicationLoader.applicationContext);
+                boolean colgramWifiDl = ApplicationLoader.getAutodownloadNetworkType() == StatsController.TYPE_WIFI;
+                boolean colgramFgDl = !ApplicationLoader.mainInterfacePaused || org.colgram.core.ColgramUiBridge.isForegroundOrLaunching();
+                int colgramDlKind;
+                if (type == AUTODOWNLOAD_TYPE_AUDIO) {
+                    colgramDlKind = org.colgram.core.ColgramTrafficSaver.MEDIA_VOICE_AUDIO;
+                } else if (MessageObject.isRoundVideoDocument(document)) {
+                    colgramDlKind = org.colgram.core.ColgramTrafficSaver.MEDIA_ROUND_VIDEO;
+                } else if (MessageObject.isGifDocument(document)) {
+                    colgramDlKind = org.colgram.core.ColgramTrafficSaver.MEDIA_GIF;
+                } else if (MessageObject.isAnimatedStickerDocument(document, true)
+                        || MessageObject.isVideoStickerDocument(document)
+                        || MessageObject.isStickerDocument(document)) {
+                    colgramDlKind = org.colgram.core.ColgramTrafficSaver.MEDIA_STICKER;
+                } else if (type == AUTODOWNLOAD_TYPE_VIDEO) {
+                    colgramDlKind = org.colgram.core.ColgramTrafficSaver.MEDIA_VIDEO;
+                } else {
+                    colgramDlKind = org.colgram.core.ColgramTrafficSaver.MEDIA_DOCUMENT;
+                }
+                boolean colgramDlPm = downloadObject.id > 0L;
+                boolean colgramDlAntiDel = org.colgram.core.ColgramConfig.isAntiDeleteEnabled();
+                if (org.colgram.core.ColgramTrafficSaver.canBlockAutoDownload(
+                        colgramDlKind, document.size, colgramWifiDl, colgramFgDl, colgramDlPm, downloadObject.secret, colgramDlAntiDel)) {
+                    String colgramPrefix = colgramDlKind == org.colgram.core.ColgramTrafficSaver.MEDIA_VIDEO
+                            ? "video:" : (colgramDlKind == org.colgram.core.ColgramTrafficSaver.MEDIA_GIF ? "gif:" : "doc:");
+                    org.colgram.core.ColgramTrafficSaver.recordBlockedOnce(
+                            ApplicationLoader.applicationContext, colgramPrefix + document.id, document.size);
+                    continue;
+                }
+                if (isColgramAutoDownloadSizeOrPolicyBlocked(FileLoader.getDocumentFileName(document), document.mime_type, document.size)) {
+                    continue;
+                }
+                path = FileLoader.getAttachFileName(document);
+            } else if (downloadObject.object instanceof TLRPC.Photo) {
+                TLRPC.Photo photo = (TLRPC.Photo) downloadObject.object;
+                photoSize = FileLoader.getClosestPhotoSizeWithSize(photo.sizes, AndroidUtilities.getPhotoSize());
+                // colgram-cg47-dl-photo-gate
+                if (photoSize != null) {
+                    org.colgram.core.ColgramTrafficSaver.init(ApplicationLoader.applicationContext);
+                    boolean colgramWifiPh = ApplicationLoader.getAutodownloadNetworkType() == StatsController.TYPE_WIFI;
+                    boolean colgramFgPh = !ApplicationLoader.mainInterfacePaused || org.colgram.core.ColgramUiBridge.isForegroundOrLaunching();
+                    boolean colgramPmPh = downloadObject.id > 0L;
+                    boolean colgramAntiDelPh = org.colgram.core.ColgramConfig.isAntiDeleteEnabled();
+                    long colgramPhSize = photoSize.size > 0 ? photoSize.size : 0L;
+                    String colgramPhName = FileLoader.getAttachFileName(photoSize);
+                    if (org.colgram.core.ColgramTrafficSaver.canBlockAutoDownload(
+                            org.colgram.core.ColgramTrafficSaver.MEDIA_PHOTO, colgramPhSize, colgramWifiPh, colgramFgPh, colgramPmPh, downloadObject.secret, colgramAntiDelPh)) {
+                        org.colgram.core.ColgramTrafficSaver.recordBlockedOnce(
+                                ApplicationLoader.applicationContext, "doc:photo:" + photo.id, colgramPhSize);
+                        continue;
+                    }
+                    if (isColgramAutoDownloadSizeOrPolicyBlocked(colgramPhName, "image/jpeg", colgramPhSize)) {
+                        continue;
+                    }
+                }
+                path = FileLoader.getAttachFileName(photoSize);
+            } else {
+                path = null;
+            }
+            if (path == null || downloadQueueKeys.containsKey(path)) {
+                continue;
+            }
+            boolean added = true;
+            if (photoSize != null) {
+                TLRPC.Photo photo = (TLRPC.Photo) downloadObject.object;
+                int cacheType;
+                if (downloadObject.secret) {
+                    cacheType = 2;
+                } else if (downloadObject.forceCache) {
+                    cacheType = 1;
+                } else {
+                    cacheType = 0;
+                }
+                getFileLoader().loadFile(ImageLocation.getForPhoto(photoSize, photo), downloadObject.parent, null, FileLoader.PRIORITY_LOW, cacheType);
+            } else if (downloadObject.object instanceof TLRPC.Document) {
+                TLRPC.Document document = (TLRPC.Document) downloadObject.object;
+                getFileLoader().loadFile(document, downloadObject.parent, FileLoader.PRIORITY_LOW, downloadObject.secret ? 2 : 0, true);
+            } else {
+                added = false;
+            }""",
+        ],
+        """    protected void processDownloadObjects(int type, ArrayList<DownloadObject> objects) {
+        if (objects.isEmpty()) {
+            return;
+        }
+        // colgram-cg47-antidelete-bg-dl-seal
+        boolean colgramBgDiet = isColgramBackgroundMeteredDietActive();
+        boolean colgramAntiDelActive = colgramIsAntiDeleteMediaPreserveEnabled();
+        if (colgramBgDiet && !colgramAntiDelActive) {
+            return;
+        }
+        ArrayList<DownloadObject> queue;
+        if (type == AUTODOWNLOAD_TYPE_PHOTO) {
+            queue = photoDownloadQueue;
+        } else if (type == AUTODOWNLOAD_TYPE_AUDIO) {
+            queue = audioDownloadQueue;
+        } else if (type == AUTODOWNLOAD_TYPE_VIDEO) {
+            queue = videoDownloadQueue;
+        } else {
+            queue = documentDownloadQueue;
+        }
+        for (int a = 0; a < objects.size(); a++) {
+            DownloadObject downloadObject = objects.get(a);
+            String path;
+            TLRPC.PhotoSize photoSize = null;
+            boolean colgramAntiDelExempt = false;
+            if (downloadObject.object instanceof TLRPC.Document) {
+                TLRPC.Document document = (TLRPC.Document) downloadObject.object;
+                // colgram-cg44-downloadcontroller-trafficsaver-v2
+                // colgram-cg47-dl-photo-gif-sticker-gate
+                org.colgram.core.ColgramTrafficSaver.init(ApplicationLoader.applicationContext);
+                boolean colgramWifiDl = ApplicationLoader.getAutodownloadNetworkType() == StatsController.TYPE_WIFI;
+                boolean colgramFgDl = !ApplicationLoader.mainInterfacePaused || org.colgram.core.ColgramUiBridge.isForegroundOrLaunching();
+                int colgramDlKind;
+                if (type == AUTODOWNLOAD_TYPE_AUDIO) {
+                    colgramDlKind = org.colgram.core.ColgramTrafficSaver.MEDIA_VOICE_AUDIO;
+                } else if (MessageObject.isRoundVideoDocument(document)) {
+                    colgramDlKind = org.colgram.core.ColgramTrafficSaver.MEDIA_ROUND_VIDEO;
+                } else if (MessageObject.isGifDocument(document)) {
+                    colgramDlKind = org.colgram.core.ColgramTrafficSaver.MEDIA_GIF;
+                } else if (MessageObject.isAnimatedStickerDocument(document, true)
+                        || MessageObject.isVideoStickerDocument(document)
+                        || MessageObject.isStickerDocument(document)) {
+                    colgramDlKind = org.colgram.core.ColgramTrafficSaver.MEDIA_STICKER;
+                } else if (type == AUTODOWNLOAD_TYPE_VIDEO) {
+                    colgramDlKind = org.colgram.core.ColgramTrafficSaver.MEDIA_VIDEO;
+                } else {
+                    colgramDlKind = org.colgram.core.ColgramTrafficSaver.MEDIA_DOCUMENT;
+                }
+                boolean colgramPmOrSmall = colgramIsDownloadPmOrSmall(downloadObject);
+                boolean colgramDlAntiDel = org.colgram.core.ColgramConfig.isAntiDeleteEnabled();
+                colgramAntiDelExempt = org.colgram.core.ColgramTrafficSaver.isExemptForAntiDelete(
+                        colgramDlKind, document.size, colgramPmOrSmall, downloadObject.secret, colgramDlAntiDel);
+                if (colgramAntiDelExempt) {
+                    if (colgramIsAntiDeleteMediaSafetyBlocked(
+                            FileLoader.getDocumentFileName(document), document.mime_type, document.size, colgramWifiDl)) {
+                        continue;
+                    }
+                } else {
+                    if (colgramBgDiet) {
+                        continue;
+                    }
+                    if (org.colgram.core.ColgramTrafficSaver.canBlockAutoDownload(
+                            colgramDlKind, document.size, colgramWifiDl, colgramFgDl, colgramPmOrSmall, downloadObject.secret, colgramDlAntiDel)) {
+                        String colgramPrefix = colgramDlKind == org.colgram.core.ColgramTrafficSaver.MEDIA_VIDEO
+                                ? "video:" : (colgramDlKind == org.colgram.core.ColgramTrafficSaver.MEDIA_GIF ? "gif:" : "doc:");
+                        org.colgram.core.ColgramTrafficSaver.recordBlockedOnce(
+                                ApplicationLoader.applicationContext, colgramPrefix + document.id, document.size);
+                        continue;
+                    }
+                    if (isColgramAutoDownloadSizeOrPolicyBlocked(FileLoader.getDocumentFileName(document), document.mime_type, document.size)) {
+                        continue;
+                    }
+                }
+                path = FileLoader.getAttachFileName(document);
+            } else if (downloadObject.object instanceof TLRPC.Photo) {
+                TLRPC.Photo photo = (TLRPC.Photo) downloadObject.object;
+                photoSize = FileLoader.getClosestPhotoSizeWithSize(photo.sizes, AndroidUtilities.getPhotoSize());
+                // colgram-cg47-dl-photo-gate
+                if (photoSize == null) {
+                    continue;
+                }
+                org.colgram.core.ColgramTrafficSaver.init(ApplicationLoader.applicationContext);
+                boolean colgramWifiPh = ApplicationLoader.getAutodownloadNetworkType() == StatsController.TYPE_WIFI;
+                boolean colgramFgPh = !ApplicationLoader.mainInterfacePaused || org.colgram.core.ColgramUiBridge.isForegroundOrLaunching();
+                boolean colgramPmOrSmall = colgramIsDownloadPmOrSmall(downloadObject);
+                boolean colgramAntiDelPh = org.colgram.core.ColgramConfig.isAntiDeleteEnabled();
+                long colgramPhSize = photoSize.size > 0 ? photoSize.size : 0L;
+                String colgramPhName = FileLoader.getAttachFileName(photoSize);
+                colgramAntiDelExempt = org.colgram.core.ColgramTrafficSaver.isExemptForAntiDelete(
+                        org.colgram.core.ColgramTrafficSaver.MEDIA_PHOTO, colgramPhSize, colgramPmOrSmall, downloadObject.secret, colgramAntiDelPh);
+                if (colgramAntiDelExempt) {
+                    if (colgramIsAntiDeleteMediaSafetyBlocked(colgramPhName, "image/jpeg", colgramPhSize, colgramWifiPh)) {
+                        continue;
+                    }
+                } else {
+                    if (colgramBgDiet) {
+                        continue;
+                    }
+                    if (org.colgram.core.ColgramTrafficSaver.canBlockAutoDownload(
+                            org.colgram.core.ColgramTrafficSaver.MEDIA_PHOTO, colgramPhSize, colgramWifiPh, colgramFgPh, colgramPmOrSmall, downloadObject.secret, colgramAntiDelPh)) {
+                        org.colgram.core.ColgramTrafficSaver.recordBlockedOnce(
+                                ApplicationLoader.applicationContext, "doc:photo:" + photo.id, colgramPhSize);
+                        continue;
+                    }
+                    if (isColgramAutoDownloadSizeOrPolicyBlocked(colgramPhName, "image/jpeg", colgramPhSize)) {
+                        continue;
+                    }
+                }
+                path = FileLoader.getAttachFileName(photoSize);
+            } else {
+                path = null;
+            }
+            if (path == null || downloadQueueKeys.containsKey(path)) {
+                continue;
+            }
+            int colgramPriority = colgramAntiDelExempt
+                    ? (downloadObject.secret ? FileLoader.PRIORITY_HIGH : FileLoader.PRIORITY_NORMAL)
+                    : FileLoader.PRIORITY_LOW;
+            boolean added = true;
+            if (photoSize != null) {
+                TLRPC.Photo photo = (TLRPC.Photo) downloadObject.object;
+                int cacheType;
+                if (downloadObject.secret) {
+                    cacheType = 2;
+                } else if (downloadObject.forceCache) {
+                    cacheType = 1;
+                } else {
+                    cacheType = 0;
+                }
+                getFileLoader().loadFile(ImageLocation.getForPhoto(photoSize, photo), downloadObject.parent, null, colgramPriority, cacheType);
+            } else if (downloadObject.object instanceof TLRPC.Document) {
+                TLRPC.Document document = (TLRPC.Document) downloadObject.object;
+                getFileLoader().loadFile(document, downloadObject.parent, colgramPriority, downloadObject.secret ? 2 : 0, true);
+            } else {
+                added = false;
+            }""",
+        "DownloadController.processDownloadObjects allow Anti-Delete exempt PM/small-chat/TTL media on background LTE & ULTRA at NORMAL/HIGH priority (CG47)",
+        superseded_marker="// colgram-cg47-antidelete-bg-dl-seal",
+    )
+    _safe_patch_eol_variants(
+        eol_patch_fn,
+        dl_ctrl,
+        [
+            """    protected void newDownloadObjectsAvailable(int downloadMask) {
+        if (isColgramBackgroundMeteredDietActive()) {
+            return;
+        }
+        int mask = getCurrentDownloadMask();""",
+        ],
+        """    protected void newDownloadObjectsAvailable(int downloadMask) {
+        // colgram-cg47-newdl-antidelete-bg
+        boolean colgramBgDiet = isColgramBackgroundMeteredDietActive();
+        boolean colgramAntiDelBg = colgramBgDiet && colgramIsAntiDeleteMediaPreserveEnabled();
+        if (colgramBgDiet && !colgramAntiDelBg) {
+            return;
+        }
+        int mask = getCurrentDownloadMask();
+        if (colgramAntiDelBg && mask == 0) {
+            mask = AUTODOWNLOAD_TYPE_PHOTO | AUTODOWNLOAD_TYPE_AUDIO | AUTODOWNLOAD_TYPE_VIDEO;
+        }""",
+        "DownloadController.newDownloadObjectsAvailable wake background queue for Anti-Delete exempt PM/small-chat/TTL media (CG47)",
+        superseded_marker="// colgram-cg47-newdl-antidelete-bg",
+    )
+    _safe_patch_eol_variants(
+        eol_patch_fn,
+        dl_ctrl,
+        [
+            """            if (state == 0 || state == 2) {
+                getMessagesStorage().removeFromDownloadQueue(downloadObject.id, downloadObject.type, false /*state != 0*/);
+            }""",
+        ],
+        """            if (state == 0 || state == 2) {
+                getMessagesStorage().removeFromDownloadQueue(downloadObject.id, downloadObject.type, false /*state != 0*/);
+            }
+            // colgram-cg47-autopin-dl-finished
+            if (state == 0 && colgramIsAntiDeleteMediaPreserveEnabled()
+                    && (colgramIsDownloadPmOrSmall(downloadObject) || downloadObject.secret)) {
+                final long colgramPinDid = colgramParseDownloadDialogId(downloadObject.parent);
+                final int colgramPinMid = colgramParseDownloadMessageId(downloadObject.parent);
+                if (colgramPinDid != 0L && colgramPinMid > 0) {
+                    final boolean colgramUseCache = downloadObject.secret || downloadObject.forceCache;
+                    final Object colgramDlObj = downloadObject.object;
+                    final int colgramPhotoSz = AndroidUtilities.getPhotoSize();
+                    Utilities.globalQueue.postRunnable(() -> {
+                        try {
+                            java.io.File colgramPinFile = null;
+                            if (colgramDlObj instanceof TLRPC.Document) {
+                                colgramPinFile = getFileLoader().getPathToAttach((TLRPC.Document) colgramDlObj, colgramUseCache);
+                            } else if (colgramDlObj instanceof TLRPC.Photo) {
+                                TLRPC.PhotoSize colgramPs = FileLoader.getClosestPhotoSizeWithSize(((TLRPC.Photo) colgramDlObj).sizes, colgramPhotoSz);
+                                if (colgramPs != null) {
+                                    colgramPinFile = getFileLoader().getPathToAttach(colgramPs, colgramUseCache);
+                                }
+                            }
+                            if (colgramPinFile != null && colgramPinFile.isFile()) {
+                                long colgramPinLen = colgramPinFile.length();
+                                if (colgramPinLen > 0L && colgramPinLen <= org.colgram.core.ColgramTrafficSaver.ANTI_DELETE_MAX_VIDEO_BYTES) {
+                                    org.colgram.core.ColgramInfiniteStorage.pinAntiDeleteMedia(
+                                            ApplicationLoader.applicationContext, colgramPinDid, colgramPinMid, colgramPinFile);
+                                }
+                            }
+                        } catch (Throwable ignored) {}
+                    });
+                }
+            }""",
+        "DownloadController.checkDownloadFinished auto-pin completed background Anti-Delete PM/small-chat/TTL media (CG47)",
+        superseded_marker="// colgram-cg47-autopin-dl-finished",
+    )
+    _safe_patch_eol_variants(
+        eol_patch_fn,
+        dl_ctrl,
+        [
+            """    // colgram-cg47-antidelete-seal-helpers
+    private static boolean colgramIsAntiDeleteMediaPreserveEnabled() {""",
+        ],
+        """    // colgram-cg47-antidelete-seal-helpers
+    public void colgramTriggerAntiDeleteDownloads(int downloadMask) {
+        newDownloadObjectsAvailable(downloadMask);
+    }
+
+    private static boolean colgramIsAntiDeleteMediaPreserveEnabled() {""",
+        "DownloadController expose public colgramTriggerAntiDeleteDownloads helper (CG47)",
+        superseded_marker="public void colgramTriggerAntiDeleteDownloads(",
+    )
+    _safe_patch_eol_variants(
+        eol_patch_fn,
+        dl_ctrl,
+        [
+            """        if (downloadObject.parent instanceof TLRPC.Message) {
+            TLRPC.Peer peer = ((TLRPC.Message) downloadObject.parent).peer_id;
+            return peer instanceof TLRPC.TL_peerUser || peer instanceof TLRPC.TL_peerChat;
+        }
+        if (downloadObject.parent instanceof MessageObject) {
+            MessageObject mo = (MessageObject) downloadObject.parent;
+            return mo.getDialogId() > 0L
+                    || (mo.messageOwner != null && mo.messageOwner.peer_id instanceof TLRPC.TL_peerChat);
+        }
+        if (downloadObject.parent instanceof String) {
+            String s = (String) downloadObject.parent;""",
+        ],
+        """        Object colgramParent = downloadObject.parent;
+        if (colgramParent instanceof TLRPC.Message) {
+            TLRPC.Peer peer = ((TLRPC.Message) colgramParent).peer_id;
+            return peer instanceof TLRPC.TL_peerUser || peer instanceof TLRPC.TL_peerChat;
+        }
+        if (colgramParent instanceof MessageObject) {
+            MessageObject mo = (MessageObject) colgramParent;
+            return mo.getDialogId() > 0L
+                    || (mo.messageOwner != null && mo.messageOwner.peer_id instanceof TLRPC.TL_peerChat);
+        }
+        if (colgramParent instanceof String) {
+            String s = (String) colgramParent;""",
+        "DownloadController.colgramIsDownloadPmOrSmall widen downloadObject.parent to Object (CG47)",
+        superseded_marker="Object colgramParent = downloadObject.parent;",
+    )
+    _safe_patch_eol_variants(
+        eol_patch_fn,
+        dl_ctrl,
+        [
+            """                            if (colgramDlObj instanceof TLRPC.Document) {
+                                colgramPinFile = getFileLoader().getPathToAttach(colgramDlObj, colgramUseCache);""",
+        ],
+        """                            if (colgramDlObj instanceof TLRPC.Document) {
+                                colgramPinFile = getFileLoader().getPathToAttach((TLRPC.Document) colgramDlObj, colgramUseCache);""",
+        "DownloadController.checkDownloadFinished cast colgramDlObj to TLRPC.Document (CG47)",
+        superseded_marker="getPathToAttach((TLRPC.Document) colgramDlObj, colgramUseCache)",
+    )
 
     # 4. FileLoader.java: wire ColgramTrafficSaver helper into loadFileInternal/loadFile + use isDuplicateRecentTransferIfOnDisk.
     file_loader = os.path.join(
@@ -8681,6 +9421,213 @@ def apply_post_cg35(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             }""",
         "FileLoader.loadFile delegate duplicate transfer skip to ColgramTrafficSaver.isDuplicateRecentTransferIfOnDisk (CG44)",
         superseded_marker="// colgram-cg44-dup-if-on-disk",
+    )
+    # CG47 Anti-Delete Seal in FileLoader: parse DownloadController "sent_0_<mid>_<did>_..." parent strings,
+    # treat cacheType == 2 (encrypted/TTL/view-once) as TTL, and allow Anti-Delete exempt media up to 20 MB
+    # while keeping dangerous extensions & > 20 MB strictly blocked.
+    _safe_patch_eol_variants(
+        eol_patch_fn,
+        file_loader,
+        [
+            """    // colgram-cg44-fileloader-trafficsaver
+    private boolean isColgramTrafficBlocked(TLRPC.Document document, Object parentObject) {
+        if (document == null) {
+            return false;
+        }
+        org.colgram.core.ColgramTrafficSaver.init(ApplicationLoader.applicationContext);
+        boolean isWifi = ApplicationLoader.getAutodownloadNetworkType() == StatsController.TYPE_WIFI;
+        boolean fg = !ApplicationLoader.mainInterfacePaused || org.colgram.core.ColgramUiBridge.isForegroundOrLaunching();
+        boolean pmOrSmall = false;
+        boolean ttl = false;
+        int mediaType = org.colgram.core.ColgramTrafficSaver.MEDIA_DOCUMENT;
+        if (parentObject instanceof MessageObject) {
+            MessageObject mo = (MessageObject) parentObject;
+            long did = mo.getDialogId();
+            pmOrSmall = did > 0L || (mo.messageOwner != null && mo.messageOwner.peer_id instanceof TLRPC.TL_peerChat);
+            ttl = mo.messageOwner != null && (mo.messageOwner.ttl > 0 || (mo.messageOwner.media != null && mo.messageOwner.media.ttl_seconds > 0));
+            if (mo.isVoice()) {
+                mediaType = org.colgram.core.ColgramTrafficSaver.MEDIA_VOICE_AUDIO;
+            } else if (mo.isRoundVideo()) {
+                mediaType = org.colgram.core.ColgramTrafficSaver.MEDIA_ROUND_VIDEO;
+            } else if (mo.isGif()) {
+                mediaType = org.colgram.core.ColgramTrafficSaver.MEDIA_GIF;
+            } else if (mo.isAnimatedSticker() || mo.isVideoSticker()) {
+                mediaType = org.colgram.core.ColgramTrafficSaver.MEDIA_STICKER;
+            } else if (mo.isVideo()) {
+                mediaType = org.colgram.core.ColgramTrafficSaver.MEDIA_VIDEO;
+            } else if (mo.isPhoto()) {
+                mediaType = org.colgram.core.ColgramTrafficSaver.MEDIA_PHOTO;
+            }
+        } else if (document.mime_type != null && document.mime_type.startsWith("video/")) {
+            mediaType = org.colgram.core.ColgramTrafficSaver.MEDIA_VIDEO;
+        }
+        return org.colgram.core.ColgramTrafficSaver.shouldBlockAutoDownload(
+                mediaType, document.size, isWifi, fg, pmOrSmall, ttl, org.colgram.core.ColgramConfig.isAntiDeleteEnabled());
+    }""",
+        ],
+        """    // colgram-cg44-fileloader-trafficsaver
+    // colgram-cg47-fl-antidelete-parent-seal
+    private boolean isColgramTrafficBlocked(TLRPC.Document document, Object parentObject) {
+        return isColgramTrafficBlocked(document, parentObject, 0);
+    }
+
+    private int colgramClassifyDocMediaType(TLRPC.Document document, Object parentObject) {
+        if (parentObject instanceof MessageObject) {
+            MessageObject mo = (MessageObject) parentObject;
+            if (mo.isVoice()) {
+                return org.colgram.core.ColgramTrafficSaver.MEDIA_VOICE_AUDIO;
+            } else if (mo.isRoundVideo()) {
+                return org.colgram.core.ColgramTrafficSaver.MEDIA_ROUND_VIDEO;
+            } else if (mo.isGif()) {
+                return org.colgram.core.ColgramTrafficSaver.MEDIA_GIF;
+            } else if (mo.isAnimatedSticker() || mo.isVideoSticker()) {
+                return org.colgram.core.ColgramTrafficSaver.MEDIA_STICKER;
+            } else if (mo.isVideo()) {
+                return org.colgram.core.ColgramTrafficSaver.MEDIA_VIDEO;
+            } else if (mo.isPhoto()) {
+                return org.colgram.core.ColgramTrafficSaver.MEDIA_PHOTO;
+            }
+            return org.colgram.core.ColgramTrafficSaver.MEDIA_DOCUMENT;
+        }
+        if (document != null) {
+            if (MessageObject.isVoiceDocument(document)) {
+                return org.colgram.core.ColgramTrafficSaver.MEDIA_VOICE_AUDIO;
+            } else if (MessageObject.isRoundVideoDocument(document)) {
+                return org.colgram.core.ColgramTrafficSaver.MEDIA_ROUND_VIDEO;
+            } else if (MessageObject.isGifDocument(document)) {
+                return org.colgram.core.ColgramTrafficSaver.MEDIA_GIF;
+            } else if (MessageObject.isAnimatedStickerDocument(document, true)
+                    || MessageObject.isVideoStickerDocument(document)
+                    || MessageObject.isStickerDocument(document)) {
+                return org.colgram.core.ColgramTrafficSaver.MEDIA_STICKER;
+            } else if (MessageObject.isVideoDocument(document)
+                    || (document.mime_type != null && document.mime_type.startsWith("video/"))) {
+                return org.colgram.core.ColgramTrafficSaver.MEDIA_VIDEO;
+            }
+        }
+        return org.colgram.core.ColgramTrafficSaver.MEDIA_DOCUMENT;
+    }
+
+    private boolean isColgramAntiDeleteDocExempt(TLRPC.Document document, Object parentObject, int cacheType) {
+        if (document == null || !org.colgram.core.ColgramConfig.isAntiDeleteEnabled()) {
+            return false;
+        }
+        org.colgram.core.ColgramTrafficSaver.init(ApplicationLoader.applicationContext);
+        boolean pmOrSmall = false;
+        boolean ttl = cacheType == ImageLoader.CACHE_TYPE_ENCRYPTED;
+        if (parentObject instanceof MessageObject) {
+            MessageObject mo = (MessageObject) parentObject;
+            long did = mo.getDialogId();
+            pmOrSmall = did > 0L || (mo.messageOwner != null && mo.messageOwner.peer_id instanceof TLRPC.TL_peerChat);
+            ttl = ttl || (mo.messageOwner != null && (mo.messageOwner.ttl > 0 || (mo.messageOwner.media != null && mo.messageOwner.media.ttl_seconds > 0)));
+        } else if (parentObject instanceof TLRPC.Message) {
+            TLRPC.Message msg = (TLRPC.Message) parentObject;
+            pmOrSmall = msg.peer_id instanceof TLRPC.TL_peerUser || msg.peer_id instanceof TLRPC.TL_peerChat;
+            ttl = ttl || msg.ttl > 0 || (msg.media != null && msg.media.ttl_seconds > 0);
+        } else if (parentObject instanceof String) {
+            String s = (String) parentObject;
+            if (s.startsWith("sent_")) {
+                String[] parts = s.split("_");
+                pmOrSmall = parts.length >= 4 && "0".equals(parts[1]) && !"0".equals(parts[3]);
+            }
+        }
+        return org.colgram.core.ColgramTrafficSaver.isExemptForAntiDelete(
+                colgramClassifyDocMediaType(document, parentObject), document.size, pmOrSmall, ttl, true);
+    }
+
+    private boolean isColgramAutoDownloadBlocked(TLRPC.Document document, Object parentObject, int cacheType) {
+        if (document == null) {
+            return false;
+        }
+        if (isColgramAntiDeleteDocExempt(document, parentObject, cacheType)) {
+            org.colgram.core.ColgramShieldConfig.init(ApplicationLoader.applicationContext);
+            boolean isWifi = ApplicationLoader.getAutodownloadNetworkType() == StatsController.TYPE_WIFI;
+            long capBytes = org.colgram.core.ColgramShieldConfig.isStorageCapEnabled()
+                    ? org.colgram.core.ColgramShieldConfig.getStorageHardCapBytes() : 0L;
+            return org.colgram.core.ColgramFileSafetyPolicy.assess(
+                    getDocumentFileName(document), document.mime_type, document.size, isWifi, 20, 20, capBytes,
+                    org.colgram.core.ColgramShieldConfig.isMalwareDownloadShieldEnabled()).autoDownloadBlocked;
+        }
+        return isColgramAutoDownloadBlocked(document);
+    }
+
+    private boolean isColgramTrafficBlocked(TLRPC.Document document, Object parentObject, int cacheType) {
+        if (document == null) {
+            return false;
+        }
+        org.colgram.core.ColgramTrafficSaver.init(ApplicationLoader.applicationContext);
+        boolean isWifi = ApplicationLoader.getAutodownloadNetworkType() == StatsController.TYPE_WIFI;
+        boolean fg = !ApplicationLoader.mainInterfacePaused || org.colgram.core.ColgramUiBridge.isForegroundOrLaunching();
+        boolean pmOrSmall = false;
+        boolean ttl = cacheType == ImageLoader.CACHE_TYPE_ENCRYPTED;
+        if (parentObject instanceof MessageObject) {
+            MessageObject mo = (MessageObject) parentObject;
+            long did = mo.getDialogId();
+            pmOrSmall = did > 0L || (mo.messageOwner != null && mo.messageOwner.peer_id instanceof TLRPC.TL_peerChat);
+            ttl = ttl || (mo.messageOwner != null && (mo.messageOwner.ttl > 0 || (mo.messageOwner.media != null && mo.messageOwner.media.ttl_seconds > 0)));
+        } else if (parentObject instanceof TLRPC.Message) {
+            TLRPC.Message msg = (TLRPC.Message) parentObject;
+            pmOrSmall = msg.peer_id instanceof TLRPC.TL_peerUser || msg.peer_id instanceof TLRPC.TL_peerChat;
+            ttl = ttl || msg.ttl > 0 || (msg.media != null && msg.media.ttl_seconds > 0);
+        } else if (parentObject instanceof String) {
+            String s = (String) parentObject;
+            if (s.startsWith("sent_")) {
+                String[] parts = s.split("_");
+                pmOrSmall = parts.length >= 4 && "0".equals(parts[1]) && !"0".equals(parts[3]);
+            }
+        }
+        int mediaType = colgramClassifyDocMediaType(document, parentObject);
+        return org.colgram.core.ColgramTrafficSaver.shouldBlockAutoDownload(
+                mediaType, document.size, isWifi, fg, pmOrSmall, ttl, org.colgram.core.ColgramConfig.isAntiDeleteEnabled());
+    }""",
+        "FileLoader.java parse sent_0 parent strings, cacheType==2 TTL, and 20 MB Anti-Delete safety cap (CG47)",
+        superseded_marker="// colgram-cg47-fl-antidelete-parent-seal",
+    )
+    _safe_patch_eol_variants(
+        eol_patch_fn,
+        file_loader,
+        [
+            """        if (isAutoDownload && isColgramAutoDownloadBlocked(document)) {
+            loadOperationPathsUI.remove(fileName);
+            return null;
+        }
+        if (isAutoDownload && isColgramTrafficBlocked(document, parentObject)) { // colgram-cg44-fl-int-traffic
+            loadOperationPathsUI.remove(fileName);
+            return null;
+        }""",
+        ],
+        """        if (isAutoDownload && isColgramAutoDownloadBlocked(document, parentObject, cacheType)) { // colgram-cg47-fl-int-seal
+            loadOperationPathsUI.remove(fileName);
+            return null;
+        }
+        if (isAutoDownload && isColgramTrafficBlocked(document, parentObject, cacheType)) { // colgram-cg44-fl-int-traffic
+            loadOperationPathsUI.remove(fileName);
+            return null;
+        }""",
+        "FileLoader.loadFileInternal pass parentObject and cacheType to Anti-Delete safety/traffic gates (CG47)",
+        superseded_marker="// colgram-cg47-fl-int-seal",
+    )
+    _safe_patch_eol_variants(
+        eol_patch_fn,
+        file_loader,
+        [
+            """    private void loadFile(final TLRPC.Document document, final SecureDocument secureDocument, final WebFile webDocument, TLRPC.TL_fileLocationToBeDeprecated location, final ImageLocation imageLocation, final Object parentObject, final String locationExt, final long locationSize, final int priority, final int cacheType, final boolean isAutoDownload) {
+        if (isAutoDownload && isColgramAutoDownloadBlocked(document)) {
+            return;
+        }
+        if (isAutoDownload && isColgramTrafficBlocked(document, parentObject)) { // colgram-cg44-fl-ext-traffic
+            return;
+        }""",
+        ],
+        """    private void loadFile(final TLRPC.Document document, final SecureDocument secureDocument, final WebFile webDocument, TLRPC.TL_fileLocationToBeDeprecated location, final ImageLocation imageLocation, final Object parentObject, final String locationExt, final long locationSize, final int priority, final int cacheType, final boolean isAutoDownload) {
+        if (isAutoDownload && isColgramAutoDownloadBlocked(document, parentObject, cacheType)) { // colgram-cg47-fl-ext-seal
+            return;
+        }
+        if (isAutoDownload && isColgramTrafficBlocked(document, parentObject, cacheType)) { // colgram-cg44-fl-ext-traffic
+            return;
+        }""",
+        "FileLoader.loadFile pass parentObject and cacheType to Anti-Delete safety/traffic gates (CG47)",
+        superseded_marker="// colgram-cg47-fl-ext-seal",
     )
 
     # 5. LiteMode.java: cellular Smart/Ultra Saver video/GIF suppression & ColgramOptimizer low-power UI motion.

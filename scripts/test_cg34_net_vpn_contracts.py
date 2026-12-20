@@ -118,8 +118,8 @@ class Cg34NetVpnContractsTest(unittest.TestCase):
     def test_dpi_bypass_and_ws_bridge_hardening_locks(self):
         dpi = _read(CORE / "ColgramDpiBypass.java")
         for sym in (
-            "MAX_WORKER_POOL_THREADS = 48;",
-            "MAX_OVERFLOW_WORKER_THREADS = 48;",
+            "MAX_WORKER_POOL_THREADS = 24;",
+            "MAX_OVERFLOW_WORKER_THREADS = 24;",
             "overflowWorkerPool",
             "MEDIA_DC_STALLED_REAP_QUIET_RX_MS = 8_000L;",
             "hasActiveSystemDpiListener()",

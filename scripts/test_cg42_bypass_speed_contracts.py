@@ -68,7 +68,7 @@ class TestCg42BypassSpeedContracts(unittest.TestCase):
             "L3_PUBLIC_RELAY_FIRST_READ_TIMEOUT_MS = 2_200;",
             "L3_MASQUE_LOOPBACK_FIRST_READ_TIMEOUT_MS = 4_000;",
             "volatile long firstUnansweredTxAtMs;",
-            "ensureSilentWriteWatchdogStarted()",
+            "ensureSilentWriteWatchdogStarted(",
             "maybeStopSilentWriteWatchdogIfIdle()",
             "triggerAsyncHotPoolReplenishAfterSilentWriteReap(",
         ):
@@ -81,7 +81,7 @@ class TestCg42BypassSpeedContracts(unittest.TestCase):
         self.assertIn("firstUnansweredTxAtMs == 0L", tx_fn)
         self.assertIn("SILENT_WRITE_MIN_TX_BYTES", tx_fn)
 
-        wd_start = _extract_method(dpi, "private static void ensureSilentWriteWatchdogStarted()")
+        wd_start = _extract_method(dpi, "private static void ensureSilentWriteWatchdogStarted(long nowMs, long delayMs)")
         self.assertIn("if (ACTIVE_SESSIONS.isEmpty()) return;", wd_start)
 
         wd_reap = _extract_method(dpi, "static int reapSilentWriteDeadSessionsAt(long nowMs, boolean[] outReapedMainDc)")
@@ -114,7 +114,7 @@ class TestCg42BypassSpeedContracts(unittest.TestCase):
     def test_03_masque_h2_sub200ms_and_cellular_hardening(self):
         masque = (CORE_DIR / "ColgramWarpMasqueTunnel.java").read_text(encoding="utf-8")
         for sym in (
-            "BULK_SMALL_CARRIER_TX_WINDOW_BYTES = 32_768L;",
+            "BULK_SMALL_CARRIER_TX_WINDOW_BYTES = 65_536L;",
             "BULK_CARRIER_WINDOW_CAP_THRESHOLD_BYTES = 131_072L;",
             "H2_HIGH_PRIO_WINDOW_RESERVE_BYTES = 8_192L;",
             "H2_MAX_COALESCED_DATA_FRAME_BYTES = 16_384;",

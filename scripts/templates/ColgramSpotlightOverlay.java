@@ -586,12 +586,7 @@ public final class ColgramSpotlightOverlay extends FrameLayout {
                 && isAttachedToWindow()
                 && getWindowVisibility() == VISIBLE
                 && !ApplicationLoader.mainInterfacePaused
-                && !ColgramPowerGuard.isPowerSaveMode(ctx)
-                && !ColgramPowerGuard.isThermalThrottled(ctx)
-                && !ColgramPowerGuard.shouldThrottle(ctx)
-                && !org.colgram.core.ColgramOptimizer.shouldUseLowPowerUiMotion(ctx)
-                && ColgramMenuChrome.canRunRichMotion(ctx)
-                && (Build.VERSION.SDK_INT < 26 || ValueAnimator.areAnimatorsEnabled());
+                && ColgramMenuChrome.canRunRichMotion(ctx);
         if (!ok) {
             stopPulseAnimator();
             return;
@@ -605,14 +600,11 @@ public final class ColgramSpotlightOverlay extends FrameLayout {
             pulseAnimator.addUpdateListener(a -> {
                 Context c = getContext();
                 if (dismissed.get() || !isAttachedToWindow()
-                        || ColgramPowerGuard.isPowerSaveMode(c)
-                        || ColgramPowerGuard.isThermalThrottled(c)
-                        || ColgramPowerGuard.shouldThrottle(c)
-                        || org.colgram.core.ColgramOptimizer.shouldUseLowPowerUiMotion(c)) {
+                        || !org.colgram.core.ColgramOptimizer.snapshotMotionState(c)) {
                     stopPulseAnimator();
                     return;
                 }
-                long stepMs = Math.max(24L, org.colgram.core.ColgramOptimizer.getUiMotionFrameIntervalMs(c));
+                long stepMs = Math.max(24L, org.colgram.core.ColgramOptimizer.cachedUiMotionFrameIntervalMs(c));
                 long nowMs = android.os.SystemClock.uptimeMillis();
                 if (nowMs - lastPulseFrameMs < stepMs) {
                     return;
