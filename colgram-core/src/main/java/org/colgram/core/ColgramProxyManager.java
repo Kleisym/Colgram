@@ -282,7 +282,7 @@ public class ColgramProxyManager {
     private static volatile long tgConnectedSinceElapsedMs = 0L;
     /** Dedicated strict-L3 cold-start pools so harvest/probe NEVER queue behind catalog sweeps. */
     private static final ExecutorService l3FeedFetchers = newBgPool(6, "colgram-l3-feed");
-    private static final ExecutorService l3RelayProbers = newBgPool(8, "colgram-l3-probe");
+    private static final ExecutorService l3RelayProbers = newBgPool(16, "colgram-l3-probe");
     // Separate from the background pool: allows up to 10 concurrent TCP slots for fast 4G/LTE discovery.
     private static final int SELECTION_TCP_PARALLEL = 10;
     private static final int CELLULAR_TCP_PARALLEL = 10;
@@ -1840,6 +1840,7 @@ public class ColgramProxyManager {
                             && !ColgramConfig.isAutoProxyEnabled() && !isWarpActivelyOwningRoute()
                             && !isUserProxyDisabled() && currentActiveProxy == active) {
                         currentActiveProxy = null;
+                        lastAppliedLocalDpiPort = -1;
                         ensureLocalBaseRoute(appContext);
                     } else if (currentActiveProxy == null && !isWarpActivelyOwningRoute()) {
                         ensureLocalBaseRoute(appContext);
@@ -2143,9 +2144,10 @@ public class ColgramProxyManager {
                                 if (shouldRecycleLocalBridgeOnWatchStall(
                                         ColgramDpiBypass.isStrictL3WhitelistDetected(),
                                         ColgramWarpMasqueTunnel.isLocalSocksBridgeActive(),
-                                        ColgramWarpMasqueTunnel.isLocalSocksBridgeHealthy(),
+                                        ColgramWarpMasqueTunnel.isLocalSocksBridgeHealthy()
+                                                || ColgramWarpMasqueTunnel.isLocalSocksBridgeOpenAndUnwedged(),
                                         ColgramDpiBypass.hasRecentMainDcRxWithin(20_000L))) {
-                                    ColgramWarpMasqueTunnel.recycleLocalBridgeCarrier("local-stall");
+                                    ColgramWarpMasqueTunnel.recycleLocalBridgeCarrierRateLimited("local-stall");
                                 }
                                 ColgramDpiBypass.reapStaleSessions(30_000L, 60_000L);
                                 tgnetSoftResume("bg-local-watch");
@@ -2153,9 +2155,10 @@ public class ColgramProxyManager {
                                 if (shouldRecycleLocalBridgeOnWatchStall(
                                         ColgramDpiBypass.isStrictL3WhitelistDetected(),
                                         ColgramWarpMasqueTunnel.isLocalSocksBridgeActive(),
-                                        ColgramWarpMasqueTunnel.isLocalSocksBridgeHealthy(),
+                                        ColgramWarpMasqueTunnel.isLocalSocksBridgeHealthy()
+                                                || ColgramWarpMasqueTunnel.isLocalSocksBridgeOpenAndUnwedged(),
                                         ColgramDpiBypass.hasRecentMainDcRxWithin(20_000L))) {
-                                    ColgramWarpMasqueTunnel.recycleLocalBridgeCarrier("local-stall");
+                                    ColgramWarpMasqueTunnel.recycleLocalBridgeCarrierRateLimited("local-stall");
                                 }
                                 ColgramDpiBypass.reapStaleSessions(45_000L, 0L);
                             }
@@ -5686,6 +5689,7 @@ public static void reportProxyFailure() {
                         + currentActiveProxy.port + " is a local hop from an earlier process;"
                         + " rotating away from it");
                 currentActiveProxy = null;
+                lastAppliedLocalDpiPort = -1;
             } else if (!ColgramConfig.isAutoProxyEnabled()
                     || (!force && currentActiveProxy.nativeFailures < 2
                     && currentActiveProxy.failedVerdicts < 2)) {
@@ -8261,6 +8265,7 @@ public static void reportProxyFailure() {
                 mainHandler.post(() -> ColgramRouteEpoch.runIfCurrent(epoch, () -> {
                     if (currentActiveProxy != active || isWarpActivelyOwningRoute()) return;
                     currentActiveProxy = null;
+                    lastAppliedLocalDpiPort = -1;
                     ensureLocalBaseRoute(ctx);
                     proxySelectionStatus = "Прокси недоступен · переключено на локальный обход (WSS/DPI)";
                     notifyProxySettingsChanged();
@@ -8305,8 +8310,9 @@ public static void reportProxyFailure() {
                 }
                 if (ColgramWarpMasqueTunnel.isLocalSocksBridgeActive()) {
                     ColgramWarpMasqueTunnel.probeLocalBridgeLivenessOnWakeAsync(1_500L);
-                    if (!ColgramWarpMasqueTunnel.isLocalSocksBridgeHealthy()) {
-                        ColgramWarpMasqueTunnel.recycleLocalBridgeCarrier("post-wake-connected-unhealthy");
+                    if (!ColgramWarpMasqueTunnel.isLocalSocksBridgeHealthy()
+                            && !ColgramWarpMasqueTunnel.isLocalSocksBridgeOpenAndUnwedged()) {
+                        ColgramWarpMasqueTunnel.recycleLocalBridgeCarrierRateLimited("post-wake-connected-unhealthy");
                     }
                 }
                 boolean[] reapedSilent = new boolean[1];
@@ -10093,6 +10099,9 @@ public static void reportProxyFailure() {
      */
     public static void recheckBypassListener() {
         localRouteUnavailableUntil = 0L;
+        if (!isNetworkOffline()) {
+            ColgramWarpMasqueTunnel.resetLocalBridgeFailStreak("user-recheck");
+        }
         executor.execute(() -> {
             if (!ColgramDpiBypass.isBound()) {
                 Log.w(TAG, "the desync listener is down; rebinding 127.0.0.1:"
@@ -10823,11 +10832,11 @@ public static void reportProxyFailure() {
     }
 
     static final int MAX_L3_HARVEST_FEEDS_PER_PASS = 3;
-    static final int MAX_L3_HARVEST_RELAYS_PER_PASS = 20;
+    static final int MAX_L3_HARVEST_RELAYS_PER_PASS = 48;
     static final int L3_RELAY_PROBE_SOCKS_TIMEOUT_MS = 2_500;
     static final int L3_RELAY_PROBE_HTTP_TIMEOUT_MS = 2_800;
     static final long L3_HARVEST_WAVE_AWAIT_MS = 6_500L;
-    private static final long L3_RELAY_REFRESH_COOLDOWN_MS = 600_000L;
+    private static final long L3_RELAY_REFRESH_COOLDOWN_MS = 90_000L;
     private static final long DEAD_RELAY_TTL_MS = 180_000L;
     private static final long L3_EMERGENCY_WARP_COOLDOWN_MS = 30_000L;
     private static final int TIER2_RELAY_RTT_OFFSET_MS = 600;
@@ -10876,8 +10885,11 @@ public static void reportProxyFailure() {
             return false;
         }
         if (ColgramWarpMasqueTunnel.isLocalSocksBridgeActive()) {
-            if (!ColgramWarpMasqueTunnel.isLocalSocksBridgeHealthy()) {
-                ColgramWarpMasqueTunnel.recycleLocalBridgeCarrier("unhealthy-bridge");
+            if (ColgramWarpMasqueTunnel.shouldRecycleUnhealthyLocalBridge(
+                    true,
+                    ColgramWarpMasqueTunnel.isLocalSocksBridgeHealthy(),
+                    ColgramWarpMasqueTunnel.isLocalSocksBridgeOpenAndUnwedged())) {
+                ColgramWarpMasqueTunnel.recycleLocalBridgeCarrierRateLimited("unhealthy-bridge");
             }
             return true;
         }
@@ -10900,12 +10912,19 @@ public static void reportProxyFailure() {
         }
     }
 
+    static ColgramProxyChain.Relay activeWarpMasqueLocalRelayForTest() {
+        return activeWarpMasqueLocalRelay();
+    }
+
     private static ColgramProxyChain.Relay activeWarpMasqueLocalRelay() {
         if (!ColgramDpiBypass.isStrictL3WhitelistDetected()) return null;
         if (ColgramConfig.isWarpEnabled() || hasSystemVpn(appContext) || ColgramDpiBypass.isOverlayVpnActive()) {
             return null;
         }
-        if (!ColgramWarpMasqueTunnel.isLocalSocksBridgeHealthy()) return null;
+        if (!ColgramWarpMasqueTunnel.isLocalSocksBridgeHealthy()
+                && !ColgramWarpMasqueTunnel.isLocalSocksBridgeOpenAndUnwedged()) {
+            return null;
+        }
         int port = ColgramWarpMasqueTunnel.activeLocalSocksPort();
         if (port <= 0) return null;
         ColgramProxyChain.Relay relay = new ColgramProxyChain.Relay("127.0.0.1", port, true);
@@ -11244,9 +11263,9 @@ public static void reportProxyFailure() {
 
     static long l3RelayRefreshCooldownMs() {
         int streak = l3ZeroRelayStreak;
-        if (streak <= 0) return 30_000L;
-        if (streak == 1) return 60_000L;
-        if (streak == 2) return 180_000L;
+        if (streak <= 0) return 15_000L;
+        if (streak == 1) return 30_000L;
+        if (streak == 2) return 60_000L;
         return L3_RELAY_REFRESH_COOLDOWN_MS;
     }
 
@@ -11306,6 +11325,11 @@ public static void reportProxyFailure() {
                 : Math.max(30_000L, l3RelayRefreshCooldownMs());
         if (lastL3RelayRefreshAt > 0L && now - lastL3RelayRefreshAt < cooldownMs) return;
         lastL3RelayRefreshAt = now;
+        if (ColgramWarpMasqueTunnel.isLocalSocksBridgeActive()
+                && !ColgramWarpMasqueTunnel.isLocalSocksBridgeOpenAndUnwedged()
+                && ColgramWarpMasqueTunnel.isLocalBridgeReconnectPaused()) {
+            ColgramWarpMasqueTunnel.resetLocalBridgeFailStreak("l3-refresh-cooldown-escape");
+        }
         l3FirstWinnerSignaled.set(false);
         fastProbeCachedRelaysForL3();
         if (backgroundProxySelection == null && !isInAutoCatalogCooldown()) {

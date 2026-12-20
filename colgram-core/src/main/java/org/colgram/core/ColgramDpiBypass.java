@@ -407,8 +407,8 @@ public class ColgramDpiBypass {
 
     private static final String[] RU_WHITELIST_PROBE_HOSTS = {"vk.com", "ya.ru"};
     private static final String[] RU_WHITELIST_FALLBACK_IPS = {"87.240.132.72", "77.88.55.242"};
-    private static final long L3_WHITELIST_CACHE_MS = 90_000L;
-    private static final long L3_WHITELIST_DETECTED_CACHE_MS = 180_000L;
+    private static final long L3_WHITELIST_CACHE_MS = 30_000L;
+    private static final long L3_WHITELIST_DETECTED_CACHE_MS = 45_000L;
     private static final long L3_RELAY_ACTIVE_WINDOW_MS = 90_000L;
     private static final long L3_RELAY_PENALTY_MS = 180_000L;
     private static final int L3_RELAY_CONNECT_TIMEOUT_MS = 2500;
@@ -1225,6 +1225,9 @@ public class ColgramDpiBypass {
         } else {
             ACTIVE_SESSIONS.add(session);
             evictOverflowSessionsLocked();
+            if (mainDc && cellularNetwork) {
+                retuneSessionKeepalive(session, cellularKeepaliveMode(false));
+            }
         }
         return session;
     }
@@ -5796,6 +5799,7 @@ public class ColgramDpiBypass {
     static final int DOZE_KEEPALIVE_INTVL_SEC = 20;
     static final int DOZE_KEEPALIVE_CNT = 3;
     static final int DOZE_KEEPALIVE_USER_TIMEOUT_MS = 45_000;
+    static final int MAIN_DC_MAX_KEEPALIVE_IDLE_SEC = 45;
     static final int WIFI_KEEPALIVE_IDLE_SEC = 28;
     static final int WIFI_KEEPALIVE_INTVL_SEC = 5;
     static final int WIFI_KEEPALIVE_CNT = 4;
@@ -5821,6 +5825,14 @@ public class ColgramDpiBypass {
             return new int[]{DOZE_KEEPALIVE_IDLE_SEC, DOZE_KEEPALIVE_INTVL_SEC, DOZE_KEEPALIVE_CNT, DOZE_KEEPALIVE_USER_TIMEOUT_MS};
         }
         return new int[]{ECO_KEEPALIVE_IDLE_SEC, ECO_KEEPALIVE_INTVL_SEC, ECO_KEEPALIVE_CNT, ECO_KEEPALIVE_USER_TIMEOUT_MS};
+    }
+
+    static int[] keepaliveParamsForMode(boolean cellular, int mode, boolean mainDc) {
+        int[] p = keepaliveParamsForMode(cellular, mode);
+        if (mainDc && p[0] > MAIN_DC_MAX_KEEPALIVE_IDLE_SEC) {
+            return new int[]{MAIN_DC_MAX_KEEPALIVE_IDLE_SEC, p[1], p[2], p[3]};
+        }
+        return p;
     }
 
     static void applyAdaptiveCellularKeepalive(ColgramNativeDesync.NativeSocket ns, boolean systemWide) {
@@ -5866,7 +5878,7 @@ public class ColgramDpiBypass {
         if (sock == null || sock.isClosed()) return false;
         int effectiveMode = mode;
         try {
-            int[] p = keepaliveParamsForMode(cellularNetwork, effectiveMode);
+            int[] p = keepaliveParamsForMode(cellularNetwork, effectiveMode, s.mainDc);
             return ColgramNativeDesync.applySocketKeepalive(sock, p[0], p[1], p[2], p[3]);
         } catch (Throwable ignored) {
             return false;

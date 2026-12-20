@@ -445,9 +445,9 @@ public final class ColgramCg30TransportTest {
             check(ColgramTelegramWsBridge.dnsFailureBackoffMs(true, 4) == 300_000L, "Cell DNS backoff #4 == 300s cap");
             check(ColgramTelegramWsBridge.dnsFailureBackoffMs(true, 9) == 300_000L, "Cell DNS backoff #9 == 300s cap");
 
-            // 5. Right-sized pools (CG47: RACE_POOL=16, TCP_RACE_POOL=24 with bounded queues)
-            check(ColgramTelegramWsBridge.racePoolMaxThreadsForTest() == 16, "RACE_POOL must be 16");
-            check(ColgramTelegramWsBridge.tcpRacePoolMaxThreadsForTest() == 24, "TCP_RACE_POOL must be 24");
+            // 5. Right-sized pools (CG49: RACE_POOL=24, TCP_RACE_POOL=36 with bounded queues)
+            check(ColgramTelegramWsBridge.racePoolMaxThreadsForTest() == 24, "RACE_POOL must be 24");
+            check(ColgramTelegramWsBridge.tcpRacePoolMaxThreadsForTest() == 36, "TCP_RACE_POOL must be 36");
             check(ColgramTelegramWsBridge.prewarmPoolMaxThreadsForTest() == 4, "PREWARM_POOL must be 4");
         } finally {
             ColgramTelegramWsBridge.setRawPrewarmHealthProbeForTest(null);

@@ -169,26 +169,26 @@ public final class ColgramCg47DrainFixTest {
     }
 
     private static void test2ProxyManagerCapsBackoffAndPowerGating() throws Exception {
-        checkEq(20, ColgramProxyManager.MAX_L3_HARVEST_RELAYS_PER_PASS,
-                "MAX_L3_HARVEST_RELAYS_PER_PASS capped to 20");
+        checkEq(48, ColgramProxyManager.MAX_L3_HARVEST_RELAYS_PER_PASS,
+                "MAX_L3_HARVEST_RELAYS_PER_PASS capped to 48");
         Field probersF = ColgramProxyManager.class.getDeclaredField("l3RelayProbers");
         probersF.setAccessible(true);
         java.util.concurrent.ThreadPoolExecutor probers =
                 (java.util.concurrent.ThreadPoolExecutor) probersF.get(null);
-        checkEq(8, probers.getMaximumPoolSize(), "l3RelayProbers max pool size capped to 8");
+        checkEq(16, probers.getMaximumPoolSize(), "l3RelayProbers max pool size capped to 16");
 
         Field streakField = ColgramProxyManager.class.getDeclaredField("l3ZeroRelayStreak");
         streakField.setAccessible(true);
         int prev = streakField.getInt(null);
         try {
             streakField.setInt(null, 0);
-            checkEq(30_000L, ColgramProxyManager.l3RelayRefreshCooldownMs(), "L3 cooldown streak=0 -> 30s");
+            checkEq(15_000L, ColgramProxyManager.l3RelayRefreshCooldownMs(), "L3 cooldown streak=0 -> 15s");
             streakField.setInt(null, 1);
-            checkEq(60_000L, ColgramProxyManager.l3RelayRefreshCooldownMs(), "L3 cooldown streak=1 -> 60s");
+            checkEq(30_000L, ColgramProxyManager.l3RelayRefreshCooldownMs(), "L3 cooldown streak=1 -> 30s");
             streakField.setInt(null, 2);
-            checkEq(180_000L, ColgramProxyManager.l3RelayRefreshCooldownMs(), "L3 cooldown streak=2 -> 180s");
+            checkEq(60_000L, ColgramProxyManager.l3RelayRefreshCooldownMs(), "L3 cooldown streak=2 -> 60s");
             streakField.setInt(null, 3);
-            checkEq(600_000L, ColgramProxyManager.l3RelayRefreshCooldownMs(), "L3 cooldown streak>=3 -> 600s");
+            checkEq(90_000L, ColgramProxyManager.l3RelayRefreshCooldownMs(), "L3 cooldown streak>=3 -> 90s");
         } finally {
             streakField.setInt(null, prev);
         }
@@ -217,8 +217,8 @@ public final class ColgramCg47DrainFixTest {
         baseF.setAccessible(true);
         Field detF = ColgramDpiBypass.class.getDeclaredField("L3_WHITELIST_DETECTED_CACHE_MS");
         detF.setAccessible(true);
-        checkEq(90_000L, baseF.getLong(null), "L3_WHITELIST_CACHE_MS must be 90s");
-        checkEq(180_000L, detF.getLong(null), "L3_WHITELIST_DETECTED_CACHE_MS must be 180s");
+        checkEq(30_000L, baseF.getLong(null), "L3_WHITELIST_CACHE_MS must be 30s");
+        checkEq(45_000L, detF.getLong(null), "L3_WHITELIST_DETECTED_CACHE_MS must be 45s");
     }
 
     private static void test4WsBridgeWifiIdleVsActiveCaps() throws Exception {

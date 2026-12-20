@@ -1001,6 +1001,8 @@ private static volatile String udpRelay;
     private static volatile Boolean testLocalBridgeStartingOverride = null;
     private static volatile java.util.function.Consumer<String> localBridgeRecycleHookForTest;
     private static volatile long localBridgeLastFailAtMs = 0L;
+    private static final AtomicLong lastUnhealthyRecycleAtMs = new AtomicLong(0L);
+    static final long LOCAL_BRIDGE_UNHEALTHY_RECYCLE_COOLDOWN_MS = 10_000L;
     private static volatile LocalBridgeStarter localBridgeTestStarter;
     private static volatile MasqueIdentity cachedLocalIdentity;
     private static volatile MasqueIdentity cachedLocalBulkIdentity;
@@ -1030,6 +1032,32 @@ private static volatile String udpRelay;
         localBridgeRecycleHookForTest = hook;
     }
 
+    static void setActiveLocalBridgeForTest(LocalMasqueH2Bridge bridge) {
+        activeLocalBridge = bridge;
+    }
+
+    static void resetUnhealthyRecycleCooldownForTest() {
+        lastUnhealthyRecycleAtMs.set(0L);
+    }
+
+    static boolean shouldRecycleUnhealthyLocalBridge(
+            boolean bridgeActive, boolean bridgeHealthy, boolean openAndUnwedged) {
+        return bridgeActive && !bridgeHealthy && !openAndUnwedged;
+    }
+
+    static boolean tryAcquireUnhealthyRecycleWindow(long nowMs) {
+        long ts = nowMs > 0L ? nowMs : 1L;
+        while (true) {
+            long prev = lastUnhealthyRecycleAtMs.get();
+            if (prev > 0L && ts >= prev && (ts - prev) < LOCAL_BRIDGE_UNHEALTHY_RECYCLE_COOLDOWN_MS) {
+                return false;
+            }
+            if (lastUnhealthyRecycleAtMs.compareAndSet(prev, ts)) {
+                return true;
+            }
+        }
+    }
+
     public static int activeLocalSocksPort() {
         int override = testLocalBridgePortOverride;
         if (override > 0) return override;
@@ -1051,6 +1079,40 @@ private static volatile String udpRelay;
         if (testLocalBridgePortOverride > 0) return true;
         LocalMasqueH2Bridge bridge = activeLocalBridge;
         return bridge != null && bridge.isHealthy();
+    }
+
+    /**
+     * CG49: True when the local WARP MASQUE H2 bridge is alive and currently holds an open,
+     * unwedged interactive H2 carrier (even if {@code consecutiveCarrierFailStreak >= 4} while
+     * awaiting the first PING ACK / DATA frame / 10s stability confirmation).
+     */
+    public static boolean isLocalSocksBridgeOpenAndUnwedged() {
+        Boolean healthOverride = testLocalBridgeHealthyOverride;
+        if (healthOverride != null) return healthOverride;
+        if (testLocalBridgePortOverride > 0) return true;
+        LocalMasqueH2Bridge bridge = activeLocalBridge;
+        return bridge != null && bridge.isOpenAndUnwedged();
+    }
+
+    /**
+     * CG49: True when the active local bridge hit {@code H2_MAX_PROACTIVE_RECONNECT_ATTEMPTS} and
+     * paused automatic proactive reconnects until recovery reset.
+     */
+    public static boolean isLocalBridgeReconnectPaused() {
+        LocalMasqueH2Bridge bridge = activeLocalBridge;
+        return bridge != null && bridge.isAlive() && bridge.isReconnectPaused();
+    }
+
+    /**
+     * CG49: Rate-limited wrapper around {@link #recycleLocalBridgeCarrier(String)} so repeated
+     * unhealthy-bridge checks never thrash carriers faster than once per 10s.
+     */
+    public static boolean recycleLocalBridgeCarrierRateLimited(String reason) {
+        if (!tryAcquireUnhealthyRecycleWindow(LocalMasqueH2Bridge.safeMonotonicMs())) {
+            return false;
+        }
+        recycleLocalBridgeCarrier(reason);
+        return true;
     }
 
     /**
@@ -1128,6 +1190,7 @@ private static volatile String udpRelay;
         testLocalBridgePortOverride = 0;
         testLocalBridgeHealthyOverride = null;
         testLocalBridgeStartingOverride = null;
+        lastUnhealthyRecycleAtMs.set(0L);
         localBridgeGeneration.incrementAndGet();
         try {
             ColgramTelegramWsBridge.drainL3HotPool();
@@ -2131,6 +2194,20 @@ private static volatile String udpRelay;
             return true;
         }
 
+        boolean isOpenAndUnwedged() {
+            return isOpenAndUnwedgedAt(nowMs());
+        }
+
+        boolean isOpenAndUnwedgedAt(long now) {
+            if (!isAlive()) return false;
+            H2Carrier c = interactiveCarrier;
+            return c != null && c.isOpen() && !c.isWedgedAt(now);
+        }
+
+        boolean isReconnectPaused() {
+            return consecutiveCarrierFailStreak.get() >= H2_MAX_PROACTIVE_RECONNECT_ATTEMPTS;
+        }
+
         interface EdgeOpener {
             H2Carrier open(LocalMasqueH2Bridge owner, MasqueIdentity id,
                            String edgeIp, int port, int timeoutMs) throws Exception;
@@ -2778,6 +2855,7 @@ private static volatile String udpRelay;
                     throw err;
                 }
                 boolean installed = false;
+                boolean probeHealthNow = false;
                 synchronized (carrierLock) {
                     if (bulk && inFlightBulkDial == attempt) inFlightBulkDial = null;
                     if (!bulk && inFlightDial == attempt) inFlightDial = null;
@@ -2789,6 +2867,7 @@ private static volatile String udpRelay;
                         }
                         // Never reset failStreak on TLS+H2 open() alone: only valid PING ACK,
                         // valid DATA frame, or >= 10s stability resets the backoff streak.
+                        probeHealthNow = failStreak.get() >= H2_MAX_HEALTHY_FAIL_STREAK;
                         installed = true;
                     }
                 }
@@ -2797,6 +2876,11 @@ private static volatile String udpRelay;
                     IOException cancelled = new IOException("bridge closed during carrier dial");
                     attempt.fail(cancelled);
                     throw cancelled;
+                }
+                if (probeHealthNow) {
+                    // CG49: Enqueue an immediate async H2 PING when failStreak >= H2_MAX_HEALTHY_FAIL_STREAK
+                    // so PING ACK confirms health in <1 RTT without blindly zeroing failStreak.
+                    opened.enqueueLivenessPingIfIdle();
                 }
                 attempt.complete(opened);
                 if (server != null) {

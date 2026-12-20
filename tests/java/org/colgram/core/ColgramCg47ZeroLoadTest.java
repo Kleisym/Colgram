@@ -114,9 +114,9 @@ public final class ColgramCg47ZeroLoadTest {
     }
 
     private static void test2WsBridgeIdleTtlPoolsAndBackgroundTrim() throws Exception {
-        checkEq(16, ColgramTelegramWsBridge.racePoolMaxThreadsForTest(), "RACE_POOL=16");
-        checkEq(24, ColgramTelegramWsBridge.tcpRacePoolMaxThreadsForTest(), "TCP_RACE_POOL=24");
-        checkEq(4, ColgramTelegramWsBridge.prewarmMediaPoolMaxThreadsForTest(), "PREWARM_MEDIA_POOL=4");
+        checkEq(24, ColgramTelegramWsBridge.racePoolMaxThreadsForTest(), "RACE_POOL=24");
+        checkEq(36, ColgramTelegramWsBridge.tcpRacePoolMaxThreadsForTest(), "TCP_RACE_POOL=36");
+        checkEq(6, ColgramTelegramWsBridge.prewarmMediaPoolMaxThreadsForTest(), "PREWARM_MEDIA_POOL=6");
         check(ColgramTelegramWsBridge.HOT_POOL_IDLE_TTL_MS >= ColgramTelegramWsBridge.HOT_POOL_IDLE_REFRESH_MS + 6_000L,
                 "HOT_POOL_IDLE_TTL_MS must exceed HOT_POOL_IDLE_REFRESH_MS by >= 6s");
         checkEq(2, ColgramTelegramWsBridge.HOT_MEDIA_WIFI_CAP, "Wi-Fi media hot cap=2");

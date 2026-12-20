@@ -259,12 +259,12 @@ public final class ColgramTelegramWsBridge {
         return pool;
     }
 
-    private static final int MAX_RACE_POOL_THREADS = 16;
+    private static final int MAX_RACE_POOL_THREADS = 24;
     private static final int RACE_POOL_QUEUE_CAPACITY = 64;
-    private static final int MAX_TCP_RACE_POOL_THREADS = 24;
+    private static final int MAX_TCP_RACE_POOL_THREADS = 36;
     private static final int TCP_RACE_POOL_QUEUE_CAPACITY = 64;
     private static final int MAX_PREWARM_POOL_THREADS = 4;
-    private static final int MAX_PREWARM_MEDIA_POOL_THREADS = 4;
+    private static final int MAX_PREWARM_MEDIA_POOL_THREADS = 6;
     private static final int PREWARM_MEDIA_POOL_QUEUE_CAPACITY = 32;
     private static final int MAX_L3_PREWARM_POOL_THREADS = 6;
     private static final int L3_PREWARM_POOL_QUEUE_CAPACITY = 16;
@@ -1697,32 +1697,36 @@ public final class ColgramTelegramWsBridge {
      * apart never permanently throttle or demote direct WSS connections.
      */
     public static int performPeriodicUptimeHygiene() {
-        return performPeriodicUptimeHygieneAt(System.currentTimeMillis());
+        return performPeriodicUptimeHygieneAt(poolNowMs(), System.currentTimeMillis());
     }
 
-    static int performPeriodicUptimeHygieneAt(long nowMs) {
+    static int performPeriodicUptimeHygieneAt(long wallNowMs) {
+        return performPeriodicUptimeHygieneAt(poolNowMs(), wallNowMs);
+    }
+
+    static int performPeriodicUptimeHygieneAt(long poolNow, long wallNowMs) {
         int cleaned = 0;
-        cleaned += PREWARMED_POOL.evictExpired(nowMs);
-        cleaned += HOT_MAIN_POOL.evictExpired(nowMs);
-        cleaned += HOT_MEDIA_POOL.evictExpired(nowMs);
+        cleaned += PREWARMED_POOL.evictExpired(poolNow);
+        cleaned += HOT_MAIN_POOL.evictExpired(poolNow);
+        cleaned += HOT_MEDIA_POOL.evictExpired(poolNow);
         int masquePort = ColgramWarpMasqueTunnel.activeLocalSocksPort();
-        cleaned += L3_HOT_POOL.evictExpired(masquePort, nowMs);
-        evictExpiredMasqueDirect(masquePort, nowMs);
+        cleaned += L3_HOT_POOL.evictExpired(masquePort, poolNow);
+        evictExpiredMasqueDirect(masquePort, poolNow);
         for (Map.Entry<String, Long> e : deprioritizedUntil.entrySet()) {
             Long until = e.getValue();
-            if (until == null || until <= nowMs) {
+            if (until == null || until <= wallNowMs) {
                 if (deprioritizedUntil.remove(e.getKey(), until)) cleaned++;
             }
         }
         for (int i = 0; i < DC_BUCKET_COUNT; i++) {
             long cdUntil = cooldownUntilByDc.get(i);
-            if (cdUntil <= nowMs && consecutiveFailuresByDc.get(i) > 0) {
+            if (cdUntil <= wallNowMs && consecutiveFailuresByDc.get(i) > 0) {
                 consecutiveFailuresByDc.set(i, 0);
                 if (cdUntil > 0L) cooldownUntilByDc.set(i, 0L);
                 cleaned++;
             }
             long deadUntil = dc135DeadUntil.get(i);
-            if (deadUntil <= nowMs && dc135DeadStreak.get(i) > 0) {
+            if (deadUntil <= wallNowMs && dc135DeadStreak.get(i) > 0) {
                 dc135DeadStreak.set(i, 0);
                 if (deadUntil > 0L) dc135DeadUntil.set(i, 0L);
                 cleaned++;
@@ -2265,7 +2269,7 @@ public final class ColgramTelegramWsBridge {
     /** Pops a live pre-connected direct-MTProto TCP socket through LocalMasqueH2Bridge in 0ms. */
     public static Socket takeMasqueDirectMtprotoPrewarmed(String targetHost, int targetPort, int masquePort) {
         return takeMasqueDirectMtprotoPrewarmedAt(
-                targetHost, targetPort, masquePort, System.currentTimeMillis(), true);
+                targetHost, targetPort, masquePort, poolNowMs(), true);
     }
 
     static Socket takeMasqueDirectMtprotoPrewarmedAt(String targetHost, int targetPort, int masquePort,
@@ -2326,7 +2330,7 @@ public final class ColgramTelegramWsBridge {
             }
         }
         final String key = masqueDirectKey(targetHost, targetPort);
-        final long now = System.currentTimeMillis();
+        final long now = poolNowMs();
         MasqueDirectEntry existing = MASQUE_DIRECT_POOL.get(key);
         if (existing != null && existing.masquePort == masquePort
                 && now >= existing.createdAtMs
@@ -2363,7 +2367,7 @@ public final class ColgramTelegramWsBridge {
                             && gen == masqueDirectGeneration.get()
                             && !ColgramDpiBypass.wasExplicitlyStopped()) {
                         MasqueDirectEntry prev = MASQUE_DIRECT_POOL.put(
-                                key, new MasqueDirectEntry(sock, System.currentTimeMillis(), gen, masquePort, key));
+                                key, new MasqueDirectEntry(sock, poolNowMs(), gen, masquePort, key));
                         if (prev != null) closeSocketQuietly(prev.socket);
                         sock = null;
                     }
@@ -2767,6 +2771,34 @@ public final class ColgramTelegramWsBridge {
 
     private static void replenishPrewarmedAsync(final int normDc, final boolean media) {
         replenishHotPoolAsync(normDc, media, hotPoolCapFor(normDc, media, cellularNetwork));
+    }
+
+    static boolean offerHotMainAtForTest(WsSession session, long createdAtMs, long nowMs) {
+        if (session == null) return false;
+        int norm = Obfuscated2FrameSplitter.normalizeDcId(session.dcId);
+        int bucket = bucketFor(norm, false);
+        return HOT_MAIN_POOL.offer(
+                new PrewarmedEntry(session, createdAtMs, HOT_MAIN_POOL.currentGeneration(), false, bucket),
+                nowMs);
+    }
+
+    static boolean offerHotMediaAtForTest(WsSession session, long createdAtMs, long nowMs) {
+        if (session == null) return false;
+        int norm = Obfuscated2FrameSplitter.normalizeDcId(session.dcId);
+        int bucket = bucketFor(norm, true);
+        return HOT_MEDIA_POOL.offer(
+                new PrewarmedEntry(session, createdAtMs, HOT_MEDIA_POOL.currentGeneration(), false, bucket),
+                nowMs);
+    }
+
+    static boolean offerPrewarmedAtForTest(WsSession session, long createdAtMs, long nowMs, boolean wantProtected) {
+        if (session == null) return false;
+        int norm = Obfuscated2FrameSplitter.normalizeDcId(session.dcId);
+        boolean media = Obfuscated2FrameSplitter.isMediaDcId(session.rawDcId != 0 ? session.rawDcId : session.dcId);
+        int bucket = bucketFor(norm, media);
+        return PREWARMED_POOL.offer(
+                new PrewarmedEntry(session, createdAtMs, PREWARMED_POOL.currentGeneration(), wantProtected, bucket),
+                nowMs);
     }
 
     static boolean offerHotMainForTest(WsSession session, long createdAtMs) {

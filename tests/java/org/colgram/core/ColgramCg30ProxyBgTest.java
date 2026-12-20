@@ -204,24 +204,24 @@ public final class ColgramCg30ProxyBgTest {
         check(ColgramProxyManager.getConsecutiveEmptySourceFetchesForTest() == 0,
                 "Successful feed fetch resets emptyStreak to 0");
 
-        // CG47: Strict-L3 relay harvest backoff: 30s -> 60s -> 180s -> 600s cap + 3 feeds + 20 relays/pass
+        // CG49: Strict-L3 relay harvest backoff: 15s -> 30s -> 60s -> 90s cap + 3 feeds + 48 relays/pass
         Field streakField = ColgramProxyManager.class.getDeclaredField("l3ZeroRelayStreak");
         streakField.setAccessible(true);
         int prevStreak = streakField.getInt(null);
         try {
             streakField.setInt(null, 0);
-            check(ColgramProxyManager.l3RelayRefreshCooldownMs() == 30_000L, "L3 streak=0 -> 30s");
+            check(ColgramProxyManager.l3RelayRefreshCooldownMs() == 15_000L, "L3 streak=0 -> 15s");
             streakField.setInt(null, 1);
-            check(ColgramProxyManager.l3RelayRefreshCooldownMs() == 60_000L, "L3 streak=1 -> 60s");
+            check(ColgramProxyManager.l3RelayRefreshCooldownMs() == 30_000L, "L3 streak=1 -> 30s");
             streakField.setInt(null, 2);
-            check(ColgramProxyManager.l3RelayRefreshCooldownMs() == 180_000L, "L3 streak=2 -> 180s");
+            check(ColgramProxyManager.l3RelayRefreshCooldownMs() == 60_000L, "L3 streak=2 -> 60s");
             streakField.setInt(null, 3);
-            check(ColgramProxyManager.l3RelayRefreshCooldownMs() == 600_000L, "L3 streak>=3 -> 600s cap");
+            check(ColgramProxyManager.l3RelayRefreshCooldownMs() == 90_000L, "L3 streak>=3 -> 90s cap");
         } finally {
             streakField.setInt(null, prevStreak);
         }
         check(ColgramProxyManager.MAX_L3_HARVEST_FEEDS_PER_PASS == 3, "L3 harvest capped to 3 feeds/pass");
-        check(ColgramProxyManager.MAX_L3_HARVEST_RELAYS_PER_PASS == 20, "L3 harvest capped to 20 relays/pass");
+        check(ColgramProxyManager.MAX_L3_HARVEST_RELAYS_PER_PASS == 48, "L3 harvest capped to 48 relays/pass");
 
         // Cellular sweep / background check caps & guest probe spawn gating
         check(ColgramProxyManager.maxSweepCandidates(true, false) == 32,
