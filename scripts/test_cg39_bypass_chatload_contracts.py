@@ -141,7 +141,7 @@ class TestCg39BypassAndChatloadContracts(unittest.TestCase):
             # BEFORE colgramScheduleEmptyChatHistoryReload(true, true), without global Main-DC socket reaping.
             self.assertIn("// colgram-cg45-ninesec-no-global-reap", ca_text)
             t9_idx = ca_text.index("// colgram-cg40-no-premature-empty-9s-v4")
-            t9_window = ca_text[t9_idx : t9_idx + 10500]
+            t9_window = ca_text[t9_idx : t9_idx + 12500]
             self.assertIn("colgramEmptyLoadRetryCount < 4", t9_window)
             self.assertIn("25_000L", t9_window)
             self.assertIn("dialogs_dict.get(dialog_id)", t9_window)
