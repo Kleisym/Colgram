@@ -14,21 +14,20 @@ import android.provider.MediaStore;
 import android.util.Log;
 
 import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
-import java.io.DataInputStream;
-import java.io.DataOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.RandomAccessFile;
+import java.io.SequenceInputStream;
 import java.lang.ref.SoftReference;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Vector;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
@@ -62,10 +61,11 @@ public final class ColgramPersistentBackup {
     private static final int MAX_ENTRY_BYTES = ColgramBackupCodec.MAX_ENTRY_BYTES;
     private static final int MAX_TOTAL_BYTES = ColgramBackupCodec.MAX_TOTAL_BYTES;
     public static final int MAX_VAULT_DB_BYTES = 128 * 1024 * 1024;
-    private static final int VAULT_DB_CHUNK_BYTES = 24 * 1024 * 1024;
+    private static final int VAULT_DB_CHUNK_BYTES = 4 * 1024 * 1024;
     private static final String VAULT_DB_ENTRY = "databases/colgram_vault.db";
     private static final String VAULT_DB_GZ_ENTRY = "databases/colgram_vault.db.gz";
     private static final String VAULT_DB_GZ_PART_PREFIX = "databases/colgram_vault.db.gz.part";
+    private static final String PRIVATE_VAULT_DB_BACKUP_FILENAME = "colgram_vault_db.cgb";
     private static final int MAX_ACCOUNT_SLOTS = 5;
 
     private static final String[] SNAPSHOT_VAULT_MANIFEST_REL_PATHS = {
@@ -79,11 +79,14 @@ public final class ColgramPersistentBackup {
     private static final long AUTO_BACKUP_DEBOUNCE_MS = 20_000L;
     private static final long AUTO_BACKUP_MAX_WAIT_MS = 60_000L;
     private static final long AUTO_BACKUP_MIN_INTERVAL_MS = 15L * 60L * 1000L;
+    private static final long AUTO_BACKUP_VAULT_MIN_INTERVAL_MS = 6L * 60L * 60L * 1000L;
     private static final long AUTO_BACKUP_DEFER_RETRY_MS = 10L * 60L * 1000L;
+    private static final int VAULT_BACKUP_MAX_TEMP_TENTHS_C = 360;
+    private static final int VAULT_BACKUP_MIN_BATTERY_PERCENT = 25;
     private static final String ERROR_DEFERRED_POWER_THERMAL = "deferred_power_thermal";
-    private static final int MAX_CACHED_VAULT_DB_GZ_BYTES = 16 * 1024 * 1024;
+    private static final int MAX_CACHED_VAULT_DB_GZ_BYTES = 512 * 1024;
     private static final int VAULT_DB_GZIP_BUFFER_BYTES = 65536;
-    private static final int VAULT_DB_SLAB_BYTES = 512 * 1024;
+    private static final int VAULT_DB_SLAB_BYTES = 64 * 1024;
     private static final int VAULT_DB_SAMPLE_BYTES = 4096;
 
     // Independent locks — NEVER nest SCHEDULE_LOCK and BACKUP_LOCK.
@@ -124,9 +127,11 @@ public final class ColgramPersistentBackup {
     private static long pendingAutoBackupDueMs = 0L;
     private static long pendingAutoBackupFirstRequestedMs = 0L;
     private static volatile long lastAutoBackupAtMs = 0L;
+    private static volatile long lastAutoBackupVaultAtMs = 0L;
     private static volatile String lastAutoBackupFingerprint = "";
     private static volatile String lastAutoBackupPrefsFingerprint = "";
     private static volatile String lastAutoBackupVaultDbFingerprint = "";
+    private static volatile boolean persistedAutoBackupMetaLoaded = false;
     private static volatile SoftReference<CachedVaultDbGz> cachedVaultDbGzRef = null;
     private static final AtomicInteger VAULT_DB_GZIP_COUNT = new AtomicInteger(0);
     private static volatile boolean startupRestoreAttempted = false;
@@ -226,6 +231,9 @@ public final class ColgramPersistentBackup {
     private static final String KEY_LOCAL_IV = "local_wrapped_iv_b64";
     private static final String KEY_LAST_AUTO_FP = "last_auto_backup_fp";
     private static final String KEY_LAST_AUTO_PREFS_FP = "last_auto_backup_prefs_fp";
+    private static final String KEY_LAST_AUTO_AT_MS = "last_auto_backup_at_ms";
+    private static final String KEY_LAST_AUTO_VAULT_AT_MS = "last_auto_backup_vault_at_ms";
+    private static final String KEY_LAST_AUTO_VAULT_FP = "last_auto_backup_vault_fp";
     private static final String KEYSTORE_LOCAL_ALIAS = "colgram_persistent_backup_v1";
     private static final String PRIVATE_BACKUP_DIR = "colgram_private_backup";
 
@@ -344,8 +352,13 @@ public final class ColgramPersistentBackup {
             if (hasAnyLocalAccount(app)) {
                 return false;
             }
-            File privFile = new File(new File(app.getFilesDir(), PRIVATE_BACKUP_DIR), BACKUP_FILENAME);
-            if (!privFile.isFile() || !privFile.canRead() || privFile.length() <= HEADER_LEN) {
+            File privDir = new File(app.getFilesDir(), PRIVATE_BACKUP_DIR);
+            File privFile = new File(privDir, BACKUP_FILENAME);
+            File vaultPrivFile = new File(privDir, PRIVATE_VAULT_DB_BACKUP_FILENAME);
+            boolean hasMain = privFile.isFile() && privFile.canRead() && privFile.length() > HEADER_LEN;
+            boolean hasVault = vaultPrivFile.isFile() && vaultPrivFile.canRead()
+                    && vaultPrivFile.length() > ColgramBackupCodec.STREAM_HEADER_LEN;
+            if (!hasMain && !hasVault) {
                 return false;
             }
             byte[] secret = getOrCreateLocalKeystoreSecret(app, false);
@@ -353,12 +366,31 @@ public final class ColgramPersistentBackup {
                 return false;
             }
             char[] keyChars = bytesToHexChars(secret);
-            byte[] blob = readFileBytes(privFile);
             try {
-                RestoreResult res = restoreFromBytesInternal(app, blob, keyChars, true);
-                if (res.success) {
-                    Log.i(TAG, "AUTO_RESTORE_PRIVATE_OK files=" + res.restoredFiles
-                            + " vaultAccounts=" + res.restoredVaultAccounts);
+                boolean anyRestored = false;
+                int restoredFiles = 0;
+                int restoredVaultAccounts = 0;
+                if (hasMain) {
+                    byte[] blob = readFileBytes(privFile);
+                    RestoreResult res = restoreFromBytesInternal(app, blob, keyChars, true);
+                    if (res.success) {
+                        anyRestored = true;
+                        restoredFiles += res.restoredFiles;
+                        restoredVaultAccounts += res.restoredVaultAccounts;
+                    }
+                }
+                if (hasVault) {
+                    File dbDir = new File(app.getApplicationInfo().dataDir, "databases");
+                    synchronized (BACKUP_LOCK) {
+                        if (restorePrivateVaultDbFromStreamFile(vaultPrivFile, dbDir, keyChars)) {
+                            anyRestored = true;
+                            restoredFiles++;
+                        }
+                    }
+                }
+                if (anyRestored) {
+                    Log.i(TAG, "AUTO_RESTORE_PRIVATE_OK files=" + restoredFiles
+                            + " vaultAccounts=" + restoredVaultAccounts);
                     return true;
                 }
             } finally {
@@ -440,7 +472,37 @@ public final class ColgramPersistentBackup {
         return null;
     }
 
+    private static void ensurePersistedAutoBackupMetaLoaded(Context app) {
+        if (persistedAutoBackupMetaLoaded || app == null) return;
+        try {
+            android.content.SharedPreferences meta = app.getSharedPreferences(PREFS_LOCAL_BACKUP, Context.MODE_PRIVATE);
+            long now = System.currentTimeMillis();
+            long storedLastAt = meta.getLong(KEY_LAST_AUTO_AT_MS, 0L);
+            long storedVaultAt = meta.getLong(KEY_LAST_AUTO_VAULT_AT_MS, 0L);
+            String storedFp = meta.getString(KEY_LAST_AUTO_FP, "");
+            String storedPrefsFp = meta.getString(KEY_LAST_AUTO_PREFS_FP, "");
+            String storedVaultFp = meta.getString(KEY_LAST_AUTO_VAULT_FP, "");
+            if (lastAutoBackupAtMs <= 0L && storedLastAt > 0L && storedLastAt <= now + 60_000L) {
+                lastAutoBackupAtMs = storedLastAt;
+            }
+            if (lastAutoBackupVaultAtMs <= 0L && storedVaultAt > 0L && storedVaultAt <= now + 60_000L) {
+                lastAutoBackupVaultAtMs = storedVaultAt;
+            }
+            if (lastAutoBackupFingerprint.isEmpty() && storedFp != null && !storedFp.isEmpty()) {
+                lastAutoBackupFingerprint = storedFp;
+            }
+            if (lastAutoBackupPrefsFingerprint.isEmpty() && storedPrefsFp != null && !storedPrefsFp.isEmpty()) {
+                lastAutoBackupPrefsFingerprint = storedPrefsFp;
+            }
+            if (lastAutoBackupVaultDbFingerprint.isEmpty() && storedVaultFp != null && !storedVaultFp.isEmpty()) {
+                lastAutoBackupVaultDbFingerprint = storedVaultFp;
+            }
+            persistedAutoBackupMetaLoaded = true;
+        } catch (Throwable ignored) {}
+    }
+
     private static void runScheduledAutoBackup(Context app) {
+        ensurePersistedAutoBackupMetaLoaded(app);
         long now = System.currentTimeMillis();
         long last = lastAutoBackupAtMs;
         long elapsed = now - last;
@@ -467,6 +529,58 @@ public final class ColgramPersistentBackup {
         return previousPrefsFp != null
                 && !previousPrefsFp.isEmpty()
                 && previousPrefsFp.equals(currentPrefsFp);
+    }
+
+    /**
+     * Pure policy gate for heavy {@code colgram_vault.db} auto-backup power & thermal safety.
+     * Allowed ONLY when device is cool ({@code !warmOrHotThermal && temp < 36.0 C}),
+     * battery is healthy while unplugged ({@code charging || (battery >= 25% && !powerSaveMode)}),
+     * AND device is either charging OR screen-off idle ({@code charging || !screenInteractive}).
+     */
+    static boolean isPowerThermalAllowedForVaultAutoBackup(
+            boolean charging,
+            boolean screenInteractive,
+            boolean warmOrHotThermal,
+            int batteryTempTenthsC,
+            int batteryPercent,
+            boolean powerSaveMode) {
+        if (warmOrHotThermal || batteryTempTenthsC >= VAULT_BACKUP_MAX_TEMP_TENTHS_C) {
+            return false;
+        }
+        if (!charging && (batteryPercent < VAULT_BACKUP_MIN_BATTERY_PERCENT || powerSaveMode)) {
+            return false;
+        }
+        return charging || !screenInteractive;
+    }
+
+    static boolean isVaultAutoBackupIntervalElapsed(long nowMs, long lastVaultBackupAtMs) {
+        if (lastVaultBackupAtMs <= 0L) return true;
+        long elapsed = nowMs - lastVaultBackupAtMs;
+        return elapsed < 0L || elapsed >= AUTO_BACKUP_VAULT_MIN_INTERVAL_MS;
+    }
+
+    static boolean shouldIncludeVaultDbInAutoBackup(
+            boolean hasVaultDb,
+            boolean hasExistingVaultBackup,
+            String previousVaultFp,
+            String currentVaultFp,
+            long nowMs,
+            long lastVaultBackupAtMs,
+            boolean charging,
+            boolean screenInteractive,
+            boolean warmOrHotThermal,
+            int batteryTempTenthsC,
+            int batteryPercent,
+            boolean powerSaveMode) {
+        if (!hasVaultDb) return false;
+        boolean vaultChanged = !hasExistingVaultBackup
+                || previousVaultFp == null
+                || previousVaultFp.isEmpty()
+                || !previousVaultFp.equals(currentVaultFp);
+        if (!vaultChanged) return false;
+        if (!isVaultAutoBackupIntervalElapsed(nowMs, lastVaultBackupAtMs)) return false;
+        return isPowerThermalAllowedForVaultAutoBackup(
+                charging, screenInteractive, warmOrHotThermal, batteryTempTenthsC, batteryPercent, powerSaveMode);
     }
 
     static String computePrefsAndAccountsFingerprint(File prefsDir, File filesDir) {
@@ -547,52 +661,55 @@ public final class ColgramPersistentBackup {
 
     private static BackupResult backupPrivateSnapshot(Context app) {
         synchronized (BACKUP_LOCK) {
+            ensurePersistedAutoBackupMetaLoaded(app);
             File dataDir = new File(app.getApplicationInfo().dataDir);
             File prefsDir = new File(dataDir, "shared_prefs");
             File filesDir = app.getFilesDir();
             File dbFile = app.getDatabasePath("colgram_vault.db");
             File outDir = new File(filesDir, PRIVATE_BACKUP_DIR);
             File outFile = new File(outDir, BACKUP_FILENAME);
+            File vaultOutFile = new File(outDir, PRIVATE_VAULT_DB_BACKUP_FILENAME);
 
-            String currentFp = computeMetadataFingerprint(prefsDir, filesDir, dbFile);
+            long nowMs = System.currentTimeMillis();
             String currentPrefsFp = computePrefsAndAccountsFingerprint(prefsDir, filesDir);
-            String prevFp = lastAutoBackupFingerprint;
+            String currentVaultFp = computeVaultDbMetadataFingerprint(dbFile);
             String prevPrefsFp = lastAutoBackupPrefsFingerprint;
-            if (prevFp.isEmpty() || prevPrefsFp.isEmpty()) {
-                try {
-                    android.content.SharedPreferences meta = app.getSharedPreferences(PREFS_LOCAL_BACKUP, Context.MODE_PRIVATE);
-                    if (prevFp.isEmpty()) {
-                        String stored = meta.getString(KEY_LAST_AUTO_FP, "");
-                        if (stored != null && !stored.isEmpty()) {
-                            prevFp = stored;
-                            lastAutoBackupFingerprint = stored;
-                        }
-                    }
-                    if (prevPrefsFp.isEmpty()) {
-                        String storedPrefs = meta.getString(KEY_LAST_AUTO_PREFS_FP, "");
-                        if (storedPrefs != null && !storedPrefs.isEmpty()) {
-                            prevPrefsFp = storedPrefs;
-                            lastAutoBackupPrefsFingerprint = storedPrefs;
-                        }
-                    }
-                } catch (Throwable ignored) {}
-            }
-            if (shouldSkipAutoBackup(prevFp, currentFp, outFile)) {
-                lastAutoBackupVaultDbFingerprint = computeVaultDbMetadataFingerprint(dbFile);
-                lastAutoBackupAtMs = System.currentTimeMillis();
-                return new BackupResult(true, 0, 0, outFile.getAbsolutePath(), "");
+            String prevVaultFp = lastAutoBackupVaultDbFingerprint;
+
+            boolean prefsDirty = !shouldSkipAutoBackup(prevPrefsFp, currentPrefsFp, outFile);
+            boolean hasVaultDb = dbFile != null && dbFile.isFile() && dbFile.length() > 0L;
+            boolean hasVaultBackup = vaultOutFile.isFile()
+                    && vaultOutFile.length() > ColgramBackupCodec.STREAM_HEADER_LEN;
+            boolean vaultChanged = hasVaultDb
+                    && (!hasVaultBackup || prevVaultFp.isEmpty() || !prevVaultFp.equals(currentVaultFp));
+            boolean vaultIntervalReady = isVaultAutoBackupIntervalElapsed(nowMs, lastAutoBackupVaultAtMs);
+
+            boolean vaultEligible = false;
+            boolean vaultDeferredByPowerThermal = false;
+            if (vaultChanged && vaultIntervalReady) {
+                boolean charging = ColgramPowerGuard.isCharging(app);
+                boolean screenInteractive = ColgramPowerGuard.isScreenInteractive(app);
+                boolean warmOrHot = ColgramPowerGuard.isWarmOrHotThermal(app);
+                int tempTenthsC = ColgramPowerGuard.getBatteryTempTenthsC(app);
+                int batteryPct = ColgramPowerGuard.getBatteryPercent(app);
+                boolean powerSave = ColgramPowerGuard.isPowerSaveMode(app);
+                vaultEligible = isPowerThermalAllowedForVaultAutoBackup(
+                        charging, screenInteractive, warmOrHot, tempTenthsC, batteryPct, powerSave);
+                vaultDeferredByPowerThermal = !vaultEligible && dbFile.length() <= MAX_VAULT_DB_BYTES;
             }
 
-            // Defer vault-DB/manifest-only backups when screen is off or device is thermally throttled
-            // (>= MODERATE / 40C); never defer when prefs or accounts changed or no backup exists yet.
-            boolean hasExistingBackup = outFile.isFile() && outFile.length() > HEADER_LEN;
-            if (shouldDeferAutoBackup(
-                    hasExistingBackup,
-                    ColgramPowerGuard.isScreenInteractive(app),
-                    ColgramPowerGuard.isThermalThrottled(app),
-                    prevPrefsFp,
-                    currentPrefsFp)) {
-                return new BackupResult(false, 0, 0, outFile.getAbsolutePath(), ERROR_DEFERRED_POWER_THERMAL);
+            if (!prefsDirty && !vaultEligible) {
+                if (vaultDeferredByPowerThermal) {
+                    return new BackupResult(false, 0, 0, outFile.getAbsolutePath(), ERROR_DEFERRED_POWER_THERMAL);
+                }
+                lastAutoBackupAtMs = nowMs;
+                try {
+                    app.getSharedPreferences(PREFS_LOCAL_BACKUP, Context.MODE_PRIVATE)
+                            .edit()
+                            .putLong(KEY_LAST_AUTO_AT_MS, nowMs)
+                            .apply();
+                } catch (Throwable ignored) {}
+                return new BackupResult(true, 0, 0, outFile.getAbsolutePath(), "");
             }
 
             byte[] secret = getOrCreateLocalKeystoreSecret(app, true);
@@ -603,38 +720,90 @@ public final class ColgramPersistentBackup {
             Arrays.fill(secret, (byte) 0);
             try {
                 int activeAccounts = countLocalActiveAccounts(app);
-                Map<String, byte[]> decryptedVault = ColgramAccountManager.exportDecryptedVaultBundles(app);
-                int totalAccounts = activeAccounts + decryptedVault.size();
+                Map<String, byte[]> decryptedVault = (prefsDirty || activeAccounts == 0)
+                        ? ColgramAccountManager.exportDecryptedVaultBundles(app)
+                        : null;
+                int totalAccounts = activeAccounts + (decryptedVault != null ? decryptedVault.size() : 0);
                 if (totalAccounts == 0) {
                     return new BackupResult(false, 0, 0, "", "Нет активных аккаунтов для сохранения");
                 }
-                Map<String, byte[]> entries = collectSnapshotEntries(app, decryptedVault, true);
-                if (entries.isEmpty()) {
-                    return new BackupResult(false, 0, 0, "", "Нет данных для копирования");
+
+                int backedUpFiles = 0;
+                boolean prefsBackedUp = false;
+                boolean vaultBackedUp = false;
+                String vaultError = "";
+
+                if (prefsDirty) {
+                    Map<String, byte[]> entries = collectSnapshotEntries(app, decryptedVault, true);
+                    if (!entries.isEmpty()) {
+                        byte[] plain = encodeSnapshot(entries, System.currentTimeMillis());
+                        byte[] encrypted;
+                        try {
+                            encrypted = encryptEnvelope(plain, keyMat, false);
+                        } finally {
+                            ColgramCryptoVault.zeroize(plain);
+                        }
+                        writeAtomic(outFile, encrypted);
+                        notifySystemBackupAgent();
+                        backedUpFiles += entries.size();
+                        prefsBackedUp = true;
+                    }
                 }
-                byte[] plain = encodeSnapshot(entries, System.currentTimeMillis());
-                byte[] encrypted;
-                try {
-                    encrypted = encryptEnvelope(plain, keyMat, false);
-                } finally {
-                    ColgramCryptoVault.zeroize(plain);
+
+                if (vaultEligible && dbFile != null && dbFile.isFile() && dbFile.length() > 0L) {
+                    try {
+                        if (dbFile.length() <= MAX_VAULT_DB_BYTES) {
+                            File walFile = new File(dbFile.getAbsolutePath() + "-wal");
+                            boolean walNonEmpty = walFile.isFile() && walFile.length() > 0L;
+                            if (walNonEmpty || !currentVaultFp.equals(prevVaultFp)) {
+                                try {
+                                    ColgramDatabase.getInstance(app).compactOwnDatabase();
+                                } catch (Throwable ignored) {}
+                            }
+                            if (dbFile.isFile() && dbFile.length() > 0L && dbFile.length() <= MAX_VAULT_DB_BYTES) {
+                                backupPrivateVaultDbStreaming(dbFile, vaultOutFile, keyMat);
+                                cachedVaultDbGzRef = null;
+                                backedUpFiles++;
+                                vaultBackedUp = true;
+                            }
+                        } else {
+                            vaultError = "colgram_vault.db exceeds MAX_VAULT_DB_BYTES";
+                        }
+                    } catch (Throwable vt) {
+                        Log.w(TAG, "Private streaming vault DB backup failed: " + vt.getMessage());
+                        vaultError = vt.getMessage() != null ? vt.getMessage() : "vault_db_backup_failed";
+                    }
                 }
-                writeAtomic(outFile, encrypted);
-                notifySystemBackupAgent();
-                lastAutoBackupAtMs = System.currentTimeMillis();
+
+                if (!prefsBackedUp && !vaultBackedUp) {
+                    return new BackupResult(false, 0, 0, "",
+                            !vaultError.isEmpty() ? vaultError : "Нет данных для копирования");
+                }
+
+                long doneMs = System.currentTimeMillis();
+                lastAutoBackupAtMs = doneMs;
                 String postFp = computeMetadataFingerprint(prefsDir, filesDir, dbFile);
-                String postPrefsFp = computePrefsAndAccountsFingerprint(prefsDir, filesDir);
                 lastAutoBackupFingerprint = postFp;
-                lastAutoBackupPrefsFingerprint = postPrefsFp;
-                lastAutoBackupVaultDbFingerprint = computeVaultDbMetadataFingerprint(dbFile);
+                android.content.SharedPreferences.Editor ed =
+                        app.getSharedPreferences(PREFS_LOCAL_BACKUP, Context.MODE_PRIVATE).edit();
+                ed.putLong(KEY_LAST_AUTO_AT_MS, doneMs);
+                ed.putString(KEY_LAST_AUTO_FP, postFp);
+                if (prefsBackedUp) {
+                    String postPrefsFp = computePrefsAndAccountsFingerprint(prefsDir, filesDir);
+                    lastAutoBackupPrefsFingerprint = postPrefsFp;
+                    ed.putString(KEY_LAST_AUTO_PREFS_FP, postPrefsFp);
+                }
+                if (vaultBackedUp) {
+                    String postVaultFp = computeVaultDbMetadataFingerprint(dbFile);
+                    lastAutoBackupVaultAtMs = doneMs;
+                    lastAutoBackupVaultDbFingerprint = postVaultFp;
+                    ed.putLong(KEY_LAST_AUTO_VAULT_AT_MS, doneMs);
+                    ed.putString(KEY_LAST_AUTO_VAULT_FP, postVaultFp);
+                }
                 try {
-                    app.getSharedPreferences(PREFS_LOCAL_BACKUP, Context.MODE_PRIVATE)
-                            .edit()
-                            .putString(KEY_LAST_AUTO_FP, postFp)
-                            .putString(KEY_LAST_AUTO_PREFS_FP, postPrefsFp)
-                            .apply();
+                    ed.apply();
                 } catch (Throwable ignored) {}
-                return new BackupResult(true, entries.size(), totalAccounts, outFile.getAbsolutePath(), "");
+                return new BackupResult(true, backedUpFiles, totalAccounts, outFile.getAbsolutePath(), "");
             } catch (Throwable t) {
                 Log.w(TAG, "backupPrivateSnapshot failed: " + t.getMessage());
                 return new BackupResult(false, 0, 0, "", t.getMessage());
@@ -729,18 +898,17 @@ public final class ColgramPersistentBackup {
     }
 
     public static byte[] readUriBytes(Context context, Uri uri) throws Exception {
-        try (InputStream in = context.getContentResolver().openInputStream(uri);
-             ByteArrayOutputStream out = new ByteArrayOutputStream(32768)) {
+        try (InputStream in = context.getContentResolver().openInputStream(uri)) {
             if (in == null) throw new IllegalStateException("Не удалось открыть файл");
-            byte[] buf = new byte[16384];
+            ChunkedByteCollector collector = new ChunkedByteCollector(VAULT_DB_SLAB_BYTES, MAX_TOTAL_BYTES);
+            byte[] buf = new byte[VAULT_DB_GZIP_BUFFER_BYTES];
             int n;
-            long total = 0L;
             while ((n = in.read(buf)) != -1) {
-                total += n;
-                if (total > MAX_TOTAL_BYTES) throw new SecurityException("Файл копии слишком большой");
-                out.write(buf, 0, n);
+                if (n > 0) collector.write(buf, 0, n);
             }
-            return out.toByteArray();
+            return collector.toExactByteArray();
+        } catch (IllegalStateException overflow) {
+            throw new SecurityException("Файл копии слишком большой");
         }
     }
 
@@ -974,19 +1142,18 @@ public final class ColgramPersistentBackup {
             }
         }
 
-        // 4. Colgram Anti-Delete / Edit History SQLite vault (checkpoint WAL when needed; explicit error if > 128 MB)
-        File dbFile = app.getDatabasePath("colgram_vault.db");
-        if (dbFile != null && dbFile.isFile() && dbFile.length() > 0L) {
-            File walFile = new File(dbFile.getAbsolutePath() + "-wal");
-            boolean walNonEmpty = walFile.isFile() && walFile.length() > 0L;
-            String preDbMetaFp = computeVaultDbMetadataFingerprint(dbFile);
-            boolean dbChanged = preDbMetaFp.isEmpty() || !preDbMetaFp.equals(lastAutoBackupVaultDbFingerprint);
-            if (!isAutoBackup || walNonEmpty || dbChanged) {
+        // 4. Colgram Anti-Delete / Edit History SQLite vault:
+        //    - Manual exports (isAutoBackup == false): ALWAYS include full colgram_vault.db immediately.
+        //    - Auto-backup (isAutoBackup == true): handled separately by the >= 6h charging/cool+idle
+        //      streaming CGB2 companion backup so prefs/account snapshots stay < 100 KB with zero LOS churn.
+        if (!isAutoBackup) {
+            File dbFile = app.getDatabasePath("colgram_vault.db");
+            if (dbFile != null && dbFile.isFile() && dbFile.length() > 0L) {
                 try {
                     ColgramDatabase.getInstance(app).compactOwnDatabase();
                 } catch (Throwable ignored) {}
+                collectVaultDbEntries(dbFile, entries);
             }
-            collectVaultDbEntries(dbFile, entries);
         }
 
         return entries;
@@ -1143,9 +1310,9 @@ public final class ColgramPersistentBackup {
     /**
      * Collects {@code colgram_vault.db} up to {@link #MAX_VAULT_DB_BYTES} (128 MB):
      * - {@code <= 32 MB}: stored directly as {@code databases/colgram_vault.db}.
-     * - {@code 32..128 MB}: GZIP-compressed at {@link Deflater#BEST_SPEED} (and split into 24 MB chunks if needed)
-     *   with a {@link SoftReference} cache capped at {@link #MAX_CACHED_VAULT_DB_GZ_BYTES} so unchanged DBs are not
-     *   re-compressed when unrelated prefs change.
+     * - {@code 32..128 MB}: GZIP-compressed at {@link Deflater#BEST_SPEED} (and split into 4 MB chunks if needed)
+     *   with a {@link SoftReference} cache capped at {@link #MAX_CACHED_VAULT_DB_GZ_BYTES} (512 KB) so multi-MB
+     *   blobs are never pinned in heap while small compressible DBs avoid redundant re-compression.
      * - {@code > 128 MB}: throws an explicit {@link IllegalStateException} (NEVER silent skip!).
      */
     static void collectVaultDbEntries(File dbFile, Map<String, byte[]> entries) throws Exception {
@@ -1170,7 +1337,7 @@ public final class ColgramPersistentBackup {
             entries.put(VAULT_DB_GZ_ENTRY, cached.compressedBytes);
             return;
         }
-        // Stream-compress large DB (32..128 MB) with BEST_SPEED (level 1) into fixed 512 KB slabs
+        // Stream-compress large DB (32..128 MB) with BEST_SPEED (level 1) into fixed 64 KB slabs
         // to avoid deflate_slow CPU/battery spikes and ByteArrayOutputStream doubling GC churn.
         VAULT_DB_GZIP_COUNT.incrementAndGet();
         ChunkedByteCollector collector = new ChunkedByteCollector(
@@ -1219,11 +1386,82 @@ public final class ColgramPersistentBackup {
         return false;
     }
 
+    /**
+     * Single-pass streaming GZIP (BEST_SPEED, 64 KB) + chunked AES-256-GCM (256 KB blocks)
+     * backup of {@code colgram_vault.db} directly to disk (~640 KB peak heap, zero LOS churn).
+     */
+    static void backupPrivateVaultDbStreaming(File dbFile, File targetFile, char[] keyMat) throws Exception {
+        if (dbFile == null || !dbFile.isFile() || dbFile.length() <= 0L) {
+            throw new IllegalArgumentException("Missing colgram_vault.db");
+        }
+        if (dbFile.length() > MAX_VAULT_DB_BYTES) {
+            long mb = Math.max(1L, (dbFile.length() + (1024L * 1024L) - 1L) / (1024L * 1024L));
+            long maxMb = MAX_VAULT_DB_BYTES / (1024L * 1024L);
+            throw new IllegalStateException(
+                    "База Anti-Delete colgram_vault.db (" + mb + " МБ) превышает лимит резервной копии " + maxMb + " МБ");
+        }
+        File parent = targetFile.getParentFile();
+        if (parent != null && !parent.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            parent.mkdirs();
+        }
+        File tmp = new File(parent, targetFile.getName() + ".cgtmp");
+        try (FileOutputStream fos = new FileOutputStream(tmp)) {
+            ColgramBackupCodec.encryptGzipFileToStream(dbFile, fos, keyMat, false, MAX_VAULT_DB_BYTES);
+            fos.flush();
+            try {
+                fos.getFD().sync();
+            } catch (Throwable ignored) {}
+        } catch (Throwable err) {
+            //noinspection ResultOfMethodCallIgnored
+            tmp.delete();
+            throw err;
+        }
+        if (!tmp.renameTo(targetFile)) {
+            if (!ColgramStorageOptimizer.atomicReplaceFile(tmp, targetFile)) {
+                //noinspection ResultOfMethodCallIgnored
+                tmp.delete();
+                throw new java.io.IOException("Failed to install private vault DB stream backup");
+            }
+        }
+    }
+
+    /** Restores a streaming {@code CGB2} encrypted {@code colgram_vault.db} backup atomically into {@code dbDir}. */
+    static boolean restorePrivateVaultDbFromStreamFile(File streamFile, File dbDir, char[] keyMat) throws Exception {
+        if (streamFile == null || !streamFile.isFile() || dbDir == null || keyMat == null || keyMat.length == 0) {
+            return false;
+        }
+        if (!dbDir.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            dbDir.mkdirs();
+        }
+        File target = new File(dbDir, "colgram_vault.db");
+        File tmp = new File(dbDir, "colgram_vault.db.cgtmp");
+        long written;
+        try (FileInputStream fis = new FileInputStream(streamFile)) {
+            written = ColgramBackupCodec.decryptGzipStreamToFile(fis, tmp, keyMat, MAX_VAULT_DB_BYTES);
+        } catch (Throwable err) {
+            //noinspection ResultOfMethodCallIgnored
+            tmp.delete();
+            throw err;
+        }
+        if (written <= 0L) {
+            //noinspection ResultOfMethodCallIgnored
+            tmp.delete();
+            return false;
+        }
+        installStagedVaultDbUnderLock(dbDir, tmp, target);
+        return true;
+    }
+
     /** Restores plain, GZIP-compressed, or chunked-GZIP {@code colgram_vault.db} safely into {@code dbDir}. */
     static boolean restoreVaultDbEntries(Map<String, byte[]> entries, File dbDir) throws Exception {
         if (entries == null || dbDir == null) return false;
+        InputStream gzStream = null;
         byte[] gzData = entries.get(VAULT_DB_GZ_ENTRY);
-        if (gzData == null) {
+        if (gzData != null && gzData.length > 0) {
+            gzStream = new ByteArrayInputStream(gzData);
+        } else {
             java.util.TreeMap<Integer, byte[]> parts = new java.util.TreeMap<>();
             for (Map.Entry<String, byte[]> e : entries.entrySet()) {
                 String k = e.getKey();
@@ -1235,22 +1473,26 @@ public final class ColgramPersistentBackup {
                 }
             }
             if (!parts.isEmpty()) {
-                ByteArrayOutputStream joined = new ByteArrayOutputStream();
+                Vector<InputStream> streams = new Vector<>(parts.size());
                 for (byte[] chunk : parts.values()) {
-                    joined.write(chunk);
+                    if (chunk.length > 0) {
+                        streams.add(new ByteArrayInputStream(chunk));
+                    }
                 }
-                gzData = joined.toByteArray();
+                if (!streams.isEmpty()) {
+                    gzStream = new SequenceInputStream(streams.elements());
+                }
             }
         }
-        if (gzData == null || gzData.length == 0) {
+        if (gzStream == null) {
             return false;
         }
         if (!dbDir.exists()) dbDir.mkdirs();
         File target = new File(dbDir, "colgram_vault.db");
         File tmp = new File(dbDir, "colgram_vault.db.cgtmp");
-        try (GZIPInputStream gis = new GZIPInputStream(new ByteArrayInputStream(gzData));
+        try (GZIPInputStream gis = new GZIPInputStream(gzStream, VAULT_DB_GZIP_BUFFER_BYTES);
              FileOutputStream fos = new FileOutputStream(tmp)) {
-            byte[] buf = new byte[32768];
+            byte[] buf = new byte[VAULT_DB_GZIP_BUFFER_BYTES];
             long total = 0L;
             int n;
             while ((n = gis.read(buf)) > 0) {
@@ -1583,19 +1825,42 @@ public final class ColgramPersistentBackup {
         if (declared > MAX_TOTAL_BYTES) {
             throw new SecurityException("Файл копии слишком большой: " + declared);
         }
-        try (FileInputStream in = new FileInputStream(f);
-             ByteArrayOutputStream out = new ByteArrayOutputStream((int) Math.max(512, Math.min(declared, 1024 * 1024)))) {
-            byte[] buf = new byte[16384];
-            long total = 0L;
+        if (declared == 0L) {
+            return new byte[0];
+        }
+        try (FileInputStream in = new FileInputStream(f)) {
+            if (declared > 0L) {
+                int expected = (int) declared;
+                byte[] exact = new byte[expected];
+                int offset = 0;
+                while (offset < expected) {
+                    int n = in.read(exact, offset, expected - offset);
+                    if (n <= 0) break;
+                    offset += n;
+                }
+                int extra = in.read();
+                if (extra < 0) {
+                    return offset == expected ? exact : Arrays.copyOf(exact, offset);
+                }
+                ChunkedByteCollector tail = new ChunkedByteCollector(VAULT_DB_SLAB_BYTES, MAX_TOTAL_BYTES);
+                tail.write(exact, 0, offset);
+                tail.write(extra);
+                byte[] buf = new byte[VAULT_DB_GZIP_BUFFER_BYTES];
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    tail.write(buf, 0, n);
+                }
+                return tail.toExactByteArray();
+            }
+            ChunkedByteCollector collector = new ChunkedByteCollector(VAULT_DB_SLAB_BYTES, MAX_TOTAL_BYTES);
+            byte[] buf = new byte[VAULT_DB_GZIP_BUFFER_BYTES];
             int n;
             while ((n = in.read(buf)) > 0) {
-                total += n;
-                if (total > MAX_TOTAL_BYTES) {
-                    throw new SecurityException("Файл копии превышает допустимый лимит");
-                }
-                out.write(buf, 0, n);
+                collector.write(buf, 0, n);
             }
-            return out.toByteArray();
+            return collector.toExactByteArray();
+        } catch (IllegalStateException overflow) {
+            throw new SecurityException("Файл копии превышает допустимый лимит");
         }
     }
 

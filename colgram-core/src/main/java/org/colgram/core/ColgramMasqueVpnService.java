@@ -80,6 +80,9 @@ public final class ColgramMasqueVpnService extends VpnService {
             new java.util.concurrent.atomic.AtomicBoolean(false);
     private final java.util.concurrent.atomic.AtomicBoolean v2Ipv6UpgradeInFlight =
             new java.util.concurrent.atomic.AtomicBoolean(false);
+    private final org.colgram.core.net.MasqueTelegramNat64 v2TelegramNat =
+            new org.colgram.core.net.MasqueTelegramNat64();
+    private volatile long lastV2NatLogMs;
     private volatile java.util.concurrent.atomic.AtomicBoolean activeDialCancelled;
     private volatile java.util.concurrent.atomic.AtomicBoolean activeRaceCancelled;
     private volatile java.util.Set<java.net.Socket> activeRaceSockets;
@@ -1782,6 +1785,7 @@ public final class ColgramMasqueVpnService extends VpnService {
                         org.colgram.core.net.MasqueIdentityStore.loadOrUpgradeIpv6(
                                 getApplicationContext(), deadlineNs, vpnProtect);
                 if (upgraded != null && upgraded.hasTunnelIpv6()) {
+                    v2TelegramNat.setTunnelIpv6(upgraded.tunnelIpv6());
                     Log.i(TAG, "WARP V2 async IPv6 identity upgrade OK v6=" + upgraded.tunnelIpv6Str);
                 }
             } catch (Throwable ex) {
@@ -1907,13 +1911,17 @@ public final class ColgramMasqueVpnService extends VpnService {
                     public void onInboundIpPacket(org.colgram.core.net.MasqueH2Carrier carrier,
                                                   byte[] pkt, int offset, int length) {
                         if (!running || v2Carrier != carrier || pkt == null || length < 20) return;
+                        byte[] natIn = v2TelegramNat.translateInbound(pkt, offset, length);
+                        byte[] writeBuf = (natIn != null) ? natIn : pkt;
+                        int writeOff = (natIn != null) ? 0 : offset;
+                        int writeLen = (natIn != null) ? natIn.length : length;
                         java.io.IOException writeError = null;
                         synchronized (v2TunWriteLock) {
                             if (!running || v2Carrier != carrier) return;
                             java.io.FileOutputStream out = v2TunOut;
                             if (out == null) return;
                             try {
-                                out.write(pkt, offset, length);
+                                out.write(writeBuf, writeOff, writeLen);
                                 repliesWritten++;
                             } catch (java.io.IOException ioe) {
                                 writeError = ioe;
@@ -2009,6 +2017,9 @@ public final class ColgramMasqueVpnService extends VpnService {
         };
         InetAddress ipV4 = InetAddress.getByAddress(v4Bytes);
         byte[] v6Bytes = identity.tunnelIpv6();
+        v2TelegramNat.clear();
+        v2TelegramNat.setTunnelIpv6(v6Bytes);
+        lastV2NatLogMs = 0L;
         lastTrace = "warp=on\nedge=" + opened.getEdgeIp() + "\nmode=" + opened.getTlsMode();
 
         android.net.ConnectivityManager cm =
@@ -2220,15 +2231,34 @@ public final class ColgramMasqueVpnService extends VpnService {
                     }
                     if (rejected) continue;
                 }
-                int prio = classifyTunPacketPriority(buffer, read);
-                if (opened.tryEnqueueIpPacket(buffer, 0, read, prio)) {
-                    packetsHandled++;
+                byte[] natOut = v2TelegramNat.translateOutbound(buffer, 0, read);
+                if (natOut != null) {
+                    if (org.colgram.core.net.MasqueTelegramNat64.isTcpSyn(natOut, 0, natOut.length)) {
+                        long nowMs = android.os.SystemClock.elapsedRealtime();
+                        long prevMs = lastV2NatLogMs;
+                        if (prevMs == 0L || nowMs < prevMs || (nowMs - prevMs) >= 30_000L) {
+                            lastV2NatLogMs = nowMs;
+                            Log.i(TAG, "WARP V2 NAT64 Telegram DC: "
+                                    + org.colgram.core.net.MasqueTelegramNat64.describeTranslation(
+                                            buffer, 0, read, natOut));
+                        }
+                    }
+                    int prio = classifyTunPacketPriority(natOut, natOut.length);
+                    if (opened.enqueueOwnedIpPacket(natOut, prio)) {
+                        packetsHandled++;
+                    }
+                } else {
+                    int prio = classifyTunPacketPriority(buffer, read);
+                    if (opened.tryEnqueueIpPacket(buffer, 0, read, prio)) {
+                        packetsHandled++;
+                    }
                 }
             }
         } finally {
             synchronized (v2TunWriteLock) {
                 if (v2TunOut == tunOut) {
                     v2TunOut = null;
+                    v2TelegramNat.clear();
                 }
             }
             try { tunOut.close(); } catch (Throwable ignored) {}
@@ -2787,6 +2817,7 @@ public final class ColgramMasqueVpnService extends VpnService {
         v2Carrier = null;
         java.io.FileOutputStream tunOutToClose = v2TunOut;
         v2TunOut = null;
+        v2TelegramNat.clear();
         closeResourcesAsync(carrierToClose, tunOutToClose, null, "service-stop");
         // Only this isolated process owns the native library. Teardown never loads
         // a Go runtime into Telegram's UI and never blocks Android's lifecycle thread.

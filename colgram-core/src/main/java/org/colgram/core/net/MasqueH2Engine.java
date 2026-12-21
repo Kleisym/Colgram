@@ -2195,6 +2195,7 @@ public final class MasqueH2Engine {
                 srcIp = (dstIp.length == 16 && srcV6 != null) ? srcV6 : srcV4;
                 bulk = isBulkDestination(dstIp, reqHost, dstPort);
             }
+            dstPort = normalizeSocksTargetPort(dstIp, dstPort);
 
             MasqueH2Carrier carrier = pickCarrierForFlow(bulk);
             if (carrier == null && running && online && !isSuspended()) {
@@ -2388,6 +2389,13 @@ public final class MasqueH2Engine {
         }
         int p = nextEphemeralPort.getAndIncrement();
         return 49_152 + Math.floorMod(p, 15_000);
+    }
+
+    public static int normalizeSocksTargetPort(byte[] dstIp, int dstPort) {
+        if (dstPort == 5222 && MasqueTelegramNat64.isDc2OrDc4Ipv6(dstIp)) {
+            return 443;
+        }
+        return dstPort;
     }
 
     public static boolean isBulkDestination(byte[] dstIp, String host, int dstPort) {

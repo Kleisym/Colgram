@@ -23,14 +23,21 @@ public final class ColgramPowerGuard {
     public static final int THERMAL_WARM = 1;
     public static final int THERMAL_HOT = 2;
 
+    /** Proactive Cool-Lock UI/housekeeping thermal hysteresis thresholds (tenths of °C). */
+    public static final int COOL_LOCK_ENTER_TEMP_TENTHS_C = 365;
+    public static final int COOL_LOCK_EXIT_TEMP_TENTHS_C = 350;
+
     private static final int THROTTLE_BELOW_PERCENT = 20;
     private static final int WARM_TEMP_TENTHS_C = 380;
     private static final int HOT_TEMP_TENTHS_C = 400;
     private static final long BATTERY_CACHE_MS = 15_000L;
+    private static final long BATTERY_IDLE_COOL_CACHE_MS = 30_000L;
     private static final long POWER_SAVE_CACHE_MS = 15_000L;
     private static final long DEVICE_IDLE_CACHE_MS = 15_000L;
     private static final long SCREEN_INTERACTIVE_CACHE_MS = 15_000L;
     private static final long THERMAL_CACHE_MS = 5_000L;
+    private static final long THERMAL_COOL_CACHE_MS = 10_000L;
+    private static final long THERMAL_SCREEN_OFF_CACHE_MS = 20_000L;
 
     private static volatile IntentFilter batteryChangedFilter;
     private static volatile long cachedBatteryUpdatedAtMs = 0L;
@@ -46,9 +53,11 @@ public final class ColgramPowerGuard {
     private static volatile boolean cachedScreenInteractive = true;
     private static volatile long cachedThermalUpdatedAtMs = 0L;
     private static volatile int cachedThermalStatus = 0;
+    private static volatile boolean coolLockLatched = false;
     private static final AtomicBoolean powerSaveReceiverRegistered = new AtomicBoolean(false);
     private static final AtomicBoolean deviceIdleReceiverRegistered = new AtomicBoolean(false);
     private static final AtomicBoolean screenStateReceiverRegistered = new AtomicBoolean(false);
+    private static final AtomicBoolean powerConnectionReceiverRegistered = new AtomicBoolean(false);
 
     private ColgramPowerGuard() {
     }
@@ -70,13 +79,59 @@ public final class ColgramPowerGuard {
         }
     }
 
+    private static void registerPowerConnectionReceiverOnce(Context context) {
+        if (powerConnectionReceiverRegistered.get()) return;
+        Context app = context.getApplicationContext();
+        if (app == null || !powerConnectionReceiverRegistered.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            BroadcastReceiver receiver = new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context c, Intent intent) {
+                    String action = intent != null ? intent.getAction() : null;
+                    if (Intent.ACTION_POWER_CONNECTED.equals(action)) {
+                        cachedCharging = true;
+                    } else if (Intent.ACTION_POWER_DISCONNECTED.equals(action)) {
+                        cachedCharging = false;
+                    }
+                    cachedBatteryUpdatedAtMs = 0L;
+                    ColgramOptimizer.invalidateMotionSnapshot();
+                }
+            };
+            IntentFilter filter = new IntentFilter();
+            filter.addAction(Intent.ACTION_POWER_CONNECTED);
+            filter.addAction(Intent.ACTION_POWER_DISCONNECTED);
+            if (Build.VERSION.SDK_INT >= 33) {
+                app.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                app.registerReceiver(receiver, filter);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void updateCoolLockLatch(int thermalStatus, int tempTenthsC) {
+        boolean prev = coolLockLatched;
+        boolean next = evaluateCoolLock(prev, thermalStatus, tempTenthsC);
+        if (next != prev) {
+            coolLockLatched = next;
+            ColgramOptimizer.invalidateMotionSnapshot();
+        }
+    }
+
     private static void refreshBatterySnapshotIfNeeded(Context context) {
         if (context == null) return;
         long now = elapsedMs();
         long prev = cachedBatteryUpdatedAtMs;
-        if (prev > 0L && now - prev >= 0L && now - prev < BATTERY_CACHE_MS) {
+        long ttl = (!cachedScreenInteractive && !coolLockLatched && !cachedCharging
+                && cachedTempTenthsC < COOL_LOCK_ENTER_TEMP_TENTHS_C)
+                ? BATTERY_IDLE_COOL_CACHE_MS
+                : BATTERY_CACHE_MS;
+        if (prev > 0L && now - prev >= 0L && now - prev < ttl) {
             return;
         }
+        registerPowerConnectionReceiverOnce(context);
         try {
             Intent battery = context.registerReceiver(null, getBatteryChangedFilter());
             if (battery == null) return;
@@ -89,7 +144,8 @@ public final class ColgramPowerGuard {
                     || plugged != 0;
             cachedBatteryPercent = (level >= 0 && scale > 0) ? (level * 100 / scale) : 100;
             cachedTempTenthsC = battery.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0);
-            cachedBatteryUpdatedAtMs = now;
+            cachedBatteryUpdatedAtMs = now > 0L ? now : 1L;
+            updateCoolLockLatch(cachedThermalStatus, cachedTempTenthsC);
         } catch (Throwable ignored) {}
     }
 
@@ -277,9 +333,39 @@ public final class ColgramPowerGuard {
 
     /** True when the device is currently plugged into AC, USB, or wireless charging. */
     public static boolean isCharging(Context context) {
-        if (context == null) return false;
-        refreshBatterySnapshotIfNeeded(context);
+        if (context != null) {
+            refreshBatterySnapshotIfNeeded(context);
+        }
         return cachedCharging;
+    }
+
+    /** Cached battery temperature in tenths of °C (e.g. 365 == 36.5 °C), or 0 when unavailable. */
+    public static int getBatteryTempTenthsC(Context context) {
+        if (context != null) {
+            refreshBatterySnapshotIfNeeded(context);
+        }
+        return cachedTempTenthsC;
+    }
+
+    /** Cached battery temperature in °C (e.g. 36.5f), or 0.0f when unavailable. */
+    public static float getBatteryTempCelsius(Context context) {
+        return getBatteryTempTenthsC(context) / 10.0f;
+    }
+
+    /** Cached battery percentage [0..100] (100 when unknown/null context). */
+    public static int getBatteryPercent(Context context) {
+        if (context != null) {
+            refreshBatterySnapshotIfNeeded(context);
+        }
+        return cachedBatteryPercent;
+    }
+
+    /** Cached Android thermal status (0 == NONE, 1 == LIGHT, 2 == MODERATE, ...). */
+    public static int getCachedThermalStatus(Context context) {
+        if (context != null) {
+            return refreshThermalStatusIfNeeded(context);
+        }
+        return cachedThermalStatus;
     }
 
     /** Classifies Android thermal status and battery temperature (in tenths of °C) into COOL/WARM/HOT. */
@@ -293,13 +379,33 @@ public final class ColgramPowerGuard {
         return THERMAL_COOL;
     }
 
+    /**
+     * Pure hysteresis evaluator for the Cool-Lock UI/housekeeping thermal governor:
+     * enters at >= 36.5 °C ({@link #COOL_LOCK_ENTER_TEMP_TENTHS_C}) or {@code THERMAL_STATUS_LIGHT}+
+     * and stays latched until temperature cools to <= 35.0 °C ({@link #COOL_LOCK_EXIT_TEMP_TENTHS_C})
+     * with {@code thermalStatus == NONE} so decorative animation throttling never flaps.
+     */
+    static boolean evaluateCoolLock(boolean previouslyLatched, int thermalStatus, int tempTenthsC) {
+        if (thermalStatus >= PowerManager.THERMAL_STATUS_LIGHT
+                || tempTenthsC >= COOL_LOCK_ENTER_TEMP_TENTHS_C) {
+            return true;
+        }
+        return previouslyLatched && tempTenthsC > COOL_LOCK_EXIT_TEMP_TENTHS_C;
+    }
+
     private static int refreshThermalStatusIfNeeded(Context context) {
         if (context == null || Build.VERSION.SDK_INT < 29) {
-            return 0;
+            return cachedThermalStatus;
         }
         long now = elapsedMs();
         long prev = cachedThermalUpdatedAtMs;
-        if (prev > 0L && now - prev >= 0L && now - prev < THERMAL_CACHE_MS) {
+        long ttl = !cachedScreenInteractive
+                ? THERMAL_SCREEN_OFF_CACHE_MS
+                : ((coolLockLatched || cachedThermalStatus >= PowerManager.THERMAL_STATUS_LIGHT
+                        || cachedTempTenthsC >= COOL_LOCK_ENTER_TEMP_TENTHS_C)
+                        ? THERMAL_CACHE_MS
+                        : THERMAL_COOL_CACHE_MS);
+        if (prev > 0L && now - prev >= 0L && now - prev < ttl) {
             return cachedThermalStatus;
         }
         try {
@@ -307,6 +413,7 @@ public final class ColgramPowerGuard {
             int status = pm != null ? pm.getCurrentThermalStatus() : 0;
             cachedThermalStatus = status;
             cachedThermalUpdatedAtMs = now > 0L ? now : 1L;
+            updateCoolLockLatch(status, cachedTempTenthsC);
             return status;
         } catch (Throwable ignored) {
             return cachedThermalStatus;
@@ -318,10 +425,28 @@ public final class ColgramPowerGuard {
      * or {@link #THERMAL_HOT} (>= 40.0 C or THERMAL_STATUS_MODERATE+).
      */
     public static int getThermalLevel(Context context) {
-        if (context == null) return THERMAL_COOL;
+        if (context == null) {
+            return classifyThermalLevel(cachedThermalStatus, cachedTempTenthsC);
+        }
         int status = refreshThermalStatusIfNeeded(context);
         refreshBatterySnapshotIfNeeded(context);
         return classifyThermalLevel(status, cachedTempTenthsC);
+    }
+
+    /**
+     * True when proactive Cool-Lock thermal protection is active (battery >= 36.5 °C or
+     * THERMAL_STATUS_LIGHT+, latched with hysteresis down to <= 35.0 °C). Smoothly steps down
+     * decorative animations and defers non-essential housekeeping/backups without ever pausing
+     * live Telegram message delivery.
+     */
+    public static boolean isCoolLockActive(Context context) {
+        if (context == null) {
+            return coolLockLatched;
+        }
+        int status = refreshThermalStatusIfNeeded(context);
+        refreshBatterySnapshotIfNeeded(context);
+        updateCoolLockLatch(status, cachedTempTenthsC);
+        return coolLockLatched;
     }
 
     /** True when the device is warm or hot (>= 38.0 C or THERMAL_STATUS_LIGHT+). */
@@ -378,6 +503,7 @@ public final class ColgramPowerGuard {
     /**
      * Adaptive eco multiplier for periodic background heartbeats:
      * - 1x (60s) when screen is ON and battery/thermals are healthy
+     * - 4x (4m) when proactive Cool-Lock (>= 36.5 C with hysteresis) is active
      * - 5x (5m) when screen is OFF (pocket/idle; native MTProto socket stays connected in kernel)
      * - 6x (6m) when the device is warm (>= 38.0 C or THERMAL_STATUS_LIGHT)
      * - 8x (8m) when Power Saver, Doze, hot thermal (>= 40.0 C), or low battery (<= 20%) is active
@@ -392,7 +518,32 @@ public final class ColgramPowerGuard {
         if (!isScreenInteractive(context)) {
             return 5;
         }
+        if (isCoolLockActive(context)) {
+            return 4;
+        }
         return 1;
+    }
+
+    /** Pure-JVM test helper seeding cached battery/power/thermal snapshot without Android Binder IPC. */
+    static void seedSnapshotForTest(boolean charging, int batteryPercent, int tempTenthsC,
+                                    int thermalStatus, boolean powerSave, boolean deviceIdle,
+                                    boolean screenInteractive) {
+        long now = elapsedMs();
+        long stamp = now > 0L ? now : 1L;
+        cachedCharging = charging;
+        cachedBatteryPercent = batteryPercent;
+        cachedTempTenthsC = tempTenthsC;
+        cachedBatteryUpdatedAtMs = stamp;
+        cachedThermalStatus = thermalStatus;
+        cachedThermalUpdatedAtMs = stamp;
+        cachedPowerSaveMode = powerSave;
+        cachedPowerSaveUpdatedAtMs = stamp;
+        cachedDeviceIdle = deviceIdle;
+        cachedDeviceIdleUpdatedAtMs = stamp;
+        cachedScreenInteractive = screenInteractive;
+        cachedScreenInteractiveUpdatedAtMs = stamp;
+        coolLockLatched = evaluateCoolLock(coolLockLatched, thermalStatus, tempTenthsC);
+        ColgramOptimizer.invalidateMotionSnapshot();
     }
 
     /** Pure-JVM test reset for cached power/thermal snapshots. */
@@ -409,6 +560,7 @@ public final class ColgramPowerGuard {
         cachedScreenInteractive = true;
         cachedThermalUpdatedAtMs = 0L;
         cachedThermalStatus = 0;
+        coolLockLatched = false;
         ColgramOptimizer.invalidateMotionSnapshot();
     }
 }

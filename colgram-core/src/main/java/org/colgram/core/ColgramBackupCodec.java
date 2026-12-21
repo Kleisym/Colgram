@@ -4,13 +4,26 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
+import java.io.EOFException;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.security.GeneralSecurityException;
+import java.security.SecureRandom;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.zip.Deflater;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
+
+import javax.crypto.Cipher;
+import javax.crypto.spec.GCMParameterSpec;
+import javax.crypto.spec.SecretKeySpec;
 
 /**
  * Pure-Java snapshot codec and AES-256-GCM encrypted envelope for {@link ColgramPersistentBackup}.
@@ -19,15 +32,28 @@ import java.util.zip.GZIPOutputStream;
 public final class ColgramBackupCodec {
 
     static final byte[] ENVELOPE_MAGIC = new byte[]{'C', 'G', 'B', '1'};
+    static final byte[] STREAM_MAGIC = new byte[]{'C', 'G', 'B', '2'};
     static final byte FLAG_DEVICE_KEY = 0x00;
     static final byte FLAG_USER_PASSPHRASE = 0x01;
     static final int SALT_LEN = 16;
     static final int HEADER_LEN = ENVELOPE_MAGIC.length + 1 + SALT_LEN;
+    static final int STREAM_NONCE_PREFIX_LEN = 8;
+    static final int STREAM_HEADER_LEN = STREAM_MAGIC.length + 1 + SALT_LEN + STREAM_NONCE_PREFIX_LEN;
 
     static final int SNAPSHOT_MAGIC = 0x43474256; // "CGBV"
     static final int SNAPSHOT_VERSION = 1;
     static final int MAX_ENTRY_BYTES = 32 * 1024 * 1024;
     static final int MAX_TOTAL_BYTES = 96 * 1024 * 1024;
+    static final int STREAM_BUFFER_BYTES = 65536;
+    static final int STREAM_CHUNK_PLAIN_BYTES = 256 * 1024;
+
+    private static final int CODEC_SLAB_BYTES = 65536;
+    private static final int MAX_SNAPSHOT_GZIP_BYTES = MAX_TOTAL_BYTES + (4 * 1024 * 1024);
+    private static final byte VAULT_BLOB_MAGIC = 0x43;
+    private static final int GCM_IV_LEN = 12;
+    private static final int GCM_TAG_BITS = 128;
+    private static final int GCM_TAG_BYTES = 16;
+    private static final SecureRandom RANDOM = new SecureRandom();
 
     private ColgramBackupCodec() {}
 
@@ -42,24 +68,102 @@ public final class ColgramBackupCodec {
                 || path.startsWith("account_export/");
     }
 
-    public static byte[] encodeSnapshot(Map<String, byte[]> entries, long createdAtMs) throws Exception {
+    private static boolean isPreCompressedEntryPath(String path) {
+        if (path == null) return false;
+        return path.endsWith(".gz") || path.contains(".gz.part");
+    }
+
+    /**
+     * Fixed 64 KB slab buffer avoiding {@link ByteArrayOutputStream} exponential doubling copies
+     * and giant transient LOS allocations when encoding large snapshots.
+     */
+    private static final class CodecSlabBuffer extends OutputStream {
+        private final int slabSize;
+        private final int maxBytes;
+        private final ArrayList<byte[]> slabs = new ArrayList<>();
+        private final byte[] singleByte = new byte[1];
+        private int slabPos = 0;
+        private int totalBytes = 0;
+
+        CodecSlabBuffer(int slabSize, int maxBytes) {
+            this.slabSize = slabSize;
+            this.maxBytes = maxBytes;
+        }
+
+        @Override
+        public void write(int b) {
+            singleByte[0] = (byte) b;
+            write(singleByte, 0, 1);
+        }
+
+        @Override
+        public void write(byte[] b, int off, int len) {
+            if (b == null || len <= 0) return;
+            if (len > maxBytes - totalBytes) {
+                throw new IllegalStateException("Encoded snapshot exceeded size limit");
+            }
+            int remaining = len;
+            int srcPos = off;
+            while (remaining > 0) {
+                if (slabs.isEmpty() || slabPos == slabSize) {
+                    slabs.add(new byte[slabSize]);
+                    slabPos = 0;
+                }
+                byte[] slab = slabs.get(slabs.size() - 1);
+                int n = Math.min(remaining, slabSize - slabPos);
+                System.arraycopy(b, srcPos, slab, slabPos, n);
+                slabPos += n;
+                srcPos += n;
+                remaining -= n;
+                totalBytes += n;
+            }
+        }
+
+        byte[] toExactByteArray() {
+            byte[] out = new byte[totalBytes];
+            int dstPos = 0;
+            int remaining = totalBytes;
+            for (int i = 0; i < slabs.size() && remaining > 0; i++) {
+                byte[] slab = slabs.get(i);
+                int n = Math.min(remaining, slab.length);
+                System.arraycopy(slab, 0, out, dstPos, n);
+                dstPos += n;
+                remaining -= n;
+            }
+            return out;
+        }
+    }
+
+    public static void encodeSnapshotToStream(Map<String, byte[]> entries, long createdAtMs, OutputStream out)
+            throws Exception {
         if (entries == null || entries.isEmpty()) {
             throw new IllegalArgumentException("Snapshot entries empty");
         }
-        ByteArrayOutputStream rawOut = new ByteArrayOutputStream(16384);
-        try (GZIPOutputStream gz = new GZIPOutputStream(rawOut) {
+        if (out == null) {
+            throw new IllegalArgumentException("Snapshot output stream null");
+        }
+        int validCount = 0;
+        boolean allPreCompressed = true;
+        for (Map.Entry<String, byte[]> e : entries.entrySet()) {
+            if (isAllowedRelativePath(e.getKey()) && e.getValue() != null) {
+                validCount++;
+                if (!isPreCompressedEntryPath(e.getKey())) {
+                    allPreCompressed = false;
+                }
+            }
+        }
+        final int compressionLevel = (validCount > 0 && allPreCompressed)
+                ? Deflater.NO_COMPRESSION
+                : Deflater.BEST_SPEED;
+        try (GZIPOutputStream gz = new GZIPOutputStream(out, STREAM_BUFFER_BYTES) {
                  {
-                     def.setLevel(Deflater.BEST_SPEED);
+                     def.setLevel(compressionLevel);
                  }
              };
              DataOutputStream dos = new DataOutputStream(gz)) {
             dos.writeInt(SNAPSHOT_MAGIC);
             dos.writeInt(SNAPSHOT_VERSION);
             dos.writeLong(createdAtMs);
-            int validCount = 0;
-            for (Map.Entry<String, byte[]> e : entries.entrySet()) {
-                if (isAllowedRelativePath(e.getKey()) && e.getValue() != null) validCount++;
-            }
             dos.writeInt(validCount);
             for (Map.Entry<String, byte[]> e : entries.entrySet()) {
                 if (!isAllowedRelativePath(e.getKey()) || e.getValue() == null) continue;
@@ -72,8 +176,17 @@ public final class ColgramBackupCodec {
                 if (val.length > 0) dos.write(val);
             }
             dos.flush();
+            gz.finish();
         }
-        return rawOut.toByteArray();
+    }
+
+    public static byte[] encodeSnapshot(Map<String, byte[]> entries, long createdAtMs) throws Exception {
+        if (entries == null || entries.isEmpty()) {
+            throw new IllegalArgumentException("Snapshot entries empty");
+        }
+        CodecSlabBuffer rawOut = new CodecSlabBuffer(CODEC_SLAB_BYTES, MAX_SNAPSHOT_GZIP_BYTES);
+        encodeSnapshotToStream(entries, createdAtMs, rawOut);
+        return rawOut.toExactByteArray();
     }
 
     public static Map<String, byte[]> decodeSnapshot(byte[] gzipped) throws Exception {
@@ -82,7 +195,7 @@ public final class ColgramBackupCodec {
         }
         Map<String, byte[]> out = new LinkedHashMap<>();
         long totalBytes = 0L;
-        try (GZIPInputStream gz = new GZIPInputStream(new ByteArrayInputStream(gzipped));
+        try (GZIPInputStream gz = new GZIPInputStream(new ByteArrayInputStream(gzipped), STREAM_BUFFER_BYTES);
              DataInputStream dis = new DataInputStream(gz)) {
             int magic = dis.readInt();
             if (magic != SNAPSHOT_MAGIC) {
@@ -139,10 +252,22 @@ public final class ColgramBackupCodec {
 
         byte[] key = ColgramCryptoVault.deriveKey(keyMaterial, salt);
         try {
-            byte[] cipherBlob = ColgramCryptoVault.encryptWithAad(key, snapshotPlain, header);
-            byte[] out = new byte[HEADER_LEN + cipherBlob.length];
+            byte[] iv = new byte[GCM_IV_LEN];
+            RANDOM.nextBytes(iv);
+            Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+            SecretKeySpec k = new SecretKeySpec(key, "AES");
+            c.init(Cipher.ENCRYPT_MODE, k, new GCMParameterSpec(GCM_TAG_BITS, iv));
+            c.updateAAD(header);
+            int bodyOffset = HEADER_LEN + 1 + GCM_IV_LEN;
+            int expectedCtLen = c.getOutputSize(snapshotPlain.length);
+            byte[] out = new byte[bodyOffset + expectedCtLen];
             System.arraycopy(header, 0, out, 0, HEADER_LEN);
-            System.arraycopy(cipherBlob, 0, out, HEADER_LEN, cipherBlob.length);
+            out[HEADER_LEN] = VAULT_BLOB_MAGIC;
+            System.arraycopy(iv, 0, out, HEADER_LEN + 1, GCM_IV_LEN);
+            int written = c.doFinal(snapshotPlain, 0, snapshotPlain.length, out, bodyOffset);
+            if (written != expectedCtLen) {
+                return Arrays.copyOf(out, bodyOffset + written);
+            }
             return out;
         } finally {
             ColgramCryptoVault.zeroize(key);
@@ -151,7 +276,7 @@ public final class ColgramBackupCodec {
 
     public static byte[] decryptEnvelope(byte[] envelope, char[] keyMaterial)
             throws GeneralSecurityException {
-        if (envelope == null || envelope.length <= HEADER_LEN + 29) {
+        if (envelope == null || envelope.length <= HEADER_LEN + 1 + GCM_IV_LEN + GCM_TAG_BYTES) {
             throw new GeneralSecurityException("Truncated backup file");
         }
         for (int i = 0; i < ENVELOPE_MAGIC.length; i++) {
@@ -162,14 +287,401 @@ public final class ColgramBackupCodec {
         if (keyMaterial == null || keyMaterial.length == 0) {
             throw new GeneralSecurityException("Missing decryption key");
         }
-        byte[] header = Arrays.copyOfRange(envelope, 0, HEADER_LEN);
+        if (envelope[HEADER_LEN] != VAULT_BLOB_MAGIC) {
+            throw new GeneralSecurityException("bad vault blob");
+        }
         byte[] salt = Arrays.copyOfRange(envelope, ENVELOPE_MAGIC.length + 1, HEADER_LEN);
-        byte[] cipherBlob = Arrays.copyOfRange(envelope, HEADER_LEN, envelope.length);
         byte[] key = ColgramCryptoVault.deriveKey(keyMaterial, salt);
         try {
-            return ColgramCryptoVault.decryptWithAad(key, cipherBlob, header);
+            Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+            SecretKeySpec k = new SecretKeySpec(key, "AES");
+            c.init(Cipher.DECRYPT_MODE, k, new GCMParameterSpec(GCM_TAG_BITS, envelope, HEADER_LEN + 1, GCM_IV_LEN));
+            c.updateAAD(envelope, 0, HEADER_LEN);
+            int ctOffset = HEADER_LEN + 1 + GCM_IV_LEN;
+            return c.doFinal(envelope, ctOffset, envelope.length - ctOffset);
         } finally {
             ColgramCryptoVault.zeroize(key);
+        }
+    }
+
+    // =========================================================================================
+    // Streaming Chunked AES-256-GCM (CGB2) for Large App-Private Vault DB Backups (~640 KB RAM)
+    // =========================================================================================
+
+    public static boolean isStreamEnvelope(byte[] prefix) {
+        if (prefix == null || prefix.length < STREAM_MAGIC.length) return false;
+        for (int i = 0; i < STREAM_MAGIC.length; i++) {
+            if (prefix[i] != STREAM_MAGIC[i]) return false;
+        }
+        return true;
+    }
+
+    private static void writeBeInt32(byte[] dst, int off, int value) {
+        dst[off] = (byte) ((value >>> 24) & 0xFF);
+        dst[off + 1] = (byte) ((value >>> 16) & 0xFF);
+        dst[off + 2] = (byte) ((value >>> 8) & 0xFF);
+        dst[off + 3] = (byte) (value & 0xFF);
+    }
+
+    private static int readBeInt32(byte[] src, int off) {
+        return ((src[off] & 0xFF) << 24)
+                | ((src[off + 1] & 0xFF) << 16)
+                | ((src[off + 2] & 0xFF) << 8)
+                | (src[off + 3] & 0xFF);
+    }
+
+    private static void readFullyOrThrow(InputStream in, byte[] buf, int off, int len) throws IOException {
+        int pos = 0;
+        while (pos < len) {
+            int n = in.read(buf, off + pos, len - pos);
+            if (n < 0) {
+                throw new EOFException("Unexpected EOF in stream backup");
+            }
+            pos += n;
+        }
+    }
+
+    private static final class ChunkedAeadOutputStream extends OutputStream {
+        private final OutputStream out;
+        private final SecretKeySpec secretKey;
+        private final Cipher cipher;
+        private final byte[] iv = new byte[GCM_IV_LEN];
+        private final byte[] aad = new byte[STREAM_HEADER_LEN + 5];
+        private final byte[] chunkHdr = new byte[5];
+        private final byte[] plainBuf = new byte[STREAM_CHUNK_PLAIN_BYTES];
+        private final byte[] ctBuf = new byte[STREAM_CHUNK_PLAIN_BYTES + GCM_TAG_BYTES];
+        private final byte[] singleByte = new byte[1];
+        private int plainPos = 0;
+        private int chunkIndex = 0;
+        private boolean finished = false;
+
+        ChunkedAeadOutputStream(OutputStream out, byte[] key, byte[] header, byte[] noncePrefix)
+                throws GeneralSecurityException {
+            this.out = out;
+            this.secretKey = new SecretKeySpec(key, "AES");
+            this.cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            System.arraycopy(noncePrefix, 0, this.iv, 0, STREAM_NONCE_PREFIX_LEN);
+            System.arraycopy(header, 0, this.aad, 0, STREAM_HEADER_LEN);
+        }
+
+        @Override
+        public void write(int b) throws IOException {
+            singleByte[0] = (byte) b;
+            write(singleByte, 0, 1);
+        }
+
+        @Override
+        public void write(byte[] b, int off, int len) throws IOException {
+            if (finished) {
+                throw new IOException("Stream already finished");
+            }
+            if (b == null || len <= 0) return;
+            int srcPos = off;
+            int remaining = len;
+            while (remaining > 0) {
+                if (plainPos == STREAM_CHUNK_PLAIN_BYTES) {
+                    emitChunk(false);
+                }
+                int n = Math.min(remaining, STREAM_CHUNK_PLAIN_BYTES - plainPos);
+                System.arraycopy(b, srcPos, plainBuf, plainPos, n);
+                plainPos += n;
+                srcPos += n;
+                remaining -= n;
+            }
+        }
+
+        void finish() throws IOException {
+            if (finished) return;
+            emitChunk(true);
+            finished = true;
+            out.flush();
+        }
+
+        void zeroizeBuffers() {
+            Arrays.fill(plainBuf, (byte) 0);
+            Arrays.fill(iv, (byte) 0);
+            Arrays.fill(aad, (byte) 0);
+        }
+
+        private void emitChunk(boolean isFinal) throws IOException {
+            if (chunkIndex < 0) {
+                throw new IOException("Stream chunk index overflow");
+            }
+            byte flagByte = isFinal ? (byte) 1 : (byte) 0;
+            writeBeInt32(iv, STREAM_NONCE_PREFIX_LEN, chunkIndex);
+            writeBeInt32(aad, STREAM_HEADER_LEN, chunkIndex);
+            aad[STREAM_HEADER_LEN + 4] = flagByte;
+            try {
+                cipher.init(Cipher.ENCRYPT_MODE, secretKey, new GCMParameterSpec(GCM_TAG_BITS, iv));
+                cipher.updateAAD(aad);
+                int ctLen = cipher.doFinal(plainBuf, 0, plainPos, ctBuf, 0);
+                writeBeInt32(chunkHdr, 0, ctLen);
+                chunkHdr[4] = flagByte;
+                out.write(chunkHdr, 0, 5);
+                out.write(ctBuf, 0, ctLen);
+                plainPos = 0;
+                chunkIndex++;
+            } catch (GeneralSecurityException gse) {
+                throw new IOException("Stream AEAD encrypt failed", gse);
+            }
+        }
+    }
+
+    private static final class ChunkedAeadInputStream extends InputStream {
+        private final InputStream in;
+        private final SecretKeySpec secretKey;
+        private final Cipher cipher;
+        private final byte[] iv = new byte[GCM_IV_LEN];
+        private final byte[] aad = new byte[STREAM_HEADER_LEN + 5];
+        private final byte[] chunkHdr = new byte[5];
+        private final byte[] ctBuf = new byte[STREAM_CHUNK_PLAIN_BYTES + GCM_TAG_BYTES];
+        private final byte[] plainBuf = new byte[STREAM_CHUNK_PLAIN_BYTES];
+        private final byte[] singleByte = new byte[1];
+        private int plainPos = 0;
+        private int plainLimit = 0;
+        private int chunkIndex = 0;
+        private boolean finalChunkSeen = false;
+        private GeneralSecurityException cryptoError = null;
+
+        ChunkedAeadInputStream(InputStream in, byte[] key, byte[] header, byte[] noncePrefix)
+                throws GeneralSecurityException {
+            this.in = in;
+            this.secretKey = new SecretKeySpec(key, "AES");
+            this.cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            System.arraycopy(noncePrefix, 0, this.iv, 0, STREAM_NONCE_PREFIX_LEN);
+            System.arraycopy(header, 0, this.aad, 0, STREAM_HEADER_LEN);
+        }
+
+        GeneralSecurityException getCryptoError() {
+            return cryptoError;
+        }
+
+        @Override
+        public int read() throws IOException {
+            int n = read(singleByte, 0, 1);
+            return n < 0 ? -1 : (singleByte[0] & 0xFF);
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) throws IOException {
+            if (len <= 0) return 0;
+            if (plainPos >= plainLimit) {
+                int refilled = refill();
+                if (refilled < 0) return -1;
+            }
+            int avail = Math.min(len, plainLimit - plainPos);
+            System.arraycopy(plainBuf, plainPos, b, off, avail);
+            plainPos += avail;
+            return avail;
+        }
+
+        void verifyComplete() throws GeneralSecurityException, IOException {
+            if (cryptoError != null) {
+                throw cryptoError;
+            }
+            while (!finalChunkSeen) {
+                int r = refill();
+                if (r > 0) {
+                    GeneralSecurityException gse = new GeneralSecurityException("Unexpected data after stream payload");
+                    cryptoError = gse;
+                    throw gse;
+                }
+            }
+            if (cryptoError != null) {
+                throw cryptoError;
+            }
+        }
+
+        void zeroizeBuffers() {
+            Arrays.fill(plainBuf, (byte) 0);
+            Arrays.fill(iv, (byte) 0);
+            Arrays.fill(aad, (byte) 0);
+        }
+
+        private int refill() throws IOException {
+            if (finalChunkSeen) return -1;
+            if (chunkIndex < 0) {
+                cryptoError = new GeneralSecurityException("Stream chunk index overflow");
+                throw new IOException(cryptoError.getMessage(), cryptoError);
+            }
+            try {
+                readFullyOrThrow(in, chunkHdr, 0, 5);
+            } catch (EOFException eof) {
+                cryptoError = new GeneralSecurityException("Truncated stream backup");
+                throw new IOException(cryptoError.getMessage(), cryptoError);
+            }
+            int ctLen = readBeInt32(chunkHdr, 0);
+            byte flagByte = chunkHdr[4];
+            if (ctLen < GCM_TAG_BYTES
+                    || ctLen > STREAM_CHUNK_PLAIN_BYTES + GCM_TAG_BYTES
+                    || (flagByte != 0 && flagByte != 1)) {
+                cryptoError = new GeneralSecurityException("Corrupt stream backup chunk header");
+                throw new IOException(cryptoError.getMessage(), cryptoError);
+            }
+            try {
+                readFullyOrThrow(in, ctBuf, 0, ctLen);
+            } catch (EOFException eof) {
+                cryptoError = new GeneralSecurityException("Truncated stream backup chunk");
+                throw new IOException(cryptoError.getMessage(), cryptoError);
+            }
+            writeBeInt32(iv, STREAM_NONCE_PREFIX_LEN, chunkIndex);
+            writeBeInt32(aad, STREAM_HEADER_LEN, chunkIndex);
+            aad[STREAM_HEADER_LEN + 4] = flagByte;
+            try {
+                cipher.init(Cipher.DECRYPT_MODE, secretKey, new GCMParameterSpec(GCM_TAG_BITS, iv));
+                cipher.updateAAD(aad);
+                int plainLen = cipher.doFinal(ctBuf, 0, ctLen, plainBuf, 0);
+                chunkIndex++;
+                if (flagByte == 1) {
+                    if (in.read() != -1) {
+                        cryptoError = new GeneralSecurityException("Trailing data after final stream chunk");
+                        throw new IOException(cryptoError.getMessage(), cryptoError);
+                    }
+                    finalChunkSeen = true;
+                    if (plainLen == 0) {
+                        plainPos = 0;
+                        plainLimit = 0;
+                        return -1;
+                    }
+                } else if (plainLen == 0) {
+                    cryptoError = new GeneralSecurityException("Empty non-final stream chunk");
+                    throw new IOException(cryptoError.getMessage(), cryptoError);
+                }
+                plainPos = 0;
+                plainLimit = plainLen;
+                return plainLen;
+            } catch (GeneralSecurityException gse) {
+                cryptoError = gse;
+                throw new IOException("Stream AEAD decrypt failed", gse);
+            }
+        }
+    }
+
+    /**
+     * Single-pass streaming GZIP ({@link Deflater#BEST_SPEED}, 64 KB buffer) + chunked AES-256-GCM
+     * ({@code CGB2}, 256 KB authenticated chunks) directly from {@code srcFile} to {@code out}.
+     * Keeps peak Java heap under ~640 KB even for 128 MB SQLite databases (zero multi-MB LOS arrays).
+     */
+    public static void encryptGzipFileToStream(
+            File srcFile, OutputStream out, char[] keyMaterial, boolean userPassphrase, long maxSourceBytes)
+            throws Exception {
+        if (srcFile == null || !srcFile.isFile()) {
+            throw new IllegalArgumentException("Missing source file");
+        }
+        if (out == null) {
+            throw new IllegalArgumentException("Missing output stream");
+        }
+        if (keyMaterial == null || keyMaterial.length == 0) {
+            throw new GeneralSecurityException("Empty key material");
+        }
+        if (srcFile.length() > maxSourceBytes) {
+            throw new IllegalStateException("Source file exceeds backup limit");
+        }
+        byte[] salt = ColgramCryptoVault.newSalt();
+        byte[] noncePrefix = new byte[STREAM_NONCE_PREFIX_LEN];
+        RANDOM.nextBytes(noncePrefix);
+        byte[] header = new byte[STREAM_HEADER_LEN];
+        System.arraycopy(STREAM_MAGIC, 0, header, 0, STREAM_MAGIC.length);
+        header[STREAM_MAGIC.length] = userPassphrase ? FLAG_USER_PASSPHRASE : FLAG_DEVICE_KEY;
+        System.arraycopy(salt, 0, header, STREAM_MAGIC.length + 1, SALT_LEN);
+        System.arraycopy(noncePrefix, 0, header, STREAM_MAGIC.length + 1 + SALT_LEN, STREAM_NONCE_PREFIX_LEN);
+
+        byte[] key = ColgramCryptoVault.deriveKey(keyMaterial, salt);
+        ChunkedAeadOutputStream aeadOut = null;
+        try {
+            out.write(header);
+            aeadOut = new ChunkedAeadOutputStream(out, key, header, noncePrefix);
+            byte[] readBuf = new byte[STREAM_BUFFER_BYTES];
+            long totalRead = 0L;
+            try (FileInputStream fis = new FileInputStream(srcFile);
+                 GZIPOutputStream gz = new GZIPOutputStream(aeadOut, STREAM_BUFFER_BYTES) {
+                     {
+                         def.setLevel(Deflater.BEST_SPEED);
+                     }
+                 }) {
+                int n;
+                while ((n = fis.read(readBuf)) > 0) {
+                    totalRead += n;
+                    if (totalRead > maxSourceBytes) {
+                        throw new IllegalStateException("Source file grew past backup limit");
+                    }
+                    gz.write(readBuf, 0, n);
+                }
+                gz.finish();
+            }
+            aeadOut.finish();
+        } finally {
+            ColgramCryptoVault.zeroize(key);
+            if (aeadOut != null) {
+                aeadOut.zeroizeBuffers();
+            }
+        }
+    }
+
+    /**
+     * Streaming authenticated decrypt + GZIP inflate of a {@code CGB2} backup directly into {@code targetFile}.
+     * Deletes {@code targetFile} and throws {@link GeneralSecurityException} / {@link SecurityException}
+     * if authentication, truncation, trailing data, or {@code maxDecompressedBytes} fails.
+     */
+    public static long decryptGzipStreamToFile(
+            InputStream in, File targetFile, char[] keyMaterial, long maxDecompressedBytes)
+            throws Exception {
+        if (in == null || targetFile == null) {
+            throw new IllegalArgumentException("Missing stream or target file");
+        }
+        if (keyMaterial == null || keyMaterial.length == 0) {
+            throw new GeneralSecurityException("Missing decryption key");
+        }
+        byte[] header = new byte[STREAM_HEADER_LEN];
+        try {
+            readFullyOrThrow(in, header, 0, STREAM_HEADER_LEN);
+        } catch (EOFException eof) {
+            throw new GeneralSecurityException("Truncated stream backup header");
+        }
+        if (!isStreamEnvelope(header)) {
+            throw new GeneralSecurityException("Invalid Colgram stream backup header");
+        }
+        byte flags = header[STREAM_MAGIC.length];
+        if (flags != FLAG_DEVICE_KEY && flags != FLAG_USER_PASSPHRASE) {
+            throw new GeneralSecurityException("Invalid stream backup flags");
+        }
+        byte[] salt = Arrays.copyOfRange(header, STREAM_MAGIC.length + 1, STREAM_MAGIC.length + 1 + SALT_LEN);
+        byte[] noncePrefix = Arrays.copyOfRange(header, STREAM_MAGIC.length + 1 + SALT_LEN, STREAM_HEADER_LEN);
+        byte[] key = ColgramCryptoVault.deriveKey(keyMaterial, salt);
+        ChunkedAeadInputStream aeadIn = null;
+        try {
+            aeadIn = new ChunkedAeadInputStream(in, key, header, noncePrefix);
+            long total = 0L;
+            byte[] buf = new byte[STREAM_BUFFER_BYTES];
+            try (GZIPInputStream gis = new GZIPInputStream(aeadIn, STREAM_BUFFER_BYTES);
+                 FileOutputStream fos = new FileOutputStream(targetFile)) {
+                int n;
+                while ((n = gis.read(buf)) > 0) {
+                    total += n;
+                    if (total > maxDecompressedBytes) {
+                        throw new SecurityException("Decompressed stream backup exceeded size limit");
+                    }
+                    fos.write(buf, 0, n);
+                }
+                aeadIn.verifyComplete();
+                fos.flush();
+                try {
+                    fos.getFD().sync();
+                } catch (Throwable ignored) {}
+            }
+            return total;
+        } catch (Throwable err) {
+            //noinspection ResultOfMethodCallIgnored
+            targetFile.delete();
+            if (aeadIn != null && aeadIn.getCryptoError() != null) {
+                throw aeadIn.getCryptoError();
+            }
+            throw err;
+        } finally {
+            ColgramCryptoVault.zeroize(key);
+            if (aeadIn != null) {
+                aeadIn.zeroizeBuffers();
+            }
         }
     }
 

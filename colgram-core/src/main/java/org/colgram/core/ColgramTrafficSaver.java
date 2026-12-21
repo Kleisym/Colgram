@@ -53,10 +53,16 @@ public final class ColgramTrafficSaver {
     public static final long SMART_MAX_CHANNEL_VIDEO_MOBILE_BYTES = 1_536_000L;
     public static final long ULTRA_MAX_PHOTO_MOBILE_BYTES = 512L * 1024L;
     public static final long SMART_MAX_DOC_MOBILE_BYTES = 2L * 1024L * 1024L;
+    public static final long ULTRA_MAX_DOC_WIFI_BYTES = 512L * 1024L;
     public static final long ULTRA_MAX_DOC_MOBILE_BYTES = 256L * 1024L;
     /** Generous cap (20 MB) for incoming PM / small-chat Anti-Delete media auto-caching. */
     public static final long ANTI_DELETE_MAX_VIDEO_BYTES = 20L * 1024L * 1024L;
     public static final long DUPLICATE_RETRY_WINDOW_MS = 25_000L;
+    /** Extended duplicate/rejected fetch coalescing window in MODE_ULTRA (180s = 3 min). */
+    public static final long ULTRA_DUPLICATE_COALESCE_WINDOW_MS = 180_000L;
+
+    private static final long STATS_PERSIST_DEBOUNCE_MS = 5_000L;
+    private static final long STATS_PERSIST_DEBOUNCE_ECO_MS = 30_000L;
 
     private static final String PREFS_NAME = "colgram_traffic_saver";
     private static final String KEY_MODE = "traffic_saver_mode";
@@ -69,6 +75,7 @@ public final class ColgramTrafficSaver {
     private static final String KEY_SAVED_BYTES_TOTAL = "saved_bytes_total";
     private static final String KEY_BLOCKED_COUNT_TOTAL = "blocked_count_total";
 
+    private static volatile Context appContextRef;
     private static volatile SharedPreferences prefs;
     private static volatile int mode = MODE_SMART;
     private static volatile boolean blockAutoVideo = true;
@@ -90,6 +97,15 @@ public final class ColgramTrafficSaver {
     /** Tracks recently finished/in-flight file keys in access-order LRU to prevent duplicate reconnect re-transfers. */
     public static final int MAX_RECENT_TRANSFERS = 512;
     private static final LinkedHashMap<String, Long> recentCompletedTransfers =
+            new LinkedHashMap<String, Long>(128, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, Long> eldest) {
+                    return size() > MAX_RECENT_TRANSFERS;
+                }
+            };
+
+    /** Extended LRU for coalescing completed or rejected media fetches (25s SMART / 180s ULTRA). */
+    private static final LinkedHashMap<String, Long> recentCoalescedFetches =
             new LinkedHashMap<String, Long>(128, 0.75f, true) {
                 @Override
                 protected boolean removeEldestEntry(Map.Entry<String, Long> eldest) {
@@ -140,6 +156,7 @@ public final class ColgramTrafficSaver {
         synchronized (ColgramTrafficSaver.class) {
             if (prefs != null) return;
             Context app = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+            appContextRef = app;
             SharedPreferences sp = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
             mode = clampMode(ColgramConfig.safeGetInt(sp, KEY_MODE, MODE_SMART));
             blockAutoVideo = ColgramConfig.safeGetBoolean(sp, KEY_BLOCK_AUTO_VIDEO, true);
@@ -428,6 +445,7 @@ public final class ColgramTrafficSaver {
         if (!isForeground && (!isWifi || m == MODE_ULTRA)) {
             if (mediaType == MEDIA_VIDEO || mediaType == MEDIA_STORY
                     || mediaType == MEDIA_GIF || mediaType == MEDIA_PROFILE_VIDEO
+                    || (m == MODE_ULTRA && (mediaType == MEDIA_PHOTO || mediaType == MEDIA_DOCUMENT))
                     || (mediaType == MEDIA_DOCUMENT && sizeBytes > 256L * 1024L)) {
                 if (recordStats) recordBlockedBytes(categoryForMedia(mediaType), estimateBytes(mediaType, sizeBytes));
                 return true;
@@ -459,9 +477,11 @@ public final class ColgramTrafficSaver {
             }
         }
         if (mediaType == MEDIA_GIF && (m == MODE_ULTRA || blockLargeGifs)) {
-            long gifCap = (m == MODE_ULTRA)
-                    ? (128L * 1024L)
-                    : (isWifi ? SMART_MAX_GIF_BYTES : SMART_MAX_GIF_MOBILE_BYTES);
+            if (m == MODE_ULTRA) {
+                if (recordStats) recordBlockedBytes(CAT_GIF, estimateBytes(MEDIA_GIF, sizeBytes));
+                return true;
+            }
+            long gifCap = isWifi ? SMART_MAX_GIF_BYTES : SMART_MAX_GIF_MOBILE_BYTES;
             if (sizeBytes > gifCap || (!isForeground && sizeBytes <= 0L)) {
                 if (recordStats) recordBlockedBytes(CAT_GIF, estimateBytes(MEDIA_GIF, sizeBytes));
                 return true;
@@ -469,7 +489,7 @@ public final class ColgramTrafficSaver {
         }
         if (mediaType == MEDIA_DOCUMENT) {
             long docCap = (m == MODE_ULTRA)
-                    ? (isWifi ? 1024L * 1024L : ULTRA_MAX_DOC_MOBILE_BYTES)
+                    ? (isWifi ? ULTRA_MAX_DOC_WIFI_BYTES : ULTRA_MAX_DOC_MOBILE_BYTES)
                     : (isWifi ? 10L * 1024L * 1024L : SMART_MAX_DOC_MOBILE_BYTES);
             if (sizeBytes > docCap) {
                 if (recordStats) recordBlockedBytes(CAT_DOCUMENT, sizeBytes);
@@ -477,8 +497,8 @@ public final class ColgramTrafficSaver {
             }
         }
         if (mediaType == MEDIA_PHOTO) {
-            if (m == MODE_ULTRA && !isWifi && !isForeground && sizeBytes > ULTRA_MAX_PHOTO_MOBILE_BYTES) {
-                if (recordStats) recordBlockedBytes(CAT_ADJACENT_PRELOAD, sizeBytes);
+            if (m == MODE_ULTRA && !isForeground) {
+                if (recordStats) recordBlockedBytes(CAT_ADJACENT_PRELOAD, estimateBytes(MEDIA_PHOTO, sizeBytes));
                 return true;
             }
             return false;
@@ -552,19 +572,90 @@ public final class ColgramTrafficSaver {
             return true;
         }
         if (isLowPriority && isGifOrAnim && (m == MODE_ULTRA || blockLargeGifs)) {
-            long cap = (m == MODE_ULTRA) ? (128L * 1024L) : SMART_MAX_GIF_BYTES;
-            if (totalBytes <= 0L || totalBytes > cap) {
+            if (m == MODE_ULTRA) {
+                if (recordStats) recordBlockedBytes(CAT_GIF, totalBytes > 0L ? totalBytes : 800_000L);
+                return true;
+            }
+            if (totalBytes <= 0L || totalBytes > SMART_MAX_GIF_BYTES) {
                 if (recordStats) recordBlockedBytes(CAT_GIF, totalBytes > 0L ? totalBytes : 800_000L);
                 return true;
             }
         }
         if (isLowPriority && (m == MODE_ULTRA || blockAdjacentPreload) && (!isWifi || m == MODE_ULTRA)) {
-            if (totalBytes > (m == MODE_ULTRA ? 256L * 1024L : 1024L * 1024L)) {
-                if (recordStats) recordBlockedBytes(CAT_ADJACENT_PRELOAD, totalBytes);
+            if (m == MODE_ULTRA || totalBytes > 1024L * 1024L) {
+                if (recordStats) recordBlockedBytes(CAT_ADJACENT_PRELOAD, totalBytes > 0L ? totalBytes : 256_000L);
                 return true;
             }
         }
         return false;
+    }
+
+    /**
+     * Pure Zero-Waste Request Reduction policy for speculative background prefetches (videos, stories,
+     * GIFs, adjacent media, profile videos, documents, animated stickers/reactions preload).
+     * Suppresses ALL non-critical background preloads in {@link #MODE_ULTRA} or whenever
+     * {@code !isForeground} / {@code warmOrHotThermal}, while keeping visible foreground avatars
+     * and opened News thumbnails instant.
+     */
+    public static boolean shouldSuppressBackgroundPrefetch(int mediaType, boolean isWifi,
+                                                           boolean isForeground, boolean warmOrHotThermal) {
+        int m = getMode();
+        if (m == MODE_OFF) return false;
+        if (mediaType == MEDIA_AVATAR || mediaType == MEDIA_NEWS_THUMB) {
+            return !isForeground && (m == MODE_ULTRA || warmOrHotThermal);
+        }
+        if (m == MODE_ULTRA || !isForeground || warmOrHotThermal) {
+            return true;
+        }
+        // MODE_SMART foreground + cool: still suppress speculative video/story/profile-video prefetches,
+        // and on metered cellular also suppress speculative GIF/doc prefetches.
+        if (mediaType == MEDIA_VIDEO || mediaType == MEDIA_STORY || mediaType == MEDIA_PROFILE_VIDEO) {
+            return true;
+        }
+        return !isWifi && (mediaType == MEDIA_GIF || mediaType == MEDIA_DOCUMENT);
+    }
+
+    /**
+     * True when feeds/galleries/News should prefer compact low-resolution thumbnails first instead
+     * of pulling full-resolution photos before an explicit user tap. Never degrades avatars or stickers.
+     */
+    public static boolean shouldPreferLowResThumb(int mediaType, boolean isWifi, boolean isForeground) {
+        int m = getMode();
+        if (m == MODE_OFF) return false;
+        if (mediaType == MEDIA_AVATAR || mediaType == MEDIA_STICKER) return false;
+        if (m == MODE_ULTRA) return true;
+        return !isWifi || !isForeground
+                || mediaType == MEDIA_NEWS_THUMB
+                || mediaType == MEDIA_STORY
+                || mediaType == MEDIA_VIDEO;
+    }
+
+    /**
+     * Suppresses speculative link preview / Instant View RPC fetches (`messages.getWebPage`)
+     * when backgrounded, or for broadcast channels / big groups in {@link #MODE_ULTRA}.
+     */
+    public static boolean shouldSuppressLinkPreviewFetch(boolean isForeground, boolean isChannelOrBigGroup) {
+        int m = getMode();
+        if (m == MODE_OFF) return false;
+        if (!isForeground) return true;
+        return m == MODE_ULTRA && isChannelOrBigGroup;
+    }
+
+    /**
+     * Honest, engineering-backed data-reduction estimate versus stock Telegram defaults:
+     * background & channel browsing achieves 10x–50x+ fewer bytes by eliminating speculative video,
+     * story, GIF, profile-video, and adjacent-media auto-downloads, whereas explicit user-tapped
+     * media downloads remain ~1x (Telegram transfers verbatim encrypted/encoded media bytes).
+     */
+    public static String estimateSavingsFactorVsStockTg(int mode) {
+        int clamped = clampMode(mode);
+        if (clamped == MODE_ULTRA) {
+            return "Фон и каналы: 10x–50x+ (автозагрузка видео/сторис/GIF/префетча выкл.) · Явное скачивание файла по клику: ~1x";
+        }
+        if (clamped == MODE_SMART) {
+            return "Фон и каналы: 3x–12x (отложены тяжёлые видео/сторис/GIF) · Явное скачивание файла по клику: ~1x";
+        }
+        return "1x (стандартный Telegram, без экономии)";
     }
 
     /** Whether parallel speed boost should be suppressed for this operation to avoid multi-stream waste. */
@@ -586,6 +677,46 @@ public final class ColgramTrafficSaver {
             // LinkedHashMap(accessOrder=true) with removeEldestEntry evicts ONLY the oldest LRU key
             // instead of wiping the entire table with .clear().
             recentCompletedTransfers.put(fileKey, nowMs);
+        }
+        recordCoalescedFetchKey(fileKey, nowMs);
+    }
+
+    /** Records a blocked/rejected speculative fetch so reconnect/scroll bursts coalesce cleanly. */
+    public static void markMediaFetchRejected(String key, long nowMs) {
+        recordCoalescedFetchKey(key, nowMs);
+    }
+
+    private static void recordCoalescedFetchKey(String key, long nowMs) {
+        if (key == null || key.isEmpty()) return;
+        synchronized (recentCoalescedFetches) {
+            if (recentCoalescedFetches.size() >= MAX_RECENT_TRANSFERS) {
+                recentCoalescedFetches.entrySet().removeIf(
+                        e -> nowMs - e.getValue() >= ULTRA_DUPLICATE_COALESCE_WINDOW_MS);
+            }
+            recentCoalescedFetches.put(key, nowMs);
+        }
+    }
+
+    /**
+     * Extended duplicate/rejected fetch coalescer: keeps {@link #DUPLICATE_RETRY_WINDOW_MS} (25s) in
+     * {@link #MODE_SMART} and extends coalescing to {@link #ULTRA_DUPLICATE_COALESCE_WINDOW_MS} (180s)
+     * in {@link #MODE_ULTRA} for completed or rejected speculative media fetches.
+     */
+    public static boolean shouldCoalesceDuplicateMediaFetch(String key, long nowMs) {
+        int m = getMode();
+        if (m == MODE_OFF || key == null || key.isEmpty()) return false;
+        long windowMs = (m == MODE_ULTRA) ? ULTRA_DUPLICATE_COALESCE_WINDOW_MS : DUPLICATE_RETRY_WINDOW_MS;
+        synchronized (recentCoalescedFetches) {
+            Long ts = recentCoalescedFetches.get(key);
+            if (ts == null) return false;
+            long age = nowMs - ts;
+            if (age >= 0L && age < windowMs) {
+                return true;
+            }
+            if (age >= ULTRA_DUPLICATE_COALESCE_WINDOW_MS) {
+                recentCoalescedFetches.remove(key);
+            }
+            return false;
         }
     }
 
@@ -687,7 +818,11 @@ public final class ColgramTrafficSaver {
         SharedPreferences sp = prefs;
         if (sp == null) return;
         long now = System.currentTimeMillis();
-        if (now - lastPersistAtMs < 5_000L) return;
+        Context ctx = appContextRef;
+        boolean ecoDefer = mode == MODE_ULTRA
+                || (ctx != null && (ColgramPowerGuard.isCoolLockActive(ctx) || ColgramPowerGuard.isWarmOrHotThermal(ctx)));
+        long debounceMs = ecoDefer ? STATS_PERSIST_DEBOUNCE_ECO_MS : STATS_PERSIST_DEBOUNCE_MS;
+        if (now - lastPersistAtMs < debounceMs) return;
         lastPersistAtMs = now;
         try {
             sp.edit()
@@ -787,6 +922,7 @@ public final class ColgramTrafficSaver {
 
     /** Pure-JVM test reset. */
     public static void resetForTest() {
+        appContextRef = null;
         prefs = null;
         mode = MODE_SMART;
         blockAutoVideo = true;
@@ -804,6 +940,9 @@ public final class ColgramTrafficSaver {
         blockedDuplicatesCount.set(0);
         synchronized (recentCompletedTransfers) {
             recentCompletedTransfers.clear();
+        }
+        synchronized (recentCoalescedFetches) {
+            recentCoalescedFetches.clear();
         }
         synchronized (blockedDedupeKeys) {
             blockedDedupeKeys.clear();

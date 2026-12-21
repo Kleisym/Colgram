@@ -116,6 +116,7 @@ public class ColgramHookHandler {
         }
         try {
             ColgramPluginManager.init(appContext);
+            ColgramPluginManager.addReloadListener(ON_MESSAGE_PLUGIN_RELOAD_LISTENER);
         } catch (Throwable t) {
             android.util.Log.w("ColgramHookHandler", "ColgramPluginManager init failed", t);
         }
@@ -585,15 +586,242 @@ public class ColgramHookHandler {
         return resolveAccountOrSelected(account) + ":" + dialogId + ":" + messageId;
     }
 
+    private static final long SELF_USER_ID_CACHE_TTL_MS = 30_000L;
+    private static final long[] cachedSelfUserIds = new long[16];
+    private static final long[] cachedSelfUserIdAtMs = new long[16];
+
+    private static final int DLG_FLAG_KNOWN = 1;
+    private static final int DLG_FLAG_MUTED = 2;
+    private static final int DLG_FLAG_BROADCAST_CHANNEL = 4;
+    private static final int DLG_FLAG_MEGAGROUP = 8;
+    private static final int DLG_FLAG_TEST_OVERRIDE = 16;
+    private static final int DIALOG_CACHE_SETS = 256;
+    private static final int DIALOG_CACHE_SLOTS = DIALOG_CACHE_SETS * 2;
+    private static final long DIALOG_FLAGS_CACHE_TTL_MS = 30_000L;
+    private static final Object DIALOG_FLAGS_LOCK = new Object();
+    private static final int[] dialogFlagsCacheAcc = new int[DIALOG_CACHE_SLOTS];
+    private static final long[] dialogFlagsCacheDid = new long[DIALOG_CACHE_SLOTS];
+    private static final byte[] dialogFlagsCacheBits = new byte[DIALOG_CACHE_SLOTS];
+    private static final String[] dialogFlagsCacheTitle = new String[DIALOG_CACHE_SLOTS];
+    private static final long[] dialogFlagsCacheAtMs = new long[DIALOG_CACHE_SLOTS];
+    private static final boolean[] dialogFlagsCacheSlotAlt = new boolean[DIALOG_CACHE_SETS];
+
+    private static final long PLUGIN_HOOK_CACHE_TTL_MS = 5_000L;
+    private static volatile boolean cachedHasOnMessagePlugin = false;
+    private static volatile long cachedHasOnMessagePluginAtMs = 0L;
+    private static final ColgramPluginManager.ReloadListener ON_MESSAGE_PLUGIN_RELOAD_LISTENER = plugins -> {
+        boolean any = false;
+        if (plugins != null) {
+            for (int i = 0, n = plugins.size(); i < n; i++) {
+                ColgramPluginManager.PluginInfo p = plugins.get(i);
+                if (p != null && p.isEnabled && p.hasOnMessageHook
+                        && p.fileName != null && p.fileName.endsWith(".py")) {
+                    any = true;
+                    break;
+                }
+            }
+        }
+        cachedHasOnMessagePlugin = any;
+        cachedHasOnMessagePluginAtMs = System.currentTimeMillis();
+    };
+
+    static boolean hasAnyEnabledOnMessagePluginFast() {
+        long now = System.currentTimeMillis();
+        long at = cachedHasOnMessagePluginAtMs;
+        if (at != 0L && (now - at) < PLUGIN_HOOK_CACHE_TTL_MS) {
+            return cachedHasOnMessagePlugin;
+        }
+        boolean any = false;
+        try {
+            List<ColgramPluginManager.PluginInfo> plugins = ColgramPluginManager.getLoadedPlugins();
+            if (plugins != null) {
+                for (int i = 0, n = plugins.size(); i < n; i++) {
+                    ColgramPluginManager.PluginInfo p = plugins.get(i);
+                    if (p != null && p.isEnabled && p.hasOnMessageHook
+                            && p.fileName != null && p.fileName.endsWith(".py")) {
+                        any = true;
+                        break;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        cachedHasOnMessagePlugin = any;
+        cachedHasOnMessagePluginAtMs = now;
+        return any;
+    }
+
+    private static int dialogCacheSetIndex(int acc, long dialogId) {
+        long mix = dialogId ^ ((long) acc * 0x9E3779B97F4A7C15L);
+        mix ^= (mix >>> 33);
+        return ((int) mix) & (DIALOG_CACHE_SETS - 1);
+    }
+
+    static void setDialogFlagsForTest(int account, long dialogId,
+                                      boolean isMuted, boolean isBroadcastChannel, boolean isMegagroup) {
+        setDialogFlagsForTest(account, dialogId, isMuted, isBroadcastChannel, isMegagroup, null);
+    }
+
+    static void setDialogFlagsForTest(int account, long dialogId,
+                                      boolean isMuted, boolean isBroadcastChannel, boolean isMegagroup,
+                                      String chatTitle) {
+        int acc = resolveAccountOrSelected(account);
+        int bits = DLG_FLAG_KNOWN | DLG_FLAG_TEST_OVERRIDE;
+        if (isMuted) bits |= DLG_FLAG_MUTED;
+        if (isBroadcastChannel) bits |= DLG_FLAG_BROADCAST_CHANNEL;
+        if (isMegagroup) bits |= DLG_FLAG_MEGAGROUP;
+        putCachedDialogFlags(acc, dialogId, bits, chatTitle, System.currentTimeMillis());
+    }
+
+    private static void putCachedDialogFlags(int acc, long dialogId, int bits, String title, long nowMs) {
+        int set = dialogCacheSetIndex(acc, dialogId);
+        int base = set << 1;
+        synchronized (DIALOG_FLAGS_LOCK) {
+            int target = -1;
+            for (int w = 0; w < 2; w++) {
+                int idx = base + w;
+                if (dialogFlagsCacheBits[idx] != 0
+                        && dialogFlagsCacheAcc[idx] == acc
+                        && dialogFlagsCacheDid[idx] == dialogId) {
+                    target = idx;
+                    break;
+                }
+            }
+            if (target < 0) {
+                if (dialogFlagsCacheBits[base] == 0) {
+                    target = base;
+                } else if (dialogFlagsCacheBits[base + 1] == 0) {
+                    target = base + 1;
+                } else {
+                    boolean alt = dialogFlagsCacheSlotAlt[set];
+                    dialogFlagsCacheSlotAlt[set] = !alt;
+                    target = base + (alt ? 1 : 0);
+                }
+            }
+            dialogFlagsCacheAcc[target] = acc;
+            dialogFlagsCacheDid[target] = dialogId;
+            dialogFlagsCacheBits[target] = (byte) bits;
+            dialogFlagsCacheTitle[target] = (title != null && !title.trim().isEmpty()) ? title.trim() : null;
+            dialogFlagsCacheAtMs[target] = nowMs;
+        }
+    }
+
+    private static int lookupCachedDialogFlagsLocked(int acc, long dialogId, long nowMs, String[] titleOut) {
+        int base = dialogCacheSetIndex(acc, dialogId) << 1;
+        for (int w = 0; w < 2; w++) {
+            int idx = base + w;
+            int bits = dialogFlagsCacheBits[idx] & 0xFF;
+            if (bits != 0 && dialogFlagsCacheAcc[idx] == acc && dialogFlagsCacheDid[idx] == dialogId) {
+                if ((bits & DLG_FLAG_TEST_OVERRIDE) != 0
+                        || (nowMs - dialogFlagsCacheAtMs[idx]) < DIALOG_FLAGS_CACHE_TTL_MS) {
+                    if (titleOut != null && titleOut.length > 0) {
+                        titleOut[0] = dialogFlagsCacheTitle[idx];
+                    }
+                    return bits;
+                }
+                return 0;
+            }
+        }
+        return 0;
+    }
+
+    /** Zero-allocation on cache hit; resolves muted/broadcast/megagroup flags with a 30s TTL cache. */
+    static int getCachedDialogFlags(int account, long dialogId) {
+        return resolveDialogFlagsAndTitle(account, dialogId, null, false);
+    }
+
+    private static int resolveDialogFlagsAndTitle(int account, long dialogId, String[] titleOut, boolean needTitle) {
+        if (dialogId == 0L) return 0;
+        int acc = resolveAccountOrSelected(account);
+        long now = System.currentTimeMillis();
+        synchronized (DIALOG_FLAGS_LOCK) {
+            int cached = lookupCachedDialogFlagsLocked(acc, dialogId, now, titleOut);
+            if (cached != 0) {
+                return cached;
+            }
+        }
+        initMessagesHandles();
+        if (cachedMcGetInstanceMethod == null) {
+            return 0;
+        }
+        initTlHandles();
+        int bits = DLG_FLAG_KNOWN;
+        String resolvedTitle = null;
+        try {
+            Object mc = cachedMcGetInstanceMethod.invoke(null, acc);
+            if (mc != null) {
+                boolean muted = false;
+                if (cachedMcIsDialogMuted2Method != null) {
+                    Object r = cachedMcIsDialogMuted2Method.invoke(mc, dialogId, 0L);
+                    if (r instanceof Boolean) muted = ((Boolean) r).booleanValue();
+                } else if (cachedMcIsDialogMuted1Method != null) {
+                    Object r = cachedMcIsDialogMuted1Method.invoke(mc, dialogId);
+                    if (r instanceof Boolean) muted = ((Boolean) r).booleanValue();
+                }
+                if (muted) bits |= DLG_FLAG_MUTED;
+                if (dialogId < 0L && cachedMcGetChatMethod != null) {
+                    Object chat = cachedMcGetChatMethod.invoke(mc, Long.valueOf(-dialogId));
+                    if (chat != null) {
+                        boolean broadcast = cachedChatBroadcastField != null && cachedChatBroadcastField.getBoolean(chat);
+                        boolean megagroup = cachedChatMegagroupField != null && cachedChatMegagroupField.getBoolean(chat);
+                        if (broadcast && !megagroup) bits |= DLG_FLAG_BROADCAST_CHANNEL;
+                        if (megagroup) bits |= DLG_FLAG_MEGAGROUP;
+                        if (cachedChatTitleField != null) {
+                            Object tObj = cachedChatTitleField.get(chat);
+                            if (tObj instanceof String && !((String) tObj).trim().isEmpty()) {
+                                resolvedTitle = ((String) tObj).trim();
+                            }
+                        }
+                    }
+                } else if (dialogId > 0L && needTitle && cachedMcGetUserMethod != null) {
+                    Object user = cachedMcGetUserMethod.invoke(mc, Long.valueOf(dialogId));
+                    if (user != null) {
+                        String fn = cachedUserFirstNameField != null ? (String) cachedUserFirstNameField.get(user) : null;
+                        String ln = cachedUserLastNameField != null ? (String) cachedUserLastNameField.get(user) : null;
+                        String un = cachedUserUsernameField != null ? (String) cachedUserUsernameField.get(user) : null;
+                        StringBuilder sb = new StringBuilder();
+                        if (fn != null && !fn.trim().isEmpty()) sb.append(fn.trim());
+                        if (ln != null && !ln.trim().isEmpty()) {
+                            if (sb.length() > 0) sb.append(' ');
+                            sb.append(ln.trim());
+                        }
+                        if (sb.length() == 0 && un != null && !un.trim().isEmpty()) {
+                            sb.append('@').append(un.trim());
+                        }
+                        if (sb.length() > 0) {
+                            resolvedTitle = sb.toString();
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        putCachedDialogFlags(acc, dialogId, bits, resolvedTitle, now);
+        if (titleOut != null && titleOut.length > 0) {
+            titleOut[0] = resolvedTitle;
+        }
+        return bits;
+    }
+
     private static long resolveSelfUserId(int account) {
         if (account < 0 || account >= 16) return 0L;
+        long now = System.currentTimeMillis();
+        long cached = cachedSelfUserIds[account];
+        if (cached > 0L && (now - cachedSelfUserIdAtMs[account]) < SELF_USER_ID_CACHE_TTL_MS) {
+            return cached;
+        }
         try {
             initUserConfigHandles();
             if (cachedUcGetInstanceMethod != null && cachedUcGetClientUserIdMethod != null) {
                 Object uc = cachedUcGetInstanceMethod.invoke(null, account);
                 if (uc != null) {
                     Object id = cachedUcGetClientUserIdMethod.invoke(uc);
-                    if (id instanceof Long) return ((Long) id).longValue();
+                    if (id instanceof Long) {
+                        long v = ((Long) id).longValue();
+                        if (v > 0L) {
+                            cachedSelfUserIds[account] = v;
+                            cachedSelfUserIdAtMs[account] = now;
+                        }
+                        return v;
+                    }
                 }
             }
         } catch (Throwable ignored) {}
@@ -621,26 +849,79 @@ public class ColgramHookHandler {
             if (dialogId == 0L) return;
             boolean isEncrypted = isEncryptedDialogId(dialogId);
             if (!isEncrypted && ColgramAutoReplyPolicy.isEncryptedOrFolderDialog(dialogId)) return;
+            boolean logEnabled = ColgramConfig.isMessageLoggerEnabled() && appContext != null;
+            if (!isOut && !logEnabled) {
+                // Zero-allocation hot fast-path: skip dedupe, reflection, and locks when all inbound hooks are off.
+                if (isEncrypted) return;
+                boolean arEnabled = ColgramConfig.isAutoReplyEnabled();
+                boolean kwEnabled = ColgramConfig.isKeywordAlertsEnabled();
+                boolean hasPlugins = hasAnyEnabledOnMessagePluginFast();
+                if (!arEnabled && !kwEnabled && !hasPlugins) return;
+                if (ColgramAutoReplyPolicy.isProtectedSystemOrSpecialDialog(dialogId)) return;
+                if (dialogId < 0L && !kwEnabled && !hasPlugins) {
+                    if (!ColgramConfig.isAutoReplyInGroups()) return;
+                }
+                if (kwEnabled && !arEnabled && !hasPlugins && (text == null || text.isEmpty())) return;
+                int resolvedAcc = resolveAccountOrSelected(account);
+                if (dialogId < 0L && !kwEnabled && !hasPlugins
+                        && (getCachedDialogFlags(resolvedAcc, dialogId) & DLG_FLAG_BROADCAST_CHANNEL) != 0) {
+                    return;
+                }
+                if (!colgramRememberDispatch(resolvedAcc, dialogId, messageId)) return;
+                long selfUserId = resolveSelfUserId(resolvedAcc);
+                if (selfUserId <= 0L || dialogId == selfUserId
+                        || (senderId != 0L && senderId == selfUserId)) {
+                    return;
+                }
+                if (hasPlugins) {
+                    ColgramPluginManager.hookOnMessageReceived(resolvedAcc, dialogId, messageId, text, false);
+                }
+                if (arEnabled) {
+                    colgramAutoReply(resolvedAcc, selfUserId, dialogId, senderId);
+                }
+                if (kwEnabled) {
+                    colgramKeywordAlerts(resolvedAcc, selfUserId, dialogId, text, false);
+                }
+                return;
+            }
             int resolvedAcc = resolveAccountOrSelected(account);
             if (isOut && isValidMessageIdForDialog(dialogId, messageId)) {
                 recordLiveOutgoingMessage(resolvedAcc, dialogId, messageId, true);
             }
-            colgramMessageLog(resolvedAcc, dialogId, messageId, text, isOut);
+            if (logEnabled) {
+                colgramMessageLog(resolvedAcc, dialogId, messageId, text, isOut);
+            }
             // Secret chats participate in outgoing tracking & optional JSONL logging,
             // while remaining strictly isolated from inbound plugins, auto-reply, and keyword alerts.
             if (isOut || isEncrypted) return;
+            boolean arEnabled = ColgramConfig.isAutoReplyEnabled();
+            boolean kwEnabled = ColgramConfig.isKeywordAlertsEnabled();
+            boolean hasPlugins = hasAnyEnabledOnMessagePluginFast();
+            if (!arEnabled && !kwEnabled && !hasPlugins) return;
+            if (ColgramAutoReplyPolicy.isProtectedSystemOrSpecialDialog(dialogId)) return;
+            if (dialogId < 0L && !kwEnabled && !hasPlugins) {
+                if (!ColgramConfig.isAutoReplyInGroups()
+                        || (getCachedDialogFlags(resolvedAcc, dialogId) & DLG_FLAG_BROADCAST_CHANNEL) != 0) {
+                    return;
+                }
+            }
             if (!colgramRememberDispatch(resolvedAcc, dialogId, messageId)) return;
             // Strict Saved Messages / self-sender / system dialog isolation: never dispatch inbound
             // plugins, auto-reply, or keyword alerts on Saved Messages, own messages, or Telegram system chats.
             long selfUserId = resolveSelfUserId(resolvedAcc);
             if (selfUserId <= 0L || dialogId == selfUserId
-                    || (senderId != 0L && senderId == selfUserId)
-                    || ColgramAutoReplyPolicy.isProtectedSystemOrSpecialDialog(dialogId)) {
+                    || (senderId != 0L && senderId == selfUserId)) {
                 return;
             }
-            ColgramPluginManager.hookOnMessageReceived(resolvedAcc, dialogId, messageId, text, false);
-            colgramAutoReply(resolvedAcc, dialogId, senderId);
-            colgramKeywordAlerts(resolvedAcc, dialogId, text, false);
+            if (hasPlugins) {
+                ColgramPluginManager.hookOnMessageReceived(resolvedAcc, dialogId, messageId, text, false);
+            }
+            if (arEnabled) {
+                colgramAutoReply(resolvedAcc, selfUserId, dialogId, senderId);
+            }
+            if (kwEnabled) {
+                colgramKeywordAlerts(resolvedAcc, selfUserId, dialogId, text, false);
+            }
         } catch (Throwable t) {
             ColgramCrashGuard.recordNonFatal("hook_msg_recv", t);
         }
@@ -1427,37 +1708,43 @@ public class ColgramHookHandler {
         return ColgramConfig.keywordAlertMatches(text);
     }
 
-    private static void colgramKeywordAlerts(int account, long dialogId, String text, boolean isOut) {
-        if (isOut || !ColgramConfig.isKeywordAlertsEnabled()) return;
+    private static void colgramKeywordAlerts(int account, long preResolvedSelfUserId, long dialogId, String text, boolean isOut) {
+        if (isOut || text == null || text.isEmpty() || !ColgramConfig.isKeywordAlertsEnabled()) return;
         final int acct = resolveAccountOrSelected(account);
-        final long selfUserId = resolveSelfUserId(acct);
+        final long selfUserId = preResolvedSelfUserId > 0L ? preResolvedSelfUserId : resolveSelfUserId(acct);
         if (!ColgramNotificationPrefs.shouldAllowAccountNotifications(acct, resolveSelectedAccount(), selfUserId)) {
             return;
         }
         if (!ColgramConfig.keywordAlertMatches(text)) return;
-        final String message = text == null ? "" : text;
+        final String message = text;
         final long dialog = dialogId;
         hookIoExecutor.execute(() -> {
             String title = "🔔 Ключевое слово";
             String who = Long.toString(dialog);
             try {
-                initMessagesHandles();
-                initTlHandles();
-                if (cachedMcGetInstanceMethod != null) {
-                    Object mc = cachedMcGetInstanceMethod.invoke(null, acct);
-                    if (mc != null) {
-                        if (dialog > 0 && cachedMcGetUserMethod != null) {
-                            Object user = cachedMcGetUserMethod.invoke(mc, dialog);
-                            if (user != null && cachedUserFirstNameField != null && cachedUserUsernameField != null) {
-                                who = (String) firstNonNull(
-                                        cachedUserFirstNameField.get(user),
-                                        cachedUserUsernameField.get(user),
-                                        "чат " + dialog);
-                            }
-                        } else if (dialog <= 0 && cachedMcGetChatMethod != null) {
-                            Object chat = cachedMcGetChatMethod.invoke(mc, -dialog);
-                            if (chat != null && cachedChatTitleField != null) {
-                                who = String.valueOf(cachedChatTitleField.get(chat));
+                String[] cachedTitle = new String[1];
+                resolveDialogFlagsAndTitle(acct, dialog, cachedTitle, true);
+                if (cachedTitle[0] != null && !cachedTitle[0].isEmpty()) {
+                    who = cachedTitle[0];
+                } else {
+                    initMessagesHandles();
+                    initTlHandles();
+                    if (cachedMcGetInstanceMethod != null) {
+                        Object mc = cachedMcGetInstanceMethod.invoke(null, acct);
+                        if (mc != null) {
+                            if (dialog > 0 && cachedMcGetUserMethod != null) {
+                                Object user = cachedMcGetUserMethod.invoke(mc, dialog);
+                                if (user != null && cachedUserFirstNameField != null && cachedUserUsernameField != null) {
+                                    who = (String) firstNonNull(
+                                            cachedUserFirstNameField.get(user),
+                                            cachedUserUsernameField.get(user),
+                                            "чат " + dialog);
+                                }
+                            } else if (dialog <= 0 && cachedMcGetChatMethod != null) {
+                                Object chat = cachedMcGetChatMethod.invoke(mc, -dialog);
+                                if (chat != null && cachedChatTitleField != null) {
+                                    who = String.valueOf(cachedChatTitleField.get(chat));
+                                }
                             }
                         }
                     }
@@ -1487,7 +1774,32 @@ public class ColgramHookHandler {
         return null;
     }
 
-    /** One buffered JSONL writer for the built-in message log with periodic flush. */
+    /** One buffered JSONL writer for the built-in message log with coalesced batch draining. */
+    private static final class PendingMessageLogEntry {
+        final int acc;
+        final long dialogId;
+        final int msgId;
+        final String text;
+        final boolean isOut;
+        final long tsSec;
+
+        PendingMessageLogEntry(int acc, long dialogId, int msgId, String text, boolean isOut, long tsSec) {
+            this.acc = acc;
+            this.dialogId = dialogId;
+            this.msgId = msgId;
+            this.text = text;
+            this.isOut = isOut;
+            this.tsSec = tsSec;
+        }
+    }
+
+    private static final int MAX_PENDING_MESSAGE_LOGS = 1024;
+    private static final java.util.concurrent.ConcurrentLinkedQueue<PendingMessageLogEntry> pendingMessageLogs =
+            new java.util.concurrent.ConcurrentLinkedQueue<>();
+    private static final java.util.concurrent.atomic.AtomicInteger pendingMessageLogCount =
+            new java.util.concurrent.atomic.AtomicInteger(0);
+    private static final java.util.concurrent.atomic.AtomicBoolean messageLogDrainScheduled =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
     private static final Object messageLogLock = new Object();
     private static java.io.BufferedWriter messageLogWriter = null;
     private static File messageLogFile = null;
@@ -1519,46 +1831,82 @@ public class ColgramHookHandler {
         }
     }
 
-    private static String jsonEscapeLog(String raw) {
-        if (raw == null) return "";
-        StringBuilder sb = new StringBuilder(raw.length() + 8);
-        for (int i = 0; i < raw.length(); i++) {
+    private static void writeJsonEscapedLog(java.io.BufferedWriter out, String raw) throws java.io.IOException {
+        if (raw == null || raw.isEmpty()) return;
+        int len = raw.length();
+        int segStart = 0;
+        for (int i = 0; i < len; i++) {
             char c = raw.charAt(i);
-            if (c == '\\') sb.append("\\\\");
-            else if (c == '"') sb.append("\\\"");
-            else if (c == '\n') sb.append("\\n");
-            else if (c == '\r') sb.append("\\r");
-            else if (c == '\t') sb.append("\\t");
-            else if (c < 0x20) sb.append(String.format(java.util.Locale.US, "\\u%04x", (int) c));
-            else sb.append(c);
+            if (c == '\\' || c == '"' || c == '\n' || c == '\r' || c == '\t' || c < 0x20) {
+                if (i > segStart) {
+                    out.write(raw, segStart, i - segStart);
+                }
+                if (c == '\\') out.write("\\\\");
+                else if (c == '"') out.write("\\\"");
+                else if (c == '\n') out.write("\\n");
+                else if (c == '\r') out.write("\\r");
+                else if (c == '\t') out.write("\\t");
+                else {
+                    out.write("\\u00");
+                    out.write(Character.forDigit((c >>> 4) & 0xF, 16));
+                    out.write(Character.forDigit(c & 0xF, 16));
+                }
+                segStart = i + 1;
+            }
         }
-        return sb.toString();
+        if (segStart < len) {
+            out.write(raw, segStart, len - segStart);
+        }
     }
 
     /**
      * Built-in message log (was plugins/message_logger.py).
      *
-     * Every dispatched message lands as one JSON line in files/messages_log.jsonl inside the
-     * app sandbox - incoming and outgoing, with the dialog id and a direction flag. The file
-     * is append-only JSONL so it stays readable while the app is running and never needs a
-     * schema migration.
+     * Coalesces entries in a bounded queue off caller/storageQueue threads (zero caller-thread JSON escaping
+     * or per-message Runnable churn) and drains them in batches onto {@code hookIoExecutor}.
      */
     private static void colgramMessageLog(int account, long dialogId, int messageId, String text, boolean isOut) {
         if (!ColgramConfig.isMessageLoggerEnabled() || appContext == null) return;
-        final int acct = account;
-        final long dialog = dialogId;
-        final int mid = messageId;
-        final String safeText = jsonEscapeLog(text);
-        final boolean out = isOut;
-        final long tsSec = System.currentTimeMillis() / 1000L;
-        hookIoExecutor.execute(() -> {
+        int cur = pendingMessageLogCount.incrementAndGet();
+        if (cur > MAX_PENDING_MESSAGE_LOGS) {
+            pendingMessageLogCount.decrementAndGet();
+            return;
+        }
+        pendingMessageLogs.add(new PendingMessageLogEntry(
+                account, dialogId, messageId, text, isOut, System.currentTimeMillis() / 1000L));
+        if (messageLogDrainScheduled.compareAndSet(false, true)) {
+            long delayMs = cur >= 32 ? 0L : 250L;
+            try {
+                if (delayMs == 0L) {
+                    hookIoExecutor.execute(ColgramHookHandler::drainMessageLogBatchOnHookIo);
+                } else {
+                    hookIoExecutor.schedule(
+                            ColgramHookHandler::drainMessageLogBatchOnHookIo,
+                            delayMs,
+                            java.util.concurrent.TimeUnit.MILLISECONDS);
+                }
+            } catch (Throwable ignored) {
+                messageLogDrainScheduled.set(false);
+            }
+        }
+    }
+
+    private static void drainMessageLogBatchOnHookIo() {
+        try {
+            Context ctx = appContext;
+            if (ctx == null) {
+                while (pendingMessageLogs.poll() != null) {
+                    pendingMessageLogCount.decrementAndGet();
+                }
+                return;
+            }
             synchronized (messageLogLock) {
                 try {
                     if (messageLogFile == null) {
-                        java.io.File dir = new java.io.File(appContext.getFilesDir(), "Colgram");
+                        java.io.File dir = new java.io.File(ctx.getFilesDir(), "Colgram");
                         if (!dir.exists()) dir.mkdirs();
                         messageLogFile = new java.io.File(dir, "messages_log.jsonl");
-                    } else if (messageLogWriter != null && (messageLogTotalWrites++ & 63) == 0 && !messageLogFile.exists()) {
+                    } else if (messageLogWriter != null && (messageLogTotalWrites & 63) == 0 && !messageLogFile.exists()) {
                         closeMessageLogWriterLocked();
                     }
                     if (messageLogFile.isFile()
@@ -1575,20 +1923,28 @@ public class ColgramHookHandler {
                                         java.nio.charset.StandardCharsets.UTF_8),
                                 8192);
                     }
-                    messageLogWriter.write("{\"ts\":");
-                    messageLogWriter.write(Long.toString(tsSec));
-                    messageLogWriter.write(",\"account\":");
-                    messageLogWriter.write(Integer.toString(acct));
-                    messageLogWriter.write(",\"dialog\":");
-                    messageLogWriter.write(Long.toString(dialog));
-                    messageLogWriter.write(",\"id\":");
-                    messageLogWriter.write(Integer.toString(mid));
-                    messageLogWriter.write(",\"out\":");
-                    messageLogWriter.write(Boolean.toString(out));
-                    messageLogWriter.write(",\"text\":\"");
-                    messageLogWriter.write(safeText);
-                    messageLogWriter.write("\"}\n");
-                    messageLogPendingWrites++;
+                    int written = 0;
+                    while (written < 256) {
+                        PendingMessageLogEntry e = pendingMessageLogs.poll();
+                        if (e == null) break;
+                        pendingMessageLogCount.decrementAndGet();
+                        messageLogWriter.write("{\"ts\":");
+                        messageLogWriter.write(Long.toString(e.tsSec));
+                        messageLogWriter.write(",\"account\":");
+                        messageLogWriter.write(Integer.toString(e.acc));
+                        messageLogWriter.write(",\"dialog\":");
+                        messageLogWriter.write(Long.toString(e.dialogId));
+                        messageLogWriter.write(",\"id\":");
+                        messageLogWriter.write(Integer.toString(e.msgId));
+                        messageLogWriter.write(",\"out\":");
+                        messageLogWriter.write(Boolean.toString(e.isOut));
+                        messageLogWriter.write(",\"text\":\"");
+                        writeJsonEscapedLog(messageLogWriter, e.text);
+                        messageLogWriter.write("\"}\n");
+                        messageLogPendingWrites++;
+                        messageLogTotalWrites++;
+                        written++;
+                    }
                     long now = System.currentTimeMillis();
                     if (messageLogPendingWrites >= 16 || (now - messageLogLastFlushMs) >= 2000L) {
                         messageLogWriter.flush();
@@ -1598,7 +1954,7 @@ public class ColgramHookHandler {
                             messageLogFlushTask.cancel(false);
                             messageLogFlushTask = null;
                         }
-                    } else if (messageLogFlushTask == null || messageLogFlushTask.isDone()) {
+                    } else if (messageLogPendingWrites > 0 && (messageLogFlushTask == null || messageLogFlushTask.isDone())) {
                         messageLogFlushTask = hookIoExecutor.schedule(
                                 ColgramHookHandler::flushMessageLogSafe,
                                 2000L,
@@ -1608,7 +1964,19 @@ public class ColgramHookHandler {
                     closeMessageLogWriterLocked();
                 }
             }
-        });
+        } finally {
+            messageLogDrainScheduled.set(false);
+            if (!pendingMessageLogs.isEmpty() && messageLogDrainScheduled.compareAndSet(false, true)) {
+                try {
+                    hookIoExecutor.schedule(
+                            ColgramHookHandler::drainMessageLogBatchOnHookIo,
+                            100L,
+                            java.util.concurrent.TimeUnit.MILLISECONDS);
+                } catch (Throwable ignored) {
+                    messageLogDrainScheduled.set(false);
+                }
+            }
+        }
     }
 
     /**
@@ -1618,31 +1986,55 @@ public class ColgramHookHandler {
      * would, and the dedupe above guarantees one answer per arrival. The cooldown is what keeps
      * this from becoming a spam cannon in a busy chat: five minutes per dialog by default.
      */
-    private static void colgramAutoReply(int accountArg, long dialogId, long senderId) {
+    private static void colgramAutoReply(int accountArg, long preResolvedSelfUserId, long dialogId, long senderId) {
         if (!ColgramConfig.isAutoReplyEnabled()) return;
-        long now = System.currentTimeMillis();
-        long selfUserId = 0L;
+        if (dialogId < 0L && !ColgramConfig.isAutoReplyInGroups()) return;
+        final int account = resolveAccountOrSelected(accountArg);
+        final long selfUserId = preResolvedSelfUserId > 0L ? preResolvedSelfUserId : resolveSelfUserId(account);
+        if (selfUserId <= 0L || dialogId == selfUserId || (senderId != 0L && senderId == selfUserId)) {
+            return;
+        }
+        final long now = System.currentTimeMillis();
+        final String arKey = account + ":" + dialogId;
+        final int cooldownSec = ColgramConfig.getAutoReplyCooldownSec();
+        final long cooldownMs = Math.max(0L, (long) cooldownSec * 1000L);
+        // Fast cooldown bail-out BEFORE MessagesController reflection and Calendar allocation!
+        if (cooldownMs > 0L) {
+            synchronized (colgramAutoReplyAt) {
+                Long prev = colgramAutoReplyAt.get(arKey);
+                if (prev != null && (now - prev.longValue()) < cooldownMs) {
+                    return;
+                }
+            }
+        }
         boolean isBotPeer = false;
         boolean isChannel = false;
         boolean isContact = false;
         String peerName = "";
         String peerUsername = "";
-        int account = resolveAccountOrSelected(accountArg);
 
-        try {
-            selfUserId = resolveSelfUserId(account);
-            if (selfUserId <= 0L || dialogId == selfUserId || (senderId != 0L && senderId == selfUserId)) {
+        if (dialogId < 0L) {
+            String[] cachedTitle = new String[1];
+            int flags = resolveDialogFlagsAndTitle(account, dialogId, cachedTitle, true);
+            if ((flags & DLG_FLAG_BROADCAST_CHANNEL) != 0) {
                 return;
             }
-            initMessagesHandles();
-            initTlHandles();
-            Object mc = cachedMcGetInstanceMethod != null ? cachedMcGetInstanceMethod.invoke(null, account) : null;
-            if (mc != null) {
-                if (dialogId > 0 && cachedMcGetUserMethod != null) {
+            if (cachedTitle[0] != null) {
+                peerName = cachedTitle[0];
+            }
+        } else {
+            try {
+                initMessagesHandles();
+                initTlHandles();
+                Object mc = cachedMcGetInstanceMethod != null ? cachedMcGetInstanceMethod.invoke(null, account) : null;
+                if (mc != null && cachedMcGetUserMethod != null) {
                     Object user = cachedMcGetUserMethod.invoke(mc, dialogId);
                     if (user != null) {
                         if (cachedUserBotField != null) {
                             isBotPeer = cachedUserBotField.getBoolean(user);
+                        }
+                        if (isBotPeer && !ColgramConfig.isAutoReplyToBots()) {
+                            return;
                         }
                         Object fn = cachedUserFirstNameField != null ? cachedUserFirstNameField.get(user) : null;
                         Object ln = cachedUserLastNameField != null ? cachedUserLastNameField.get(user) : null;
@@ -1657,22 +2049,9 @@ public class ColgramHookHandler {
                         peerUsername = un != null ? String.valueOf(un) : "";
                     }
                     isContact = isTelegramContact(account, dialogId);
-                } else if (dialogId <= 0 && cachedMcGetChatMethod != null) {
-                    Object chat = cachedMcGetChatMethod.invoke(mc, -dialogId);
-                    if (chat != null) {
-                        Object title = cachedChatTitleField != null ? cachedChatTitleField.get(chat) : null;
-                        peerName = title != null ? String.valueOf(title) : "";
-                        try {
-                            if (cachedChatBroadcastField != null && cachedChatMegagroupField != null) {
-                                boolean broadcast = cachedChatBroadcastField.getBoolean(chat);
-                                boolean megagroup = cachedChatMegagroupField.getBoolean(chat);
-                                isChannel = broadcast && !megagroup;
-                            }
-                        } catch (Throwable ignored) {}
-                    }
                 }
-            }
-        } catch (Throwable ignored) {}
+            } catch (Throwable ignored) {}
+        }
 
         java.util.Calendar cal = java.util.Calendar.getInstance();
         int hour = cal.get(java.util.Calendar.HOUR_OF_DAY);
@@ -1691,9 +2070,6 @@ public class ColgramHookHandler {
             return;
         }
 
-        final String arKey = account + ":" + dialogId;
-        final int cooldownSec = ColgramConfig.getAutoReplyCooldownSec();
-        final long cooldownMs = Math.max(0L, (long) cooldownSec * 1000L);
         synchronized (colgramAutoReplyAt) {
             long last = 0L;
             Long prev = colgramAutoReplyAt.get(arKey);
@@ -1746,24 +2122,47 @@ public class ColgramHookHandler {
         }
     }
 
-    /** Bounded LRU of recently dispatched inbound messages; false means "already handled". */
-    private static final java.util.LinkedHashMap<String, Long> colgramDispatchedInbound =
-            new java.util.LinkedHashMap<String, Long>(64, 0.75f, true) {
-                @Override
-                protected boolean removeEldestEntry(java.util.Map.Entry<String, Long> eldest) {
-                    return size() > 512;
-                }
-            };
-
+    /** Zero-allocation bounded 512-slot (128x4) primitive dedupe table for inbound dispatches. */
+    private static final int DISPATCH_DEDUPE_SETS = 128;
+    private static final int DISPATCH_DEDUPE_WAYS = 4;
+    private static final int DISPATCH_DEDUPE_SLOTS = DISPATCH_DEDUPE_SETS * DISPATCH_DEDUPE_WAYS;
+    private static final Object DISPATCH_DEDUPE_LOCK = new Object();
+    private static final byte[] dispatchDedupeAcc = new byte[DISPATCH_DEDUPE_SLOTS];
+    private static final long[] dispatchDedupeDid = new long[DISPATCH_DEDUPE_SLOTS];
+    private static final int[] dispatchDedupeMid = new int[DISPATCH_DEDUPE_SLOTS];
+    private static final long[] dispatchDedupeTs = new long[DISPATCH_DEDUPE_SLOTS];
     private static final long COLGRAM_DISPATCH_DEDUPE_MS = 5 * 60 * 1000L;
 
-    private static boolean colgramRememberDispatch(int account, long dialogId, int messageId) {
-        String key = account + ":" + dialogId + ":" + messageId;
+    static boolean colgramRememberDispatch(int account, long dialogId, int messageId) {
         long now = System.currentTimeMillis();
-        synchronized (colgramDispatchedInbound) {
-            Long seen = colgramDispatchedInbound.get(key);
-            if (seen != null && now - seen < COLGRAM_DISPATCH_DEDUPE_MS) return false;
-            colgramDispatchedInbound.put(key, now);
+        long mix = dialogId ^ ((long) messageId * 0x9E3779B97F4A7C15L) ^ ((long) account * 0xBF58476D1CE4E5B9L);
+        mix ^= (mix >>> 33);
+        int base = (((int) mix) & (DISPATCH_DEDUPE_SETS - 1)) * DISPATCH_DEDUPE_WAYS;
+        byte accByte = (byte) account;
+        synchronized (DISPATCH_DEDUPE_LOCK) {
+            int oldestIdx = base;
+            long oldestTs = Long.MAX_VALUE;
+            for (int w = 0; w < DISPATCH_DEDUPE_WAYS; w++) {
+                int idx = base + w;
+                long ts = dispatchDedupeTs[idx];
+                if (ts != 0L && dispatchDedupeAcc[idx] == accByte
+                        && dispatchDedupeDid[idx] == dialogId
+                        && dispatchDedupeMid[idx] == messageId) {
+                    if ((now - ts) < COLGRAM_DISPATCH_DEDUPE_MS) {
+                        return false;
+                    }
+                    dispatchDedupeTs[idx] = now;
+                    return true;
+                }
+                if (ts < oldestTs) {
+                    oldestTs = ts;
+                    oldestIdx = idx;
+                }
+            }
+            dispatchDedupeAcc[oldestIdx] = accByte;
+            dispatchDedupeDid[oldestIdx] = dialogId;
+            dispatchDedupeMid[oldestIdx] = messageId;
+            dispatchDedupeTs[oldestIdx] = now;
         }
         return true;
     }
@@ -1824,6 +2223,158 @@ public class ColgramHookHandler {
         return hookShouldPreventDelete(resolveSelectedAccount(), dialogId, messageId, isDialogMuted);
     }
 
+    private static boolean shouldDispatchNotificationCategory(int category) {
+        return ColgramNotificationPrefs.isMasterEnabled()
+                && ColgramNotificationPrefs.isCategoryEnabled(category);
+    }
+
+    private static boolean isMutedGiantChannelOrGroupWithoutMediaArchive(int acc, long dialogId) {
+        if (dialogId >= 0L || isEncryptedDialogId(dialogId)) return false;
+        if (ColgramConfig.isAntiDeleteGroupsChannelsMediaEnabled()) return false;
+        int flags = getCachedDialogFlags(acc, dialogId);
+        return (flags & DLG_FLAG_MUTED) != 0
+                && (flags & (DLG_FLAG_BROADCAST_CHANNEL | DLG_FLAG_MEGAGROUP)) != 0;
+    }
+
+    private static final class PendingDeleteBatch {
+        final Context ctx;
+        final ColgramDatabase db;
+        final int acc;
+        final long dialogId;
+        final java.util.ArrayList<Integer> ids = new java.util.ArrayList<>(8);
+        final java.util.ArrayList<String> livePaths = new java.util.ArrayList<>(8);
+
+        PendingDeleteBatch(Context ctx, ColgramDatabase db, int acc, long dialogId) {
+            this.ctx = ctx;
+            this.db = db;
+            this.acc = acc;
+            this.dialogId = dialogId;
+        }
+    }
+
+    private static final int DELETE_MICRO_BATCH_IMMEDIATE = 32;
+    private static final int MAX_PENDING_DELETE_ITEMS = 2048;
+    private static final long DELETE_MICRO_BATCH_DELAY_MS = 150L;
+    private static final Object PENDING_DELETE_LOCK = new Object();
+    private static final java.util.LinkedHashMap<String, PendingDeleteBatch> pendingDeleteBatches =
+            new java.util.LinkedHashMap<>(16);
+    private static int pendingDeleteTotalItems = 0;
+    private static final java.util.concurrent.atomic.AtomicBoolean deleteMicroBatchScheduled =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+
+    private static void enqueueDeleteTombstoneDiskFlush(Context ctx, ColgramDatabase db, int acc,
+                                                        long dialogId, int messageId, String livePath) {
+        PendingDeleteBatch immediateBatch = null;
+        boolean overflowDirect = false;
+        String key = acc + ":" + dialogId;
+        synchronized (PENDING_DELETE_LOCK) {
+            if (pendingDeleteTotalItems >= MAX_PENDING_DELETE_ITEMS) {
+                overflowDirect = true;
+            } else {
+                PendingDeleteBatch b = pendingDeleteBatches.get(key);
+                if (b == null) {
+                    b = new PendingDeleteBatch(ctx, db, acc, dialogId);
+                    pendingDeleteBatches.put(key, b);
+                }
+                b.ids.add(messageId);
+                b.livePaths.add(livePath);
+                pendingDeleteTotalItems++;
+                if (b.ids.size() >= DELETE_MICRO_BATCH_IMMEDIATE) {
+                    immediateBatch = pendingDeleteBatches.remove(key);
+                    pendingDeleteTotalItems = Math.max(0, pendingDeleteTotalItems - immediateBatch.ids.size());
+                }
+            }
+        }
+        if (overflowDirect) {
+            editHistoryExecutor.execute(new SpoolableTask(
+                    () -> formatDeleteMsgSpoolLine(acc, dialogId, messageId, livePath),
+                    () -> {
+                        if (!isForcePurged(acc, dialogId, messageId)) {
+                            db.markMessageDeletedDiskOnly(acc, dialogId, messageId);
+                            promoteDeletedMessageMediaNow(ctx, db, acc, dialogId, messageId, livePath);
+                        }
+                    }));
+            return;
+        }
+        if (immediateBatch != null) {
+            submitPendingDeleteBatchToEditExecutor(immediateBatch);
+            return;
+        }
+        if (deleteMicroBatchScheduled.compareAndSet(false, true)) {
+            try {
+                hookIoExecutor.schedule(
+                        ColgramHookHandler::flushPendingDeleteBatchesToEditExecutor,
+                        DELETE_MICRO_BATCH_DELAY_MS,
+                        java.util.concurrent.TimeUnit.MILLISECONDS);
+            } catch (Throwable ignored) {
+                deleteMicroBatchScheduled.set(false);
+                flushPendingDeleteBatchesToEditExecutor();
+            }
+        }
+    }
+
+    private static void flushPendingDeleteBatchesToEditExecutor() {
+        java.util.ArrayList<PendingDeleteBatch> drained = null;
+        synchronized (PENDING_DELETE_LOCK) {
+            deleteMicroBatchScheduled.set(false);
+            if (!pendingDeleteBatches.isEmpty()) {
+                drained = new java.util.ArrayList<>(pendingDeleteBatches.values());
+                pendingDeleteBatches.clear();
+                pendingDeleteTotalItems = 0;
+            }
+        }
+        if (drained == null) return;
+        for (int i = 0, n = drained.size(); i < n; i++) {
+            submitPendingDeleteBatchToEditExecutor(drained.get(i));
+        }
+    }
+
+    private static void submitPendingDeleteBatchToEditExecutor(PendingDeleteBatch batch) {
+        if (batch == null || batch.ids.isEmpty()) return;
+        final Context ctx = batch.ctx;
+        final ColgramDatabase db = batch.db;
+        final int acc = batch.acc;
+        final long dialogId = batch.dialogId;
+        final java.util.ArrayList<Integer> idsSnapshot = batch.ids;
+        final String[] pathsSnapshot = batch.livePaths.toArray(new String[0]);
+        editHistoryExecutor.execute(new SpoolableTask(
+                () -> formatDeleteBatchSpoolLine(acc, dialogId, idsSnapshot, pathsSnapshot),
+                () -> {
+                    java.util.ArrayList<Integer> remaining = new java.util.ArrayList<>(idsSnapshot.size());
+                    java.util.ArrayList<String> remainingPaths = new java.util.ArrayList<>(idsSnapshot.size());
+                    for (int i = 0, n = idsSnapshot.size(); i < n; i++) {
+                        int mid = idsSnapshot.get(i);
+                        if (!isForcePurged(acc, dialogId, mid)) {
+                            remaining.add(mid);
+                            remainingPaths.add(pathsSnapshot[i]);
+                        }
+                    }
+                    if (!remaining.isEmpty()) {
+                        db.markMessagesDeletedDiskOnly(acc, dialogId, remaining);
+                        promoteDeletedMessagesMediaNow(ctx, db, acc, dialogId, remaining,
+                                remainingPaths.toArray(new String[0]));
+                    }
+                }));
+    }
+
+    private static void removePendingDeleteTombstone(int acc, long dialogId, int messageId) {
+        String key = acc + ":" + dialogId;
+        synchronized (PENDING_DELETE_LOCK) {
+            PendingDeleteBatch b = pendingDeleteBatches.get(key);
+            if (b == null) return;
+            for (int i = b.ids.size() - 1; i >= 0; i--) {
+                if (b.ids.get(i) == messageId) {
+                    b.ids.remove(i);
+                    b.livePaths.remove(i);
+                    pendingDeleteTotalItems = Math.max(0, pendingDeleteTotalItems - 1);
+                }
+            }
+            if (b.ids.isEmpty()) {
+                pendingDeleteBatches.remove(key);
+            }
+        }
+    }
+
     public static boolean hookShouldPreventDelete(int account, long dialogId, int messageId, boolean isDialogMuted) {
         if (!isValidMessageIdForDialog(dialogId, messageId)) {
             return false;
@@ -1842,24 +2393,19 @@ public class ColgramHookHandler {
         if (ctx != null) {
             final ColgramDatabase db = ColgramDatabase.getInstance(ctx);
             db.markMessageDeletedMemoryOnly(acc, dialogId, messageId);
-            // Always offload SQLite tombstone + media pin promotion off UI thread AND storageQueue!
-            editHistoryExecutor.execute(new SpoolableTask(
-                    () -> formatDeleteMsgSpoolLine(acc, dialogId, messageId, livePath),
-                    () -> {
-                        if (!isForcePurged(acc, dialogId, messageId)) {
-                            db.markMessageDeletedDiskOnly(acc, dialogId, messageId);
-                            promoteDeletedMessageMediaNow(ctx, db, acc, dialogId, messageId, livePath);
-                        }
-                    }));
+            // Coalesce rapid single-message tombstones off UI thread AND storageQueue into batched SQLite writes!
+            enqueueDeleteTombstoneDiskFlush(ctx, db, acc, dialogId, messageId, livePath);
         } else {
             promoteDeletedMessageMediaNow(null, null, acc, dialogId, messageId, livePath);
         }
-        try {
-            DialogNotificationMeta meta = resolveDialogNotificationMeta(
-                    acc, dialogId, messageId, isDialogMuted ? Boolean.TRUE : null, null, null);
-            ColgramNotificationCenter.notifyDeletedMessage(
-                    acc, dialogId, 1, meta.isMuted, meta.isChannel, meta.isSelfAction, meta.chatTitle, null);
-        } catch (Throwable ignored) {}
+        if (shouldDispatchNotificationCategory(ColgramNotificationPrefs.CAT_DELETED)) {
+            try {
+                DialogNotificationMeta meta = resolveDialogNotificationMeta(
+                        acc, dialogId, messageId, isDialogMuted ? Boolean.TRUE : null, null, null);
+                ColgramNotificationCenter.notifyDeletedMessage(
+                        acc, dialogId, 1, meta.isMuted, meta.isChannel, meta.isSelfAction, meta.chatTitle, null);
+            } catch (Throwable ignored) {}
+        }
 
         // Return true to tell Telegram's storage layer NOT to delete the row
         return true;
@@ -1888,24 +2434,19 @@ public class ColgramHookHandler {
         if (ctx != null) {
             final ColgramDatabase db = ColgramDatabase.getInstance(ctx);
             db.markMessageDeletedMemoryOnly(acc, dialogId, messageId);
-            // Always offload SQLite tombstone + media pin promotion off UI thread AND storageQueue!
-            editHistoryExecutor.execute(new SpoolableTask(
-                    () -> formatDeleteMsgSpoolLine(acc, dialogId, messageId, livePath),
-                    () -> {
-                        if (!isForcePurged(acc, dialogId, messageId)) {
-                            db.markMessageDeletedDiskOnly(acc, dialogId, messageId);
-                            promoteDeletedMessageMediaNow(ctx, db, acc, dialogId, messageId, livePath);
-                        }
-                    }));
+            // Coalesce rapid single-message tombstones off UI thread AND storageQueue into batched SQLite writes!
+            enqueueDeleteTombstoneDiskFlush(ctx, db, acc, dialogId, messageId, livePath);
         } else {
             promoteDeletedMessageMediaNow(null, null, acc, dialogId, messageId, livePath);
         }
-        try {
-            DialogNotificationMeta meta = resolveDialogNotificationMeta(
-                    acc, dialogId, messageId, isDialogMuted ? Boolean.TRUE : null, isSelfAction, chatTitle);
-            ColgramNotificationCenter.notifyDeletedMessage(
-                    acc, dialogId, 1, meta.isMuted, meta.isChannel, meta.isSelfAction, meta.chatTitle, null);
-        } catch (Throwable ignored) {}
+        if (shouldDispatchNotificationCategory(ColgramNotificationPrefs.CAT_DELETED)) {
+            try {
+                DialogNotificationMeta meta = resolveDialogNotificationMeta(
+                        acc, dialogId, messageId, isDialogMuted ? Boolean.TRUE : null, isSelfAction, chatTitle);
+                ColgramNotificationCenter.notifyDeletedMessage(
+                        acc, dialogId, 1, meta.isMuted, meta.isChannel, meta.isSelfAction, meta.chatTitle, null);
+            } catch (Throwable ignored) {}
+        }
         return true;
     }
 
@@ -1983,20 +2524,22 @@ public class ColgramHookHandler {
             } else {
                 promoteDeletedMessagesMediaNow(null, null, acc, dialogId, preserveSnapshot, livePathsSnapshot);
             }
-            try {
-                boolean allOut = !toPreserve.isEmpty();
-                for (Integer mid : toPreserve) {
-                    if (!isRecordedOutgoingMessage(acc, dialogId, mid != null ? mid.intValue() : 0)) {
-                        allOut = false;
-                        break;
+            if (shouldDispatchNotificationCategory(ColgramNotificationPrefs.CAT_DELETED)) {
+                try {
+                    boolean allOut = !toPreserve.isEmpty();
+                    for (Integer mid : toPreserve) {
+                        if (!isRecordedOutgoingMessage(acc, dialogId, mid != null ? mid.intValue() : 0)) {
+                            allOut = false;
+                            break;
+                        }
                     }
-                }
-                DialogNotificationMeta meta = resolveDialogNotificationMeta(
-                        acc, dialogId, toPreserve.get(0), isDialogMuted ? Boolean.TRUE : null,
-                        allOut ? Boolean.TRUE : null, null);
-                ColgramNotificationCenter.notifyDeletedMessage(
-                        acc, dialogId, toPreserve.size(), meta.isMuted, meta.isChannel, meta.isSelfAction, meta.chatTitle, null);
-            } catch (Throwable ignored) {}
+                    DialogNotificationMeta meta = resolveDialogNotificationMeta(
+                            acc, dialogId, toPreserve.get(0), isDialogMuted ? Boolean.TRUE : null,
+                            allOut ? Boolean.TRUE : null, null);
+                    ColgramNotificationCenter.notifyDeletedMessage(
+                            acc, dialogId, toPreserve.size(), meta.isMuted, meta.isChannel, meta.isSelfAction, meta.chatTitle, null);
+                } catch (Throwable ignored) {}
+            }
         }
         return prevented != null ? prevented : java.util.Collections.emptySet();
     }
@@ -2034,12 +2577,14 @@ public class ColgramHookHandler {
         } else {
             ColgramInfiniteStorage.promotePinnedDialogToPermanent(null, acc, dialogId);
         }
-        try {
-            DialogNotificationMeta meta = resolveDialogNotificationMeta(
-                    acc, dialogId, 0, isDialogMuted ? Boolean.TRUE : null, null, title);
-            ColgramNotificationCenter.notifyDeletedMessage(
-                    acc, dialogId, 1, meta.isMuted, meta.isChannel, meta.isSelfAction, meta.chatTitle, null);
-        } catch (Throwable ignored) {}
+        if (shouldDispatchNotificationCategory(ColgramNotificationPrefs.CAT_DELETED)) {
+            try {
+                DialogNotificationMeta meta = resolveDialogNotificationMeta(
+                        acc, dialogId, 0, isDialogMuted ? Boolean.TRUE : null, null, title);
+                ColgramNotificationCenter.notifyDeletedMessage(
+                        acc, dialogId, 1, meta.isMuted, meta.isChannel, meta.isSelfAction, meta.chatTitle, null);
+            } catch (Throwable ignored) {}
+        }
         return true;
     }
 
@@ -2050,7 +2595,7 @@ public class ColgramHookHandler {
                 ColgramInfiniteStorage.promoteDeletedMediaToPermanentPin(ctx, acc, dialogId, messageId, livePath);
             }
             ColgramInfiniteStorage.promotePinnedMessageToPermanent(ctx, acc, dialogId, messageId);
-            if (db != null) {
+            if (db != null && !isMutedGiantChannelOrGroupWithoutMediaArchive(acc, dialogId)) {
                 String shadowPath = db.getShadowPreviewPath(acc, dialogId, messageId);
                 if (shadowPath != null && !shadowPath.isEmpty()) {
                     ColgramInfiniteStorage.promoteDeletedMediaToPermanentPin(ctx, acc, dialogId, messageId, shadowPath);
@@ -2086,7 +2631,7 @@ public class ColgramHookHandler {
                     ColgramInfiniteStorage.promoteDeletedMediaToPermanentPin(ctx, acc, dialogId, mid, liveLp);
                 }
             }
-            if (db != null && !validIds.isEmpty()) {
+            if (db != null && !validIds.isEmpty() && !isMutedGiantChannelOrGroupWithoutMediaArchive(acc, dialogId)) {
                 // Bulk IN (...) lookups (2 queries total for 200+ msgs instead of 2*N individual SELECTs).
                 java.util.Map<Integer, String> shadowPaths = db.getShadowPreviewPathsBatch(acc, dialogId, validIds);
                 if (shadowPaths != null && !shadowPaths.isEmpty()) {
@@ -2124,9 +2669,10 @@ public class ColgramHookHandler {
     }
 
     public static void unmarkMessageDeleted(int account, long dialogId, int messageId) {
+        final int acc = resolveAccountOrSelected(account);
+        removePendingDeleteTombstone(acc, dialogId, messageId);
         if (appContext != null) {
             try {
-                final int acc = resolveAccountOrSelected(account);
                 final ColgramDatabase db = ColgramDatabase.getInstance(appContext);
                 db.removeMessageDeletedMemoryOnly(acc, dialogId, messageId);
                 editHistoryExecutor.execute(() -> db.removeMessageDeletedDiskOnly(acc, dialogId, messageId));
@@ -2255,7 +2801,8 @@ public class ColgramHookHandler {
     private static final int MAX_PENDING_PROFILE_SNAPSHOTS = LIVE_SNAPSHOT_CAP;
     private static final int PROFILE_FLUSH_BATCH_THRESHOLD = 256;
     private static final int PROFILE_FLUSH_CHUNK_SIZE = 512;
-    private static final long PROFILE_FLUSH_DELAY_MS = 2500L;
+    private static final long PROFILE_FLUSH_DELAY_MS = 6_000L;
+    private static final long PROFILE_FLUSH_DELAY_ECO_MS = 15_000L;
     private static final java.util.concurrent.ConcurrentHashMap<String, ColgramDatabase.ProfileSnapshot> pendingProfileSnapshots =
             new java.util.concurrent.ConcurrentHashMap<>(256);
     private static final java.util.concurrent.atomic.AtomicBoolean profileFlushScheduled =
@@ -2263,6 +2810,19 @@ public class ColgramHookHandler {
     private static final java.util.concurrent.atomic.AtomicBoolean profileFlushQueued =
             new java.util.concurrent.atomic.AtomicBoolean(false);
     private static volatile java.util.function.Consumer<java.util.List<ColgramDatabase.ProfileSnapshot>> profileBatchSinkForTest;
+
+    private static boolean isEcoOrCoolLockBackoffActive() {
+        if (ColgramOptimizer.getEcoMode() == ColgramOptimizer.ECO_ULTRA) return true;
+        Context ctx = appContext;
+        if (ctx == null) return false;
+        return ColgramPowerGuard.isCoolLockActive(ctx)
+                || ColgramPowerGuard.isThermalThrottled(ctx)
+                || !ColgramPowerGuard.isScreenInteractive(ctx);
+    }
+
+    private static long resolveProfileFlushDelayMs() {
+        return isEcoOrCoolLockBackoffActive() ? PROFILE_FLUSH_DELAY_ECO_MS : PROFILE_FLUSH_DELAY_MS;
+    }
 
     /** Seeds LIVE_PROFILE_SNAPSHOTS lazily from ColgramDatabase off main thread without overwriting fresher live entries. */
     static void seedLiveProfileSnapshotsIfAbsent(java.util.Map<String, ColgramDatabase.ProfileHistoryEntry> entries) {
@@ -2281,16 +2841,16 @@ public class ColgramHookHandler {
      * Strictly O(1) non-blocking on caller/UI thread: deduplicates against {@code LIVE_PROFILE_SNAPSHOTS},
      * coalesces dirty updates per {@code (account, peerId)} in {@code pendingProfileSnapshots} (zero
      * per-peer executor task, zero Base64 spool allocation), and flushes in batched SQLite transactions
-     * every 2500ms (or when >= 256 dirty entries accumulate).
+     * on an adaptive 6s/15s idle timer (or immediately when >= 256 dirty entries accumulate).
      */
     public static void recordPeerProfileSnapshot(int account, long peerId, String name,
                                                  String username, String about, long photoId) {
         if (peerId == 0L) return;
         final int acc = resolveAccountOrSelected(account);
         final String key = acc + ":" + peerId;
-        final long nowMs = System.currentTimeMillis();
         final boolean hadPrev;
         final ColgramDatabase.ProfileHistoryEntry next;
+        final long nowMs;
         synchronized (LIVE_PROFILE_SNAPSHOTS) {
             ColgramDatabase.ProfileHistoryEntry prev = LIVE_PROFILE_SNAPSHOTS.get(key);
             hadPrev = prev != null;
@@ -2305,6 +2865,7 @@ public class ColgramHookHandler {
                     && effPhoto == prev.photoId) {
                 return;
             }
+            nowMs = System.currentTimeMillis();
             next = new ColgramDatabase.ProfileHistoryEntry(acc, peerId, effName, effUser, effAbout, effPhoto, nowMs);
             LIVE_PROFILE_SNAPSHOTS.put(key, next);
         }
@@ -2334,7 +2895,7 @@ public class ColgramHookHandler {
         if (pendingProfileSnapshots.size() >= PROFILE_FLUSH_BATCH_THRESHOLD) {
             dispatchPendingProfileBatchFlush();
         } else {
-            schedulePendingProfileBatchFlush(PROFILE_FLUSH_DELAY_MS);
+            schedulePendingProfileBatchFlush(resolveProfileFlushDelayMs());
         }
     }
 
@@ -2548,53 +3109,17 @@ public class ColgramHookHandler {
         }
 
         try {
-            initMessagesHandles();
-            initTlHandles();
-            if (cachedMcGetInstanceMethod != null) {
-                Object mc = cachedMcGetInstanceMethod.invoke(null, acc);
-                if (mc != null) {
-                    if (explicitMuted == null) {
-                        if (cachedMcIsDialogMuted2Method != null) {
-                            Object r = cachedMcIsDialogMuted2Method.invoke(mc, dialogId, 0L);
-                            if (r instanceof Boolean) isMuted = ((Boolean) r).booleanValue();
-                        } else if (cachedMcIsDialogMuted1Method != null) {
-                            Object r = cachedMcIsDialogMuted1Method.invoke(mc, dialogId);
-                            if (r instanceof Boolean) isMuted = ((Boolean) r).booleanValue();
-                        }
-                    }
-                    if (dialogId < 0L && cachedMcGetChatMethod != null) {
-                        Object chat = cachedMcGetChatMethod.invoke(mc, Long.valueOf(-dialogId));
-                        if (chat != null) {
-                            boolean broadcast = cachedChatBroadcastField != null && cachedChatBroadcastField.getBoolean(chat);
-                            boolean megagroup = cachedChatMegagroupField != null && cachedChatMegagroupField.getBoolean(chat);
-                            isChannel = broadcast && !megagroup;
-                            if (chatTitle == null && cachedChatTitleField != null) {
-                                Object tObj = cachedChatTitleField.get(chat);
-                                if (tObj instanceof String && !((String) tObj).trim().isEmpty()) {
-                                    chatTitle = ((String) tObj).trim();
-                                }
-                            }
-                        }
-                    } else if (dialogId > 0L && chatTitle == null && cachedMcGetUserMethod != null) {
-                        Object user = cachedMcGetUserMethod.invoke(mc, Long.valueOf(dialogId));
-                        if (user != null) {
-                            String fn = cachedUserFirstNameField != null ? (String) cachedUserFirstNameField.get(user) : null;
-                            String ln = cachedUserLastNameField != null ? (String) cachedUserLastNameField.get(user) : null;
-                            String un = cachedUserUsernameField != null ? (String) cachedUserUsernameField.get(user) : null;
-                            StringBuilder sb = new StringBuilder();
-                            if (fn != null && !fn.trim().isEmpty()) sb.append(fn.trim());
-                            if (ln != null && !ln.trim().isEmpty()) {
-                                if (sb.length() > 0) sb.append(' ');
-                                sb.append(ln.trim());
-                            }
-                            if (sb.length() == 0 && un != null && !un.trim().isEmpty()) {
-                                sb.append('@').append(un.trim());
-                            }
-                            if (sb.length() > 0) {
-                                chatTitle = sb.toString();
-                            }
-                        }
-                    }
+            String[] cachedTitle = chatTitle == null ? new String[1] : null;
+            int flags = resolveDialogFlagsAndTitle(acc, dialogId, cachedTitle, chatTitle == null);
+            if ((flags & DLG_FLAG_KNOWN) != 0) {
+                if (explicitMuted == null) {
+                    isMuted = (flags & DLG_FLAG_MUTED) != 0;
+                }
+                if (dialogId < 0L) {
+                    isChannel = (flags & DLG_FLAG_BROADCAST_CHANNEL) != 0;
+                }
+                if (chatTitle == null && cachedTitle != null && cachedTitle[0] != null) {
+                    chatTitle = cachedTitle[0];
                 }
             }
         } catch (Throwable ignored) {}
@@ -2779,11 +3304,13 @@ public class ColgramHookHandler {
             } else {
                 ColgramDatabase.getInstance(ctx).saveMessageEdit(acc, dialogId, messageId, prevText, prevEnt, ts);
             }
-            try {
-                DialogNotificationMeta meta = resolveDialogNotificationMeta(acc, dialogId, messageId, null, null, null);
-                ColgramNotificationCenter.notifyEditedMessage(
-                        acc, dialogId, meta.isMuted, meta.isChannel, meta.isSelfAction, meta.chatTitle, prevText, safeNew);
-            } catch (Throwable ignored) {}
+            if (shouldDispatchNotificationCategory(ColgramNotificationPrefs.CAT_EDITED)) {
+                try {
+                    DialogNotificationMeta meta = resolveDialogNotificationMeta(acc, dialogId, messageId, null, null, null);
+                    ColgramNotificationCenter.notifyEditedMessage(
+                            acc, dialogId, meta.isMuted, meta.isChannel, meta.isSelfAction, meta.chatTitle, prevText, safeNew);
+                } catch (Throwable ignored) {}
+            }
         }
         LIVE_TEXT_SNAPSHOTS.put(key, safeNew);
         if (!safeNewEnt.isEmpty()) {
@@ -2901,11 +3428,13 @@ public class ColgramHookHandler {
         }
         int acc = resolveAccountOrSelected(account);
         ColgramDatabase.getInstance(appContext).saveMessageEdit(acc, dialogId, messageId, oldText, editDate);
-        try {
-            DialogNotificationMeta meta = resolveDialogNotificationMeta(acc, dialogId, messageId, null, null, null);
-            ColgramNotificationCenter.notifyEditedMessage(
-                    acc, dialogId, meta.isMuted, meta.isChannel, meta.isSelfAction, meta.chatTitle, oldText, null);
-        } catch (Throwable ignored) {}
+        if (shouldDispatchNotificationCategory(ColgramNotificationPrefs.CAT_EDITED)) {
+            try {
+                DialogNotificationMeta meta = resolveDialogNotificationMeta(acc, dialogId, messageId, null, null, null);
+                ColgramNotificationCenter.notifyEditedMessage(
+                        acc, dialogId, meta.isMuted, meta.isChannel, meta.isSelfAction, meta.chatTitle, oldText, null);
+            } catch (Throwable ignored) {}
+        }
     }
 
     private static final long FORCE_PURGE_TTL_MS = 30_000L;
@@ -3893,8 +4422,170 @@ public class ColgramHookHandler {
         ColgramSpamGuard.recordOutgoingInteraction(userId);
     }
 
+    private static final int MAX_PENDING_SHADOW_RECORDS = 1024;
+    private static final int SHADOW_FLUSH_IMMEDIATE_THRESHOLD = 128;
+    private static final int SHADOW_FLUSH_CHUNK_SIZE = 256;
+    private static final long SHADOW_FLUSH_DELAY_COOL_MS = 1_500L;
+    private static final long SHADOW_FLUSH_DELAY_WARM_MS = 4_000L;
+    private static final java.util.concurrent.ConcurrentHashMap<String, ColgramDatabase.ShadowMessageRecord> pendingShadowRecords =
+            new java.util.concurrent.ConcurrentHashMap<>(128);
+    private static final java.util.concurrent.atomic.AtomicBoolean shadowFlushScheduled =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    private static final java.util.concurrent.atomic.AtomicBoolean shadowFlushQueued =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    private static volatile java.util.function.Consumer<java.util.List<ColgramDatabase.ShadowMessageRecord>> shadowBatchSinkForTest;
+
     private static final ThreadLocal<java.util.List<ColgramDatabase.ShadowMessageRecord>> shadowBatchLocal =
             new ThreadLocal<>();
+
+    /**
+     * Zero-waste gate deciding whether an incoming message should be stored in Lazy Shadow Vault.
+     * Always preserves PMs, Secret Chats, explicit previews, and dialogs when group/channel media
+     * archival is enabled; skips muted broadcast channels / giant megagroups (and non-PM metadata
+     * during thermal throttling or broadcast channels in Ultra Eco) to prevent SQLite/zlib storms.
+     */
+    public static boolean shouldCaptureShadowMetadata(int account, long dialogId, String previewPath) {
+        if (dialogId == 0L) return false;
+        if (!ColgramShieldConfig.isLazyShadowVaultEnabled()) return false;
+        if (ColgramConfig.isAllowDeleteForDialog(dialogId)) return false;
+        if (dialogId > 0L || isEncryptedDialogId(dialogId)) return true;
+        if (previewPath != null && !previewPath.isEmpty()) return true;
+        if (ColgramConfig.isAntiDeleteGroupsChannelsMediaEnabled()) return true;
+        int acc = resolveAccountOrSelected(account);
+        if (appContext != null && ColgramPowerGuard.isThermalThrottled(appContext)) {
+            return false;
+        }
+        int flags = getCachedDialogFlags(acc, dialogId);
+        if ((flags & DLG_FLAG_MUTED) != 0
+                && (flags & (DLG_FLAG_BROADCAST_CHANNEL | DLG_FLAG_MEGAGROUP)) != 0) {
+            return false;
+        }
+        if (ColgramOptimizer.getEcoMode() == ColgramOptimizer.ECO_ULTRA
+                && (flags & DLG_FLAG_BROADCAST_CHANNEL) != 0) {
+            return false;
+        }
+        return true;
+    }
+
+    private static long resolveShadowFlushDelayMs() {
+        return isEcoOrCoolLockBackoffActive() ? SHADOW_FLUSH_DELAY_WARM_MS : SHADOW_FLUSH_DELAY_COOL_MS;
+    }
+
+    private static void enqueuePendingShadowRecord(ColgramDatabase.ShadowMessageRecord rec) {
+        if (rec == null) return;
+        String key = rec.account + ":" + rec.dialogId + ":" + rec.messageId;
+        if (pendingShadowRecords.size() < MAX_PENDING_SHADOW_RECORDS || pendingShadowRecords.containsKey(key)) {
+            pendingShadowRecords.compute(key, (k, existing) -> {
+                if (existing == null) return rec;
+                boolean incomingHasPreview = rec.previewPath != null && !rec.previewPath.isEmpty();
+                boolean existingHasPreview = existing.previewPath != null && !existing.previewPath.isEmpty();
+                if (!incomingHasPreview && existingHasPreview) {
+                    return new ColgramDatabase.ShadowMessageRecord(
+                            rec.account, rec.dialogId, rec.messageId, rec.senderId, rec.dateSec,
+                            rec.mediaType, rec.mediaSize, rec.metaJson, existing.previewPath,
+                            rec.dehydrated || existing.dehydrated, rec.capturedAtMs);
+                }
+                return rec;
+            });
+        }
+        if (pendingShadowRecords.size() >= SHADOW_FLUSH_IMMEDIATE_THRESHOLD) {
+            dispatchPendingShadowBatchFlush();
+        } else {
+            schedulePendingShadowBatchFlush(resolveShadowFlushDelayMs());
+        }
+    }
+
+    private static void schedulePendingShadowBatchFlush(long delayMs) {
+        if (!shadowFlushScheduled.compareAndSet(false, true)) return;
+        try {
+            hookIoExecutor.schedule(() -> {
+                shadowFlushScheduled.set(false);
+                if (!pendingShadowRecords.isEmpty()) {
+                    dispatchPendingShadowBatchFlush();
+                }
+            }, Math.max(50L, delayMs), java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (Throwable t) {
+            shadowFlushScheduled.set(false);
+            ColgramCrashGuard.recordNonFatal("shadow_flush_sched", t);
+        }
+    }
+
+    private static void dispatchPendingShadowBatchFlush() {
+        if (pendingShadowRecords.isEmpty()) return;
+        if (!shadowFlushQueued.compareAndSet(false, true)) return;
+        try {
+            hookIoExecutor.execute(ColgramHookHandler::flushPendingShadowBatchOnHookIo);
+        } catch (Throwable t) {
+            shadowFlushQueued.set(false);
+            if (!pendingShadowRecords.isEmpty()) {
+                schedulePendingShadowBatchFlush(resolveShadowFlushDelayMs());
+            }
+        }
+    }
+
+    private static void flushPendingShadowBatchOnHookIo() {
+        try {
+            drainOneShadowBatchChunk();
+        } finally {
+            shadowFlushQueued.set(false);
+            if (!pendingShadowRecords.isEmpty()) {
+                long nextDelay = pendingShadowRecords.size() >= SHADOW_FLUSH_IMMEDIATE_THRESHOLD
+                        ? 100L
+                        : resolveShadowFlushDelayMs();
+                schedulePendingShadowBatchFlush(nextDelay);
+            }
+        }
+    }
+
+    private static int drainOneShadowBatchChunk() {
+        if (pendingShadowRecords.isEmpty()) return 0;
+        java.util.ArrayList<ColgramDatabase.ShadowMessageRecord> batch =
+                new java.util.ArrayList<>(Math.min(SHADOW_FLUSH_CHUNK_SIZE, pendingShadowRecords.size()));
+        java.util.Iterator<java.util.Map.Entry<String, ColgramDatabase.ShadowMessageRecord>> it =
+                pendingShadowRecords.entrySet().iterator();
+        while (it.hasNext() && batch.size() < SHADOW_FLUSH_CHUNK_SIZE) {
+            java.util.Map.Entry<String, ColgramDatabase.ShadowMessageRecord> entry = it.next();
+            String k = entry.getKey();
+            ColgramDatabase.ShadowMessageRecord v = entry.getValue();
+            if (k != null && v != null && pendingShadowRecords.remove(k, v)) {
+                batch.add(v);
+            }
+        }
+        if (batch.isEmpty()) return 0;
+        java.util.function.Consumer<java.util.List<ColgramDatabase.ShadowMessageRecord>> testSink = shadowBatchSinkForTest;
+        if (testSink != null) {
+            try {
+                testSink.accept(batch);
+            } catch (Throwable ignored) {}
+            return batch.size();
+        }
+        Context ctx = appContext;
+        if (ctx != null) {
+            try {
+                ColgramDatabase.getInstance(ctx).upsertShadowMessagesBatch(batch);
+            } catch (Throwable ignored) {}
+        }
+        return batch.size();
+    }
+
+    static void setShadowBatchSinkForTest(
+            java.util.function.Consumer<java.util.List<ColgramDatabase.ShadowMessageRecord>> sink) {
+        shadowBatchSinkForTest = sink;
+    }
+
+    static int getPendingShadowRecordCountForTest() {
+        return pendingShadowRecords.size();
+    }
+
+    static int flushPendingShadowRecordsSyncForTest() {
+        int total = 0;
+        while (!pendingShadowRecords.isEmpty()) {
+            int n = drainOneShadowBatchChunk();
+            if (n <= 0) break;
+            total += n;
+        }
+        return total;
+    }
 
     public static void beginShadowCaptureBatch() {
         if (shadowBatchLocal.get() == null) {
@@ -3905,13 +4596,31 @@ public class ColgramHookHandler {
     public static void flushShadowCaptureBatch() {
         java.util.List<ColgramDatabase.ShadowMessageRecord> batch = shadowBatchLocal.get();
         shadowBatchLocal.remove();
-        if (batch == null || batch.isEmpty() || appContext == null) return;
-        final Context ctx = appContext;
-        hookIoExecutor.execute(() -> {
-            try {
-                ColgramDatabase.getInstance(ctx).upsertShadowMessagesBatch(batch);
-            } catch (Throwable ignored) {}
-        });
+        if (batch == null || batch.isEmpty() || (appContext == null && shadowBatchSinkForTest == null)) return;
+        for (int i = 0, n = batch.size(); i < n; i++) {
+            ColgramDatabase.ShadowMessageRecord rec = batch.get(i);
+            if (rec == null) continue;
+            String key = rec.account + ":" + rec.dialogId + ":" + rec.messageId;
+            if (pendingShadowRecords.size() < MAX_PENDING_SHADOW_RECORDS || pendingShadowRecords.containsKey(key)) {
+                pendingShadowRecords.compute(key, (k, existing) -> {
+                    if (existing == null) return rec;
+                    boolean incomingHasPreview = rec.previewPath != null && !rec.previewPath.isEmpty();
+                    boolean existingHasPreview = existing.previewPath != null && !existing.previewPath.isEmpty();
+                    if (!incomingHasPreview && existingHasPreview) {
+                        return new ColgramDatabase.ShadowMessageRecord(
+                                rec.account, rec.dialogId, rec.messageId, rec.senderId, rec.dateSec,
+                                rec.mediaType, rec.mediaSize, rec.metaJson, existing.previewPath,
+                                rec.dehydrated || existing.dehydrated, rec.capturedAtMs);
+                    }
+                    return rec;
+                });
+            }
+        }
+        if (pendingShadowRecords.size() >= SHADOW_FLUSH_IMMEDIATE_THRESHOLD) {
+            dispatchPendingShadowBatchFlush();
+        } else {
+            schedulePendingShadowBatchFlush(resolveShadowFlushDelayMs());
+        }
     }
 
     /** Captures zlib-compressed metadata into Lazy Shadow Vault without network traffic. */
@@ -3925,26 +4634,23 @@ public class ColgramHookHandler {
     public static void captureShadowMessageMetadata(int account, long dialogId, int messageId, long senderId,
                                                   int dateSec, int mediaType, long mediaSize,
                                                   String metaJson, String previewPath) {
-        if (appContext == null || !isValidMessageIdForDialog(dialogId, messageId)) return;
-        ColgramShieldConfig.init(appContext);
-        if (!ColgramShieldConfig.isLazyShadowVaultEnabled()) return;
+        if ((appContext == null && shadowBatchSinkForTest == null) || !isValidMessageIdForDialog(dialogId, messageId)) return;
+        if (appContext != null) {
+            ColgramShieldConfig.init(appContext);
+        }
         final int acc = resolveAccountOrSelected(account);
+        if (!shouldCaptureShadowMetadata(acc, dialogId, previewPath)) return;
         ColgramDatabase.ShadowMessageRecord rec = new ColgramDatabase.ShadowMessageRecord(
                 acc, dialogId, messageId, senderId, dateSec, mediaType, mediaSize,
                 metaJson, previewPath, false, System.currentTimeMillis());
         java.util.List<ColgramDatabase.ShadowMessageRecord> batch = shadowBatchLocal.get();
         if (batch != null) {
-            batch.add(rec);
+            if (batch.size() < MAX_PENDING_SHADOW_RECORDS) {
+                batch.add(rec);
+            }
             return;
         }
-        final Context ctx = appContext;
-        hookIoExecutor.execute(() -> {
-            try {
-                ColgramDatabase.getInstance(ctx).upsertShadowMessage(
-                        rec.account, rec.dialogId, rec.messageId, rec.senderId, rec.dateSec,
-                        rec.mediaType, rec.mediaSize, rec.metaJson, rec.previewPath, false);
-            } catch (Throwable ignored) {}
-        });
+        enqueuePendingShadowRecord(rec);
     }
 
     /** Creates an offline <=480px WebP micro-preview ONLY from an already-loaded local image file. */
@@ -3963,8 +4669,8 @@ public class ColgramHookHandler {
         if (appContext == null || !isValidMessageIdForDialog(dialogId, messageId)) return;
         if (alreadyLoadedImage == null || !alreadyLoadedImage.isFile() || alreadyLoadedImage.length() <= 0L) return;
         ColgramShieldConfig.init(appContext);
-        if (!ColgramShieldConfig.isLazyShadowVaultEnabled()) return;
         final int acc = resolveAccountOrSelected(account);
+        if (!shouldCaptureShadowMetadata(acc, dialogId, null)) return;
         final long did = dialogId;
         final int mid = messageId;
         final long sid = senderId;
@@ -3995,14 +4701,8 @@ public class ColgramHookHandler {
                     }
                 }
                 final String path = dest.isFile() ? dest.getAbsolutePath() : "";
-                hookIoExecutor.execute(() -> {
-                    try {
-                        ColgramDatabase.getInstance(appContext).upsertShadowMessage(
-                                acc, did, mid, sid, dt, 1, os, mj, path, false);
-                    } catch (Throwable t) {
-                        ColgramCrashGuard.recordNonFatal("shadow_preview_db", t);
-                    }
-                });
+                enqueuePendingShadowRecord(new ColgramDatabase.ShadowMessageRecord(
+                        acc, did, mid, sid, dt, 1, os, mj, path, false, System.currentTimeMillis()));
             } catch (Throwable t) {
                 ColgramCrashGuard.recordNonFatal("shadow_preview_transcode", t);
             }
@@ -4055,6 +4755,36 @@ public class ColgramHookHandler {
         profileBatchSinkForTest = null;
         profileFlushScheduled.set(false);
         profileFlushQueued.set(false);
+        pendingShadowRecords.clear();
+        shadowBatchSinkForTest = null;
+        shadowFlushScheduled.set(false);
+        shadowFlushQueued.set(false);
+        shadowBatchLocal.remove();
+        synchronized (PENDING_DELETE_LOCK) {
+            pendingDeleteBatches.clear();
+            pendingDeleteTotalItems = 0;
+            deleteMicroBatchScheduled.set(false);
+        }
+        while (pendingMessageLogs.poll() != null) {
+            pendingMessageLogCount.decrementAndGet();
+        }
+        pendingMessageLogCount.set(0);
+        messageLogDrainScheduled.set(false);
+        synchronized (DISPATCH_DEDUPE_LOCK) {
+            java.util.Arrays.fill(dispatchDedupeTs, 0L);
+            java.util.Arrays.fill(dispatchDedupeDid, 0L);
+            java.util.Arrays.fill(dispatchDedupeMid, 0);
+            java.util.Arrays.fill(dispatchDedupeAcc, (byte) 0);
+        }
+        java.util.Arrays.fill(cachedSelfUserIds, 0L);
+        java.util.Arrays.fill(cachedSelfUserIdAtMs, 0L);
+        synchronized (DIALOG_FLAGS_LOCK) {
+            java.util.Arrays.fill(dialogFlagsCacheBits, (byte) 0);
+            java.util.Arrays.fill(dialogFlagsCacheTitle, null);
+            java.util.Arrays.fill(dialogFlagsCacheAtMs, 0L);
+        }
+        cachedHasOnMessagePlugin = false;
+        cachedHasOnMessagePluginAtMs = 0L;
         FORCE_PURGED_KEYS.clear();
         synchronized (expandedSpamSessionKeys) {
             expandedSpamSessionKeys.clear();
