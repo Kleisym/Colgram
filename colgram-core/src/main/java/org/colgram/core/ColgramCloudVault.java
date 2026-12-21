@@ -181,10 +181,10 @@ public final class ColgramCloudVault {
         synchronized (IO_LOCK) {
             if (prefs == null) {
                 SharedPreferences sp = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
-                vaultDialogId = sp.getLong(KEY_VAULT_DIALOG_ID, 0L);
-                vaultTitle = sp.getString(KEY_VAULT_TITLE, "Избранное (Облако)");
-                autoEvictAfterUpload = sp.getBoolean(KEY_AUTO_EVICT, true);
-                reclaimedLocalBytes.set(Math.max(0L, sp.getLong(KEY_RECLAIMED_BYTES, 0L)));
+                vaultDialogId = ColgramConfig.safeGetLong(sp, KEY_VAULT_DIALOG_ID, 0L);
+                vaultTitle = ColgramConfig.safeGetString(sp, KEY_VAULT_TITLE, "Избранное (Облако)");
+                autoEvictAfterUpload = ColgramConfig.safeGetBoolean(sp, KEY_AUTO_EVICT, true);
+                reclaimedLocalBytes.set(Math.max(0L, ColgramConfig.safeGetLong(sp, KEY_RECLAIMED_BYTES, 0L)));
                 prefs = sp;
             }
             File vaultDir = new File(app.getFilesDir(), "colgram_vault");

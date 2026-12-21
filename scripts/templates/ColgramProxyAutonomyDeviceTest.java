@@ -34,7 +34,7 @@ public final class ColgramProxyAutonomyDeviceTest {
     private SharedPreferences prefs;
     private String savedProxyEnabled;
     private String savedServer;
-    private String savedPort;
+    private Integer savedPort;
     private String savedManuallyDisabled;
 
     @Before
@@ -47,7 +47,7 @@ public final class ColgramProxyAutonomyDeviceTest {
         // kind of order dependence a test that saves and restores state should not have.
         savedProxyEnabled = String.valueOf(prefs.getBoolean("proxy_enabled", false));
         savedServer = stringOrNull("proxy_server");
-        savedPort = stringOrNull("proxy_port");
+        savedPort = intOrNull("proxy_port");
         savedManuallyDisabled = stringOrNull("colgram_proxy_manually_disabled");
     }
 
@@ -55,6 +55,18 @@ public final class ColgramProxyAutonomyDeviceTest {
     private String stringOrNull(String key) {
         try {
             return prefs.getString(key, null);
+        } catch (ClassCastException storedAsSomethingElse) {
+            return null;
+        }
+    }
+
+    /** A preference's value as an Integer, or null when unset or stored as another type. */
+    private Integer intOrNull(String key) {
+        if (!prefs.contains(key)) {
+            return null;
+        }
+        try {
+            return prefs.getInt(key, 0);
         } catch (ClassCastException storedAsSomethingElse) {
             return null;
         }
@@ -68,7 +80,7 @@ public final class ColgramProxyAutonomyDeviceTest {
         // ClassCastException - the same trap, one step later.
         editor.putBoolean("proxy_enabled", Boolean.parseBoolean(savedProxyEnabled));
         restore(editor, "proxy_server", savedServer);
-        restore(editor, "proxy_port", savedPort);
+        restoreInt(editor, "proxy_port", savedPort);
         restore(editor, "colgram_proxy_manually_disabled", savedManuallyDisabled);
         editor.commit();
     }
@@ -120,7 +132,7 @@ public final class ColgramProxyAutonomyDeviceTest {
         findSaved.setAccessible(true);
         // A stored endpoint that no longer resolves must not be handed back as the route to use.
         prefs.edit().putString("proxy_ip", "203.0.113.7")
-                .putString("proxy_port", "443")
+                .putInt("proxy_port", 443)
                 .putString("proxy_secret", "eeffffffffffffffffffffffffffffffff")
                 .commit();
         Object found = findSaved.invoke(null, prefs);
@@ -143,6 +155,14 @@ public final class ColgramProxyAutonomyDeviceTest {
             editor.remove(key);
         } else {
             editor.putString(key, value);
+        }
+    }
+
+    private static void restoreInt(SharedPreferences.Editor editor, String key, Integer value) {
+        if (value == null) {
+            editor.remove(key);
+        } else {
+            editor.putInt(key, value);
         }
     }
 

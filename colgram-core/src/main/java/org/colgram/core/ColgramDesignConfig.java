@@ -135,27 +135,27 @@ public final class ColgramDesignConfig {
 
     private static void loadFromPrefs(SharedPreferences p) {
         if (p == null) return;
-        accentColor = p.getInt(KEY_ACCENT_COLOR, 0);
-        surfacePreset = clamp(p.getInt(KEY_SURFACE_PRESET, SURFACE_AUTO), SURFACE_AUTO, SURFACE_CUSTOM_HEX);
-        customSurfaceColor = p.getInt(KEY_CUSTOM_SURFACE_COLOR, 0xFF0E111A);
-        cardStyle = clamp(p.getInt(KEY_CARD_STYLE, CARD_STYLE_CYBER_GLASS), CARD_STYLE_CYBER_GLASS, CARD_STYLE_SOFT_PILL);
-        cornerRadiusDp = clamp(p.getInt(KEY_CORNER_RADIUS_DP, DEFAULT_CORNER_DP), MIN_CORNER_DP, MAX_CORNER_DP);
-        neonIntensity = clamp(p.getInt(KEY_NEON_INTENSITY, 2), 0, 3);
-        chatDensity = clamp(p.getInt(KEY_CHAT_DENSITY, DENSITY_NORMAL), DENSITY_COMPACT, DENSITY_COMFORT);
-        quickBarPlacement = clamp(p.getInt(KEY_QUICK_BAR_PLACEMENT, QUICK_BAR_UNDER_SEARCH), QUICK_BAR_UNDER_SEARCH, QUICK_BAR_HIDDEN);
-        showHeaderShield = p.getBoolean(KEY_SHOW_HEADER_SHIELD, true);
-        customHeaderTitle = safeTrim(p.getString(KEY_CUSTOM_HEADER_TITLE, ""), 28);
-        kolitiOrbSizeDp = clamp(p.getInt(KEY_KOLITI_ORB_SIZE_DP, DEFAULT_ORB_SIZE_DP), MIN_ORB_SIZE_DP, MAX_ORB_SIZE_DP);
-        kolitiOrbAlphaPct = clamp(p.getInt(KEY_KOLITI_ORB_ALPHA_PCT, 100), MIN_ORB_ALPHA_PCT, MAX_ORB_ALPHA_PCT);
-        kolitiOrbDock = clamp(p.getInt(KEY_KOLITI_ORB_DOCK, DOCK_LEFT), DOCK_LEFT, DOCK_REMEMBER);
-        kolitiAvatarPath = p.getString(KEY_KOLITI_AVATAR_PATH, "");
+        accentColor = ColgramConfig.safeGetInt(p, KEY_ACCENT_COLOR, 0);
+        surfacePreset = clamp(ColgramConfig.safeGetInt(p, KEY_SURFACE_PRESET, SURFACE_AUTO), SURFACE_AUTO, SURFACE_CUSTOM_HEX);
+        customSurfaceColor = ColgramConfig.safeGetInt(p, KEY_CUSTOM_SURFACE_COLOR, 0xFF0E111A);
+        cardStyle = clamp(ColgramConfig.safeGetInt(p, KEY_CARD_STYLE, CARD_STYLE_CYBER_GLASS), CARD_STYLE_CYBER_GLASS, CARD_STYLE_SOFT_PILL);
+        cornerRadiusDp = clamp(ColgramConfig.safeGetInt(p, KEY_CORNER_RADIUS_DP, DEFAULT_CORNER_DP), MIN_CORNER_DP, MAX_CORNER_DP);
+        neonIntensity = clamp(ColgramConfig.safeGetInt(p, KEY_NEON_INTENSITY, 2), 0, 3);
+        chatDensity = clamp(ColgramConfig.safeGetInt(p, KEY_CHAT_DENSITY, DENSITY_NORMAL), DENSITY_COMPACT, DENSITY_COMFORT);
+        quickBarPlacement = clamp(ColgramConfig.safeGetInt(p, KEY_QUICK_BAR_PLACEMENT, QUICK_BAR_UNDER_SEARCH), QUICK_BAR_UNDER_SEARCH, QUICK_BAR_HIDDEN);
+        showHeaderShield = ColgramConfig.safeGetBoolean(p, KEY_SHOW_HEADER_SHIELD, true);
+        customHeaderTitle = safeTrim(ColgramConfig.safeGetString(p, KEY_CUSTOM_HEADER_TITLE, ""), 28);
+        kolitiOrbSizeDp = clamp(ColgramConfig.safeGetInt(p, KEY_KOLITI_ORB_SIZE_DP, DEFAULT_ORB_SIZE_DP), MIN_ORB_SIZE_DP, MAX_ORB_SIZE_DP);
+        kolitiOrbAlphaPct = clamp(ColgramConfig.safeGetInt(p, KEY_KOLITI_ORB_ALPHA_PCT, 100), MIN_ORB_ALPHA_PCT, MAX_ORB_ALPHA_PCT);
+        kolitiOrbDock = clamp(ColgramConfig.safeGetInt(p, KEY_KOLITI_ORB_DOCK, DOCK_LEFT), DOCK_LEFT, DOCK_REMEMBER);
+        kolitiAvatarPath = ColgramConfig.safeGetString(p, KEY_KOLITI_AVATAR_PATH, "");
         if (kolitiAvatarPath == null) kolitiAvatarPath = "";
-        kolitiCustomName = safeTrim(p.getString(KEY_KOLITI_CUSTOM_NAME, ""), 24);
-        hideDividers = p.getBoolean(KEY_HIDE_DIVIDERS, false);
-        menuEffectsEnabled = p.getBoolean(KEY_MENU_EFFECTS_ENABLED, true);
-        smartColorContrastEnabled = p.getBoolean(KEY_SMART_COLOR_CONTRAST, true);
-        downloadSpeedBoostEnabled = p.getBoolean(KEY_DOWNLOAD_SPEED_BOOST, true);
-        selectionCircleMode = clamp(p.getInt(KEY_SELECTION_CIRCLE_MODE, SELECTION_CIRCLE_THEME_ACCENT),
+        kolitiCustomName = safeTrim(ColgramConfig.safeGetString(p, KEY_KOLITI_CUSTOM_NAME, ""), 24);
+        hideDividers = ColgramConfig.safeGetBoolean(p, KEY_HIDE_DIVIDERS, false);
+        menuEffectsEnabled = ColgramConfig.safeGetBoolean(p, KEY_MENU_EFFECTS_ENABLED, true);
+        smartColorContrastEnabled = ColgramConfig.safeGetBoolean(p, KEY_SMART_COLOR_CONTRAST, true);
+        downloadSpeedBoostEnabled = ColgramConfig.safeGetBoolean(p, KEY_DOWNLOAD_SPEED_BOOST, true);
+        selectionCircleMode = clamp(ColgramConfig.safeGetInt(p, KEY_SELECTION_CIRCLE_MODE, SELECTION_CIRCLE_THEME_ACCENT),
                 SELECTION_CIRCLE_THEME_ACCENT, SELECTION_CIRCLE_AMBER);
         revision++;
     }

@@ -761,6 +761,9 @@ public final class MasqueIdentityStore {
                 } catch (NumberFormatException nfe) {
                     throw new IOException("invalid chunk length: " + lenLine, nfe);
                 }
+                if (chunkLen < 0 || chunkLen > MAX_HTTP_BODY_BYTES) {
+                    throw new IOException("invalid chunk length: " + chunkLen);
+                }
                 if (chunkLen == 0) break;
                 int rem = chunkLen;
                 while (rem > 0) {

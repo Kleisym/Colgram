@@ -1612,6 +1612,22 @@ def _patch_proxy_list_warp_ui(repo_path: str, eol_patch_fn=None) -> bool:
         [
             (
                 "        if (id == NotificationCenter.proxyChangedByRotation) {\n"
+                "            // colgram-cg54-proxy-notif-guards\n"
+                "            if (listView != null) {\n"
+                "                listView.forAllChild(view -> {\n"
+                "                    RecyclerView.ViewHolder holder = listView.getChildViewHolder(view);\n"
+                "                    if (holder.itemView instanceof TextDetailProxyCell) {\n"
+                "                        TextDetailProxyCell cell = (TextDetailProxyCell) holder.itemView;\n"
+                "                        cell.setChecked(cell.currentInfo == SharedConfig.currentProxy);\n"
+                "                        cell.updateStatus();\n"
+                "                    }\n"
+                "                });\n"
+                "            }\n"
+                "\n"
+                "            updateRows(false);"
+            ),
+            (
+                "        if (id == NotificationCenter.proxyChangedByRotation) {\n"
                 "            listView.forAllChild(view -> {\n"
                 "                RecyclerView.ViewHolder holder = listView.getChildViewHolder(view);\n"
                 "                if (holder.itemView instanceof TextDetailProxyCell) {\n"
@@ -1627,10 +1643,11 @@ def _patch_proxy_list_warp_ui(repo_path: str, eol_patch_fn=None) -> bool:
         (
             "        if (id == NotificationCenter.proxyChangedByRotation) {\n"
             "            // colgram-cg54-proxy-notif-guards\n"
+            "            // colgram-cg57-proxy-holder-null\n"
             "            if (listView != null) {\n"
             "                listView.forAllChild(view -> {\n"
             "                    RecyclerView.ViewHolder holder = listView.getChildViewHolder(view);\n"
-            "                    if (holder.itemView instanceof TextDetailProxyCell) {\n"
+            "                    if (holder != null && holder.itemView instanceof TextDetailProxyCell) {\n"
             "                        TextDetailProxyCell cell = (TextDetailProxyCell) holder.itemView;\n"
             "                        cell.setChecked(cell.currentInfo == SharedConfig.currentProxy);\n"
             "                        cell.updateStatus();\n"
@@ -1640,8 +1657,8 @@ def _patch_proxy_list_warp_ui(repo_path: str, eol_patch_fn=None) -> bool:
             "\n"
             "            updateRows(false);"
         ),
-        "ProxyListActivity guard listView != null on proxyChangedByRotation (CG54)",
-        marker="// colgram-cg54-proxy-notif-guards",
+        "ProxyListActivity guard listView != null and holder != null on proxyChangedByRotation (CG54+CG57)",
+        marker="// colgram-cg57-proxy-holder-null",
         eol_patch_fn=eol_patch_fn,
     )
     changed |= _patch_variants(

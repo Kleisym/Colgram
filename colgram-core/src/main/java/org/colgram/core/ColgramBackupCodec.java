@@ -735,7 +735,7 @@ public final class ColgramBackupCodec {
         // TL_userEmpty = 0xd3bc4b7a (id:long) is universally supported across ALL Telegram layers and immediately
         // gets replaced by MessagesController.loadCurrentUser() on connection! Even better: TL_userSelf_old2 or TL_userEmpty?
         // Wait: UserObject.isEmpty(TL_userEmpty) is true, whereas TL_userContact_old2 = 0xca3286d5:
-        // id:int32! In 64-bit user IDs, let's check: TL_user_layer165 = 0xeb602f25: flags, flags2, id(long), access_hash(opt), first_name(opt)...
+        // id:int32! In 64-bit user IDs, let's check: TL_user_layer166 = 0xeb602f25: flags, flags2, id(long), access_hash(opt), first_name(opt)...
         int flags = 0;
         String fn = (firstName == null || firstName.trim().isEmpty()) ? ("UID " + safeUid) : firstName.trim();
         String un = username == null ? "" : username.trim();
@@ -746,7 +746,7 @@ public final class ColgramBackupCodec {
         flags |= 1024; // self
         if (isBot) flags |= 16384;
 
-        tlUser.writeInt32(0xeb602f25); // TLRPC.TL_user_layer165 (64-bit id, stable in TLRPC.User.TLdeserialize)
+        tlUser.writeInt32(0xeb602f25); // TLRPC.TL_user_layer166 (64-bit id, stable in TLRPC.User.TLdeserialize)
         tlUser.writeInt32(flags);
         tlUser.writeInt32(0); // flags2
         tlUser.writeInt64(safeUid);

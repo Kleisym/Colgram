@@ -196,9 +196,23 @@ final class SocksUdpRelay {
     void sendTo(byte[] payload, int payloadOffset, int len, InetAddress to, int toPort) throws IOException {
         byte[] pkt = buildUdpPacket(payload, payloadOffset, len, to, toPort);
 
+        if (bound == null) {
+            throw new IOException("Invalid SOCKS UDP relay bound address: null");
+        }
         int c = bound.lastIndexOf(':');
+        if (c <= 0 || c + 1 >= bound.length()) {
+            throw new IOException("Invalid SOCKS UDP relay bound address: " + bound);
+        }
         InetAddress bAddr = InetAddress.getByName(bound.substring(0, c));
-        int bPort = Integer.parseInt(bound.substring(c + 1));
+        int bPort;
+        try {
+            bPort = Integer.parseInt(bound.substring(c + 1));
+        } catch (NumberFormatException nfe) {
+            throw new IOException("Invalid SOCKS UDP relay bound port: " + bound, nfe);
+        }
+        if (bPort < 1 || bPort > 65_535) {
+            throw new IOException("SOCKS UDP relay bound port out of range: " + bPort);
+        }
         datagrams.send(new DatagramPacket(pkt, pkt.length, bAddr, bPort));
     }
 }

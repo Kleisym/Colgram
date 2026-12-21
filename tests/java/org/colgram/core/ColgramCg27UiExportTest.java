@@ -192,7 +192,7 @@ public final class ColgramCg27UiExportTest {
         sub.put("link", "https://vpn.example/sub/secret-token");
         sub.put("node_name", "NL-1");
         Map<String, Object> proxies = new LinkedHashMap<>();
-        proxies.put("manual_proxy_identities", "socks5://1.2.3.4:1080");
+        proxies.put("manual_proxy_identities", new HashSet<>(Collections.singletonList("socks5://1.2.3.4:1080")));
         proxies.put("alive_nodes", "transient-ignored");
         Map<String, Object> masque = new LinkedHashMap<>();
         masque.put("edge_override", "162.159.192.1:2408");
@@ -236,7 +236,8 @@ public final class ColgramCg27UiExportTest {
         Map<String, Map<String, Object>> parsedNet = ColgramSettingsBackup.parseAndValidateForImport(jsonWithNet);
         checkEq(14, parsedNet.size(), "11 portable + 3 opt-in network stores");
         checkEq("https://vpn.example/sub/secret-token", parsedNet.get("colgram_subscription").get("link"), "opt-in sub link");
-        checkEq("socks5://1.2.3.4:1080", parsedNet.get("colgram_proxies").get("manual_proxy_identities"), "opt-in manual proxies");
+        checkEq(new HashSet<>(Collections.singletonList("socks5://1.2.3.4:1080")),
+                parsedNet.get("colgram_proxies").get("manual_proxy_identities"), "opt-in manual proxies");
         check(!parsedNet.get("colgram_proxies").containsKey("alive_nodes"), "transient alive_nodes stripped");
         checkEq("162.159.192.1:2408", parsedNet.get("colgram_warp_masque").get("edge_override"), "opt-in edge_override");
         check(!parsedNet.get("colgram_warp_masque").containsKey("last_trace"), "transient last_trace stripped");

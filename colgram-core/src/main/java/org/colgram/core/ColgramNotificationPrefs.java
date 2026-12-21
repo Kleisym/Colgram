@@ -155,15 +155,19 @@ public final class ColgramNotificationPrefs {
             if (prefChangeListener == null) {
                 prefChangeListener = (SharedPreferences.OnSharedPreferenceChangeListener) (p, key) -> {
                     if (p == null) return;
-                    if (key == null) {
-                        loadAll(p);
-                    } else {
-                        updateKey(p, key);
-                    }
+                    try {
+                        if (key == null) {
+                            loadAll(p);
+                        } else {
+                            updateKey(p, key);
+                        }
+                    } catch (Throwable ignored) {}
                 };
             }
-            sp.registerOnSharedPreferenceChangeListener(
-                    (SharedPreferences.OnSharedPreferenceChangeListener) prefChangeListener);
+            try {
+                sp.registerOnSharedPreferenceChangeListener(
+                        (SharedPreferences.OnSharedPreferenceChangeListener) prefChangeListener);
+            } catch (Throwable ignored) {}
         }
     }
 
@@ -181,11 +185,13 @@ public final class ColgramNotificationPrefs {
                 if (prefChangeListener == null) {
                     prefChangeListener = (SharedPreferences.OnSharedPreferenceChangeListener) (p, key) -> {
                         if (p == null) return;
-                        if (key == null) {
-                            loadAll(p);
-                        } else {
-                            updateKey(p, key);
-                        }
+                        try {
+                            if (key == null) {
+                                loadAll(p);
+                            } else {
+                                updateKey(p, key);
+                            }
+                        } catch (Throwable ignored) {}
                     };
                 }
                 try {
@@ -206,115 +212,115 @@ public final class ColgramNotificationPrefs {
 
     private static void loadAll(SharedPreferences p) {
         if (p == null) return;
-        masterEnabled = p.getBoolean(KEY_MASTER_ENABLED, false);
-        catDeleted = p.getBoolean(KEY_CAT_DELETED, true);
-        catEdited = p.getBoolean(KEY_CAT_EDITED, false);
-        catDefender = p.getBoolean(KEY_CAT_DEFENDER, true);
-        catBypass = p.getBoolean(KEY_CAT_BYPASS, true);
-        catColemailer = p.getBoolean(KEY_CAT_COLEMAILER, true);
-        catStorage = p.getBoolean(KEY_CAT_STORAGE, true);
-        catOta = p.getBoolean(KEY_CAT_OTA, true);
-        displayStyle = clampDisplayStyle(p.getInt(KEY_DISPLAY_STYLE, STYLE_DEFAULT));
-        soundEnabled = p.getBoolean(KEY_SOUND_ENABLED, true);
-        vibrationMode = clampVibrationMode(p.getInt(KEY_VIBRATION_MODE, VIBRATION_SHORT));
-        lockscreenMode = clampLockscreenMode(p.getInt(KEY_LOCKSCREEN_MODE, LOCKSCREEN_TITLE_ONLY));
-        showContentPreview = p.getBoolean(KEY_SHOW_CONTENT_PREVIEW, true);
-        chatScope = clampChatScope(p.getInt(KEY_CHAT_SCOPE, CHAT_SCOPE_DM_AND_GROUPS));
-        ignoreMutedChats = p.getBoolean(KEY_IGNORE_MUTED_CHATS, true);
-        suppressInActiveChat = p.getBoolean(KEY_SUPPRESS_ACTIVE_CHAT, true);
-        ignoreSelfActions = p.getBoolean(KEY_IGNORE_SELF_ACTIONS, true);
-        defenderCriticalOnly = p.getBoolean(KEY_DEFENDER_CRITICAL_ONLY, false);
-        groupNotifications = p.getBoolean(KEY_GROUP_NOTIFICATIONS, true);
-        cooldownSeconds = clampCooldownSeconds(p.getInt(KEY_COOLDOWN_SECONDS, 10));
-        quietHoursEnabled = p.getBoolean(KEY_QUIET_HOURS_ENABLED, false);
-        quietStartHour = clampHour(p.getInt(KEY_QUIET_START_HOUR, 23));
-        quietEndHour = clampHour(p.getInt(KEY_QUIET_END_HOUR, 8));
-        quietSuppressCompletely = p.getBoolean(KEY_QUIET_SUPPRESS_COMPLETELY, false);
-        allAccountsNotifications = p.getBoolean(KEY_ALL_ACCOUNTS_NOTIFICATIONS, true);
+        masterEnabled = ColgramConfig.safeGetBoolean(p, KEY_MASTER_ENABLED, false);
+        catDeleted = ColgramConfig.safeGetBoolean(p, KEY_CAT_DELETED, true);
+        catEdited = ColgramConfig.safeGetBoolean(p, KEY_CAT_EDITED, false);
+        catDefender = ColgramConfig.safeGetBoolean(p, KEY_CAT_DEFENDER, true);
+        catBypass = ColgramConfig.safeGetBoolean(p, KEY_CAT_BYPASS, true);
+        catColemailer = ColgramConfig.safeGetBoolean(p, KEY_CAT_COLEMAILER, true);
+        catStorage = ColgramConfig.safeGetBoolean(p, KEY_CAT_STORAGE, true);
+        catOta = ColgramConfig.safeGetBoolean(p, KEY_CAT_OTA, true);
+        displayStyle = clampDisplayStyle(ColgramConfig.safeGetInt(p, KEY_DISPLAY_STYLE, STYLE_DEFAULT));
+        soundEnabled = ColgramConfig.safeGetBoolean(p, KEY_SOUND_ENABLED, true);
+        vibrationMode = clampVibrationMode(ColgramConfig.safeGetInt(p, KEY_VIBRATION_MODE, VIBRATION_SHORT));
+        lockscreenMode = clampLockscreenMode(ColgramConfig.safeGetInt(p, KEY_LOCKSCREEN_MODE, LOCKSCREEN_TITLE_ONLY));
+        showContentPreview = ColgramConfig.safeGetBoolean(p, KEY_SHOW_CONTENT_PREVIEW, true);
+        chatScope = clampChatScope(ColgramConfig.safeGetInt(p, KEY_CHAT_SCOPE, CHAT_SCOPE_DM_AND_GROUPS));
+        ignoreMutedChats = ColgramConfig.safeGetBoolean(p, KEY_IGNORE_MUTED_CHATS, true);
+        suppressInActiveChat = ColgramConfig.safeGetBoolean(p, KEY_SUPPRESS_ACTIVE_CHAT, true);
+        ignoreSelfActions = ColgramConfig.safeGetBoolean(p, KEY_IGNORE_SELF_ACTIONS, true);
+        defenderCriticalOnly = ColgramConfig.safeGetBoolean(p, KEY_DEFENDER_CRITICAL_ONLY, false);
+        groupNotifications = ColgramConfig.safeGetBoolean(p, KEY_GROUP_NOTIFICATIONS, true);
+        cooldownSeconds = clampCooldownSeconds(ColgramConfig.safeGetInt(p, KEY_COOLDOWN_SECONDS, 10));
+        quietHoursEnabled = ColgramConfig.safeGetBoolean(p, KEY_QUIET_HOURS_ENABLED, false);
+        quietStartHour = clampHour(ColgramConfig.safeGetInt(p, KEY_QUIET_START_HOUR, 23));
+        quietEndHour = clampHour(ColgramConfig.safeGetInt(p, KEY_QUIET_END_HOUR, 8));
+        quietSuppressCompletely = ColgramConfig.safeGetBoolean(p, KEY_QUIET_SUPPRESS_COMPLETELY, false);
+        allAccountsNotifications = ColgramConfig.safeGetBoolean(p, KEY_ALL_ACCOUNTS_NOTIFICATIONS, true);
         allAccountsExplicitlySet = p.contains(KEY_ALL_ACCOUNTS_NOTIFICATIONS);
-        mutedAccountKeys = parseMutedAccountKeys(p.getString(KEY_MUTED_ACCOUNT_KEYS, ""));
+        mutedAccountKeys = parseMutedAccountKeys(ColgramConfig.safeGetString(p, KEY_MUTED_ACCOUNT_KEYS, ""));
     }
 
     private static void updateKey(SharedPreferences p, String key) {
         switch (key) {
             case KEY_MASTER_ENABLED:
-                masterEnabled = p.getBoolean(KEY_MASTER_ENABLED, false);
+                masterEnabled = ColgramConfig.safeGetBoolean(p, KEY_MASTER_ENABLED, false);
                 break;
             case KEY_CAT_DELETED:
-                catDeleted = p.getBoolean(KEY_CAT_DELETED, true);
+                catDeleted = ColgramConfig.safeGetBoolean(p, KEY_CAT_DELETED, true);
                 break;
             case KEY_CAT_EDITED:
-                catEdited = p.getBoolean(KEY_CAT_EDITED, false);
+                catEdited = ColgramConfig.safeGetBoolean(p, KEY_CAT_EDITED, false);
                 break;
             case KEY_CAT_DEFENDER:
-                catDefender = p.getBoolean(KEY_CAT_DEFENDER, true);
+                catDefender = ColgramConfig.safeGetBoolean(p, KEY_CAT_DEFENDER, true);
                 break;
             case KEY_CAT_BYPASS:
-                catBypass = p.getBoolean(KEY_CAT_BYPASS, true);
+                catBypass = ColgramConfig.safeGetBoolean(p, KEY_CAT_BYPASS, true);
                 break;
             case KEY_CAT_COLEMAILER:
-                catColemailer = p.getBoolean(KEY_CAT_COLEMAILER, true);
+                catColemailer = ColgramConfig.safeGetBoolean(p, KEY_CAT_COLEMAILER, true);
                 break;
             case KEY_CAT_STORAGE:
-                catStorage = p.getBoolean(KEY_CAT_STORAGE, true);
+                catStorage = ColgramConfig.safeGetBoolean(p, KEY_CAT_STORAGE, true);
                 break;
             case KEY_CAT_OTA:
-                catOta = p.getBoolean(KEY_CAT_OTA, true);
+                catOta = ColgramConfig.safeGetBoolean(p, KEY_CAT_OTA, true);
                 break;
             case KEY_DISPLAY_STYLE:
-                displayStyle = clampDisplayStyle(p.getInt(KEY_DISPLAY_STYLE, STYLE_DEFAULT));
+                displayStyle = clampDisplayStyle(ColgramConfig.safeGetInt(p, KEY_DISPLAY_STYLE, STYLE_DEFAULT));
                 break;
             case KEY_SOUND_ENABLED:
-                soundEnabled = p.getBoolean(KEY_SOUND_ENABLED, true);
+                soundEnabled = ColgramConfig.safeGetBoolean(p, KEY_SOUND_ENABLED, true);
                 break;
             case KEY_VIBRATION_MODE:
-                vibrationMode = clampVibrationMode(p.getInt(KEY_VIBRATION_MODE, VIBRATION_SHORT));
+                vibrationMode = clampVibrationMode(ColgramConfig.safeGetInt(p, KEY_VIBRATION_MODE, VIBRATION_SHORT));
                 break;
             case KEY_LOCKSCREEN_MODE:
-                lockscreenMode = clampLockscreenMode(p.getInt(KEY_LOCKSCREEN_MODE, LOCKSCREEN_TITLE_ONLY));
+                lockscreenMode = clampLockscreenMode(ColgramConfig.safeGetInt(p, KEY_LOCKSCREEN_MODE, LOCKSCREEN_TITLE_ONLY));
                 break;
             case KEY_SHOW_CONTENT_PREVIEW:
-                showContentPreview = p.getBoolean(KEY_SHOW_CONTENT_PREVIEW, true);
+                showContentPreview = ColgramConfig.safeGetBoolean(p, KEY_SHOW_CONTENT_PREVIEW, true);
                 break;
             case KEY_CHAT_SCOPE:
-                chatScope = clampChatScope(p.getInt(KEY_CHAT_SCOPE, CHAT_SCOPE_DM_AND_GROUPS));
+                chatScope = clampChatScope(ColgramConfig.safeGetInt(p, KEY_CHAT_SCOPE, CHAT_SCOPE_DM_AND_GROUPS));
                 break;
             case KEY_IGNORE_MUTED_CHATS:
-                ignoreMutedChats = p.getBoolean(KEY_IGNORE_MUTED_CHATS, true);
+                ignoreMutedChats = ColgramConfig.safeGetBoolean(p, KEY_IGNORE_MUTED_CHATS, true);
                 break;
             case KEY_SUPPRESS_ACTIVE_CHAT:
-                suppressInActiveChat = p.getBoolean(KEY_SUPPRESS_ACTIVE_CHAT, true);
+                suppressInActiveChat = ColgramConfig.safeGetBoolean(p, KEY_SUPPRESS_ACTIVE_CHAT, true);
                 break;
             case KEY_IGNORE_SELF_ACTIONS:
-                ignoreSelfActions = p.getBoolean(KEY_IGNORE_SELF_ACTIONS, true);
+                ignoreSelfActions = ColgramConfig.safeGetBoolean(p, KEY_IGNORE_SELF_ACTIONS, true);
                 break;
             case KEY_DEFENDER_CRITICAL_ONLY:
-                defenderCriticalOnly = p.getBoolean(KEY_DEFENDER_CRITICAL_ONLY, false);
+                defenderCriticalOnly = ColgramConfig.safeGetBoolean(p, KEY_DEFENDER_CRITICAL_ONLY, false);
                 break;
             case KEY_GROUP_NOTIFICATIONS:
-                groupNotifications = p.getBoolean(KEY_GROUP_NOTIFICATIONS, true);
+                groupNotifications = ColgramConfig.safeGetBoolean(p, KEY_GROUP_NOTIFICATIONS, true);
                 break;
             case KEY_COOLDOWN_SECONDS:
-                cooldownSeconds = clampCooldownSeconds(p.getInt(KEY_COOLDOWN_SECONDS, 10));
+                cooldownSeconds = clampCooldownSeconds(ColgramConfig.safeGetInt(p, KEY_COOLDOWN_SECONDS, 10));
                 break;
             case KEY_QUIET_HOURS_ENABLED:
-                quietHoursEnabled = p.getBoolean(KEY_QUIET_HOURS_ENABLED, false);
+                quietHoursEnabled = ColgramConfig.safeGetBoolean(p, KEY_QUIET_HOURS_ENABLED, false);
                 break;
             case KEY_QUIET_START_HOUR:
-                quietStartHour = clampHour(p.getInt(KEY_QUIET_START_HOUR, 23));
+                quietStartHour = clampHour(ColgramConfig.safeGetInt(p, KEY_QUIET_START_HOUR, 23));
                 break;
             case KEY_QUIET_END_HOUR:
-                quietEndHour = clampHour(p.getInt(KEY_QUIET_END_HOUR, 8));
+                quietEndHour = clampHour(ColgramConfig.safeGetInt(p, KEY_QUIET_END_HOUR, 8));
                 break;
             case KEY_QUIET_SUPPRESS_COMPLETELY:
-                quietSuppressCompletely = p.getBoolean(KEY_QUIET_SUPPRESS_COMPLETELY, false);
+                quietSuppressCompletely = ColgramConfig.safeGetBoolean(p, KEY_QUIET_SUPPRESS_COMPLETELY, false);
                 break;
             case KEY_ALL_ACCOUNTS_NOTIFICATIONS:
-                allAccountsNotifications = p.getBoolean(KEY_ALL_ACCOUNTS_NOTIFICATIONS, true);
+                allAccountsNotifications = ColgramConfig.safeGetBoolean(p, KEY_ALL_ACCOUNTS_NOTIFICATIONS, true);
                 allAccountsExplicitlySet = p.contains(KEY_ALL_ACCOUNTS_NOTIFICATIONS);
                 break;
             case KEY_MUTED_ACCOUNT_KEYS:
-                mutedAccountKeys = parseMutedAccountKeys(p.getString(KEY_MUTED_ACCOUNT_KEYS, ""));
+                mutedAccountKeys = parseMutedAccountKeys(ColgramConfig.safeGetString(p, KEY_MUTED_ACCOUNT_KEYS, ""));
                 break;
             default:
                 break;
@@ -687,7 +693,7 @@ public final class ColgramNotificationPrefs {
                     allAccountsExplicitlySet = true;
                     sp.edit().putBoolean(KEY_ALL_ACCOUNTS_NOTIFICATIONS, legacyAllAccounts).apply();
                 } else {
-                    allAccountsNotifications = sp.getBoolean(KEY_ALL_ACCOUNTS_NOTIFICATIONS, true);
+                    allAccountsNotifications = ColgramConfig.safeGetBoolean(sp, KEY_ALL_ACCOUNTS_NOTIFICATIONS, true);
                     allAccountsExplicitlySet = true;
                 }
             } else if (!allAccountsExplicitlySet) {

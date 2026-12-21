@@ -516,7 +516,7 @@ public class ColgramPythonEngine {
     /** Trigger on_plugin_unload() and evict a disabled or deleted ExteraGram module. */
     public static void unloadExteraPluginAsync(final String moduleName) {
         if (moduleName == null || moduleName.isEmpty() || !pythonInitialized || pythonInstance == null) return;
-        pyExecutor.execute(() -> {
+        runPyTask(() -> {
             try {
                 Object mod = getModuleMethod.invoke(pythonInstance, "exteraPlugins");
                 if (mod != null) {

@@ -39,10 +39,10 @@ public final class ColgramSecurityPolicy {
     private static final Pattern MTPROXY_KV_SECRET_PATTERN = Pattern.compile("(?i)(\\bsecret\\s*[:=]\\s*)([0-9a-f]{32,128}|[A-Za-z0-9_-]{24,128})");
     private static final Pattern MTPROXY_HEX_SECRET_PATTERN = Pattern.compile("(?i)(?<![0-9a-f])(?:ee|dd)[0-9a-f]{30,126}(?![0-9a-f])");
     private static final Pattern KV_SECRET_PATTERN = Pattern.compile("(?i)(\\b(?:pass(?:word)?|pwd|proxy_?pass|api_?hash)\\s*[:=]\\s*)([^\\s&;,'\"\\r\\n]+)");
-    private static final Pattern URI_USERINFO_PASS_PATTERN = Pattern.compile("(?i)([a-z][a-z0-9+.-]*://[^/\\s:@]+:)([^@\\s/]+)(@)");
+    private static final Pattern URI_USERINFO_PASS_PATTERN = Pattern.compile("(?i)([a-z][a-z0-9+.-]{0,15}://[^/\\s:@]+:)([^@\\s/]+)(@)");
     private static final Pattern COOKIE_HEADER_PATTERN = Pattern.compile("(?i)((?:Set-)?Cookie\\s*:\\s*)([^\\r\\n]+)");
     private static final Pattern API_KEY_PATTERN = Pattern.compile("(?<![A-Za-z0-9_-])(?:sk-[A-Za-z0-9_-]{16,}|gh[po]_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{20,})(?![A-Za-z0-9_-])");
-    private static final Pattern EMAIL_PATTERN = Pattern.compile("(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}(?![A-Za-z0-9._%+-])");
+    private static final Pattern EMAIL_PATTERN = Pattern.compile("(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,253}\\.[A-Za-z]{2,24}(?![A-Za-z0-9._%+-])");
     private static final Pattern IPV4_PATTERN = Pattern.compile("(?<![0-9.])(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})(?![0-9.])");
     private static final Pattern CRASH_HEADER_PATTERN = Pattern.compile("=====\\s*(\\d{4}-\\d{2}-\\d{2}\\s+\\d{2}:\\d{2}:\\d{2})\\s+([a-zA-Z0-9_-]+)\\s*=====");
 
@@ -425,16 +425,21 @@ public final class ColgramSecurityPolicy {
         out = COOKIE_HEADER_PATTERN.matcher(out).replaceAll("$1<REDACTED_COOKIE>");
         out = MTPROXY_KV_SECRET_PATTERN.matcher(out).replaceAll("$1<REDACTED_SECRET>");
         out = KV_SECRET_PATTERN.matcher(out).replaceAll("$1<REDACTED_SECRET>");
-        out = URI_USERINFO_PASS_PATTERN.matcher(out).replaceAll("$1<REDACTED_PASS>$3");
+        if (out.indexOf("://") >= 0 && out.indexOf('@') >= 0) {
+            out = URI_USERINFO_PASS_PATTERN.matcher(out).replaceAll("$1<REDACTED_PASS>$3");
+        }
         out = API_KEY_PATTERN.matcher(out).replaceAll("<REDACTED_API_KEY>");
         out = MTPROXY_HEX_SECRET_PATTERN.matcher(out).replaceAll("<REDACTED_MTPROXY_SECRET>");
-        out = EMAIL_PATTERN.matcher(out).replaceAll("<REDACTED_EMAIL>");
+        if (out.indexOf('@') >= 0) {
+            out = EMAIL_PATTERN.matcher(out).replaceAll("<REDACTED_EMAIL>");
+        }
         out = PHONE_PATTERN.matcher(out).replaceAll("+<REDACTED_PHONE>");
         out = redactNonLoopbackIpv4(out);
         return out;
     }
 
     private static String redactNonLoopbackIpv4(String input) {
+        if (input.indexOf('.') < 0) return input;
         Matcher m = IPV4_PATTERN.matcher(input);
         StringBuffer sb = null;
         while (m.find()) {

@@ -84,7 +84,9 @@ public class ColgramForegroundService extends Service {
     private HandlerThread workerThread;
     private volatile Handler handler;
     private Runnable heartbeat;
-    private boolean foregroundStarted = false;
+    private volatile boolean foregroundStarted = false;
+    private int latestStartId = -1;
+    private volatile boolean serviceDestroyed = false;
     private static volatile boolean serviceRunning = false;
     private static volatile ColgramForegroundService activeInstance;
     private static volatile Context cachedAppContext;
@@ -212,6 +214,8 @@ public class ColgramForegroundService extends Service {
         super.onCreate();
         final Context app = getApplicationContext() != null ? getApplicationContext() : this;
         cachedAppContext = app;
+        latestStartId = -1;
+        serviceDestroyed = false;
         startInFlightUntilMs.set(0L);
         activeInstance = this;
         // Call startForeground() immediately within the 5s window BEFORE spawning any worker
@@ -284,6 +288,9 @@ public class ColgramForegroundService extends Service {
         // leaving the app dead until the user opens it again.
         startInFlightUntilMs.set(0L);
         activeInstance = this;
+        if (startId > 0) {
+            latestStartId = startId;
+        }
         ensureForeground(startId);
         if (!foregroundStarted) {
             serviceRunning = false;
@@ -364,6 +371,8 @@ public class ColgramForegroundService extends Service {
 
     @Override
     public void onDestroy() {
+        serviceDestroyed = true;
+        latestStartId = -1;
         HandlerThread wt;
         synchronized (heartbeatLock) {
             stopHeartbeatLocked();
@@ -560,7 +569,29 @@ public class ColgramForegroundService extends Service {
         }
     }
 
-    private void stopAndRemoveForeground(int startId) {
+    private void stopAndRemoveForeground(final int startId) {
+        try {
+            Looper mainLooper = Looper.getMainLooper();
+            if (mainLooper != null && Looper.myLooper() != mainLooper) {
+                new Handler(mainLooper).post(() -> stopAndRemoveForegroundOnMain(startId));
+                return;
+            }
+        } catch (Throwable ignored) {}
+        stopAndRemoveForegroundOnMain(startId);
+    }
+
+    private void stopAndRemoveForegroundOnMain(int startId) {
+        if (serviceDestroyed) {
+            return;
+        }
+        Context app = getApplicationContext() != null ? getApplicationContext() : this;
+        if (shouldPinNotificationNow(app)) {
+            return;
+        }
+        if (startId > 0 && latestStartId > startId) {
+            return;
+        }
+        int effectiveStartId = startId > 0 ? startId : latestStartId;
         stopHeartbeat();
         foregroundStarted = false;
         serviceRunning = false;
@@ -575,8 +606,8 @@ public class ColgramForegroundService extends Service {
             }
         } catch (Throwable ignored) {}
         try {
-            if (startId >= 0) {
-                stopSelf(startId);
+            if (effectiveStartId > 0) {
+                stopSelf(effectiveStartId);
             } else {
                 stopSelf();
             }

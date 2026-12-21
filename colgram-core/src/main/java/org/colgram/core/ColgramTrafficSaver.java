@@ -141,15 +141,15 @@ public final class ColgramTrafficSaver {
             if (prefs != null) return;
             Context app = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
             SharedPreferences sp = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
-            mode = clampMode(sp.getInt(KEY_MODE, MODE_SMART));
-            blockAutoVideo = sp.getBoolean(KEY_BLOCK_AUTO_VIDEO, true);
-            blockStoriesPrefetch = sp.getBoolean(KEY_BLOCK_STORIES_PREFETCH, true);
-            blockLargeGifs = sp.getBoolean(KEY_BLOCK_LARGE_GIFS, true);
-            blockProfileVideos = sp.getBoolean(KEY_BLOCK_PROFILE_VIDEOS, true);
-            blockAdjacentPreload = sp.getBoolean(KEY_BLOCK_ADJACENT_PRELOAD, true);
-            preserveAntiDeleteMedia = sp.getBoolean(KEY_PRESERVE_ANTI_DELETE_MEDIA, true);
-            savedBytesTotal.set(Math.max(0L, sp.getLong(KEY_SAVED_BYTES_TOTAL, 0L)));
-            blockedCountTotal.set(Math.max(0L, sp.getLong(KEY_BLOCKED_COUNT_TOTAL, 0L)));
+            mode = clampMode(ColgramConfig.safeGetInt(sp, KEY_MODE, MODE_SMART));
+            blockAutoVideo = ColgramConfig.safeGetBoolean(sp, KEY_BLOCK_AUTO_VIDEO, true);
+            blockStoriesPrefetch = ColgramConfig.safeGetBoolean(sp, KEY_BLOCK_STORIES_PREFETCH, true);
+            blockLargeGifs = ColgramConfig.safeGetBoolean(sp, KEY_BLOCK_LARGE_GIFS, true);
+            blockProfileVideos = ColgramConfig.safeGetBoolean(sp, KEY_BLOCK_PROFILE_VIDEOS, true);
+            blockAdjacentPreload = ColgramConfig.safeGetBoolean(sp, KEY_BLOCK_ADJACENT_PRELOAD, true);
+            preserveAntiDeleteMedia = ColgramConfig.safeGetBoolean(sp, KEY_PRESERVE_ANTI_DELETE_MEDIA, true);
+            savedBytesTotal.set(Math.max(0L, ColgramConfig.safeGetLong(sp, KEY_SAVED_BYTES_TOTAL, 0L)));
+            blockedCountTotal.set(Math.max(0L, ColgramConfig.safeGetLong(sp, KEY_BLOCKED_COUNT_TOTAL, 0L)));
             prefs = sp;
         }
     }

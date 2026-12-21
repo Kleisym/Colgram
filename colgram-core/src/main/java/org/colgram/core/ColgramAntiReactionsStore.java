@@ -115,8 +115,10 @@ public final class ColgramAntiReactionsStore {
                 if (p == null) return;
                 synchronized (LOCK) {
                     if (p != prefs) return;
-                    loadAllLocked(p);
-                    REVISION.incrementAndGet();
+                    try {
+                        loadAllLocked(p);
+                        REVISION.incrementAndGet();
+                    } catch (Throwable ignored) {}
                 }
             };
         }
@@ -129,10 +131,10 @@ public final class ColgramAntiReactionsStore {
 
     private static void loadAllLocked(SharedPreferences sp) {
         if (sp == null) return;
-        globalEnabled = sp.getBoolean(KEY_GLOBAL_ENABLED, false);
+        globalEnabled = ColgramConfig.safeGetBoolean(sp, KEY_GLOBAL_ENABLED, false);
 
         Set<Long> accountKeys = new HashSet<>();
-        parseLongCsvInto(sp.getString(KEY_KNOWN_ACCOUNTS, ""), accountKeys);
+        parseLongCsvInto(ColgramConfig.safeGetString(sp, KEY_KNOWN_ACCOUNTS, ""), accountKeys);
 
         Map<String, ?> all = null;
         try {
@@ -157,12 +159,12 @@ public final class ColgramAntiReactionsStore {
 
         for (Long accountKey : accountKeys) {
             if (accountKey == null) continue;
-            Set<Integer> folders = parseIntCsv(sp.getString(KEY_MUTED_FOLDERS_PREFIX + accountKey, ""));
+            Set<Integer> folders = parseIntCsv(ColgramConfig.safeGetString(sp, KEY_MUTED_FOLDERS_PREFIX + accountKey, ""));
             if (!folders.isEmpty()) {
                 nextFolders.put(accountKey, Collections.unmodifiableSet(folders));
             }
             Set<Long> chats = new HashSet<>();
-            parseLongCsvInto(sp.getString(KEY_MUTED_CHATS_PREFIX + accountKey, ""), chats);
+            parseLongCsvInto(ColgramConfig.safeGetString(sp, KEY_MUTED_CHATS_PREFIX + accountKey, ""), chats);
             chats.remove(0L);
             if (!chats.isEmpty()) {
                 nextChats.put(accountKey, Collections.unmodifiableSet(chats));

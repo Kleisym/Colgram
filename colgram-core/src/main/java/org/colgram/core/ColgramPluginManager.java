@@ -174,7 +174,8 @@ public class ColgramPluginManager {
 
     public static void init(Context context) {
         if (context == null) return;
-        Context nextCtx = context.getApplicationContext();
+        Context appCtx = context.getApplicationContext();
+        Context nextCtx = appCtx != null ? appCtx : context;
         File nextInternalDir = new File(nextCtx.getFilesDir(), "plugins");
         if (initialized && internalPluginsDir != null && internalPluginsDir.equals(nextInternalDir)) {
             return;

@@ -1,23 +1,18 @@
 package org.colgram.core;
 
-import android.util.Log;
-
 import java.io.File;
 
 /**
  * NativeCrashSignal — the Java half of the native crash handler.
  *
- * A SIGSEGV kills the process without throwing anything, so no Java handler ever runs. This is why
- * Colgram's tombstones are zero bytes and why the wireguard-go crash has stayed "no stack to point
- * at it" for the length of this project.
+ * Disabled (CG57): the prebuilt {@code libcolgramcrash.so} calls {@code sigaction(sig, &sa, NULL)}
+ * with {@code SA_SIGINFO | SA_RESETHAND}, no {@code SA_ONSTACK}, and {@code oldact == NULL}
+ * (discarding Android {@code debuggerd} / ART {@code libsigchain} handlers so native crashes die
+ * silently without tombstones), lacks {@code armeabi-v7a}, and is 4KB-aligned ({@code 0x1000}),
+ * which fails {@code dlopen} on 16KB page-size Android 15 devices.
  *
- * The handler itself is native, in TMessagesProj/jni/colgram_crash_signal.cpp - it has to be, since
- * sigaction() is a syscall and calling it through JNI for every signal is not a thing anyone should
- * do. This class only hands it the path to write to.
- *
- * Note what is NOT being used: org.telegram.messenger.Signal, the class an app like this normally
- * reaches for. It is not in this tree, so there was nothing to call, which is why the handler was
- * written instead of wired up.
+ * {@link #install(File)} is intentionally a safe no-op until rebuilt from checked-in C++ source
+ * with {@code SA_ONSTACK} + {@code sigaltstack}, chained {@code oldact}, and 16KB alignment.
  */
 final class NativeCrashSignal {
 
@@ -30,27 +25,16 @@ final class NativeCrashSignal {
     }
 
     static void install(File reportFile) {
-        try {
-            System.loadLibrary("colgramcrash");
-        } catch (Throwable t) {
-            // Reporting is a diagnostic, never a reason to fail the app's start.
-            Log.w("ColgramCrashGuard", "native crash handler not loadable: " + t);
-            return;
-        }
-        try {
-            nativeInstall(reportFile.getAbsolutePath());
-            installed = true;
-            Log.i("ColgramCrashGuard", "native signal handler installed -> " + reportFile.getName());
-        } catch (Throwable t) {
-            Log.w("ColgramCrashGuard", "native signal handler unavailable: " + t);
-        }
+        // Safe no-op: do not load or install legacy libcolgramcrash.so (see class Javadoc).
+        // Keeping installed = false lets Android debuggerd / ART libsigchain capture real tombstones.
+        installed = false;
     }
 
     /**
      * Installs the handlers, in colgram_crash_signal.cpp.
      *
-     * Reached by name and not by a bind because this module compiles before TMessagesProj against a
-     * bare android.jar, so the symbol cannot be a compile-time dependency.
+     * Retained for ABI compatibility while disabled; never invoked by {@link #install(File)}.
      */
+    @SuppressWarnings("unused")
     private static native void nativeInstall(String path);
 }

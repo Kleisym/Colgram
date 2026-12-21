@@ -671,7 +671,7 @@ class Cg24UiBarStorageContractsTest(unittest.TestCase):
             self.assertIn(sym, dc, f"ColgramDesignConfig missing: {sym}")
 
         cfg_core = _read(CORE / "ColgramConfig.java")
-        mig_idx = cfg_core.index("if (!sp.getBoolean(KEY_LIVE_WALLPAPER_WAVES_MIGRATED, false))")
+        mig_idx = cfg_core.index("if (!safeGetBoolean(sp, KEY_LIVE_WALLPAPER_WAVES_MIGRATED, false))")
         mig_slice = cfg_core[mig_idx : mig_idx + 420]
         self.assertNotIn("if (cur == ColgramLiveWallpaper.STYLE_OFF)", mig_slice)
         self.assertIn("if (!sp.contains(KEY_LIVE_WALLPAPER_STYLE))", mig_slice)

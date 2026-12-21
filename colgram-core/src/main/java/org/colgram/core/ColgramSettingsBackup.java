@@ -111,7 +111,375 @@ public final class ColgramSettingsBackup {
             "colgram_video_wp_"
     };
 
+    private static volatile int lastSkippedCount = 0;
+
     private ColgramSettingsBackup() {}
+
+    /** Number of entries skipped due to type conflicts during the most recent import call. */
+    public static int getLastSkippedCount() {
+        return lastSkippedCount;
+    }
+
+    /**
+     * Returns the expected preference value type ({@code "bool"}, {@code "int"}, {@code "long"},
+     * {@code "float"}, {@code "string"}, {@code "string_set"}) for known keys across all 15
+     * backup stores, or {@code null} for unknown/dynamic keys (checked against live store on import).
+     */
+    public static String expectedTypeForKey(String storeName, String key) {
+        if (storeName == null || key == null) return null;
+        switch (storeName) {
+            case PREFS_SECURE:
+                if (key.startsWith("anti_delete_bypass_dialog_") || key.startsWith("keep_del_muted_dm_")) {
+                    return "bool";
+                }
+                if (key.startsWith("miniapp_pip_pos_") || key.startsWith("pin_")
+                        || key.startsWith("colgram_img_wp_") || key.startsWith("colgram_video_wp_")) {
+                    return "string";
+                }
+                switch (key) {
+                    case "anti_delete_max_media_mb":
+                    case "auto_reply_audience":
+                    case "auto_reply_cooldown_sec":
+                    case "auto_reply_end_min":
+                    case "auto_reply_start_min":
+                    case "cloak_init_version_bump":
+                    case "defender_fixed_total":
+                    case "defender_p2p_blocked":
+                    case "defender_trackers_stripped":
+                    case "live_wallpaper_style":
+                    case "miniapp_pip_max_windows":
+                        return "int";
+                    case "defender_last_scan_ms":
+                    case "last_auto_update_check_ms":
+                        return "long";
+                    case "auto_reply_away_text":
+                    case "auto_reply_blacklist_csv":
+                    case "auto_reply_text":
+                    case "browser_route_mode":
+                    case "browser_route_socks":
+                    case "colemailer_bot_token":
+                    case "colemailer_mute_mode":
+                    case "colemailer_state_v1":
+                    case "custom_masque_edge_host_port":
+                    case "custom_storage_dir":
+                    case "github_update_repo":
+                    case "keyword_alerts_list":
+                    case "pending_upstream_tag":
+                    case "quick_bar_items":
+                    case "relay_url":
+                    case "spoof_device_model":
+                    case "spoof_system_lang":
+                    case "spoof_system_version":
+                        return "string";
+                    case "always_background_enabled":
+                    case "always_online_mode":
+                    case "anti_delete_auto_pin_never_expire":
+                    case "anti_delete_enabled":
+                    case "anti_delete_groups_channels_media":
+                    case "anti_delete_highlight":
+                    case "anti_delete_self_enabled":
+                    case "anti_delete_wipe_row":
+                    case "auto_compress_storage_enabled":
+                    case "auto_hide_phone_number":
+                    case "auto_proxy_enabled":
+                    case "auto_reply_enabled":
+                    case "auto_reply_groups":
+                    case "auto_reply_only_when_away":
+                    case "auto_reply_schedule_enabled":
+                    case "auto_reply_to_bots":
+                    case "auto_update_enabled":
+                    case "builtin_proxy_enabled":
+                    case "bypass_flag_secure":
+                    case "chat_wallpaper_enabled":
+                    case "cloak_enabled":
+                    case "cloak_user_explicit":
+                    case "colemailer_autosub_enabled":
+                    case "colemailer_broadcaster_enabled":
+                    case "colemailer_commands_enabled":
+                    case "colemailer_notif_filter_enabled":
+                    case "colemailer_save_leads_enabled":
+                    case "colgram_cloak_reinit_v2":
+                    case "colgram_cloak_v3_default_on":
+                    case "colgram_defaults_v3_migrated":
+                    case "colgram_defaults_v4_cap_migrated":
+                    case "colgram_explicit_uncapped_local_v5":
+                    case "colgram_pre_v4_unlimited_optin":
+                    case "colgram_save_leads_optin_v1":
+                    case "colgram_session_hygiene_v1":
+                    case "colgram_singular_storage_v5_migrated":
+                    case "colgram_singular_storage_v6_migrated":
+                    case "confirm_calls_enabled":
+                    case "confirm_links_enabled":
+                    case "confirm_stickers_enabled":
+                    case "contact_sync_opt_in":
+                    case "cyber_theme_enabled":
+                    case "dc_remap_enabled":
+                    case "defender_auto_close":
+                    case "defender_bg_heal_enabled":
+                    case "defender_block_bot_location":
+                    case "defender_block_voip_p2p":
+                    case "defender_enabled":
+                    case "defender_strip_trackers":
+                    case "defender_webview_hardening":
+                    case "doh_resolver_enabled":
+                    case "dpi_bypass_enabled":
+                    case "edit_history_enabled":
+                    case "exclude_stock_tg_from_vpn":
+                    case "fake_chat_enabled":
+                    case "filter_other_tg_apps":
+                    case "forward_no_quote_enabled":
+                    case "ghost_offline_mode":
+                    case "ghost_read_receipts":
+                    case "ghost_typing_indicator":
+                    case "hide_phone_local_enabled":
+                    case "hide_screenshot_notify_enabled":
+                    case "ipv6_bypass_enabled":
+                    case "keyword_alerts_enabled":
+                    case "live_wallpaper_waves_v2":
+                    case "max_anon_prev_always_online":
+                    case "max_anon_prev_auto_hide_phone":
+                    case "max_anon_prev_auto_proxy":
+                    case "max_anon_prev_bypass_flag_secure":
+                    case "max_anon_prev_cloak_enabled":
+                    case "max_anon_prev_confirm_calls":
+                    case "max_anon_prev_confirm_links":
+                    case "max_anon_prev_doh_enabled":
+                    case "max_anon_prev_forward_no_quote":
+                    case "max_anon_prev_ghost_online":
+                    case "max_anon_prev_ghost_read":
+                    case "max_anon_prev_ghost_typing":
+                    case "max_anon_prev_hide_phone_local":
+                    case "max_anon_prev_hide_screenshot_notify":
+                    case "max_anon_prev_saved":
+                    case "max_anon_prev_stealth_stories":
+                    case "max_anon_prev_strict_proxy_security":
+                    case "max_anonymity_enabled":
+                    case "message_logger_enabled":
+                    case "miniapp_pip_enabled":
+                    case "netpulse_mobile_v2_enabled":
+                    case "observed_last_seen":
+                    case "pinned_bg_notification_enabled":
+                    case "preserve_deleted_media":
+                    case "proxy_browser_enabled":
+                    case "quick_bar_enabled":
+                    case "sandbox_storage_enabled":
+                    case "save_onetime_media_enabled":
+                    case "show_message_id_menu":
+                    case "show_message_seconds":
+                    case "spam_guard_enabled":
+                    case "stealth_stories_enabled":
+                    case "strict_proxy_security_enabled":
+                    case "system_dpi_vpn_enabled":
+                    case "tls_mimic_enabled":
+                    case "unlimited_memory_enabled":
+                    case "warp_enabled":
+                        return "bool";
+                    default:
+                        return null;
+                }
+            case PREFS_DESIGN:
+                switch (key) {
+                    case "accent_color":
+                    case "card_style":
+                    case "chat_density":
+                    case "corner_radius_dp":
+                    case "custom_surface_color":
+                    case "koliti_orb_alpha_pct":
+                    case "koliti_orb_dock":
+                    case "koliti_orb_size_dp":
+                    case "neon_intensity":
+                    case "quick_bar_placement":
+                    case "selection_circle_mode":
+                    case "surface_preset":
+                        return "int";
+                    case "custom_header_title":
+                    case "koliti_avatar_path":
+                    case "koliti_custom_name":
+                        return "string";
+                    case "download_speed_boost":
+                    case "hide_dividers":
+                    case "menu_effects_enabled":
+                    case "show_header_shield":
+                    case "smart_color_contrast":
+                        return "bool";
+                    default:
+                        return null;
+                }
+            case PREFS_BOTTOM_BAR:
+                switch (key) {
+                    case "bottom_bar_extra_buttons":
+                    case "bottom_bar_disabled_native_tabs":
+                    case "bottom_bar_discovered_native_tabs":
+                        return "string";
+                    case "bottom_bar_user_customized":
+                    case "bottom_bar_cg29_default_migrated":
+                        return "bool";
+                    default:
+                        return null;
+                }
+            case PREFS_PREMIUM:
+                switch (key) {
+                    case "default_start_folder_id":
+                        return "int";
+                    case "local_double_tap_reaction":
+                        return "string";
+                    case "auto_hide_archive":
+                    case "block_sponsored_ads":
+                    case "bypass_noforwards":
+                    case "hide_premium_upsells":
+                    case "hide_stories":
+                    case "local_translator":
+                    case "local_voice_transcribe":
+                    case "local_voice_transcribe_first":
+                    case "saved_tags":
+                        return "bool";
+                    default:
+                        return null;
+                }
+            case PREFS_NOTIFICATIONS:
+                switch (key) {
+                    case "chat_scope":
+                    case "cooldown_seconds":
+                    case "display_style":
+                    case "lockscreen_mode":
+                    case "quiet_end_hour":
+                    case "quiet_start_hour":
+                    case "vibration_mode":
+                        return "int";
+                    case "muted_account_keys":
+                        return "string";
+                    case "all_accounts_notifications":
+                    case "cat_bypass":
+                    case "cat_colemailer":
+                    case "cat_defender":
+                    case "cat_deleted":
+                    case "cat_edited":
+                    case "cat_ota":
+                    case "cat_storage":
+                    case "defender_critical_only":
+                    case "group_notifications":
+                    case "ignore_muted_chats":
+                    case "ignore_self_actions":
+                    case "master_enabled":
+                    case "quiet_hours_enabled":
+                    case "quiet_suppress_completely":
+                    case "show_content_preview":
+                    case "sound_enabled":
+                    case "suppress_active_chat":
+                        return "bool";
+                    default:
+                        return null;
+                }
+            case PREFS_SHIELD:
+                switch (key) {
+                    case "autodownload_max_mobile_mb":
+                    case "autodownload_max_wifi_mb":
+                    case "storage_hard_cap_mb":
+                        return "int";
+                    case "anti_ping_auto_clear_server_mentions":
+                    case "anti_ping_strangers_big_groups":
+                    case "colgram_shield_cg30_cap_1536_v1":
+                    case "colgram_shield_singular_v5_migrated":
+                    case "colgram_shield_singular_v6_migrated":
+                    case "collapse_spam_pings_enabled":
+                    case "data_saver_mode_enabled":
+                    case "infinite_virtual_storage_enabled":
+                    case "lazy_shadow_vault_enabled":
+                    case "malware_download_shield_enabled":
+                    case "shield_cg27_purge_false_collapsed_v1":
+                    case "shield_cg27_silent_antiping_v1":
+                    case "storage_cap_enabled":
+                        return "bool";
+                    default:
+                        return null;
+                }
+            case PREFS_AI:
+                switch (key) {
+                    case "ctx_override":
+                    case "embedded_core_rev":
+                    case "idle_unload_sec":
+                    case "kv_quant_bits":
+                    case "temperature_pct":
+                    case "threads_override":
+                        return "int";
+                    case "orb_offset_y_dp":
+                    case "voice_pitch":
+                    case "voice_speech_rate":
+                        return "float";
+                    case "active_model_id":
+                    case "custom_mmproj_path":
+                    case "custom_model_path":
+                    case "voice_clone_api_key":
+                    case "voice_clone_endpoint":
+                    case "voice_clone_voice_id":
+                    case "voice_reference_path":
+                        return "string";
+                    case "cross_chat_rag_enabled":
+                    case "enable_thinking":
+                    case "flash_attn":
+                    case "idle_unload_migrated_v4":
+                    case "kv_migrated_q8_v1":
+                    case "orb_enabled":
+                    case "voice_over_enabled":
+                    case "web_search_enabled":
+                        return "bool";
+                    default:
+                        return null;
+                }
+            case PREFS_PLUGINS:
+                if ("catalog_url".equals(key)) return "string";
+                if (key.startsWith("plugin_enabled_")) return "bool";
+                return null;
+            case PREFS_POST_BUTTONS:
+                if ("saved_presets_v1".equals(key) || "bot_record_global".equals(key)
+                        || key.startsWith("bot_record_dialog_")) {
+                    return "string";
+                }
+                return null;
+            case PREFS_TEMPMAIL:
+                if ("auto_refresh".equals(key)) return "bool";
+                if ("custom_provider_seeds".equals(key)) return "string";
+                return null;
+            case PREFS_FOLDER_META:
+                if (key.startsWith("tags_enabled_a") || key.startsWith("rtitle_noanim_a")) return "bool";
+                if (key.startsWith("color_a")) return "int";
+                if (key.startsWith("order_a") || key.startsWith("rtitle_text_a")
+                        || key.startsWith("rtitle_ent_a")) {
+                    return "string";
+                }
+                return null;
+            case PREFS_LOCAL_PROFILE:
+                if (key.startsWith("enabled_a")) return "bool";
+                if (key.startsWith("cosmetics_a") || key.startsWith("gifts_a")) return "string";
+                return null;
+            case PREFS_SUBSCRIPTION:
+                if ("node_index".equals(key) || "node_total".equals(key)) return "int";
+                if ("link".equals(key) || "node_name".equals(key)
+                        || "node_protocol".equals(key) || "source_url".equals(key)) {
+                    return "string";
+                }
+                return null;
+            case PREFS_PROXIES:
+                if ("manual_proxy_identities".equals(key)) return "string_set";
+                return null;
+            case PREFS_WARP_MASQUE:
+                if ("edge_override".equals(key)) return "string";
+                return null;
+            default:
+                return null;
+        }
+    }
+
+    private static boolean matchesExistingType(Object existingVal, Object newVal) {
+        if (existingVal == null || newVal == null) return true;
+        if (existingVal instanceof Boolean) return newVal instanceof Boolean;
+        if (existingVal instanceof Integer) return newVal instanceof Integer;
+        if (existingVal instanceof Long) return newVal instanceof Long;
+        if (existingVal instanceof Float) return newVal instanceof Float;
+        if (existingVal instanceof String) return newVal instanceof String;
+        if (existingVal instanceof Set<?>) return newVal instanceof Set<?>;
+        return false;
+    }
 
     /** Returns true if a key is strictly blocked as a secret, token, credential, local path, or migration marker. */
     public static boolean isBlockedKey(String key) {
@@ -307,6 +675,11 @@ public final class ColgramSettingsBackup {
      */
     @SuppressWarnings("unchecked")
     public static Map<String, Map<String, Object>> parseAndValidateForImport(String json) {
+        return parseAndValidateForImportInternal(json, null);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Map<String, Object>> parseAndValidateForImportInternal(String json, int[] skippedOut) {
         if (json == null || json.trim().isEmpty()) {
             throw new IllegalArgumentException("Empty settings backup JSON");
         }
@@ -327,7 +700,8 @@ public final class ColgramSettingsBackup {
                 if (!(entriesObj instanceof Map<?, ?>)) {
                     throw new IllegalArgumentException("Missing 'entries' object in v1 backup JSON");
                 }
-                Map<String, Object> decoded = decodeStoreEntries(PREFS_SECURE, (Map<String, Object>) entriesObj, false);
+                Map<String, Object> decoded = decodeStoreEntries(
+                        PREFS_SECURE, (Map<String, Object>) entriesObj, false, skippedOut);
                 result.put(PREFS_SECURE, decoded);
                 return result;
             }
@@ -358,7 +732,8 @@ public final class ColgramSettingsBackup {
                     continue;
                 }
                 if (!(se.getValue() instanceof Map<?, ?>)) continue;
-                Map<String, Object> decoded = decodeStoreEntries(storeName, (Map<String, Object>) se.getValue(), allowNetwork);
+                Map<String, Object> decoded = decodeStoreEntries(
+                        storeName, (Map<String, Object>) se.getValue(), allowNetwork, skippedOut);
                 if (!decoded.isEmpty()) {
                     result.put(storeName, decoded);
                 }
@@ -374,7 +749,8 @@ public final class ColgramSettingsBackup {
     @SuppressWarnings("unchecked")
     private static Map<String, Object> decodeStoreEntries(String storeName,
                                                           Map<String, Object> entries,
-                                                          boolean allowNetwork) {
+                                                          boolean allowNetwork,
+                                                          int[] skippedOut) {
         Map<String, Object> out = new LinkedHashMap<>();
         for (Map.Entry<String, Object> entry : entries.entrySet()) {
             String key = entry.getKey();
@@ -387,30 +763,45 @@ public final class ColgramSettingsBackup {
             Object valObj = item.get("value");
             if (!(typeObj instanceof String) || valObj == null) continue;
             String type = (String) typeObj;
+            String expectedType = expectedTypeForKey(storeName, key);
+            if (expectedType != null && !expectedType.equals(type)) {
+                if (skippedOut != null && skippedOut.length > 0) skippedOut[0]++;
+                continue;
+            }
             switch (type) {
                 case "bool":
                     if (valObj instanceof Boolean) {
                         out.put(key, valObj);
+                    } else if (skippedOut != null && skippedOut.length > 0) {
+                        skippedOut[0]++;
                     }
                     break;
                 case "int":
                     if (valObj instanceof Number) {
                         out.put(key, Integer.valueOf(((Number) valObj).intValue()));
+                    } else if (skippedOut != null && skippedOut.length > 0) {
+                        skippedOut[0]++;
                     }
                     break;
                 case "long":
                     if (valObj instanceof Number) {
                         out.put(key, Long.valueOf(((Number) valObj).longValue()));
+                    } else if (skippedOut != null && skippedOut.length > 0) {
+                        skippedOut[0]++;
                     }
                     break;
                 case "float":
                     if (valObj instanceof Number) {
                         out.put(key, Float.valueOf(((Number) valObj).floatValue()));
+                    } else if (skippedOut != null && skippedOut.length > 0) {
+                        skippedOut[0]++;
                     }
                     break;
                 case "string":
                     if (valObj instanceof String) {
                         out.put(key, valObj);
+                    } else if (skippedOut != null && skippedOut.length > 0) {
+                        skippedOut[0]++;
                     }
                     break;
                 case "string_set":
@@ -420,9 +811,14 @@ public final class ColgramSettingsBackup {
                             if (el != null) set.add(String.valueOf(el));
                         }
                         out.put(key, set);
+                    } else if (skippedOut != null && skippedOut.length > 0) {
+                        skippedOut[0]++;
                     }
                     break;
                 default:
+                    if (skippedOut != null && skippedOut.length > 0) {
+                        skippedOut[0]++;
+                    }
                     break;
             }
         }
@@ -437,8 +833,9 @@ public final class ColgramSettingsBackup {
         if (context == null) {
             throw new IllegalArgumentException("Context must not be null");
         }
-        // Validate completely (including SHA-256) BEFORE touching any SharedPreferences!
-        Map<String, Map<String, Object>> validated = parseAndValidateForImport(json);
+        int[] skipped = new int[]{0};
+        // Validate completely (including SHA-256 and known key types) BEFORE touching any SharedPreferences!
+        Map<String, Map<String, Object>> validated = parseAndValidateForImportInternal(json, skipped);
         Context app = context.getApplicationContext();
         Context prefsCtx = app != null ? app : context;
 
@@ -449,8 +846,12 @@ public final class ColgramSettingsBackup {
             if (values == null || values.isEmpty()) continue;
             SharedPreferences sp = prefsCtx.getSharedPreferences(storeName, Context.MODE_PRIVATE);
             if (sp == null) continue;
+            Map<String, ?> existing = null;
+            try {
+                existing = sp.getAll();
+            } catch (Throwable ignored) {}
             SharedPreferences.Editor editor = sp.edit();
-            int written = writeMapToEditor(values, editor);
+            int written = writeMapToEditor(values, editor, existing, skipped);
             if (written > 0) {
                 if (!editor.commit()) {
                     editor.apply();
@@ -458,20 +859,29 @@ public final class ColgramSettingsBackup {
                 totalRestored += written;
             }
         }
+        lastSkippedCount = skipped[0];
         reloadAllCoreStores(prefsCtx);
         return totalRestored;
     }
 
     /** Applies a validated backup into an explicit store map (used by pure-JVM tests without Android Context). */
     static int applyBackupToPrefsMap(String json, Map<String, SharedPreferences> targetStores) {
-        Map<String, Map<String, Object>> validated = parseAndValidateForImport(json);
-        if (targetStores == null) return 0;
+        int[] skipped = new int[]{0};
+        Map<String, Map<String, Object>> validated = parseAndValidateForImportInternal(json, skipped);
+        if (targetStores == null) {
+            lastSkippedCount = skipped[0];
+            return 0;
+        }
         int totalRestored = 0;
         for (Map.Entry<String, Map<String, Object>> storeEntry : validated.entrySet()) {
             SharedPreferences sp = targetStores.get(storeEntry.getKey());
             if (sp == null) continue;
+            Map<String, ?> existing = null;
+            try {
+                existing = sp.getAll();
+            } catch (Throwable ignored) {}
             SharedPreferences.Editor editor = sp.edit();
-            int written = writeMapToEditor(storeEntry.getValue(), editor);
+            int written = writeMapToEditor(storeEntry.getValue(), editor, existing, skipped);
             if (written > 0) {
                 if (!editor.commit()) {
                     editor.apply();
@@ -479,15 +889,30 @@ public final class ColgramSettingsBackup {
                 totalRestored += written;
             }
         }
+        lastSkippedCount = skipped[0];
         return totalRestored;
     }
 
     private static int writeMapToEditor(Map<String, Object> values, SharedPreferences.Editor editor) {
+        return writeMapToEditor(values, editor, null, null);
+    }
+
+    private static int writeMapToEditor(Map<String, Object> values,
+                                        SharedPreferences.Editor editor,
+                                        Map<String, ?> existing,
+                                        int[] skippedOut) {
         int restored = 0;
         for (Map.Entry<String, Object> e : values.entrySet()) {
             String key = e.getKey();
             Object v = e.getValue();
             if (key == null || v == null) continue;
+            if (existing != null) {
+                Object existingVal = existing.get(key);
+                if (existingVal != null && !matchesExistingType(existingVal, v)) {
+                    if (skippedOut != null && skippedOut.length > 0) skippedOut[0]++;
+                    continue;
+                }
+            }
             if (v instanceof Boolean) {
                 editor.putBoolean(key, (Boolean) v);
                 restored++;

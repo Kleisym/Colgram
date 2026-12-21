@@ -26,7 +26,7 @@ class MuMuContractsTest(unittest.TestCase):
         self.assertIn("return true;", body)
         self.assertNotIn("prefs.edit()", body)
         body = method(source("ColgramConfig.java"), "public static boolean isDcRemapEnabled()")
-        self.assertIn("getBoolean(KEY_DC_REMAP, false)", body)
+        self.assertIn("safeGetBoolean(p, KEY_DC_REMAP, false)", body)
 
     def test_production_bridge_uses_the_pinned_upstream_class(self):
         text = source("ColgramProxyManager.java")

@@ -19892,6 +19892,9 @@ _SUPERSEDED_CG24_THEME_MARKERS = {
     "Theme.java CG24 #11 colgramEnforceSmartContrast customSurface polarity and svcOverlayInk for stickerReply": (
         "COLGRAM_CG35_SELECTION_HELPER = 1"
     ),
+    "Theme.java CG24 #14 role flags exclude white foregrounds and scrim/overlay/voipgroup fills": (
+        "// colgram-cg57-role-flags-resize"
+    ),
 }
 
 
@@ -23175,6 +23178,166 @@ def inject_cg52_webview_proxy_gate_patch(repo_path):
     )
 
 
+def inject_cg57_runtime_and_manifest_patches(repo_path):
+    """CG57: Theme bounds/main-thread guards, SMSJobsNotification FGS hardening, and exported=false."""
+    # 1. Theme.java: reallocate colgramRoleFlags when flags != null && key >= flags.length,
+    #    and return early from colgramSyncDrawableTintsIfNeeded off the main thread.
+    theme_path = os.path.join(
+        repo_path,
+        "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "ActionBar",
+        "Theme.java",
+    )
+    if os.path.isfile(theme_path):
+        with open(theme_path, "r", encoding="utf-8", errors="ignore") as f:
+            theme_text = f.read()
+        if "// colgram-cg57-role-flags-resize" not in theme_text:
+            _patch_file_eol(
+                theme_path,
+                (
+                    "            if (flags == null) {\n"
+                    "                flags = new byte[len];\n"
+                    "                if (colgramThemeRevision == rev) {\n"
+                    "                    colgramRoleFlags = flags;\n"
+                    "                }\n"
+                    "            }"
+                ),
+                (
+                    "            // colgram-cg57-role-flags-resize\n"
+                    "            if (flags == null || key >= flags.length) {\n"
+                    "                byte[] grown = new byte[len];\n"
+                    "                if (flags != null) {\n"
+                    "                    System.arraycopy(flags, 0, grown, 0, Math.min(flags.length, len));\n"
+                    "                }\n"
+                    "                flags = grown;\n"
+                    "                if (colgramThemeRevision == rev) {\n"
+                    "                    colgramRoleFlags = flags;\n"
+                    "                }\n"
+                    "            }"
+                ),
+                "Theme.java reallocate colgramRoleFlags when key >= flags.length (CG57)",
+            )
+        if "// colgram-cg57-drawable-sync-main-thread" not in theme_text:
+            _patch_file_eol(
+                theme_path,
+                (
+                    "    public static void colgramSyncDrawableTintsIfNeeded() {\n"
+                    "        long rev = org.colgram.core.ColgramDesignConfig.getRevision();"
+                ),
+                (
+                    "    public static void colgramSyncDrawableTintsIfNeeded() {\n"
+                    "        // colgram-cg57-drawable-sync-main-thread\n"
+                    "        if (!colgramIsMainThread()) {\n"
+                    "            return;\n"
+                    "        }\n"
+                    "        long rev = org.colgram.core.ColgramDesignConfig.getRevision();"
+                ),
+                "Theme.java return early from colgramSyncDrawableTintsIfNeeded off main thread (CG57)",
+            )
+
+    # 2. SMSJobsNotification.java (TMessagesProj_AppStandalone): guard FGS start, null-check intent,
+    #    pass explicit FOREGROUND_SERVICE_TYPE_DATA_SYNC on API 34+, and stopSelf() on failure.
+    sms_path = os.path.join(
+        repo_path,
+        "TMessagesProj_AppStandalone", "src", "main", "java", "org", "telegram", "messenger",
+        "SMSJobsNotification.java",
+    )
+    if os.path.isfile(sms_path):
+        with open(sms_path, "r", encoding="utf-8", errors="ignore") as f:
+            sms_text = f.read()
+        if "// colgram-cg57-smsjobs-start-guard" not in sms_text:
+            _patch_file_eol(
+                sms_path,
+                (
+                    "                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {\n"
+                    "                    ApplicationLoader.applicationContext.startForegroundService(service[currentAccount]);\n"
+                    "                } else {\n"
+                    "                    ApplicationLoader.applicationContext.startService(service[currentAccount]);\n"
+                    "                }"
+                ),
+                (
+                    "                // colgram-cg57-smsjobs-start-guard\n"
+                    "                try {\n"
+                    "                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {\n"
+                    "                        ApplicationLoader.applicationContext.startForegroundService(service[currentAccount]);\n"
+                    "                    } else {\n"
+                    "                        ApplicationLoader.applicationContext.startService(service[currentAccount]);\n"
+                    "                    }\n"
+                    "                } catch (Throwable e) {\n"
+                    "                    service[currentAccount] = null;\n"
+                    "                    FileLog.e(e);\n"
+                    "                }"
+                ),
+                "SMSJobsNotification.java guard startForegroundService in try/catch (CG57)",
+            )
+        if "// colgram-cg57-smsjobs-intent-null" not in sms_text:
+            _patch_file_eol(
+                sms_path,
+                '        currentAccount = intent.getIntExtra("account", UserConfig.selectedAccount);',
+                (
+                    "        // colgram-cg57-smsjobs-intent-null\n"
+                    '        currentAccount = intent != null ? intent.getIntExtra("account", UserConfig.selectedAccount) : UserConfig.selectedAccount;\n'
+                    "        if (currentAccount < 0 || currentAccount >= UserConfig.MAX_ACCOUNT_COUNT) {\n"
+                    "            currentAccount = UserConfig.selectedAccount;\n"
+                    "        }"
+                ),
+                "SMSJobsNotification.java null-check intent in onStartCommand (CG57)",
+            )
+        if "// colgram-cg57-smsjobs-fgs-type" not in sms_text:
+            _patch_file_eol(
+                sms_path,
+                (
+                    "        try {\n"
+                    "            startForeground(38, builder.build());\n"
+                    "        } catch (Throwable e) {\n"
+                    "            FileLog.e(e);\n"
+                    "        }"
+                ),
+                (
+                    "        try {\n"
+                    "            // colgram-cg57-smsjobs-fgs-type\n"
+                    "            if (Build.VERSION.SDK_INT >= 34) {\n"
+                    "                startForeground(38, builder.build(), android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);\n"
+                    "            } else {\n"
+                    "                startForeground(38, builder.build());\n"
+                    "            }\n"
+                    "        } catch (Throwable e) {\n"
+                    "            shown = false;\n"
+                    "            FileLog.e(e);\n"
+                    "            stopSelf();\n"
+                    "            return Service.START_NOT_STICKY;\n"
+                    "        }"
+                ),
+                "SMSJobsNotification.java pass DATA_SYNC FGS type on API 34+ and stopSelf on failure (CG57)",
+            )
+
+    # 3. Manifest hardening: set android:exported="false" on internal legacy FGS services.
+    manifest_services = (
+        (
+            os.path.join(repo_path, "TMessagesProj", "src", "main", "AndroidManifest.xml"),
+            (r"\.NotificationsService", r"\.BringAppForegroundService"),
+        ),
+        (
+            os.path.join(repo_path, "TMessagesProj_AppStandalone", "src", "main", "AndroidManifest.xml"),
+            (r"org\.telegram\.messenger\.SMSJobsNotification",),
+        ),
+    )
+    for mpath, service_patterns in manifest_services:
+        if not os.path.isfile(mpath):
+            continue
+        with open(mpath, "r", encoding="utf-8", errors="ignore", newline="") as mf:
+            orig = mf.read()
+        updated = orig
+        for svc_pat in service_patterns:
+            pat = re.compile(
+                rf'(<service\b[^>]*android:name="{svc_pat}"[^>]*\bandroid:exported=")true(")'
+            )
+            updated = pat.sub(r"\1false\2", updated)
+        if updated != orig:
+            with open(mpath, "w", encoding="utf-8", newline="") as mf:
+                mf.write(updated)
+            print(f" [+] Set android:exported=\"false\" on internal services in {os.path.relpath(mpath, repo_path)} (CG57)")
+
+
 def resolve_koliti_enabled(argv=None, environ=None):
     """Resolve whether Koliti AI edition is enabled via CLI (--no-koliti/--koliti) or COLGRAM_KOLITI env."""
     args = list(sys.argv[1:] if argv is None else argv)
@@ -23427,6 +23590,7 @@ def main():
     inject_cg48_startup_freeze_patches(target_repo)
     inject_cg50_fg_perf_patches(target_repo)
     inject_cg52_webview_proxy_gate_patch(target_repo)
+    inject_cg57_runtime_and_manifest_patches(target_repo)
     _cg50_cmc_del_miss = "ChatMessageCell pass currentAccount to isMessageMarkedDeleted (check #2) (CG34)"
     if _cg50_cmc_del_miss in PATCH_MISSES:
         _cmc_file = os.path.join(target_repo, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "Cells", "ChatMessageCell.java")

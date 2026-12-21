@@ -53,11 +53,15 @@ public final class ColgramPremiumConfig {
                 if (prefListener == null) {
                     prefListener = (SharedPreferences.OnSharedPreferenceChangeListener) (sharedPreferences, key) -> {
                         if (sharedPreferences != null) {
-                            loadAll(sharedPreferences);
+                            try {
+                                loadAll(sharedPreferences);
+                            } catch (Throwable ignored) {}
                         }
                     };
                 }
-                sp.registerOnSharedPreferenceChangeListener((SharedPreferences.OnSharedPreferenceChangeListener) prefListener);
+                try {
+                    sp.registerOnSharedPreferenceChangeListener((SharedPreferences.OnSharedPreferenceChangeListener) prefListener);
+                } catch (Throwable ignored) {}
             }
         }
     }
@@ -76,7 +80,9 @@ public final class ColgramPremiumConfig {
                 if (prefListener == null) {
                     prefListener = (SharedPreferences.OnSharedPreferenceChangeListener) (sharedPreferences, key) -> {
                         if (sharedPreferences != null) {
-                            loadAll(sharedPreferences);
+                            try {
+                                loadAll(sharedPreferences);
+                            } catch (Throwable ignored) {}
                         }
                     };
                 }
@@ -97,18 +103,18 @@ public final class ColgramPremiumConfig {
 
     private static void loadAll(SharedPreferences sp) {
         if (sp == null) return;
-        blockSponsoredAdsEnabled = sp.getBoolean(KEY_BLOCK_SPONSORED_ADS, true);
-        localVoiceTranscribeEnabled = sp.getBoolean(KEY_LOCAL_VOICE_TRANSCRIBE, true);
-        localVoiceTranscribeLocalFirst = sp.getBoolean(KEY_LOCAL_VOICE_TRANSCRIBE_FIRST, false);
-        localTranslatorEnabled = sp.getBoolean(KEY_LOCAL_TRANSLATOR, true);
-        bypassNoForwardsEnabled = sp.getBoolean(KEY_BYPASS_NO_FORWARDS, true);
-        savedTagsEnabled = sp.getBoolean(KEY_SAVED_TAGS, true);
-        hideStoriesEnabled = sp.getBoolean(KEY_HIDE_STORIES, false);
-        autoHideArchiveEnabled = sp.getBoolean(KEY_AUTO_HIDE_ARCHIVE, false);
-        defaultStartFolderId = sp.getInt(KEY_DEFAULT_START_FOLDER_ID, 0);
-        String rx = sp.getString(KEY_LOCAL_DOUBLE_TAP_REACTION, "");
+        blockSponsoredAdsEnabled = ColgramConfig.safeGetBoolean(sp, KEY_BLOCK_SPONSORED_ADS, true);
+        localVoiceTranscribeEnabled = ColgramConfig.safeGetBoolean(sp, KEY_LOCAL_VOICE_TRANSCRIBE, true);
+        localVoiceTranscribeLocalFirst = ColgramConfig.safeGetBoolean(sp, KEY_LOCAL_VOICE_TRANSCRIBE_FIRST, false);
+        localTranslatorEnabled = ColgramConfig.safeGetBoolean(sp, KEY_LOCAL_TRANSLATOR, true);
+        bypassNoForwardsEnabled = ColgramConfig.safeGetBoolean(sp, KEY_BYPASS_NO_FORWARDS, true);
+        savedTagsEnabled = ColgramConfig.safeGetBoolean(sp, KEY_SAVED_TAGS, true);
+        hideStoriesEnabled = ColgramConfig.safeGetBoolean(sp, KEY_HIDE_STORIES, false);
+        autoHideArchiveEnabled = ColgramConfig.safeGetBoolean(sp, KEY_AUTO_HIDE_ARCHIVE, false);
+        defaultStartFolderId = ColgramConfig.safeGetInt(sp, KEY_DEFAULT_START_FOLDER_ID, 0);
+        String rx = ColgramConfig.safeGetString(sp, KEY_LOCAL_DOUBLE_TAP_REACTION, "");
         localDoubleTapReaction = rx == null ? "" : rx.trim();
-        hidePremiumUpsellsEnabled = sp.getBoolean(KEY_HIDE_PREMIUM_UPSELLS, true);
+        hidePremiumUpsellsEnabled = ColgramConfig.safeGetBoolean(sp, KEY_HIDE_PREMIUM_UPSELLS, true);
     }
 
     public static boolean isBlockSponsoredAdsEnabled() {

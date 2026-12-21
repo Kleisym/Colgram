@@ -100,20 +100,60 @@ public final class ColgramNewsConfig {
         }
     }
 
+    private static boolean safeGetBoolean(SharedPreferences sp, String key, boolean defValue) {
+        if (sp == null) return defValue;
+        try {
+            return sp.getBoolean(key, defValue);
+        } catch (ClassCastException ignored) {
+            try { sp.edit().remove(key).apply(); } catch (Throwable ignored2) {}
+            return defValue;
+        }
+    }
+
+    private static int safeGetInt(SharedPreferences sp, String key, int defValue) {
+        if (sp == null) return defValue;
+        try {
+            return sp.getInt(key, defValue);
+        } catch (ClassCastException ignored) {
+            try { sp.edit().remove(key).apply(); } catch (Throwable ignored2) {}
+            return defValue;
+        }
+    }
+
+    private static String safeGetString(SharedPreferences sp, String key, String defValue) {
+        if (sp == null) return defValue;
+        try {
+            return sp.getString(key, defValue);
+        } catch (ClassCastException ignored) {
+            try { sp.edit().remove(key).apply(); } catch (Throwable ignored2) {}
+            return defValue;
+        }
+    }
+
+    private static Set<String> safeGetStringSet(SharedPreferences sp, String key, Set<String> defValue) {
+        if (sp == null) return defValue;
+        try {
+            return sp.getStringSet(key, defValue);
+        } catch (ClassCastException ignored) {
+            try { sp.edit().remove(key).apply(); } catch (Throwable ignored2) {}
+            return defValue;
+        }
+    }
+
     private static void loadCacheLocked(SharedPreferences sp) {
-        cachedCompactMode = sp.getBoolean(KEY_COMPACT_MODE, true);
-        int tab = sp.getInt(KEY_DEFAULT_TAB, TAB_FOR_YOU);
+        cachedCompactMode = safeGetBoolean(sp, KEY_COMPACT_MODE, true);
+        int tab = safeGetInt(sp, KEY_DEFAULT_TAB, TAB_FOR_YOU);
         cachedDefaultTab = tab == TAB_ADDED ? TAB_ADDED : TAB_FOR_YOU;
-        cachedAutoTranslate = sp.getBoolean(KEY_AUTO_TRANSLATE, false);
-        cachedTranslateBannerDismissed = sp.getBoolean(KEY_TRANSLATE_BANNER_DISMISSED, false);
-        cachedShowChannelStrip = sp.getBoolean(KEY_SHOW_CHANNEL_STRIP, false);
-        cachedAddedFilterCustom = sp.getBoolean(KEY_ADDED_FILTER_CUSTOM, false);
-        cachedHideMutedChannels = sp.getBoolean(KEY_HIDE_MUTED_CHANNELS, false);
-        cachedShowArchivedChannels = sp.getBoolean(KEY_SHOW_ARCHIVED_CHANNELS, false);
-        cachedSelectedFolderId = sp.getInt(KEY_SELECTED_FOLDER_ID, FOLDER_ALL);
+        cachedAutoTranslate = safeGetBoolean(sp, KEY_AUTO_TRANSLATE, false);
+        cachedTranslateBannerDismissed = safeGetBoolean(sp, KEY_TRANSLATE_BANNER_DISMISSED, false);
+        cachedShowChannelStrip = safeGetBoolean(sp, KEY_SHOW_CHANNEL_STRIP, false);
+        cachedAddedFilterCustom = safeGetBoolean(sp, KEY_ADDED_FILTER_CUSTOM, false);
+        cachedHideMutedChannels = safeGetBoolean(sp, KEY_HIDE_MUTED_CHANNELS, false);
+        cachedShowArchivedChannels = safeGetBoolean(sp, KEY_SHOW_ARCHIVED_CHANNELS, false);
+        cachedSelectedFolderId = safeGetInt(sp, KEY_SELECTED_FOLDER_ID, FOLDER_ALL);
         cachedAddedChannels = Collections.unmodifiableSet(readLongSet(sp, KEY_ADDED_CHANNELS));
         cachedHiddenChannels = Collections.unmodifiableSet(readLongSet(sp, KEY_HIDDEN_CHANNELS));
-        Set<String> storedBookmarks = sp.getStringSet(KEY_BOOKMARKS, null);
+        Set<String> storedBookmarks = safeGetStringSet(sp, KEY_BOOKMARKS, null);
         cachedBookmarkedKeys = storedBookmarks != null
                 ? Collections.unmodifiableSet(new HashSet<>(storedBookmarks))
                 : Collections.emptySet();
@@ -469,7 +509,7 @@ public final class ColgramNewsConfig {
         if (sp == null) {
             return out;
         }
-        String raw = sp.getString(key, "");
+        String raw = safeGetString(sp, key, "");
         if (raw == null || raw.isEmpty()) {
             return out;
         }

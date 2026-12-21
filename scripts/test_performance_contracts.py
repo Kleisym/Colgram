@@ -565,7 +565,7 @@ class StartupSqliteAndPriorityOptimizationContractsTest(unittest.TestCase):
             "PRAGMA synchronous=NORMAL",
             "PRAGMA temp_store=MEMORY",
             "PRAGMA cache_size=-4096",
-            "PRAGMA mmap_size=16777216",
+            "PRAGMA mmap_size=0",
             "PRAGMA busy_timeout=500",
         ):
             self.assertIn(pragma, on_cfg)

@@ -756,8 +756,11 @@ public final class ColgramPersistentBackup {
         Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
         synchronized (BACKUP_LOCK) {
             boolean needsPass = isPassphraseProtected(encryptedBlob);
-            if ((optionalPassphrase == null || optionalPassphrase.length == 0) && !allowPrivateKey) {
-                return new RestoreResult(false, 0, 0, "Для расшифровки резервной копии требуется мастер-пароль");
+            if (optionalPassphrase == null || optionalPassphrase.length == 0) {
+                return new RestoreResult(false, 0, 0,
+                        allowPrivateKey
+                                ? "Недоступен ключ расшифровки резервной копии"
+                                : "Для расшифровки резервной копии требуется мастер-пароль");
             }
             char[] keyMat = Arrays.copyOf(optionalPassphrase, optionalPassphrase.length);
             byte[] plain = null;
@@ -818,7 +821,9 @@ public final class ColgramPersistentBackup {
                         String name = rel.substring("databases/".length());
                         if (name.contains("/") || name.contains("\\") || "..".equals(name)) continue;
                         if ("colgram_vault.db".equals(name)) {
-                            closeAndResetColgramDatabase();
+                            replaceVaultDbFileAtomically(dbDir, data);
+                            restoredFiles++;
+                            continue;
                         }
                         target = new File(dbDir, name);
                         // Remove stale WAL/SHM journals before replacing SQLite database file.
@@ -832,7 +837,6 @@ public final class ColgramPersistentBackup {
                 }
 
                 if (hasCompressedVaultDb) {
-                    closeAndResetColgramDatabase();
                     if (restoreVaultDbEntries(entries, dbDir)) {
                         restoredFiles++;
                     }
@@ -1243,10 +1247,6 @@ public final class ColgramPersistentBackup {
         }
         if (!dbDir.exists()) dbDir.mkdirs();
         File target = new File(dbDir, "colgram_vault.db");
-        //noinspection ResultOfMethodCallIgnored
-        new File(dbDir, "colgram_vault.db-wal").delete();
-        //noinspection ResultOfMethodCallIgnored
-        new File(dbDir, "colgram_vault.db-shm").delete();
         File tmp = new File(dbDir, "colgram_vault.db.cgtmp");
         try (GZIPInputStream gis = new GZIPInputStream(new ByteArrayInputStream(gzData));
              FileOutputStream fos = new FileOutputStream(tmp)) {
@@ -1269,17 +1269,46 @@ public final class ColgramPersistentBackup {
             tmp.delete();
             throw err;
         }
-        if (target.exists() && !target.delete()) {
-            // fallback handled by atomicReplaceFile
+        installStagedVaultDbUnderLock(dbDir, tmp, target);
+        return true;
+    }
+
+    private static void replaceVaultDbFileAtomically(File dbDir, byte[] data) throws Exception {
+        if (!dbDir.exists()) dbDir.mkdirs();
+        File target = new File(dbDir, "colgram_vault.db");
+        File tmp = new File(dbDir, "colgram_vault.db.cgtmp");
+        try (FileOutputStream fos = new FileOutputStream(tmp)) {
+            fos.write(data);
+            fos.flush();
+            try {
+                fos.getFD().sync();
+            } catch (Throwable ignored) {}
+        } catch (Throwable err) {
+            //noinspection ResultOfMethodCallIgnored
+            tmp.delete();
+            throw err;
         }
-        if (!tmp.renameTo(target)) {
-            if (!ColgramStorageOptimizer.atomicReplaceFile(tmp, target)) {
-                //noinspection ResultOfMethodCallIgnored
-                tmp.delete();
-                throw new java.io.IOException("Failed to install restored colgram_vault.db");
+        installStagedVaultDbUnderLock(dbDir, tmp, target);
+    }
+
+    private static void installStagedVaultDbUnderLock(File dbDir, File tmp, File target) throws java.io.IOException {
+        synchronized (ColgramDatabase.LIFECYCLE_LOCK) {
+            closeAndResetColgramDatabase();
+            //noinspection ResultOfMethodCallIgnored
+            new File(dbDir, "colgram_vault.db-wal").delete();
+            //noinspection ResultOfMethodCallIgnored
+            new File(dbDir, "colgram_vault.db-shm").delete();
+            if (target.exists() && !target.delete()) {
+                // fallback handled by atomicReplaceFile
+            }
+            if (!tmp.renameTo(target)) {
+                if (!ColgramStorageOptimizer.atomicReplaceFile(tmp, target)) {
+                    //noinspection ResultOfMethodCallIgnored
+                    tmp.delete();
+                    throw new java.io.IOException("Failed to install restored colgram_vault.db");
+                }
             }
         }
-        return true;
     }
 
     /** Exposes snapshot pref file list for pure-JVM contract tests. */
@@ -1417,17 +1446,7 @@ public final class ColgramPersistentBackup {
 
     private static void closeAndResetColgramDatabase() {
         try {
-            synchronized (ColgramDatabase.class) {
-                java.lang.reflect.Field f = ColgramDatabase.class.getDeclaredField("instance");
-                f.setAccessible(true);
-                Object cur = f.get(null);
-                if (cur instanceof ColgramDatabase) {
-                    try {
-                        ((ColgramDatabase) cur).close();
-                    } catch (Throwable ignored) {}
-                    f.set(null, null);
-                }
-            }
+            ColgramDatabase.closeAndResetInstanceForReplace();
         } catch (Throwable t) {
             Log.w(TAG, "closeAndResetColgramDatabase failed: " + t.getMessage());
         }

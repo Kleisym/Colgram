@@ -126,7 +126,7 @@ public final class ColgramSubscriptionStore {
 
     /** Provider names are labels, not independently verified countries or health verdicts. */
     public static List<ColgramSubscription.Node> nodes(Context context) {
-        String link = prefs(context).getString(KEY_LINK, null);
+        String link = ColgramConfig.safeGetString(prefs(context), KEY_LINK, null);
         return link == null ? new ArrayList<>() : usable(context, link);
     }
 
@@ -284,7 +284,7 @@ public final class ColgramSubscriptionStore {
     }
 
     public static boolean hasSubscription(Context context) {
-        String link = prefs(context).getString(KEY_LINK, null);
+        String link = ColgramConfig.safeGetString(prefs(context), KEY_LINK, null);
         return link != null && !link.isEmpty();
     }
 
@@ -296,14 +296,14 @@ public final class ColgramSubscriptionStore {
     /** The current selection, or null when nothing is stored. */
     public static State current(Context context) {
         SharedPreferences preferences = prefs(context);
-        String link = preferences.getString(KEY_LINK, null);
+        String link = ColgramConfig.safeGetString(preferences, KEY_LINK, null);
         if (link == null || link.isEmpty()) return null;
-        int total = preferences.getInt(KEY_NODE_TOTAL, 0);
-        int index = preferences.getInt(KEY_NODE_INDEX, 0);
+        int total = ColgramConfig.safeGetInt(preferences, KEY_NODE_TOTAL, 0);
+        int index = ColgramConfig.safeGetInt(preferences, KEY_NODE_INDEX, 0);
         if (total > 0) {
             return new State(total, Math.max(0, Math.min(total - 1, index)),
-                    preferences.getString(KEY_NODE_NAME, "Узел"),
-                    preferences.getString(KEY_NODE_PROTOCOL, ""));
+                    ColgramConfig.safeGetString(preferences, KEY_NODE_NAME, "Узел"),
+                    ColgramConfig.safeGetString(preferences, KEY_NODE_PROTOCOL, ""));
         }
         // Migrate the old prefs once; polling the UI must not reparse a large subscription.
         List<ColgramSubscription.Node> nodes;
@@ -314,7 +314,7 @@ public final class ColgramSubscriptionStore {
         }
         if (nodes.isEmpty()) return null;
         State state = stateOf(nodes, index);
-        if (link.equals(preferences.getString(KEY_LINK, null)) && index == preferences.getInt(KEY_NODE_INDEX, 0)) {
+        if (link.equals(ColgramConfig.safeGetString(preferences, KEY_LINK, null)) && index == ColgramConfig.safeGetInt(preferences, KEY_NODE_INDEX, 0)) {
             recordState(preferences.edit(), state).apply();
         }
         return state;
@@ -327,7 +327,7 @@ public final class ColgramSubscriptionStore {
      * in a latency group behind an explicit selection.
      */
     public static State select(Context context, int index) {
-        String link = prefs(context).getString(KEY_LINK, null);
+        String link = ColgramConfig.safeGetString(prefs(context), KEY_LINK, null);
         if (link == null || link.isEmpty()) {
             throw new IllegalStateException("подписка не сохранена");
         }

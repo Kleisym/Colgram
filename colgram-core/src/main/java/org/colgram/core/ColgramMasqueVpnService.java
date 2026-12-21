@@ -784,6 +784,10 @@ public final class ColgramMasqueVpnService extends VpnService {
                 if (!terminalReported) {
                     report(ColgramWarpState.STOPPED, null);
                 }
+                if (!foregroundPromoted) {
+                    foregroundSafe("WARP: остановка");
+                }
+                stopForegroundSafe();
                 stopSelf(startId);
             }
             return START_NOT_STICKY;
@@ -1476,11 +1480,17 @@ public final class ColgramMasqueVpnService extends VpnService {
                             done.countDown();
                         }
                     }
+                } catch (Throwable err) {
+                    lastErrRef.compareAndSet(null, err);
+                    Log.w(TAG, "v2 race leg failed: " + err.getClass().getSimpleName());
                 } finally {
                     done.countDown();
                 }
             }, "colgram-masque-v2-race-" + idx);
             racer.setDaemon(true);
+            racer.setUncaughtExceptionHandler((t, e) ->
+                    Log.w(TAG, "uncaught in " + (t != null ? t.getName() : "colgram-masque-v2-race")
+                            + ": " + (e != null ? e.getClass().getSimpleName() : "unknown"), e));
             racers[idx] = racer;
         }
         for (int idx = 0; idx < racers.length; idx++) {
@@ -1702,14 +1712,20 @@ public final class ColgramMasqueVpnService extends VpnService {
                 if (close > 1) {
                     customHost = raw.substring(1, close).trim();
                     if (close + 2 < raw.length() && raw.charAt(close + 1) == ':') {
-                        try { customPort = Integer.parseInt(raw.substring(close + 2).trim()); } catch (NumberFormatException ignored) {}
+                        try {
+                            int p = Integer.parseInt(raw.substring(close + 2).trim());
+                            customPort = (p >= 1 && p <= 65_535) ? p : 443;
+                        } catch (NumberFormatException ignored) {}
                     }
                 }
             } else {
                 int colon = raw.lastIndexOf(':');
                 if (colon > 0 && raw.indexOf(':') == colon) {
                     customHost = raw.substring(0, colon).trim();
-                    try { customPort = Integer.parseInt(raw.substring(colon + 1).trim()); } catch (NumberFormatException ignored) {}
+                    try {
+                        int p = Integer.parseInt(raw.substring(colon + 1).trim());
+                        customPort = (p >= 1 && p <= 65_535) ? p : 443;
+                    } catch (NumberFormatException ignored) {}
                 } else {
                     customHost = raw;
                 }
@@ -2343,6 +2359,9 @@ public final class ColgramMasqueVpnService extends VpnService {
             if (userStopped || cleanupScheduled.get()) return;
             android.net.Network best = findBestPhysicalNetwork(cm);
             if (best == null) {
+                try {
+                    org.colgram.core.net.MasqueTlsDialer.setActivePhysicalNetwork(null, 0L);
+                } catch (Throwable ignored) {}
                 if (running) {
                     lastPhysicalHandle = -1L;
                     report(ColgramWarpState.RECONNECTING, "Нет подключения к сети · ожидание…", "offline");
@@ -2356,6 +2375,9 @@ public final class ColgramMasqueVpnService extends VpnService {
             long prevHandle = lastPhysicalHandle;
             if (nextHandle == prevHandle) return;
             lastPhysicalHandle = nextHandle;
+            try {
+                org.colgram.core.net.MasqueTlsDialer.setActivePhysicalNetwork(best, nextHandle);
+            } catch (Throwable ignored) {}
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.LOLLIPOP_MR1) {
                 try {
                     setUnderlyingNetworks(new android.net.Network[]{best});

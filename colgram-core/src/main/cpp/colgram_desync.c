@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 
 #include <jni.h>
+#include <android/api-level.h>
 #include <android/log.h>
 #include <arpa/inet.h>
 #include <dlfcn.h>
@@ -565,13 +566,31 @@ static int send_oob_chunk(DesyncConn *conn, const uint8_t *buf, size_t len, uint
     }
 }
 
+static int write_all_fd(int fd, const uint8_t *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, buf + off, len - off);
+        if (n > 0) {
+            off += (size_t)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        return -1;
+    }
+    return 0;
+}
+
 static int open_fake_backing_fd(const char *tmp_dir) {
     int ffd = -1;
 #ifdef __NR_memfd_create
-    ffd = (int)syscall(__NR_memfd_create, "cg_desync", 0u);
-    if (ffd >= 0) {
-        fcntl(ffd, F_SETFD, FD_CLOEXEC);
-        return ffd;
+    /* Android Zygote seccomp-bpf blocks memfd_create (SIGSYS) on API 26-28 and some OEM API 29
+     * kernels; Bionic formally exposes memfd_create starting at API 30 (__ANDROID_API_R__). */
+    if (android_get_device_api_level() >= 30) {
+        ffd = (int)syscall(__NR_memfd_create, "cg_desync", 0u);
+        if (ffd >= 0) {
+            fcntl(ffd, F_SETFD, FD_CLOEXEC);
+            return ffd;
+        }
     }
 #endif
     if (tmp_dir != NULL && tmp_dir[0] != '\0') {
@@ -615,7 +634,9 @@ static int send_fake_with_ttl(DesyncConn *conn,
     int ffd = open_fake_backing_fd(tmp_dir);
     if (ffd < 0) return -10;
 
-    if (ftruncate(ffd, (off_t)fake_len) != 0) {
+    /* Populate backing fd via write() before mmap() so an unlinked tmpfile on a full filesystem
+     * fails cleanly with ENOSPC instead of creating a sparse hole that raises SIGBUS on page fault. */
+    if (write_all_fd(ffd, fake_buf, fake_len) != 0) {
         close(ffd);
         return -10;
     }
@@ -624,8 +645,6 @@ static int send_fake_with_ttl(DesyncConn *conn,
         close(ffd);
         return -10;
     }
-
-    memcpy(map, fake_buf, fake_len);
 
     if (set_ttl(conn->fd, conn->family, fake_ttl) != 0) {
         munmap(map, fake_len);
@@ -760,16 +779,20 @@ Java_org_colgram_core_ColgramNativeDesync_nativeSelfTest(JNIEnv *env, jclass cla
     }
 
 #ifdef __NR_memfd_create
-    int mfd = (int)syscall(__NR_memfd_create, "cg_test", 0u);
-    if (mfd >= 0) {
-        if (ftruncate(mfd, 64) == 0) {
-            void *m = mmap(NULL, 64, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
-            if (m != MAP_FAILED) {
-                flags |= 4;
-                munmap(m, 64);
+    if (android_get_device_api_level() >= 30) {
+        int mfd = (int)syscall(__NR_memfd_create, "cg_test", 0u);
+        if (mfd >= 0) {
+            uint8_t zeros[64];
+            memset(zeros, 0, sizeof(zeros));
+            if (write_all_fd(mfd, zeros, sizeof(zeros)) == 0) {
+                void *m = mmap(NULL, sizeof(zeros), PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
+                if (m != MAP_FAILED) {
+                    flags |= 4;
+                    munmap(m, sizeof(zeros));
+                }
             }
+            close(mfd);
         }
-        close(mfd);
     }
 #endif
 
@@ -782,11 +805,13 @@ Java_org_colgram_core_ColgramNativeDesync_nativeSelfTest(JNIEnv *env, jclass cla
                 int tfd = open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
                 if (tfd >= 0) {
                     unlink(path);
-                    if (ftruncate(tfd, 64) == 0) {
-                        void *m = mmap(NULL, 64, PROT_READ | PROT_WRITE, MAP_SHARED, tfd, 0);
+                    uint8_t zeros[64];
+                    memset(zeros, 0, sizeof(zeros));
+                    if (write_all_fd(tfd, zeros, sizeof(zeros)) == 0) {
+                        void *m = mmap(NULL, sizeof(zeros), PROT_READ | PROT_WRITE, MAP_SHARED, tfd, 0);
                         if (m != MAP_FAILED) {
                             flags |= 8;
-                            munmap(m, 64);
+                            munmap(m, sizeof(zeros));
                         }
                     }
                     close(tfd);

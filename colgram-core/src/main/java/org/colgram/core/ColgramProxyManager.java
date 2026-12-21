@@ -837,7 +837,8 @@ public class ColgramProxyManager {
         if (ctx == null) return null;
         try {
             SharedPreferences startupPrefs = ctx.getSharedPreferences("mainconfig", Context.MODE_PRIVATE);
-            if (startupPrefs.getBoolean("proxy_enabled", false) && !startupPrefs.getBoolean("proxy_auto_applied", false)) {
+            if (safePrefBoolean(startupPrefs, "proxy_enabled", false)
+                    && !safePrefBoolean(startupPrefs, "proxy_auto_applied", false)) {
                 return findSavedProxy(startupPrefs);
             }
         } catch (Throwable ignored) {}
@@ -10705,10 +10706,52 @@ public static void reportProxyFailure() {
     }
 
     public static boolean isProxyEnabled(Context context) {
-        Context ctx = context != null ? context.getApplicationContext() : appContext;
+        Context ctx = context != null
+                ? (context.getApplicationContext() != null ? context.getApplicationContext() : context)
+                : appContext;
         if (ctx == null) return false;
-        SharedPreferences preferences = ctx.getSharedPreferences("mainconfig", Context.MODE_PRIVATE);
-        return preferences.getBoolean("proxy_enabled", false);
+        try {
+            SharedPreferences preferences = ctx.getSharedPreferences("mainconfig", Context.MODE_PRIVATE);
+            return safePrefBoolean(preferences, "proxy_enabled", false);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static boolean safePrefBoolean(SharedPreferences prefs, String key, boolean defVal) {
+        if (prefs == null) return defVal;
+        try {
+            return prefs.getBoolean(key, defVal);
+        } catch (ClassCastException cce) {
+            try { prefs.edit().remove(key).apply(); } catch (Throwable ignored) {}
+            return defVal;
+        } catch (Throwable t) {
+            return defVal;
+        }
+    }
+
+    private static int safePrefInt(SharedPreferences prefs, String key, int defVal) {
+        if (prefs == null) return defVal;
+        try {
+            return prefs.getInt(key, defVal);
+        } catch (ClassCastException cce) {
+            try { prefs.edit().remove(key).apply(); } catch (Throwable ignored) {}
+            return defVal;
+        } catch (Throwable t) {
+            return defVal;
+        }
+    }
+
+    private static String safePrefString(SharedPreferences prefs, String key, String defVal) {
+        if (prefs == null) return defVal;
+        try {
+            return prefs.getString(key, defVal);
+        } catch (ClassCastException cce) {
+            try { prefs.edit().remove(key).apply(); } catch (Throwable ignored) {}
+            return defVal;
+        } catch (Throwable t) {
+            return defVal;
+        }
     }
 
     /** True when Colgram has a runtime route applied, including an internal loopback route. */
@@ -10740,8 +10783,13 @@ public static void reportProxyFailure() {
 
     private static boolean isUserProxyDisabled() {
         Context ctx = appContext;
-        return ctx != null && ctx.getSharedPreferences("mainconfig", Context.MODE_PRIVATE)
-                .getBoolean(KEY_PROXY_MANUALLY_DISABLED, false);
+        if (ctx == null) return false;
+        try {
+            return safePrefBoolean(ctx.getSharedPreferences("mainconfig", Context.MODE_PRIVATE),
+                    KEY_PROXY_MANUALLY_DISABLED, false);
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     private static void setUserProxyDisabled(boolean disabled) {
@@ -10770,7 +10818,7 @@ public static void reportProxyFailure() {
             return;
         }
         SharedPreferences prefs = ctx.getSharedPreferences("mainconfig", Context.MODE_PRIVATE);
-        ProxyItem saved = prefs.getBoolean("proxy_auto_applied", false) ? null : findSavedProxy(prefs);
+        ProxyItem saved = safePrefBoolean(prefs, "proxy_auto_applied", false) ? null : findSavedProxy(prefs);
         if (saved != null && isInternalLoopbackEndpoint(saved)) saved = null;
         selectUserProxyForEpoch(ctx, saved, routeEpoch, true);
     }
@@ -11359,11 +11407,15 @@ public static void reportProxyFailure() {
         if (readProxyIdentities(KEY_MANUAL_PROXIES).contains(proxyIdentity(proxy))) return true;
         Context ctx = appContext;
         if (ctx == null || everHarvested(proxy.address, proxy.port)) return false;
-        SharedPreferences prefs = ctx.getSharedPreferences("mainconfig", Context.MODE_PRIVATE);
-        return !prefs.getBoolean("proxy_auto_applied", false)
-                && proxy.address.equals(prefs.getString("proxy_ip", ""))
-                && proxy.port == prefs.getInt("proxy_port", 0)
-                && proxy.type == prefs.getInt("proxy_type", -1);
+        try {
+            SharedPreferences prefs = ctx.getSharedPreferences("mainconfig", Context.MODE_PRIVATE);
+            return !safePrefBoolean(prefs, "proxy_auto_applied", false)
+                    && proxy.address.equals(safePrefString(prefs, "proxy_ip", ""))
+                    && proxy.port == safePrefInt(prefs, "proxy_port", 0)
+                    && proxy.type == safePrefInt(prefs, "proxy_type", -1);
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     private static ProxyItem itemFromProxyInfo(Object info) {

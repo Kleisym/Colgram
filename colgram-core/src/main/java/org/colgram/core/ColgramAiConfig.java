@@ -58,7 +58,7 @@ public final class ColgramAiConfig {
     }
 
     public static boolean isOrbEnabled(Context ctx) {
-        return ctx == null || prefs(ctx).getBoolean(KEY_ORB_ENABLED, true);
+        return ctx == null || ColgramConfig.safeGetBoolean(prefs(ctx), KEY_ORB_ENABLED, true);
     }
 
     public static void setOrbEnabled(Context ctx, boolean enabled) {
@@ -66,7 +66,7 @@ public final class ColgramAiConfig {
     }
 
     public static float getOrbExtraOffsetDp(Context ctx) {
-        return ctx == null ? 0f : prefs(ctx).getFloat(KEY_ORB_OFFSET_Y_DP, 0f);
+        return ctx == null ? 0f : ColgramConfig.safeGetFloat(prefs(ctx), KEY_ORB_OFFSET_Y_DP, 0f);
     }
 
     public static void setOrbExtraOffsetDp(Context ctx, float dpOffset) {
@@ -75,7 +75,7 @@ public final class ColgramAiConfig {
 
     public static String getActiveModelId(Context ctx) {
         if (ctx == null) return DEFAULT_MODEL_ID;
-        String saved = prefs(ctx).getString(KEY_MODEL_ID, DEFAULT_MODEL_ID);
+        String saved = ColgramConfig.safeGetString(prefs(ctx), KEY_MODEL_ID, DEFAULT_MODEL_ID);
         if (!ColgramBuildFlags.KOLITI_ENABLED) {
             return saved != null && !saved.isEmpty() ? saved : DEFAULT_MODEL_ID;
         }
@@ -100,7 +100,7 @@ public final class ColgramAiConfig {
     }
 
     public static String getCustomModelPath(Context ctx) {
-        return ctx == null ? "" : prefs(ctx).getString(KEY_CUSTOM_MODEL_PATH, "");
+        return ctx == null ? "" : ColgramConfig.safeGetString(prefs(ctx), KEY_CUSTOM_MODEL_PATH, "");
     }
 
     public static void setCustomModelPath(Context ctx, String path) {
@@ -110,7 +110,7 @@ public final class ColgramAiConfig {
     }
 
     public static String getCustomMmprojPath(Context ctx) {
-        return ctx == null ? "" : prefs(ctx).getString(KEY_CUSTOM_MMPROJ_PATH, "");
+        return ctx == null ? "" : ColgramConfig.safeGetString(prefs(ctx), KEY_CUSTOM_MMPROJ_PATH, "");
     }
 
     public static void setCustomMmprojPath(Context ctx, String path) {
@@ -120,7 +120,7 @@ public final class ColgramAiConfig {
     }
 
     public static boolean isWebSearchEnabled(Context ctx) {
-        return ctx == null || prefs(ctx).getBoolean(KEY_WEB_SEARCH, true);
+        return ctx == null || ColgramConfig.safeGetBoolean(prefs(ctx), KEY_WEB_SEARCH, true);
     }
 
     public static void setWebSearchEnabled(Context ctx, boolean enabled) {
@@ -128,7 +128,7 @@ public final class ColgramAiConfig {
     }
 
     public static boolean isCrossChatRagEnabled(Context ctx) {
-        return ctx == null || prefs(ctx).getBoolean(KEY_CROSS_CHAT_RAG, true);
+        return ctx == null || ColgramConfig.safeGetBoolean(prefs(ctx), KEY_CROSS_CHAT_RAG, true);
     }
 
     public static void setCrossChatRagEnabled(Context ctx, boolean enabled) {
@@ -136,7 +136,7 @@ public final class ColgramAiConfig {
     }
 
     public static boolean isThinkingEnabled(Context ctx) {
-        return ctx != null && prefs(ctx).getBoolean(KEY_ENABLE_THINKING, false);
+        return ctx != null && ColgramConfig.safeGetBoolean(prefs(ctx), KEY_ENABLE_THINKING, false);
     }
 
     public static void setThinkingEnabled(Context ctx, boolean enabled) {
@@ -146,15 +146,15 @@ public final class ColgramAiConfig {
     public static int getKvQuantBits(Context ctx) {
         if (ctx == null) return 8;
         SharedPreferences p = prefs(ctx);
-        if (!p.getBoolean(KEY_KV_MIGRATED_Q8, false)) {
-            int cur = p.getInt(KEY_KV_QUANT_BITS, 8);
+        if (!ColgramConfig.safeGetBoolean(p, KEY_KV_MIGRATED_Q8, false)) {
+            int cur = ColgramConfig.safeGetInt(p, KEY_KV_QUANT_BITS, 8);
             if (cur == 4) {
                 p.edit().putInt(KEY_KV_QUANT_BITS, 8).putBoolean(KEY_KV_MIGRATED_Q8, true).apply();
                 return 8;
             }
             p.edit().putBoolean(KEY_KV_MIGRATED_Q8, true).apply();
         }
-        int v = p.getInt(KEY_KV_QUANT_BITS, 8);
+        int v = ColgramConfig.safeGetInt(p, KEY_KV_QUANT_BITS, 8);
         return (v == 4 || v == 8 || v == 16) ? v : 8;
     }
 
@@ -164,7 +164,7 @@ public final class ColgramAiConfig {
 
     /** 0 = auto scaled to device free RAM (4096..32768). */
     public static int getContextSizeOverride(Context ctx) {
-        return ctx == null ? 0 : prefs(ctx).getInt(KEY_CTX_OVERRIDE, 0);
+        return ctx == null ? 0 : ColgramConfig.safeGetInt(prefs(ctx), KEY_CTX_OVERRIDE, 0);
     }
 
     public static void setContextSizeOverride(Context ctx, int nCtx) {
@@ -173,7 +173,7 @@ public final class ColgramAiConfig {
 
     /** 0 = auto thermal-safe core allocation. */
     public static int getThreadsOverride(Context ctx) {
-        return ctx == null ? 0 : prefs(ctx).getInt(KEY_THREADS_OVERRIDE, 0);
+        return ctx == null ? 0 : ColgramConfig.safeGetInt(prefs(ctx), KEY_THREADS_OVERRIDE, 0);
     }
 
     public static void setThreadsOverride(Context ctx, int nThreads) {
@@ -181,7 +181,7 @@ public final class ColgramAiConfig {
     }
 
     public static boolean isFlashAttentionEnabled(Context ctx) {
-        return ctx == null || prefs(ctx).getBoolean(KEY_FLASH_ATTN, true);
+        return ctx == null || ColgramConfig.safeGetBoolean(prefs(ctx), KEY_FLASH_ATTN, true);
     }
 
     public static void setFlashAttentionEnabled(Context ctx, boolean enabled) {
@@ -191,15 +191,15 @@ public final class ColgramAiConfig {
     public static int getIdleUnloadSeconds(Context ctx) {
         if (ctx == null) return 600;
         SharedPreferences p = prefs(ctx);
-        if (!p.getBoolean(KEY_IDLE_UNLOAD_MIGRATED_V4, false)) {
-            int cur = p.getInt(KEY_IDLE_UNLOAD_SEC, 600);
+        if (!ColgramConfig.safeGetBoolean(p, KEY_IDLE_UNLOAD_MIGRATED_V4, false)) {
+            int cur = ColgramConfig.safeGetInt(p, KEY_IDLE_UNLOAD_SEC, 600);
             if (cur == 60 || cur == 900 || cur <= 0) {
                 p.edit().putInt(KEY_IDLE_UNLOAD_SEC, 600).putBoolean(KEY_IDLE_UNLOAD_MIGRATED_V4, true).apply();
                 return 600;
             }
             p.edit().putBoolean(KEY_IDLE_UNLOAD_MIGRATED_V4, true).apply();
         }
-        return p.getInt(KEY_IDLE_UNLOAD_SEC, 600);
+        return ColgramConfig.safeGetInt(p, KEY_IDLE_UNLOAD_SEC, 600);
     }
 
     public static void setIdleUnloadSeconds(Context ctx, int seconds) {
@@ -208,7 +208,7 @@ public final class ColgramAiConfig {
     }
 
     public static float getTemperature(Context ctx) {
-        int pct = ctx == null ? 65 : prefs(ctx).getInt(KEY_TEMPERATURE_PCT, 65);
+        int pct = ctx == null ? 65 : ColgramConfig.safeGetInt(prefs(ctx), KEY_TEMPERATURE_PCT, 65);
         return Math.max(0.10f, Math.min(0.95f, pct / 100.0f));
     }
 
@@ -217,7 +217,7 @@ public final class ColgramAiConfig {
     }
 
     public static boolean isVoiceOverEnabled(Context ctx) {
-        return ctx != null && prefs(ctx).getBoolean(KEY_VOICE_OVER_ENABLED, false);
+        return ctx != null && ColgramConfig.safeGetBoolean(prefs(ctx), KEY_VOICE_OVER_ENABLED, false);
     }
 
     public static void setVoiceOverEnabled(Context ctx, boolean enabled) {
@@ -225,7 +225,7 @@ public final class ColgramAiConfig {
     }
 
     public static String getVoiceCloneEndpoint(Context ctx) {
-        return ctx == null ? "" : prefs(ctx).getString(KEY_VOICE_CLONE_ENDPOINT, "");
+        return ctx == null ? "" : ColgramConfig.safeGetString(prefs(ctx), KEY_VOICE_CLONE_ENDPOINT, "");
     }
 
     public static void setVoiceCloneEndpoint(Context ctx, String url) {
@@ -235,7 +235,7 @@ public final class ColgramAiConfig {
     public static String getVoiceCloneApiKey(Context ctx) {
         if (ctx == null) return "";
         SharedPreferences p = prefs(ctx);
-        String raw = p.getString(KEY_VOICE_CLONE_API_KEY, "");
+        String raw = ColgramConfig.safeGetString(p, KEY_VOICE_CLONE_API_KEY, "");
         if (raw == null || raw.isEmpty()) return "";
         if (raw.startsWith(VOICE_KEY_ENC_PREFIX)) {
             return unsealVoiceCloneSecret(raw);
@@ -330,7 +330,7 @@ public final class ColgramAiConfig {
     }
 
     public static String getVoiceCloneVoiceId(Context ctx) {
-        return ctx == null ? "" : prefs(ctx).getString(KEY_VOICE_CLONE_VOICE_ID, "");
+        return ctx == null ? "" : ColgramConfig.safeGetString(prefs(ctx), KEY_VOICE_CLONE_VOICE_ID, "");
     }
 
     public static void setVoiceCloneVoiceId(Context ctx, String voiceId) {
@@ -338,7 +338,7 @@ public final class ColgramAiConfig {
     }
 
     public static String getVoiceReferencePath(Context ctx) {
-        return ctx == null ? "" : prefs(ctx).getString(KEY_VOICE_REFERENCE_PATH, "");
+        return ctx == null ? "" : ColgramConfig.safeGetString(prefs(ctx), KEY_VOICE_REFERENCE_PATH, "");
     }
 
     public static void setVoiceReferencePath(Context ctx, String path) {
@@ -346,7 +346,7 @@ public final class ColgramAiConfig {
     }
 
     public static float getVoiceSpeechRate(Context ctx) {
-        float v = ctx == null ? 1.0f : prefs(ctx).getFloat(KEY_VOICE_SPEECH_RATE, 1.0f);
+        float v = ctx == null ? 1.0f : ColgramConfig.safeGetFloat(prefs(ctx), KEY_VOICE_SPEECH_RATE, 1.0f);
         return Math.max(0.6f, Math.min(1.6f, v));
     }
 
@@ -355,7 +355,7 @@ public final class ColgramAiConfig {
     }
 
     public static float getVoicePitch(Context ctx) {
-        float v = ctx == null ? 1.0f : prefs(ctx).getFloat(KEY_VOICE_PITCH, 1.0f);
+        float v = ctx == null ? 1.0f : ColgramConfig.safeGetFloat(prefs(ctx), KEY_VOICE_PITCH, 1.0f);
         return Math.max(0.7f, Math.min(1.4f, v));
     }
 
@@ -369,7 +369,7 @@ public final class ColgramAiConfig {
     }
 
     public static int getEmbeddedCoreRevision(Context ctx) {
-        return ctx == null ? 0 : prefs(ctx).getInt(KEY_EMBEDDED_CORE_REV, 0);
+        return ctx == null ? 0 : ColgramConfig.safeGetInt(prefs(ctx), KEY_EMBEDDED_CORE_REV, 0);
     }
 
     public static void setEmbeddedCoreRevision(Context ctx, int rev) {

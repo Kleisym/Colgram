@@ -199,7 +199,7 @@ final class ColgramSubscriptionControls {
             try {
                 ColgramSubscriptionStore.State state = ColgramSubscriptionStore.save(context, text);
                 finishEdit(context, label("Сохранено узлов: ", "Nodes saved: ") + state.total, false);
-            } catch (RuntimeException invalid) {
+            } catch (Throwable invalid) {
                 finishEdit(null, label("Подписка не принята · проверьте адрес или формат ключа",
                         "Import failed · check the address or key format"), true);
             }
@@ -215,7 +215,7 @@ final class ColgramSubscriptionControls {
             final List<ColgramSubscription.Node> nodes;
             try {
                 nodes = ColgramSubscriptionStore.nodes(context);
-            } catch (RuntimeException invalid) {
+            } catch (Throwable invalid) {
                 AndroidUtilities.runOnUIThread(() -> say(label("Не удалось прочитать узлы", "Could not read the nodes")));
                 return;
             }
@@ -260,7 +260,7 @@ final class ColgramSubscriptionControls {
             try {
                 ColgramSubscriptionStore.select(context, index);
                 finishEdit(context, label("Узел выбран", "Node selected"), false);
-            } catch (RuntimeException invalid) {
+            } catch (Throwable invalid) {
                 finishEdit(null, label("Не удалось выбрать узел", "Could not select the node"), true);
             }
         });
@@ -296,7 +296,7 @@ final class ColgramSubscriptionControls {
                         try {
                             ColgramSubscriptionStore.clear(context);
                             finishEdit(null, label("Подписка удалена", "Subscription removed"), false);
-                        } catch (RuntimeException invalid) {
+                        } catch (Throwable invalid) {
                             finishEdit(null, label("Не удалось удалить подписку", "Could not remove the subscription"), true);
                         }
                     });
@@ -331,7 +331,7 @@ final class ColgramSubscriptionControls {
                 screen.startActivityForResult(consent, requestCode);
                 refresh.run();
             } else report(label("Разрешение Android VPN не подтверждено", "Android VPN permission not confirmed"));
-        } catch (RuntimeException denied) {
+        } catch (Throwable denied) {
             awaitingConsent = -1L;
             report(label("Android не выдал разрешение на VPN", "Android VPN permission unavailable"));
         }
@@ -399,14 +399,15 @@ final class ColgramSubscriptionControls {
                             ColgramProxyManager.disableProxy(context);
                             ColgramVpnService.start(context, profile);
                         });
-                    } catch (RuntimeException failed) {
+                    } catch (Throwable failed) {
                         report(label("Не удалось запустить VPN подписки", "Could not start the subscription VPN"));
                     } finally {
                         if (starting == token) starting = -1L;
                         refresh.run();
                     }
                 });
-            } catch (RuntimeException failed) {
+            } catch (Throwable failed) {
+                if (starting == token) starting = -1L;
                 AndroidUtilities.runOnUIThread(() -> {
                     if (starting == token) starting = -1L;
                     if (ColgramRouteEpoch.isCurrent(token))

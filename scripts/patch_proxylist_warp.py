@@ -455,7 +455,7 @@ def upgrade_call_route_picker(s):
     s = replace_section(s, "            } else if (position == callsRow) {",
                         "            } else if (position == warpRow) {", '''            } else if (position == callsRow) {
                 // COLGRAM_CALL_ROUTE_PICKER = 1
-                ColgramCallRoutes.showPicker(getParentActivity(), () -> listAdapter.notifyItemChanged(callsRow));
+                ColgramCallRoutes.showPicker(getParentActivity(), () -> { if (listAdapter != null && callsRow >= 0) listAdapter.notifyItemChanged(callsRow); });
 ''')
     s = s.replace("        networkModesRow = rowCount++;\n", "")
     s = s.replace("    private int networkModesRow = -1;\n", "")
@@ -495,11 +495,13 @@ def add_browser_route_row(s):
         "        callsRow = rowCount++;\n        callsDetailRow = rowCount++;\n        browserRow = rowCount++;\n        browserDetailRow = rowCount++;\n",
         1,
     )
-    s = s.replace(
-        "            } else if (position == callsRow) {\n                // COLGRAM_CALL_ROUTE_PICKER = 1\n                ColgramCallRoutes.showPicker(getParentActivity(), () -> listAdapter.notifyItemChanged(callsRow));\n",
-        "            } else if (position == callsRow) {\n                // COLGRAM_CALL_ROUTE_PICKER = 1\n                ColgramCallRoutes.showPicker(getParentActivity(), () -> listAdapter.notifyItemChanged(callsRow));\n            } else if (position == browserRow) {\n                // COLGRAM_BROWSER_ROUTE_PICKER = 1\n                ColgramBrowserRoutes.showPicker(getParentActivity(), () -> listAdapter.notifyItemChanged(browserRow));\n",
-        1,
-    )
+    _calls_legacy = "            } else if (position == callsRow) {\n                // COLGRAM_CALL_ROUTE_PICKER = 1\n                ColgramCallRoutes.showPicker(getParentActivity(), () -> listAdapter.notifyItemChanged(callsRow));\n"
+    _calls_guarded = "            } else if (position == callsRow) {\n                // COLGRAM_CALL_ROUTE_PICKER = 1\n                ColgramCallRoutes.showPicker(getParentActivity(), () -> { if (listAdapter != null && callsRow >= 0) listAdapter.notifyItemChanged(callsRow); });\n"
+    _browser_guarded = "            } else if (position == browserRow) {\n                // COLGRAM_BROWSER_ROUTE_PICKER = 1\n                ColgramBrowserRoutes.showPicker(getParentActivity(), () -> { if (listAdapter != null && browserRow >= 0) listAdapter.notifyItemChanged(browserRow); });\n"
+    if _calls_legacy in s:
+        s = s.replace(_calls_legacy, _calls_guarded + _browser_guarded, 1)
+    elif _calls_guarded in s:
+        s = s.replace(_calls_guarded, _calls_guarded + _browser_guarded, 1)
     s = s.replace(
         "                    if (position == callsRow) {\n                        textCell.setTextAndValue(\"Использовать для звонков\", ColgramCallRoutes.summary(), true);\n",
         "                    if (position == callsRow) {\n                        textCell.setTextAndValue(\"Использовать для звонков\", ColgramCallRoutes.summary(), true);\n                    } else if (position == browserRow) {\n                        textCell.setTextAndValue(\"Использовать для браузера\", ColgramBrowserRoutes.summary(), true);\n",
@@ -544,6 +546,13 @@ def apply(repo_path):
                                   'warpStatusForProxyScreen(),\n'
                                   '                                org.colgram.core.ColgramConfig.isWarpEnabled() || warpStartPending, true, false);')
         updated = add_browser_route_row(add_connection_settings(updated))
+        updated = updated.replace(
+            "ColgramCallRoutes.showPicker(getParentActivity(), () -> listAdapter.notifyItemChanged(callsRow));",
+            "ColgramCallRoutes.showPicker(getParentActivity(), () -> { if (listAdapter != null && callsRow >= 0) listAdapter.notifyItemChanged(callsRow); });",
+        ).replace(
+            "ColgramBrowserRoutes.showPicker(getParentActivity(), () -> listAdapter.notifyItemChanged(browserRow));",
+            "ColgramBrowserRoutes.showPicker(getParentActivity(), () -> { if (listAdapter != null && browserRow >= 0) listAdapter.notifyItemChanged(browserRow); });",
+        )
         if updated != s:
             Path(p).write_text(updated, encoding="utf-8", newline="\n")
         apply_call_proxy_defaults(repo_path)
@@ -551,6 +560,13 @@ def apply(repo_path):
         return
     if MARKER in s:
         upgraded = add_browser_route_row(add_connection_settings(upgrade_call_route_picker(upgrade_generated(s))))
+        upgraded = upgraded.replace(
+            "ColgramCallRoutes.showPicker(getParentActivity(), () -> listAdapter.notifyItemChanged(callsRow));",
+            "ColgramCallRoutes.showPicker(getParentActivity(), () -> { if (listAdapter != null && callsRow >= 0) listAdapter.notifyItemChanged(callsRow); });",
+        ).replace(
+            "ColgramBrowserRoutes.showPicker(getParentActivity(), () -> listAdapter.notifyItemChanged(browserRow));",
+            "ColgramBrowserRoutes.showPicker(getParentActivity(), () -> { if (listAdapter != null && browserRow >= 0) listAdapter.notifyItemChanged(browserRow); });",
+        )
         if upgraded != s:
             Path(p).write_text(upgraded, encoding="utf-8", newline="\n")
             print(" [+] Updated ProxyListActivity WARP state handling")

@@ -169,16 +169,15 @@ class Cg45TgnetNewsContractsTest(unittest.TestCase):
             cm = _read_norm(work / "TMessagesProj/src/main/java/org/telegram/tgnet/ConnectionsManager.java")
             self.assertIn("// colgram-cg45-safe-instant-callback-helper", cm)
             self.assertIn("// colgram-cg45-safe-instant-dispatch", cm)
+            self.assertIn("// colgram-cg57-stagequeue-callback-safety", cm)
             safe_cb = _extract_method(cm, "private static boolean colgramIsSafeInstantCallbackRequest(TLObject object)")
-            for allowed in (
+            self.assertIn("return false;", safe_cb)
+            for forbidden_off_stagequeue in (
                 "TLRPC.TL_messages_sendMessage",
                 "TLRPC.TL_messages_editMessage",
                 "TLRPC.TL_messages_addPollAnswer",
                 "TLRPC.TL_messages_deletePollAnswer",
                 "TLRPC.TL_messages_getBotCallbackAnswer",
-            ):
-                self.assertIn(allowed, safe_cb)
-            for forbidden_off_stagequeue in (
                 "TLRPC.TL_messages_getHistory",
                 "TLRPC.TL_messages_getPeerDialogs",
                 "TLRPC.TL_messages_getReplies",

@@ -371,6 +371,9 @@ public final class MasqueH2Engine {
 
         Thread accept = new Thread(() -> runAcceptLoop(ss), "masque-h2-accept");
         accept.setDaemon(true);
+        accept.setUncaughtExceptionHandler((t, e) -> safeLog(
+                "uncaught in " + (t != null ? t.getName() : "masque-h2-accept")
+                        + ": " + (e != null ? e.getClass().getSimpleName() + ": " + e.getMessage() : "unknown")));
         this.acceptThread = accept;
         accept.start();
 
@@ -990,6 +993,9 @@ public final class MasqueH2Engine {
                     MasqueIdentityStore.clearCached(appContext);
                 } catch (Throwable ignored) {}
             }
+        } catch (Throwable err) {
+            safeLog("runDialTask error slot=" + slot + ": "
+                    + err.getClass().getSimpleName() + ": " + err.getMessage());
         } finally {
             MasqueH2Carrier toCloseOld = null;
             boolean closeOpenedUnused = false;
@@ -1358,6 +1364,9 @@ public final class MasqueH2Engine {
                         } else {
                             c.close("race-lost");
                         }
+                    } catch (Throwable err) {
+                        safeLog("raceDialLegs leg error edge=" + leg.edge + ": "
+                                + err.getClass().getSimpleName() + ": " + err.getMessage());
                     } finally {
                         synchronized (raceThreadLock) {
                             raceThreads.remove(self);
@@ -1781,20 +1790,30 @@ public final class MasqueH2Engine {
     }
 
     private void runAcceptLoop(ServerSocket ss) {
+        if (ss == null) return;
         while (running && !ss.isClosed()) {
+            Socket client = null;
             try {
-                Socket client = ss.accept();
+                client = ss.accept();
                 ThreadPoolExecutor pool = this.txWorkers;
                 if (!running || pool == null) {
                     closeQuietly(client);
                     break;
                 }
+                final Socket accepted = client;
                 try {
-                    pool.execute(() -> handleSocksClient(client));
+                    pool.execute(() -> handleSocksClient(accepted));
+                    client = null;
                 } catch (RejectedExecutionException ignored) {
-                    closeQuietly(client);
+                    closeQuietly(accepted);
+                    client = null;
                 }
             } catch (IOException ignored) {
+                closeQuietly(client);
+                if (!running || ss.isClosed()) break;
+            } catch (Throwable err) {
+                closeQuietly(client);
+                safeLog("runAcceptLoop error: " + err.getClass().getSimpleName() + ": " + err.getMessage());
                 if (!running || ss.isClosed()) break;
             }
         }
@@ -2146,8 +2165,10 @@ public final class MasqueH2Engine {
 
     private void onTimerTick(long gen) {
         if (!running || gen != timerGen.get()) return;
-        timerNextFireAtMs = 0L;
-        long now = MasqueTcpFlow.NetPacketCodec.nowMs();
+        boolean rescheduled = false;
+        try {
+            timerNextFireAtMs = 0L;
+            long now = MasqueTcpFlow.NetPacketCodec.nowMs();
         boolean fgActive = foreground && screenOn;
 
         long minFlowDelayMs = Long.MAX_VALUE;
@@ -2335,6 +2356,15 @@ public final class MasqueH2Engine {
             triggerSlot0DialIfNeeded(false);
         }
         scheduleTimerTick(nextDelayMs);
+        rescheduled = true;
+        } catch (Throwable err) {
+            safeLog("onTimerTick error: " + err.getClass().getSimpleName() + ": " + err.getMessage());
+            if (!rescheduled && running && gen == timerGen.get()) {
+                try {
+                    scheduleTimerTick(ACTIVE_QUIET_TIMER_MS);
+                } catch (Throwable ignored) {}
+            }
+        }
     }
 
     private void wakeTimerFast() {
@@ -2501,6 +2531,9 @@ public final class MasqueH2Engine {
         return r -> {
             Thread t = new Thread(r, prefix + "-" + idx.getAndIncrement());
             t.setDaemon(true);
+            t.setUncaughtExceptionHandler((thread, err) -> safeLog(
+                    "uncaught in " + (thread != null ? thread.getName() : prefix)
+                            + ": " + (err != null ? err.getClass().getSimpleName() + ": " + err.getMessage() : "unknown")));
             return t;
         };
     }

@@ -116,7 +116,7 @@ class Cg24DefenderAndMailerContractsTest(unittest.TestCase):
 
         ncs = _read(CORE / "NativeCrashSignal.java")
         self.assertIn("static boolean isInstalled()", ncs)
-        self.assertIn("installed = true;", ncs)
+        self.assertIn("installed = false;", ncs)
 
         bj = _read(CORE / "ColgramBootJobService.java")
         for token in (

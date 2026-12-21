@@ -5307,10 +5307,54 @@ def _patch_connections_manager(repo_path: str, eol_patch_fn=None) -> bool:
                 "                || object instanceof TLRPC.TL_channels_getFullChannel;\n"
                 "    }"
             ),
+            (
+                "    // colgram-cg44-instant-callback-executor\n"
+                "    // colgram-cg45-safe-instant-callback-helper\n"
+                "    private static final java.util.concurrent.ExecutorService colgramInstantCallbackExecutor =\n"
+                "            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {\n"
+                "                Thread t = new Thread(r, \"colgram-instant-rpc\");\n"
+                "                t.setDaemon(true);\n"
+                "                t.setPriority(Thread.NORM_PRIORITY + 2);\n"
+                "                return t;\n"
+                "            });\n\n"
+                "    private static boolean colgramIsInstantSendRequest(TLObject object) {\n"
+                "        // colgram-cg42-fifo-read-rpcs\n"
+                "        // colgram-cg43-instant-send-media\n"
+                "        // colgram-cg44-instant-media-chat-rpcs\n"
+                "        return object instanceof TLRPC.TL_messages_sendMessage\n"
+                "                || object instanceof TLRPC.TL_messages_sendMedia\n"
+                "                || object instanceof TLRPC.TL_messages_sendMultiMedia\n"
+                "                || object instanceof TLRPC.TL_messages_sendEncrypted\n"
+                "                || object instanceof TLRPC.TL_messages_sendEncryptedService\n"
+                "                || object instanceof TLRPC.TL_messages_sendEncryptedFile\n"
+                "                || object instanceof TLRPC.TL_messages_forwardMessages\n"
+                "                || object instanceof TLRPC.TL_messages_editMessage\n"
+                "                || object instanceof TLRPC.TL_messages_sendReaction\n"
+                "                || object instanceof TLRPC.TL_messages_sendInlineBotResult\n"
+                "                || object instanceof TLRPC.TL_messages_sendVote\n"
+                "                || object instanceof TLRPC.TL_messages_addPollAnswer\n"
+                "                || object instanceof TLRPC.TL_messages_deletePollAnswer\n"
+                "                || object instanceof TLRPC.TL_messages_toggleTodoCompleted\n"
+                "                || object instanceof TLRPC.TL_messages_getBotCallbackAnswer\n"
+                "                || object instanceof TLRPC.TL_messages_getHistory\n"
+                "                || object instanceof TLRPC.TL_messages_getPeerDialogs\n"
+                "                || object instanceof TLRPC.TL_messages_getReplies\n"
+                "                || object instanceof TLRPC.TL_users_getFullUser\n"
+                "                || object instanceof TLRPC.TL_channels_getFullChannel;\n"
+                "    }\n\n"
+                "    private static boolean colgramIsSafeInstantCallbackRequest(TLObject object) {\n"
+                "        return object instanceof TLRPC.TL_messages_sendMessage\n"
+                "                || object instanceof TLRPC.TL_messages_editMessage\n"
+                "                || object instanceof TLRPC.TL_messages_addPollAnswer\n"
+                "                || object instanceof TLRPC.TL_messages_deletePollAnswer\n"
+                "                || object instanceof TLRPC.TL_messages_getBotCallbackAnswer;\n"
+                "    }"
+            ),
         ],
         (
             "    // colgram-cg44-instant-callback-executor\n"
             "    // colgram-cg45-safe-instant-callback-helper\n"
+            "    // colgram-cg57-stagequeue-callback-safety\n"
             "    private static final java.util.concurrent.ExecutorService colgramInstantCallbackExecutor =\n"
             "            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {\n"
             "                Thread t = new Thread(r, \"colgram-instant-rpc\");\n"
@@ -5344,16 +5388,12 @@ def _patch_connections_manager(repo_path: str, eol_patch_fn=None) -> bool:
             "                || object instanceof TLRPC.TL_channels_getFullChannel;\n"
             "    }\n\n"
             "    private static boolean colgramIsSafeInstantCallbackRequest(TLObject object) {\n"
-            "        return object instanceof TLRPC.TL_messages_sendMessage\n"
-            "                || object instanceof TLRPC.TL_messages_editMessage\n"
-            "                || object instanceof TLRPC.TL_messages_addPollAnswer\n"
-            "                || object instanceof TLRPC.TL_messages_deletePollAnswer\n"
-            "                || object instanceof TLRPC.TL_messages_getBotCallbackAnswer;\n"
+            "        return false;\n"
             "    }"
         ),
-        "ConnectionsManager keep fast outbound instant wake and confine off-stageQueue response callbacks to thread-safe RPCs (CG42+CG43+CG44+CG45)",
+        "ConnectionsManager keep fast outbound instant wake and route all RPC response callbacks onto Utilities.stageQueue (CG42+CG43+CG44+CG45+CG57)",
         eol_patch_fn=eol_patch_fn,
-        marker="// colgram-cg45-safe-instant-callback-helper",
+        marker="// colgram-cg57-stagequeue-callback-safety",
     )
 
     # 1b. CG45: Marshal MessagesController/SendMessagesHelper/SecretChatHelper mutating RPC callbacks
@@ -7719,6 +7759,24 @@ def _patch_cg46_messages_controller(repo_path: str, eol_patch_fn=None) -> bool:
             (
                 "            } else if (error != null) {\n"
                 "                // colgram-cg46-channel-diff-flood-safe\n"
+                "                // colgram-cg46-channel-diff-flood-map-v2\n"
+                "                if (error.text != null && error.text.startsWith(\"FLOOD_WAIT_\")) {\n"
+                "                    int colgramFloodSec = Utilities.parseInt(error.text);\n"
+                "                    if (colgramFloodSec > 0) {\n"
+                "                        int colgramFloodUntilSec = (int) (System.currentTimeMillis() / 1000) + Math.min(300, Math.max(12, colgramFloodSec));\n"
+                "                        colgramChannelFloodUntil.put(channelId, colgramFloodUntilSec);\n"
+                "                        shortPollChannels.put(channelId, colgramFloodUntilSec);\n"
+                "                    }\n"
+                "                }\n"
+                "                AndroidUtilities.runOnUIThread(() -> {\n"
+                "                    checkChannelError(error.text, channelId);\n"
+                "                    NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.onReceivedChannelDifference, channelId);\n"
+                "                });\n"
+                "                gettingDifferenceChannels.delete(channelId);"
+            ),
+            (
+                "            } else if (error != null) {\n"
+                "                // colgram-cg46-channel-diff-flood-safe\n"
                 "                if (error.text != null && error.text.startsWith(\"FLOOD_WAIT_\")) {\n"
                 "                    int colgramFloodSec = Utilities.parseInt(error.text);\n"
                 "                    if (colgramFloodSec > 0) {\n"
@@ -7744,6 +7802,7 @@ def _patch_cg46_messages_controller(repo_path: str, eol_patch_fn=None) -> bool:
             "            } else if (error != null) {\n"
             "                // colgram-cg46-channel-diff-flood-safe\n"
             "                // colgram-cg46-channel-diff-flood-map-v2\n"
+            "                // colgram-cg57-check-channel-error-call-guard\n"
             "                if (error.text != null && error.text.startsWith(\"FLOOD_WAIT_\")) {\n"
             "                    int colgramFloodSec = Utilities.parseInt(error.text);\n"
             "                    if (colgramFloodSec > 0) {\n"
@@ -7753,14 +7812,36 @@ def _patch_cg46_messages_controller(repo_path: str, eol_patch_fn=None) -> bool:
             "                    }\n"
             "                }\n"
             "                AndroidUtilities.runOnUIThread(() -> {\n"
-            "                    checkChannelError(error.text, channelId);\n"
+            "                    if (error.text != null) {\n"
+            "                        checkChannelError(error.text, channelId);\n"
+            "                    }\n"
             "                    NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.onReceivedChannelDifference, channelId);\n"
             "                });\n"
             "                gettingDifferenceChannels.delete(channelId);"
         ),
-        "MessagesController track FLOOD_WAIT deadline in colgramChannelFloodUntil on getChannelDifference error (CG46)",
+        "MessagesController track FLOOD_WAIT deadline and null-guard error.text before checkChannelError (CG46+CG57)",
         eol_patch_fn=eol_patch_fn,
-        marker="// colgram-cg46-channel-diff-flood-map-v2",
+        marker="// colgram-cg57-check-channel-error-call-guard",
+    )
+    changed |= _patch_eol_variants(
+        path,
+        [
+            (
+                "    private void checkChannelError(String text, long channelId) {\n"
+                "        switch (text) {"
+            ),
+        ],
+        (
+            "    private void checkChannelError(String text, long channelId) {\n"
+            "        // colgram-cg57-check-channel-error-null\n"
+            "        if (text == null) {\n"
+            "            return;\n"
+            "        }\n"
+            "        switch (text) {"
+        ),
+        "MessagesController null-guard text inside checkChannelError (CG57)",
+        eol_patch_fn=eol_patch_fn,
+        marker="// colgram-cg57-check-channel-error-null",
     )
     # Atomic top+bottom update in getChannelDifference so empty msgUpdates bypasses storageQueue
     _mc_raw, _mc_eol = _read_norm(path)

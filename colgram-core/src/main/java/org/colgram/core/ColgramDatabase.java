@@ -203,7 +203,16 @@ public class ColgramDatabase extends SQLiteOpenHelper {
         }
     }
 
-    private static ColgramDatabase instance;
+    /**
+     * Coordinates singleton open/preload/compaction with backup DB replacement in
+     * {@link ColgramPersistentBackup} so close()+file-replace never races live SQLite queries.
+     * Lock ordering: {@code ColgramPersistentBackup.BACKUP_LOCK} -> {@code LIFECYCLE_LOCK}
+     * -> {@code blockedCacheLock} / {@code cacheLoadLock}. Never hold across network or UI calls.
+     */
+    public static final Object LIFECYCLE_LOCK = new Object();
+
+    private static volatile ColgramDatabase instance;
+    private volatile boolean closedForReplace = false;
 
     private final ConcurrentHashMap<String, Set<Integer>> deletedMessagesByDialog = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, ConcurrentHashMap<Integer, String>> collapsedSpamByDialog = new ConcurrentHashMap<>();
@@ -255,12 +264,35 @@ public class ColgramDatabase extends SQLiteOpenHelper {
     private volatile boolean deletedCacheLoadStarted = false;
     private volatile boolean blockedUsersLoaded = false;
 
-    public static synchronized ColgramDatabase getInstance(Context context) {
-        if (instance == null && context != null) {
-            instance = new ColgramDatabase(context.getApplicationContext());
-            instance.startPreloadDeletedCachesAsync();
+    public static ColgramDatabase getInstance(Context context) {
+        ColgramDatabase cur = instance;
+        if (cur != null && !cur.closedForReplace) {
+            return cur;
         }
-        return instance;
+        synchronized (LIFECYCLE_LOCK) {
+            if (instance == null && context != null) {
+                instance = new ColgramDatabase(context.getApplicationContext());
+                instance.startPreloadDeletedCachesAsync();
+            }
+            return instance;
+        }
+    }
+
+    /**
+     * Closes and clears the active singleton under {@link #LIFECYCLE_LOCK} prior to replacing
+     * {@code colgram_vault.db} on disk (e.g. during backup restore).
+     */
+    public static void closeAndResetInstanceForReplace() {
+        synchronized (LIFECYCLE_LOCK) {
+            ColgramDatabase cur = instance;
+            if (cur != null) {
+                cur.closedForReplace = true;
+                instance = null;
+                try {
+                    cur.close();
+                } catch (Throwable ignored) {}
+            }
+        }
     }
 
     public ColgramDatabase(Context context) {
@@ -285,7 +317,8 @@ public class ColgramDatabase extends SQLiteOpenHelper {
         execPragmaQuiet(db, "PRAGMA synchronous=NORMAL");
         execPragmaQuiet(db, "PRAGMA temp_store=MEMORY");
         execPragmaQuiet(db, "PRAGMA cache_size=-4096");
-        execPragmaQuiet(db, "PRAGMA mmap_size=16777216");
+        // Disable SQLite mmap (CG57) to prevent native SIGBUS on truncated/corrupt DB or concurrent restore.
+        execPragmaQuiet(db, "PRAGMA mmap_size=0");
         execPragmaQuiet(db, "PRAGMA busy_timeout=500");
     }
 
@@ -294,15 +327,18 @@ public class ColgramDatabase extends SQLiteOpenHelper {
      * Strictly touches only ColgramDatabase, never Telegram databases.
      */
     public void compactOwnDatabase() {
-        try {
-            SQLiteDatabase db = getWritableDatabase();
-            try (Cursor c1 = db.rawQuery("PRAGMA incremental_vacuum(200)", null)) {
-                if (c1 != null) c1.moveToFirst();
-            }
-            try (Cursor c2 = db.rawQuery("PRAGMA wal_checkpoint(TRUNCATE)", null)) {
-                if (c2 != null) c2.moveToFirst();
-            }
-        } catch (Throwable ignored) {}
+        synchronized (LIFECYCLE_LOCK) {
+            if (closedForReplace) return;
+            try {
+                SQLiteDatabase db = getWritableDatabase();
+                try (Cursor c1 = db.rawQuery("PRAGMA incremental_vacuum(200)", null)) {
+                    if (c1 != null) c1.moveToFirst();
+                }
+                try (Cursor c2 = db.rawQuery("PRAGMA wal_checkpoint(TRUNCATE)", null)) {
+                    if (c2 != null) c2.moveToFirst();
+                }
+            } catch (Throwable ignored) {}
+        }
     }
 
     private static int normAccount(int account) {
@@ -332,9 +368,9 @@ public class ColgramDatabase extends SQLiteOpenHelper {
     }
 
     private void startPreloadDeletedCachesAsync() {
-        if ((deletedCachesLoaded && blockedUsersLoaded) || deletedCacheLoadStarted) return;
+        if (closedForReplace || (deletedCachesLoaded && blockedUsersLoaded) || deletedCacheLoadStarted) return;
         synchronized (cacheLoadLock) {
-            if ((deletedCachesLoaded && blockedUsersLoaded) || deletedCacheLoadStarted) return;
+            if (closedForReplace || (deletedCachesLoaded && blockedUsersLoaded) || deletedCacheLoadStarted) return;
             deletedCacheLoadStarted = true;
         }
         Thread t = new Thread(() -> {
@@ -342,7 +378,9 @@ public class ColgramDatabase extends SQLiteOpenHelper {
                 try {
                     android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
                 } catch (Throwable ignored) {}
+                if (closedForReplace) return;
                 ensureBlockedUsersLoadedSync();
+                if (closedForReplace) return;
                 ensureDeletedCachesLoadedSync();
             } finally {
                 synchronized (cacheLoadLock) {
@@ -357,31 +395,34 @@ public class ColgramDatabase extends SQLiteOpenHelper {
     }
 
     private void ensureBlockedUsersLoadedSync() {
-        if (blockedUsersLoaded) return;
-        synchronized (blockedCacheLock) {
-            if (blockedUsersLoaded) return;
-            try {
-                SQLiteDatabase db = getReadableDatabase();
-                try (Cursor blockCur = db.query(TABLE_BLOCKED_USERS,
-                        new String[]{COL_ACCOUNT, COL_BLOCK_USER_ID, COL_BLOCK_ADDED_AT},
-                        null, null, null, null, null)) {
-                    if (blockCur != null) {
-                        while (blockCur.moveToNext()) {
-                            int acc = normAccount(blockCur.getInt(0));
-                            long uid = blockCur.getLong(1);
-                            long addedAt = blockCur.isNull(2) ? 0L : blockCur.getLong(2);
-                            if (uid != 0L) {
-                                String k = accountDialogKey(acc, uid);
-                                blockedUsersCache.add(k);
-                                if (blockedUsersAddedAt != null) {
-                                    blockedUsersAddedAt.putIfAbsent(k, addedAt);
+        if (blockedUsersLoaded || closedForReplace) return;
+        synchronized (LIFECYCLE_LOCK) {
+            if (blockedUsersLoaded || closedForReplace) return;
+            synchronized (blockedCacheLock) {
+                if (blockedUsersLoaded || closedForReplace) return;
+                try {
+                    SQLiteDatabase db = getReadableDatabase();
+                    try (Cursor blockCur = db.query(TABLE_BLOCKED_USERS,
+                            new String[]{COL_ACCOUNT, COL_BLOCK_USER_ID, COL_BLOCK_ADDED_AT},
+                            null, null, null, null, null)) {
+                        if (blockCur != null) {
+                            while (blockCur.moveToNext()) {
+                                int acc = normAccount(blockCur.getInt(0));
+                                long uid = blockCur.getLong(1);
+                                long addedAt = blockCur.isNull(2) ? 0L : blockCur.getLong(2);
+                                if (uid != 0L) {
+                                    String k = accountDialogKey(acc, uid);
+                                    blockedUsersCache.add(k);
+                                    if (blockedUsersAddedAt != null) {
+                                        blockedUsersAddedAt.putIfAbsent(k, addedAt);
+                                    }
                                 }
                             }
                         }
                     }
+                    blockedUsersLoaded = true;
+                } catch (Exception ignored) {
                 }
-                blockedUsersLoaded = true;
-            } catch (Exception ignored) {
             }
         }
     }
@@ -427,22 +468,25 @@ public class ColgramDatabase extends SQLiteOpenHelper {
      */
     public java.util.List<long[]> peekPoisonedNonPositiveEntries() {
         java.util.List<long[]> poisoned = new java.util.ArrayList<>();
-        synchronized (cacheLoadLock) {
-            try {
-                SQLiteDatabase db = getReadableDatabase();
-                try (Cursor c = db.query(TABLE_DELETED,
-                        new String[]{COL_DEL_DIALOG_ID, COL_DEL_MSG_ID},
-                        COL_DEL_MSG_ID + " <= 0",
-                        null, null, null, null)) {
-                    while (c != null && c.moveToNext()) {
-                        long did = c.getLong(0);
-                        int mid = c.getInt(1);
-                        if (!isValidMessageIdForDialog(did, mid)) {
-                            poisoned.add(new long[]{did, mid});
+        synchronized (LIFECYCLE_LOCK) {
+            if (closedForReplace) return poisoned;
+            synchronized (cacheLoadLock) {
+                try {
+                    SQLiteDatabase db = getReadableDatabase();
+                    try (Cursor c = db.query(TABLE_DELETED,
+                            new String[]{COL_DEL_DIALOG_ID, COL_DEL_MSG_ID},
+                            COL_DEL_MSG_ID + " <= 0",
+                            null, null, null, null)) {
+                        while (c != null && c.moveToNext()) {
+                            long did = c.getLong(0);
+                            int mid = c.getInt(1);
+                            if (!isValidMessageIdForDialog(did, mid)) {
+                                poisoned.add(new long[]{did, mid});
+                            }
                         }
                     }
+                } catch (Throwable ignored) {
                 }
-            } catch (Throwable ignored) {
             }
         }
         return poisoned;
@@ -450,14 +494,17 @@ public class ColgramDatabase extends SQLiteOpenHelper {
 
     /** Deletes poisoned non-positive tombstones from TABLE_DELETED while preserving Secret Chat negative IDs. */
     public void purgePoisonedNonPositiveEntries() {
-        synchronized (cacheLoadLock) {
-            try {
-                SQLiteDatabase db = getWritableDatabase();
-                // Encrypted dialog IDs have bit 62 set and bit 63 clear (>= 0x4000000000000000L).
-                db.delete(TABLE_DELETED,
-                        COL_DEL_MSG_ID + " = 0 OR (" + COL_DEL_MSG_ID + " < 0 AND " + COL_DEL_DIALOG_ID + " < ?)",
-                        new String[]{String.valueOf(0x4000000000000000L)});
-            } catch (Throwable ignored) {
+        synchronized (LIFECYCLE_LOCK) {
+            if (closedForReplace) return;
+            synchronized (cacheLoadLock) {
+                try {
+                    SQLiteDatabase db = getWritableDatabase();
+                    // Encrypted dialog IDs have bit 62 set and bit 63 clear (>= 0x4000000000000000L).
+                    db.delete(TABLE_DELETED,
+                            COL_DEL_MSG_ID + " = 0 OR (" + COL_DEL_MSG_ID + " < 0 AND " + COL_DEL_DIALOG_ID + " < ?)",
+                            new String[]{String.valueOf(0x4000000000000000L)});
+                } catch (Throwable ignored) {
+                }
             }
         }
     }
@@ -474,12 +521,14 @@ public class ColgramDatabase extends SQLiteOpenHelper {
     }
 
     private void ensureDeletedCachesLoadedSync() {
-        if (deletedCachesLoaded) return;
+        if (deletedCachesLoaded || closedForReplace) return;
         boolean shouldWarmProfiles = false;
-        synchronized (cacheLoadLock) {
-            if (deletedCachesLoaded) return;
-            boolean loadedOk = false;
-            try {
+        boolean loadedOk = false;
+        synchronized (LIFECYCLE_LOCK) {
+            if (deletedCachesLoaded || closedForReplace) return;
+            synchronized (cacheLoadLock) {
+                if (deletedCachesLoaded || closedForReplace) return;
+                try {
                 SQLiteDatabase db = getReadableDatabase();
                 java.util.Map<String, Set<Integer>> tmpMsgs = new ConcurrentHashMap<>();
                 Cursor msgCur = db.query(TABLE_DELETED,
@@ -598,11 +647,12 @@ public class ColgramDatabase extends SQLiteOpenHelper {
                 } catch (Throwable ignored) {
                 }
             }
-            if (loadedOk) {
-                notifyDeletedCacheReady();
             }
         }
-        if (shouldWarmProfiles && !isMainThreadSafe()) {
+        if (loadedOk && !closedForReplace) {
+            notifyDeletedCacheReady();
+        }
+        if (shouldWarmProfiles && !closedForReplace && !isMainThreadSafe()) {
             preloadLatestProfilesOffThread();
         }
     }
@@ -800,6 +850,31 @@ public class ColgramDatabase extends SQLiteOpenHelper {
         }
     }
 
+    @Override
+    public void onDowngrade(SQLiteDatabase db, int oldVersion, int newVersion) {
+        try {
+            android.util.Log.w("ColgramDatabase",
+                    "onDowngrade " + oldVersion + " -> " + newVersion + "; preserving existing vault tables");
+        } catch (Throwable ignored) {}
+        if (db == null || db.isReadOnly()) {
+            return;
+        }
+        try {
+            onCreate(db);
+        } catch (Throwable ignored) {}
+    }
+
+    private static boolean tableExists(SQLiteDatabase db, String table) {
+        if (db == null || table == null) return false;
+        try (Cursor c = db.rawQuery(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1",
+                new String[]{table})) {
+            return c != null && c.moveToFirst();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     private static boolean hasColumn(SQLiteDatabase db, String table, String column) {
         if (db == null || table == null || column == null) return false;
         try (Cursor c = db.rawQuery("PRAGMA table_info(" + table + ")", null)) {
@@ -827,118 +902,132 @@ public class ColgramDatabase extends SQLiteOpenHelper {
     private static void migrateToV9AccountScoped(SQLiteDatabase db) {
         if (db == null) return;
         // 1. deleted_messages: rebuild PK -> (account, dialog_id, message_id)
-        if (!hasColumn(db, TABLE_DELETED, COL_ACCOUNT)) {
-            db.execSQL("DROP TABLE IF EXISTS deleted_messages_v9_tmp;");
-            db.execSQL("CREATE TABLE deleted_messages_v9_tmp ("
-                    + COL_ACCOUNT + " INTEGER NOT NULL DEFAULT 0, "
-                    + COL_DEL_DIALOG_ID + " INTEGER, "
-                    + COL_DEL_MSG_ID + " INTEGER, "
-                    + COL_DEL_TIMESTAMP + " INTEGER, "
-                    + "PRIMARY KEY (" + COL_ACCOUNT + ", " + COL_DEL_DIALOG_ID + ", " + COL_DEL_MSG_ID + "));");
-            db.execSQL("INSERT OR IGNORE INTO deleted_messages_v9_tmp ("
-                    + COL_ACCOUNT + ", " + COL_DEL_DIALOG_ID + ", " + COL_DEL_MSG_ID + ", " + COL_DEL_TIMESTAMP
-                    + ") SELECT 0, " + COL_DEL_DIALOG_ID + ", " + COL_DEL_MSG_ID + ", " + COL_DEL_TIMESTAMP
-                    + " FROM " + TABLE_DELETED + ";");
-            db.execSQL("DROP TABLE " + TABLE_DELETED + ";");
-            db.execSQL("ALTER TABLE deleted_messages_v9_tmp RENAME TO " + TABLE_DELETED + ";");
+        if (tableExists(db, TABLE_DELETED) && !hasColumn(db, TABLE_DELETED, COL_ACCOUNT)) {
+            try {
+                db.execSQL("DROP TABLE IF EXISTS deleted_messages_v9_tmp;");
+                db.execSQL("CREATE TABLE deleted_messages_v9_tmp ("
+                        + COL_ACCOUNT + " INTEGER NOT NULL DEFAULT 0, "
+                        + COL_DEL_DIALOG_ID + " INTEGER, "
+                        + COL_DEL_MSG_ID + " INTEGER, "
+                        + COL_DEL_TIMESTAMP + " INTEGER, "
+                        + "PRIMARY KEY (" + COL_ACCOUNT + ", " + COL_DEL_DIALOG_ID + ", " + COL_DEL_MSG_ID + "));");
+                db.execSQL("INSERT OR IGNORE INTO deleted_messages_v9_tmp ("
+                        + COL_ACCOUNT + ", " + COL_DEL_DIALOG_ID + ", " + COL_DEL_MSG_ID + ", " + COL_DEL_TIMESTAMP
+                        + ") SELECT 0, " + COL_DEL_DIALOG_ID + ", " + COL_DEL_MSG_ID + ", " + COL_DEL_TIMESTAMP
+                        + " FROM " + TABLE_DELETED + ";");
+                db.execSQL("DROP TABLE " + TABLE_DELETED + ";");
+                db.execSQL("ALTER TABLE deleted_messages_v9_tmp RENAME TO " + TABLE_DELETED + ";");
+            } catch (Throwable ignored) {}
         }
         // 2. deleted_dialogs: rebuild PK -> (account, dialog_id)
-        if (!hasColumn(db, TABLE_DELETED_DIALOGS, COL_ACCOUNT)) {
-            db.execSQL("DROP TABLE IF EXISTS deleted_dialogs_v9_tmp;");
-            db.execSQL("CREATE TABLE deleted_dialogs_v9_tmp ("
-                    + COL_ACCOUNT + " INTEGER NOT NULL DEFAULT 0, "
-                    + COL_DEL_DLG_ID + " INTEGER, "
-                    + COL_DEL_DLG_TIMESTAMP + " INTEGER, "
-                    + COL_DEL_DLG_TITLE + " TEXT, "
-                    + "PRIMARY KEY (" + COL_ACCOUNT + ", " + COL_DEL_DLG_ID + "));");
-            db.execSQL("INSERT OR IGNORE INTO deleted_dialogs_v9_tmp ("
-                    + COL_ACCOUNT + ", " + COL_DEL_DLG_ID + ", " + COL_DEL_DLG_TIMESTAMP + ", " + COL_DEL_DLG_TITLE
-                    + ") SELECT 0, " + COL_DEL_DLG_ID + ", " + COL_DEL_DLG_TIMESTAMP + ", " + COL_DEL_DLG_TITLE
-                    + " FROM " + TABLE_DELETED_DIALOGS + ";");
-            db.execSQL("DROP TABLE " + TABLE_DELETED_DIALOGS + ";");
-            db.execSQL("ALTER TABLE deleted_dialogs_v9_tmp RENAME TO " + TABLE_DELETED_DIALOGS + ";");
+        if (tableExists(db, TABLE_DELETED_DIALOGS) && !hasColumn(db, TABLE_DELETED_DIALOGS, COL_ACCOUNT)) {
+            try {
+                db.execSQL("DROP TABLE IF EXISTS deleted_dialogs_v9_tmp;");
+                db.execSQL("CREATE TABLE deleted_dialogs_v9_tmp ("
+                        + COL_ACCOUNT + " INTEGER NOT NULL DEFAULT 0, "
+                        + COL_DEL_DLG_ID + " INTEGER, "
+                        + COL_DEL_DLG_TIMESTAMP + " INTEGER, "
+                        + COL_DEL_DLG_TITLE + " TEXT, "
+                        + "PRIMARY KEY (" + COL_ACCOUNT + ", " + COL_DEL_DLG_ID + "));");
+                db.execSQL("INSERT OR IGNORE INTO deleted_dialogs_v9_tmp ("
+                        + COL_ACCOUNT + ", " + COL_DEL_DLG_ID + ", " + COL_DEL_DLG_TIMESTAMP + ", " + COL_DEL_DLG_TITLE
+                        + ") SELECT 0, " + COL_DEL_DLG_ID + ", " + COL_DEL_DLG_TIMESTAMP + ", " + COL_DEL_DLG_TITLE
+                        + " FROM " + TABLE_DELETED_DIALOGS + ";");
+                db.execSQL("DROP TABLE " + TABLE_DELETED_DIALOGS + ";");
+                db.execSQL("ALTER TABLE deleted_dialogs_v9_tmp RENAME TO " + TABLE_DELETED_DIALOGS + ";");
+            } catch (Throwable ignored) {}
         }
         // 3. blocked_notify_users: rebuild PK -> (account, user_id)
-        if (!hasColumn(db, TABLE_BLOCKED_USERS, COL_ACCOUNT)) {
-            db.execSQL("DROP TABLE IF EXISTS blocked_notify_users_v9_tmp;");
-            db.execSQL("CREATE TABLE blocked_notify_users_v9_tmp ("
-                    + COL_ACCOUNT + " INTEGER NOT NULL DEFAULT 0, "
-                    + COL_BLOCK_USER_ID + " INTEGER, "
-                    + COL_BLOCK_ADDED_AT + " INTEGER, "
-                    + "PRIMARY KEY (" + COL_ACCOUNT + ", " + COL_BLOCK_USER_ID + "));");
-            db.execSQL("INSERT OR IGNORE INTO blocked_notify_users_v9_tmp ("
-                    + COL_ACCOUNT + ", " + COL_BLOCK_USER_ID + ", " + COL_BLOCK_ADDED_AT
-                    + ") SELECT 0, " + COL_BLOCK_USER_ID + ", " + COL_BLOCK_ADDED_AT
-                    + " FROM " + TABLE_BLOCKED_USERS + ";");
-            db.execSQL("DROP TABLE " + TABLE_BLOCKED_USERS + ";");
-            db.execSQL("ALTER TABLE blocked_notify_users_v9_tmp RENAME TO " + TABLE_BLOCKED_USERS + ";");
+        if (tableExists(db, TABLE_BLOCKED_USERS) && !hasColumn(db, TABLE_BLOCKED_USERS, COL_ACCOUNT)) {
+            try {
+                db.execSQL("DROP TABLE IF EXISTS blocked_notify_users_v9_tmp;");
+                db.execSQL("CREATE TABLE blocked_notify_users_v9_tmp ("
+                        + COL_ACCOUNT + " INTEGER NOT NULL DEFAULT 0, "
+                        + COL_BLOCK_USER_ID + " INTEGER, "
+                        + COL_BLOCK_ADDED_AT + " INTEGER, "
+                        + "PRIMARY KEY (" + COL_ACCOUNT + ", " + COL_BLOCK_USER_ID + "));");
+                db.execSQL("INSERT OR IGNORE INTO blocked_notify_users_v9_tmp ("
+                        + COL_ACCOUNT + ", " + COL_BLOCK_USER_ID + ", " + COL_BLOCK_ADDED_AT
+                        + ") SELECT 0, " + COL_BLOCK_USER_ID + ", " + COL_BLOCK_ADDED_AT
+                        + " FROM " + TABLE_BLOCKED_USERS + ";");
+                db.execSQL("DROP TABLE " + TABLE_BLOCKED_USERS + ";");
+                db.execSQL("ALTER TABLE blocked_notify_users_v9_tmp RENAME TO " + TABLE_BLOCKED_USERS + ";");
+            } catch (Throwable ignored) {}
         }
         // 4. message_edits: add account column + update covering index
-        ensureColumnExists(db, TABLE_EDITS, COL_ACCOUNT, "INTEGER NOT NULL DEFAULT 0");
-        try {
-            db.execSQL("DROP INDEX IF EXISTS idx_edits_lookup;");
-            db.execSQL("CREATE INDEX IF NOT EXISTS idx_edits_lookup ON " + TABLE_EDITS
-                    + " (" + COL_ACCOUNT + ", " + COL_EDIT_DIALOG_ID + ", " + COL_EDIT_MSG_ID + ", " + COL_EDIT_ID + ");");
-        } catch (Throwable ignored) {}
+        if (tableExists(db, TABLE_EDITS)) {
+            ensureColumnExists(db, TABLE_EDITS, COL_ACCOUNT, "INTEGER NOT NULL DEFAULT 0");
+            try {
+                db.execSQL("DROP INDEX IF EXISTS idx_edits_lookup;");
+                db.execSQL("CREATE INDEX IF NOT EXISTS idx_edits_lookup ON " + TABLE_EDITS
+                        + " (" + COL_ACCOUNT + ", " + COL_EDIT_DIALOG_ID + ", " + COL_EDIT_MSG_ID + ", " + COL_EDIT_ID + ");");
+            } catch (Throwable ignored) {}
+        }
         // 5. media_revisions: add account column + update covering index
-        ensureColumnExists(db, TABLE_MEDIA, COL_ACCOUNT, "INTEGER NOT NULL DEFAULT 0");
-        try {
-            db.execSQL("DROP INDEX IF EXISTS idx_media_lookup;");
-            db.execSQL("CREATE INDEX IF NOT EXISTS idx_media_lookup ON " + TABLE_MEDIA
-                    + " (" + COL_ACCOUNT + ", " + COL_MEDIA_DIALOG_ID + ", " + COL_MEDIA_MSG_ID + ", " + COL_MEDIA_ID + ");");
-        } catch (Throwable ignored) {}
+        if (tableExists(db, TABLE_MEDIA)) {
+            ensureColumnExists(db, TABLE_MEDIA, COL_ACCOUNT, "INTEGER NOT NULL DEFAULT 0");
+            try {
+                db.execSQL("DROP INDEX IF EXISTS idx_media_lookup;");
+                db.execSQL("CREATE INDEX IF NOT EXISTS idx_media_lookup ON " + TABLE_MEDIA
+                        + " (" + COL_ACCOUNT + ", " + COL_MEDIA_DIALOG_ID + ", " + COL_MEDIA_MSG_ID + ", " + COL_MEDIA_ID + ");");
+            } catch (Throwable ignored) {}
+        }
         // 6. collapsed_spam_messages: rebuild PK -> (account, dialog_id, message_id)
-        if (!hasColumn(db, TABLE_COLLAPSED_SPAM, COL_ACCOUNT)) {
-            db.execSQL("DROP TABLE IF EXISTS collapsed_spam_messages_v9_tmp;");
-            db.execSQL("CREATE TABLE collapsed_spam_messages_v9_tmp ("
-                    + COL_ACCOUNT + " INTEGER NOT NULL DEFAULT 0, "
-                    + COL_SPAM_DIALOG_ID + " INTEGER, "
-                    + COL_SPAM_MSG_ID + " INTEGER, "
-                    + COL_SPAM_SENDER_ID + " INTEGER, "
-                    + COL_SPAM_REASON + " TEXT, "
-                    + COL_SPAM_AT + " INTEGER, "
-                    + "PRIMARY KEY (" + COL_ACCOUNT + ", " + COL_SPAM_DIALOG_ID + ", " + COL_SPAM_MSG_ID + "));");
-            db.execSQL("INSERT OR IGNORE INTO collapsed_spam_messages_v9_tmp ("
-                    + COL_ACCOUNT + ", " + COL_SPAM_DIALOG_ID + ", " + COL_SPAM_MSG_ID + ", "
-                    + COL_SPAM_SENDER_ID + ", " + COL_SPAM_REASON + ", " + COL_SPAM_AT
-                    + ") SELECT 0, " + COL_SPAM_DIALOG_ID + ", " + COL_SPAM_MSG_ID + ", "
-                    + COL_SPAM_SENDER_ID + ", " + COL_SPAM_REASON + ", " + COL_SPAM_AT
-                    + " FROM " + TABLE_COLLAPSED_SPAM + ";");
-            db.execSQL("DROP TABLE " + TABLE_COLLAPSED_SPAM + ";");
-            db.execSQL("ALTER TABLE collapsed_spam_messages_v9_tmp RENAME TO " + TABLE_COLLAPSED_SPAM + ";");
-            db.execSQL("CREATE INDEX IF NOT EXISTS idx_collapsed_spam_at ON " + TABLE_COLLAPSED_SPAM
-                    + " (" + COL_SPAM_AT + ");");
+        if (tableExists(db, TABLE_COLLAPSED_SPAM) && !hasColumn(db, TABLE_COLLAPSED_SPAM, COL_ACCOUNT)) {
+            try {
+                db.execSQL("DROP TABLE IF EXISTS collapsed_spam_messages_v9_tmp;");
+                db.execSQL("CREATE TABLE collapsed_spam_messages_v9_tmp ("
+                        + COL_ACCOUNT + " INTEGER NOT NULL DEFAULT 0, "
+                        + COL_SPAM_DIALOG_ID + " INTEGER, "
+                        + COL_SPAM_MSG_ID + " INTEGER, "
+                        + COL_SPAM_SENDER_ID + " INTEGER, "
+                        + COL_SPAM_REASON + " TEXT, "
+                        + COL_SPAM_AT + " INTEGER, "
+                        + "PRIMARY KEY (" + COL_ACCOUNT + ", " + COL_SPAM_DIALOG_ID + ", " + COL_SPAM_MSG_ID + "));");
+                db.execSQL("INSERT OR IGNORE INTO collapsed_spam_messages_v9_tmp ("
+                        + COL_ACCOUNT + ", " + COL_SPAM_DIALOG_ID + ", " + COL_SPAM_MSG_ID + ", "
+                        + COL_SPAM_SENDER_ID + ", " + COL_SPAM_REASON + ", " + COL_SPAM_AT
+                        + ") SELECT 0, " + COL_SPAM_DIALOG_ID + ", " + COL_SPAM_MSG_ID + ", "
+                        + COL_SPAM_SENDER_ID + ", " + COL_SPAM_REASON + ", " + COL_SPAM_AT
+                        + " FROM " + TABLE_COLLAPSED_SPAM + ";");
+                db.execSQL("DROP TABLE " + TABLE_COLLAPSED_SPAM + ";");
+                db.execSQL("ALTER TABLE collapsed_spam_messages_v9_tmp RENAME TO " + TABLE_COLLAPSED_SPAM + ";");
+                db.execSQL("CREATE INDEX IF NOT EXISTS idx_collapsed_spam_at ON " + TABLE_COLLAPSED_SPAM
+                        + " (" + COL_SPAM_AT + ");");
+            } catch (Throwable ignored) {}
         }
         // 7. shadow_messages: rebuild PK -> (account, dialog_id, message_id)
-        if (!hasColumn(db, TABLE_SHADOW_MESSAGES, COL_ACCOUNT)) {
-            db.execSQL("DROP TABLE IF EXISTS shadow_messages_v9_tmp;");
-            db.execSQL("CREATE TABLE shadow_messages_v9_tmp ("
-                    + COL_ACCOUNT + " INTEGER NOT NULL DEFAULT 0, "
-                    + COL_SHADOW_DIALOG_ID + " INTEGER, "
-                    + COL_SHADOW_MSG_ID + " INTEGER, "
-                    + COL_SHADOW_SENDER_ID + " INTEGER, "
-                    + COL_SHADOW_DATE_SEC + " INTEGER, "
-                    + COL_SHADOW_MEDIA_TYPE + " INTEGER, "
-                    + COL_SHADOW_MEDIA_SIZE + " INTEGER, "
-                    + COL_SHADOW_META_ZLIB + " BLOB, "
-                    + COL_SHADOW_PREVIEW_PATH + " TEXT, "
-                    + COL_SHADOW_DEHYDRATED + " INTEGER DEFAULT 0, "
-                    + COL_SHADOW_CAPTURED_AT + " INTEGER, "
-                    + "PRIMARY KEY (" + COL_ACCOUNT + ", " + COL_SHADOW_DIALOG_ID + ", " + COL_SHADOW_MSG_ID + "));");
-            db.execSQL("INSERT OR IGNORE INTO shadow_messages_v9_tmp ("
-                    + COL_ACCOUNT + ", " + COL_SHADOW_DIALOG_ID + ", " + COL_SHADOW_MSG_ID + ", "
-                    + COL_SHADOW_SENDER_ID + ", " + COL_SHADOW_DATE_SEC + ", " + COL_SHADOW_MEDIA_TYPE + ", "
-                    + COL_SHADOW_MEDIA_SIZE + ", " + COL_SHADOW_META_ZLIB + ", " + COL_SHADOW_PREVIEW_PATH + ", "
-                    + COL_SHADOW_DEHYDRATED + ", " + COL_SHADOW_CAPTURED_AT
-                    + ") SELECT 0, " + COL_SHADOW_DIALOG_ID + ", " + COL_SHADOW_MSG_ID + ", "
-                    + COL_SHADOW_SENDER_ID + ", " + COL_SHADOW_DATE_SEC + ", " + COL_SHADOW_MEDIA_TYPE + ", "
-                    + COL_SHADOW_MEDIA_SIZE + ", " + COL_SHADOW_META_ZLIB + ", " + COL_SHADOW_PREVIEW_PATH + ", "
-                    + COL_SHADOW_DEHYDRATED + ", " + COL_SHADOW_CAPTURED_AT
-                    + " FROM " + TABLE_SHADOW_MESSAGES + ";");
-            db.execSQL("DROP TABLE " + TABLE_SHADOW_MESSAGES + ";");
-            db.execSQL("ALTER TABLE shadow_messages_v9_tmp RENAME TO " + TABLE_SHADOW_MESSAGES + ";");
-            db.execSQL("CREATE INDEX IF NOT EXISTS idx_shadow_captured_at ON " + TABLE_SHADOW_MESSAGES
-                    + " (" + COL_SHADOW_CAPTURED_AT + ");");
+        if (tableExists(db, TABLE_SHADOW_MESSAGES) && !hasColumn(db, TABLE_SHADOW_MESSAGES, COL_ACCOUNT)) {
+            try {
+                db.execSQL("DROP TABLE IF EXISTS shadow_messages_v9_tmp;");
+                db.execSQL("CREATE TABLE shadow_messages_v9_tmp ("
+                        + COL_ACCOUNT + " INTEGER NOT NULL DEFAULT 0, "
+                        + COL_SHADOW_DIALOG_ID + " INTEGER, "
+                        + COL_SHADOW_MSG_ID + " INTEGER, "
+                        + COL_SHADOW_SENDER_ID + " INTEGER, "
+                        + COL_SHADOW_DATE_SEC + " INTEGER, "
+                        + COL_SHADOW_MEDIA_TYPE + " INTEGER, "
+                        + COL_SHADOW_MEDIA_SIZE + " INTEGER, "
+                        + COL_SHADOW_META_ZLIB + " BLOB, "
+                        + COL_SHADOW_PREVIEW_PATH + " TEXT, "
+                        + COL_SHADOW_DEHYDRATED + " INTEGER DEFAULT 0, "
+                        + COL_SHADOW_CAPTURED_AT + " INTEGER, "
+                        + "PRIMARY KEY (" + COL_ACCOUNT + ", " + COL_SHADOW_DIALOG_ID + ", " + COL_SHADOW_MSG_ID + "));");
+                db.execSQL("INSERT OR IGNORE INTO shadow_messages_v9_tmp ("
+                        + COL_ACCOUNT + ", " + COL_SHADOW_DIALOG_ID + ", " + COL_SHADOW_MSG_ID + ", "
+                        + COL_SHADOW_SENDER_ID + ", " + COL_SHADOW_DATE_SEC + ", " + COL_SHADOW_MEDIA_TYPE + ", "
+                        + COL_SHADOW_MEDIA_SIZE + ", " + COL_SHADOW_META_ZLIB + ", " + COL_SHADOW_PREVIEW_PATH + ", "
+                        + COL_SHADOW_DEHYDRATED + ", " + COL_SHADOW_CAPTURED_AT
+                        + ") SELECT 0, " + COL_SHADOW_DIALOG_ID + ", " + COL_SHADOW_MSG_ID + ", "
+                        + COL_SHADOW_SENDER_ID + ", " + COL_SHADOW_DATE_SEC + ", " + COL_SHADOW_MEDIA_TYPE + ", "
+                        + COL_SHADOW_MEDIA_SIZE + ", " + COL_SHADOW_META_ZLIB + ", " + COL_SHADOW_PREVIEW_PATH + ", "
+                        + COL_SHADOW_DEHYDRATED + ", " + COL_SHADOW_CAPTURED_AT
+                        + " FROM " + TABLE_SHADOW_MESSAGES + ";");
+                db.execSQL("DROP TABLE " + TABLE_SHADOW_MESSAGES + ";");
+                db.execSQL("ALTER TABLE shadow_messages_v9_tmp RENAME TO " + TABLE_SHADOW_MESSAGES + ";");
+                db.execSQL("CREATE INDEX IF NOT EXISTS idx_shadow_captured_at ON " + TABLE_SHADOW_MESSAGES
+                        + " (" + COL_SHADOW_CAPTURED_AT + ");");
+            } catch (Throwable ignored) {}
         }
     }
 
@@ -2671,41 +2760,44 @@ public class ColgramDatabase extends SQLiteOpenHelper {
 
     /** Lazily warms latestProfileCache and ColgramHookHandler.LIVE_PROFILE_SNAPSHOTS off main thread. */
     public void preloadLatestProfilesOffThread() {
-        if (profileCacheWarmed || isMainThreadSafe()) return;
+        if (profileCacheWarmed || closedForReplace || isMainThreadSafe()) return;
         java.util.Map<String, ProfileHistoryEntry> warmed = new java.util.HashMap<>();
-        try {
-            SQLiteDatabase db = getReadableDatabase();
-            String sql = "SELECT p." + COL_ACCOUNT + ", p." + COL_PROF_PEER_ID + ", p." + COL_PROF_NAME
-                    + ", p." + COL_PROF_USERNAME + ", p." + COL_PROF_ABOUT + ", p." + COL_PROF_PHOTO_ID
-                    + ", p." + COL_PROF_CAPTURED_AT
-                    + " FROM " + TABLE_PROFILE_HISTORY + " p"
-                    + " INNER JOIN ("
-                    + "   SELECT " + COL_ACCOUNT + ", " + COL_PROF_PEER_ID + ", MAX(" + COL_PROF_ID + ") AS max_id"
-                    + "   FROM " + TABLE_PROFILE_HISTORY
-                    + "   GROUP BY " + COL_ACCOUNT + ", " + COL_PROF_PEER_ID
-                    + " ) latest ON p." + COL_PROF_ID + " = latest.max_id"
-                    + " ORDER BY p." + COL_PROF_ID + " DESC LIMIT " + MAX_PROFILE_SNAPSHOT_CACHE_RAM;
-            try (Cursor c = db.rawQuery(sql, null)) {
-                while (c != null && c.moveToNext()) {
-                    int acc = normAccount(c.getInt(0));
-                    long peerId = c.getLong(1);
-                    if (peerId == 0L) continue;
-                    String name = c.isNull(2) ? "" : c.getString(2);
-                    String user = c.isNull(3) ? "" : c.getString(3);
-                    String about = c.isNull(4) ? "" : c.getString(4);
-                    long photoId = c.getLong(5);
-                    long ts = normalizeEpochMillis(c.getLong(6));
-                    String key = accountDialogKey(acc, peerId);
-                    ProfileHistoryEntry entry = new ProfileHistoryEntry(acc, peerId, name, user, about, photoId, ts);
-                    warmed.put(key, entry);
-                    if (latestProfileCache != null) {
-                        latestProfileCache.put(key, entry);
+        synchronized (LIFECYCLE_LOCK) {
+            if (profileCacheWarmed || closedForReplace) return;
+            try {
+                SQLiteDatabase db = getReadableDatabase();
+                String sql = "SELECT p." + COL_ACCOUNT + ", p." + COL_PROF_PEER_ID + ", p." + COL_PROF_NAME
+                        + ", p." + COL_PROF_USERNAME + ", p." + COL_PROF_ABOUT + ", p." + COL_PROF_PHOTO_ID
+                        + ", p." + COL_PROF_CAPTURED_AT
+                        + " FROM " + TABLE_PROFILE_HISTORY + " p"
+                        + " INNER JOIN ("
+                        + "   SELECT " + COL_ACCOUNT + ", " + COL_PROF_PEER_ID + ", MAX(" + COL_PROF_ID + ") AS max_id"
+                        + "   FROM " + TABLE_PROFILE_HISTORY
+                        + "   GROUP BY " + COL_ACCOUNT + ", " + COL_PROF_PEER_ID
+                        + " ) latest ON p." + COL_PROF_ID + " = latest.max_id"
+                        + " ORDER BY p." + COL_PROF_ID + " DESC LIMIT " + MAX_PROFILE_SNAPSHOT_CACHE_RAM;
+                try (Cursor c = db.rawQuery(sql, null)) {
+                    while (c != null && c.moveToNext()) {
+                        int acc = normAccount(c.getInt(0));
+                        long peerId = c.getLong(1);
+                        if (peerId == 0L) continue;
+                        String name = c.isNull(2) ? "" : c.getString(2);
+                        String user = c.isNull(3) ? "" : c.getString(3);
+                        String about = c.isNull(4) ? "" : c.getString(4);
+                        long photoId = c.getLong(5);
+                        long ts = normalizeEpochMillis(c.getLong(6));
+                        String key = accountDialogKey(acc, peerId);
+                        ProfileHistoryEntry entry = new ProfileHistoryEntry(acc, peerId, name, user, about, photoId, ts);
+                        warmed.put(key, entry);
+                        if (latestProfileCache != null) {
+                            latestProfileCache.put(key, entry);
+                        }
                     }
                 }
-            }
-            profileCacheWarmed = true;
-        } catch (Throwable ignored) {}
-        if (!warmed.isEmpty()) {
+                profileCacheWarmed = true;
+            } catch (Throwable ignored) {}
+        }
+        if (!warmed.isEmpty() && !closedForReplace) {
             ColgramHookHandler.seedLiveProfileSnapshotsIfAbsent(warmed);
         }
     }

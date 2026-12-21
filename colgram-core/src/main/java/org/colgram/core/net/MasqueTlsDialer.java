@@ -309,7 +309,7 @@ public final class MasqueTlsDialer {
             throw new IOException("phase=tls missing MASQUE identity");
         }
         String cleanEdge = stripBrackets(edgeIp);
-        int effectivePort = port > 0 ? port : 443;
+        int effectivePort = (port >= 1 && port <= 65_535) ? port : 443;
         if (cancelled != null && cancelled.get()) {
             throw new IOException("phase=cancelled edge=" + cleanEdge + ":" + effectivePort + " dial cancelled");
         }
@@ -470,9 +470,21 @@ public final class MasqueTlsDialer {
             raw.setSoTimeout(tlsRemMs);
 
             boolean omitSni = (effectiveMode == TlsMode.NO_SNI);
-            String createHost = omitSni
-                    ? (isIpLiteral(cleanEdge) ? cleanEdge : null)
-                    : EDGE_SNI;
+            String createHost;
+            if (omitSni) {
+                if (isIpLiteral(cleanEdge)) {
+                    createHost = cleanEdge;
+                } else {
+                    InetAddress remoteAddr = null;
+                    try {
+                        remoteAddr = raw.getInetAddress();
+                    } catch (Throwable ignored) {}
+                    String resolvedIp = remoteAddr != null ? remoteAddr.getHostAddress() : null;
+                    createHost = (resolvedIp != null && !resolvedIp.isEmpty()) ? resolvedIp : cleanEdge;
+                }
+            } else {
+                createHost = EDGE_SNI;
+            }
             ssl = (SSLSocket) sf.createSocket(transport, createHost, effectivePort, true);
             configureTls13Preferred(ssl);
             configureSniAndAlpn(ssl, omitSni ? null : EDGE_SNI, new String[]{"h2"});

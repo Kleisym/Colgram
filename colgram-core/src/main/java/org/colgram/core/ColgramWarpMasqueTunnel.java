@@ -1827,7 +1827,19 @@ private static volatile String udpRelay;
                 if (lenLine == null) break;
                 int semi = lenLine.indexOf(';');
                 if (semi >= 0) lenLine = lenLine.substring(0, semi);
-                int chunkLen = Integer.parseInt(lenLine.trim(), 16);
+                String trimmed = lenLine.trim();
+                if (trimmed.isEmpty()) {
+                    throw new IOException("empty HTTP chunk length");
+                }
+                int chunkLen;
+                try {
+                    chunkLen = Integer.parseInt(trimmed, 16);
+                } catch (NumberFormatException nfe) {
+                    throw new IOException("invalid HTTP chunk length: " + trimmed, nfe);
+                }
+                if (chunkLen < 0 || chunkLen > 262_144) {
+                    throw new IOException("invalid HTTP chunk length: " + chunkLen);
+                }
                 if (chunkLen == 0) break;
                 int rem = chunkLen;
                 while (rem > 0) {
@@ -1835,9 +1847,9 @@ private static volatile String udpRelay;
                     if (n < 0) throw new EOFException("truncated chunk");
                     out.write(buf, 0, n);
                     rem -= n;
+                    if (out.size() > 262_144) throw new IOException("API response too large");
                 }
                 readAsciiLine(bis); // trailing CRLF
-                if (out.size() > 262_144) throw new IOException("API response too large");
             }
         } else if (contentLength >= 0) {
             int rem = Math.min(contentLength, 262_144);

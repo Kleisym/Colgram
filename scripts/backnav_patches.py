@@ -845,28 +845,42 @@ def _patch_launch_activity(repo_path: str, eol_patch_fn) -> None:
         marker="// colgram-cg44-launch-onbackpressed",
     )
 
-    # 10. CG44: Set finishing before onFragmentDestroy in clearFragments()
-    _eol_replace(
-        launch_path,
-        (
+    # 10. CG44+CG57: Snapshot and clear stacks before calling onFragmentDestroy in clearFragments()
+    _launch_norm = _read_norm(launch_path)
+    if _launch_norm is None or "// colgram-cg57-clear-fragments-snapshot" not in _launch_norm:
+        _clear_new = (
             "    public void clearFragments() {\n"
-            "        for (BaseFragment fragment : mainFragmentsStack) {\n"
-            "            fragment.onFragmentDestroy();\n"
-            "        }\n"
+            "        // colgram-cg44-launch-clear-fragments\n"
+            "        // colgram-cg57-clear-fragments-snapshot\n"
+            "        ArrayList<BaseFragment> mainSnapshot = new ArrayList<>(mainFragmentsStack);\n"
             "        mainFragmentsStack.clear();\n"
+            "        for (BaseFragment fragment : mainSnapshot) {\n"
+            "            if (fragment != null && !fragment.isFinished) {\n"
+            "                fragment.setFinishing(true);\n"
+            "                fragment.onFragmentDestroy();\n"
+            "            }\n"
+            "        }\n"
             "        if (AndroidUtilities.isTablet()) {\n"
-            "            for (BaseFragment fragment : layerFragmentsStack) {\n"
-            "                fragment.onFragmentDestroy();\n"
-            "            }\n"
+            "            ArrayList<BaseFragment> layerSnapshot = new ArrayList<>(layerFragmentsStack);\n"
             "            layerFragmentsStack.clear();\n"
-            "            for (BaseFragment fragment : rightFragmentsStack) {\n"
-            "                fragment.onFragmentDestroy();\n"
+            "            for (BaseFragment fragment : layerSnapshot) {\n"
+            "                if (fragment != null && !fragment.isFinished) {\n"
+            "                    fragment.setFinishing(true);\n"
+            "                    fragment.onFragmentDestroy();\n"
+            "                }\n"
             "            }\n"
+            "            ArrayList<BaseFragment> rightSnapshot = new ArrayList<>(rightFragmentsStack);\n"
             "            rightFragmentsStack.clear();\n"
+            "            for (BaseFragment fragment : rightSnapshot) {\n"
+            "                if (fragment != null && !fragment.isFinished) {\n"
+            "                    fragment.setFinishing(true);\n"
+            "                    fragment.onFragmentDestroy();\n"
+            "                }\n"
+            "            }\n"
             "        }\n"
             "    }"
-        ),
-        (
+        )
+        _clear_cg44 = (
             "    public void clearFragments() {\n"
             "        // colgram-cg44-launch-clear-fragments\n"
             "        for (BaseFragment fragment : mainFragmentsStack) {\n"
@@ -893,11 +907,34 @@ def _patch_launch_activity(repo_path: str, eol_patch_fn) -> None:
             "            rightFragmentsStack.clear();\n"
             "        }\n"
             "    }"
-        ),
-        "LaunchActivity.java clearFragments finishing guard",
-        eol_patch_fn,
-        marker="// colgram-cg44-launch-clear-fragments",
-    )
+        )
+        _clear_orig = (
+            "    public void clearFragments() {\n"
+            "        for (BaseFragment fragment : mainFragmentsStack) {\n"
+            "            fragment.onFragmentDestroy();\n"
+            "        }\n"
+            "        mainFragmentsStack.clear();\n"
+            "        if (AndroidUtilities.isTablet()) {\n"
+            "            for (BaseFragment fragment : layerFragmentsStack) {\n"
+            "                fragment.onFragmentDestroy();\n"
+            "            }\n"
+            "            layerFragmentsStack.clear();\n"
+            "            for (BaseFragment fragment : rightFragmentsStack) {\n"
+            "                fragment.onFragmentDestroy();\n"
+            "            }\n"
+            "            rightFragmentsStack.clear();\n"
+            "        }\n"
+            "    }"
+        )
+        _clear_old = _clear_cg44 if (_launch_norm is not None and _clear_cg44 in _launch_norm) else _clear_orig
+        _eol_replace(
+            launch_path,
+            _clear_old,
+            _clear_new,
+            "LaunchActivity.java clearFragments finishing guard and stack snapshot (CG44+CG57)",
+            eol_patch_fn,
+            marker="// colgram-cg57-clear-fragments-snapshot",
+        )
 
 
 def _patch_login_activity(repo_path: str, eol_patch_fn) -> None:

@@ -155,20 +155,33 @@ public class ColgramHookHandler {
             // granted system-wide after the first dialog; prepare() returns null then).
             if (ColgramConfig.isWarpEnabled()) {
                 final long restoreEpoch = ColgramRouteEpoch.snapshot();
-                new Thread(() -> {
+                Thread restoreThread = new Thread(() -> {
                     try {
-                        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
-                    } catch (Throwable ignored) {}
-                    if (!ColgramRouteEpoch.isCurrent(restoreEpoch) || !ColgramConfig.isWarpEnabled()) return;
-                    try {
-                        ColgramWarpTunnel.bringUp(appContext, restoreEpoch);
-                    } catch (Throwable t) {
-                        ColgramRouteEpoch.runIfCurrent(restoreEpoch, () -> {
-                            ColgramWarpTunnel.engageBypassFailover(appContext, t.getMessage(), true);
-                        });
-                        android.util.Log.w("ColgramHookHandler", "WARP restore failed (bypass failover active): " + t.getMessage());
+                        try {
+                            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+                        } catch (Throwable ignored) {}
+                        if (!ColgramRouteEpoch.isCurrent(restoreEpoch) || !ColgramConfig.isWarpEnabled()) return;
+                        try {
+                            ColgramWarpTunnel.bringUp(appContext, restoreEpoch);
+                        } catch (Throwable t) {
+                            try {
+                                ColgramRouteEpoch.runIfCurrent(restoreEpoch, () -> {
+                                    ColgramWarpTunnel.engageBypassFailover(appContext, t.getMessage(), true);
+                                });
+                            } catch (Throwable failoverErr) {
+                                android.util.Log.w("ColgramHookHandler", "WARP failover engagement failed", failoverErr);
+                            }
+                            android.util.Log.w("ColgramHookHandler", "WARP restore failed (bypass failover active): " + t.getMessage());
+                        }
+                    } catch (Throwable outer) {
+                        android.util.Log.w("ColgramHookHandler", "WARP restore thread error", outer);
                     }
-                }, "colgram-warp-restore").start();
+                }, "colgram-warp-restore");
+                restoreThread.setDaemon(true);
+                restoreThread.setUncaughtExceptionHandler((t, e) ->
+                        android.util.Log.w("ColgramHookHandler",
+                                "uncaught in " + (t != null ? t.getName() : "colgram-warp-restore"), e));
+                restoreThread.start();
             }
         } catch (Throwable t) {
             android.util.Log.w("ColgramHookHandler", "WARP restore launch failed", t);

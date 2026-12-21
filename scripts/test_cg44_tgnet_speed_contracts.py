@@ -166,7 +166,8 @@ class Cg44TgnetSpeedContractsTest(unittest.TestCase):
             self.assertIn("// colgram-cg43-instant-send-media", inst_fn)
             self.assertIn("// colgram-cg44-instant-media-chat-rpcs", inst_fn)
             safe_cb_fn = _extract_method(cm, "private static boolean colgramIsSafeInstantCallbackRequest(TLObject object)")
-            self.assertIn("TLRPC.TL_messages_sendMessage", safe_cb_fn)
+            self.assertIn("// colgram-cg57-stagequeue-callback-safety", cm)
+            self.assertIn("return false;", safe_cb_fn)
             self.assertNotIn("TLRPC.TL_messages_getHistory", safe_cb_fn)
             for required_rpc in (
                 "TLRPC.TL_messages_sendMessage",

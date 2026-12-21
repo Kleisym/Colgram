@@ -269,6 +269,72 @@ public class ColgramConfig {
 
     private static volatile Object prefChangeListener;
 
+    /** Type-safe {@link SharedPreferences#getBoolean} that strips corrupted wrong-type entries instead of throwing. */
+    public static boolean safeGetBoolean(SharedPreferences sp, String key, boolean def) {
+        if (sp == null || key == null) return def;
+        try {
+            return sp.getBoolean(key, def);
+        } catch (ClassCastException e) {
+            try { sp.edit().remove(key).apply(); } catch (Throwable ignored) {}
+            return def;
+        }
+    }
+
+    /** Type-safe {@link SharedPreferences#getInt} that strips corrupted wrong-type entries instead of throwing. */
+    public static int safeGetInt(SharedPreferences sp, String key, int def) {
+        if (sp == null || key == null) return def;
+        try {
+            return sp.getInt(key, def);
+        } catch (ClassCastException e) {
+            try { sp.edit().remove(key).apply(); } catch (Throwable ignored) {}
+            return def;
+        }
+    }
+
+    /** Type-safe {@link SharedPreferences#getLong} that strips corrupted wrong-type entries instead of throwing. */
+    public static long safeGetLong(SharedPreferences sp, String key, long def) {
+        if (sp == null || key == null) return def;
+        try {
+            return sp.getLong(key, def);
+        } catch (ClassCastException e) {
+            try { sp.edit().remove(key).apply(); } catch (Throwable ignored) {}
+            return def;
+        }
+    }
+
+    /** Type-safe {@link SharedPreferences#getFloat} that strips corrupted wrong-type entries instead of throwing. */
+    public static float safeGetFloat(SharedPreferences sp, String key, float def) {
+        if (sp == null || key == null) return def;
+        try {
+            return sp.getFloat(key, def);
+        } catch (ClassCastException e) {
+            try { sp.edit().remove(key).apply(); } catch (Throwable ignored) {}
+            return def;
+        }
+    }
+
+    /** Type-safe {@link SharedPreferences#getString} that strips corrupted wrong-type entries instead of throwing. */
+    public static String safeGetString(SharedPreferences sp, String key, String def) {
+        if (sp == null || key == null) return def;
+        try {
+            return sp.getString(key, def);
+        } catch (ClassCastException e) {
+            try { sp.edit().remove(key).apply(); } catch (Throwable ignored) {}
+            return def;
+        }
+    }
+
+    /** Type-safe {@link SharedPreferences#getStringSet} that strips corrupted wrong-type entries instead of throwing. */
+    public static java.util.Set<String> safeGetStringSet(SharedPreferences sp, String key, java.util.Set<String> def) {
+        if (sp == null || key == null) return def;
+        try {
+            return sp.getStringSet(key, def);
+        } catch (ClassCastException e) {
+            try { sp.edit().remove(key).apply(); } catch (Throwable ignored) {}
+            return def;
+        }
+    }
+
     public static void init(Context context) {
         if (!initialized && context != null) {
             synchronized (INIT_LOCK) {
@@ -289,16 +355,19 @@ public class ColgramConfig {
                             loadAllCachedPrefs(sp);
                         } catch (Throwable loadErr) {
                             logInitFailure("loadAllCachedPrefs failed", loadErr);
-                            return;
                         }
                         try {
                             if (prefChangeListener == null) {
                                 prefChangeListener = (SharedPreferences.OnSharedPreferenceChangeListener) (sharedPreferences, key) -> {
                                     if (sharedPreferences == null) return;
-                                    if (key == null) {
-                                        loadAllCachedPrefs(sharedPreferences);
-                                    } else {
-                                        updateCachedKey(sharedPreferences, key);
+                                    try {
+                                        if (key == null) {
+                                            loadAllCachedPrefs(sharedPreferences);
+                                        } else {
+                                            updateCachedKey(sharedPreferences, key);
+                                        }
+                                    } catch (Throwable listenerErr) {
+                                        logInitFailure("prefChangeListener failed for key=" + key, listenerErr);
                                     }
                                 };
                             }
@@ -339,7 +408,11 @@ public class ColgramConfig {
             if (appCtx == null) appCtx = context;
             synchronized (INIT_LOCK) {
                 appContextRef = appCtx;
-                prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+                try {
+                    prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+                } catch (Throwable t) {
+                    logInitFailure("reloadFromDisk getSharedPreferences failed", t);
+                }
             }
         }
         reloadFromDisk();
@@ -350,11 +423,23 @@ public class ColgramConfig {
         synchronized (INIT_LOCK) {
             SharedPreferences sp = prefs;
             if (sp == null && appContextRef != null) {
-                sp = appContextRef.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+                try {
+                    sp = appContextRef.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+                } catch (Throwable t) {
+                    logInitFailure("reloadFromDisk getSharedPreferences failed", t);
+                }
             }
             if (sp != null) {
-                applyStartupMigrations(sp);
-                loadAllCachedPrefs(sp);
+                try {
+                    applyStartupMigrations(sp);
+                } catch (Throwable migErr) {
+                    logInitFailure("reloadFromDisk migration failed", migErr);
+                }
+                try {
+                    loadAllCachedPrefs(sp);
+                } catch (Throwable loadErr) {
+                    logInitFailure("reloadFromDisk loadAllCachedPrefs failed", loadErr);
+                }
                 prefs = sp;
                 initialized = true;
             }
@@ -364,9 +449,9 @@ public class ColgramConfig {
     /** Executes one-time preference migrations safely before cached reads or dependent configs run. */
     public static void applyStartupMigrations(SharedPreferences sp) {
         if (sp == null) return;
-        final boolean upgradingPreHygiene = sp.getBoolean("colgram_defaults_v3_migrated", false);
+        final boolean upgradingPreHygiene = safeGetBoolean(sp, "colgram_defaults_v3_migrated", false);
         // Upgrade defaults once so anti-delete self-preserve & auto-compress storage are ON by default.
-        if (!sp.getBoolean("colgram_defaults_v3_migrated", false)) {
+        if (!safeGetBoolean(sp, "colgram_defaults_v3_migrated", false)) {
             SharedPreferences.Editor v3Ed = sp.edit()
                     .putBoolean(KEY_ANTI_DELETE_ENABLED, true)
                     .putBoolean(KEY_ANTI_DELETE_SELF, true)
@@ -380,9 +465,9 @@ public class ColgramConfig {
             v3Ed.apply();
         }
         // Record any pre-v4 Unlimited Memory opt-in BEFORE applying v4 hard-cap defaults so upgrades preserve it.
-        if (!sp.getBoolean("colgram_defaults_v4_cap_migrated", false)) {
+        if (!safeGetBoolean(sp, "colgram_defaults_v4_cap_migrated", false)) {
             boolean prevUnlimited = sp.contains(KEY_UNLIMITED_MEMORY)
-                    && sp.getBoolean(KEY_UNLIMITED_MEMORY, false);
+                    && safeGetBoolean(sp, KEY_UNLIMITED_MEMORY, false);
             sp.edit()
                     .putBoolean(KEY_PRE_V4_UNLIMITED_OPTIN, prevUnlimited)
                     .putBoolean(KEY_UNLIMITED_MEMORY, prevUnlimited)
@@ -393,9 +478,9 @@ public class ColgramConfig {
         // One-time v5 Singular Infinite Cloud Storage rescue migration:
         // legacy ci183/v4 unlimited_memory_enabled=true left phones uncapped at 0L cap (3 GB+ bloat).
         // Rescue to Singular 512 MB cap unless explicitly set uncapped AFTER v5 migration.
-        if (!sp.getBoolean(KEY_SINGULAR_STORAGE_V5_MIGRATED, false)) {
-            boolean explicitUncapped = sp.getBoolean(KEY_EXPLICIT_UNCAPPED_LOCAL_V5, false);
-            boolean wasUnlimited = sp.getBoolean(KEY_UNLIMITED_MEMORY, false);
+        if (!safeGetBoolean(sp, KEY_SINGULAR_STORAGE_V5_MIGRATED, false)) {
+            boolean explicitUncapped = safeGetBoolean(sp, KEY_EXPLICIT_UNCAPPED_LOCAL_V5, false);
+            boolean wasUnlimited = safeGetBoolean(sp, KEY_UNLIMITED_MEMORY, false);
             SharedPreferences.Editor v5Ed = sp.edit()
                     .putBoolean(KEY_SINGULAR_STORAGE_V5_MIGRATED, true)
                     .putBoolean("auto_compress_storage_enabled", true);
@@ -408,9 +493,9 @@ public class ColgramConfig {
             v5Ed.apply();
         }
         // One-time v6 CG20 storage cap alignment alongside ColgramShieldConfig v6 migration
-        if (!sp.getBoolean("colgram_singular_storage_v6_migrated", false)) {
-            boolean explicitUncapped = sp.getBoolean(KEY_EXPLICIT_UNCAPPED_LOCAL_V5, false);
-            boolean wasUnlimited = sp.getBoolean(KEY_UNLIMITED_MEMORY, false);
+        if (!safeGetBoolean(sp, "colgram_singular_storage_v6_migrated", false)) {
+            boolean explicitUncapped = safeGetBoolean(sp, KEY_EXPLICIT_UNCAPPED_LOCAL_V5, false);
+            boolean wasUnlimited = safeGetBoolean(sp, KEY_UNLIMITED_MEMORY, false);
             SharedPreferences.Editor v6Ed = sp.edit()
                     .putBoolean("colgram_singular_storage_v6_migrated", true);
             if (!explicitUncapped && wasUnlimited) {
@@ -421,13 +506,13 @@ public class ColgramConfig {
         }
         // One-time safety migration: lead auto-forwarding to Saved Messages must be strictly opt-in
         // so messages from other chats are NEVER silently forwarded into Saved Messages by default.
-        if (!sp.getBoolean("colgram_save_leads_optin_v1", false)) {
+        if (!safeGetBoolean(sp, "colgram_save_leads_optin_v1", false)) {
             sp.edit()
                     .putBoolean(KEY_COLEMAILER_SAVE_LEADS, false)
                     .putBoolean("colgram_save_leads_optin_v1", true)
                     .apply();
         }
-        if (!sp.getBoolean(KEY_LIVE_WALLPAPER_WAVES_MIGRATED, false)) {
+        if (!safeGetBoolean(sp, KEY_LIVE_WALLPAPER_WAVES_MIGRATED, false)) {
             SharedPreferences.Editor lwEd = sp.edit()
                     .putBoolean(KEY_LIVE_WALLPAPER_WAVES_MIGRATED, true);
             if (!sp.contains(KEY_LIVE_WALLPAPER_STYLE)) {
@@ -435,7 +520,7 @@ public class ColgramConfig {
             }
             lwEd.apply();
         }
-        if (!sp.getBoolean(KEY_CLOAK_REINIT_MIGRATED, false)) {
+        if (!safeGetBoolean(sp, KEY_CLOAK_REINIT_MIGRATED, false)) {
             sp.edit()
                     .putBoolean(KEY_CLOAK_REINIT_MIGRATED, true)
                     .apply();
@@ -443,16 +528,16 @@ public class ColgramConfig {
         // One-time session hygiene migration: eliminate auto-fired phone privacy RPCs,
         // normalize legacy "SDK N (Android M)" strings to "SDK N", strip raw bot_token_prefill
         // duplicate, and seal helper_bot_token.
-        if (!sp.getBoolean("colgram_session_hygiene_v1", false)) {
+        if (!safeGetBoolean(sp, "colgram_session_hygiene_v1", false)) {
             SharedPreferences.Editor hygEd = sp.edit();
             hygEd.remove("bot_token_prefill");
             hygEd.putBoolean("colgram_session_hygiene_v1", true);
             if (sp.contains(KEY_SPOOF_SYSTEM_VERSION)) {
-                String rawSys = sp.getString(KEY_SPOOF_SYSTEM_VERSION, DEFAULT_SYSTEM_VERSION);
+                String rawSys = safeGetString(sp, KEY_SPOOF_SYSTEM_VERSION, DEFAULT_SYSTEM_VERSION);
                 hygEd.putString(KEY_SPOOF_SYSTEM_VERSION,
                         ColgramSessionHygiene.normalizeAndroidSystemVersion(rawSys));
             }
-            String existingHelperTok = sp.getString(KEY_COLEMAILER_BOT_TOKEN, "");
+            String existingHelperTok = safeGetString(sp, KEY_COLEMAILER_BOT_TOKEN, "");
             if (existingHelperTok != null && !existingHelperTok.isEmpty()
                     && !existingHelperTok.startsWith(BOT_SECRET_PREFIX)) {
                 String sealedTok = sealBotSecret(existingHelperTok);
@@ -460,7 +545,7 @@ public class ColgramConfig {
                     hygEd.putString(KEY_COLEMAILER_BOT_TOKEN, sealedTok);
                 }
             }
-            if (upgradingPreHygiene && !sp.getBoolean(KEY_MAX_ANONYMITY, false)) {
+            if (upgradingPreHygiene && !safeGetBoolean(sp, KEY_MAX_ANONYMITY, false)) {
                 hygEd.putBoolean(KEY_AUTO_HIDE_PHONE, false);
                 hygEd.putBoolean(KEY_STEALTH_STORIES, false);
             }
@@ -470,10 +555,10 @@ public class ColgramConfig {
         // - Fresh installs and users downgraded by v1 get Cloak ON by default (unless explicit toggle saved)
         // - Fresh installs select one stable random hardware profile via SecureRandom (anti-monoculture)
         // - Legacy marketing model aliases are canonicalized to hardware Build.MANUFACTURER + Build.MODEL
-        if (!sp.getBoolean(KEY_CLOAK_V3_DEFAULT_ON_MIGRATED, false)) {
+        if (!safeGetBoolean(sp, KEY_CLOAK_V3_DEFAULT_ON_MIGRATED, false)) {
             SharedPreferences.Editor v3CloakEd = sp.edit();
             v3CloakEd.putBoolean(KEY_CLOAK_V3_DEFAULT_ON_MIGRATED, true);
-            boolean userExplicit = sp.getBoolean(KEY_CLOAK_USER_EXPLICIT, false);
+            boolean userExplicit = safeGetBoolean(sp, KEY_CLOAK_USER_EXPLICIT, false);
             if (!userExplicit) {
                 v3CloakEd.putBoolean(KEY_CLOAK_ENABLED, true);
             }
@@ -482,10 +567,10 @@ public class ColgramConfig {
                 v3CloakEd.putString(KEY_SPOOF_MODEL, rnd.model);
                 v3CloakEd.putString(KEY_SPOOF_SYSTEM_VERSION, rnd.systemVersion);
             } else {
-                String rawModel = sp.getString(KEY_SPOOF_MODEL, DEFAULT_MODEL);
+                String rawModel = safeGetString(sp, KEY_SPOOF_MODEL, DEFAULT_MODEL);
                 String canonicalModel = ColgramCloak.canonicalizeModel(rawModel);
                 String canonicalSys = ColgramCloak.getSystemVersionForModel(
-                        canonicalModel, sp.getString(KEY_SPOOF_SYSTEM_VERSION, ""));
+                        canonicalModel, safeGetString(sp, KEY_SPOOF_SYSTEM_VERSION, ""));
                 v3CloakEd.putString(KEY_SPOOF_MODEL, canonicalModel);
                 v3CloakEd.putString(KEY_SPOOF_SYSTEM_VERSION, canonicalSys);
             }
@@ -564,118 +649,118 @@ public class ColgramConfig {
 
     private static void loadAllCachedPrefs(SharedPreferences p) {
         if (p == null) return;
-        cloakEnabled = p.getBoolean(KEY_CLOAK_ENABLED, true);
-        cloakUserExplicit = p.getBoolean(KEY_CLOAK_USER_EXPLICIT, false);
-        spoofDeviceModel = ColgramCloak.canonicalizeModel(p.getString(KEY_SPOOF_MODEL, DEFAULT_MODEL));
+        cloakEnabled = safeGetBoolean(p, KEY_CLOAK_ENABLED, true);
+        cloakUserExplicit = safeGetBoolean(p, KEY_CLOAK_USER_EXPLICIT, false);
+        spoofDeviceModel = ColgramCloak.canonicalizeModel(safeGetString(p, KEY_SPOOF_MODEL, DEFAULT_MODEL));
         spoofSystemVersion = ColgramCloak.getSystemVersionForModel(
                 spoofDeviceModel,
-                p.getString(KEY_SPOOF_SYSTEM_VERSION, DEFAULT_SYSTEM_VERSION));
-        spoofLang = p.getString(KEY_SPOOF_LANG, DEFAULT_LANG);
-        cloakInitVersionBump = p.getInt(KEY_CLOAK_INIT_BUMP, 0);
-        antiDeleteEnabled = p.getBoolean(KEY_ANTI_DELETE_ENABLED, true);
-        editHistoryEnabled = p.getBoolean(KEY_EDIT_HISTORY_ENABLED, true);
-        antiDeleteHighlightEnabled = p.getBoolean(KEY_ANTI_DELETE_HIGHLIGHT, true);
-        antiDeleteWipeEnabled = p.getBoolean(KEY_ANTI_DELETE_WIPE, false);
-        chatWallpaperEnabled = p.getBoolean(KEY_CHAT_WALLPAPER_ENABLED, true);
-        preserveMediaEnabled = p.getBoolean(KEY_PRESERVE_MEDIA, true);
-        antiDeleteMaxMediaMb = clampAntiDeleteMaxMediaMb(p.getInt(KEY_ANTI_DELETE_MAX_MEDIA_MB, DEFAULT_ANTI_DELETE_MAX_MEDIA_MB));
-        autoPinNeverExpire = p.getBoolean(KEY_AUTO_PIN_NEVER_EXPIRE, true);
-        antiDeleteGroupsChannelsMediaEnabled = p.getBoolean(KEY_ANTI_DELETE_GROUPS_CHANNELS_MEDIA, false);
-        ghostReadEnabled = p.getBoolean(KEY_GHOST_READ, false);
-        ghostTypingEnabled = p.getBoolean(KEY_GHOST_TYPING, false);
-        ghostOnlineEnabled = p.getBoolean(KEY_GHOST_ONLINE, false);
-        alwaysOnlineEnabled = !ghostOnlineEnabled && p.getBoolean(KEY_ALWAYS_ONLINE, false);
-        observedLastSeenEnabled = p.getBoolean(KEY_OBSERVED_LAST_SEEN, true);
-        bypassFlagSecureEnabled = p.getBoolean(KEY_BYPASS_FLAG_SECURE, true);
-        contactSyncOptInEnabled = p.getBoolean(KEY_CONTACT_SYNC_OPT_IN, false);
-        colemailerCommandsEnabled = p.getBoolean(KEY_COLEMAILER_COMMANDS, true);
-        defenderBackgroundHealEnabled = p.getBoolean(KEY_DEFENDER_BG_HEAL, true);
-        autoHidePhoneEnabled = p.getBoolean(KEY_AUTO_HIDE_PHONE, false);
-        sandboxStorageEnabled = p.getBoolean(KEY_SANDBOX_STORAGE_ENABLED, true);
-        customStorageDir = p.getString(KEY_CUSTOM_STORAGE_DIR, DEFAULT_STORAGE_FOLDER);
-        builtinProxyEnabled = p.getBoolean(KEY_BUILTIN_PROXY_ENABLED, true);
-        dohEnabled = p.getBoolean(KEY_DOH_ENABLED, true);
-        proxyBrowserEnabled = p.getBoolean(KEY_PROXY_BROWSER_ENABLED, true);
-        systemDpiVpnEnabled = p.getBoolean(KEY_SYSTEM_DPI_VPN_ENABLED, false);
-        netPulseMobileV2Enabled = p.getBoolean(KEY_NETPULSE_MOBILE_V2, true);
-        customMasqueEdge = p.getString(KEY_CUSTOM_MASQUE_EDGE, "");
-        updateRepo = p.getString(KEY_UPDATE_REPO, DEFAULT_UPDATE_REPO);
-        autoUpdateEnabled = p.getBoolean(KEY_AUTO_UPDATE_ENABLED, true);
-        cyberThemeEnabled = p.getBoolean(KEY_CYBER_THEME_ENABLED, false);
-        pendingUpstreamTag = p.getString(KEY_PENDING_UPSTREAM_TAG, null);
-        miniAppPipEnabled = p.getBoolean(KEY_MINIAPP_PIP_ENABLED, true);
-        miniAppPipMaxWindows = p.getInt(KEY_MINIAPP_PIP_MAX, 0);
-        autoReplyEnabled = p.getBoolean(KEY_AUTO_REPLY_ENABLED, false);
-        autoReplyText = p.getString(KEY_AUTO_REPLY_TEXT, DEFAULT_AUTO_REPLY_TEXT);
-        autoReplyInGroups = p.getBoolean(KEY_AUTO_REPLY_GROUPS, false);
-        autoReplyCooldownSec = p.getInt(KEY_AUTO_REPLY_COOLDOWN, 300);
-        autoReplyScheduleEnabled = p.getBoolean(KEY_AUTO_REPLY_SCHEDULE, false);
-        autoReplyOnlyWhenAway = p.getBoolean(KEY_AUTO_REPLY_ONLY_AWAY, false);
-        autoReplyStartMin = p.getInt(KEY_AUTO_REPLY_START_MIN, 22 * 60);
-        autoReplyEndMin = p.getInt(KEY_AUTO_REPLY_END_MIN, 9 * 60);
-        autoReplyAwayText = p.getString(KEY_AUTO_REPLY_AWAY_TEXT, DEFAULT_AUTO_REPLY_AWAY_TEXT);
-        autoReplyAudience = p.getInt(KEY_AUTO_REPLY_AUDIENCE, ColgramAutoReplyPolicy.AUDIENCE_ALL);
-        autoReplyToBots = p.getBoolean(KEY_AUTO_REPLY_BOTS, false);
-        autoReplyBlacklist = p.getString(KEY_AUTO_REPLY_BLACKLIST, "");
-        liveWallpaperStyle = p.getInt(KEY_LIVE_WALLPAPER_STYLE, ColgramLiveWallpaper.STYLE_AURORA);
-        keywordAlertsEnabled = p.getBoolean(KEY_KEYWORD_ALERTS, false);
-        keywordAlertsList = p.getString(KEY_KEYWORD_ALERTS_LIST, "");
+                safeGetString(p, KEY_SPOOF_SYSTEM_VERSION, DEFAULT_SYSTEM_VERSION));
+        spoofLang = safeGetString(p, KEY_SPOOF_LANG, DEFAULT_LANG);
+        cloakInitVersionBump = safeGetInt(p, KEY_CLOAK_INIT_BUMP, 0);
+        antiDeleteEnabled = safeGetBoolean(p, KEY_ANTI_DELETE_ENABLED, true);
+        editHistoryEnabled = safeGetBoolean(p, KEY_EDIT_HISTORY_ENABLED, true);
+        antiDeleteHighlightEnabled = safeGetBoolean(p, KEY_ANTI_DELETE_HIGHLIGHT, true);
+        antiDeleteWipeEnabled = safeGetBoolean(p, KEY_ANTI_DELETE_WIPE, false);
+        chatWallpaperEnabled = safeGetBoolean(p, KEY_CHAT_WALLPAPER_ENABLED, true);
+        preserveMediaEnabled = safeGetBoolean(p, KEY_PRESERVE_MEDIA, true);
+        antiDeleteMaxMediaMb = clampAntiDeleteMaxMediaMb(safeGetInt(p, KEY_ANTI_DELETE_MAX_MEDIA_MB, DEFAULT_ANTI_DELETE_MAX_MEDIA_MB));
+        autoPinNeverExpire = safeGetBoolean(p, KEY_AUTO_PIN_NEVER_EXPIRE, true);
+        antiDeleteGroupsChannelsMediaEnabled = safeGetBoolean(p, KEY_ANTI_DELETE_GROUPS_CHANNELS_MEDIA, false);
+        ghostReadEnabled = safeGetBoolean(p, KEY_GHOST_READ, false);
+        ghostTypingEnabled = safeGetBoolean(p, KEY_GHOST_TYPING, false);
+        ghostOnlineEnabled = safeGetBoolean(p, KEY_GHOST_ONLINE, false);
+        alwaysOnlineEnabled = !ghostOnlineEnabled && safeGetBoolean(p, KEY_ALWAYS_ONLINE, false);
+        observedLastSeenEnabled = safeGetBoolean(p, KEY_OBSERVED_LAST_SEEN, true);
+        bypassFlagSecureEnabled = safeGetBoolean(p, KEY_BYPASS_FLAG_SECURE, true);
+        contactSyncOptInEnabled = safeGetBoolean(p, KEY_CONTACT_SYNC_OPT_IN, false);
+        colemailerCommandsEnabled = safeGetBoolean(p, KEY_COLEMAILER_COMMANDS, true);
+        defenderBackgroundHealEnabled = safeGetBoolean(p, KEY_DEFENDER_BG_HEAL, true);
+        autoHidePhoneEnabled = safeGetBoolean(p, KEY_AUTO_HIDE_PHONE, false);
+        sandboxStorageEnabled = safeGetBoolean(p, KEY_SANDBOX_STORAGE_ENABLED, true);
+        customStorageDir = safeGetString(p, KEY_CUSTOM_STORAGE_DIR, DEFAULT_STORAGE_FOLDER);
+        builtinProxyEnabled = safeGetBoolean(p, KEY_BUILTIN_PROXY_ENABLED, true);
+        dohEnabled = safeGetBoolean(p, KEY_DOH_ENABLED, true);
+        proxyBrowserEnabled = safeGetBoolean(p, KEY_PROXY_BROWSER_ENABLED, true);
+        systemDpiVpnEnabled = safeGetBoolean(p, KEY_SYSTEM_DPI_VPN_ENABLED, false);
+        netPulseMobileV2Enabled = safeGetBoolean(p, KEY_NETPULSE_MOBILE_V2, true);
+        customMasqueEdge = safeGetString(p, KEY_CUSTOM_MASQUE_EDGE, "");
+        updateRepo = safeGetString(p, KEY_UPDATE_REPO, DEFAULT_UPDATE_REPO);
+        autoUpdateEnabled = safeGetBoolean(p, KEY_AUTO_UPDATE_ENABLED, true);
+        cyberThemeEnabled = safeGetBoolean(p, KEY_CYBER_THEME_ENABLED, false);
+        pendingUpstreamTag = safeGetString(p, KEY_PENDING_UPSTREAM_TAG, null);
+        miniAppPipEnabled = safeGetBoolean(p, KEY_MINIAPP_PIP_ENABLED, true);
+        miniAppPipMaxWindows = safeGetInt(p, KEY_MINIAPP_PIP_MAX, 0);
+        autoReplyEnabled = safeGetBoolean(p, KEY_AUTO_REPLY_ENABLED, false);
+        autoReplyText = safeGetString(p, KEY_AUTO_REPLY_TEXT, DEFAULT_AUTO_REPLY_TEXT);
+        autoReplyInGroups = safeGetBoolean(p, KEY_AUTO_REPLY_GROUPS, false);
+        autoReplyCooldownSec = safeGetInt(p, KEY_AUTO_REPLY_COOLDOWN, 300);
+        autoReplyScheduleEnabled = safeGetBoolean(p, KEY_AUTO_REPLY_SCHEDULE, false);
+        autoReplyOnlyWhenAway = safeGetBoolean(p, KEY_AUTO_REPLY_ONLY_AWAY, false);
+        autoReplyStartMin = safeGetInt(p, KEY_AUTO_REPLY_START_MIN, 22 * 60);
+        autoReplyEndMin = safeGetInt(p, KEY_AUTO_REPLY_END_MIN, 9 * 60);
+        autoReplyAwayText = safeGetString(p, KEY_AUTO_REPLY_AWAY_TEXT, DEFAULT_AUTO_REPLY_AWAY_TEXT);
+        autoReplyAudience = safeGetInt(p, KEY_AUTO_REPLY_AUDIENCE, ColgramAutoReplyPolicy.AUDIENCE_ALL);
+        autoReplyToBots = safeGetBoolean(p, KEY_AUTO_REPLY_BOTS, false);
+        autoReplyBlacklist = safeGetString(p, KEY_AUTO_REPLY_BLACKLIST, "");
+        liveWallpaperStyle = safeGetInt(p, KEY_LIVE_WALLPAPER_STYLE, ColgramLiveWallpaper.STYLE_AURORA);
+        keywordAlertsEnabled = safeGetBoolean(p, KEY_KEYWORD_ALERTS, false);
+        keywordAlertsList = safeGetString(p, KEY_KEYWORD_ALERTS_LIST, "");
         keywordAlertsTokens = parseKeywordAlertTokens(keywordAlertsList);
-        messageLoggerEnabled = p.getBoolean(KEY_MESSAGE_LOGGER, false);
-        warpEnabled = p.getBoolean(KEY_WARP_ENABLED, false);
+        messageLoggerEnabled = safeGetBoolean(p, KEY_MESSAGE_LOGGER, false);
+        warpEnabled = safeGetBoolean(p, KEY_WARP_ENABLED, false);
         botTokenPrefill = DEFAULT_BOT_TOKEN;
-        autoProxyEnabled = p.getBoolean(KEY_AUTO_PROXY, false);
-        strictProxySecurityEnabled = p.getBoolean(KEY_STRICT_PROXY_SECURITY, true);
-        browserRouteMode = p.getString(KEY_BROWSER_ROUTE, "LOCAL_DPI");
-        browserRouteSocks = p.getString(KEY_BROWSER_ROUTE_SOCKS, "");
-        maxAnonymityEnabled = p.getBoolean(KEY_MAX_ANONYMITY, false);
-        saveOneTimeMediaEnabled = p.getBoolean(KEY_SAVE_ONETIME_MEDIA, true);
-        hideScreenshotNotifyEnabled = p.getBoolean(KEY_HIDE_SCREENSHOT_NOTIFY, true);
-        stealthStoriesEnabled = p.getBoolean(KEY_STEALTH_STORIES, false);
-        forwardNoQuoteEnabled = p.getBoolean(KEY_FORWARD_NO_QUOTE, false);
-        hidePhoneLocalEnabled = p.getBoolean(KEY_HIDE_PHONE_LOCAL, false);
-        antiDeleteSelfEnabled = p.getBoolean(KEY_ANTI_DELETE_SELF, true);
-        confirmCallsEnabled = p.getBoolean(KEY_CONFIRM_CALLS, false);
-        confirmStickersEnabled = p.getBoolean(KEY_CONFIRM_STICKERS, false);
-        confirmLinksEnabled = p.getBoolean(KEY_CONFIRM_LINKS, false);
-        tlsMimicEnabled = p.getBoolean(KEY_TLS_MIMIC, true);
-        ipv6BypassEnabled = p.getBoolean(KEY_IPV6_BYPASS, false);
-        dcRemapEnabled = p.getBoolean(KEY_DC_REMAP, false);
+        autoProxyEnabled = safeGetBoolean(p, KEY_AUTO_PROXY, false);
+        strictProxySecurityEnabled = safeGetBoolean(p, KEY_STRICT_PROXY_SECURITY, true);
+        browserRouteMode = safeGetString(p, KEY_BROWSER_ROUTE, "LOCAL_DPI");
+        browserRouteSocks = safeGetString(p, KEY_BROWSER_ROUTE_SOCKS, "");
+        maxAnonymityEnabled = safeGetBoolean(p, KEY_MAX_ANONYMITY, false);
+        saveOneTimeMediaEnabled = safeGetBoolean(p, KEY_SAVE_ONETIME_MEDIA, true);
+        hideScreenshotNotifyEnabled = safeGetBoolean(p, KEY_HIDE_SCREENSHOT_NOTIFY, true);
+        stealthStoriesEnabled = safeGetBoolean(p, KEY_STEALTH_STORIES, false);
+        forwardNoQuoteEnabled = safeGetBoolean(p, KEY_FORWARD_NO_QUOTE, false);
+        hidePhoneLocalEnabled = safeGetBoolean(p, KEY_HIDE_PHONE_LOCAL, false);
+        antiDeleteSelfEnabled = safeGetBoolean(p, KEY_ANTI_DELETE_SELF, true);
+        confirmCallsEnabled = safeGetBoolean(p, KEY_CONFIRM_CALLS, false);
+        confirmStickersEnabled = safeGetBoolean(p, KEY_CONFIRM_STICKERS, false);
+        confirmLinksEnabled = safeGetBoolean(p, KEY_CONFIRM_LINKS, false);
+        tlsMimicEnabled = safeGetBoolean(p, KEY_TLS_MIMIC, true);
+        ipv6BypassEnabled = safeGetBoolean(p, KEY_IPV6_BYPASS, false);
+        dcRemapEnabled = safeGetBoolean(p, KEY_DC_REMAP, false);
         dcRemapLoaded = true;
-        relayUrl = p.getString(KEY_RELAY_URL, "");
-        spamGuardEnabled = p.getBoolean(KEY_SPAM_GUARD, true);
-        notificationAdFilterEnabled = p.getBoolean(KEY_COLEMAILER_NOTIF_FILTER, false);
-        saveLeadsEnabled = p.getBoolean(KEY_COLEMAILER_SAVE_LEADS, false);
-        broadcasterEnabled = p.getBoolean(KEY_COLEMAILER_BROADCASTER, false);
-        autoSubEnabled = p.getBoolean(KEY_COLEMAILER_AUTOSUB, false);
-        defaultMuteMode = p.getString(KEY_COLEMAILER_MUTE_MODE, "silent");
-        helperBotToken = unsealBotSecret(p.getString(KEY_COLEMAILER_BOT_TOKEN, ""));
-        colemailerState = p.getString(KEY_COLEMAILER_STATE, "");
+        relayUrl = safeGetString(p, KEY_RELAY_URL, "");
+        spamGuardEnabled = safeGetBoolean(p, KEY_SPAM_GUARD, true);
+        notificationAdFilterEnabled = safeGetBoolean(p, KEY_COLEMAILER_NOTIF_FILTER, false);
+        saveLeadsEnabled = safeGetBoolean(p, KEY_COLEMAILER_SAVE_LEADS, false);
+        broadcasterEnabled = safeGetBoolean(p, KEY_COLEMAILER_BROADCASTER, false);
+        autoSubEnabled = safeGetBoolean(p, KEY_COLEMAILER_AUTOSUB, false);
+        defaultMuteMode = safeGetString(p, KEY_COLEMAILER_MUTE_MODE, "silent");
+        helperBotToken = unsealBotSecret(safeGetString(p, KEY_COLEMAILER_BOT_TOKEN, ""));
+        colemailerState = safeGetString(p, KEY_COLEMAILER_STATE, "");
         unlimitedMemoryConfigured = p.contains(KEY_UNLIMITED_MEMORY);
-        unlimitedMemoryEnabled = p.getBoolean(KEY_UNLIMITED_MEMORY, false);
-        preV4UnlimitedOptIn = p.getBoolean(KEY_PRE_V4_UNLIMITED_OPTIN, false);
-        explicitUncappedLocalV5 = p.getBoolean(KEY_EXPLICIT_UNCAPPED_LOCAL_V5, false);
-        autoCompressStorageEnabled = p.getBoolean("auto_compress_storage_enabled", true);
-        alwaysBackgroundEnabled = p.getBoolean(KEY_ALWAYS_BACKGROUND, true);
-        pinnedBackgroundNotificationEnabled = p.getBoolean(KEY_PINNED_BG_NOTIFICATION, false);
-        lastAutoUpdateCheckMs = p.getLong(KEY_LAST_UPDATE_CHECK_MS, 0L);
-        showMessageSecondsEnabled = p.getBoolean(KEY_SHOW_MESSAGE_SECONDS, false);
-        showMessageIdEnabled = p.getBoolean(KEY_SHOW_MESSAGE_ID, true);
-        defenderEnabled = p.getBoolean(KEY_DEFENDER_ENABLED, true);
-        defenderAutoCloseEnabled = p.getBoolean(KEY_DEFENDER_AUTO_CLOSE, true);
-        defenderBlockVoipP2pEnabled = p.getBoolean(KEY_DEFENDER_BLOCK_VOIP_P2P, true);
-        defenderBlockBotLocationEnabled = p.getBoolean(KEY_DEFENDER_BLOCK_BOT_LOCATION, true);
-        defenderStripTrackersEnabled = p.getBoolean(KEY_DEFENDER_STRIP_TRACKERS, true);
-        defenderWebViewHardeningEnabled = p.getBoolean(KEY_DEFENDER_WEBVIEW_HARDENING, true);
-        defenderLastScanMs = p.getLong(KEY_DEFENDER_LAST_SCAN_MS, 0L);
-        defenderFixedTotal = p.getInt(KEY_DEFENDER_FIXED_TOTAL, 0);
-        defenderTrackersStripped = p.getInt(KEY_DEFENDER_TRACKERS_STRIPPED, 0);
-        defenderP2pBlocked = p.getInt(KEY_DEFENDER_P2P_BLOCKED, 0);
-        quickBarEnabled = p.getBoolean(KEY_QUICK_BAR_ENABLED, true);
-        quickBarItems = parseQuickBarItems(p.getString(KEY_QUICK_BAR_ITEMS, DEFAULT_QUICK_BAR_ITEMS));
-        fakeChatEnabled = p.getBoolean(KEY_FAKE_CHAT_ENABLED, false);
-        excludeStockTelegramFromVpn = p.getBoolean(KEY_EXCLUDE_STOCK_TG_FROM_VPN, false);
-        filterOtherTelegramAppsEnabled = p.getBoolean(KEY_FILTER_OTHER_TG_APPS, false);
+        unlimitedMemoryEnabled = safeGetBoolean(p, KEY_UNLIMITED_MEMORY, false);
+        preV4UnlimitedOptIn = safeGetBoolean(p, KEY_PRE_V4_UNLIMITED_OPTIN, false);
+        explicitUncappedLocalV5 = safeGetBoolean(p, KEY_EXPLICIT_UNCAPPED_LOCAL_V5, false);
+        autoCompressStorageEnabled = safeGetBoolean(p, "auto_compress_storage_enabled", true);
+        alwaysBackgroundEnabled = safeGetBoolean(p, KEY_ALWAYS_BACKGROUND, true);
+        pinnedBackgroundNotificationEnabled = safeGetBoolean(p, KEY_PINNED_BG_NOTIFICATION, false);
+        lastAutoUpdateCheckMs = safeGetLong(p, KEY_LAST_UPDATE_CHECK_MS, 0L);
+        showMessageSecondsEnabled = safeGetBoolean(p, KEY_SHOW_MESSAGE_SECONDS, false);
+        showMessageIdEnabled = safeGetBoolean(p, KEY_SHOW_MESSAGE_ID, true);
+        defenderEnabled = safeGetBoolean(p, KEY_DEFENDER_ENABLED, true);
+        defenderAutoCloseEnabled = safeGetBoolean(p, KEY_DEFENDER_AUTO_CLOSE, true);
+        defenderBlockVoipP2pEnabled = safeGetBoolean(p, KEY_DEFENDER_BLOCK_VOIP_P2P, true);
+        defenderBlockBotLocationEnabled = safeGetBoolean(p, KEY_DEFENDER_BLOCK_BOT_LOCATION, true);
+        defenderStripTrackersEnabled = safeGetBoolean(p, KEY_DEFENDER_STRIP_TRACKERS, true);
+        defenderWebViewHardeningEnabled = safeGetBoolean(p, KEY_DEFENDER_WEBVIEW_HARDENING, true);
+        defenderLastScanMs = safeGetLong(p, KEY_DEFENDER_LAST_SCAN_MS, 0L);
+        defenderFixedTotal = safeGetInt(p, KEY_DEFENDER_FIXED_TOTAL, 0);
+        defenderTrackersStripped = safeGetInt(p, KEY_DEFENDER_TRACKERS_STRIPPED, 0);
+        defenderP2pBlocked = safeGetInt(p, KEY_DEFENDER_P2P_BLOCKED, 0);
+        quickBarEnabled = safeGetBoolean(p, KEY_QUICK_BAR_ENABLED, true);
+        quickBarItems = parseQuickBarItems(safeGetString(p, KEY_QUICK_BAR_ITEMS, DEFAULT_QUICK_BAR_ITEMS));
+        fakeChatEnabled = safeGetBoolean(p, KEY_FAKE_CHAT_ENABLED, false);
+        excludeStockTelegramFromVpn = safeGetBoolean(p, KEY_EXCLUDE_STOCK_TG_FROM_VPN, false);
+        filterOtherTelegramAppsEnabled = safeGetBoolean(p, KEY_FILTER_OTHER_TG_APPS, false);
         pinnedEndpointsCache.clear();
         miniAppPipPosCache.clear();
         chatVideoWallpapersCache.clear();
@@ -709,185 +794,185 @@ public class ColgramConfig {
 
     private static void updateCachedKey(SharedPreferences p, String key) {
         switch (key) {
-            case KEY_CLOAK_ENABLED: cloakEnabled = p.getBoolean(KEY_CLOAK_ENABLED, true); break;
-            case KEY_CLOAK_USER_EXPLICIT: cloakUserExplicit = p.getBoolean(KEY_CLOAK_USER_EXPLICIT, false); break;
-            case KEY_SPOOF_MODEL: spoofDeviceModel = ColgramCloak.canonicalizeModel(p.getString(KEY_SPOOF_MODEL, DEFAULT_MODEL)); break;
+            case KEY_CLOAK_ENABLED: cloakEnabled = safeGetBoolean(p, KEY_CLOAK_ENABLED, true); break;
+            case KEY_CLOAK_USER_EXPLICIT: cloakUserExplicit = safeGetBoolean(p, KEY_CLOAK_USER_EXPLICIT, false); break;
+            case KEY_SPOOF_MODEL: spoofDeviceModel = ColgramCloak.canonicalizeModel(safeGetString(p, KEY_SPOOF_MODEL, DEFAULT_MODEL)); break;
             case KEY_SPOOF_SYSTEM_VERSION:
                 spoofSystemVersion = ColgramSessionHygiene.normalizeAndroidSystemVersion(
-                        p.getString(KEY_SPOOF_SYSTEM_VERSION, DEFAULT_SYSTEM_VERSION));
+                        safeGetString(p, KEY_SPOOF_SYSTEM_VERSION, DEFAULT_SYSTEM_VERSION));
                 break;
-            case KEY_SPOOF_LANG: spoofLang = p.getString(KEY_SPOOF_LANG, DEFAULT_LANG); break;
-            case KEY_CLOAK_INIT_BUMP: cloakInitVersionBump = p.getInt(KEY_CLOAK_INIT_BUMP, 0); break;
-            case KEY_ANTI_DELETE_ENABLED: antiDeleteEnabled = p.getBoolean(KEY_ANTI_DELETE_ENABLED, true); break;
-            case KEY_EDIT_HISTORY_ENABLED: editHistoryEnabled = p.getBoolean(KEY_EDIT_HISTORY_ENABLED, true); break;
-            case KEY_ANTI_DELETE_HIGHLIGHT: antiDeleteHighlightEnabled = p.getBoolean(KEY_ANTI_DELETE_HIGHLIGHT, true); break;
-            case KEY_ANTI_DELETE_WIPE: antiDeleteWipeEnabled = p.getBoolean(KEY_ANTI_DELETE_WIPE, false); break;
-            case KEY_CHAT_WALLPAPER_ENABLED: chatWallpaperEnabled = p.getBoolean(KEY_CHAT_WALLPAPER_ENABLED, true); break;
-            case KEY_PRESERVE_MEDIA: preserveMediaEnabled = p.getBoolean(KEY_PRESERVE_MEDIA, true); break;
+            case KEY_SPOOF_LANG: spoofLang = safeGetString(p, KEY_SPOOF_LANG, DEFAULT_LANG); break;
+            case KEY_CLOAK_INIT_BUMP: cloakInitVersionBump = safeGetInt(p, KEY_CLOAK_INIT_BUMP, 0); break;
+            case KEY_ANTI_DELETE_ENABLED: antiDeleteEnabled = safeGetBoolean(p, KEY_ANTI_DELETE_ENABLED, true); break;
+            case KEY_EDIT_HISTORY_ENABLED: editHistoryEnabled = safeGetBoolean(p, KEY_EDIT_HISTORY_ENABLED, true); break;
+            case KEY_ANTI_DELETE_HIGHLIGHT: antiDeleteHighlightEnabled = safeGetBoolean(p, KEY_ANTI_DELETE_HIGHLIGHT, true); break;
+            case KEY_ANTI_DELETE_WIPE: antiDeleteWipeEnabled = safeGetBoolean(p, KEY_ANTI_DELETE_WIPE, false); break;
+            case KEY_CHAT_WALLPAPER_ENABLED: chatWallpaperEnabled = safeGetBoolean(p, KEY_CHAT_WALLPAPER_ENABLED, true); break;
+            case KEY_PRESERVE_MEDIA: preserveMediaEnabled = safeGetBoolean(p, KEY_PRESERVE_MEDIA, true); break;
             case KEY_ANTI_DELETE_MAX_MEDIA_MB:
-                antiDeleteMaxMediaMb = clampAntiDeleteMaxMediaMb(p.getInt(KEY_ANTI_DELETE_MAX_MEDIA_MB, DEFAULT_ANTI_DELETE_MAX_MEDIA_MB));
+                antiDeleteMaxMediaMb = clampAntiDeleteMaxMediaMb(safeGetInt(p, KEY_ANTI_DELETE_MAX_MEDIA_MB, DEFAULT_ANTI_DELETE_MAX_MEDIA_MB));
                 break;
             case KEY_AUTO_PIN_NEVER_EXPIRE:
-                autoPinNeverExpire = p.getBoolean(KEY_AUTO_PIN_NEVER_EXPIRE, true);
+                autoPinNeverExpire = safeGetBoolean(p, KEY_AUTO_PIN_NEVER_EXPIRE, true);
                 break;
             case KEY_ANTI_DELETE_GROUPS_CHANNELS_MEDIA:
-                antiDeleteGroupsChannelsMediaEnabled = p.getBoolean(KEY_ANTI_DELETE_GROUPS_CHANNELS_MEDIA, false);
+                antiDeleteGroupsChannelsMediaEnabled = safeGetBoolean(p, KEY_ANTI_DELETE_GROUPS_CHANNELS_MEDIA, false);
                 break;
-            case KEY_GHOST_READ: ghostReadEnabled = p.getBoolean(KEY_GHOST_READ, false); break;
-            case KEY_GHOST_TYPING: ghostTypingEnabled = p.getBoolean(KEY_GHOST_TYPING, false); break;
+            case KEY_GHOST_READ: ghostReadEnabled = safeGetBoolean(p, KEY_GHOST_READ, false); break;
+            case KEY_GHOST_TYPING: ghostTypingEnabled = safeGetBoolean(p, KEY_GHOST_TYPING, false); break;
             case KEY_GHOST_ONLINE:
-                ghostOnlineEnabled = p.getBoolean(KEY_GHOST_ONLINE, false);
+                ghostOnlineEnabled = safeGetBoolean(p, KEY_GHOST_ONLINE, false);
                 if (ghostOnlineEnabled) alwaysOnlineEnabled = false;
                 break;
             case KEY_ALWAYS_ONLINE:
-                alwaysOnlineEnabled = !ghostOnlineEnabled && p.getBoolean(KEY_ALWAYS_ONLINE, false);
+                alwaysOnlineEnabled = !ghostOnlineEnabled && safeGetBoolean(p, KEY_ALWAYS_ONLINE, false);
                 break;
             case KEY_PINNED_BG_NOTIFICATION:
-                pinnedBackgroundNotificationEnabled = p.getBoolean(KEY_PINNED_BG_NOTIFICATION, false);
+                pinnedBackgroundNotificationEnabled = safeGetBoolean(p, KEY_PINNED_BG_NOTIFICATION, false);
                 break;
             case KEY_OBSERVED_LAST_SEEN:
-                observedLastSeenEnabled = p.getBoolean(KEY_OBSERVED_LAST_SEEN, true);
+                observedLastSeenEnabled = safeGetBoolean(p, KEY_OBSERVED_LAST_SEEN, true);
                 break;
-            case KEY_CONTACT_SYNC_OPT_IN: contactSyncOptInEnabled = p.getBoolean(KEY_CONTACT_SYNC_OPT_IN, false); break;
-            case KEY_COLEMAILER_COMMANDS: colemailerCommandsEnabled = p.getBoolean(KEY_COLEMAILER_COMMANDS, true); break;
-            case KEY_DEFENDER_BG_HEAL: defenderBackgroundHealEnabled = p.getBoolean(KEY_DEFENDER_BG_HEAL, true); break;
-            case KEY_BYPASS_FLAG_SECURE: bypassFlagSecureEnabled = p.getBoolean(KEY_BYPASS_FLAG_SECURE, true); break;
-            case KEY_AUTO_HIDE_PHONE: autoHidePhoneEnabled = p.getBoolean(KEY_AUTO_HIDE_PHONE, false); break;
-            case KEY_SANDBOX_STORAGE_ENABLED: sandboxStorageEnabled = p.getBoolean(KEY_SANDBOX_STORAGE_ENABLED, true); break;
-            case KEY_CUSTOM_STORAGE_DIR: customStorageDir = p.getString(KEY_CUSTOM_STORAGE_DIR, DEFAULT_STORAGE_FOLDER); break;
-            case KEY_BUILTIN_PROXY_ENABLED: builtinProxyEnabled = p.getBoolean(KEY_BUILTIN_PROXY_ENABLED, true); break;
-            case KEY_DOH_ENABLED: dohEnabled = p.getBoolean(KEY_DOH_ENABLED, true); break;
-            case KEY_PROXY_BROWSER_ENABLED: proxyBrowserEnabled = p.getBoolean(KEY_PROXY_BROWSER_ENABLED, true); break;
-            case KEY_SYSTEM_DPI_VPN_ENABLED: systemDpiVpnEnabled = p.getBoolean(KEY_SYSTEM_DPI_VPN_ENABLED, false); break;
-            case KEY_NETPULSE_MOBILE_V2: netPulseMobileV2Enabled = p.getBoolean(KEY_NETPULSE_MOBILE_V2, true); break;
-            case KEY_CUSTOM_MASQUE_EDGE: customMasqueEdge = p.getString(KEY_CUSTOM_MASQUE_EDGE, ""); break;
-            case KEY_UPDATE_REPO: updateRepo = p.getString(KEY_UPDATE_REPO, DEFAULT_UPDATE_REPO); break;
-            case KEY_AUTO_UPDATE_ENABLED: autoUpdateEnabled = p.getBoolean(KEY_AUTO_UPDATE_ENABLED, true); break;
-            case KEY_CYBER_THEME_ENABLED: cyberThemeEnabled = p.getBoolean(KEY_CYBER_THEME_ENABLED, false); break;
-            case KEY_PENDING_UPSTREAM_TAG: pendingUpstreamTag = p.getString(KEY_PENDING_UPSTREAM_TAG, null); break;
-            case KEY_MINIAPP_PIP_ENABLED: miniAppPipEnabled = p.getBoolean(KEY_MINIAPP_PIP_ENABLED, true); break;
-            case KEY_MINIAPP_PIP_MAX: miniAppPipMaxWindows = p.getInt(KEY_MINIAPP_PIP_MAX, 0); break;
-            case KEY_AUTO_REPLY_ENABLED: autoReplyEnabled = p.getBoolean(KEY_AUTO_REPLY_ENABLED, false); break;
-            case KEY_AUTO_REPLY_TEXT: autoReplyText = p.getString(KEY_AUTO_REPLY_TEXT, DEFAULT_AUTO_REPLY_TEXT); break;
-            case KEY_AUTO_REPLY_GROUPS: autoReplyInGroups = p.getBoolean(KEY_AUTO_REPLY_GROUPS, false); break;
-            case KEY_AUTO_REPLY_COOLDOWN: autoReplyCooldownSec = p.getInt(KEY_AUTO_REPLY_COOLDOWN, 300); break;
-            case KEY_AUTO_REPLY_SCHEDULE: autoReplyScheduleEnabled = p.getBoolean(KEY_AUTO_REPLY_SCHEDULE, false); break;
-            case KEY_AUTO_REPLY_ONLY_AWAY: autoReplyOnlyWhenAway = p.getBoolean(KEY_AUTO_REPLY_ONLY_AWAY, false); break;
-            case KEY_AUTO_REPLY_START_MIN: autoReplyStartMin = p.getInt(KEY_AUTO_REPLY_START_MIN, 22 * 60); break;
-            case KEY_AUTO_REPLY_END_MIN: autoReplyEndMin = p.getInt(KEY_AUTO_REPLY_END_MIN, 9 * 60); break;
-            case KEY_AUTO_REPLY_AWAY_TEXT: autoReplyAwayText = p.getString(KEY_AUTO_REPLY_AWAY_TEXT, DEFAULT_AUTO_REPLY_AWAY_TEXT); break;
-            case KEY_AUTO_REPLY_AUDIENCE: autoReplyAudience = p.getInt(KEY_AUTO_REPLY_AUDIENCE, ColgramAutoReplyPolicy.AUDIENCE_ALL); break;
-            case KEY_AUTO_REPLY_BOTS: autoReplyToBots = p.getBoolean(KEY_AUTO_REPLY_BOTS, false); break;
-            case KEY_AUTO_REPLY_BLACKLIST: autoReplyBlacklist = p.getString(KEY_AUTO_REPLY_BLACKLIST, ""); break;
-            case KEY_LIVE_WALLPAPER_STYLE: liveWallpaperStyle = p.getInt(KEY_LIVE_WALLPAPER_STYLE, ColgramLiveWallpaper.STYLE_AURORA); break;
-            case KEY_KEYWORD_ALERTS: keywordAlertsEnabled = p.getBoolean(KEY_KEYWORD_ALERTS, false); break;
+            case KEY_CONTACT_SYNC_OPT_IN: contactSyncOptInEnabled = safeGetBoolean(p, KEY_CONTACT_SYNC_OPT_IN, false); break;
+            case KEY_COLEMAILER_COMMANDS: colemailerCommandsEnabled = safeGetBoolean(p, KEY_COLEMAILER_COMMANDS, true); break;
+            case KEY_DEFENDER_BG_HEAL: defenderBackgroundHealEnabled = safeGetBoolean(p, KEY_DEFENDER_BG_HEAL, true); break;
+            case KEY_BYPASS_FLAG_SECURE: bypassFlagSecureEnabled = safeGetBoolean(p, KEY_BYPASS_FLAG_SECURE, true); break;
+            case KEY_AUTO_HIDE_PHONE: autoHidePhoneEnabled = safeGetBoolean(p, KEY_AUTO_HIDE_PHONE, false); break;
+            case KEY_SANDBOX_STORAGE_ENABLED: sandboxStorageEnabled = safeGetBoolean(p, KEY_SANDBOX_STORAGE_ENABLED, true); break;
+            case KEY_CUSTOM_STORAGE_DIR: customStorageDir = safeGetString(p, KEY_CUSTOM_STORAGE_DIR, DEFAULT_STORAGE_FOLDER); break;
+            case KEY_BUILTIN_PROXY_ENABLED: builtinProxyEnabled = safeGetBoolean(p, KEY_BUILTIN_PROXY_ENABLED, true); break;
+            case KEY_DOH_ENABLED: dohEnabled = safeGetBoolean(p, KEY_DOH_ENABLED, true); break;
+            case KEY_PROXY_BROWSER_ENABLED: proxyBrowserEnabled = safeGetBoolean(p, KEY_PROXY_BROWSER_ENABLED, true); break;
+            case KEY_SYSTEM_DPI_VPN_ENABLED: systemDpiVpnEnabled = safeGetBoolean(p, KEY_SYSTEM_DPI_VPN_ENABLED, false); break;
+            case KEY_NETPULSE_MOBILE_V2: netPulseMobileV2Enabled = safeGetBoolean(p, KEY_NETPULSE_MOBILE_V2, true); break;
+            case KEY_CUSTOM_MASQUE_EDGE: customMasqueEdge = safeGetString(p, KEY_CUSTOM_MASQUE_EDGE, ""); break;
+            case KEY_UPDATE_REPO: updateRepo = safeGetString(p, KEY_UPDATE_REPO, DEFAULT_UPDATE_REPO); break;
+            case KEY_AUTO_UPDATE_ENABLED: autoUpdateEnabled = safeGetBoolean(p, KEY_AUTO_UPDATE_ENABLED, true); break;
+            case KEY_CYBER_THEME_ENABLED: cyberThemeEnabled = safeGetBoolean(p, KEY_CYBER_THEME_ENABLED, false); break;
+            case KEY_PENDING_UPSTREAM_TAG: pendingUpstreamTag = safeGetString(p, KEY_PENDING_UPSTREAM_TAG, null); break;
+            case KEY_MINIAPP_PIP_ENABLED: miniAppPipEnabled = safeGetBoolean(p, KEY_MINIAPP_PIP_ENABLED, true); break;
+            case KEY_MINIAPP_PIP_MAX: miniAppPipMaxWindows = safeGetInt(p, KEY_MINIAPP_PIP_MAX, 0); break;
+            case KEY_AUTO_REPLY_ENABLED: autoReplyEnabled = safeGetBoolean(p, KEY_AUTO_REPLY_ENABLED, false); break;
+            case KEY_AUTO_REPLY_TEXT: autoReplyText = safeGetString(p, KEY_AUTO_REPLY_TEXT, DEFAULT_AUTO_REPLY_TEXT); break;
+            case KEY_AUTO_REPLY_GROUPS: autoReplyInGroups = safeGetBoolean(p, KEY_AUTO_REPLY_GROUPS, false); break;
+            case KEY_AUTO_REPLY_COOLDOWN: autoReplyCooldownSec = safeGetInt(p, KEY_AUTO_REPLY_COOLDOWN, 300); break;
+            case KEY_AUTO_REPLY_SCHEDULE: autoReplyScheduleEnabled = safeGetBoolean(p, KEY_AUTO_REPLY_SCHEDULE, false); break;
+            case KEY_AUTO_REPLY_ONLY_AWAY: autoReplyOnlyWhenAway = safeGetBoolean(p, KEY_AUTO_REPLY_ONLY_AWAY, false); break;
+            case KEY_AUTO_REPLY_START_MIN: autoReplyStartMin = safeGetInt(p, KEY_AUTO_REPLY_START_MIN, 22 * 60); break;
+            case KEY_AUTO_REPLY_END_MIN: autoReplyEndMin = safeGetInt(p, KEY_AUTO_REPLY_END_MIN, 9 * 60); break;
+            case KEY_AUTO_REPLY_AWAY_TEXT: autoReplyAwayText = safeGetString(p, KEY_AUTO_REPLY_AWAY_TEXT, DEFAULT_AUTO_REPLY_AWAY_TEXT); break;
+            case KEY_AUTO_REPLY_AUDIENCE: autoReplyAudience = safeGetInt(p, KEY_AUTO_REPLY_AUDIENCE, ColgramAutoReplyPolicy.AUDIENCE_ALL); break;
+            case KEY_AUTO_REPLY_BOTS: autoReplyToBots = safeGetBoolean(p, KEY_AUTO_REPLY_BOTS, false); break;
+            case KEY_AUTO_REPLY_BLACKLIST: autoReplyBlacklist = safeGetString(p, KEY_AUTO_REPLY_BLACKLIST, ""); break;
+            case KEY_LIVE_WALLPAPER_STYLE: liveWallpaperStyle = safeGetInt(p, KEY_LIVE_WALLPAPER_STYLE, ColgramLiveWallpaper.STYLE_AURORA); break;
+            case KEY_KEYWORD_ALERTS: keywordAlertsEnabled = safeGetBoolean(p, KEY_KEYWORD_ALERTS, false); break;
             case KEY_KEYWORD_ALERTS_LIST:
-                keywordAlertsList = p.getString(KEY_KEYWORD_ALERTS_LIST, "");
+                keywordAlertsList = safeGetString(p, KEY_KEYWORD_ALERTS_LIST, "");
                 keywordAlertsTokens = parseKeywordAlertTokens(keywordAlertsList);
                 break;
-            case KEY_MESSAGE_LOGGER: messageLoggerEnabled = p.getBoolean(KEY_MESSAGE_LOGGER, false); break;
-            case KEY_WARP_ENABLED: warpEnabled = p.getBoolean(KEY_WARP_ENABLED, false); break;
+            case KEY_MESSAGE_LOGGER: messageLoggerEnabled = safeGetBoolean(p, KEY_MESSAGE_LOGGER, false); break;
+            case KEY_WARP_ENABLED: warpEnabled = safeGetBoolean(p, KEY_WARP_ENABLED, false); break;
             case "bot_token_prefill": break;
-            case KEY_AUTO_PROXY: autoProxyEnabled = p.getBoolean(KEY_AUTO_PROXY, false); break;
-            case KEY_STRICT_PROXY_SECURITY: strictProxySecurityEnabled = p.getBoolean(KEY_STRICT_PROXY_SECURITY, true); break;
-            case KEY_BROWSER_ROUTE: browserRouteMode = p.getString(KEY_BROWSER_ROUTE, "LOCAL_DPI"); break;
-            case KEY_BROWSER_ROUTE_SOCKS: browserRouteSocks = p.getString(KEY_BROWSER_ROUTE_SOCKS, ""); break;
-            case KEY_MAX_ANONYMITY: maxAnonymityEnabled = p.getBoolean(KEY_MAX_ANONYMITY, false); break;
-            case KEY_SAVE_ONETIME_MEDIA: saveOneTimeMediaEnabled = p.getBoolean(KEY_SAVE_ONETIME_MEDIA, true); break;
-            case KEY_HIDE_SCREENSHOT_NOTIFY: hideScreenshotNotifyEnabled = p.getBoolean(KEY_HIDE_SCREENSHOT_NOTIFY, true); break;
-            case KEY_STEALTH_STORIES: stealthStoriesEnabled = p.getBoolean(KEY_STEALTH_STORIES, false); break;
-            case KEY_FORWARD_NO_QUOTE: forwardNoQuoteEnabled = p.getBoolean(KEY_FORWARD_NO_QUOTE, false); break;
-            case KEY_HIDE_PHONE_LOCAL: hidePhoneLocalEnabled = p.getBoolean(KEY_HIDE_PHONE_LOCAL, false); break;
-            case KEY_ANTI_DELETE_SELF: antiDeleteSelfEnabled = p.getBoolean(KEY_ANTI_DELETE_SELF, true); break;
-            case KEY_CONFIRM_CALLS: confirmCallsEnabled = p.getBoolean(KEY_CONFIRM_CALLS, false); break;
-            case KEY_CONFIRM_STICKERS: confirmStickersEnabled = p.getBoolean(KEY_CONFIRM_STICKERS, false); break;
-            case KEY_CONFIRM_LINKS: confirmLinksEnabled = p.getBoolean(KEY_CONFIRM_LINKS, false); break;
-            case KEY_TLS_MIMIC: tlsMimicEnabled = p.getBoolean(KEY_TLS_MIMIC, true); break;
-            case KEY_IPV6_BYPASS: ipv6BypassEnabled = p.getBoolean(KEY_IPV6_BYPASS, false); break;
+            case KEY_AUTO_PROXY: autoProxyEnabled = safeGetBoolean(p, KEY_AUTO_PROXY, false); break;
+            case KEY_STRICT_PROXY_SECURITY: strictProxySecurityEnabled = safeGetBoolean(p, KEY_STRICT_PROXY_SECURITY, true); break;
+            case KEY_BROWSER_ROUTE: browserRouteMode = safeGetString(p, KEY_BROWSER_ROUTE, "LOCAL_DPI"); break;
+            case KEY_BROWSER_ROUTE_SOCKS: browserRouteSocks = safeGetString(p, KEY_BROWSER_ROUTE_SOCKS, ""); break;
+            case KEY_MAX_ANONYMITY: maxAnonymityEnabled = safeGetBoolean(p, KEY_MAX_ANONYMITY, false); break;
+            case KEY_SAVE_ONETIME_MEDIA: saveOneTimeMediaEnabled = safeGetBoolean(p, KEY_SAVE_ONETIME_MEDIA, true); break;
+            case KEY_HIDE_SCREENSHOT_NOTIFY: hideScreenshotNotifyEnabled = safeGetBoolean(p, KEY_HIDE_SCREENSHOT_NOTIFY, true); break;
+            case KEY_STEALTH_STORIES: stealthStoriesEnabled = safeGetBoolean(p, KEY_STEALTH_STORIES, false); break;
+            case KEY_FORWARD_NO_QUOTE: forwardNoQuoteEnabled = safeGetBoolean(p, KEY_FORWARD_NO_QUOTE, false); break;
+            case KEY_HIDE_PHONE_LOCAL: hidePhoneLocalEnabled = safeGetBoolean(p, KEY_HIDE_PHONE_LOCAL, false); break;
+            case KEY_ANTI_DELETE_SELF: antiDeleteSelfEnabled = safeGetBoolean(p, KEY_ANTI_DELETE_SELF, true); break;
+            case KEY_CONFIRM_CALLS: confirmCallsEnabled = safeGetBoolean(p, KEY_CONFIRM_CALLS, false); break;
+            case KEY_CONFIRM_STICKERS: confirmStickersEnabled = safeGetBoolean(p, KEY_CONFIRM_STICKERS, false); break;
+            case KEY_CONFIRM_LINKS: confirmLinksEnabled = safeGetBoolean(p, KEY_CONFIRM_LINKS, false); break;
+            case KEY_TLS_MIMIC: tlsMimicEnabled = safeGetBoolean(p, KEY_TLS_MIMIC, true); break;
+            case KEY_IPV6_BYPASS: ipv6BypassEnabled = safeGetBoolean(p, KEY_IPV6_BYPASS, false); break;
             case KEY_DC_REMAP:
-                dcRemapEnabled = p.getBoolean(KEY_DC_REMAP, false);
+                dcRemapEnabled = safeGetBoolean(p, KEY_DC_REMAP, false);
                 dcRemapLoaded = true;
                 break;
             case KEY_EXCLUDE_STOCK_TG_FROM_VPN:
-                excludeStockTelegramFromVpn = p.getBoolean(KEY_EXCLUDE_STOCK_TG_FROM_VPN, false);
+                excludeStockTelegramFromVpn = safeGetBoolean(p, KEY_EXCLUDE_STOCK_TG_FROM_VPN, false);
                 break;
             case KEY_FILTER_OTHER_TG_APPS:
-                filterOtherTelegramAppsEnabled = p.getBoolean(KEY_FILTER_OTHER_TG_APPS, false);
+                filterOtherTelegramAppsEnabled = safeGetBoolean(p, KEY_FILTER_OTHER_TG_APPS, false);
                 break;
-            case KEY_RELAY_URL: relayUrl = p.getString(KEY_RELAY_URL, ""); break;
-            case KEY_SPAM_GUARD: spamGuardEnabled = p.getBoolean(KEY_SPAM_GUARD, true); break;
-            case KEY_COLEMAILER_NOTIF_FILTER: notificationAdFilterEnabled = p.getBoolean(KEY_COLEMAILER_NOTIF_FILTER, false); break;
-            case KEY_COLEMAILER_SAVE_LEADS: saveLeadsEnabled = p.getBoolean(KEY_COLEMAILER_SAVE_LEADS, false); break;
-            case KEY_COLEMAILER_BROADCASTER: broadcasterEnabled = p.getBoolean(KEY_COLEMAILER_BROADCASTER, false); break;
-            case KEY_COLEMAILER_AUTOSUB: autoSubEnabled = p.getBoolean(KEY_COLEMAILER_AUTOSUB, false); break;
-            case KEY_COLEMAILER_MUTE_MODE: defaultMuteMode = p.getString(KEY_COLEMAILER_MUTE_MODE, "silent"); break;
-            case KEY_COLEMAILER_BOT_TOKEN: helperBotToken = unsealBotSecret(p.getString(KEY_COLEMAILER_BOT_TOKEN, "")); break;
-            case KEY_COLEMAILER_STATE: colemailerState = p.getString(KEY_COLEMAILER_STATE, ""); break;
+            case KEY_RELAY_URL: relayUrl = safeGetString(p, KEY_RELAY_URL, ""); break;
+            case KEY_SPAM_GUARD: spamGuardEnabled = safeGetBoolean(p, KEY_SPAM_GUARD, true); break;
+            case KEY_COLEMAILER_NOTIF_FILTER: notificationAdFilterEnabled = safeGetBoolean(p, KEY_COLEMAILER_NOTIF_FILTER, false); break;
+            case KEY_COLEMAILER_SAVE_LEADS: saveLeadsEnabled = safeGetBoolean(p, KEY_COLEMAILER_SAVE_LEADS, false); break;
+            case KEY_COLEMAILER_BROADCASTER: broadcasterEnabled = safeGetBoolean(p, KEY_COLEMAILER_BROADCASTER, false); break;
+            case KEY_COLEMAILER_AUTOSUB: autoSubEnabled = safeGetBoolean(p, KEY_COLEMAILER_AUTOSUB, false); break;
+            case KEY_COLEMAILER_MUTE_MODE: defaultMuteMode = safeGetString(p, KEY_COLEMAILER_MUTE_MODE, "silent"); break;
+            case KEY_COLEMAILER_BOT_TOKEN: helperBotToken = unsealBotSecret(safeGetString(p, KEY_COLEMAILER_BOT_TOKEN, "")); break;
+            case KEY_COLEMAILER_STATE: colemailerState = safeGetString(p, KEY_COLEMAILER_STATE, ""); break;
             case KEY_UNLIMITED_MEMORY:
                 unlimitedMemoryConfigured = p.contains(KEY_UNLIMITED_MEMORY);
-                unlimitedMemoryEnabled = p.getBoolean(KEY_UNLIMITED_MEMORY, false);
+                unlimitedMemoryEnabled = safeGetBoolean(p, KEY_UNLIMITED_MEMORY, false);
                 break;
             case KEY_PRE_V4_UNLIMITED_OPTIN:
-                preV4UnlimitedOptIn = p.getBoolean(KEY_PRE_V4_UNLIMITED_OPTIN, false);
+                preV4UnlimitedOptIn = safeGetBoolean(p, KEY_PRE_V4_UNLIMITED_OPTIN, false);
                 break;
             case KEY_EXPLICIT_UNCAPPED_LOCAL_V5:
-                explicitUncappedLocalV5 = p.getBoolean(KEY_EXPLICIT_UNCAPPED_LOCAL_V5, false);
+                explicitUncappedLocalV5 = safeGetBoolean(p, KEY_EXPLICIT_UNCAPPED_LOCAL_V5, false);
                 break;
             case "auto_compress_storage_enabled":
-                autoCompressStorageEnabled = p.getBoolean("auto_compress_storage_enabled", true);
+                autoCompressStorageEnabled = safeGetBoolean(p, "auto_compress_storage_enabled", true);
                 break;
-            case KEY_ALWAYS_BACKGROUND: alwaysBackgroundEnabled = p.getBoolean(KEY_ALWAYS_BACKGROUND, true); break;
-            case KEY_LAST_UPDATE_CHECK_MS: lastAutoUpdateCheckMs = p.getLong(KEY_LAST_UPDATE_CHECK_MS, 0L); break;
-            case KEY_SHOW_MESSAGE_SECONDS: showMessageSecondsEnabled = p.getBoolean(KEY_SHOW_MESSAGE_SECONDS, false); break;
-            case KEY_SHOW_MESSAGE_ID: showMessageIdEnabled = p.getBoolean(KEY_SHOW_MESSAGE_ID, true); break;
-            case KEY_DEFENDER_ENABLED: defenderEnabled = p.getBoolean(KEY_DEFENDER_ENABLED, true); break;
-            case KEY_DEFENDER_AUTO_CLOSE: defenderAutoCloseEnabled = p.getBoolean(KEY_DEFENDER_AUTO_CLOSE, true); break;
-            case KEY_DEFENDER_BLOCK_VOIP_P2P: defenderBlockVoipP2pEnabled = p.getBoolean(KEY_DEFENDER_BLOCK_VOIP_P2P, true); break;
-            case KEY_DEFENDER_BLOCK_BOT_LOCATION: defenderBlockBotLocationEnabled = p.getBoolean(KEY_DEFENDER_BLOCK_BOT_LOCATION, true); break;
-            case KEY_DEFENDER_STRIP_TRACKERS: defenderStripTrackersEnabled = p.getBoolean(KEY_DEFENDER_STRIP_TRACKERS, true); break;
-            case KEY_DEFENDER_WEBVIEW_HARDENING: defenderWebViewHardeningEnabled = p.getBoolean(KEY_DEFENDER_WEBVIEW_HARDENING, true); break;
-            case KEY_DEFENDER_LAST_SCAN_MS: defenderLastScanMs = p.getLong(KEY_DEFENDER_LAST_SCAN_MS, 0L); break;
-            case KEY_DEFENDER_FIXED_TOTAL: defenderFixedTotal = p.getInt(KEY_DEFENDER_FIXED_TOTAL, 0); break;
-            case KEY_DEFENDER_TRACKERS_STRIPPED: defenderTrackersStripped = p.getInt(KEY_DEFENDER_TRACKERS_STRIPPED, 0); break;
-            case KEY_DEFENDER_P2P_BLOCKED: defenderP2pBlocked = p.getInt(KEY_DEFENDER_P2P_BLOCKED, 0); break;
-            case KEY_QUICK_BAR_ENABLED: quickBarEnabled = p.getBoolean(KEY_QUICK_BAR_ENABLED, true); break;
+            case KEY_ALWAYS_BACKGROUND: alwaysBackgroundEnabled = safeGetBoolean(p, KEY_ALWAYS_BACKGROUND, true); break;
+            case KEY_LAST_UPDATE_CHECK_MS: lastAutoUpdateCheckMs = safeGetLong(p, KEY_LAST_UPDATE_CHECK_MS, 0L); break;
+            case KEY_SHOW_MESSAGE_SECONDS: showMessageSecondsEnabled = safeGetBoolean(p, KEY_SHOW_MESSAGE_SECONDS, false); break;
+            case KEY_SHOW_MESSAGE_ID: showMessageIdEnabled = safeGetBoolean(p, KEY_SHOW_MESSAGE_ID, true); break;
+            case KEY_DEFENDER_ENABLED: defenderEnabled = safeGetBoolean(p, KEY_DEFENDER_ENABLED, true); break;
+            case KEY_DEFENDER_AUTO_CLOSE: defenderAutoCloseEnabled = safeGetBoolean(p, KEY_DEFENDER_AUTO_CLOSE, true); break;
+            case KEY_DEFENDER_BLOCK_VOIP_P2P: defenderBlockVoipP2pEnabled = safeGetBoolean(p, KEY_DEFENDER_BLOCK_VOIP_P2P, true); break;
+            case KEY_DEFENDER_BLOCK_BOT_LOCATION: defenderBlockBotLocationEnabled = safeGetBoolean(p, KEY_DEFENDER_BLOCK_BOT_LOCATION, true); break;
+            case KEY_DEFENDER_STRIP_TRACKERS: defenderStripTrackersEnabled = safeGetBoolean(p, KEY_DEFENDER_STRIP_TRACKERS, true); break;
+            case KEY_DEFENDER_WEBVIEW_HARDENING: defenderWebViewHardeningEnabled = safeGetBoolean(p, KEY_DEFENDER_WEBVIEW_HARDENING, true); break;
+            case KEY_DEFENDER_LAST_SCAN_MS: defenderLastScanMs = safeGetLong(p, KEY_DEFENDER_LAST_SCAN_MS, 0L); break;
+            case KEY_DEFENDER_FIXED_TOTAL: defenderFixedTotal = safeGetInt(p, KEY_DEFENDER_FIXED_TOTAL, 0); break;
+            case KEY_DEFENDER_TRACKERS_STRIPPED: defenderTrackersStripped = safeGetInt(p, KEY_DEFENDER_TRACKERS_STRIPPED, 0); break;
+            case KEY_DEFENDER_P2P_BLOCKED: defenderP2pBlocked = safeGetInt(p, KEY_DEFENDER_P2P_BLOCKED, 0); break;
+            case KEY_QUICK_BAR_ENABLED: quickBarEnabled = safeGetBoolean(p, KEY_QUICK_BAR_ENABLED, true); break;
             case KEY_QUICK_BAR_ITEMS:
-                quickBarItems = parseQuickBarItems(p.getString(KEY_QUICK_BAR_ITEMS, DEFAULT_QUICK_BAR_ITEMS));
+                quickBarItems = parseQuickBarItems(safeGetString(p, KEY_QUICK_BAR_ITEMS, DEFAULT_QUICK_BAR_ITEMS));
                 break;
             case KEY_FAKE_CHAT_ENABLED:
-                fakeChatEnabled = p.getBoolean(KEY_FAKE_CHAT_ENABLED, false);
+                fakeChatEnabled = safeGetBoolean(p, KEY_FAKE_CHAT_ENABLED, false);
                 break;
             default:
                 if (key.startsWith("pin_")) {
-                    pinnedEndpointsCache.put(key.substring(4), p.getString(key, ""));
+                    pinnedEndpointsCache.put(key.substring(4), safeGetString(p, key, ""));
                 } else if (key.startsWith(KEY_MINIAPP_PIP_POS_PREFIX)) {
                     try {
                         int slot = Integer.parseInt(key.substring(KEY_MINIAPP_PIP_POS_PREFIX.length()));
-                        String val = p.getString(key, null);
+                        String val = safeGetString(p, key, null);
                         miniAppPipPosCache.put(slot, val != null ? val : NULL_SENTINEL);
                     } catch (NumberFormatException ignored) {}
                 } else if (key.startsWith("colgram_video_wp_")) {
                     try {
                         long dialogId = Long.parseLong(key.substring("colgram_video_wp_".length()));
-                        chatVideoWallpapersCache.put(dialogId, p.getString(key, ""));
+                        chatVideoWallpapersCache.put(dialogId, safeGetString(p, key, ""));
                     } catch (NumberFormatException ignored) {}
                 } else if (key.startsWith("colgram_img_wp_")) {
                     try {
                         long dialogId = Long.parseLong(key.substring("colgram_img_wp_".length()));
-                        chatImageWallpapersCache.put(dialogId, p.getString(key, ""));
+                        chatImageWallpapersCache.put(dialogId, safeGetString(p, key, ""));
                     } catch (NumberFormatException ignored) {}
                 } else if (key.startsWith(KEY_KEEP_DELETED_MUTED_DM_PREFIX)) {
                     try {
                         long dialogId = Long.parseLong(key.substring(KEY_KEEP_DELETED_MUTED_DM_PREFIX.length()));
                         if (dialogId > 0L) {
-                            keepDeletedMutedDmCache.put(dialogId, p.getBoolean(key, true));
+                            keepDeletedMutedDmCache.put(dialogId, safeGetBoolean(p, key, true));
                         }
                     } catch (NumberFormatException ignored) {}
                 } else if (key.startsWith(KEY_ALLOW_DELETE_DIALOG_PREFIX)) {
                     try {
                         long dialogId = Long.parseLong(key.substring(KEY_ALLOW_DELETE_DIALOG_PREFIX.length()));
                         if (dialogId != 0L) {
-                            allowDeleteDialogCache.put(dialogId, p.getBoolean(key, false));
+                            allowDeleteDialogCache.put(dialogId, safeGetBoolean(p, key, false));
                         }
                     } catch (NumberFormatException ignored) {}
                 }
@@ -1040,7 +1125,7 @@ public class ColgramConfig {
         if (p == null) {
             return true;
         }
-        boolean val = p.getBoolean(KEY_KEEP_DELETED_MUTED_DM_PREFIX + dialogId, true);
+        boolean val = safeGetBoolean(p, KEY_KEEP_DELETED_MUTED_DM_PREFIX + dialogId, true);
         keepDeletedMutedDmCache.put(dialogId, val);
         return val;
     }
@@ -1072,7 +1157,7 @@ public class ColgramConfig {
         if (p == null) {
             return false;
         }
-        boolean val = p.getBoolean(KEY_ALLOW_DELETE_DIALOG_PREFIX + dialogId, false);
+        boolean val = safeGetBoolean(p, KEY_ALLOW_DELETE_DIALOG_PREFIX + dialogId, false);
         allowDeleteDialogCache.put(dialogId, val);
         return val;
     }
@@ -1592,7 +1677,7 @@ public class ColgramConfig {
         if (cached != null) {
             return cached == NULL_SENTINEL ? null : cached;
         }
-        String val = p.getString(KEY_MINIAPP_PIP_POS_PREFIX + slot, null);
+        String val = safeGetString(p, KEY_MINIAPP_PIP_POS_PREFIX + slot, null);
         miniAppPipPosCache.put(slot, val != null ? val : NULL_SENTINEL);
         return val;
     }
@@ -2123,23 +2208,23 @@ public class ColgramConfig {
             boolean restoredForwardNoQuote = false;
             boolean restoredConfirmCalls = false;
             boolean restoredConfirmLinks = false;
-            if (prefs != null && prefs.getBoolean(KEY_MAX_ANON_PREV_SAVED, false)) {
-                restoredRead = prefs.getBoolean(KEY_MAX_ANON_PREV_GHOST_READ, false);
-                restoredTyping = prefs.getBoolean(KEY_MAX_ANON_PREV_GHOST_TYPING, false);
-                restoredOnline = prefs.getBoolean(KEY_MAX_ANON_PREV_GHOST_ONLINE, false);
-                restoredStealth = prefs.getBoolean(KEY_MAX_ANON_PREV_STEALTH_STORIES, false);
-                restoredAlwaysOnline = !restoredOnline && prefs.getBoolean(KEY_MAX_ANON_PREV_ALWAYS_ONLINE, false);
-                restoredBypassFlagSecure = prefs.getBoolean(KEY_MAX_ANON_PREV_BYPASS_FLAG_SECURE, true);
-                restoredHideScreenshotNotify = prefs.getBoolean(KEY_MAX_ANON_PREV_HIDE_SCREENSHOT_NOTIFY, true);
-                restoredCloak = prefs.getBoolean(KEY_MAX_ANON_PREV_CLOAK_ENABLED, true);
-                restoredAutoHidePhone = prefs.getBoolean(KEY_MAX_ANON_PREV_AUTO_HIDE_PHONE, false);
-                restoredHidePhoneLocal = prefs.getBoolean(KEY_MAX_ANON_PREV_HIDE_PHONE_LOCAL, false);
-                restoredStrictProxy = prefs.getBoolean(KEY_MAX_ANON_PREV_STRICT_PROXY_SECURITY, true);
-                restoredDoh = prefs.getBoolean(KEY_MAX_ANON_PREV_DOH_ENABLED, true);
-                restoredAutoProxy = prefs.getBoolean(KEY_MAX_ANON_PREV_AUTO_PROXY, false);
-                restoredForwardNoQuote = prefs.getBoolean(KEY_MAX_ANON_PREV_FORWARD_NO_QUOTE, false);
-                restoredConfirmCalls = prefs.getBoolean(KEY_MAX_ANON_PREV_CONFIRM_CALLS, false);
-                restoredConfirmLinks = prefs.getBoolean(KEY_MAX_ANON_PREV_CONFIRM_LINKS, false);
+            if (prefs != null && safeGetBoolean(prefs, KEY_MAX_ANON_PREV_SAVED, false)) {
+                restoredRead = safeGetBoolean(prefs, KEY_MAX_ANON_PREV_GHOST_READ, false);
+                restoredTyping = safeGetBoolean(prefs, KEY_MAX_ANON_PREV_GHOST_TYPING, false);
+                restoredOnline = safeGetBoolean(prefs, KEY_MAX_ANON_PREV_GHOST_ONLINE, false);
+                restoredStealth = safeGetBoolean(prefs, KEY_MAX_ANON_PREV_STEALTH_STORIES, false);
+                restoredAlwaysOnline = !restoredOnline && safeGetBoolean(prefs, KEY_MAX_ANON_PREV_ALWAYS_ONLINE, false);
+                restoredBypassFlagSecure = safeGetBoolean(prefs, KEY_MAX_ANON_PREV_BYPASS_FLAG_SECURE, true);
+                restoredHideScreenshotNotify = safeGetBoolean(prefs, KEY_MAX_ANON_PREV_HIDE_SCREENSHOT_NOTIFY, true);
+                restoredCloak = safeGetBoolean(prefs, KEY_MAX_ANON_PREV_CLOAK_ENABLED, true);
+                restoredAutoHidePhone = safeGetBoolean(prefs, KEY_MAX_ANON_PREV_AUTO_HIDE_PHONE, false);
+                restoredHidePhoneLocal = safeGetBoolean(prefs, KEY_MAX_ANON_PREV_HIDE_PHONE_LOCAL, false);
+                restoredStrictProxy = safeGetBoolean(prefs, KEY_MAX_ANON_PREV_STRICT_PROXY_SECURITY, true);
+                restoredDoh = safeGetBoolean(prefs, KEY_MAX_ANON_PREV_DOH_ENABLED, true);
+                restoredAutoProxy = safeGetBoolean(prefs, KEY_MAX_ANON_PREV_AUTO_PROXY, false);
+                restoredForwardNoQuote = safeGetBoolean(prefs, KEY_MAX_ANON_PREV_FORWARD_NO_QUOTE, false);
+                restoredConfirmCalls = safeGetBoolean(prefs, KEY_MAX_ANON_PREV_CONFIRM_CALLS, false);
+                restoredConfirmLinks = safeGetBoolean(prefs, KEY_MAX_ANON_PREV_CONFIRM_LINKS, false);
             } else if (maxAnonPrevSavedMem) {
                 restoredRead = maxAnonPrevGhostReadMem;
                 restoredTyping = maxAnonPrevGhostTypingMem;
@@ -2372,7 +2457,7 @@ public class ColgramConfig {
         if (p == null) {
             return false;
         }
-        boolean val = p.getBoolean(KEY_DC_REMAP, false);
+        boolean val = safeGetBoolean(p, KEY_DC_REMAP, false);
         dcRemapEnabled = val;
         dcRemapLoaded = true;
         return val;
@@ -2412,7 +2497,7 @@ public class ColgramConfig {
         if (p == null || host == null) return "";
         String cached = pinnedEndpointsCache.get(host);
         if (cached != null) return cached;
-        String val = p.getString("pin_" + host, "");
+        String val = safeGetString(p, "pin_" + host, "");
         pinnedEndpointsCache.put(host, val);
         return val;
     }
@@ -2636,7 +2721,7 @@ public class ColgramConfig {
         unlimitedMemoryEnabled = enabled;
         if (prefs != null) {
             SharedPreferences.Editor ed = prefs.edit().putBoolean(KEY_UNLIMITED_MEMORY, enabled);
-            if (prefs.getBoolean(KEY_SINGULAR_STORAGE_V5_MIGRATED, false)) {
+            if (safeGetBoolean(prefs, KEY_SINGULAR_STORAGE_V5_MIGRATED, false)) {
                 explicitUncappedLocalV5 = enabled;
                 ed.putBoolean(KEY_EXPLICIT_UNCAPPED_LOCAL_V5, enabled);
             }
@@ -2671,7 +2756,7 @@ public class ColgramConfig {
         if (p == null) return "";
         String cached = chatVideoWallpapersCache.get(dialogId);
         if (cached != null) return cached;
-        String val = p.getString("colgram_video_wp_" + dialogId, "");
+        String val = safeGetString(p, "colgram_video_wp_" + dialogId, "");
         chatVideoWallpapersCache.put(dialogId, val);
         return val;
     }
@@ -2679,11 +2764,13 @@ public class ColgramConfig {
     public static void setChatVideoWallpaper(long dialogId, String path) {
         if (path == null || path.trim().isEmpty()) {
             chatVideoWallpapersCache.put(dialogId, "");
-        if (prefs != null) {
+            if (prefs != null) {
                 prefs.edit().remove("colgram_video_wp_" + dialogId).apply();
-            } else {
-                String clean = path.trim();
-                chatVideoWallpapersCache.put(dialogId, clean);
+            }
+        } else {
+            String clean = path.trim();
+            chatVideoWallpapersCache.put(dialogId, clean);
+            if (prefs != null) {
                 prefs.edit().putString("colgram_video_wp_" + dialogId, clean).apply();
             }
         }
@@ -2705,7 +2792,7 @@ public class ColgramConfig {
         if (p == null) return "";
         String cached = chatImageWallpapersCache.get(dialogId);
         if (cached != null) return cached;
-        String val = p.getString("colgram_img_wp_" + dialogId, "");
+        String val = safeGetString(p, "colgram_img_wp_" + dialogId, "");
         chatImageWallpapersCache.put(dialogId, val);
         return val;
     }
@@ -2713,11 +2800,13 @@ public class ColgramConfig {
     public static void setChatImageWallpaper(long dialogId, String path) {
         if (path == null || path.trim().isEmpty()) {
             chatImageWallpapersCache.put(dialogId, "");
-        if (prefs != null) {
+            if (prefs != null) {
                 prefs.edit().remove("colgram_img_wp_" + dialogId).apply();
-            } else {
-                String clean = path.trim();
-                chatImageWallpapersCache.put(dialogId, clean);
+            }
+        } else {
+            String clean = path.trim();
+            chatImageWallpapersCache.put(dialogId, clean);
+            if (prefs != null) {
                 prefs.edit().putString("colgram_img_wp_" + dialogId, clean).apply();
             }
         }

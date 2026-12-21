@@ -68,14 +68,18 @@ public final class ColgramShieldConfig {
             if (prefChangeListener == null) {
                 prefChangeListener = (SharedPreferences.OnSharedPreferenceChangeListener) (p, key) -> {
                     if (p == null) return;
-                    if (key == null) {
-                        loadAll(p);
-                    } else {
-                        updateKey(p, key);
-                    }
+                    try {
+                        if (key == null) {
+                            loadAll(p);
+                        } else {
+                            updateKey(p, key);
+                        }
+                    } catch (Throwable ignored) {}
                 };
             }
-            sp.registerOnSharedPreferenceChangeListener((SharedPreferences.OnSharedPreferenceChangeListener) prefChangeListener);
+            try {
+                sp.registerOnSharedPreferenceChangeListener((SharedPreferences.OnSharedPreferenceChangeListener) prefChangeListener);
+            } catch (Throwable ignored) {}
         }
     }
 
@@ -95,11 +99,13 @@ public final class ColgramShieldConfig {
                 if (prefChangeListener == null) {
                     prefChangeListener = (SharedPreferences.OnSharedPreferenceChangeListener) (p, key) -> {
                         if (p == null) return;
-                        if (key == null) {
-                            loadAll(p);
-                        } else {
-                            updateKey(p, key);
-                        }
+                        try {
+                            if (key == null) {
+                                loadAll(p);
+                            } else {
+                                updateKey(p, key);
+                            }
+                        } catch (Throwable ignored) {}
                     };
                 }
                 try {
@@ -111,53 +117,53 @@ public final class ColgramShieldConfig {
 
     private static void loadAll(SharedPreferences p) {
         if (p == null) return;
-        storageHardCapMb = Math.max(0, p.getInt(KEY_STORAGE_HARD_CAP_MB, DEFAULT_STORAGE_HARD_CAP_MB));
-        storageCapEnabled = p.getBoolean(KEY_STORAGE_CAP_ENABLED, true);
-        infiniteVirtualStorageEnabled = p.getBoolean(KEY_INFINITE_VIRTUAL_STORAGE, true);
-        lazyShadowVaultEnabled = p.getBoolean(KEY_LAZY_SHADOW_VAULT, true);
-        malwareDownloadShieldEnabled = p.getBoolean(KEY_MALWARE_SHIELD, true);
-        autoDownloadMaxMobileMb = clampMobileMb(p.getInt(KEY_AUTODOWNLOAD_MOBILE_MB, DEFAULT_AUTODOWNLOAD_MOBILE_MB));
-        autoDownloadMaxWifiMb = clampWifiMb(p.getInt(KEY_AUTODOWNLOAD_WIFI_MB, DEFAULT_AUTODOWNLOAD_WIFI_MB));
-        antiPingStrangersBigGroupsEnabled = p.getBoolean(KEY_ANTIPING_STRANGERS_BIG_GROUPS, DEFAULT_ANTI_PING_STRANGERS_BIG_GROUPS);
-        collapseSpamPingsEnabled = p.getBoolean(KEY_COLLAPSE_SPAM_PINGS, DEFAULT_COLLAPSE_SPAM_PINGS);
-        antiPingAutoClearServerMentionsEnabled = p.getBoolean(KEY_AUTOCLEAR_SERVER_MENTIONS, DEFAULT_ANTI_PING_AUTO_CLEAR_SERVER_MENTIONS);
-        dataSaverModeEnabled = p.getBoolean(KEY_DATA_SAVER_MODE, false);
+        storageHardCapMb = Math.max(0, ColgramConfig.safeGetInt(p, KEY_STORAGE_HARD_CAP_MB, DEFAULT_STORAGE_HARD_CAP_MB));
+        storageCapEnabled = ColgramConfig.safeGetBoolean(p, KEY_STORAGE_CAP_ENABLED, true);
+        infiniteVirtualStorageEnabled = ColgramConfig.safeGetBoolean(p, KEY_INFINITE_VIRTUAL_STORAGE, true);
+        lazyShadowVaultEnabled = ColgramConfig.safeGetBoolean(p, KEY_LAZY_SHADOW_VAULT, true);
+        malwareDownloadShieldEnabled = ColgramConfig.safeGetBoolean(p, KEY_MALWARE_SHIELD, true);
+        autoDownloadMaxMobileMb = clampMobileMb(ColgramConfig.safeGetInt(p, KEY_AUTODOWNLOAD_MOBILE_MB, DEFAULT_AUTODOWNLOAD_MOBILE_MB));
+        autoDownloadMaxWifiMb = clampWifiMb(ColgramConfig.safeGetInt(p, KEY_AUTODOWNLOAD_WIFI_MB, DEFAULT_AUTODOWNLOAD_WIFI_MB));
+        antiPingStrangersBigGroupsEnabled = ColgramConfig.safeGetBoolean(p, KEY_ANTIPING_STRANGERS_BIG_GROUPS, DEFAULT_ANTI_PING_STRANGERS_BIG_GROUPS);
+        collapseSpamPingsEnabled = ColgramConfig.safeGetBoolean(p, KEY_COLLAPSE_SPAM_PINGS, DEFAULT_COLLAPSE_SPAM_PINGS);
+        antiPingAutoClearServerMentionsEnabled = ColgramConfig.safeGetBoolean(p, KEY_AUTOCLEAR_SERVER_MENTIONS, DEFAULT_ANTI_PING_AUTO_CLEAR_SERVER_MENTIONS);
+        dataSaverModeEnabled = ColgramConfig.safeGetBoolean(p, KEY_DATA_SAVER_MODE, false);
     }
 
     private static void updateKey(SharedPreferences p, String key) {
         switch (key) {
             case KEY_STORAGE_HARD_CAP_MB:
-                storageHardCapMb = Math.max(0, p.getInt(KEY_STORAGE_HARD_CAP_MB, DEFAULT_STORAGE_HARD_CAP_MB));
+                storageHardCapMb = Math.max(0, ColgramConfig.safeGetInt(p, KEY_STORAGE_HARD_CAP_MB, DEFAULT_STORAGE_HARD_CAP_MB));
                 break;
             case KEY_STORAGE_CAP_ENABLED:
-                storageCapEnabled = p.getBoolean(KEY_STORAGE_CAP_ENABLED, true);
+                storageCapEnabled = ColgramConfig.safeGetBoolean(p, KEY_STORAGE_CAP_ENABLED, true);
                 break;
             case KEY_INFINITE_VIRTUAL_STORAGE:
-                infiniteVirtualStorageEnabled = p.getBoolean(KEY_INFINITE_VIRTUAL_STORAGE, true);
+                infiniteVirtualStorageEnabled = ColgramConfig.safeGetBoolean(p, KEY_INFINITE_VIRTUAL_STORAGE, true);
                 break;
             case KEY_LAZY_SHADOW_VAULT:
-                lazyShadowVaultEnabled = p.getBoolean(KEY_LAZY_SHADOW_VAULT, true);
+                lazyShadowVaultEnabled = ColgramConfig.safeGetBoolean(p, KEY_LAZY_SHADOW_VAULT, true);
                 break;
             case KEY_MALWARE_SHIELD:
-                malwareDownloadShieldEnabled = p.getBoolean(KEY_MALWARE_SHIELD, true);
+                malwareDownloadShieldEnabled = ColgramConfig.safeGetBoolean(p, KEY_MALWARE_SHIELD, true);
                 break;
             case KEY_AUTODOWNLOAD_MOBILE_MB:
-                autoDownloadMaxMobileMb = clampMobileMb(p.getInt(KEY_AUTODOWNLOAD_MOBILE_MB, DEFAULT_AUTODOWNLOAD_MOBILE_MB));
+                autoDownloadMaxMobileMb = clampMobileMb(ColgramConfig.safeGetInt(p, KEY_AUTODOWNLOAD_MOBILE_MB, DEFAULT_AUTODOWNLOAD_MOBILE_MB));
                 break;
             case KEY_AUTODOWNLOAD_WIFI_MB:
-                autoDownloadMaxWifiMb = clampWifiMb(p.getInt(KEY_AUTODOWNLOAD_WIFI_MB, DEFAULT_AUTODOWNLOAD_WIFI_MB));
+                autoDownloadMaxWifiMb = clampWifiMb(ColgramConfig.safeGetInt(p, KEY_AUTODOWNLOAD_WIFI_MB, DEFAULT_AUTODOWNLOAD_WIFI_MB));
                 break;
             case KEY_ANTIPING_STRANGERS_BIG_GROUPS:
-                antiPingStrangersBigGroupsEnabled = p.getBoolean(KEY_ANTIPING_STRANGERS_BIG_GROUPS, DEFAULT_ANTI_PING_STRANGERS_BIG_GROUPS);
+                antiPingStrangersBigGroupsEnabled = ColgramConfig.safeGetBoolean(p, KEY_ANTIPING_STRANGERS_BIG_GROUPS, DEFAULT_ANTI_PING_STRANGERS_BIG_GROUPS);
                 break;
             case KEY_COLLAPSE_SPAM_PINGS:
-                collapseSpamPingsEnabled = p.getBoolean(KEY_COLLAPSE_SPAM_PINGS, DEFAULT_COLLAPSE_SPAM_PINGS);
+                collapseSpamPingsEnabled = ColgramConfig.safeGetBoolean(p, KEY_COLLAPSE_SPAM_PINGS, DEFAULT_COLLAPSE_SPAM_PINGS);
                 break;
             case KEY_AUTOCLEAR_SERVER_MENTIONS:
-                antiPingAutoClearServerMentionsEnabled = p.getBoolean(KEY_AUTOCLEAR_SERVER_MENTIONS, DEFAULT_ANTI_PING_AUTO_CLEAR_SERVER_MENTIONS);
+                antiPingAutoClearServerMentionsEnabled = ColgramConfig.safeGetBoolean(p, KEY_AUTOCLEAR_SERVER_MENTIONS, DEFAULT_ANTI_PING_AUTO_CLEAR_SERVER_MENTIONS);
                 break;
             case KEY_DATA_SAVER_MODE:
-                dataSaverModeEnabled = p.getBoolean(KEY_DATA_SAVER_MODE, false);
+                dataSaverModeEnabled = ColgramConfig.safeGetBoolean(p, KEY_DATA_SAVER_MODE, false);
                 break;
             default:
                 break;
@@ -355,12 +361,12 @@ public final class ColgramShieldConfig {
             if (appCtx != null) {
                 ColgramConfig.init(appCtx);
             }
-            if (!sp.getBoolean(KEY_SHIELD_SINGULAR_V5_MIGRATED, false)) {
+            if (!ColgramConfig.safeGetBoolean(sp, KEY_SHIELD_SINGULAR_V5_MIGRATED, false)) {
                 boolean explicitUncappedV5 = ColgramConfig.isExplicitUncappedLocalV5();
                 boolean preV4Unlimited = ColgramConfig.wasPreV4UnlimitedOptIn();
                 boolean prevCapDisabled = sp.contains(KEY_STORAGE_CAP_ENABLED)
-                        && !sp.getBoolean(KEY_STORAGE_CAP_ENABLED, true);
-                int prevMb = sp.getInt(KEY_STORAGE_HARD_CAP_MB, DEFAULT_STORAGE_HARD_CAP_MB);
+                        && !ColgramConfig.safeGetBoolean(sp, KEY_STORAGE_CAP_ENABLED, true);
+                int prevMb = ColgramConfig.safeGetInt(sp, KEY_STORAGE_HARD_CAP_MB, DEFAULT_STORAGE_HARD_CAP_MB);
                 SharedPreferences.Editor ed = sp.edit()
                         .putBoolean(KEY_SHIELD_SINGULAR_V5_MIGRATED, true);
                 if (!explicitUncappedV5) {
@@ -383,9 +389,9 @@ public final class ColgramShieldConfig {
             }
             // One-time v6 alignment + CG30 1536 MB cache-thrash prevention migration:
             // upgrades legacy 512 MB default to 1536 MB once so viewed media isn't evicted and re-downloaded over LTE.
-            if (!sp.getBoolean(KEY_SHIELD_SINGULAR_V6_MIGRATED, false)) {
+            if (!ColgramConfig.safeGetBoolean(sp, KEY_SHIELD_SINGULAR_V6_MIGRATED, false)) {
                 boolean explicitUncappedV5 = ColgramConfig.isExplicitUncappedLocalV5();
-                int curMb = sp.getInt(KEY_STORAGE_HARD_CAP_MB, DEFAULT_STORAGE_HARD_CAP_MB);
+                int curMb = ColgramConfig.safeGetInt(sp, KEY_STORAGE_HARD_CAP_MB, DEFAULT_STORAGE_HARD_CAP_MB);
                 SharedPreferences.Editor edV6 = sp.edit()
                         .putBoolean(KEY_SHIELD_SINGULAR_V6_MIGRATED, true);
                 if (!explicitUncappedV5 && (curMb > DEFAULT_STORAGE_HARD_CAP_MB || curMb <= 0 || ColgramConfig.isUnlimitedMemoryEnabled())) {
@@ -395,9 +401,9 @@ public final class ColgramShieldConfig {
                 }
                 edV6.apply();
             }
-            if (!sp.getBoolean(KEY_SHIELD_CG30_CAP_1536_MIGRATED, false)) {
+            if (!ColgramConfig.safeGetBoolean(sp, KEY_SHIELD_CG30_CAP_1536_MIGRATED, false)) {
                 boolean explicitUncappedV5 = ColgramConfig.isExplicitUncappedLocalV5();
-                int curMb = sp.getInt(KEY_STORAGE_HARD_CAP_MB, DEFAULT_STORAGE_HARD_CAP_MB);
+                int curMb = ColgramConfig.safeGetInt(sp, KEY_STORAGE_HARD_CAP_MB, DEFAULT_STORAGE_HARD_CAP_MB);
                 SharedPreferences.Editor edCg30 = sp.edit()
                         .putBoolean(KEY_SHIELD_CG30_CAP_1536_MIGRATED, true);
                 if (!explicitUncappedV5 && curMb == 512) {
@@ -408,7 +414,7 @@ public final class ColgramShieldConfig {
             // One-time CG27 Silent Anti-Ping migration: legacy builds defaulted collapse_spam_pings
             // to true, hiding message text behind tap-to-reveal. Reset to false once while keeping
             // silent Anti-Ping & server mention auto-clear enabled; future manual opt-in persists.
-            if (!sp.getBoolean(KEY_CG27_SILENT_ANTIPING_MIGRATED, false)) {
+            if (!ColgramConfig.safeGetBoolean(sp, KEY_CG27_SILENT_ANTIPING_MIGRATED, false)) {
                 sp.edit()
                         .putBoolean(KEY_COLLAPSE_SPAM_PINGS, false)
                         .putBoolean(KEY_CG27_SILENT_ANTIPING_MIGRATED, true)
@@ -416,7 +422,7 @@ public final class ColgramShieldConfig {
             }
             // One-time CG27 false-positive collapsed-spam cleanup: purges legacy non-ping / hyperlink
             // / clean-stranger rows so enabling "Скрывать текст спам-пингов" starts clean.
-            if (!sp.getBoolean(KEY_CG27_PURGE_FALSE_COLLAPSED, false)) {
+            if (!ColgramConfig.safeGetBoolean(sp, KEY_CG27_PURGE_FALSE_COLLAPSED, false)) {
                 if (appCtx != null) {
                     try {
                         ColgramDatabase.getInstance(appCtx).clearAllCollapsedSpam();

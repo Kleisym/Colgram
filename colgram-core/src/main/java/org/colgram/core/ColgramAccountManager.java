@@ -139,9 +139,9 @@ public class ColgramAccountManager {
         if (context == null) return 0;
         SharedPreferences prefs = context.getApplicationContext()
                 .getSharedPreferences(PREFS_VAULT, Context.MODE_PRIVATE);
-        int order = prefs.getInt(KEY_PIN_PREFIX + accountPinKey(userId, slot), 0);
+        int order = ColgramConfig.safeGetInt(prefs, KEY_PIN_PREFIX + accountPinKey(userId, slot), 0);
         if (order <= 0 && userId > 0 && slot >= 0) {
-            order = prefs.getInt(KEY_PIN_PREFIX + "slot_" + slot, 0);
+            order = ColgramConfig.safeGetInt(prefs, KEY_PIN_PREFIX + "slot_" + slot, 0);
         }
         return order;
     }
@@ -151,14 +151,14 @@ public class ColgramAccountManager {
         SharedPreferences prefs = context.getApplicationContext()
                 .getSharedPreferences(PREFS_VAULT, Context.MODE_PRIVATE);
         String key = KEY_PIN_PREFIX + accountPinKey(userId, slot);
-        int cur = prefs.getInt(key, 0);
+        int cur = ColgramConfig.safeGetInt(prefs, key, 0);
         if (cur > 0) {
             prefs.edit().remove(key).apply();
             invalidateVaultCache();
             ColgramPersistentBackup.scheduleAutoBackup(context);
             return false;
         }
-        int next = prefs.getInt(KEY_PIN_COUNTER, 0) + 1;
+        int next = ColgramConfig.safeGetInt(prefs, KEY_PIN_COUNTER, 0) + 1;
         prefs.edit().putInt(KEY_PIN_COUNTER, next).putInt(key, next).apply();
         invalidateVaultCache();
         ColgramPersistentBackup.scheduleAutoBackup(context);
@@ -170,14 +170,14 @@ public class ColgramAccountManager {
         SharedPreferences prefs = context.getApplicationContext()
                 .getSharedPreferences(PREFS_VAULT, Context.MODE_PRIVATE);
         String key = KEY_PIN_PREFIX + (userId > 0 ? ("uid_" + userId) : vaultKey);
-        int cur = prefs.getInt(key, 0);
+        int cur = ColgramConfig.safeGetInt(prefs, key, 0);
         if (cur > 0) {
             prefs.edit().remove(key).apply();
             invalidateVaultCache();
             ColgramPersistentBackup.scheduleAutoBackup(context);
             return false;
         }
-        int next = prefs.getInt(KEY_PIN_COUNTER, 0) + 1;
+        int next = ColgramConfig.safeGetInt(prefs, KEY_PIN_COUNTER, 0) + 1;
         prefs.edit().putInt(KEY_PIN_COUNTER, next).putInt(key, next).apply();
         invalidateVaultCache();
         ColgramPersistentBackup.scheduleAutoBackup(context);
@@ -188,9 +188,9 @@ public class ColgramAccountManager {
         if (context == null) return false;
         SharedPreferences prefs = context.getApplicationContext()
                 .getSharedPreferences(PREFS_VAULT, Context.MODE_PRIVATE);
-        int ord = userId > 0 ? prefs.getInt(KEY_PIN_PREFIX + "uid_" + userId, 0) : 0;
+        int ord = userId > 0 ? ColgramConfig.safeGetInt(prefs, KEY_PIN_PREFIX + "uid_" + userId, 0) : 0;
         if (ord <= 0 && vaultKey != null) {
-            ord = prefs.getInt(KEY_PIN_PREFIX + vaultKey, 0);
+            ord = ColgramConfig.safeGetInt(prefs, KEY_PIN_PREFIX + vaultKey, 0);
         }
         return ord > 0;
     }
@@ -199,9 +199,9 @@ public class ColgramAccountManager {
         if (context == null) return 0;
         SharedPreferences prefs = context.getApplicationContext()
                 .getSharedPreferences(PREFS_VAULT, Context.MODE_PRIVATE);
-        int ord = userId > 0 ? prefs.getInt(KEY_PIN_PREFIX + "uid_" + userId, 0) : 0;
+        int ord = userId > 0 ? ColgramConfig.safeGetInt(prefs, KEY_PIN_PREFIX + "uid_" + userId, 0) : 0;
         if (ord <= 0 && vaultKey != null) {
-            ord = prefs.getInt(KEY_PIN_PREFIX + vaultKey, 0);
+            ord = ColgramConfig.safeGetInt(prefs, KEY_PIN_PREFIX + vaultKey, 0);
         }
         return ord;
     }
@@ -416,7 +416,7 @@ public class ColgramAccountManager {
             }
             List<VaultEntry> list = new ArrayList<>();
             SharedPreferences prefs = app.getSharedPreferences(PREFS_VAULT, Context.MODE_PRIVATE);
-            String raw = prefs.getString(KEY_VAULT_INDEX, "[]");
+            String raw = ColgramConfig.safeGetString(prefs, KEY_VAULT_INDEX, "[]");
             try {
                 JSONArray arr = new JSONArray(raw);
                 File dir = vaultDir(app);
@@ -461,7 +461,7 @@ public class ColgramAccountManager {
         SharedPreferences prefs = app.getSharedPreferences(PREFS_VAULT, Context.MODE_PRIVATE);
         synchronized (VAULT_INDEX_LOCK) {
             try {
-                JSONArray src = new JSONArray(prefs.getString(KEY_VAULT_INDEX, "[]"));
+                JSONArray src = new JSONArray(ColgramConfig.safeGetString(prefs, KEY_VAULT_INDEX, "[]"));
                 JSONArray dst = new JSONArray();
                 for (int i = 0; i < src.length(); i++) {
                     JSONObject o = src.optJSONObject(i);
@@ -753,8 +753,8 @@ public class ColgramAccountManager {
                 return cachedMasterKey;
             }
             SharedPreferences prefs = context.getSharedPreferences(PREFS_VAULT, Context.MODE_PRIVATE);
-            String wrappedB64 = prefs.getString(KEY_WRAPPED_MASTER, null);
-            String ivB64 = prefs.getString(KEY_WRAPPED_IV, null);
+            String wrappedB64 = ColgramConfig.safeGetString(prefs, KEY_WRAPPED_MASTER, null);
+            String ivB64 = ColgramConfig.safeGetString(prefs, KEY_WRAPPED_IV, null);
 
             boolean hasWrappedMaster = !canOverwriteWrappedMasterKey(wrappedB64, ivB64);
             SecretKey ksKey = Build.VERSION.SDK_INT >= 23 ? loadOrCreateKeyStoreAesKey() : null;
@@ -827,7 +827,7 @@ public class ColgramAccountManager {
         SharedPreferences prefs = context.getSharedPreferences(PREFS_VAULT, Context.MODE_PRIVATE);
         synchronized (VAULT_INDEX_LOCK) {
             try {
-                JSONArray src = new JSONArray(prefs.getString(KEY_VAULT_INDEX, "[]"));
+                JSONArray src = new JSONArray(ColgramConfig.safeGetString(prefs, KEY_VAULT_INDEX, "[]"));
                 JSONArray dst = new JSONArray();
                 for (int i = 0; i < src.length(); i++) {
                     JSONObject o = src.optJSONObject(i);
