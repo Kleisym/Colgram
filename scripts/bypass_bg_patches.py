@@ -9743,6 +9743,19 @@ def apply_post_cg35(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         return org.colgram.core.ColgramTrafficSaver.MEDIA_DOCUMENT;
     }
 
+    // colgram-cg62-custom-emoji-classifier
+    private static boolean colgramIsCustomEmojiDoc(TLRPC.Document document) {
+        if (document == null || document.attributes == null) {
+            return false;
+        }
+        for (int i = 0, n = document.attributes.size(); i < n; i++) {
+            if (document.attributes.get(i) instanceof TLRPC.TL_documentAttributeCustomEmoji) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private boolean isColgramAntiDeleteDocExempt(TLRPC.Document document, Object parentObject, int cacheType) {
         if (document == null || !org.colgram.core.ColgramConfig.isAntiDeleteEnabled()) {
             return false;
