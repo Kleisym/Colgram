@@ -504,6 +504,82 @@ def _patch_chat_activity_enter_view(repo_str: str, eol_patch_fn=None) -> bool:
         eol_patch_fn=eol_patch_fn,
     )
 
+    changed |= _patch_variants(
+        path,
+        [
+            (
+                "        textFieldContainer.addView(aiButton, LayoutHelper.createFrame(DEFAULT_HEIGHT, DEFAULT_HEIGHT, Gravity.TOP | Gravity.LEFT, 0, 1, 0, 0));"
+            ),
+        ],
+        (
+            "        // COLGRAM_CG62_AI_EMOJI_CLEARANCE = 1\n"
+            "        textFieldContainer.addView(aiButton, LayoutHelper.createFrame(DEFAULT_HEIGHT, DEFAULT_HEIGHT, Gravity.TOP | Gravity.LEFT, 2, 1, 0, 0));"
+        ),
+        "ChatActivityEnterView align aiButton left margin with emojiButton (CG62)",
+        marker="COLGRAM_CG62_AI_EMOJI_CLEARANCE = 1",
+        eol_patch_fn=eol_patch_fn,
+    )
+
+    changed |= _patch_variants(
+        path,
+        [
+            (
+                "    private boolean shownAiButton;\n"
+                "    private void showAiButton(boolean show_) {\n"
+                "        final boolean show = (show_ || richDraftActive) && parentFragment != null && !parentFragment.isSecretChat();\n\n"
+                "        if (shownAiButton == show) return;\n"
+                "        if (show) {\n"
+                "            MessagesController.getInstance(currentAccount).getTonesController().load();\n"
+                "        }\n"
+                "        shownAiButton = show;"
+            ),
+        ],
+        (
+            "    private void colgramSyncTopButtonsClearance() {\n"
+            "        // COLGRAM_CG62_AI_BTN_MIN_HEIGHT = 1\n"
+            "        if (messageEditTextContainer == null) return;\n"
+            "        final int wantMin = (shownAiButton || shownRichButton) ? dp(DEFAULT_HEIGHT * 2 + 4) : 0;\n"
+            "        if (messageEditTextContainer.getMinimumHeight() != wantMin) {\n"
+            "            messageEditTextContainer.setMinimumHeight(wantMin);\n"
+            "            messageEditTextContainer.requestLayout();\n"
+            "        }\n"
+            "    }\n\n"
+            "    private boolean shownAiButton;\n"
+            "    private void showAiButton(boolean show_) {\n"
+            "        final boolean show = (show_ || richDraftActive) && parentFragment != null && !parentFragment.isSecretChat();\n\n"
+            "        if (shownAiButton == show) return;\n"
+            "        if (show) {\n"
+            "            MessagesController.getInstance(currentAccount).getTonesController().load();\n"
+            "        }\n"
+            "        shownAiButton = show;\n"
+            "        colgramSyncTopButtonsClearance();"
+        ),
+        "ChatActivityEnterView reserve vertical clearance so aiButton never overlaps emojiButton (CG62)",
+        marker="COLGRAM_CG62_AI_BTN_MIN_HEIGHT = 1",
+        eol_patch_fn=eol_patch_fn,
+    )
+
+    changed |= _patch_variants(
+        path,
+        [
+            (
+                "        if (shownRichButton == show) return;\n"
+                "        shownRichButton = show;\n"
+                "        richButton.setVisibility(View.VISIBLE);"
+            ),
+        ],
+        (
+            "        if (shownRichButton == show) return;\n"
+            "        shownRichButton = show;\n"
+            "        // COLGRAM_CG62_RICH_BTN_MIN_HEIGHT = 1\n"
+            "        colgramSyncTopButtonsClearance();\n"
+            "        richButton.setVisibility(View.VISIBLE);"
+        ),
+        "ChatActivityEnterView reserve vertical clearance for richButton above attach/send button (CG62)",
+        marker="COLGRAM_CG62_RICH_BTN_MIN_HEIGHT = 1",
+        eol_patch_fn=eol_patch_fn,
+    )
+
     return changed
 
 

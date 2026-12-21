@@ -9714,7 +9714,7 @@ def apply_post_cg35(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                 return org.colgram.core.ColgramTrafficSaver.MEDIA_ROUND_VIDEO;
             } else if (mo.isGif()) {
                 return org.colgram.core.ColgramTrafficSaver.MEDIA_GIF;
-            } else if (mo.isAnimatedSticker() || mo.isVideoSticker()) {
+            } else if (mo.isAnimatedSticker() || mo.isVideoSticker() || mo.isSticker()) {
                 return org.colgram.core.ColgramTrafficSaver.MEDIA_STICKER;
             } else if (mo.isVideo()) {
                 return org.colgram.core.ColgramTrafficSaver.MEDIA_VIDEO;
@@ -9732,7 +9732,8 @@ def apply_post_cg35(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                 return org.colgram.core.ColgramTrafficSaver.MEDIA_GIF;
             } else if (MessageObject.isAnimatedStickerDocument(document, true)
                     || MessageObject.isVideoStickerDocument(document)
-                    || MessageObject.isStickerDocument(document)) {
+                    || MessageObject.isStickerDocument(document)
+                    || colgramIsCustomEmojiDoc(document)) {
                 return org.colgram.core.ColgramTrafficSaver.MEDIA_STICKER;
             } else if (MessageObject.isVideoDocument(document)
                     || (document.mime_type != null && document.mime_type.startsWith("video/"))) {
@@ -9816,6 +9817,82 @@ def apply_post_cg35(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
     }""",
         "FileLoader.java parse sent_0 parent strings, cacheType==2 TTL, and 20 MB Anti-Delete safety cap (CG47)",
         superseded_marker="// colgram-cg47-fl-antidelete-parent-seal",
+    )
+    _safe_patch_eol_variants(
+        eol_patch_fn,
+        file_loader,
+        [
+            """            } else if (mo.isAnimatedSticker() || mo.isVideoSticker()) {
+                return org.colgram.core.ColgramTrafficSaver.MEDIA_STICKER;
+            } else if (mo.isVideo()) {
+                return org.colgram.core.ColgramTrafficSaver.MEDIA_VIDEO;
+            } else if (mo.isPhoto()) {
+                return org.colgram.core.ColgramTrafficSaver.MEDIA_PHOTO;
+            }
+            return org.colgram.core.ColgramTrafficSaver.MEDIA_DOCUMENT;
+        }
+        if (document != null) {
+            if (MessageObject.isVoiceDocument(document)) {
+                return org.colgram.core.ColgramTrafficSaver.MEDIA_VOICE_AUDIO;
+            } else if (MessageObject.isRoundVideoDocument(document)) {
+                return org.colgram.core.ColgramTrafficSaver.MEDIA_ROUND_VIDEO;
+            } else if (MessageObject.isGifDocument(document)) {
+                return org.colgram.core.ColgramTrafficSaver.MEDIA_GIF;
+            } else if (MessageObject.isAnimatedStickerDocument(document, true)
+                    || MessageObject.isVideoStickerDocument(document)
+                    || MessageObject.isStickerDocument(document)) {
+                return org.colgram.core.ColgramTrafficSaver.MEDIA_STICKER;
+            } else if (MessageObject.isVideoDocument(document)
+                    || (document.mime_type != null && document.mime_type.startsWith("video/"))) {
+                return org.colgram.core.ColgramTrafficSaver.MEDIA_VIDEO;
+            }
+        }
+        return org.colgram.core.ColgramTrafficSaver.MEDIA_DOCUMENT;
+    }""",
+        ],
+        """            } else if (mo.isAnimatedSticker() || mo.isVideoSticker() || mo.isSticker()) {
+                return org.colgram.core.ColgramTrafficSaver.MEDIA_STICKER;
+            } else if (mo.isVideo()) {
+                return org.colgram.core.ColgramTrafficSaver.MEDIA_VIDEO;
+            } else if (mo.isPhoto()) {
+                return org.colgram.core.ColgramTrafficSaver.MEDIA_PHOTO;
+            }
+            return org.colgram.core.ColgramTrafficSaver.MEDIA_DOCUMENT;
+        }
+        if (document != null) {
+            if (MessageObject.isVoiceDocument(document)) {
+                return org.colgram.core.ColgramTrafficSaver.MEDIA_VOICE_AUDIO;
+            } else if (MessageObject.isRoundVideoDocument(document)) {
+                return org.colgram.core.ColgramTrafficSaver.MEDIA_ROUND_VIDEO;
+            } else if (MessageObject.isGifDocument(document)) {
+                return org.colgram.core.ColgramTrafficSaver.MEDIA_GIF;
+            } else if (MessageObject.isAnimatedStickerDocument(document, true)
+                    || MessageObject.isVideoStickerDocument(document)
+                    || MessageObject.isStickerDocument(document)
+                    || colgramIsCustomEmojiDoc(document)) {
+                return org.colgram.core.ColgramTrafficSaver.MEDIA_STICKER;
+            } else if (MessageObject.isVideoDocument(document)
+                    || (document.mime_type != null && document.mime_type.startsWith("video/"))) {
+                return org.colgram.core.ColgramTrafficSaver.MEDIA_VIDEO;
+            }
+        }
+        return org.colgram.core.ColgramTrafficSaver.MEDIA_DOCUMENT;
+    }
+
+    // colgram-cg62-custom-emoji-classifier
+    private static boolean colgramIsCustomEmojiDoc(TLRPC.Document document) {
+        if (document == null || document.attributes == null) {
+            return false;
+        }
+        for (int i = 0, n = document.attributes.size(); i < n; i++) {
+            if (document.attributes.get(i) instanceof TLRPC.TL_documentAttributeCustomEmoji) {
+                return true;
+            }
+        }
+        return false;
+    }""",
+        "FileLoader.java classify static stickers and TG Premium custom emoji as MEDIA_STICKER (CG62)",
+        superseded_marker="// colgram-cg62-custom-emoji-classifier",
     )
     _safe_patch_eol_variants(
         eol_patch_fn,
@@ -9917,12 +9994,6 @@ def apply_post_cg35(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                 onPowerSaverApplied(lastPowerSaverApplied = false);
             }
         }
-        return value;""",
-        ],
-        """            if (lastPowerSaverApplied) {
-                onPowerSaverApplied(lastPowerSaverApplied = false);
-            }
-        }
         // colgram-cg44-litemode-adaptive
         // colgram-cg61-litemode-cool-lock
         if (!ignorePowerSaving) {
@@ -9943,8 +10014,37 @@ def apply_post_cg35(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             }
         }
         return value;""",
-        "LiteMode.java suppress decorative motion, animated chat emoji/stickers/reactions under Cool-Lock/thermal and cellular Smart/Ultra Saver (CG44+CG61)",
-        superseded_marker="// colgram-cg61-litemode-cool-lock",
+            """            if (lastPowerSaverApplied) {
+                onPowerSaverApplied(lastPowerSaverApplied = false);
+            }
+        }
+        return value;""",
+        ],
+        """            if (lastPowerSaverApplied) {
+                onPowerSaverApplied(lastPowerSaverApplied = false);
+            }
+        }
+        // colgram-cg44-litemode-adaptive
+        // colgram-cg61-litemode-cool-lock
+        // colgram-cg62-keep-chat-stickers-emoji
+        if (!ignorePowerSaving) {
+            android.content.Context colgramLiteCtx = ApplicationLoader.applicationContext;
+            // colgram-cg50-litemode-snapshot
+            if (colgramLiteCtx != null && !org.colgram.core.ColgramOptimizer.snapshotMotionState(colgramLiteCtx)) {
+                return value & ~(FLAG_CHAT_BLUR | FLAG_PARTICLES | FLAG_LIQUID_GLASS
+                        | FLAG_CHAT_SCALE | FLAG_CHAT_THANOS | FLAG_AUTOPLAY_VIDEOS
+                        | FLAG_AUTOPLAY_GIFS | FLAG_CHAT_BACKGROUND);
+            }
+            if (!ApplicationLoader.isConnectedToWiFi() && org.colgram.core.ColgramTrafficSaver.isSmartOrUltraSaverActive(colgramLiteCtx)) {
+                int colgramCellMask = org.colgram.core.ColgramTrafficSaver.isStrictDataSaverActive(colgramLiteCtx)
+                        ? (FLAG_AUTOPLAY_VIDEOS | FLAG_AUTOPLAY_GIFS)
+                        : FLAG_AUTOPLAY_VIDEOS;
+                return value & ~colgramCellMask;
+            }
+        }
+        return value;""",
+        "LiteMode.java suppress decorative motion under Cool-Lock while keeping DM stickers, TG Premium emoji & reactions live (CG44+CG61+CG62)",
+        superseded_marker="// colgram-cg62-keep-chat-stickers-emoji",
     )
 
     # 6. ApplicationLoader.java: defer 4h OTA check to 24h on metered cellular unless charging, skip while thermal-throttled.

@@ -687,12 +687,13 @@ public final class ColgramCg61RegressionTest {
         // 2) bypass_bg_patches.py CG61 markers (LiteMode + ChatActivity + DialogsActivity)
         String bypassPy = readText("scripts/bypass_bg_patches.py");
         check(bypassPy.contains("// colgram-cg61-litemode-cool-lock")
+                        && bypassPy.contains("// colgram-cg62-keep-chat-stickers-emoji")
                         && bypassPy.contains("// colgram-cg44-litemode-adaptive")
-                        && bypassPy.contains("// colgram-cg50-litemode-snapshot")
-                        && bypassPy.contains("FLAG_ANIMATED_EMOJI_CHAT")
-                        && bypassPy.contains("FLAG_ANIMATED_STICKERS_CHAT")
-                        && bypassPy.contains("FLAG_ANIMATED_EMOJI_REACTIONS"),
-                "bypass_bg_patches.py must contain CG61 LiteMode Cool-Lock mask and preserve CG44/CG50 markers");
+                        && bypassPy.contains("// colgram-cg50-litemode-snapshot"),
+                "bypass_bg_patches.py must preserve LiteMode Cool-Lock markers while keeping DM stickers/emoji live (CG62)");
+        check(bypassPy.contains("// colgram-cg62-custom-emoji-classifier")
+                        && bypassPy.contains("TL_documentAttributeCustomEmoji"),
+                "bypass_bg_patches.py must classify static stickers and custom emoji as MEDIA_STICKER (CG62)");
         check(bypassPy.contains("// colgram-cg61-chat-blur-cool-lock")
                         && bypassPy.contains("ColgramOptimizer.shouldPauseDecorativeAnimations(colgramBlurCtx)")
                         && bypassPy.contains("ColgramOptimizer.getRecommendedDecorativeFpsIntervalMs(colgramBlurCtx)"),
