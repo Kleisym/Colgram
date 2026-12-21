@@ -125,11 +125,13 @@ public final class MasqueH2Carrier {
     private final long openedAtMs = monotonicMs();
     private final AtomicLong txBytes = new AtomicLong(0L);
     private final AtomicLong rxBytes = new AtomicLong(0L);
+    private final AtomicLong payloadRxBytes = new AtomicLong(0L);
     private final AtomicLong postOpenRxFrames = new AtomicLong(0L);
     private final AtomicLong firstTxAtMs = new AtomicLong(0L);
     private final AtomicBoolean zeroRxPingSent = new AtomicBoolean(false);
     private volatile long writeInFlightSinceMs = 0L;
     private volatile long lastRxMs;
+    private volatile long lastPayloadRxMs = 0L;
     private volatile long pingSentAtMs = 0L;
     private volatile long lastPingRttMs = -1L;
     private final AtomicInteger consecutiveMissedPings = new AtomicInteger(0);
@@ -629,6 +631,22 @@ public final class MasqueH2Carrier {
         return rxBytes.get();
     }
 
+    /**
+     * Real tunneled payload RX bytes received on Stream 1 DATA capsules (IP packet payload bytes;
+     * strictly excludes H2 control frames such as PING/SETTINGS/WINDOW_UPDATE).
+     */
+    public long getPayloadRxBytes() {
+        return payloadRxBytes.get();
+    }
+
+    public boolean hasPayloadRx() {
+        return payloadRxBytes.get() > 0L;
+    }
+
+    public long getLastPayloadRxMs() {
+        return lastPayloadRxMs;
+    }
+
     public long getPostOpenRxFrames() {
         return postOpenRxFrames.get();
     }
@@ -643,6 +661,29 @@ public final class MasqueH2Carrier {
 
     public String getFirstCloseReason() {
         return firstCloseReason.get();
+    }
+
+    public String getCloseReason() {
+        return firstCloseReason.get();
+    }
+
+    public boolean isBenignClose() {
+        return isBenignCloseReason(firstCloseReason.get());
+    }
+
+    public static boolean isBenignCloseReason(String reason) {
+        return "replaced".equals(reason)
+                || "network-handover".equals(reason)
+                || "bulk-idle".equals(reason)
+                || "warp-tun-suspended".equals(reason)
+                || "external-vpn-suspended".equals(reason)
+                || "engine-stop".equals(reason)
+                || "dial-cancelled".equals(reason)
+                || "race-lost".equals(reason)
+                || "test-replace".equals(reason)
+                || "v2-cancelled".equals(reason)
+                || "v2-race-lost".equals(reason)
+                || "reconnect".equals(reason);
     }
 
     /**
@@ -665,6 +706,7 @@ public final class MasqueH2Carrier {
                     + " lifeMs=" + lifeMs
                     + " txBytes=" + txBytes.get()
                     + " rxBytes=" + rxBytes.get()
+                    + " payloadRxBytes=" + payloadRxBytes.get()
                     + " rxFrames=" + postOpenRxFrames.get()
                     + " rttMs=" + lastPingRttMs);
             if (handler != null) {
@@ -1325,8 +1367,12 @@ public final class MasqueH2Carrier {
                     int pktLen = (int) capLenL;
                     capsuleOff = off + total;
                     capsuleLen = avail - total;
-                    if (pktLen >= 20 && handler != null) {
-                        handler.onInboundIpPacket(this, buf, pktOff, pktLen);
+                    if (pktLen >= 20) {
+                        payloadRxBytes.addAndGet(pktLen);
+                        lastPayloadRxMs = monotonicMs();
+                        if (handler != null) {
+                            handler.onInboundIpPacket(this, buf, pktOff, pktLen);
+                        }
                     }
                     continue;
                 }
@@ -1338,6 +1384,8 @@ public final class MasqueH2Carrier {
                     if (avail < total) break;
                     capsuleOff = off + total;
                     capsuleLen = avail - total;
+                    payloadRxBytes.addAndGet(total);
+                    lastPayloadRxMs = monotonicMs();
                     if (handler != null) {
                         handler.onInboundIpPacket(this, buf, off, total);
                     }
@@ -1365,8 +1413,12 @@ public final class MasqueH2Carrier {
                 int pktLen = (int) capLenL;
                 capsuleOff = off + total;
                 capsuleLen = avail - total;
-                if (typeV[0] == 0L && pktLen >= 20 && handler != null) {
-                    handler.onInboundIpPacket(this, buf, pktOff, pktLen);
+                if (typeV[0] == 0L && pktLen >= 20) {
+                    payloadRxBytes.addAndGet(pktLen);
+                    lastPayloadRxMs = monotonicMs();
+                    if (handler != null) {
+                        handler.onInboundIpPacket(this, buf, pktOff, pktLen);
+                    }
                 }
             }
 

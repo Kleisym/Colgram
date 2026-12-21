@@ -849,8 +849,100 @@ public class ColgramDpiBypass {
         return ACTIVE_DIAL_SOCKETS.size();
     }
 
+    /**
+     * CG63 runtime-only V1 fallback state: when Cloudflare MASQUE repeatedly fails all edges
+     * (e.g. TSPU 16 KB cap on an ISP), {@link ColgramProxyManager} engages a temporary reversible
+     * fallback to V1 direct TLS/WSS DPI bypass without overwriting the persisted V2 user preference.
+     * Cleared automatically on cooldown expiry or network topology change.
+     */
+    private static volatile boolean v2RuntimeFallbackToV1 = false;
+    private static volatile long v2RuntimeFallbackUntilMs = 0L;
+    private static volatile String v2RuntimeFallbackReason = "";
+
+    public static boolean isV2RuntimeFallbackActive() {
+        return v2RuntimeFallbackToV1;
+    }
+
+    public static boolean isV2RuntimeFallbackExpired() {
+        if (!v2RuntimeFallbackToV1) return false;
+        long until = v2RuntimeFallbackUntilMs;
+        return until > 0L && safeElapsedRealtime() >= until;
+    }
+
+    public static String getV2RuntimeFallbackReason() {
+        return isV2RuntimeFallbackActive() ? v2RuntimeFallbackReason : "";
+    }
+
+    public static synchronized boolean engageV2RuntimeFallbackToV1(long cooldownMs, String reason) {
+        long now = safeElapsedRealtime();
+        long until = now + Math.max(60_000L, cooldownMs);
+        boolean wasActive = v2RuntimeFallbackToV1;
+        v2RuntimeFallbackToV1 = true;
+        v2RuntimeFallbackUntilMs = until;
+        v2RuntimeFallbackReason = reason != null ? reason : "v2-edges-degraded";
+        if (wasActive && isBound() && !org.colgram.core.net.MasqueH2Engine.isRunning()) {
+            return false;
+        }
+        safeLogW("CG63 V2->V1 runtime fallback ENGAGED reason=" + v2RuntimeFallbackReason
+                + " cooldownMs=" + Math.max(60_000L, cooldownMs));
+        try {
+            org.colgram.core.net.MasqueH2Engine.stop();
+        } catch (Throwable ignored) {}
+        stoppedExplicitly = false;
+        if (deferredStart != null) deferredStart.interrupt();
+        deferredStart = null;
+        startScheduled = false;
+        if (!isBound()) {
+            startNow();
+        }
+        return isBound();
+    }
+
+    public static synchronized boolean clearV2RuntimeFallbackToV1(String reason) {
+        if (!v2RuntimeFallbackToV1) return false;
+        v2RuntimeFallbackToV1 = false;
+        v2RuntimeFallbackUntilMs = 0L;
+        v2RuntimeFallbackReason = "";
+        safeLogI("CG63 V2->V1 runtime fallback CLEARED reason=" + (reason != null ? reason : "restore"));
+        if (!ColgramConfig.isNetPulseMobileV2Enabled()) {
+            return true;
+        }
+        // Tear down V1 loopback ServerSocket on 127.0.0.1:9876 cleanly before handing port back to MasqueH2Engine.
+        ++listenerGeneration;
+        isRunning = false;
+        bound = false;
+        synchronized (READY_LOCK) {
+            READY_LOCK.notifyAll();
+        }
+        startScheduled = false;
+        if (deferredStart != null) deferredStart.interrupt();
+        deferredStart = null;
+        closeQuietly(serverSocket);
+        serverSocket = null;
+        activePort = LOCAL_PORT;
+        upstreamState = UPSTREAM_WAIT;
+        for (ActiveSession s : ACTIVE_SESSIONS) {
+            if (s != null) {
+                try { s.closeNow(); } catch (Throwable ignored) {}
+            }
+        }
+        for (Socket dial : new java.util.ArrayList<>(ACTIVE_DIAL_SOCKETS)) {
+            if (dial != null && ACTIVE_DIAL_SOCKETS.remove(dial)) {
+                closeQuietly(dial);
+            }
+        }
+        stoppedExplicitly = false;
+        org.colgram.core.net.MasqueH2Engine.setCustomEdgeEndpoint(ColgramConfig.getCustomMasqueEdge());
+        org.colgram.core.net.MasqueH2Engine.start(appContext);
+        return true;
+    }
+
+    public static boolean isNetPulseV2Active() {
+        return ColgramConfig.isNetPulseMobileV2Enabled() && !isV2RuntimeFallbackActive();
+    }
+
     private static boolean isNetPulseV2() {
-        return ColgramConfig.isNetPulseMobileV2Enabled();
+        return isNetPulseV2Active();
     }
 
     /** Track 3 telemetry contract: live count of active relayed sessions. */
@@ -2063,7 +2155,16 @@ public class ColgramDpiBypass {
      * loopback listener completely untouched.
      */
     public static int reapWedgedUpdatingMainDcSessions(long maxSilentRxMs) {
-        if (isNetPulseV2()) return 0;
+        if (isNetPulseV2()) {
+            if (isOverlayVpnActive()) return 0;
+            long thresholdMs = Math.max(4_000L, maxSilentRxMs);
+            int reaped = org.colgram.core.net.MasqueH2Engine.reapWedgedInteractiveFlows(thresholdMs);
+            if (reaped > 0) {
+                safeLogW("CG63 V2 REAPED_WEDGED_UPDATING_FLOWS count=" + reaped
+                        + " silentThresholdMs=" + thresholdMs);
+            }
+            return reaped;
+        }
         return reapWedgedUpdatingMainDcSessionsAt(safeElapsedRealtime(), maxSilentRxMs);
     }
 
@@ -2112,7 +2213,8 @@ public class ColgramDpiBypass {
 
     public static boolean hasLiveEstablishedMainDcSession() {
         if (isNetPulseV2()) {
-            return org.colgram.core.net.MasqueH2Engine.isConnected();
+            return org.colgram.core.net.MasqueH2Engine.isConnected()
+                    && org.colgram.core.net.MasqueH2Engine.hasRecentMainDcFlowRxWithin(LIVE_MAIN_DC_RX_FRESHNESS_MS);
         }
         return hasLiveEstablishedMainDcSessionAt(safeElapsedRealtime(), false);
     }
@@ -9029,7 +9131,8 @@ public class ColgramDpiBypass {
 
     public static boolean hasRecentRxWithin(long windowMs) {
         if (isNetPulseV2()) {
-            return windowMs > 0L && org.colgram.core.net.MasqueH2Engine.isConnected();
+            return windowMs > 0L
+                    && org.colgram.core.net.MasqueH2Engine.hasRecentFlowRxWithin(windowMs);
         }
         long last = lastRxTimestampMs.get();
         return last > 0L && windowMs > 0L && (safeElapsedRealtime() - last) <= windowMs;
@@ -9045,7 +9148,8 @@ public class ColgramDpiBypass {
 
     public static boolean hasRecentMainDcRxWithin(long windowMs) {
         if (isNetPulseV2()) {
-            return windowMs > 0L && org.colgram.core.net.MasqueH2Engine.isConnected();
+            return windowMs > 0L
+                    && org.colgram.core.net.MasqueH2Engine.hasRecentMainDcFlowRxWithin(windowMs);
         }
         return hasRecentMainDcRxWithinAt(safeElapsedRealtime(), windowMs);
     }
@@ -9057,7 +9161,8 @@ public class ColgramDpiBypass {
 
     public static boolean hasRecentMainDcOrPushRxWithin(long windowMs) {
         if (isNetPulseV2()) {
-            return windowMs > 0L && org.colgram.core.net.MasqueH2Engine.isConnected();
+            return windowMs > 0L
+                    && org.colgram.core.net.MasqueH2Engine.hasRecentMainDcFlowRxWithin(windowMs);
         }
         return hasRecentMainDcOrPushRxWithinAt(safeElapsedRealtime(), windowMs);
     }

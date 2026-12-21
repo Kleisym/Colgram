@@ -1057,8 +1057,9 @@ public final class ColgramMasqueVpnService extends VpnService {
                     lastV2WorkingEdgeIp = null;
                     lastV2WorkingTlsMode = null;
                 }
-                if ("bootstrap-network-changed".equals(reason)) {
-                    // Mid-bootstrap topology switch: never reset reconnectFailures during an active retry storm.
+                if ("bootstrap-network-changed".equals(reason)
+                        || "v2-v6-identity-upgraded".equals(reason)) {
+                    // Mid-bootstrap topology switch or clean IPv6 identity upgrade: do not burn reconnectFailures.
                 } else if (!reason.startsWith("network")) {
                     reconnectFailures++;
                 } else if (sessionEverReachedUp) {
@@ -1775,7 +1776,8 @@ public final class ColgramMasqueVpnService extends VpnService {
         }
     }
 
-    private void scheduleAsyncV2Ipv6Upgrade(final org.colgram.core.net.MasqueIdentityStore.ProtectSocket vpnProtect) {
+    private void scheduleAsyncV2Ipv6Upgrade(final org.colgram.core.net.MasqueIdentityStore.ProtectSocket vpnProtect,
+                                            final org.colgram.core.net.MasqueIdentityStore.Identity currentIdentity) {
         if (!v2Ipv6UpgradeInFlight.compareAndSet(false, true)) return;
         Thread t = new Thread(() -> {
             try {
@@ -1785,8 +1787,22 @@ public final class ColgramMasqueVpnService extends VpnService {
                         org.colgram.core.net.MasqueIdentityStore.loadOrUpgradeIpv6(
                                 getApplicationContext(), deadlineNs, vpnProtect);
                 if (upgraded != null && upgraded.hasTunnelIpv6()) {
-                    v2TelegramNat.setTunnelIpv6(upgraded.tunnelIpv6());
-                    Log.i(TAG, "WARP V2 async IPv6 identity upgrade OK v6=" + upgraded.tunnelIpv6Str);
+                    boolean keyOrIpChanged = currentIdentity == null
+                            || !java.util.Arrays.equals(currentIdentity.publicSpkiDer, upgraded.publicSpkiDer)
+                            || !java.util.Arrays.equals(currentIdentity.tunnelIpv6, upgraded.tunnelIpv6);
+                    if (keyOrIpChanged) {
+                        // CG63 RC #3: Never hot-swap a new identity's tunnel IPv6 onto a live v2Carrier
+                        // authenticated with the old keypair (Cloudflare MASQUE drops 100% of mismatched
+                        // src IPv6 packets). Reconnect so bootstrapV2 dials & binds with the new identity.
+                        Log.i(TAG, "WARP V2 async IPv6 identity upgrade OK v6=" + upgraded.tunnelIpv6Str
+                                + "; scheduling reconnect for new keypair/IPv6");
+                        if (running && !userStopped && !cleanupScheduled.get()) {
+                            scheduleReconnect("v2-v6-identity-upgraded", 150L);
+                        }
+                    } else {
+                        v2TelegramNat.setTunnelIpv6(upgraded.tunnelIpv6());
+                        Log.i(TAG, "WARP V2 async IPv6 identity upgrade OK (same keypair) v6=" + upgraded.tunnelIpv6Str);
+                    }
                 }
             } catch (Throwable ex) {
                 Log.w(TAG, "WARP V2 async IPv6 upgrade deferred: " + ex.getMessage());
@@ -2185,7 +2201,7 @@ public final class ColgramMasqueVpnService extends VpnService {
         }
         report(ColgramWarpState.UP, null);
         if (!identity.hasTunnelIpv6()) {
-            scheduleAsyncV2Ipv6Upgrade(vpnProtect);
+            scheduleAsyncV2Ipv6Upgrade(vpnProtect, identity);
         }
         handler.post(() -> {
             if (generation == attempt && running) {

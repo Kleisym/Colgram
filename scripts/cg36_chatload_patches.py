@@ -1674,8 +1674,9 @@ def _patch_messages_controller_post_cg29(repo_path: str, eol_patch_fn=None) -> b
             marker="// colgram-cg41-resetdialogs-stagequeue-sync",
         )
 
-    # 8. CG43: Fast-unwedge silent getDifference stalls after 12s (instead of waiting 35s)
-    #    when Main-DC has had zero RX within 8s, preserving CG33/CG41 stall counter & no-5m-blackout.
+    # 8. CG43 + CG63: Fast-unwedge silent getDifference stalls after 12s (instead of waiting 35s)
+    #    when Main-DC has had zero RX within 8s, AND reap wedged interactive flows / discard stale
+    #    tgnet sockets in V2 before retrying getDifference() so retries never re-enter the same wedged socket.
     mc_cur_norm = _read_norm(path)[0]
     if (
         "colgramGettingDifferenceSinceMs" in mc_cur_norm
@@ -1687,21 +1688,6 @@ def _patch_messages_controller_post_cg29(repo_path: str, eol_patch_fn=None) -> b
         changed |= _patch_eol_variants(
             path,
             [
-                "            long colgramWatchNow = SystemClock.elapsedRealtime();\n"
-                "            if (gettingDifference && !resetingDialogs && colgramGettingDifferenceSinceMs > 0L\n"
-                "                    && getConnectionsManager().getConnectionState() == ConnectionsManager.ConnectionStateUpdating\n"
-                "                    && colgramWatchNow - colgramGettingDifferenceSinceMs >= 35_000L) {\n"
-                "                int staleReqId = colgramGetDifferenceReqId;\n"
-                "                colgramGetDifferenceReqId = 0;\n"
-                "                colgramGettingDifferenceSinceMs = 0L;\n"
-                "                gettingDifference = false;\n"
-                "                if (staleReqId != 0) {\n"
-                "                    getConnectionsManager().cancelRequest(staleReqId, true);\n"
-                "                }\n"
-                "                getConnectionsManager().setIsUpdating(false);\n"
-                "                FileLog.w(\"colgram: recovered stalled getDifference (>35s in Updating)\");",
-            ],
-            (
                 "            long colgramWatchNow = SystemClock.elapsedRealtime();\n"
                 "            // colgram-cg43-fast-unwedge-getdiff-12s\n"
                 "            long colgramDiffElapsedMs = colgramGettingDifferenceSinceMs > 0L\n"
@@ -1729,11 +1715,66 @@ def _patch_messages_controller_post_cg29(repo_path: str, eol_patch_fn=None) -> b
                 "                    FileLog.w(\"colgram: recovered stalled getDifference (>12s silent Main-DC RX in Updating)\");\n"
                 "                } else {\n"
                 "                    FileLog.w(\"colgram: recovered stalled getDifference (>35s in Updating)\");\n"
+                "                }",
+                "            long colgramWatchNow = SystemClock.elapsedRealtime();\n"
+                "            if (gettingDifference && !resetingDialogs && colgramGettingDifferenceSinceMs > 0L\n"
+                "                    && getConnectionsManager().getConnectionState() == ConnectionsManager.ConnectionStateUpdating\n"
+                "                    && colgramWatchNow - colgramGettingDifferenceSinceMs >= 35_000L) {\n"
+                "                int staleReqId = colgramGetDifferenceReqId;\n"
+                "                colgramGetDifferenceReqId = 0;\n"
+                "                colgramGettingDifferenceSinceMs = 0L;\n"
+                "                gettingDifference = false;\n"
+                "                if (staleReqId != 0) {\n"
+                "                    getConnectionsManager().cancelRequest(staleReqId, true);\n"
+                "                }\n"
+                "                getConnectionsManager().setIsUpdating(false);\n"
+                "                FileLog.w(\"colgram: recovered stalled getDifference (>35s in Updating)\");",
+            ],
+            (
+                "            long colgramWatchNow = SystemClock.elapsedRealtime();\n"
+                "            // colgram-cg43-fast-unwedge-getdiff-12s\n"
+                "            // colgram-cg63-v2-getdiff-reap-discard\n"
+                "            long colgramDiffElapsedMs = colgramGettingDifferenceSinceMs > 0L\n"
+                "                    ? (colgramWatchNow - colgramGettingDifferenceSinceMs)\n"
+                "                    : 0L;\n"
+                "            boolean colgramDiffFastSilentStall = false;\n"
+                "            if (gettingDifference && !resetingDialogs && colgramDiffElapsedMs >= 12_000L && colgramDiffElapsedMs < 35_000L\n"
+                "                    && getConnectionsManager().getConnectionState() == ConnectionsManager.ConnectionStateUpdating) {\n"
+                "                try {\n"
+                "                    colgramDiffFastSilentStall = !org.colgram.core.ColgramDpiBypass.hasRecentMainDcRxWithin(8_000L);\n"
+                "                } catch (Throwable ignored) {}\n"
+                "            }\n"
+                "            if (gettingDifference && !resetingDialogs && colgramGettingDifferenceSinceMs > 0L\n"
+                "                    && getConnectionsManager().getConnectionState() == ConnectionsManager.ConnectionStateUpdating\n"
+                "                    && (colgramDiffElapsedMs >= 35_000L || colgramDiffFastSilentStall)) {\n"
+                "                int staleReqId = colgramGetDifferenceReqId;\n"
+                "                colgramGetDifferenceReqId = 0;\n"
+                "                colgramGettingDifferenceSinceMs = 0L;\n"
+                "                gettingDifference = false;\n"
+                "                if (staleReqId != 0) {\n"
+                "                    getConnectionsManager().cancelRequest(staleReqId, true);\n"
+                "                }\n"
+                "                getConnectionsManager().setIsUpdating(false);\n"
+                "                try {\n"
+                "                    if (!org.colgram.core.ColgramDpiBypass.isOverlayVpnActive()) {\n"
+                "                        if (org.colgram.core.ColgramDpiBypass.isNetPulseV2Active()) {\n"
+                "                            org.colgram.core.net.MasqueH2Engine.reapWedgedInteractiveFlows(8_000L);\n"
+                "                            ConnectionsManager.native_discardConnection(currentAccount, Integer.MAX_VALUE, ConnectionsManager.ConnectionTypeGeneric);\n"
+                "                        } else if (colgramDiffFastSilentStall || !org.colgram.core.ColgramDpiBypass.hasRecentMainDcRxWithin(8_000L)) {\n"
+                "                            org.colgram.core.ColgramDpiBypass.reapWedgedUpdatingMainDcSessions(8_000L);\n"
+                "                        }\n"
+                "                        getConnectionsManager().checkConnection();\n"
+                "                    }\n"
+                "                } catch (Throwable ignored) {}\n"
+                "                if (colgramDiffFastSilentStall) {\n"
+                "                    FileLog.w(\"colgram: recovered stalled getDifference (>12s silent Main-DC RX in Updating)\");\n"
+                "                } else {\n"
+                "                    FileLog.w(\"colgram: recovered stalled getDifference (>35s in Updating)\");\n"
                 "                }"
             ),
-            "MessagesController.updateTimerProc fast-unwedge silent getDifference stalls after 12s (CG43)",
+            "MessagesController.updateTimerProc fast-unwedge silent getDifference stalls after 12s & reap/discard wedged V2 sockets (CG43+CG63)",
             eol_patch_fn=eol_patch_fn,
-            marker="// colgram-cg43-fast-unwedge-getdiff-12s",
+            marker="// colgram-cg63-v2-getdiff-reap-discard",
         )
 
     return changed
@@ -4212,11 +4253,33 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn=None) -> bool:
         marker="// colgram-cg46-shimmer-14s-cap",
     )
 
-    # 2b. CG51: Under NetPulse-Mobile V2, ChatActivity's 9s/5s stalled-load kick calls MasqueH2Engine.onWakePulse()
-    #     instead of legacy WARP bridge probing / checkConnection() / reapWedgedUpdatingMainDcSessions(6s).
+    # 2b. CG51 + CG63: Under NetPulse-Mobile V2, ChatActivity's 9s/5s stalled-load kick reaps wedged
+    #     interactive flows (when Main-DC RX is silent) + wakes MasqueH2Engine + triggers checkConnection()
+    #     instead of being a no-op whenever H2 PINGs are alive.
     changed |= _patch_eol_variants(
         path,
         [
+            (
+                "                            if (colgramNeedGlobalKick) {\n"
+                "                                // colgram-cg51-netpulse-v2-chat9s\n"
+                "                                if (org.colgram.core.ColgramConfig.isNetPulseMobileV2Enabled()) {\n"
+                "                                    try {\n"
+                "                                        org.colgram.core.net.MasqueH2Engine.onWakePulse();\n"
+                "                                    } catch (Throwable ignored) {}\n"
+                "                                } else {\n"
+                "                                    try {\n"
+                "                                        if (org.colgram.core.ColgramWarpMasqueTunnel.isLocalSocksBridgeActive()) {\n"
+                "                                            org.colgram.core.ColgramWarpMasqueTunnel.probeLocalBridgeLivenessOnWakeAsync(1_500L);\n"
+                "                                        }\n"
+                "                                    } catch (Throwable ignored) {}\n"
+                "                                    try {\n"
+                "                                        if (!org.colgram.core.ColgramDpiBypass.isOverlayVpnActive()) {\n"
+                "                                            getConnectionsManager().checkConnection();\n"
+                "                                        }\n"
+                "                                    } catch (Throwable ignored) {}\n"
+                "                                }\n"
+                "                            }"
+            ),
             (
                 "                            if (colgramNeedGlobalKick) {\n"
                 "                                try {\n"
@@ -4252,9 +4315,18 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn=None) -> bool:
         (
             "                            if (colgramNeedGlobalKick) {\n"
             "                                // colgram-cg51-netpulse-v2-chat9s\n"
-            "                                if (org.colgram.core.ColgramConfig.isNetPulseMobileV2Enabled()) {\n"
+            "                                // colgram-cg63-v2-chat9s-reap-check\n"
+            "                                if (org.colgram.core.ColgramDpiBypass.isNetPulseV2Active()) {\n"
             "                                    try {\n"
-            "                                        org.colgram.core.net.MasqueH2Engine.onWakePulse();\n"
+            "                                        if (!org.colgram.core.ColgramDpiBypass.isOverlayVpnActive()) {\n"
+            "                                            if (!org.colgram.core.net.MasqueH2Engine.hasRecentMainDcFlowRxWithin(6_000L)) {\n"
+            "                                                org.colgram.core.net.MasqueH2Engine.reapWedgedInteractiveFlows(6_000L);\n"
+            "                                            }\n"
+            "                                            org.colgram.core.net.MasqueH2Engine.onWakePulse();\n"
+            "                                            getConnectionsManager().checkConnection();\n"
+            "                                        } else {\n"
+            "                                            org.colgram.core.net.MasqueH2Engine.onWakePulse();\n"
+            "                                        }\n"
             "                                    } catch (Throwable ignored) {}\n"
             "                                } else {\n"
             "                                    try {\n"
@@ -4270,9 +4342,9 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn=None) -> bool:
             "                                }\n"
             "                            }"
         ),
-        "ChatActivity 9s/5s stalled-load kick delegates to MasqueH2Engine.onWakePulse() under NetPulse-Mobile V2 (CG51)",
+        "ChatActivity 9s/5s stalled-load kick reaps wedged V2 interactive flows + checkConnection() under NetPulse-Mobile V2 (CG51+CG63)",
         eol_patch_fn=eol_patch_fn,
-        marker="// colgram-cg51-netpulse-v2-chat9s",
+        marker="// colgram-cg63-v2-chat9s-reap-check",
     )
 
     # 3. Clean up retry runnable in onFragmentDestroy

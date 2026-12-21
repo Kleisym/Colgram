@@ -4929,10 +4929,46 @@ def inject_hooks(repo_path):
         "    }"
     )
 
-    cm_proxy_v2 = (
+    cm_proxy_v2_prev = (
         "    public static void onProxyError() {\n"
         "        // colgram-cg51-netpulse-v2-proxy-err\n"
         "        if (org.colgram.core.ColgramConfig.isNetPulseMobileV2Enabled()) {\n"
+        "            try {\n"
+        "                org.colgram.core.net.MasqueH2Engine.onWakePulse();\n"
+        "            } catch (Throwable ignore) {\n"
+        "\n"
+        "            }\n"
+        "            return;\n"
+        "        }\n"
+        "        // Colgram: the native layer reports a proxy connection failure here, which is the\n"
+        "        // only signal that actually travelled the whole proxy path. Record it against the\n"
+        "        // applied entry, then rotate immediately instead of waiting for the health check.\n"
+        "        try {\n"
+        "            org.colgram.core.ColgramProxyManager.reportProxyFailure();\n"
+        "        } catch (Throwable ignore) {\n"
+        "\n"
+        "        }\n"
+        "        try {\n"
+        "            org.colgram.core.ColgramProxyManager.switchToNextProxy();\n"
+        "        } catch (Throwable ignore) {\n"
+        "\n"
+        "        }\n"
+        "        // The stock alert is his to see only when the proxy was his choice. A transport the\n"
+        "        // bypass picked - and is already replacing - must not pop a dialog on top of the\n"
+        "        // rotation that is fixing it.\n"
+        "        AndroidUtilities.runOnUIThread(() -> {\n"
+        "            if (org.colgram.core.ColgramProxyManager.shouldShowProxyAlert()) {\n"
+        "                NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.needShowAlert, 3);\n"
+        "            }\n"
+        "        });\n"
+        "    }"
+    )
+
+    cm_proxy_v2 = (
+        "    public static void onProxyError() {\n"
+        "        // colgram-cg51-netpulse-v2-proxy-err\n"
+        "        // colgram-cg63-v2-local-only-proxy-err\n"
+        "        if (org.colgram.core.ColgramProxyManager.isV2LocalLoopbackRouteActive()) {\n"
         "            try {\n"
         "                org.colgram.core.net.MasqueH2Engine.onWakePulse();\n"
         "            } catch (Throwable ignore) {\n"
@@ -4969,12 +5005,20 @@ def inject_hooks(repo_path):
             "    public static void onProxyError() {\n",
             "    public static void onProxyError() {\n"
             "        if (ColgramGuestProxyService.inProbeProcess()) return;\n", 1)
+        guarded_v2_prev = cm_proxy_v2_prev.replace(
+            "    public static void onProxyError() {\n",
+            "    public static void onProxyError() {\n"
+            "        if (ColgramGuestProxyService.inProbeProcess()) return;\n", 1)
         guarded_v2 = cm_proxy_v2.replace(
             "    public static void onProxyError() {\n",
             "    public static void onProxyError() {\n"
             "        if (ColgramGuestProxyService.inProbeProcess()) return;\n", 1)
-        if "// colgram-cg51-netpulse-v2-proxy-err" in content:
+        if "// colgram-cg63-v2-local-only-proxy-err" in content:
             return CONVERGED
+        if guarded_v2_prev in content:
+            return content.replace(guarded_v2_prev, guarded_v2, 1)
+        if cm_proxy_v2_prev in content:
+            return content.replace(cm_proxy_v2_prev, cm_proxy_v2, 1)
         if guarded_current in content:
             return content.replace(guarded_current, guarded_v2, 1)
         if cm_proxy_current in content:
@@ -4990,8 +5034,8 @@ def inject_hooks(repo_path):
     patch_file(
         cm_file,
         proxy_error_hook,
-        "// colgram-cg51-netpulse-v2-proxy-err",
-        "ConnectionsManager onProxyError V2 WakePulse / Legacy Rotation"
+        "// colgram-cg63-v2-local-only-proxy-err",
+        "ConnectionsManager onProxyError V2 Local-Only WakePulse / External Proxy Failover (CG51+CG63)"
     )
 
     # 48. ChangeUsernameActivity.java -> Bot Username Notice Hook

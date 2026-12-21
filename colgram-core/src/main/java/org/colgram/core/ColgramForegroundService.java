@@ -1967,7 +1967,7 @@ public class ColgramForegroundService extends Service {
 
     private static long sampleCurrentRxBytes() {
         try {
-            if (ColgramConfig.isNetPulseMobileV2Enabled()) {
+            if (ColgramDpiBypass.isNetPulseV2Active()) {
                 return org.colgram.core.net.MasqueH2Engine.bytesFromTarget();
             }
             return ColgramDpiBypass.bytesFromTarget();
@@ -1975,6 +1975,9 @@ public class ColgramForegroundService extends Service {
             return 0L;
         }
     }
+
+    /** CG63: Maximum RX age (ms) for ConnectionStateUpdating (5) to still be considered actively syncing rather than wedged. */
+    static final long UPDATING_HEALTHY_RX_AGE_MS = 12_000L;
 
     private static long measureRecentRxAgeMs(long nowElapsed) {
         long curRx = sampleCurrentRxBytes();
@@ -1986,23 +1989,22 @@ public class ColgramForegroundService extends Service {
             }
         }
         try {
-            if (ColgramConfig.isNetPulseMobileV2Enabled()) {
+            if (ColgramDpiBypass.isNetPulseV2Active()) {
                 boolean suspendedForOverlay = org.colgram.core.net.MasqueH2Engine.isSuspendedForWarpTun()
                         || org.colgram.core.net.MasqueH2Engine.isSuspendedForExternalVpn();
                 if (suspendedForOverlay) {
-                    return isAnyAccountTelegramConnected() ? 0L : computeObservedRxElapsedAgeMs(nowElapsed);
+                    return isAnyAccountTelegramConnected(nowElapsed, true)
+                            ? 0L : computeObservedRxElapsedAgeMs(nowElapsed);
                 }
                 boolean engineHealthy = org.colgram.core.net.MasqueH2Engine.isRunning()
                         && org.colgram.core.net.MasqueH2Engine.isConnected();
                 if (engineHealthy) {
-                    long byteAge = computeObservedRxElapsedAgeMs(nowElapsed);
-                    if (byteAge >= 0L && byteAge < SMART_PULSE_RX_FRESH_WINDOW_MS) {
-                        return byteAge;
+                    // CG63: Use actual MasqueH2Engine TCP flow RX age (NEVER return 0L blindly on H2 PING alone!).
+                    long flowAge = org.colgram.core.net.MasqueH2Engine.getLastFlowRxAgeMs();
+                    if (flowAge >= 0L) {
+                        return flowAge;
                     }
-                    if (isAnyAccountTelegramConnected()) {
-                        return 0L;
-                    }
-                    return byteAge;
+                    return computeObservedRxElapsedAgeMs(nowElapsed);
                 }
                 return -1L;
             }
@@ -2021,11 +2023,11 @@ public class ColgramForegroundService extends Service {
 
     private static boolean isTransportRxHealthy(long nowElapsed) {
         try {
-            if (ColgramConfig.isNetPulseMobileV2Enabled()) {
+            if (ColgramDpiBypass.isNetPulseV2Active()) {
                 boolean suspendedForOverlay = org.colgram.core.net.MasqueH2Engine.isSuspendedForWarpTun()
                         || org.colgram.core.net.MasqueH2Engine.isSuspendedForExternalVpn();
                 if (suspendedForOverlay) {
-                    return isAnyAccountTelegramConnected();
+                    return isAnyAccountTelegramConnected(nowElapsed, true);
                 }
                 if (!org.colgram.core.net.MasqueH2Engine.isRunning()
                         || !org.colgram.core.net.MasqueH2Engine.isConnected()) {
@@ -2536,14 +2538,22 @@ public class ColgramForegroundService extends Service {
 
     // colgram-cg50-multi-account-connected-check
     private static boolean isAnyAccountTelegramConnected() {
-        if (ColgramProxyManager.isTelegramConnected()) {
-            return true;
-        }
+        return isAnyAccountTelegramConnected(safeElapsedRealtime(), false);
+    }
+
+    /**
+     * CG63: Exclude {@code ConnectionStateUpdating (5)} when transport RX is stale so Smart-Pulse
+     * never classifies a wedged "Обновление..." client as healthy.
+     */
+    private static boolean isAnyAccountTelegramConnected(long nowElapsed, boolean allowUpdatingWithoutRxCheck) {
+        boolean updatingRxFresh = allowUpdatingWithoutRxCheck;
+        boolean updatingRxChecked = allowUpdatingWithoutRxCheck;
         try {
             ensureReflectionHandles();
             if (!cachedUcGetInstanceMethodAvailable() || cachedCmGetConnectionState == null) {
-                return false;
+                return ColgramProxyManager.isTelegramConnected();
             }
+            boolean sawUpdating = false;
             for (int a = 0; a < 5; a++) {
                 Object uc = cachedUcGetInstance.invoke(null, a);
                 if (uc == null) continue;
@@ -2554,12 +2564,24 @@ public class ColgramForegroundService extends Service {
                 Object st = cachedCmGetConnectionState.invoke(cm);
                 if (st instanceof Integer) {
                     int state = (Integer) st;
-                    if (state == cachedConnectionStateConnected || state == 5 /* ConnectionStateUpdating */) {
+                    if (state == cachedConnectionStateConnected) {
                         return true;
+                    }
+                    if (state == 5 /* ConnectionStateUpdating */) {
+                        sawUpdating = true;
                     }
                 }
             }
-        } catch (Throwable ignored) {}
+            if (sawUpdating) {
+                if (!updatingRxChecked) {
+                    long rxAge = measureRecentRxAgeMs(nowElapsed);
+                    updatingRxFresh = rxAge >= 0L && rxAge <= UPDATING_HEALTHY_RX_AGE_MS;
+                }
+                return updatingRxFresh;
+            }
+        } catch (Throwable ignored) {
+            return ColgramProxyManager.isTelegramConnected();
+        }
         return false;
     }
 
@@ -2646,11 +2668,14 @@ public class ColgramForegroundService extends Service {
             return;
         }
         // colgram-cg51-netpulse-v2-doze-pulse
-        if (ColgramConfig.isNetPulseMobileV2Enabled()) {
+        if (ColgramDpiBypass.isNetPulseV2Active()) {
             if (!dozePulseInFlight.compareAndSet(false, true)) return;
             final android.content.BroadcastReceiver.PendingResult claimedPendingV2 = PENDING_DOZE_RESULT.get();
             PENDING_DOZE_RESULT.remove();
             try {
+                if (!tgConnectedFast && !ColgramDpiBypass.hasRecentMainDcRxWithin(12_000L)) {
+                    org.colgram.core.net.MasqueH2Engine.reapWedgedInteractiveFlows(12_000L);
+                }
                 org.colgram.core.net.MasqueH2Engine.onWakePulse();
                 if (!tgConnectedFast) {
                     kickActiveHumanAccounts(true, false);

@@ -73,6 +73,9 @@ public final class MasqueTcpFlow {
         void onFlowClosed(MasqueTcpFlow flow, String reason);
         void onBytesTx(long count);
         void onBytesRx(long count);
+        default void onFlowBytesRx(MasqueTcpFlow flow, long count) {
+            onBytesRx(count);
+        }
         default void onTxQueued() {}
     }
 
@@ -170,6 +173,10 @@ public final class MasqueTcpFlow {
 
     private final long createdAtMs;
     private volatile long lastActivityMs;
+    private volatile long totalTxBytes;
+    private volatile long totalRxBytes;
+    private volatile long lastRxBytesAtMs;
+    private volatile long pendingReplySinceMs;
     private long halfClosedSinceMs;
     private String closeReason;
 
@@ -294,6 +301,37 @@ public final class MasqueTcpFlow {
 
     public int getDstPort() {
         return dstPort;
+    }
+
+    public long getTotalTxBytes() {
+        return totalTxBytes;
+    }
+
+    public long getTotalRxBytes() {
+        return totalRxBytes;
+    }
+
+    public long getLastRxBytesAtMs() {
+        return lastRxBytesAtMs;
+    }
+
+    public long getPendingReplySinceMs() {
+        return pendingReplySinceMs;
+    }
+
+    /**
+     * True when this open flow has transmitted application payload bytes without receiving any
+     * subsequent application RX bytes for at least {@code silentMs} milliseconds.
+     */
+    boolean isWedgedSilentRxAt(long nowMs, long silentMs) {
+        if (silentMs <= 0L) return false;
+        long pendingSince = pendingReplySinceMs;
+        if (pendingSince <= 0L || totalTxBytes <= 0L) return false;
+        if (nowMs < pendingSince || (nowMs - pendingSince) < silentMs) return false;
+        synchronized (lock) {
+            if (closed || !synAcked) return false;
+            return rxCount == 0;
+        }
     }
 
     boolean performHandshake(long timeoutMs) {
@@ -1370,8 +1408,14 @@ public final class MasqueTcpFlow {
                     restoreAckState(prevAdvFree, prevPending, prevSince);
                 }
             }
-            if (copied > 0 && listener != null) {
-                listener.onBytesRx(copied);
+            if (copied > 0) {
+                long rxNow = NetPacketCodec.nowMs();
+                totalRxBytes += copied;
+                lastRxBytesAtMs = rxNow;
+                pendingReplySinceMs = 0L;
+                if (listener != null) {
+                    listener.onFlowBytesRx(MasqueTcpFlow.this, copied);
+                }
             }
             return copied;
         }
@@ -1501,6 +1545,13 @@ public final class MasqueTcpFlow {
                         listener.onTxQueued();
                     }
                     pos += chunk;
+                }
+            }
+            if (len > 0) {
+                long txNow = NetPacketCodec.nowMs();
+                totalTxBytes += len;
+                if (pendingReplySinceMs == 0L) {
+                    pendingReplySinceMs = txNow;
                 }
             }
             if (listener != null) {
