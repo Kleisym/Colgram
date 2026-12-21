@@ -3459,28 +3459,33 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         "                    scrollByTouch = false;",
         "ChatActivity.java reset blur coalesce timestamp on SCROLL_STATE_IDLE",
     )
-    eol_patch_fn(
-        chat_act,
-        "    private void invalidateMergedVisibleBlurredPositionsAndSourcesImpl(int flags) {\n"
-        "        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || scrollableViewNoiseSuppressor == null) {\n"
-        "            return;\n"
-        "        }\n\n"
-        "        if (BitwiseUtils.hasFlag(flags, BLUR_INVALIDATE_FLAG_CLIP)) {",
-        "    private long colgramLastChatBlurMs;\n\n"
-        "    private void invalidateMergedVisibleBlurredPositionsAndSourcesImpl(int flags) {\n"
-        "        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || scrollableViewNoiseSuppressor == null) {\n"
-        "            return;\n"
-        "        }\n"
-        "        final boolean immediate = BitwiseUtils.hasFlag(flags, BLUR_INVALIDATE_FLAG_CLIP)\n"
-        "                || BitwiseUtils.hasFlag(flags, BLUR_INVALIDATE_FLAG_POSITIONS);\n"
-        "        final long nowMs = android.os.SystemClock.uptimeMillis();\n"
-        "        if (!immediate && nowMs - colgramLastChatBlurMs < 16L) {\n"
-        "            return;\n"
-        "        }\n"
-        "        colgramLastChatBlurMs = nowMs;\n\n"
-        "        if (BitwiseUtils.hasFlag(flags, BLUR_INVALIDATE_FLAG_CLIP)) {",
-        "ChatActivity.java coalesce scroll-blur RenderNode recaptures to 60Hz",
-    )
+    _chat_blur_norm = ""
+    if os.path.isfile(chat_act):
+        with open(chat_act, "r", encoding="utf-8", errors="ignore") as _f:
+            _chat_blur_norm = _f.read().replace("\r\n", "\n")
+    if "// colgram-cg61-chat-blur-cool-lock" not in _chat_blur_norm:
+        eol_patch_fn(
+            chat_act,
+            "    private void invalidateMergedVisibleBlurredPositionsAndSourcesImpl(int flags) {\n"
+            "        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || scrollableViewNoiseSuppressor == null) {\n"
+            "            return;\n"
+            "        }\n\n"
+            "        if (BitwiseUtils.hasFlag(flags, BLUR_INVALIDATE_FLAG_CLIP)) {",
+            "    private long colgramLastChatBlurMs;\n\n"
+            "    private void invalidateMergedVisibleBlurredPositionsAndSourcesImpl(int flags) {\n"
+            "        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || scrollableViewNoiseSuppressor == null) {\n"
+            "            return;\n"
+            "        }\n"
+            "        final boolean immediate = BitwiseUtils.hasFlag(flags, BLUR_INVALIDATE_FLAG_CLIP)\n"
+            "                || BitwiseUtils.hasFlag(flags, BLUR_INVALIDATE_FLAG_POSITIONS);\n"
+            "        final long nowMs = android.os.SystemClock.uptimeMillis();\n"
+            "        if (!immediate && nowMs - colgramLastChatBlurMs < 16L) {\n"
+            "            return;\n"
+            "        }\n"
+            "        colgramLastChatBlurMs = nowMs;\n\n"
+            "        if (BitwiseUtils.hasFlag(flags, BLUR_INVALIDATE_FLAG_CLIP)) {",
+            "ChatActivity.java coalesce scroll-blur RenderNode recaptures to 60Hz",
+        )
 
     # =========================================================================
     # 21. MessagesStorage.java (P0-8):
@@ -3558,10 +3563,16 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
     )
 
     rlottie = _join(repo_path, "TMessagesProj/src/main/java/org/telegram/ui/Components/RLottieDrawable.java")
-    eol_patch_fn(
-        rlottie,
+    _rlottie_norm = ""
+    if os.path.isfile(rlottie):
+        with open(rlottie, "r", encoding="utf-8", errors="ignore") as _f:
+            _rlottie_norm = _f.read().replace("\r\n", "\n")
+
+    _rlottie_pool_raw = (
         '    private static final Executor loadFrameRunnableQueue = Executors.newFixedThreadPool(4, r -> new Thread(r, "Lottie-" + threadId.getAndIncrement()));\n'
-        '    private static final Executor loadFrameRunnableQueueLimitFps = Executors.newFixedThreadPool(2, r -> new Thread(r, "LottieLow-" + threadId2.getAndIncrement()));',
+        '    private static final Executor loadFrameRunnableQueueLimitFps = Executors.newFixedThreadPool(2, r -> new Thread(r, "LottieLow-" + threadId2.getAndIncrement()));'
+    )
+    _rlottie_pool_bg = (
         '    private static final Executor loadFrameRunnableQueue = Executors.newFixedThreadPool(4, r -> new Thread(() -> {\n'
         '        try {\n'
         '            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);\n'
@@ -3573,9 +3584,182 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         '            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);\n'
         '        } catch (Throwable ignored) {}\n'
         '        r.run();\n'
-        '    }, "LottieLow-" + threadId2.getAndIncrement()));',
-        "RLottieDrawable.java THREAD_PRIORITY_BACKGROUND on decode pools",
+        '    }, "LottieLow-" + threadId2.getAndIncrement()));'
     )
+    _rlottie_pool_cg61 = (
+        '    // colgram-cg61-rlottie-idle-timeout\n'
+        '    private static Executor colgramCreateLottiePool(int threads, java.util.concurrent.ThreadFactory factory) {\n'
+        '        java.util.concurrent.ThreadPoolExecutor exec = new java.util.concurrent.ThreadPoolExecutor(\n'
+        '                threads, threads, 30L, java.util.concurrent.TimeUnit.SECONDS,\n'
+        '                new java.util.concurrent.LinkedBlockingQueue<>(), factory);\n'
+        '        exec.allowCoreThreadTimeOut(true);\n'
+        '        return exec;\n'
+        '    }\n'
+        '    private static final Executor loadFrameRunnableQueue = colgramCreateLottiePool(4, r -> new Thread(() -> {\n'
+        '        try {\n'
+        '            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);\n'
+        '        } catch (Throwable ignored) {}\n'
+        '        r.run();\n'
+        '    }, "Lottie-" + threadId.getAndIncrement()));\n'
+        '    private static final Executor loadFrameRunnableQueueLimitFps = colgramCreateLottiePool(2, r -> new Thread(() -> {\n'
+        '        try {\n'
+        '            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);\n'
+        '        } catch (Throwable ignored) {}\n'
+        '        r.run();\n'
+        '    }, "LottieLow-" + threadId2.getAndIncrement()));'
+    )
+    if "// colgram-cg61-rlottie-idle-timeout" not in _rlottie_norm:
+        eol_patch_fn(
+            rlottie,
+            _rlottie_pool_bg if _rlottie_pool_bg in _rlottie_norm else _rlottie_pool_raw,
+            _rlottie_pool_cg61,
+            "RLottieDrawable.java THREAD_PRIORITY_BACKGROUND and 30s idle core-thread timeout on decode pools (CG61)",
+        )
+    if "// colgram-cg61-rlottie-schedule-gate" not in _rlottie_norm:
+        eol_patch_fn(
+            rlottie,
+            "    protected final boolean scheduleNextGetFrame() {\n"
+            "        final boolean ignoreScheduleNext = loadFrameTask != null\n"
+            "            || nextRenderingBitmap != null\n"
+            "            || !canLoadFrames()\n"
+            "            || ignoreScheduleNextGetFrame()\n"
+            "            || destroyWhenDone\n"
+            "            || isRecycled\n"
+            "            || !isRunning && (!decodeSingleFrame || singleFrameDecoded)\n"
+            "            || generatingCache && !allowDrawFramesWhileCacheGenerating;\n\n"
+            "        if (ignoreScheduleNext) {\n"
+            "            return false;\n"
+            "        }",
+            "    // colgram-cg61-rlottie-cool-lock\n"
+            "    private long colgramLastSwapMs;\n\n"
+            "    private boolean colgramIsDecorativeLoop() {\n"
+            "        return autoRepeat == 1\n"
+            "                && autoRepeatCount < 0\n"
+            "                && customEndFrame < 0\n"
+            "                && isDice == 0\n"
+            "                && onFinishCallback == null\n"
+            "                && onAnimationEndListener == null\n"
+            "                && (args == null || args.resId == 0);\n"
+            "    }\n\n"
+            "    private boolean colgramShouldPauseDecorativeNow() {\n"
+            "        if (!colgramIsDecorativeLoop() || renderingBitmap == null) {\n"
+            "            return false;\n"
+            "        }\n"
+            "        android.content.Context ctx = org.telegram.messenger.ApplicationLoader.applicationContext;\n"
+            "        return ctx != null && org.colgram.core.ColgramOptimizer.shouldPauseDecorativeAnimations(ctx);\n"
+            "    }\n\n"
+            "    private long colgramDecorativeMinIntervalMs() {\n"
+            "        if (!colgramIsDecorativeLoop() || renderingBitmap == null) {\n"
+            "            return 0L;\n"
+            "        }\n"
+            "        android.content.Context ctx = org.telegram.messenger.ApplicationLoader.applicationContext;\n"
+            "        if (ctx == null) {\n"
+            "            return 0L;\n"
+            "        }\n"
+            "        long intervalMs = org.colgram.core.ColgramOptimizer.getRecommendedDecorativeFpsIntervalMs(ctx);\n"
+            "        return intervalMs > 16L ? intervalMs : 0L;\n"
+            "    }\n\n"
+            "    protected final boolean scheduleNextGetFrame() {\n"
+            "        final boolean ignoreScheduleNext = loadFrameTask != null\n"
+            "            || nextRenderingBitmap != null\n"
+            "            || !canLoadFrames()\n"
+            "            || ignoreScheduleNextGetFrame()\n"
+            "            || destroyWhenDone\n"
+            "            || isRecycled\n"
+            "            || !isRunning && (!decodeSingleFrame || singleFrameDecoded)\n"
+            "            || generatingCache && !allowDrawFramesWhileCacheGenerating;\n\n"
+            "        // colgram-cg61-rlottie-schedule-gate\n"
+            "        if (ignoreScheduleNext || (isRunning && colgramShouldPauseDecorativeNow())) {\n"
+            "            return false;\n"
+            "        }",
+            "RLottieDrawable.java Cool-Lock decorative loop helpers and scheduleNextGetFrame gate (CG61)",
+        )
+    if "// colgram-cg61-rlottie-update-gate" not in _rlottie_norm:
+        eol_patch_fn(
+            rlottie,
+            "    @UiThread\n"
+            "    private void updateCurrentFrameInternal() {\n"
+            "        final boolean canSwapBuffers = swapBuffersAllowedByChoreographer\n"
+            "            || !isRunning && decodeSingleFrame;\n\n"
+            "        if (isRunning) {\n"
+            "            if (renderingBitmap == null && nextRenderingBitmap == null) {\n"
+            "                scheduleNextGetFrame();\n"
+            "            } else if (nextRenderingBitmap != null && (renderingBitmap == null || (canSwapBuffers && !skipFrameUpdate))) {\n"
+            "                performVibration();\n"
+            "                setCurrentFrame(false);\n"
+            "            }\n"
+            "        } else if ((forceFrameRedraw || decodeSingleFrame && canSwapBuffers) && nextRenderingBitmap != null) {\n"
+            "            setCurrentFrame(true);\n"
+            "        }\n"
+            "    }",
+            "    @UiThread\n"
+            "    private void updateCurrentFrameInternal() {\n"
+            "        final boolean canSwapBuffers = swapBuffersAllowedByChoreographer\n"
+            "            || !isRunning && decodeSingleFrame;\n\n"
+            "        if (isRunning) {\n"
+            "            if (renderingBitmap == null && nextRenderingBitmap == null) {\n"
+            "                scheduleNextGetFrame();\n"
+            "            } else if (nextRenderingBitmap != null && (renderingBitmap == null || (canSwapBuffers && !skipFrameUpdate))) {\n"
+            "                // colgram-cg61-rlottie-update-gate\n"
+            "                if (renderingBitmap != null) {\n"
+            "                    if (colgramShouldPauseDecorativeNow()) {\n"
+            "                        return;\n"
+            "                    }\n"
+            "                    long colgramMinMs = colgramDecorativeMinIntervalMs();\n"
+            "                    if (colgramMinMs > 0L) {\n"
+            "                        long colgramNowMs = android.os.SystemClock.uptimeMillis();\n"
+            "                        if (colgramLastSwapMs > 0L && colgramNowMs >= colgramLastSwapMs\n"
+            "                                && (colgramNowMs - colgramLastSwapMs) < colgramMinMs) {\n"
+            "                            return;\n"
+            "                        }\n"
+            "                        colgramLastSwapMs = colgramNowMs;\n"
+            "                    }\n"
+            "                }\n"
+            "                performVibration();\n"
+            "                setCurrentFrame(false);\n"
+            "            } else if (renderingBitmap != null && nextRenderingBitmap == null\n"
+            "                    && canSwapBuffers && !skipFrameUpdate && !colgramShouldPauseDecorativeNow()) {\n"
+            "                scheduleNextGetFrame();\n"
+            "            }\n"
+            "        } else if ((forceFrameRedraw || decodeSingleFrame && canSwapBuffers) && nextRenderingBitmap != null) {\n"
+            "            setCurrentFrame(true);\n"
+            "        }\n"
+            "    }",
+            "RLottieDrawable.java Cool-Lock adaptive frame pacing and resume in updateCurrentFrameInternal (CG61)",
+        )
+    if "// colgram-cg61-rlottie-choreographer-gate" not in _rlottie_norm:
+        eol_patch_fn(
+            rlottie,
+            "    @UiThread\n"
+            "    private void onChoreographerFrame(long frameTimeNanos) {\n"
+            "        checkChoreographerAfterFrameCall();\n"
+            "        if (isChoreographerRegistered) {\n"
+            "            swapBuffersAllowedByChoreographer = true;\n"
+            "            invalidateInternal();\n"
+            "        }\n"
+            "    }",
+            "    @UiThread\n"
+            "    private void onChoreographerFrame(long frameTimeNanos) {\n"
+            "        checkChoreographerAfterFrameCall();\n"
+            "        if (isChoreographerRegistered) {\n"
+            "            // colgram-cg61-rlottie-choreographer-gate\n"
+            "            if (colgramShouldPauseDecorativeNow()) {\n"
+            "                return;\n"
+            "            }\n"
+            "            long colgramMinMs = colgramDecorativeMinIntervalMs();\n"
+            "            if (colgramMinMs > 0L) {\n"
+            "                long colgramNowMs = android.os.SystemClock.uptimeMillis();\n"
+            "                if (colgramLastSwapMs > 0L && colgramNowMs >= colgramLastSwapMs\n"
+            "                        && (colgramNowMs - colgramLastSwapMs) < colgramMinMs) {\n"
+            "                    return;\n"
+            "                }\n"
+            "            }\n"
+            "            swapBuffersAllowedByChoreographer = true;\n"
+            "            invalidateInternal();\n"
+            "        }\n"
+            "    }",
+            "RLottieDrawable.java Cool-Lock adaptive Choreographer invalidation gate (CG61)",
+        )
 
     anim_file = _join(repo_path, "TMessagesProj/src/main/java/org/telegram/ui/Components/AnimatedFileDrawable.java")
     eol_patch_fn(

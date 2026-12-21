@@ -35,14 +35,33 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         eol_patch_fn,
         messages_storage,
         [
-            """                if (colgramDispatched >= 10) {
-                    continue;
-                }"""
-        ],
-        """                if (colgramDispatched >= 10 && !colgramMessage.mentioned && !org.colgram.core.ColgramConfig.isSpamGuardEnabled()) {
+            """                if (colgramDispatched >= 10 && !colgramMessage.mentioned && !org.colgram.core.ColgramConfig.isSpamGuardEnabled()) {
                     continue;
                 }""",
-        "MessagesStorage.java lift colgramDispatched cap for mentions and spam guard",
+            """                if (colgramDispatched >= 10) {
+                    continue;
+                }""",
+        ],
+        """                // colgram-cg61-cap-muted-spam-dispatch
+                if (colgramDispatched >= 10 && !colgramMessage.mentioned) {
+                    boolean colgramAllowOverCap = org.colgram.core.ColgramConfig.isSpamGuardEnabled()
+                            && !colgramMessage.post;
+                    if (colgramAllowOverCap && colgramDialogId < 0L) {
+                        MessagesController colgramMc = getMessagesController();
+                        TLRPC.Chat colgramChat = colgramMc != null ? colgramMc.getChat(-colgramDialogId) : null;
+                        if (colgramChat != null && (ChatObject.isChannelAndNotMegaGroup(colgramChat)
+                                || (colgramChat.megagroup && colgramMc.isDialogMuted(colgramDialogId, 0L)))) {
+                            colgramAllowOverCap = false;
+                        } else if (colgramDispatched >= 32) {
+                            colgramAllowOverCap = false;
+                        }
+                    }
+                    if (!colgramAllowOverCap) {
+                        continue;
+                    }
+                }""",
+        "MessagesStorage.java lift colgramDispatched cap for mentions and spam guard while capping muted giant spam batches (CG61)",
+        superseded_marker="// colgram-cg61-cap-muted-spam-dispatch",
     )
     _patch_eol_variants(
         eol_patch_fn,
@@ -334,6 +353,160 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
     public void processEphemeralMessages(ArrayList<TL_ephemeral.EphemeralMessage> messages, Runnable callback) {""",
         "MessagesStorage.java pre-filter incoming spam pings before putMessagesInternal",
         superseded_marker="// colgram-cg44-skip-outgoing-spam-plugins",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        messages_storage,
+        [
+            """    private void colgramPreFilterSpamMentions(ArrayList<TLRPC.Message> messages) {
+        if (messages == null || messages.isEmpty()) {
+            return;
+        }
+        org.colgram.core.ColgramHookHandler.beginShadowCaptureBatch();
+        try {
+            if (getUserConfig().getCurrentUser() != null && getUserConfig().getCurrentUser().bot) {
+                return;
+            }
+            // colgram-cg46-fast-spam-prefilter
+            for (int a = 0, n = messages.size(); a < n; a++) {
+                TLRPC.Message m = messages.get(a);
+                if (m == null || m.out || m.post) {
+                    continue;
+                }
+                MessageObject.getDialogId(m);
+                if (m.dialog_id >= 0L && !m.mentioned) {
+                    continue;
+                }
+                ColgramNativeColemailerBridge.interceptIncomingSpamPing(currentAccount, m);
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            org.colgram.core.ColgramHookHandler.flushShadowCaptureBatch();
+        }
+    }""",
+            """    private void colgramPreFilterSpamMentions(ArrayList<TLRPC.Message> messages) {
+        if (messages == null || messages.isEmpty()) {
+            return;
+        }
+        org.colgram.core.ColgramHookHandler.beginShadowCaptureBatch();
+        try {
+            if (getUserConfig().getCurrentUser() != null && getUserConfig().getCurrentUser().bot) {
+                return;
+            }
+            for (int a = 0, n = messages.size(); a < n; a++) {
+                TLRPC.Message m = messages.get(a);
+                if (m == null) {
+                    continue;
+                }
+                MessageObject.getDialogId(m);
+                ColgramNativeColemailerBridge.interceptIncomingSpamPing(currentAccount, m);
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            org.colgram.core.ColgramHookHandler.flushShadowCaptureBatch();
+        }
+    }""",
+        ],
+        """    private void colgramPreFilterSpamMentions(ArrayList<TLRPC.Message> messages) {
+        if (messages == null || messages.isEmpty()) {
+            return;
+        }
+        boolean colgramShadowBatchOpen = false;
+        try {
+            if (getUserConfig().getCurrentUser() != null && getUserConfig().getCurrentUser().bot) {
+                return;
+            }
+            // colgram-cg46-fast-spam-prefilter
+            // colgram-cg61-prefilter-shadow-gate
+            final boolean colgramSpamGuardOn = org.colgram.core.ColgramConfig.isSpamGuardEnabled();
+            final boolean colgramAdCollapseOn = colgramSpamGuardOn
+                    && org.colgram.core.ColgramPremiumConfig.isBlockSponsoredAdsEnabled()
+                    && org.colgram.core.ColgramShieldConfig.isCollapseSpamPingsEnabled();
+            final org.colgram.core.ColgramColemailerEngine colgramEngine = org.colgram.core.ColgramColemailerEngine.getInstance();
+            final MessagesController colgramMc = getMessagesController();
+            final int colgramNowSec = (int) (System.currentTimeMillis() / 1000L);
+            long colgramCachedDid = 0L;
+            boolean colgramCachedShadow = false;
+            boolean colgramCachedMutedGiant = false;
+            boolean colgramCachedBroadcast = false;
+            for (int a = 0, n = messages.size(); a < n; a++) {
+                TLRPC.Message m = messages.get(a);
+                if (m == null || m.out || m.post) {
+                    continue;
+                }
+                final long colgramDialogId = MessageObject.getDialogId(m);
+                if (colgramDialogId >= 0L && !m.mentioned) {
+                    continue;
+                }
+                if (colgramDialogId != colgramCachedDid) {
+                    colgramCachedDid = colgramDialogId;
+                    colgramCachedShadow = org.colgram.core.ColgramHookHandler.shouldCaptureShadowMetadata(
+                            currentAccount, colgramDialogId, null);
+                    colgramCachedBroadcast = false;
+                    colgramCachedMutedGiant = false;
+                    if (colgramDialogId < 0L && colgramMc != null) {
+                        TLRPC.Chat colgramChat = colgramMc.getChat(-colgramDialogId);
+                        if (colgramChat != null) {
+                            colgramCachedBroadcast = ChatObject.isChannelAndNotMegaGroup(colgramChat);
+                            colgramCachedMutedGiant = colgramChat.megagroup
+                                    && colgramMc.isDialogMuted(colgramDialogId, 0L);
+                        }
+                    }
+                }
+                if (colgramCachedShadow && !colgramShadowBatchOpen) {
+                    org.colgram.core.ColgramHookHandler.beginShadowCaptureBatch();
+                    colgramShadowBatchOpen = true;
+                }
+                if (!m.mentioned && !colgramCachedShadow) {
+                    if (colgramCachedBroadcast) {
+                        continue;
+                    }
+                    if (m.date > 0 && (colgramNowSec - m.date) > 86400) {
+                        continue;
+                    }
+                    long colgramSender = m.from_id != null ? MessageObject.getPeerId(m.from_id) : 0L;
+                    boolean colgramHasMute = (colgramSender != 0L && colgramEngine.getMuteActionFor(colgramSender, colgramDialogId) != null)
+                            || colgramEngine.getMuteActionFor(0L, colgramDialogId) != null;
+                    if (!colgramHasMute) {
+                        if (!colgramSpamGuardOn) {
+                            continue;
+                        }
+                        boolean colgramNeedAdScan = colgramAdCollapseOn
+                                && m.message != null && m.message.length() >= 4;
+                        if (!colgramNeedAdScan) {
+                            boolean colgramMaybePing = m.reply_to != null;
+                            if (!colgramMaybePing && m.message != null && m.message.indexOf('@') >= 0) {
+                                colgramMaybePing = true;
+                            }
+                            if (!colgramMaybePing && m.entities != null) {
+                                for (int ei = 0, en = m.entities.size(); ei < en; ei++) {
+                                    TLRPC.MessageEntity ent = m.entities.get(ei);
+                                    if (ent instanceof TLRPC.TL_messageEntityMention
+                                            || ent instanceof TLRPC.TL_messageEntityMentionName
+                                            || ent instanceof TLRPC.TL_inputMessageEntityMentionName
+                                            || ent instanceof TLRPC.TL_messageEntityTextUrl) {
+                                        colgramMaybePing = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (!colgramMaybePing && (colgramCachedMutedGiant || m.entities == null || m.entities.isEmpty())) {
+                                continue;
+                            }
+                        }
+                    }
+                }
+                ColgramNativeColemailerBridge.interceptIncomingSpamPing(currentAccount, m);
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (colgramShadowBatchOpen) {
+                org.colgram.core.ColgramHookHandler.flushShadowCaptureBatch();
+            }
+        }
+    }""",
+        "MessagesStorage.java pre-check shouldCaptureShadowMetadata and fast-skip muted spam batches before shadow JSON allocation (CG61)",
+        superseded_marker="// colgram-cg61-prefilter-shadow-gate",
     )
     _patch_eol_variants(
         eol_patch_fn,

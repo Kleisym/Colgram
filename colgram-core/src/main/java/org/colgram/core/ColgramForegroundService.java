@@ -1,12 +1,18 @@
 package org.colgram.core;
 
+import android.app.AlarmManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.SharedPreferences;
+import android.net.ConnectivityManager;
+import android.net.Network;
 import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
@@ -77,8 +83,111 @@ public class ColgramForegroundService extends Service {
     private static final long DOZE_WAKELOCK_EFFECTIVE_MS = DOZE_WAKELOCK_MS;
     private static final long DOZE_PULSE_HOLD_MS = 250L;
 
+    // colgram-cg61-smart-pulse
+    static final String SMART_PULSE_PREFS = "colgram_fgs_smart_pulse";
+    public static final String SMART_PULSE_MODE_OFF = "OFF";
+    public static final String SMART_PULSE_MODE_ZERO_WAKE = "ZERO_WAKE";
+    public static final String SMART_PULSE_MODE_ADAPTIVE_WAKE = "ADAPTIVE_WAKE";
+    public static final String SMART_PULSE_MODE_DEMAND_BOT = "DEMAND_BOT";
+
+    static final long SMART_PULSE_BROADCAST_INTERVAL_MS = 15L * 60L * 1000L;
+    static final long SMART_PULSE_BOT_INTERVAL_MS = 25L * 60L * 1000L;
+    static final long SMART_PULSE_RX_FRESH_WINDOW_MS = 35L * 60L * 1000L;
+    static final long SMART_PULSE_UNEXPECTED_BG_GAP_MS = 10L * 60L * 1000L;
+    static final long[] SMART_PULSE_ZERO_WAKE_BACKOFF_MS = new long[]{
+            45L * 60L * 1000L,
+            60L * 60L * 1000L,
+            90L * 60L * 1000L
+    };
+    static final long[] SMART_PULSE_ADAPTIVE_WAKE_INTERVALS_MS = new long[]{
+            20L * 60L * 1000L,
+            30L * 60L * 1000L,
+            45L * 60L * 1000L
+    };
+    static final long SMART_PULSE_MAX_NON_WAKING_INTERVAL_MS = 120L * 60L * 1000L;
+    static final long SMART_PULSE_MAX_WAKING_INTERVAL_MS = 45L * 60L * 1000L;
+    static final long SMART_PULSE_NON_WAKING_WINDOW_IDLE_MS = 15L * 60L * 1000L;
+    static final long SMART_PULSE_NON_WAKING_WINDOW_INTERACTIVE_MS = 5L * 60L * 1000L;
+    static final int SMART_PULSE_MAX_DROP_STREAK = 5;
+    static final int SMART_PULSE_HEALTHY_WAKES_TO_HEAL = 2;
+    static final int SMART_PULSE_MAX_HEALTHY_STREAK = 100;
+    static final int HEALTH_OBS_IGNORE = 0;
+    static final int HEALTH_OBS_HEALTHY = 1;
+    static final int HEALTH_OBS_UNEXPECTED_DROP = 2;
+
+    private static final String KEY_SP_SILENT_DROP_STREAK = "silent_drop_streak";
+    private static final String KEY_SP_CONSECUTIVE_HEALTHY = "consecutive_healthy_wakes";
+    private static final String KEY_SP_SKIPPED_HEALTHY = "skipped_healthy_pulses";
+    private static final String KEY_SP_AVOIDED_WAKEUPS = "avoided_wakeups";
+    private static final String KEY_SP_LAST_ALIVE_PID = "last_alive_pid";
+    private static final String KEY_SP_LAST_ALIVE_ELAPSED_MS = "last_alive_elapsed_ms";
+    private static final String KEY_SP_LAST_ALIVE_WALL_MS = "last_alive_wall_ms";
+    private static final String KEY_SP_EXPECTED_BG = "expected_bg";
+    private static final long SMART_PULSE_OBSERVATION_DEDUP_MS = 60_000L;
+    private static final long SMART_PULSE_SAME_PLAN_RESCHEDULE_DEDUP_MS = 10_000L;
+    private static final long SMART_PULSE_AVOIDED_CREDIT_MIN_GAP_MS = 15L * 60L * 1000L;
+    private static final long SMART_PULSE_SAME_BOOT_CLOCK_TOLERANCE_MS = 120_000L;
+
+    /** Immutable pure-Java decision output for CG61 Smart-Pulse adaptive demand-driven keepalive. */
+    static final class SmartPulsePlan {
+        final String mode;
+        final int alarmType;
+        final boolean wakeup;
+        final boolean allowWhileIdle;
+        final long intervalMs;
+        final long windowMs;
+        final boolean thermalStretched;
+        final int silentDropStreak;
+        final int consecutiveHealthyWakes;
+        final String reason;
+
+        SmartPulsePlan(String mode, int alarmType, boolean wakeup, boolean allowWhileIdle,
+                       long intervalMs, long windowMs, boolean thermalStretched,
+                       int silentDropStreak, int consecutiveHealthyWakes, String reason) {
+            this.mode = mode;
+            this.alarmType = alarmType;
+            this.wakeup = wakeup;
+            this.allowWhileIdle = allowWhileIdle;
+            this.intervalMs = intervalMs;
+            this.windowMs = windowMs;
+            this.thermalStretched = thermalStretched;
+            this.silentDropStreak = silentDropStreak;
+            this.consecutiveHealthyWakes = consecutiveHealthyWakes;
+            this.reason = reason;
+        }
+    }
+
     /** Lightweight passive 30-second bypass/poller check interval. */
     private static final long HEARTBEAT_MS = 30_000L;
+
+    private static final Object SMART_PULSE_LOCK = new Object();
+    private static volatile boolean smartPulsePrefsLoaded = false;
+    private static volatile int smartPulseSilentDropStreak = 0;
+    private static volatile int smartPulseConsecutiveHealthyWakes = 0;
+    private static final java.util.concurrent.atomic.AtomicLong smartPulsesSkippedHealthy =
+            new java.util.concurrent.atomic.AtomicLong(0L);
+    private static final java.util.concurrent.atomic.AtomicLong smartPulseAvoidedWakeups =
+            new java.util.concurrent.atomic.AtomicLong(0L);
+    private static volatile SmartPulsePlan lastSmartPulsePlan = null;
+    private static volatile long lastSmartPulseScheduledElapsedMs = 0L;
+    private static volatile long lastZeroWakeCreditElapsedMs = 0L;
+    private static volatile long lastSmartPulseObservationElapsedMs = 0L;
+    private static volatile long smartPulseBgBaselineElapsedMs = 0L;
+    private static volatile long lastSmartPulseNetworkLostElapsedMs = 0L;
+    private static volatile long lastObservedRxBytes = 0L;
+    private static volatile long lastObservedRxElapsedMs = 0L;
+    private static volatile boolean smartPulseExpectedBg = false;
+    private static volatile boolean pendingUnexpectedRestartObserved = false;
+    private static int persistedSilentDropStreak = Integer.MIN_VALUE;
+    private static int persistedConsecutiveHealthyWakes = Integer.MIN_VALUE;
+    private static long persistedSkippedHealthy = Long.MIN_VALUE;
+    private static long persistedAvoidedWakeups = Long.MIN_VALUE;
+    private static int persistedAlivePid = Integer.MIN_VALUE;
+    private static int persistedExpectedBg = Integer.MIN_VALUE;
+    private static final java.util.concurrent.atomic.AtomicBoolean smartPulseObserversRegistered =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    private static volatile BroadcastReceiver smartPulseScreenReceiver;
+    private static volatile Object smartPulseNetworkCallback;
 
     private final Object heartbeatLock = new Object();
     private HandlerThread workerThread;
@@ -168,6 +277,29 @@ public class ColgramForegroundService extends Service {
         broadcastNotificationActive = false;
         broadcastNotificationTitle = null;
         broadcastNotificationDetail = null;
+        synchronized (SMART_PULSE_LOCK) {
+            smartPulsePrefsLoaded = false;
+            smartPulseSilentDropStreak = 0;
+            smartPulseConsecutiveHealthyWakes = 0;
+            smartPulsesSkippedHealthy.set(0L);
+            smartPulseAvoidedWakeups.set(0L);
+            lastSmartPulsePlan = null;
+            lastSmartPulseScheduledElapsedMs = 0L;
+            lastZeroWakeCreditElapsedMs = 0L;
+            lastSmartPulseObservationElapsedMs = 0L;
+            smartPulseBgBaselineElapsedMs = 0L;
+            lastSmartPulseNetworkLostElapsedMs = 0L;
+            lastObservedRxBytes = 0L;
+            lastObservedRxElapsedMs = 0L;
+            smartPulseExpectedBg = false;
+            pendingUnexpectedRestartObserved = false;
+            persistedSilentDropStreak = Integer.MIN_VALUE;
+            persistedConsecutiveHealthyWakes = Integer.MIN_VALUE;
+            persistedSkippedHealthy = Long.MIN_VALUE;
+            persistedAvoidedWakeups = Long.MIN_VALUE;
+            persistedAlivePid = Integer.MIN_VALUE;
+            persistedExpectedBg = Integer.MIN_VALUE;
+        }
     }
 
     private Handler ensureWorkerThread() {
@@ -233,6 +365,8 @@ public class ColgramForegroundService extends Service {
                 ColgramConfig.init(app);
                 ColgramNotificationPrefs.init(app);
             } catch (Throwable ignored) {}
+            ensureSmartPulseStateLoaded(app);
+            ensureSmartPulseObserversRegistered(app);
             if (!shouldPinNotificationNow(app)) {
                 stopAndRemoveForeground(-1);
                 return;
@@ -303,6 +437,7 @@ public class ColgramForegroundService extends Service {
             ColgramConfig.init(app);
         } catch (Throwable ignored) {}
         final boolean pauseAction = intent != null && ACTION_PAUSE_BROADCAST.equals(intent.getAction());
+        final boolean startStickyNullIntent = (intent == null);
         if (!pauseAction && !shouldPinNotificationNow(app)) {
             stopAndRemoveForeground(startId);
             return START_NOT_STICKY;
@@ -313,6 +448,11 @@ public class ColgramForegroundService extends Service {
                 ColgramConfig.init(app);
                 ColgramNotificationPrefs.init(app);
             } catch (Throwable ignored) {}
+            ensureSmartPulseStateLoaded(app);
+            ensureSmartPulseObserversRegistered(app);
+            if (startStickyNullIntent) {
+                observeUnexpectedRestartIfNeeded(app, true);
+            }
             if (pauseAction) {
                 invokePauseOrStopBroadcastFromNotification();
                 updateBroadcastNotification(app, false, null, null);
@@ -1308,6 +1448,7 @@ public class ColgramForegroundService extends Service {
     }
 
     public static void onAppBackgrounded() {
+        markSmartPulseBackgroundEntered(safeElapsedRealtime());
         ColgramForegroundService inst = activeInstance;
         if (inst == null) return;
         Handler h = inst.handler;
@@ -1318,6 +1459,7 @@ public class ColgramForegroundService extends Service {
             if (inst.shouldKeepBackgroundAlive()) {
                 inst.startHeartbeat();
                 if (ColgramConfig.isAlwaysBackgroundEnabled()
+                        || inst.hasAnyBotTokens()
                         || ColgramColemailerEngine.isBackgroundBroadcastActive()) {
                     scheduleDozeKeepalive(inst.getApplicationContext());
                 }
@@ -1329,6 +1471,829 @@ public class ColgramForegroundService extends Service {
                 ColgramUnlimitedMemory.trimTransientMemoryIfNeeded(inst);
             } catch (Throwable ignored) {}
         });
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // CG61 Smart-Pulse Adaptive Demand-Driven Keepalive (Pure Decision Engine + Self-Healing)
+    // ---------------------------------------------------------------------------------------
+
+    /** Rule E: stretches non-broadcast keepalive interval by 1.5x, capped at 120m non-waking / 45m waking. */
+    static long stretchIntervalForThermal(long baseIntervalMs, boolean wakeup) {
+        if (baseIntervalMs <= 0L) return 0L;
+        long stretched = (baseIntervalMs * 3L) / 2L;
+        long cap = wakeup ? SMART_PULSE_MAX_WAKING_INTERVAL_MS : SMART_PULSE_MAX_NON_WAKING_INTERVAL_MS;
+        return Math.min(cap, stretched);
+    }
+
+    /**
+     * Pure JVM-testable Smart-Pulse decision engine covering Rules A/B/C/E:
+     * - Rule A: activeBroadcast (15m, never thermal-stretched) / hasBots (25m, 1.5x if thermal) -> DEMAND_BOT waking
+     * - Rule B: alwaysBg steady-state with silentDropStreak==0 and (batteryExempt || recentRx<35m || interactive)
+     *           -> ZERO_WAKE non-waking ELAPSED_REALTIME with {45m, 60m, 90m} backoff (cap 90m; 120m w/ thermal)
+     * - Rule C: learned OEM socket-kill self-healing (silentDropStreak>0) or unexempt screen-off stale RX
+     *           -> ADAPTIVE_WAKE ELAPSED_REALTIME_WAKEUP with {20m, 30m, 45m} learning cadence (cap 45m w/ thermal)
+     * - Rule E: coolLockOrThermal && !activeBroadcast stretches interval by 1.5x (120m non-waking / 45m waking cap)
+     */
+    static SmartPulsePlan computeSmartPulsePlan(
+            boolean alwaysBg,
+            boolean hasBots,
+            boolean activeBroadcast,
+            boolean batteryExempt,
+            long recentRxAgeMs,
+            int silentDropStreak,
+            int consecutiveHealthyWakes,
+            boolean coolLockOrThermal,
+            boolean screenInteractive) {
+        int streak = Math.max(0, Math.min(SMART_PULSE_MAX_DROP_STREAK, silentDropStreak));
+        int healthy = Math.max(0, Math.min(SMART_PULSE_MAX_HEALTHY_STREAK, consecutiveHealthyWakes));
+        if (!alwaysBg && !hasBots && !activeBroadcast) {
+            return new SmartPulsePlan(
+                    SMART_PULSE_MODE_OFF,
+                    AlarmManager.ELAPSED_REALTIME,
+                    false,
+                    false,
+                    0L,
+                    0L,
+                    false,
+                    streak,
+                    healthy,
+                    "disabled");
+        }
+        // Rule A (Immediate/Active Work)
+        if (activeBroadcast || hasBots) {
+            if (activeBroadcast) {
+                return new SmartPulsePlan(
+                        SMART_PULSE_MODE_DEMAND_BOT,
+                        AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                        true,
+                        true,
+                        SMART_PULSE_BROADCAST_INTERVAL_MS,
+                        0L,
+                        false,
+                        streak,
+                        healthy,
+                        "broadcast");
+            }
+            long intervalMs = SMART_PULSE_BOT_INTERVAL_MS;
+            boolean stretched = false;
+            if (coolLockOrThermal) {
+                intervalMs = stretchIntervalForThermal(intervalMs, true);
+                stretched = true;
+            }
+            return new SmartPulsePlan(
+                    SMART_PULSE_MODE_DEMAND_BOT,
+                    AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                    true,
+                    true,
+                    intervalMs,
+                    0L,
+                    stretched,
+                    streak,
+                    healthy,
+                    "bots");
+        }
+        // Rule B (Healthy Steady State — ZERO Doze Break!)
+        boolean recentRxFresh = recentRxAgeMs >= 0L && recentRxAgeMs < SMART_PULSE_RX_FRESH_WINDOW_MS;
+        if (streak == 0 && (batteryExempt || recentRxFresh || screenInteractive)) {
+            int idx = Math.min(SMART_PULSE_ZERO_WAKE_BACKOFF_MS.length - 1, healthy);
+            long intervalMs = SMART_PULSE_ZERO_WAKE_BACKOFF_MS[idx];
+            boolean stretched = false;
+            if (coolLockOrThermal) {
+                intervalMs = stretchIntervalForThermal(intervalMs, false);
+                stretched = true;
+            }
+            long maxWindow = screenInteractive
+                    ? SMART_PULSE_NON_WAKING_WINDOW_INTERACTIVE_MS
+                    : SMART_PULSE_NON_WAKING_WINDOW_IDLE_MS;
+            long windowMs = Math.min(maxWindow, Math.max(60_000L, intervalMs / 4L));
+            String reason = (batteryExempt || recentRxFresh) ? "healthy_zero_wake" : "interactive_zero_wake";
+            return new SmartPulsePlan(
+                    SMART_PULSE_MODE_ZERO_WAKE,
+                    AlarmManager.ELAPSED_REALTIME,
+                    false,
+                    false,
+                    intervalMs,
+                    windowMs,
+                    stretched,
+                    streak,
+                    healthy,
+                    reason);
+        }
+        // Rule C (Learned OEM Socket-Kill Self-Healing — Doze-Break ONLY When Proven Needed!)
+        long baseIntervalMs;
+        String reason;
+        if (streak >= 3) {
+            baseIntervalMs = SMART_PULSE_ADAPTIVE_WAKE_INTERVALS_MS[0];
+            reason = "oem_self_heal_high";
+        } else if (streak == 2) {
+            baseIntervalMs = SMART_PULSE_ADAPTIVE_WAKE_INTERVALS_MS[1];
+            reason = "oem_self_heal_mid";
+        } else if (streak == 1) {
+            baseIntervalMs = SMART_PULSE_ADAPTIVE_WAKE_INTERVALS_MS[2];
+            reason = "oem_self_heal_low";
+        } else {
+            baseIntervalMs = SMART_PULSE_ADAPTIVE_WAKE_INTERVALS_MS[2];
+            reason = "unexempt_stale_rx";
+        }
+        long intervalMs = baseIntervalMs;
+        boolean stretched = false;
+        if (coolLockOrThermal) {
+            intervalMs = stretchIntervalForThermal(intervalMs, true);
+            stretched = true;
+        }
+        return new SmartPulsePlan(
+                SMART_PULSE_MODE_ADAPTIVE_WAKE,
+                AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                true,
+                true,
+                intervalMs,
+                0L,
+                stretched,
+                streak,
+                healthy,
+                reason);
+    }
+
+    /** Rule D pure predicate: healthy wakes return in <1ms without calling onWakePulse or triggering FGS/probe churn. */
+    static boolean shouldSkipHealthyDozePulse(boolean broadcastActive,
+                                              boolean hasBots,
+                                              boolean fgsRunning,
+                                              boolean socketHealthy) {
+        if (broadcastActive) return false;
+        if (hasBots && !fgsRunning) return false;
+        return socketHealthy;
+    }
+
+    /** Pure learning transition returning {nextSilentDropStreak, nextConsecutiveHealthyWakes} on unexpected drop. */
+    static int[] transitionSmartPulseOnUnexpectedDrop(int silentDropStreak, int consecutiveHealthyWakes) {
+        int nextStreak = Math.min(SMART_PULSE_MAX_DROP_STREAK, Math.max(0, silentDropStreak) + 1);
+        return new int[]{nextStreak, 0};
+    }
+
+    /** Pure learning transition returning {nextSilentDropStreak, nextConsecutiveHealthyWakes} on healthy wake. */
+    static int[] transitionSmartPulseOnHealthyWake(int silentDropStreak, int consecutiveHealthyWakes) {
+        int curStreak = Math.max(0, Math.min(SMART_PULSE_MAX_DROP_STREAK, silentDropStreak));
+        int curHealthy = Math.max(0, Math.min(SMART_PULSE_MAX_HEALTHY_STREAK, consecutiveHealthyWakes));
+        if (curStreak > 0) {
+            int nextHealthy = curHealthy + 1;
+            if (nextHealthy >= SMART_PULSE_HEALTHY_WAKES_TO_HEAL) {
+                return new int[]{curStreak - 1, 0};
+            }
+            return new int[]{curStreak, nextHealthy};
+        }
+        return new int[]{0, Math.min(SMART_PULSE_MAX_HEALTHY_STREAK, curHealthy + 1)};
+    }
+
+    /** Pure classifier distinguishing real same-boot OEM process kills from normal reboots or clean stops. */
+    static boolean isUnexpectedSameBootProcessKill(int prevPid,
+                                                   int curPid,
+                                                   boolean prevExpectedBg,
+                                                   long prevElapsedMs,
+                                                   long curElapsedMs,
+                                                   long prevWallMs,
+                                                   long curWallMs,
+                                                   boolean startStickyNullIntent) {
+        if (startStickyNullIntent) {
+            return true;
+        }
+        if (!prevExpectedBg || prevPid <= 0 || curPid <= 0 || prevPid == curPid) {
+            return false;
+        }
+        if (prevElapsedMs <= 0L || curElapsedMs <= prevElapsedMs) {
+            return false;
+        }
+        if (prevWallMs > 0L && curWallMs > 0L) {
+            long elapsedDelta = curElapsedMs - prevElapsedMs;
+            long wallDelta = curWallMs - prevWallMs;
+            if (wallDelta < 0L || Math.abs(wallDelta - elapsedDelta) > SMART_PULSE_SAME_BOOT_CLOCK_TOLERANCE_MS) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Pure classifier deciding whether a wake/screen-on/network event proves background health or unexpected OEM drop. */
+    static int evaluateBackgroundHealthObservation(boolean keepAliveWanted,
+                                                   boolean appInitialized,
+                                                   boolean networkOnline,
+                                                   boolean fromPulseAlarm,
+                                                   long backgroundGapMs,
+                                                   boolean tgConnected,
+                                                   boolean transportRxHealthy,
+                                                   boolean unexpectedProcessRestart) {
+        if (!keepAliveWanted) {
+            return HEALTH_OBS_IGNORE;
+        }
+        if (unexpectedProcessRestart) {
+            return networkOnline ? HEALTH_OBS_UNEXPECTED_DROP : HEALTH_OBS_IGNORE;
+        }
+        if (!appInitialized || !networkOnline) {
+            return HEALTH_OBS_IGNORE;
+        }
+        if (!fromPulseAlarm && backgroundGapMs < SMART_PULSE_UNEXPECTED_BG_GAP_MS) {
+            return HEALTH_OBS_IGNORE;
+        }
+        if (tgConnected && transportRxHealthy) {
+            return HEALTH_OBS_HEALTHY;
+        }
+        if (!tgConnected && !transportRxHealthy
+                && (backgroundGapMs >= SMART_PULSE_UNEXPECTED_BG_GAP_MS
+                        || (fromPulseAlarm && backgroundGapMs < 0L))) {
+            return HEALTH_OBS_UNEXPECTED_DROP;
+        }
+        return HEALTH_OBS_IGNORE;
+    }
+
+    /** Pure-JVM formatter backing {@link #getSmartPulseSummary()}. */
+    static String formatSmartPulseSummary(String mode,
+                                          long intervalMs,
+                                          int silentDropStreak,
+                                          int consecutiveHealthyWakes,
+                                          long skippedHealthy,
+                                          long avoidedWakeups) {
+        String safeMode = (mode != null && !mode.isEmpty()) ? mode : SMART_PULSE_MODE_OFF;
+        long intervalMin = intervalMs > 0L ? Math.round(intervalMs / 60_000.0d) : 0L;
+        return String.format(java.util.Locale.US,
+                "smartPulse=%s interval=%dm silentDropStreak=%d healthyWakes=%d skippedHealthy=%d avoidedWakeups=%d",
+                safeMode,
+                intervalMin,
+                Math.max(0, silentDropStreak),
+                Math.max(0, consecutiveHealthyWakes),
+                Math.max(0L, skippedHealthy),
+                Math.max(0L, avoidedWakeups));
+    }
+
+    /** Concise read-only telemetry summary of live Smart-Pulse keepalive mode, cadence, and savings counters. */
+    public static String getSmartPulseSummary() {
+        SmartPulsePlan plan = lastSmartPulsePlan;
+        if (plan == null) {
+            Context app = cachedAppContext;
+            if (app != null) {
+                ensureSmartPulseStateLoaded(app);
+            }
+            boolean broadcastActive = false;
+            boolean hasBots = false;
+            boolean alwaysBg = false;
+            boolean batteryExempt = false;
+            boolean screenInteractive = true;
+            boolean coolLockOrThermal = false;
+            long rxAgeMs = -1L;
+            try {
+                broadcastActive = ColgramColemailerEngine.isBackgroundBroadcastActive();
+                hasBots = hasConfiguredBotTokens(app);
+                alwaysBg = ColgramConfig.isAlwaysBackgroundEnabled();
+                if (app != null) {
+                    batteryExempt = ColgramPowerGuard.isBatteryExemptionGranted(app);
+                    screenInteractive = ColgramPowerGuard.isScreenInteractive(app);
+                    boolean ecoUltra = ColgramOptimizer.getEcoMode(app) == ColgramOptimizer.ECO_ULTRA;
+                    coolLockOrThermal = hasBots && !broadcastActive
+                            ? ColgramPowerGuard.isThermalThrottled(app)
+                            : (!broadcastActive && (ColgramPowerGuard.isCoolLockActive(app)
+                                    || ColgramPowerGuard.isThermalThrottled(app)
+                                    || ColgramPowerGuard.isPowerSaveMode(app)
+                                    || ecoUltra));
+                    rxAgeMs = measureRecentRxAgeMs(safeElapsedRealtime());
+                }
+            } catch (Throwable ignored) {}
+            plan = computeSmartPulsePlan(
+                    alwaysBg,
+                    hasBots,
+                    broadcastActive,
+                    batteryExempt,
+                    rxAgeMs,
+                    smartPulseSilentDropStreak,
+                    smartPulseConsecutiveHealthyWakes,
+                    coolLockOrThermal,
+                    screenInteractive);
+        }
+        return formatSmartPulseSummary(
+                plan.mode,
+                plan.intervalMs,
+                smartPulseSilentDropStreak,
+                smartPulseConsecutiveHealthyWakes,
+                smartPulsesSkippedHealthy.get(),
+                smartPulseAvoidedWakeups.get());
+    }
+
+    static int getSmartPulseSilentDropStreak() {
+        return smartPulseSilentDropStreak;
+    }
+
+    static int getSmartPulseConsecutiveHealthyWakes() {
+        return smartPulseConsecutiveHealthyWakes;
+    }
+
+    static long getSmartPulsesSkippedHealthy() {
+        return smartPulsesSkippedHealthy.get();
+    }
+
+    static long getSmartPulseAvoidedWakeups() {
+        return smartPulseAvoidedWakeups.get();
+    }
+
+    static SmartPulsePlan getLastSmartPulsePlan() {
+        return lastSmartPulsePlan;
+    }
+
+    static void seedSmartPulseStateForTest(int silentDropStreak,
+                                           int consecutiveHealthyWakes,
+                                           long skippedHealthy,
+                                           long avoidedWakeups,
+                                           SmartPulsePlan plan) {
+        synchronized (SMART_PULSE_LOCK) {
+            smartPulsePrefsLoaded = true;
+            smartPulseSilentDropStreak = Math.max(0, Math.min(SMART_PULSE_MAX_DROP_STREAK, silentDropStreak));
+            smartPulseConsecutiveHealthyWakes = Math.max(0, Math.min(SMART_PULSE_MAX_HEALTHY_STREAK, consecutiveHealthyWakes));
+            smartPulsesSkippedHealthy.set(Math.max(0L, skippedHealthy));
+            smartPulseAvoidedWakeups.set(Math.max(0L, avoidedWakeups));
+            lastSmartPulsePlan = plan;
+        }
+    }
+
+    private static int safeMyPid() {
+        try {
+            return Process.myPid();
+        } catch (Throwable ignored) {
+            return 1;
+        }
+    }
+
+    private static SharedPreferences getSmartPulsePrefs(Context app) {
+        if (app == null || !ColgramBootJobService.isUserUnlocked(app)) {
+            return null;
+        }
+        try {
+            return app.getSharedPreferences(SMART_PULSE_PREFS, Context.MODE_PRIVATE);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    /** Loads persisted Smart-Pulse learning counters safely using safeGetInt/safeGetLong. */
+    static boolean loadSmartPulseFromPrefs(SharedPreferences sp, int curPid, long curElapsedMs, long curWallMs) {
+        if (sp == null) return false;
+        synchronized (SMART_PULSE_LOCK) {
+            int streak = Math.max(0, Math.min(SMART_PULSE_MAX_DROP_STREAK,
+                    ColgramConfig.safeGetInt(sp, KEY_SP_SILENT_DROP_STREAK, 0)));
+            int healthy = Math.max(0, Math.min(SMART_PULSE_MAX_HEALTHY_STREAK,
+                    ColgramConfig.safeGetInt(sp, KEY_SP_CONSECUTIVE_HEALTHY, 0)));
+            long skipped = Math.max(0L, ColgramConfig.safeGetLong(sp, KEY_SP_SKIPPED_HEALTHY, 0L));
+            long avoided = Math.max(0L, ColgramConfig.safeGetLong(sp, KEY_SP_AVOIDED_WAKEUPS, 0L));
+            int prevPid = ColgramConfig.safeGetInt(sp, KEY_SP_LAST_ALIVE_PID, 0);
+            long prevElapsed = ColgramConfig.safeGetLong(sp, KEY_SP_LAST_ALIVE_ELAPSED_MS, 0L);
+            long prevWall = ColgramConfig.safeGetLong(sp, KEY_SP_LAST_ALIVE_WALL_MS, 0L);
+            int prevExpectedBgInt = ColgramConfig.safeGetInt(sp, KEY_SP_EXPECTED_BG, 0);
+            boolean prevExpectedBg = prevExpectedBgInt != 0;
+
+            smartPulseSilentDropStreak = streak;
+            smartPulseConsecutiveHealthyWakes = healthy;
+            smartPulsesSkippedHealthy.set(skipped);
+            smartPulseAvoidedWakeups.set(avoided);
+            smartPulseExpectedBg = prevExpectedBg;
+
+            persistedSilentDropStreak = streak;
+            persistedConsecutiveHealthyWakes = healthy;
+            persistedSkippedHealthy = skipped;
+            persistedAvoidedWakeups = avoided;
+            persistedAlivePid = prevPid;
+            persistedExpectedBg = prevExpectedBg ? 1 : 0;
+
+            boolean unexpectedKill = isUnexpectedSameBootProcessKill(
+                    prevPid, curPid, prevExpectedBg, prevElapsed, curElapsedMs, prevWall, curWallMs, false);
+            if (unexpectedKill) {
+                pendingUnexpectedRestartObserved = true;
+            }
+            smartPulsePrefsLoaded = true;
+            return unexpectedKill;
+        }
+    }
+
+    /** Writes Smart-Pulse counters to SharedPreferences ONLY when at least one persisted field actually changed. */
+    static boolean persistSmartPulseToPrefsIfChanged(SharedPreferences sp,
+                                                     int curPid,
+                                                     long curElapsedMs,
+                                                     long curWallMs) {
+        if (sp == null) return false;
+        synchronized (SMART_PULSE_LOCK) {
+            int streak = smartPulseSilentDropStreak;
+            int healthy = smartPulseConsecutiveHealthyWakes;
+            long skipped = smartPulsesSkippedHealthy.get();
+            long avoided = smartPulseAvoidedWakeups.get();
+            int expectedBgInt = smartPulseExpectedBg ? 1 : 0;
+
+            boolean streakChanged = streak != persistedSilentDropStreak;
+            boolean healthyChanged = healthy != persistedConsecutiveHealthyWakes;
+            boolean skippedChanged = skipped != persistedSkippedHealthy;
+            boolean avoidedChanged = avoided != persistedAvoidedWakeups;
+            boolean pidChanged = curPid > 0 && curPid != persistedAlivePid;
+            boolean expectedChanged = expectedBgInt != persistedExpectedBg;
+
+            if (!streakChanged && !healthyChanged && !skippedChanged
+                    && !avoidedChanged && !pidChanged && !expectedChanged) {
+                return false;
+            }
+            try {
+                SharedPreferences.Editor ed = sp.edit();
+                if (ed == null) return false;
+                if (streakChanged) ed.putInt(KEY_SP_SILENT_DROP_STREAK, streak);
+                if (healthyChanged) ed.putInt(KEY_SP_CONSECUTIVE_HEALTHY, healthy);
+                if (skippedChanged) ed.putLong(KEY_SP_SKIPPED_HEALTHY, skipped);
+                if (avoidedChanged) ed.putLong(KEY_SP_AVOIDED_WAKEUPS, avoided);
+                if (expectedChanged) ed.putInt(KEY_SP_EXPECTED_BG, expectedBgInt);
+                if (pidChanged || expectedChanged) {
+                    if (curPid > 0) ed.putInt(KEY_SP_LAST_ALIVE_PID, curPid);
+                    if (curElapsedMs > 0L) ed.putLong(KEY_SP_LAST_ALIVE_ELAPSED_MS, curElapsedMs);
+                    if (curWallMs > 0L) ed.putLong(KEY_SP_LAST_ALIVE_WALL_MS, curWallMs);
+                }
+                ed.apply();
+                persistedSilentDropStreak = streak;
+                persistedConsecutiveHealthyWakes = healthy;
+                persistedSkippedHealthy = skipped;
+                persistedAvoidedWakeups = avoided;
+                persistedExpectedBg = expectedBgInt;
+                if (curPid > 0 && (pidChanged || expectedChanged)) {
+                    persistedAlivePid = curPid;
+                }
+                return true;
+            } catch (Throwable ignored) {
+                return false;
+            }
+        }
+    }
+
+    private static void ensureSmartPulseStateLoaded(Context app) {
+        if (smartPulsePrefsLoaded || app == null) return;
+        SharedPreferences sp = getSmartPulsePrefs(app);
+        if (sp == null) return;
+        synchronized (SMART_PULSE_LOCK) {
+            if (smartPulsePrefsLoaded) return;
+            loadSmartPulseFromPrefs(sp, safeMyPid(), safeElapsedRealtime(), System.currentTimeMillis());
+        }
+    }
+
+    private static void persistSmartPulseIfChanged(Context app, long nowElapsed) {
+        if (app == null) return;
+        SharedPreferences sp = getSmartPulsePrefs(app);
+        if (sp == null) return;
+        persistSmartPulseToPrefsIfChanged(sp, safeMyPid(), nowElapsed, System.currentTimeMillis());
+    }
+
+    private static void markSmartPulseBackgroundEntered(long nowElapsed) {
+        if (nowElapsed <= 0L) return;
+        if (smartPulseBgBaselineElapsedMs == 0L || nowElapsed < smartPulseBgBaselineElapsedMs) {
+            smartPulseBgBaselineElapsedMs = nowElapsed;
+        }
+    }
+
+    private static void clearSmartPulseBackgroundEntered() {
+        smartPulseBgBaselineElapsedMs = 0L;
+    }
+
+    private static long computeObservedBgGapMs(long nowElapsed) {
+        long base = smartPulseBgBaselineElapsedMs > 0L ? smartPulseBgBaselineElapsedMs : screenOffSinceMs;
+        if (base <= 0L || nowElapsed < base) {
+            return -1L;
+        }
+        return nowElapsed - base;
+    }
+
+    private static long computeObservedRxElapsedAgeMs(long nowElapsed) {
+        long last = lastObservedRxElapsedMs;
+        if (last <= 0L || nowElapsed < last) {
+            return -1L;
+        }
+        return nowElapsed - last;
+    }
+
+    private static long sampleCurrentRxBytes() {
+        try {
+            if (ColgramConfig.isNetPulseMobileV2Enabled()) {
+                return org.colgram.core.net.MasqueH2Engine.bytesFromTarget();
+            }
+            return ColgramDpiBypass.bytesFromTarget();
+        } catch (Throwable ignored) {
+            return 0L;
+        }
+    }
+
+    private static long measureRecentRxAgeMs(long nowElapsed) {
+        long curRx = sampleCurrentRxBytes();
+        if (curRx > 0L) {
+            long prevBytes = lastObservedRxBytes;
+            if (curRx != prevBytes) {
+                lastObservedRxBytes = curRx;
+                lastObservedRxElapsedMs = nowElapsed;
+            }
+        }
+        try {
+            if (ColgramConfig.isNetPulseMobileV2Enabled()) {
+                boolean suspendedForOverlay = org.colgram.core.net.MasqueH2Engine.isSuspendedForWarpTun()
+                        || org.colgram.core.net.MasqueH2Engine.isSuspendedForExternalVpn();
+                if (suspendedForOverlay) {
+                    return isAnyAccountTelegramConnected() ? 0L : computeObservedRxElapsedAgeMs(nowElapsed);
+                }
+                boolean engineHealthy = org.colgram.core.net.MasqueH2Engine.isRunning()
+                        && org.colgram.core.net.MasqueH2Engine.isConnected();
+                if (engineHealthy) {
+                    long byteAge = computeObservedRxElapsedAgeMs(nowElapsed);
+                    if (byteAge >= 0L && byteAge < SMART_PULSE_RX_FRESH_WINDOW_MS) {
+                        return byteAge;
+                    }
+                    if (isAnyAccountTelegramConnected()) {
+                        return 0L;
+                    }
+                    return byteAge;
+                }
+                return -1L;
+            }
+            if (ColgramDpiBypass.hasRecentMainDcOrPushRxWithin(PUSH_RX_FRESHNESS_WAKE_MS)) {
+                return 0L;
+            }
+            if (ColgramDpiBypass.hasRecentRxWithin(SMART_PULSE_UNEXPECTED_BG_GAP_MS)) {
+                return 5L * 60L * 1000L;
+            }
+            if (ColgramDpiBypass.hasRecentRxWithin(SMART_PULSE_RX_FRESH_WINDOW_MS)) {
+                return 20L * 60L * 1000L;
+            }
+        } catch (Throwable ignored) {}
+        return computeObservedRxElapsedAgeMs(nowElapsed);
+    }
+
+    private static boolean isTransportRxHealthy(long nowElapsed) {
+        try {
+            if (ColgramConfig.isNetPulseMobileV2Enabled()) {
+                boolean suspendedForOverlay = org.colgram.core.net.MasqueH2Engine.isSuspendedForWarpTun()
+                        || org.colgram.core.net.MasqueH2Engine.isSuspendedForExternalVpn();
+                if (suspendedForOverlay) {
+                    return isAnyAccountTelegramConnected();
+                }
+                if (!org.colgram.core.net.MasqueH2Engine.isRunning()
+                        || !org.colgram.core.net.MasqueH2Engine.isConnected()) {
+                    return false;
+                }
+                long rxAge = measureRecentRxAgeMs(nowElapsed);
+                return rxAge >= 0L && rxAge < SMART_PULSE_RX_FRESH_WINDOW_MS;
+            }
+            if (!ColgramDpiBypass.isBound()) {
+                return false;
+            }
+            return ColgramDpiBypass.hasRecentMainDcOrPushRxWithin(PUSH_RX_FRESHNESS_WAKE_MS)
+                    || ColgramDpiBypass.hasRecentRxWithin(SMART_PULSE_RX_FRESH_WINDOW_MS);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static boolean applySmartPulseHealthyObservation(Context app,
+                                                             long nowElapsed,
+                                                             boolean countSkippedPulse,
+                                                             boolean allowLearningTransition) {
+        boolean changed = false;
+        synchronized (SMART_PULSE_LOCK) {
+            if (countSkippedPulse) {
+                smartPulsesSkippedHealthy.incrementAndGet();
+                changed = true;
+            }
+            if (allowLearningTransition) {
+                long prevObs = lastSmartPulseObservationElapsedMs;
+                boolean withinDedup = prevObs > 0L && nowElapsed >= prevObs
+                        && (nowElapsed - prevObs) < SMART_PULSE_OBSERVATION_DEDUP_MS;
+                if (!withinDedup) {
+                    int prevStreak = smartPulseSilentDropStreak;
+                    int prevHealthy = smartPulseConsecutiveHealthyWakes;
+                    int[] next = transitionSmartPulseOnHealthyWake(prevStreak, prevHealthy);
+                    smartPulseSilentDropStreak = next[0];
+                    smartPulseConsecutiveHealthyWakes = next[1];
+                    if (next[0] != prevStreak || next[1] != prevHealthy) {
+                        changed = true;
+                    }
+                    lastSmartPulseObservationElapsedMs = nowElapsed;
+                }
+            }
+        }
+        if (changed && app != null) {
+            persistSmartPulseIfChanged(app, nowElapsed);
+        }
+        return changed;
+    }
+
+    private static boolean applySmartPulseUnexpectedDrop(Context app, long nowElapsed, String source) {
+        int newStreak;
+        boolean changed;
+        synchronized (SMART_PULSE_LOCK) {
+            long prevObs = lastSmartPulseObservationElapsedMs;
+            if (prevObs > 0L && nowElapsed >= prevObs
+                    && (nowElapsed - prevObs) < SMART_PULSE_OBSERVATION_DEDUP_MS) {
+                return false;
+            }
+            int prevStreak = smartPulseSilentDropStreak;
+            int prevHealthy = smartPulseConsecutiveHealthyWakes;
+            int[] next = transitionSmartPulseOnUnexpectedDrop(prevStreak, prevHealthy);
+            smartPulseSilentDropStreak = next[0];
+            smartPulseConsecutiveHealthyWakes = next[1];
+            newStreak = next[0];
+            changed = (next[0] != prevStreak || next[1] != prevHealthy);
+            lastSmartPulseObservationElapsedMs = nowElapsed;
+        }
+        if (app != null) {
+            persistSmartPulseIfChanged(app, nowElapsed);
+        }
+        if (changed) {
+            Log.i(TAG, "SmartPulse learned unexpected bg drop (" + source + "), silentDropStreak=" + newStreak);
+        }
+        return changed;
+    }
+
+    private static void observeUnexpectedRestartIfNeeded(Context app, boolean startStickyNullIntent) {
+        if (app == null) return;
+        boolean pending;
+        synchronized (SMART_PULSE_LOCK) {
+            pending = startStickyNullIntent || pendingUnexpectedRestartObserved;
+            pendingUnexpectedRestartObserved = false;
+        }
+        if (!pending) return;
+        boolean keepAliveWanted = ColgramConfig.isAlwaysBackgroundEnabled()
+                || hasConfiguredBotTokens(app)
+                || ColgramColemailerEngine.isBackgroundBroadcastActive();
+        boolean networkOnline = !ColgramProxyManager.isNetworkOffline();
+        int obs = evaluateBackgroundHealthObservation(
+                keepAliveWanted, true, networkOnline, false, SMART_PULSE_UNEXPECTED_BG_GAP_MS, false, false, true);
+        if (obs == HEALTH_OBS_UNEXPECTED_DROP) {
+            applySmartPulseUnexpectedDrop(app, safeElapsedRealtime(),
+                    startStickyNullIntent ? "start_sticky_restart" : "oem_process_kill");
+        }
+    }
+
+    private static void dispatchSmartPulseAsync(Context app, Runnable task) {
+        if (task == null) return;
+        ColgramForegroundService inst = activeInstance;
+        Handler h = inst != null ? inst.handler : null;
+        if (h != null) {
+            try {
+                h.post(task);
+                return;
+            } catch (Throwable ignored) {}
+        }
+        try {
+            ColgramOptimizer.scheduleAfterStartup(task);
+        } catch (Throwable ignored) {}
+    }
+
+    private static void handleObservedBackgroundHealth(Context app,
+                                                       boolean fromPulseAlarm,
+                                                       long bgGapMs,
+                                                       boolean tgConnected,
+                                                       boolean transportHealthy,
+                                                       boolean networkOnline,
+                                                       boolean appInited,
+                                                       long nowElapsed,
+                                                       String source) {
+        if (app == null) return;
+        try {
+            ColgramConfig.init(app);
+        } catch (Throwable ignored) {}
+        ensureSmartPulseStateLoaded(app);
+        boolean broadcastActive = ColgramColemailerEngine.isBackgroundBroadcastActive();
+        boolean hasBots = hasConfiguredBotTokens(app);
+        boolean alwaysBg = ColgramConfig.isAlwaysBackgroundEnabled();
+        boolean keepAliveWanted = alwaysBg || hasBots || broadcastActive;
+        int obs = evaluateBackgroundHealthObservation(
+                keepAliveWanted, appInited, networkOnline, fromPulseAlarm, bgGapMs,
+                tgConnected, transportHealthy, false);
+        if (obs == HEALTH_OBS_IGNORE) {
+            return;
+        }
+        if (obs == HEALTH_OBS_UNEXPECTED_DROP) {
+            if (applySmartPulseUnexpectedDrop(app, nowElapsed, source)) {
+                scheduleDozeKeepaliveInternal(app, false);
+            }
+            return;
+        }
+        // HEALTH_OBS_HEALTHY from screen-on / network-available / foreground return (deduped)
+        boolean shouldReschedule = false;
+        synchronized (SMART_PULSE_LOCK) {
+            long prevObs = lastSmartPulseObservationElapsedMs;
+            if (prevObs > 0L && nowElapsed >= prevObs
+                    && (nowElapsed - prevObs) < SMART_PULSE_OBSERVATION_DEDUP_MS) {
+                return;
+            }
+            int prevStreak = smartPulseSilentDropStreak;
+            int prevHealthy = smartPulseConsecutiveHealthyWakes;
+            int[] next = transitionSmartPulseOnHealthyWake(prevStreak, prevHealthy);
+            smartPulseSilentDropStreak = next[0];
+            smartPulseConsecutiveHealthyWakes = next[1];
+            lastSmartPulseObservationElapsedMs = nowElapsed;
+            shouldReschedule = (next[0] != prevStreak) || (prevStreak == 0 && next[1] <= SMART_PULSE_ZERO_WAKE_BACKOFF_MS.length);
+        }
+        persistSmartPulseIfChanged(app, nowElapsed);
+        if (shouldReschedule) {
+            scheduleDozeKeepaliveInternal(app, false);
+        }
+    }
+
+    private static void ensureSmartPulseObserversRegistered(Context app) {
+        if (app == null || smartPulseObserversRegistered.get()) return;
+        final Context resolved = app.getApplicationContext() != null ? app.getApplicationContext() : app;
+        if (!smartPulseObserversRegistered.compareAndSet(false, true)) return;
+        boolean registeredAny = false;
+        try {
+            BroadcastReceiver rx = new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context c, Intent intent) {
+                    try {
+                        String action = intent != null ? intent.getAction() : null;
+                        long now = safeElapsedRealtime();
+                        if (Intent.ACTION_SCREEN_OFF.equals(action)) {
+                            if (screenOffSinceMs == 0L || now < screenOffSinceMs) {
+                                screenOffSinceMs = now;
+                            }
+                            markSmartPulseBackgroundEntered(now);
+                        } else if (Intent.ACTION_SCREEN_ON.equals(action)) {
+                            final long bgGap = computeObservedBgGapMs(now);
+                            screenOffSinceMs = 0L;
+                            if (bgGap >= SMART_PULSE_UNEXPECTED_BG_GAP_MS) {
+                                final boolean tgConnected = isAnyAccountTelegramConnected();
+                                final boolean transportHealthy = isTransportRxHealthy(now);
+                                final boolean networkOnline = !ColgramProxyManager.isNetworkOffline();
+                                final boolean appInited = ColgramProxyManager.isTelegramApplicationInited();
+                                dispatchSmartPulseAsync(resolved, () -> handleObservedBackgroundHealth(
+                                        resolved, false, bgGap, tgConnected, transportHealthy,
+                                        networkOnline, appInited, now, "screen_on"));
+                            }
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            };
+            IntentFilter filter = new IntentFilter();
+            filter.addAction(Intent.ACTION_SCREEN_ON);
+            filter.addAction(Intent.ACTION_SCREEN_OFF);
+            if (Build.VERSION.SDK_INT >= 33) {
+                resolved.registerReceiver(rx, filter, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                resolved.registerReceiver(rx, filter);
+            }
+            smartPulseScreenReceiver = rx;
+            registeredAny = true;
+        } catch (Throwable ignored) {}
+        if (Build.VERSION.SDK_INT >= 24) {
+            registeredAny |= registerNetworkObserverApi24(resolved);
+        }
+        if (!registeredAny) {
+            smartPulseObserversRegistered.set(false);
+        }
+    }
+
+    private static boolean registerNetworkObserverApi24(final Context app) {
+        if (Build.VERSION.SDK_INT < 24 || app == null) return false;
+        try {
+            ConnectivityManager cm = (ConnectivityManager) app.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return false;
+            ConnectivityManager.NetworkCallback cb = new ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onLost(Network network) {
+                    try {
+                        lastSmartPulseNetworkLostElapsedMs = safeElapsedRealtime();
+                    } catch (Throwable ignored) {}
+                }
+
+                @Override
+                public void onAvailable(Network network) {
+                    try {
+                        long now = safeElapsedRealtime();
+                        long lostAt = lastSmartPulseNetworkLostElapsedMs;
+                        lastSmartPulseNetworkLostElapsedMs = 0L;
+                        if (lostAt > 0L) {
+                            // Returning from offline/airplane mode: never count offline socket loss as OEM kill.
+                            if (!ColgramUiBridge.isAppInForeground() || screenOffSinceMs > 0L) {
+                                smartPulseBgBaselineElapsedMs = now;
+                            }
+                            return;
+                        }
+                        if (ColgramUiBridge.isAppInForeground()) {
+                            return;
+                        }
+                        long bgGap = computeObservedBgGapMs(now);
+                        if (bgGap >= SMART_PULSE_UNEXPECTED_BG_GAP_MS) {
+                            handleObservedBackgroundHealth(
+                                    app,
+                                    false,
+                                    bgGap,
+                                    isAnyAccountTelegramConnected(),
+                                    isTransportRxHealthy(now),
+                                    true,
+                                    ColgramProxyManager.isTelegramApplicationInited(),
+                                    now,
+                                    "network_available");
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            };
+            cm.registerDefaultNetworkCallback(cb);
+            smartPulseNetworkCallback = cb;
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     static long computeDozeKeepaliveIntervalMs(boolean hasBots) {
@@ -1395,8 +2360,14 @@ public class ColgramForegroundService extends Service {
     public static void cancelDozeKeepalive(Context context) {
         if (context == null) return;
         Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+        synchronized (SMART_PULSE_LOCK) {
+            lastSmartPulsePlan = null;
+            lastSmartPulseScheduledElapsedMs = 0L;
+            smartPulseExpectedBg = false;
+        }
+        persistSmartPulseIfChanged(app, safeElapsedRealtime());
         try {
-            android.app.AlarmManager am = (android.app.AlarmManager) app.getSystemService(Context.ALARM_SERVICE);
+            AlarmManager am = (AlarmManager) app.getSystemService(Context.ALARM_SERVICE);
             if (am == null) return;
             int flags = PendingIntent.FLAG_NO_CREATE;
             if (Build.VERSION.SDK_INT >= 23) {
@@ -1416,16 +2387,24 @@ public class ColgramForegroundService extends Service {
     }
 
     /**
-     * Schedules background keepalive alarm on non-exported ColgramInternalReceiver: bot/broadcast
-     * accounts use 15m setAndAllowWhileIdle; non-bot accounts use >=60m non-Doze-breaking alarm,
-     * stretching to 2h/4h backoff under transient throttling or ECO_ULTRA instead of cancelling.
+     * Schedules CG61 Smart-Pulse adaptive demand-driven keepalive on non-exported ColgramInternalReceiver:
+     * - Rule A (active broadcast / bots): ELAPSED_REALTIME_WAKEUP (15m broadcast / 25m bots)
+     * - Rule B (healthy always-bg steady state): NON-WAKING ELAPSED_REALTIME via setWindow with {45m, 60m, 90m} backoff
+     * - Rule C (learned OEM socket-kill self-healing): ELAPSED_REALTIME_WAKEUP with {20m, 30m, 45m} until 2 healthy wakes heal
+     * - Rule E (Cool-Lock / thermal throttling): 1.5x stretch (cap 120m non-waking / 45m waking; broadcast untouched)
      */
     public static void scheduleDozeKeepalive(Context context) {
+        scheduleDozeKeepaliveInternal(context, false);
+    }
+
+    private static void scheduleDozeKeepaliveInternal(Context context, boolean fromPulseAlarm) {
         if (context == null) {
             return;
         }
         Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
         cachedAppContext = app;
+        ensureSmartPulseStateLoaded(app);
+        ensureSmartPulseObserversRegistered(app);
         boolean broadcastActive = ColgramColemailerEngine.isBackgroundBroadcastActive();
         boolean hasBots = hasConfiguredBotTokens(app);
         boolean alwaysBg = ColgramConfig.isAlwaysBackgroundEnabled();
@@ -1433,10 +2412,58 @@ public class ColgramForegroundService extends Service {
             cancelDozeKeepalive(app);
             return;
         }
+        observeUnexpectedRestartIfNeeded(app, false);
+        long nowElapsed = safeElapsedRealtime();
+        synchronized (SMART_PULSE_LOCK) {
+            smartPulseExpectedBg = true;
+        }
         boolean powerThrottled = ColgramPowerGuard.shouldThrottle(app);
         boolean ecoUltra = ColgramOptimizer.getEcoMode(app) == ColgramOptimizer.ECO_ULTRA;
+        long legacyIntervalMs = computeDozeKeepaliveIntervalMs(hasBots, broadcastActive, powerThrottled, ecoUltra);
+        boolean batteryExempt = ColgramPowerGuard.isBatteryExemptionGranted(app);
+        boolean screenInteractive = ColgramPowerGuard.isScreenInteractive(app);
+        boolean coolLockOrThermal;
+        if (broadcastActive) {
+            coolLockOrThermal = false;
+        } else if (hasBots) {
+            coolLockOrThermal = ColgramPowerGuard.isThermalThrottled(app);
+        } else {
+            coolLockOrThermal = ColgramPowerGuard.isCoolLockActive(app)
+                    || ColgramPowerGuard.isThermalThrottled(app)
+                    || ColgramPowerGuard.isPowerSaveMode(app)
+                    || ecoUltra;
+        }
+        long recentRxAgeMs = measureRecentRxAgeMs(nowElapsed);
+        int streak;
+        int healthy;
+        synchronized (SMART_PULSE_LOCK) {
+            streak = smartPulseSilentDropStreak;
+            healthy = smartPulseConsecutiveHealthyWakes;
+        }
+        SmartPulsePlan plan = computeSmartPulsePlan(
+                alwaysBg,
+                hasBots,
+                broadcastActive,
+                batteryExempt,
+                recentRxAgeMs,
+                streak,
+                healthy,
+                coolLockOrThermal,
+                screenInteractive);
+        long intervalMs = plan.intervalMs > 0L ? plan.intervalMs : legacyIntervalMs;
+        SmartPulsePlan prevPlan = lastSmartPulsePlan;
+        long prevSchedAt = lastSmartPulseScheduledElapsedMs;
+        if (!fromPulseAlarm && prevPlan != null
+                && prevPlan.mode.equals(plan.mode)
+                && prevPlan.intervalMs == intervalMs
+                && prevPlan.wakeup == plan.wakeup
+                && prevSchedAt > 0L && nowElapsed >= prevSchedAt
+                && (nowElapsed - prevSchedAt) < SMART_PULSE_SAME_PLAN_RESCHEDULE_DEDUP_MS) {
+            persistSmartPulseIfChanged(app, nowElapsed);
+            return;
+        }
         try {
-            android.app.AlarmManager am = (android.app.AlarmManager) app.getSystemService(Context.ALARM_SERVICE);
+            AlarmManager am = (AlarmManager) app.getSystemService(Context.ALARM_SERVICE);
             if (am == null) return;
             Intent intent = new Intent(app, ColgramInternalReceiver.class);
             intent.setAction(ACTION_DOZE_KEEPALIVE);
@@ -1445,18 +2472,41 @@ public class ColgramForegroundService extends Service {
                 flags |= PendingIntent.FLAG_IMMUTABLE;
             }
             PendingIntent pi = PendingIntent.getBroadcast(app, DOZE_KEEPALIVE_REQUEST_CODE, intent, flags);
-            long intervalMs = computeDozeKeepaliveIntervalMs(hasBots, broadcastActive, powerThrottled, ecoUltra);
-            if (alwaysBg && !hasBots && !broadcastActive && !powerThrottled && !ecoUltra) {
-                intervalMs = ALWAYS_BG_DOZE_KEEPALIVE_INTERVAL_MS;
-            }
-            long triggerAt = android.os.SystemClock.elapsedRealtime() + intervalMs;
-            // colgram-cg50-alwaysbg-doze-alarm
-            if (Build.VERSION.SDK_INT >= 23
-                    && shouldAllowWhileIdleDozeAlarm(
-                            hasBots, broadcastActive, alwaysBg && !powerThrottled && !ecoUltra)) {
-                am.setAndAllowWhileIdle(android.app.AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
+            long triggerAt = nowElapsed + intervalMs;
+            if (plan.wakeup) {
+                if (Build.VERSION.SDK_INT >= 23 && plan.allowWhileIdle) {
+                    am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
+                } else {
+                    am.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
+                }
             } else {
-                am.set(android.app.AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
+                // Rule B: NON-WAKING ELAPSED_REALTIME coalesces naturally with OS maintenance windows / screen-on.
+                if (Build.VERSION.SDK_INT >= 19 && plan.windowMs > 0L) {
+                    am.setWindow(AlarmManager.ELAPSED_REALTIME, triggerAt, plan.windowMs, pi);
+                } else {
+                    am.set(AlarmManager.ELAPSED_REALTIME, triggerAt, pi);
+                }
+            }
+            boolean modeOrIntervalChanged = prevPlan == null
+                    || !prevPlan.mode.equals(plan.mode)
+                    || prevPlan.intervalMs != plan.intervalMs
+                    || prevPlan.wakeup != plan.wakeup;
+            synchronized (SMART_PULSE_LOCK) {
+                lastSmartPulsePlan = plan;
+                lastSmartPulseScheduledElapsedMs = nowElapsed;
+                if (!plan.wakeup) {
+                    boolean gapReached = lastZeroWakeCreditElapsedMs == 0L
+                            || nowElapsed < lastZeroWakeCreditElapsedMs
+                            || (nowElapsed - lastZeroWakeCreditElapsedMs) >= SMART_PULSE_AVOIDED_CREDIT_MIN_GAP_MS;
+                    if (fromPulseAlarm || prevPlan == null || prevPlan.wakeup || gapReached) {
+                        smartPulseAvoidedWakeups.incrementAndGet();
+                        lastZeroWakeCreditElapsedMs = nowElapsed;
+                    }
+                }
+            }
+            persistSmartPulseIfChanged(app, nowElapsed);
+            if (modeOrIntervalChanged) {
+                Log.i(TAG, "SmartPulse scheduled: " + getSmartPulseSummary() + " reason=" + plan.reason);
             }
         } catch (Throwable t) {
             Log.w(TAG, "scheduleDozeKeepalive failed: " + t.getMessage());
@@ -1519,6 +2569,8 @@ public class ColgramForegroundService extends Service {
         cachedAppContext = app;
         ColgramConfig.init(app);
         try { ColgramNotificationPrefs.init(app); } catch (Throwable ignored) {}
+        ensureSmartPulseStateLoaded(app);
+        ensureSmartPulseObserversRegistered(app);
         final boolean broadcastActive = ColgramColemailerEngine.isBackgroundBroadcastActive();
         final boolean hasBots = hasConfiguredBotTokens(app);
         final boolean alwaysBg = ColgramConfig.isAlwaysBackgroundEnabled();
@@ -1538,18 +2590,56 @@ public class ColgramForegroundService extends Service {
         }
         final long screenOffDur = (!screenOn && screenOffSinceMs > 0L && nowElapsed >= screenOffSinceMs)
                 ? (nowElapsed - screenOffSinceMs) : 0L;
+        observeUnexpectedRestartIfNeeded(app, false);
+        // Rule D (Zero-Waste Wake Handler): if socket is already alive & RX fresh, record healthy wake,
+        // reschedule next Smart-Pulse, and return in <1ms without calling onWakePulse() or FGS/probe churn.
+        final boolean inForeground = ColgramUiBridge.isAppInForeground();
+        final boolean tgConnectedFast = isAnyAccountTelegramConnected();
+        final boolean transportHealthyFast = isTransportRxHealthy(nowElapsed);
+        final boolean socketHealthy = tgConnectedFast && transportHealthyFast;
+        final long bgGapMs = computeObservedBgGapMs(nowElapsed);
+        final boolean networkOnline = !ColgramProxyManager.isNetworkOffline();
+        final boolean appInited = ColgramProxyManager.isTelegramApplicationInited();
+        final int healthObs = evaluateBackgroundHealthObservation(
+                alwaysBg || hasBots || broadcastActive,
+                appInited,
+                networkOnline,
+                true,
+                bgGapMs,
+                tgConnectedFast,
+                transportHealthyFast,
+                false);
+        if (socketHealthy && shouldSkipHealthyDozePulse(broadcastActive, hasBots, serviceRunning, true)) {
+            boolean allowHeal = healthObs == HEALTH_OBS_HEALTHY
+                    && (!inForeground || bgGapMs >= SMART_PULSE_UNEXPECTED_BG_GAP_MS || smartPulseSilentDropStreak == 0);
+            applySmartPulseHealthyObservation(app, nowElapsed, true, allowHeal);
+            scheduleDozeKeepaliveInternal(app, true);
+            return;
+        }
+        if (healthObs == HEALTH_OBS_HEALTHY) {
+            boolean allowHeal = !inForeground || bgGapMs >= SMART_PULSE_UNEXPECTED_BG_GAP_MS || smartPulseSilentDropStreak == 0;
+            applySmartPulseHealthyObservation(app, nowElapsed, false, allowHeal);
+        } else if (healthObs == HEALTH_OBS_UNEXPECTED_DROP && !inForeground) {
+            applySmartPulseUnexpectedDrop(app, nowElapsed, "doze_pulse_dead");
+        }
         final boolean powerThrottled = ColgramPowerGuard.shouldThrottle(app)
                 || ColgramOptimizer.getEcoMode(app) == ColgramOptimizer.ECO_ULTRA;
-        scheduleDozeKeepalive(app);
+        scheduleDozeKeepaliveInternal(app, true);
         if (shouldAttemptServiceRestartOnDozePulse(
                 serviceRunning,
                 ColgramPowerGuard.isBatteryExemptionGranted(app),
                 alwaysBg || hasBots || broadcastActive)) {
             start(app);
         }
-        if (shouldSkipDozeWakeForPower(hasBots, broadcastActive, powerThrottled, screenOn, screenOffDur)) {
+        if (smartPulseSilentDropStreak > 0 && !socketHealthy && networkOnline) {
+            // Proven OEM socket kill with dead socket: do not let Doze deviceIdle block self-healing,
+            // while still honoring hard Power Saver / thermal emergency when not urgent.
+            if (!urgentBg && (ColgramPowerGuard.isPowerSaveMode(app) || ColgramPowerGuard.isThermalThrottled(app))) {
+                return;
+            }
+        } else if (shouldSkipDozeWakeForPower(hasBots, broadcastActive, powerThrottled, screenOn, screenOffDur)) {
             // Avoid a permanent skip latch across an entire night: reset the 30m screen-off window
-            // after one skipped cycle so subsequent 1h/2h/4h backoff pulses can run a gentle check.
+            // after one skipped cycle so subsequent backoff pulses can run a gentle check.
             if (!screenOn && !powerThrottled && screenOffDur >= SCREEN_OFF_DOZE_SKIP_MS) {
                 screenOffSinceMs = nowElapsed;
             }
@@ -1562,6 +2652,9 @@ public class ColgramForegroundService extends Service {
             PENDING_DOZE_RESULT.remove();
             try {
                 org.colgram.core.net.MasqueH2Engine.onWakePulse();
+                if (!tgConnectedFast) {
+                    kickActiveHumanAccounts(true, false);
+                }
                 if (broadcastActive) {
                     kickBroadcastSchedulerIfActive();
                 }
@@ -1702,6 +2795,20 @@ public class ColgramForegroundService extends Service {
 
     /** Resumes lightweight foreground heartbeat and triggers instant <1s reconnect on UI return. */
     public static void onAppForegrounded() {
+        final long nowElapsed = safeElapsedRealtime();
+        final long bgGap = computeObservedBgGapMs(nowElapsed);
+        clearSmartPulseBackgroundEntered();
+        screenOffSinceMs = 0L;
+        final Context appForObs = cachedAppContext;
+        if (bgGap >= SMART_PULSE_UNEXPECTED_BG_GAP_MS && appForObs != null) {
+            final boolean tgConnected = isAnyAccountTelegramConnected();
+            final boolean transportHealthy = isTransportRxHealthy(nowElapsed);
+            final boolean networkOnline = !ColgramProxyManager.isNetworkOffline();
+            final boolean appInited = ColgramProxyManager.isTelegramApplicationInited();
+            dispatchSmartPulseAsync(appForObs, () -> handleObservedBackgroundHealth(
+                    appForObs, false, bgGap, tgConnected, transportHealthy,
+                    networkOnline, appInited, nowElapsed, "foreground_return"));
+        }
         ColgramForegroundService inst = activeInstance;
         if (inst == null) return;
         Handler h = inst.handler;

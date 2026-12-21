@@ -9864,7 +9864,7 @@ def apply_post_cg35(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         superseded_marker="// colgram-cg47-fl-ext-seal",
     )
 
-    # 5. LiteMode.java: cellular Smart/Ultra Saver video/GIF suppression & ColgramOptimizer low-power UI motion.
+    # 5. LiteMode.java: cellular Smart/Ultra Saver video/GIF suppression & ColgramOptimizer Cool-Lock UI motion.
     lite_mode = os.path.join(
         repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "LiteMode.java"
     )
@@ -9876,9 +9876,24 @@ def apply_post_cg35(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                 onPowerSaverApplied(lastPowerSaverApplied = false);
             }
         }
+        // colgram-cg44-litemode-adaptive
+        if (!ignorePowerSaving) {
+            android.content.Context colgramLiteCtx = ApplicationLoader.applicationContext;
+            // colgram-cg50-litemode-snapshot
+            if (colgramLiteCtx != null && !org.colgram.core.ColgramOptimizer.snapshotMotionState(colgramLiteCtx)) {
+                return value & ~(FLAG_CHAT_BLUR | FLAG_PARTICLES | FLAG_LIQUID_GLASS
+                        | FLAG_CHAT_SCALE | FLAG_CHAT_THANOS | FLAG_AUTOPLAY_VIDEOS
+                        | FLAG_AUTOPLAY_GIFS | FLAG_CHAT_BACKGROUND);
+            }
+            if (!ApplicationLoader.isConnectedToWiFi() && org.colgram.core.ColgramTrafficSaver.isSmartOrUltraSaverActive(colgramLiteCtx)) {
+                int colgramCellMask = org.colgram.core.ColgramTrafficSaver.isStrictDataSaverActive(colgramLiteCtx)
+                        ? (FLAG_AUTOPLAY_VIDEOS | FLAG_AUTOPLAY_GIFS)
+                        : FLAG_AUTOPLAY_VIDEOS;
+                return value & ~colgramCellMask;
+            }
+        }
         return value;""",
-        ],
-        """            if (lastPowerSaverApplied) {
+            """            if (lastPowerSaverApplied) {
                 onPowerSaverApplied(lastPowerSaverApplied = false);
             }
         }
@@ -9898,8 +9913,38 @@ def apply_post_cg35(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             }
         }
         return value;""",
-        "LiteMode.java suppress decorative motion/autoplay under low-power/thermal and cellular Smart/Ultra Saver (CG44)",
-        superseded_marker="// colgram-cg44-litemode-adaptive",
+            """            if (lastPowerSaverApplied) {
+                onPowerSaverApplied(lastPowerSaverApplied = false);
+            }
+        }
+        return value;""",
+        ],
+        """            if (lastPowerSaverApplied) {
+                onPowerSaverApplied(lastPowerSaverApplied = false);
+            }
+        }
+        // colgram-cg44-litemode-adaptive
+        // colgram-cg61-litemode-cool-lock
+        if (!ignorePowerSaving) {
+            android.content.Context colgramLiteCtx = ApplicationLoader.applicationContext;
+            // colgram-cg50-litemode-snapshot
+            if (colgramLiteCtx != null && !org.colgram.core.ColgramOptimizer.snapshotMotionState(colgramLiteCtx)) {
+                return value & ~(FLAG_CHAT_BLUR | FLAG_PARTICLES | FLAG_LIQUID_GLASS
+                        | FLAG_CHAT_SCALE | FLAG_CHAT_THANOS | FLAG_AUTOPLAY_VIDEOS
+                        | FLAG_AUTOPLAY_GIFS | FLAG_CHAT_BACKGROUND
+                        | FLAG_ANIMATED_EMOJI_CHAT | FLAG_ANIMATED_STICKERS_CHAT
+                        | FLAG_ANIMATED_EMOJI_REACTIONS);
+            }
+            if (!ApplicationLoader.isConnectedToWiFi() && org.colgram.core.ColgramTrafficSaver.isSmartOrUltraSaverActive(colgramLiteCtx)) {
+                int colgramCellMask = org.colgram.core.ColgramTrafficSaver.isStrictDataSaverActive(colgramLiteCtx)
+                        ? (FLAG_AUTOPLAY_VIDEOS | FLAG_AUTOPLAY_GIFS)
+                        : FLAG_AUTOPLAY_VIDEOS;
+                return value & ~colgramCellMask;
+            }
+        }
+        return value;""",
+        "LiteMode.java suppress decorative motion, animated chat emoji/stickers/reactions under Cool-Lock/thermal and cellular Smart/Ultra Saver (CG44+CG61)",
+        superseded_marker="// colgram-cg61-litemode-cool-lock",
     )
 
     # 6. ApplicationLoader.java: defer 4h OTA check to 24h on metered cellular unless charging, skip while thermal-throttled.
@@ -9990,3 +10035,131 @@ def apply_post_cg35(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         "JobIntentService.java drop redundant NETWORK_TYPE_ANY with overrideDeadline(0) (CG59)",
         superseded_marker="// colgram-cg59-keepalive-no-0ms-constraint-warn",
     )
+
+    # 9. ChatActivity.java: Cool-Lock adaptive scroll-blur interval & decorative pause (CG61).
+    #    Cool (<35C, ECO_SMART): 16ms (identical 60Hz). Warm/Cool-Lock: 33ms. Hot/ULTRA/PowerSave/Doze: skip scroll blur.
+    chat_activity = os.path.join(
+        repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "ChatActivity.java"
+    )
+    if os.path.isfile(chat_activity):
+        with open(chat_activity, "r", encoding="utf-8", errors="ignore") as _f:
+            _chat_norm = _f.read().replace("\r\n", "\n")
+        if "invalidateMergedVisibleBlurredPositionsAndSourcesImpl(int flags)" in _chat_norm:
+            _safe_patch_eol_variants(
+                eol_patch_fn,
+                chat_activity,
+                [
+                    """    private long colgramLastChatBlurMs;
+
+    private void invalidateMergedVisibleBlurredPositionsAndSourcesImpl(int flags) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || scrollableViewNoiseSuppressor == null) {
+            return;
+        }
+        final boolean immediate = BitwiseUtils.hasFlag(flags, BLUR_INVALIDATE_FLAG_CLIP)
+                || BitwiseUtils.hasFlag(flags, BLUR_INVALIDATE_FLAG_POSITIONS);
+        final long nowMs = android.os.SystemClock.uptimeMillis();
+        if (!immediate && nowMs - colgramLastChatBlurMs < 16L) {
+            return;
+        }
+        colgramLastChatBlurMs = nowMs;
+
+        if (BitwiseUtils.hasFlag(flags, BLUR_INVALIDATE_FLAG_CLIP)) {""",
+                    """    private void invalidateMergedVisibleBlurredPositionsAndSourcesImpl(int flags) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || scrollableViewNoiseSuppressor == null) {
+            return;
+        }
+
+        if (BitwiseUtils.hasFlag(flags, BLUR_INVALIDATE_FLAG_CLIP)) {""",
+                ],
+                """    private long colgramLastChatBlurMs;
+
+    private void invalidateMergedVisibleBlurredPositionsAndSourcesImpl(int flags) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || scrollableViewNoiseSuppressor == null) {
+            return;
+        }
+        final boolean immediate = BitwiseUtils.hasFlag(flags, BLUR_INVALIDATE_FLAG_CLIP)
+                || BitwiseUtils.hasFlag(flags, BLUR_INVALIDATE_FLAG_POSITIONS);
+        // colgram-cg61-chat-blur-cool-lock
+        final android.content.Context colgramBlurCtx = getParentActivity();
+        if (!immediate && colgramBlurCtx != null
+                && org.colgram.core.ColgramOptimizer.shouldPauseDecorativeAnimations(colgramBlurCtx)) {
+            return;
+        }
+        final long nowMs = android.os.SystemClock.uptimeMillis();
+        if (!immediate && nowMs - colgramLastChatBlurMs < 16L) {
+            return;
+        }
+        final long colgramBlurIntervalMs = org.colgram.core.ColgramOptimizer.getRecommendedDecorativeFpsIntervalMs(colgramBlurCtx);
+        if (!immediate && colgramBlurIntervalMs > 16L && nowMs - colgramLastChatBlurMs < colgramBlurIntervalMs) {
+            return;
+        }
+        colgramLastChatBlurMs = nowMs;
+
+        if (BitwiseUtils.hasFlag(flags, BLUR_INVALIDATE_FLAG_CLIP)) {""",
+                "ChatActivity.java Cool-Lock adaptive scroll-blur interval and decorative pause (CG61)",
+                superseded_marker="// colgram-cg61-chat-blur-cool-lock",
+            )
+
+    # 10. DialogsActivity.java: Cool-Lock adaptive blur3_InvalidateBlur gate + edge-effect postOnAnimation skip (CG61).
+    dialogs_activity = os.path.join(
+        repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "DialogsActivity.java"
+    )
+    if os.path.isfile(dialogs_activity):
+        with open(dialogs_activity, "r", encoding="utf-8", errors="ignore") as _f:
+            _dlg_norm = _f.read().replace("\r\n", "\n")
+        if "private void blur3_InvalidateBlur() {" in _dlg_norm:
+            _safe_patch_eol_variants(
+                eol_patch_fn,
+                dialogs_activity,
+                [
+                    """    private void blur3_InvalidateBlur() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || scrollableViewNoiseSuppressor == null || fragmentView == null || actionBar == null) {
+            return;
+        }""",
+                ],
+                """    private long colgramLastBlur3InvalidateMs;
+
+    private void blur3_InvalidateBlur() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || scrollableViewNoiseSuppressor == null || fragmentView == null || actionBar == null) {
+            return;
+        }
+        // colgram-cg61-dialogs-blur-cool-lock
+        final android.content.Context colgramBlurCtx = getParentActivity();
+        final boolean colgramBlurActive = SharedConfig.chatBlurEnabled()
+                && BlurredBackgroundProviderImpl.checkBlurEnabled(currentAccount, resourceProvider);
+        if (colgramBlurActive) {
+            if (colgramBlurCtx != null
+                    && org.colgram.core.ColgramOptimizer.shouldPauseDecorativeAnimations(colgramBlurCtx)) {
+                return;
+            }
+            final long colgramNowMs = android.os.SystemClock.uptimeMillis();
+            final long colgramMinIntervalMs = org.colgram.core.ColgramOptimizer.getRecommendedDecorativeFpsIntervalMs(colgramBlurCtx);
+            if (colgramLastBlur3InvalidateMs > 0L
+                    && colgramNowMs >= colgramLastBlur3InvalidateMs
+                    && (colgramNowMs - colgramLastBlur3InvalidateMs) < colgramMinIntervalMs) {
+                return;
+            }
+            colgramLastBlur3InvalidateMs = colgramNowMs;
+        } else {
+            colgramLastBlur3InvalidateMs = 0L;
+        }""",
+                "DialogsActivity.java Cool-Lock adaptive gate inside blur3_InvalidateBlur across all scroll/animation call sites (CG61)",
+                superseded_marker="// colgram-cg61-dialogs-blur-cool-lock",
+            )
+        if "addEdgeEffectListener(() -> viewPage.listView.postOnAnimation(this::blur3_InvalidateBlur))" in _dlg_norm:
+            _safe_patch_eol_variants(
+                eol_patch_fn,
+                dialogs_activity,
+                [
+                    """            viewPage.listView.addEdgeEffectListener(() -> viewPage.listView.postOnAnimation(this::blur3_InvalidateBlur));""",
+                ],
+                """            viewPage.listView.addEdgeEffectListener(() -> {
+                // colgram-cg61-dialogs-edge-blur-gate
+                if (org.colgram.core.ColgramOptimizer.shouldPauseDecorativeAnimations(getParentActivity())) {
+                    return;
+                }
+                viewPage.listView.postOnAnimation(this::blur3_InvalidateBlur);
+            });""",
+                "DialogsActivity.java skip edge-effect postOnAnimation blur wakeup when decorative animations paused (CG61)",
+                superseded_marker="// colgram-cg61-dialogs-edge-blur-gate",
+            )
