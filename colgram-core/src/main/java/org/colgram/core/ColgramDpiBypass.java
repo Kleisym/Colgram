@@ -2466,8 +2466,8 @@ public class ColgramDpiBypass {
             android.content.SharedPreferences prefs = ctx.getSharedPreferences(
                     HINT_PREFS_NAME, android.content.Context.MODE_PRIVATE);
             if (prefs == null) return;
-            int cellStrat = prefs.getInt("cell_strat", -1);
-            int wifiStrat = prefs.getInt("wifi_strat", -1);
+            int cellStrat = ColgramConfig.safeGetInt(prefs, "cell_strat", -1);
+            int wifiStrat = ColgramConfig.safeGetInt(prefs, "wifi_strat", -1);
             if (cellStrat >= 0 && cellStrat < STRATEGY_COUNT) {
                 cellularPreferredStrategy = cellStrat;
                 if (cellularNetwork) currentStrategy = cellStrat;
@@ -2476,13 +2476,13 @@ public class ColgramDpiBypass {
                 wifiPreferredStrategy = wifiStrat;
                 if (!cellularNetwork) currentStrategy = wifiStrat;
             }
-            int cFrag = prefs.getInt("cell_ws_frag", -1);
-            int cSni = prefs.getInt("cell_ws_sni", 0);
-            int wFrag = prefs.getInt("wifi_ws_frag", -1);
-            int wSni = prefs.getInt("wifi_ws_sni", 0);
-            cellularWssPreferredHint = prefs.getBoolean("cell_ws_pref", false);
-            wifiWssPreferredHint = prefs.getBoolean("wifi_ws_pref", false);
-            cellularStrictL3HintAtWallMs = Math.max(0L, prefs.getLong("cell_l3_hint_at", 0L));
+            int cFrag = ColgramConfig.safeGetInt(prefs, "cell_ws_frag", -1);
+            int cSni = ColgramConfig.safeGetInt(prefs, "cell_ws_sni", 0);
+            int wFrag = ColgramConfig.safeGetInt(prefs, "wifi_ws_frag", -1);
+            int wSni = ColgramConfig.safeGetInt(prefs, "wifi_ws_sni", 0);
+            cellularWssPreferredHint = ColgramConfig.safeGetBoolean(prefs, "cell_ws_pref", false);
+            wifiWssPreferredHint = ColgramConfig.safeGetBoolean(prefs, "wifi_ws_pref", false);
+            cellularStrictL3HintAtWallMs = Math.max(0L, ColgramConfig.safeGetLong(prefs, "cell_l3_hint_at", 0L));
             if (cFrag >= 0) {
                 cellularWssFragHint = cFrag;
                 cellularWssSniHint = cSni;

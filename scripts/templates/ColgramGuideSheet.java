@@ -866,7 +866,7 @@ public final class ColgramGuideSheet {
         if (context == null || TextUtils.isEmpty(guideId)) return false;
         try {
             SharedPreferences sp = context.getApplicationContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
-            return sp.getBoolean("seen_" + guideId.trim(), false);
+            return org.colgram.core.ColgramConfig.safeGetBoolean(sp, "seen_" + guideId.trim(), false);
         } catch (Throwable ignored) {
             return false;
         }

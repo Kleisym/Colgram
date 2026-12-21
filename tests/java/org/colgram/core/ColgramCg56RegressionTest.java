@@ -351,9 +351,9 @@ public final class ColgramCg56RegressionTest {
         p1BudgetF.setAccessible(true);
         p2BudgetF.setAccessible(true);
 
-        check(dialTimeoutF.getInt(null) == 2_000, "V2_EDGE_DIAL_TIMEOUT_MS must be 2000");
-        check(pingTimeoutF.getLong(null) == 1_000L, "V2_POST_OPEN_PING_TIMEOUT_MS must be 1000L");
-        check(p1BudgetF.getLong(null) == 3_600L, "V2_PHASE1_RACE_BUDGET_MS must be 3600L");
+        check(dialTimeoutF.getInt(null) == 2_500, "V2_EDGE_DIAL_TIMEOUT_MS must be 2500");
+        check(pingTimeoutF.getLong(null) == 1_800L, "V2_POST_OPEN_PING_TIMEOUT_MS must be 1800L");
+        check(p1BudgetF.getLong(null) == 4_500L, "V2_PHASE1_RACE_BUDGET_MS must be 4500L");
         check(p2BudgetF.getLong(null) == 3_600L, "V2_PHASE2_RACE_BUDGET_MS must be 3600L");
 
         Method isSniReq = ColgramMasqueVpnService.class.getDeclaredMethod("isSniRequiredV2Edge", String.class);
@@ -372,7 +372,8 @@ public final class ColgramCg56RegressionTest {
         check(vpnSrc.contains("raceV2FallbackLegs("), "ColgramMasqueVpnService must parallelize Phase 2 fallback");
         check(vpnSrc.contains("MasqueTlsDialer.setActivePhysicalNetwork("),
                 "bootstrapV2 must bind active physical network");
-        check(vpnSrc.contains("scheduleReconnect(\"network-changed\", 0L);"),
+        check(vpnSrc.contains("scheduleReconnect(\"bootstrap-network-changed\", 0L);")
+                        || vpnSrc.contains("scheduleReconnect(\"network-changed\", 0L);"),
                 "onPhysicalTopologyEvent must trigger 0ms reconnect on mid-bootstrap handover");
     }
 

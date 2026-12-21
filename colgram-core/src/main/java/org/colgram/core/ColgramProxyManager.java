@@ -898,6 +898,46 @@ public class ColgramProxyManager {
         // or tears down sessions twice on cold start.
         if (isNetPulseV2()) {
             try { ColgramDpiBypass.setAppContext(appContext); } catch (Throwable t) { Log.e(TAG, "DPI setAppContext failed", t); }
+            boolean coldThirdPartyVpn = false;
+            Network coldPhysNet = null;
+            long coldPhysHandle = 0L;
+            try {
+                if (android.os.Build.VERSION.SDK_INT >= 23 && appContext != null) {
+                    Object svc = appContext.getSystemService(Context.CONNECTIVITY_SERVICE);
+                    if (svc instanceof ConnectivityManager) {
+                        ConnectivityManager cm = (ConnectivityManager) svc;
+                        Network activeNet = cm.getActiveNetwork();
+                        android.net.NetworkCapabilities ac = activeNet != null ? cm.getNetworkCapabilities(activeNet) : null;
+                        if (NetworkCallbackBridge.isThirdPartyVpnCaps(ac)) {
+                            coldThirdPartyVpn = true;
+                        } else if (activeNet != null && ac != null
+                                && !ac.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)
+                                && ac.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                            coldPhysNet = activeNet;
+                            coldPhysHandle = networkHandleOf(activeNet);
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+            if (!coldThirdPartyVpn && shouldDetachLocalBaseForOverlay(appContext) && hasThirdPartyVpn(appContext)) {
+                coldThirdPartyVpn = true;
+            }
+            if (coldThirdPartyVpn) {
+                NetworkCallbackBridge.seedThirdPartyVpnState(true);
+                lastSystemVpnResult = true;
+                lastSystemVpnCheckedAtMs = safeClockMs();
+                lastActiveNetworkHandle = -1L;
+                try { ColgramDpiBypass.primeOverlayVpnHint(true); } catch (Throwable ignored) {}
+                try { org.colgram.core.net.MasqueH2Engine.setSuspendedForExternalVpn(true); } catch (Throwable ignored) {}
+                try { org.colgram.core.net.MasqueTlsDialer.setActivePhysicalNetwork(null, 0L); } catch (Throwable ignored) {}
+            } else {
+                try { org.colgram.core.net.MasqueH2Engine.setSuspendedForExternalVpn(false); } catch (Throwable ignored) {}
+                if (coldPhysNet != null) {
+                    try {
+                        org.colgram.core.net.MasqueTlsDialer.setActivePhysicalNetwork(coldPhysNet, coldPhysHandle);
+                    } catch (Throwable ignored) {}
+                }
+            }
             try { ColgramDpiBypass.startImmediately(); } catch (Throwable t) { Log.e(TAG, "V2 startImmediately failed", t); }
             try {
                 ProxyItem savedAtBoot = loadStartupSavedProxy(appContext);
@@ -911,41 +951,25 @@ public class ColgramProxyManager {
                     } else {
                         selectUserProxyForEpoch(appContext, savedExt, startupEpoch, false);
                     }
-                } else if (ColgramDpiBypass.isBound()) {
-                    if (shouldDetachLocalBaseForOverlay(appContext)) {
-                        try { detachLocalBaseRouteForOverlay(appContext, "cold-start-overlay"); } catch (Throwable t) { Log.e(TAG, "V2 detachLocalBaseRouteForOverlay failed", t); }
-                    } else if (!ColgramConfig.isWarpEnabled()) {
-                        try {
-                            ensureLocalBaseRoute(appContext);
-                            syncLocalBaseEnsured = true;
-                        } catch (Throwable t) { Log.e(TAG, "V2 ensureLocalBaseRoute failed", t); }
-                    }
+                } else if (coldThirdPartyVpn || shouldDetachLocalBaseForOverlay(appContext)) {
+                    try { detachLocalBaseRouteForOverlay(appContext, "cold-start-overlay"); } catch (Throwable t) { Log.e(TAG, "V2 detachLocalBaseRouteForOverlay failed", t); }
+                } else if (ColgramDpiBypass.isBound() && !ColgramConfig.isWarpEnabled()) {
+                    try {
+                        ensureLocalBaseRoute(appContext);
+                        syncLocalBaseEnsured = true;
+                    } catch (Throwable t) { Log.e(TAG, "V2 ensureLocalBaseRoute failed", t); }
                 }
                 coldStartLocalBaseRouteEnsured.set(syncLocalBaseEnsured);
             } catch (Throwable t) {
                 Log.e(TAG, "V2 cold-start proxy route setup failed", t);
             }
             ensureMasqueConnectedListenerRegistered();
-            try {
-                if (android.os.Build.VERSION.SDK_INT >= 23 && appContext != null) {
-                    Object svc = appContext.getSystemService(Context.CONNECTIVITY_SERVICE);
-                    if (svc instanceof ConnectivityManager) {
-                        ConnectivityManager cm = (ConnectivityManager) svc;
-                        Network activePhys = cm.getActiveNetwork();
-                        android.net.NetworkCapabilities ac = activePhys != null ? cm.getNetworkCapabilities(activePhys) : null;
-                        if (activePhys != null && ac != null
-                                && !ac.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)
-                                && ac.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
-                            org.colgram.core.net.MasqueTlsDialer.setActivePhysicalNetwork(
-                                    activePhys, networkHandleOf(activePhys));
-                        }
-                    }
-                }
-            } catch (Throwable ignored) {}
-            try {
-                org.colgram.core.net.MasqueH2Engine.onNetworkChanged(
-                        !defaultNetworkLost, ColgramDpiBypass.isCellularNetwork(), false);
-            } catch (Throwable ignored) {}
+            if (!coldThirdPartyVpn) {
+                try {
+                    org.colgram.core.net.MasqueH2Engine.onNetworkChanged(
+                            !defaultNetworkLost, ColgramDpiBypass.isCellularNetwork(), false);
+                } catch (Throwable ignored) {}
+            }
             startupBootstrapExecutor.execute(() -> {
                 try { registerNetworkCallback(appContext); } catch (Throwable t) { Log.e(TAG, "registerNetworkCallback failed", t); }
             });
@@ -1063,14 +1087,17 @@ public class ColgramProxyManager {
                 Network activeNet = manager.getActiveNetwork();
                 if (activeNet != null) {
                     android.net.NetworkCapabilities activeCaps = manager.getNetworkCapabilities(activeNet);
+                    boolean isVpnNet = activeCaps != null
+                            && activeCaps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN);
+                    boolean thirdPartyVpn = NetworkCallbackBridge.isThirdPartyVpnCaps(activeCaps);
+                    NetworkCallbackBridge.seedThirdPartyVpnState(thirdPartyVpn);
                     android.net.NetworkCapabilities physicalCaps =
-                            (activeCaps != null && activeCaps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN))
-                                    ? findPhysicalNetworkCapabilities(manager) : activeCaps;
+                            isVpnNet ? findPhysicalNetworkCapabilities(manager) : activeCaps;
                     int initialTransport = classifyTransport(physicalCaps);
                     if (initialTransport != TRANSPORT_NONE) {
                         lastConfirmedTransport = initialTransport;
                     }
-                    if (!isOwnSystemDpiVpn(activeCaps)) {
+                    if (!isVpnNet && !isOwnSystemDpiVpn(activeCaps)) {
                         lastActiveNetworkHandle = networkHandleOf(activeNet);
                         lastNetworkValidated = activeCaps != null
                                 && activeCaps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED);
@@ -1080,10 +1107,17 @@ public class ColgramProxyManager {
                             lastConfirmedIface = iface;
                         }
                         if (isNetPulseV2() && activeCaps != null
-                                && !activeCaps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)
                                 && activeCaps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
                             org.colgram.core.net.MasqueTlsDialer.setActivePhysicalNetwork(
                                     activeNet, lastActiveNetworkHandle);
+                        }
+                    } else if (isNetPulseV2() && thirdPartyVpn) {
+                        lastActiveNetworkHandle = -1L;
+                        org.colgram.core.net.MasqueH2Engine.setSuspendedForExternalVpn(true);
+                        org.colgram.core.net.MasqueTlsDialer.setActivePhysicalNetwork(null, 0L);
+                        if (appContext != null && shouldDetachLocalBaseForOverlay(appContext)
+                                && (!localBaseDetachedForOverlay || !isTgnetProxyDetached())) {
+                            detachLocalBaseRouteForOverlay(appContext, "register-callback-third-party-vpn");
                         }
                     }
                 }
@@ -1097,18 +1131,125 @@ public class ColgramProxyManager {
         }
     }
 
+    private static boolean isOwnVpnPermissionHeld(Context ctx) {
+        if (ctx == null) return true;
+        try {
+            return android.net.VpnService.prepare(ctx) == null;
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
+
+    private static boolean isOwnWarpVpnActuallyOwned(Context ctx) {
+        if (ColgramWarpTunnel.isUp()) {
+            return true;
+        }
+        boolean stopping = isOwnWarpVpnStopping();
+        boolean reconnecting = ColgramWarpTunnel.isReconnecting();
+        if (!stopping && !reconnecting) {
+            return false;
+        }
+        if (!isOwnVpnPermissionHeld(ctx)) {
+            if (stopping) {
+                clearOwnWarpVpnStopping();
+            }
+            return false;
+        }
+        return ctx == null || ColgramWarpMasqueTunnel.isMasqueProcessAlive(ctx, 0);
+    }
+
     private static boolean isOwnSystemDpiVpn(android.net.NetworkCapabilities caps) {
         if (caps == null || !caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) {
             return false;
         }
-        if (isOwnWarpVpnStopping() || ColgramWarpMasqueTunnel.isStartingOrReconnecting()) {
-            return true;
-        }
         if (ColgramDpiBypass.activeSystemDpiVpn() != null) {
             return true;
         }
+        if (isOwnWarpVpnActuallyOwned(appContext)) {
+            return true;
+        }
+        if (!isOwnVpnPermissionHeld(appContext)) {
+            return false;
+        }
         String st = ColgramCallSocksTunnel.systemDpiStatus(appContext);
         return "starting".equals(st) || "running".equals(st) || "stopping".equals(st);
+    }
+
+    @SuppressWarnings("deprecation")
+    private static Network findPhysicalNetworkForV2(ConnectivityManager manager) {
+        if (manager == null || android.os.Build.VERSION.SDK_INT < 23) return null;
+        try {
+            Network active = manager.getActiveNetwork();
+            if (active != null) {
+                android.net.NetworkCapabilities ac = manager.getNetworkCapabilities(active);
+                if (ac != null && !ac.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)
+                        && ac.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                    return active;
+                }
+            }
+            Network[] all = manager.getAllNetworks();
+            if (all == null) return null;
+            Network bestValidated = null;
+            Network fallbackWifi = null;
+            Network fallbackAny = null;
+            for (Network n : all) {
+                if (n == null) continue;
+                android.net.NetworkCapabilities c = manager.getNetworkCapabilities(n);
+                if (c == null || c.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)
+                        || !c.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                    continue;
+                }
+                boolean wifi = c.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI);
+                boolean validated = c.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+                if (validated) {
+                    if (wifi) return n;
+                    if (bestValidated == null) bestValidated = n;
+                } else if (wifi) {
+                    if (fallbackWifi == null) fallbackWifi = n;
+                } else if (fallbackAny == null) {
+                    fallbackAny = n;
+                }
+            }
+            if (bestValidated != null) return bestValidated;
+            return fallbackWifi != null ? fallbackWifi : fallbackAny;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static boolean refreshActivePhysicalNetworkForV2(ConnectivityManager manager) {
+        if (manager == null || android.os.Build.VERSION.SDK_INT < 23) return false;
+        try {
+            Network target = findPhysicalNetworkForV2(manager);
+            if (target == null) return false;
+            android.net.NetworkCapabilities ac = manager.getNetworkCapabilities(target);
+            if (ac == null || ac.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)
+                    || !ac.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                return false;
+            }
+            long handle = networkHandleOf(target);
+            lastActiveNetworkHandle = handle;
+            defaultNetworkLost = false;
+            lastNetworkValidated = ac.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+            boolean cellular = (ac.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR)
+                    && !ac.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI))
+                    || isMeteredWifiHotspot(ac);
+            ColgramDpiBypass.setCellularNetwork(cellular);
+            int tr = classifyTransport(ac);
+            if (tr != TRANSPORT_NONE) {
+                lastConfirmedTransport = tr;
+            }
+            String sig = linkSignatureOf(manager, target);
+            if (!sig.isEmpty()) {
+                lastLinkSignature = sig;
+                String iface = interfaceNameOf(sig);
+                if (!iface.isEmpty()) lastConfirmedIface = iface;
+            }
+            org.colgram.core.net.MasqueTlsDialer.setActivePhysicalNetwork(target, handle);
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     private static boolean isMeteredWifiHotspot(android.net.NetworkCapabilities caps) {
@@ -1192,22 +1333,118 @@ public class ColgramProxyManager {
 
     /** Isolated holder so host JVM verification of ColgramProxyManager never loads Android NetworkCallback. */
     private static final class NetworkCallbackBridge {
+        private static final int MAX_VPN_OFF_CONFIRM_RETRIES = 6;
+        private static final long VPN_OFF_CONFIRM_RETRY_MS = 350L;
         private static volatile boolean lastThirdPartyVpnActive = false;
         private static final Object vpnTransitionLock = new Object();
         private static boolean pendingThirdPartyVpnState = false;
         private static java.util.concurrent.ScheduledFuture<?> pendingThirdPartyVpnTask = null;
 
+        private static void seedThirdPartyVpnState(boolean active) {
+            synchronized (vpnTransitionLock) {
+                if (pendingThirdPartyVpnTask != null) {
+                    pendingThirdPartyVpnTask.cancel(false);
+                    pendingThirdPartyVpnTask = null;
+                }
+                lastThirdPartyVpnActive = active;
+                pendingThirdPartyVpnState = active;
+            }
+        }
+
+        private static boolean clearStaleThirdPartyVpnIfConfirmedOff() {
+            synchronized (vpnTransitionLock) {
+                if (pendingThirdPartyVpnTask != null) {
+                    pendingThirdPartyVpnTask.cancel(false);
+                    pendingThirdPartyVpnTask = null;
+                }
+                boolean wasActive = lastThirdPartyVpnActive;
+                lastThirdPartyVpnActive = false;
+                pendingThirdPartyVpnState = false;
+                return wasActive;
+            }
+        }
+
         private static boolean isThirdPartyVpnCaps(android.net.NetworkCapabilities caps) {
             return caps != null
                     && caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)
                     && !isOwnSystemDpiVpn(caps)
-                    && !ColgramWarpTunnel.isUp()
-                    && !isOwnWarpVpnStopping()
-                    && !ColgramWarpMasqueTunnel.isStartingOrReconnecting();
+                    && !ColgramWarpTunnel.isUp();
+        }
+
+        private static boolean queryLiveThirdPartyVpn(ConnectivityManager manager) {
+            if (manager == null) return false;
+            try {
+                Network liveActive = manager.getActiveNetwork();
+                android.net.NetworkCapabilities liveCaps = liveActive != null
+                        ? manager.getNetworkCapabilities(liveActive) : null;
+                return isThirdPartyVpnCaps(liveCaps);
+            } catch (Throwable ignored) {
+                return false;
+            }
+        }
+
+        private static void completeV2ThirdPartyVpnOffRecovery(ConnectivityManager manager, String trigger) {
+            lastSystemVpnCheckedAtMs = 0L;
+            lastSystemVpnResult = false;
+            lastCapNetworkHandle = -1L;
+            lastCapTransportMask = -1;
+            ColgramDpiBypass.invalidateOverlayVpnCache();
+            ColgramDpiBypass.primeOverlayVpnHint(false);
+            boolean physReady = refreshActivePhysicalNetworkForV2(manager);
+            if (!physReady) {
+                updateTransportCapabilities(manager, null);
+                lastActiveNetworkHandle = -1L;
+            }
+            org.colgram.core.net.MasqueH2Engine.setSuspendedForExternalVpn(false);
+            if (appContext != null && !shouldDetachLocalBaseForOverlay(appContext)) {
+                if (mainHandler != null && Looper.myLooper() != Looper.getMainLooper()) {
+                    mainHandler.post(() -> {
+                        ensureLocalBaseRoute(appContext);
+                        executor.execute(() -> tgnetSoftResume("third-party-vpn-off"));
+                    });
+                } else {
+                    ensureLocalBaseRoute(appContext);
+                    tgnetSoftResume("third-party-vpn-off");
+                }
+            }
+            if (physReady || !defaultNetworkLost) {
+                org.colgram.core.net.MasqueH2Engine.onNetworkChanged(
+                        true, ColgramDpiBypass.isCellularNetwork(), true);
+            }
+        }
+
+        private static void scheduleThirdPartyVpnTransitionRetry(
+                final ConnectivityManager manager, final boolean thirdPartyVpnNow,
+                final String trigger, final int nextAttempt, final long delayMs) {
+            synchronized (vpnTransitionLock) {
+                if (pendingThirdPartyVpnState != thirdPartyVpnNow) {
+                    return;
+                }
+                if (pendingThirdPartyVpnTask != null) {
+                    pendingThirdPartyVpnTask.cancel(false);
+                    pendingThirdPartyVpnTask = null;
+                }
+                pendingThirdPartyVpnTask = scheduler.schedule(() -> {
+                    synchronized (vpnTransitionLock) {
+                        pendingThirdPartyVpnTask = null;
+                        if (pendingThirdPartyVpnState != thirdPartyVpnNow) {
+                            return;
+                        }
+                    }
+                    executor.execute(() -> {
+                        try {
+                            handleThirdPartyVpnTransitionOffCallback(manager, thirdPartyVpnNow, trigger, nextAttempt);
+                        } catch (Throwable t) {
+                            Log.w(TAG, "third-party VPN transition handler failed (" + trigger + ")", t);
+                        }
+                    });
+                }, Math.max(50L, delayMs), TimeUnit.MILLISECONDS);
+            }
         }
 
         private static void dispatchThirdPartyVpnTransitionIfChanged(
                 final ConnectivityManager manager, final boolean thirdPartyVpnNow, final String trigger) {
+            boolean immediateV2 = false;
             synchronized (vpnTransitionLock) {
                 if (thirdPartyVpnNow == lastThirdPartyVpnActive) {
                     if (pendingThirdPartyVpnTask != null) {
@@ -1227,40 +1464,78 @@ public class ColgramProxyManager {
                     pendingThirdPartyVpnTask = null;
                 }
                 pendingThirdPartyVpnState = thirdPartyVpnNow;
-                long debounceMs = isNetPulseV2() ? V2_OVERLAY_STATE_DEBOUNCE_MS : OVERLAY_STATE_DEBOUNCE_MS;
-                isOverlayDesiredStateDebouncedFor(thirdPartyVpnNow, safeClockMs(), debounceMs);
-                pendingThirdPartyVpnTask = scheduler.schedule(() -> {
-                    synchronized (vpnTransitionLock) {
-                        pendingThirdPartyVpnTask = null;
-                        if (pendingThirdPartyVpnState != thirdPartyVpnNow) {
-                            return;
-                        }
+                if (isNetPulseV2()) {
+                    boolean liveMatches = (manager == null) || (queryLiveThirdPartyVpn(manager) == thirdPartyVpnNow);
+                    if (liveMatches) {
+                        immediateV2 = true;
+                    } else {
+                        pendingThirdPartyVpnTask = scheduler.schedule(() -> {
+                            synchronized (vpnTransitionLock) {
+                                pendingThirdPartyVpnTask = null;
+                                if (pendingThirdPartyVpnState != thirdPartyVpnNow) {
+                                    return;
+                                }
+                            }
+                            executor.execute(() -> {
+                                try {
+                                    handleThirdPartyVpnTransitionOffCallback(manager, thirdPartyVpnNow, trigger, 0);
+                                } catch (Throwable t) {
+                                    Log.w(TAG, "third-party VPN transition handler failed (" + trigger + ")", t);
+                                }
+                            });
+                        }, VPN_OFF_CONFIRM_RETRY_MS, TimeUnit.MILLISECONDS);
                     }
-                    executor.execute(() -> {
-                        try {
-                            handleThirdPartyVpnTransitionOffCallback(manager, thirdPartyVpnNow, trigger);
-                        } catch (Throwable t) {
-                            Log.w(TAG, "third-party VPN transition handler failed (" + trigger + ")", t);
+                } else {
+                    long debounceMs = OVERLAY_STATE_DEBOUNCE_MS;
+                    isOverlayDesiredStateDebouncedFor(thirdPartyVpnNow, safeClockMs(), debounceMs);
+                    pendingThirdPartyVpnTask = scheduler.schedule(() -> {
+                        synchronized (vpnTransitionLock) {
+                            pendingThirdPartyVpnTask = null;
+                            if (pendingThirdPartyVpnState != thirdPartyVpnNow) {
+                                return;
+                            }
                         }
-                    });
-                }, debounceMs + 50L, TimeUnit.MILLISECONDS);
+                        executor.execute(() -> {
+                            try {
+                                handleThirdPartyVpnTransitionOffCallback(manager, thirdPartyVpnNow, trigger, 0);
+                            } catch (Throwable t) {
+                                Log.w(TAG, "third-party VPN transition handler failed (" + trigger + ")", t);
+                            }
+                        });
+                    }, debounceMs + 50L, TimeUnit.MILLISECONDS);
+                }
+            }
+            if (immediateV2) {
+                executor.execute(() -> {
+                    try {
+                        handleThirdPartyVpnTransitionOffCallback(manager, thirdPartyVpnNow, trigger, 0);
+                    } catch (Throwable t) {
+                        Log.w(TAG, "third-party VPN transition handler failed (" + trigger + ")", t);
+                    }
+                });
             }
         }
 
         private static void handleThirdPartyVpnTransitionOffCallback(
-                ConnectivityManager manager, boolean thirdPartyVpnNow, String trigger) {
-            long nowMs = safeClockMs();
-            long debounceMs = isNetPulseV2() ? V2_OVERLAY_STATE_DEBOUNCE_MS : OVERLAY_STATE_DEBOUNCE_MS;
-            if (!isOverlayDesiredStateDebouncedFor(thirdPartyVpnNow, nowMs, debounceMs)) {
-                return;
+                ConnectivityManager manager, boolean thirdPartyVpnNow, String trigger, int retryAttempt) {
+            if (!isNetPulseV2()) {
+                long nowMs = safeClockMs();
+                if (!isOverlayDesiredStateDebouncedFor(thirdPartyVpnNow, nowMs, OVERLAY_STATE_DEBOUNCE_MS)) {
+                    if (!thirdPartyVpnNow && retryAttempt < MAX_VPN_OFF_CONFIRM_RETRIES) {
+                        scheduleThirdPartyVpnTransitionRetry(manager, false, trigger, retryAttempt + 1, 1_000L);
+                    }
+                    return;
+                }
             }
             if (manager != null) {
                 try {
-                    Network liveActive = manager.getActiveNetwork();
-                    android.net.NetworkCapabilities liveCaps = liveActive != null
-                            ? manager.getNetworkCapabilities(liveActive) : null;
-                    boolean liveThirdPartyVpn = isThirdPartyVpnCaps(liveCaps);
+                    boolean liveThirdPartyVpn = queryLiveThirdPartyVpn(manager);
                     if (liveThirdPartyVpn != thirdPartyVpnNow) {
+                        if (!thirdPartyVpnNow && retryAttempt < MAX_VPN_OFF_CONFIRM_RETRIES) {
+                            scheduleThirdPartyVpnTransitionRetry(
+                                    manager, false, trigger, retryAttempt + 1, VPN_OFF_CONFIRM_RETRY_MS);
+                            return;
+                        }
                         synchronized (vpnTransitionLock) {
                             pendingThirdPartyVpnState = lastThirdPartyVpnActive;
                         }
@@ -1279,6 +1554,24 @@ public class ColgramProxyManager {
                 lastSystemVpnCheckedAtMs = 0L;
                 lastSystemVpnResult = thirdPartyVpnNow;
             }
+            if (isNetPulseV2()) {
+                if (thirdPartyVpnNow) {
+                    lastActiveNetworkHandle = -1L;
+                    lastCapNetworkHandle = -1L;
+                    lastCapTransportMask = -1;
+                    ColgramDpiBypass.primeOverlayVpnHint(true);
+                    org.colgram.core.net.MasqueH2Engine.setSuspendedForExternalVpn(true);
+                    org.colgram.core.net.MasqueTlsDialer.setActivePhysicalNetwork(null, 0L);
+                    updateTransportCapabilities(manager, null);
+                    if (appContext != null && shouldDetachLocalBaseForOverlay(appContext)) {
+                        detachLocalBaseRouteForOverlay(appContext, "third-party-vpn-on:" + trigger);
+                    }
+                    tgnetSoftResume("third-party-vpn-direct");
+                } else {
+                    completeV2ThirdPartyVpnOffRecovery(manager, trigger);
+                }
+                return;
+            }
             long physHandle = -1L;
             if (!thirdPartyVpnNow && manager != null) {
                 try {
@@ -1296,24 +1589,6 @@ public class ColgramProxyManager {
             lastActiveNetworkHandle = physHandle;
             lastCapNetworkHandle = -1L;
             lastCapTransportMask = -1;
-            if (isNetPulseV2()) {
-                ColgramDpiBypass.primeOverlayVpnHint(thirdPartyVpnNow);
-                updateTransportCapabilities(manager, null);
-                if (thirdPartyVpnNow && appContext != null && shouldDetachLocalBaseForOverlay(appContext)) {
-                    detachLocalBaseRouteForOverlay(appContext, "third-party-vpn-on:" + trigger);
-                } else if (!thirdPartyVpnNow && appContext != null && !shouldDetachLocalBaseForOverlay(appContext)) {
-                    if (localBaseDetachedForOverlay) {
-                        reconcileLocalBaseRouteAfterOverlayChange(appContext);
-                    } else if (mainHandler != null) {
-                        mainHandler.post(() -> ensureLocalBaseRoute(appContext));
-                    } else {
-                        ensureLocalBaseRoute(appContext);
-                    }
-                }
-                org.colgram.core.net.MasqueH2Engine.onNetworkChanged(
-                        !defaultNetworkLost, ColgramDpiBypass.isCellularNetwork(), true);
-                return;
-            }
             ColgramDpiBypass.primeOverlayVpnHint(thirdPartyVpnNow);
             ColgramDpiBypass.resetL3WhitelistCache();
             ColgramSessionHygiene.resetEgressForNetworkChange();
@@ -1377,7 +1652,36 @@ public class ColgramProxyManager {
                         if (thirdPartyVpnNow != lastThirdPartyVpnActive) {
                             initialNetworkSeen = true;
                             defaultNetworkLost = false;
-                            dispatchThirdPartyVpnTransitionIfChanged(manager, thirdPartyVpnNow, "available");
+                            if (!thirdPartyVpnNow && !queryLiveThirdPartyVpn(manager)) {
+                                // Live ConnectivityManager already confirms non-VPN: self-heal stale
+                                // lastThirdPartyVpnActive = true immediately and do NOT swallow this
+                                // physical recovery callback.
+                                clearStaleThirdPartyVpnIfConfirmedOff();
+                                lastSystemVpnCheckedAtMs = 0L;
+                                lastSystemVpnResult = false;
+                                ColgramDpiBypass.primeOverlayVpnHint(false);
+                                if (isNetPulseV2()) {
+                                    org.colgram.core.net.MasqueH2Engine.setSuspendedForExternalVpn(false);
+                                } else if (appContext != null) {
+                                    reconcileLocalBaseRouteAfterOverlayChange(appContext);
+                                }
+                            } else {
+                                dispatchThirdPartyVpnTransitionIfChanged(manager, thirdPartyVpnNow, "available");
+                                return;
+                            }
+                        }
+                        if (thirdPartyVpnNow) {
+                            initialNetworkSeen = true;
+                            defaultNetworkLost = false;
+                            lastActiveNetworkHandle = -1L;
+                            if (isNetPulseV2()) {
+                                org.colgram.core.net.MasqueH2Engine.setSuspendedForExternalVpn(true);
+                                org.colgram.core.net.MasqueTlsDialer.setActivePhysicalNetwork(null, 0L);
+                                if (appContext != null && shouldDetachLocalBaseForOverlay(appContext)
+                                        && (!localBaseDetachedForOverlay || !isTgnetProxyDetached())) {
+                                    detachLocalBaseRouteForOverlay(appContext, "v2-third-party-vpn-available");
+                                }
+                            }
                             return;
                         }
                         long handle = networkHandleOf(network);
@@ -1509,11 +1813,33 @@ public class ColgramProxyManager {
                             boolean thirdPartyVpnNow = isThirdPartyVpnCaps(caps);
                             if (thirdPartyVpnNow != lastThirdPartyVpnActive) {
                                 initialNetworkSeen = true;
-                                dispatchThirdPartyVpnTransitionIfChanged(manager, thirdPartyVpnNow, "capabilities");
-                                return;
+                                if (!thirdPartyVpnNow && !queryLiveThirdPartyVpn(manager)) {
+                                    clearStaleThirdPartyVpnIfConfirmedOff();
+                                    lastSystemVpnCheckedAtMs = 0L;
+                                    lastSystemVpnResult = false;
+                                    ColgramDpiBypass.primeOverlayVpnHint(false);
+                                    if (isNetPulseV2()) {
+                                        org.colgram.core.net.MasqueH2Engine.setSuspendedForExternalVpn(false);
+                                    } else if (appContext != null) {
+                                        reconcileLocalBaseRouteAfterOverlayChange(appContext);
+                                    }
+                                } else {
+                                    dispatchThirdPartyVpnTransitionIfChanged(manager, thirdPartyVpnNow, "capabilities");
+                                    return;
+                                }
                             }
                         }
                         if (caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) {
+                            if (isNetPulseV2() && isThirdPartyVpnCaps(caps)) {
+                                lastActiveNetworkHandle = -1L;
+                                org.colgram.core.net.MasqueH2Engine.setSuspendedForExternalVpn(true);
+                                org.colgram.core.net.MasqueTlsDialer.setActivePhysicalNetwork(null, 0L);
+                                if (appContext != null && shouldDetachLocalBaseForOverlay(appContext)
+                                        && (!localBaseDetachedForOverlay || !isTgnetProxyDetached())) {
+                                    detachLocalBaseRouteForOverlay(appContext, "v2-third-party-vpn-caps");
+                                }
+                                return;
+                            }
                             // Never clear cellularNetwork when our own VPN/local-DPI TUN comes up;
                             // inspect the underlying physical network instead.
                             int prevTransport = lastConfirmedTransport;
@@ -1760,6 +2086,15 @@ public class ColgramProxyManager {
                                 android.net.NetworkCapabilities activeCaps = active != null
                                         ? manager.getNetworkCapabilities(active) : null;
                                 if (!isThirdPartyVpnCaps(activeCaps)) {
+                                    if (isNetPulseV2() && active != null && activeCaps != null
+                                            && !activeCaps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)
+                                            && activeCaps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                                        clearStaleThirdPartyVpnIfConfirmedOff();
+                                        defaultNetworkLost = false;
+                                        refreshActivePhysicalNetworkForV2(manager);
+                                        executor.execute(() -> completeV2ThirdPartyVpnOffRecovery(manager, "lost"));
+                                        return;
+                                    }
                                     dispatchThirdPartyVpnTransitionIfChanged(manager, false, "lost");
                                     if (active != null && activeCaps != null
                                             && activeCaps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
@@ -1888,6 +2223,16 @@ public class ColgramProxyManager {
         } else {
             lastActiveNetworkHandle = -1L;
             org.colgram.core.net.MasqueTlsDialer.clearActivePhysicalNetworkIfHandle(lostHandle);
+            if (NetworkCallbackBridge.isThirdPartyVpnCaps(acV2)) {
+                NetworkCallbackBridge.seedThirdPartyVpnState(true);
+                org.colgram.core.net.MasqueH2Engine.setSuspendedForExternalVpn(true);
+                org.colgram.core.net.MasqueTlsDialer.setActivePhysicalNetwork(null, 0L);
+                if (appContext != null && shouldDetachLocalBaseForOverlay(appContext)) {
+                    detachLocalBaseRouteForOverlay(appContext, "v2-alt-third-party-vpn");
+                }
+                executor.execute(() -> tgnetSoftResume("third-party-vpn-direct"));
+                return;
+            }
             updateTransportCapabilities(manager, null);
             org.colgram.core.net.MasqueH2Engine.onNetworkChanged(
                     true, ColgramDpiBypass.isCellularNetwork(), true);
@@ -3127,12 +3472,68 @@ public class ColgramProxyManager {
         }
     }
 
+    private static boolean reconcileLiveExternalVpnState(Context context, boolean forceCacheReset) {
+        Context ctx = context != null ? context.getApplicationContext() : appContext;
+        Boolean testOvr = testExternalVpnOverride;
+        if (testOvr != null) {
+            return testOvr;
+        }
+        if (ctx == null) {
+            return NetworkCallbackBridge.lastThirdPartyVpnActive;
+        }
+        if (forceCacheReset) {
+            lastSystemVpnCheckedAtMs = 0L;
+            ColgramDpiBypass.invalidateOverlayVpnCache();
+        }
+        boolean ownSystemDpi = isOwnSystemDpiActive(ctx);
+        boolean liveSysVpn = !ownSystemDpi && hasSystemVpn(ctx);
+        if (!liveSysVpn) {
+            boolean wasStaleVpn = NetworkCallbackBridge.clearStaleThirdPartyVpnIfConfirmedOff();
+            ColgramDpiBypass.primeOverlayVpnHint(isWarpActiveOrEnabledForOverlay());
+            if (isNetPulseV2() && (wasStaleVpn
+                    || org.colgram.core.net.MasqueH2Engine.isSuspendedForExternalVpn()
+                    || lastActiveNetworkHandle == -1L
+                    || defaultNetworkLost)) {
+                ConnectivityManager cm = null;
+                try {
+                    Object svc = ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+                    if (svc instanceof ConnectivityManager) cm = (ConnectivityManager) svc;
+                } catch (Throwable ignored) {}
+                boolean physOk = refreshActivePhysicalNetworkForV2(cm);
+                if (wasStaleVpn || org.colgram.core.net.MasqueH2Engine.isSuspendedForExternalVpn()) {
+                    org.colgram.core.net.MasqueH2Engine.setSuspendedForExternalVpn(false);
+                    if (physOk) {
+                        org.colgram.core.net.MasqueH2Engine.onNetworkChanged(
+                                true, ColgramDpiBypass.isCellularNetwork(), true);
+                    }
+                }
+            }
+            return false;
+        }
+        NetworkCallbackBridge.seedThirdPartyVpnState(true);
+        ColgramDpiBypass.primeOverlayVpnHint(true);
+        if (isNetPulseV2()) {
+            org.colgram.core.net.MasqueH2Engine.setSuspendedForExternalVpn(true);
+            org.colgram.core.net.MasqueTlsDialer.setActivePhysicalNetwork(null, 0L);
+        }
+        return true;
+    }
+
     static void reconcileLocalBaseRouteAfterOverlayChange(Context context) {
         final Context ctx = context != null ? context.getApplicationContext() : appContext;
-        if (ctx == null || !localBaseDetachedForOverlay) return;
+        if (ctx == null) return;
+        boolean liveExtVpn = reconcileLiveExternalVpnState(ctx, true);
+        if (liveExtVpn) {
+            if (shouldDetachLocalBaseForOverlay(ctx) && (!localBaseDetachedForOverlay || !isTgnetProxyDetached())) {
+                detachLocalBaseRouteForOverlay(ctx, "reconcile-live-external-vpn");
+            }
+            return;
+        }
+        if (!localBaseDetachedForOverlay && currentActiveProxy != null && !isTgnetProxyDetached()) return;
         if (shouldDetachLocalBaseForOverlay(ctx)) return;
         Runnable attach = () -> {
-            if (!localBaseDetachedForOverlay || shouldDetachLocalBaseForOverlay(ctx)) return;
+            if (shouldDetachLocalBaseForOverlay(ctx)) return;
+            if (!localBaseDetachedForOverlay && currentActiveProxy != null && !isTgnetProxyDetached()) return;
             ensureLocalBaseRoute(ctx);
             if (!localBaseDetachedForOverlay && !isTelegramConnected()) {
                 executor.execute(() -> {
@@ -3211,7 +3612,16 @@ public class ColgramProxyManager {
 
     static boolean shouldDetachLocalBaseForOverlay(Context ctx) {
         boolean ownSystemDpi = isOwnSystemDpiActive(ctx);
-        boolean externalVpn = !ownSystemDpi && hasThirdPartyVpnCached(ownSystemDpi, ctx != null && hasSystemVpn(ctx));
+        boolean sysVpn = ctx != null && hasSystemVpn(ctx);
+        if (!ownSystemDpi && ctx != null && testExternalVpnOverride == null
+                && !sysVpn && NetworkCallbackBridge.lastThirdPartyVpnActive) {
+            lastSystemVpnCheckedAtMs = 0L;
+            sysVpn = hasSystemVpn(ctx);
+            if (!sysVpn) {
+                NetworkCallbackBridge.clearStaleThirdPartyVpnIfConfirmedOff();
+            }
+        }
+        boolean externalVpn = !ownSystemDpi && hasThirdPartyVpnCached(ownSystemDpi, sysVpn);
         return shouldDetachLocalBaseForOverlayCached(ownSystemDpi, externalVpn);
     }
 
@@ -3889,21 +4299,25 @@ public class ColgramProxyManager {
         try {
             // Fast in-memory exclusions first (zero reflection / zero Binder IPC).
             if (ColgramWarpTunnel.isUp()
-                    || isOwnWarpVpnStopping()
-                    || ColgramWarpMasqueTunnel.isStartingOrReconnecting()
                     || ColgramDpiBypass.activeSystemDpiVpn() != null) {
                 lastSystemVpnResult = false;
                 lastSystemVpnCheckedAtMs = 0L;
                 return false;
             }
+            if (isOwnWarpVpnActuallyOwned(context)) {
+                lastSystemVpnResult = false;
+                lastSystemVpnCheckedAtMs = 0L;
+                return false;
+            }
             long nowMs = safeClockMs();
-            if (nowMs > 0L && lastSystemVpnCheckedAtMs > 0L && (nowMs - lastSystemVpnCheckedAtMs) < 20_000L) {
+            if (nowMs > 0L && lastSystemVpnCheckedAtMs > 0L && (nowMs - lastSystemVpnCheckedAtMs) < 2_000L) {
                 return lastSystemVpnResult;
             }
             // Exclude Colgram's own whole-device local DPI TUN (colgram-system-dpi)
-            // only on cache miss so polling never hits reflective ColgramCallSocksTunnel repeatedly.
-            if (ColgramCallSocksTunnel.isSystemDpiStartingOrRunning(context)
-                    || "stopping".equals(ColgramCallSocksTunnel.systemDpiStatus(context))) {
+            // only on cache miss and when our app still holds Android VPN permission.
+            if ((ColgramCallSocksTunnel.isSystemDpiStartingOrRunning(context)
+                    || "stopping".equals(ColgramCallSocksTunnel.systemDpiStatus(context)))
+                    && isOwnVpnPermissionHeld(context)) {
                 lastSystemVpnResult = false;
                 lastSystemVpnCheckedAtMs = nowMs;
                 return false;
@@ -4386,6 +4800,52 @@ public class ColgramProxyManager {
                 }
                 ColgramDpiBypass.primeOverlayVpnHint(hasThirdPartyVpn(context));
                 scheduleOwnWarpStopReconcile(context, routeEpoch);
+                return;
+            }
+            if (isNetPulseV2()) {
+                boolean extVpnActive = hasThirdPartyVpn(context);
+                ColgramDpiBypass.primeOverlayVpnHint(warpActive || extVpnActive);
+                if (!ColgramConfig.isWarpEnabled() && "выключен · активен WARP".equals(proxySelectionStatus)) {
+                    proxySelectionStatus = "";
+                }
+                final boolean detachedForOverlay = shouldDetachLocalBaseForOverlay(context);
+                if (detachedForOverlay) {
+                    if (extVpnActive && !warpActive) {
+                        org.colgram.core.net.MasqueH2Engine.setSuspendedForExternalVpn(true);
+                    }
+                    org.colgram.core.net.MasqueTlsDialer.setActivePhysicalNetwork(null, 0L);
+                    detachLocalBaseRouteForOverlay(context, "overlay-transport-changed");
+                } else {
+                    org.colgram.core.net.MasqueH2Engine.setSuspendedForExternalVpn(false);
+                    ensureLocalBaseRoute(context);
+                }
+                executor.execute(() -> {
+                    if (!ColgramRouteEpoch.isCurrent(routeEpoch)) return;
+                    if (!detachedForOverlay) {
+                        try {
+                            if (context != null && android.os.Build.VERSION.SDK_INT >= 23) {
+                                Object svc = context.getSystemService(Context.CONNECTIVITY_SERVICE);
+                                if (svc instanceof ConnectivityManager) {
+                                    ConnectivityManager cm = (ConnectivityManager) svc;
+                                    if (!refreshActivePhysicalNetworkForV2(cm)) {
+                                        updateTransportCapabilities(cm, null);
+                                        Network phys = findPhysicalNetworkForV2(cm);
+                                        if (phys != null) {
+                                            org.colgram.core.net.MasqueTlsDialer.setActivePhysicalNetwork(
+                                                    phys, networkHandleOf(phys));
+                                        }
+                                    }
+                                }
+                            }
+                        } catch (Throwable ignored) {}
+                        org.colgram.core.net.MasqueH2Engine.onNetworkChanged(
+                                !defaultNetworkLost, ColgramDpiBypass.isCellularNetwork(), true);
+                    }
+                    tgnetSoftResume("v2 overlay transport changed");
+                    if (detachedForOverlay) {
+                        tgnetCheckConnection();
+                    }
+                });
                 return;
             }
             boolean extVpnActive = hasThirdPartyVpn(context);
@@ -4995,29 +5455,73 @@ public class ColgramProxyManager {
     }
 
     private static final long DIRECT_ROUTE_CACHE_MS = 20000L;
+    private static final Object DIRECT_ROUTE_PROBE_LOCK = new Object();
+    private static final AtomicBoolean directRouteRefreshInFlight = new AtomicBoolean(false);
     private static volatile long directRouteCheckedAt;
     private static volatile boolean directRouteReachable;
     private static final long LOCAL_ROUTE_RETRY_MS = 15000L;
     private static volatile long localRouteUnavailableUntil;
 
-    private static synchronized boolean telegramDirectlyReachable() {
-        long now = SystemClock.elapsedRealtime();
-        if (directRouteCheckedAt > 0 && now - directRouteCheckedAt < DIRECT_ROUTE_CACHE_MS) {
+    private static boolean isOnMainThread() {
+        try {
+            Looper main = Looper.getMainLooper();
+            return main != null && Looper.myLooper() == main;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static void triggerDirectRouteProbeAsync() {
+        if (!directRouteRefreshInFlight.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            executor.execute(() -> {
+                try {
+                    probeDirectRouteBlocking();
+                } finally {
+                    directRouteRefreshInFlight.set(false);
+                }
+            });
+        } catch (Throwable ignored) {
+            directRouteRefreshInFlight.set(false);
+        }
+    }
+
+    private static boolean probeDirectRouteBlocking() {
+        synchronized (DIRECT_ROUTE_PROBE_LOCK) {
+            long now = safeClockMs();
+            long checkedAt = directRouteCheckedAt;
+            if (checkedAt > 0L && now >= checkedAt && (now - checkedAt) < DIRECT_ROUTE_CACHE_MS) {
+                return directRouteReachable;
+            }
+            for (String[] endpoint : TELEGRAM_DC_ENDPOINTS) {
+                try {
+                    if (testProxy(endpoint[0], Integer.parseInt(endpoint[1]), 1200) >= 0) {
+                        directRouteReachable = true;
+                        directRouteCheckedAt = safeClockMs();
+                        return true;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            directRouteReachable = false;
+            directRouteCheckedAt = safeClockMs();
+            return false;
+        }
+    }
+
+    private static boolean telegramDirectlyReachable() {
+        long now = safeClockMs();
+        long checkedAt = directRouteCheckedAt;
+        if (checkedAt > 0L && now >= checkedAt && (now - checkedAt) < DIRECT_ROUTE_CACHE_MS) {
             return directRouteReachable;
         }
-        for (String[] endpoint : TELEGRAM_DC_ENDPOINTS) {
-            try {
-                if (testProxy(endpoint[0], Integer.parseInt(endpoint[1]), 1200) >= 0) {
-                    directRouteReachable = true;
-                    directRouteCheckedAt = SystemClock.elapsedRealtime();
-                    return true;
-                }
-            } catch (Throwable ignored) {
-            }
+        if (isOnMainThread()) {
+            triggerDirectRouteProbeAsync();
+            return directRouteReachable;
         }
-        directRouteReachable = false;
-        directRouteCheckedAt = SystemClock.elapsedRealtime();
-        return false;
+        return probeDirectRouteBlocking();
     }
 
     /**
@@ -9218,13 +9722,19 @@ public static void reportProxyFailure() {
     /** Called by ScreenReceiver on ACTION_SCREEN_ON to recycle strictly dead/idle carrier sockets without dropping connected sessions. */
     public static void onScreenTurnedOn() {
         if (isNetPulseV2()) {
-            org.colgram.core.net.MasqueH2Engine.onScreenStateChanged(true);
+            lastSystemVpnCheckedAtMs = 0L;
             if (appContext != null) {
                 final Context ctx = appContext;
                 executor.execute(() -> {
                     ColgramWarpTunnel.onForegroundOrWake(ctx);
+                    boolean liveExtVpn = reconcileLiveExternalVpnState(ctx, true);
+                    if (!liveExtVpn) {
+                        org.colgram.core.net.MasqueH2Engine.onScreenStateChanged(true);
+                    }
                     reconcileLocalBaseRouteAfterOverlayChange(ctx);
                 });
+            } else {
+                org.colgram.core.net.MasqueH2Engine.onScreenStateChanged(true);
             }
             return;
         }
@@ -9310,13 +9820,19 @@ public static void reportProxyFailure() {
     /** Resumes foreground discovery without forcing reconnect while already connected/updating. */
     public static void onAppForegrounded() {
         if (isNetPulseV2()) {
-            org.colgram.core.net.MasqueH2Engine.onForeground();
+            lastSystemVpnCheckedAtMs = 0L;
             if (appContext != null) {
                 final Context ctx = appContext;
                 executor.execute(() -> {
                     ColgramWarpTunnel.onForegroundOrWake(ctx);
+                    boolean liveExtVpn = reconcileLiveExternalVpnState(ctx, true);
+                    if (!liveExtVpn) {
+                        org.colgram.core.net.MasqueH2Engine.onForeground();
+                    }
                     reconcileLocalBaseRouteAfterOverlayChange(ctx);
                 });
+            } else {
+                org.colgram.core.net.MasqueH2Engine.onForeground();
             }
             return;
         }
@@ -11018,8 +11534,17 @@ public static void reportProxyFailure() {
      * it opens a socket.
      */
     public static void recheckBypassListener() {
+        lastSystemVpnCheckedAtMs = 0L;
         if (isNetPulseV2()) {
+            boolean liveExtVpn = reconcileLiveExternalVpnState(appContext, true);
             org.colgram.core.net.MasqueH2Engine.setCustomEdgeEndpoint(ColgramConfig.getCustomMasqueEdge());
+            if (liveExtVpn) {
+                if (appContext != null && shouldDetachLocalBaseForOverlay(appContext)) {
+                    detachLocalBaseRouteForOverlay(appContext, "recheck-external-vpn");
+                }
+                executor.execute(() -> tgnetSoftResume("recheck-external-vpn-direct"));
+                return;
+            }
             boolean bound = org.colgram.core.net.MasqueH2Engine.isBound();
             if (!bound) {
                 org.colgram.core.net.MasqueH2Engine.start(appContext);
@@ -11032,7 +11557,16 @@ public static void reportProxyFailure() {
                 }
             }
             org.colgram.core.net.MasqueH2Engine.onWakePulse();
+            executor.execute(() -> tgnetSoftResume("recheck-v2-bypass"));
             return;
+        }
+        reconcileLiveExternalVpnState(appContext, true);
+        if (localBaseDetachedForOverlay && appContext != null && !shouldDetachLocalBaseForOverlay(appContext)) {
+            if (mainHandler != null && Looper.myLooper() != Looper.getMainLooper()) {
+                mainHandler.post(() -> ensureLocalBaseRoute(appContext));
+            } else {
+                ensureLocalBaseRoute(appContext);
+            }
         }
         localRouteUnavailableUntil = 0L;
         if (!isNetworkOffline()) {
@@ -11096,6 +11630,7 @@ public static void reportProxyFailure() {
         if (proxySelectionStatus.startsWith("Прокси включён") || "выключен · активен WARP".equals(proxySelectionStatus)) {
             proxySelectionStatus = ColgramConfig.isWarpEnabled() ? "выключен · активен WARP" : "";
         }
+        lastSystemVpnCheckedAtMs = 0L;
         if (shouldDetachLocalBaseForOverlay(ctx) || ColgramConfig.isWarpEnabled()) {
             detachLocalBaseRouteForOverlay(ctx, "disable-proxy-overlay");
         } else {

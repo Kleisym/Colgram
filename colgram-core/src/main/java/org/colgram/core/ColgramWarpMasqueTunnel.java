@@ -115,9 +115,8 @@ public final class ColgramWarpMasqueTunnel {
     private static final String KEY_WARP_ON = "warp_on";
     private static final String KEY_LAST_RUN_AT = "last_run_at";
 
-    // Native limits enrolment to 14 s, carrier setup to 16 s, and trace
-    // verification to 12 s. Leave room for service dispatch, then stop the attempt.
-    private static final long ATTEMPT_TIMEOUT_MS = 45_000L;
+    // Aligned cleanly with V2 fail-fast budget (<= 8s enrol + 2x ~8.1s race + headroom).
+    private static final long ATTEMPT_TIMEOUT_MS = 32_000L;
 
     /**
      * The SOCKS5 front the tunnel's UDP leaves through, host:port, or null for the device's own
@@ -313,6 +312,9 @@ private static volatile String udpRelay;
         long now = safeElapsedMs();
         if (serviceState.state() != ColgramWarpState.UP) {
             if (up) up = false;
+            try {
+                org.colgram.core.net.MasqueH2Engine.setSuspendedForWarpTun(false);
+            } catch (Throwable ignored) {}
             return false;
         }
         Context target = resolveAppContext(ctx);
@@ -328,6 +330,10 @@ private static volatile String udpRelay;
             }
             if (serviceState.invalidateIfUnhealthy(now, true, true)) {
                 handleZombieUpCleared(target, "Соединение WARP потеряно (таймаут канала)");
+            } else {
+                try {
+                    org.colgram.core.net.MasqueH2Engine.setSuspendedForWarpTun(false);
+                } catch (Throwable ignored) {}
             }
             return false;
         }
@@ -348,6 +354,10 @@ private static volatile String udpRelay;
                             : "VPN-соединение WARP прервано");
             if (serviceState.invalidateIfUnhealthy(now, processAlive, vpnLive)) {
                 handleZombieUpCleared(target, reason);
+            } else {
+                try {
+                    org.colgram.core.net.MasqueH2Engine.setSuspendedForWarpTun(false);
+                } catch (Throwable ignored) {}
             }
             return false;
         }
@@ -371,6 +381,9 @@ private static volatile String udpRelay;
         long now = safeElapsedMs();
         if (serviceState.state() != ColgramWarpState.UP) {
             if (up) up = false;
+            try {
+                org.colgram.core.net.MasqueH2Engine.setSuspendedForWarpTun(false);
+            } catch (Throwable ignored) {}
             return false;
         }
         Context target = resolveAppContext(ctx);
@@ -385,6 +398,10 @@ private static volatile String udpRelay;
                             : "VPN-соединение WARP прервано");
             if (serviceState.invalidateIfUnhealthy(now, processAlive, vpnLive)) {
                 handleZombieUpCleared(target, reason);
+            } else {
+                try {
+                    org.colgram.core.net.MasqueH2Engine.setSuspendedForWarpTun(false);
+                } catch (Throwable ignored) {}
             }
             return false;
         }
@@ -402,6 +419,10 @@ private static volatile String udpRelay;
             }
             if (serviceState.invalidateIfUnhealthy(now, true, true)) {
                 handleZombieUpCleared(target, "Соединение WARP потеряно (таймаут канала)");
+            } else {
+                try {
+                    org.colgram.core.net.MasqueH2Engine.setSuspendedForWarpTun(false);
+                } catch (Throwable ignored) {}
             }
             return false;
         }
@@ -513,8 +534,9 @@ private static volatile String udpRelay;
     }
 
     public static String edgeOverride(Context ctx) {
+        if (ctx == null) return null;
         SharedPreferences prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        return prefs.getString(KEY_EDGE_OVERRIDE, null);
+        return ColgramConfig.safeGetString(prefs, KEY_EDGE_OVERRIDE, null);
     }
 
     /**
@@ -603,6 +625,11 @@ private static volatile String udpRelay;
         android.os.ResultReceiver callback = new android.os.ResultReceiver(null) {
             @Override protected void onReceiveResult(int code, android.os.Bundle data) {
                 long now = safeElapsedMs();
+                if (code == ColgramWarpState.FAILED || code == ColgramWarpState.STOPPED) {
+                    try {
+                        org.colgram.core.net.MasqueH2Engine.setSuspendedForWarpTun(false);
+                    } catch (Throwable ignored) {}
+                }
                 if (!serviceState.accept(attempt, code, now)) return;
                 if (data != null) {
                     int pid = data.getInt("pid", -1);
@@ -610,6 +637,9 @@ private static volatile String udpRelay;
                 }
                 if (code == ColgramWarpState.STARTING) {
                     up = false;
+                    try {
+                        org.colgram.core.net.MasqueH2Engine.setSuspendedForWarpTun(false);
+                    } catch (Throwable ignored) {}
                     String stage = data == null ? null : data.getString("stage");
                     if ("enrolling".equals(stage)) startupStage = "Регистрация в Cloudflare";
                     else if ("dialing".equals(stage)) startupStage = "Подключение к шлюзу Cloudflare";
@@ -617,6 +647,9 @@ private static volatile String udpRelay;
                 } else if (code == ColgramWarpState.RECONNECTING) {
                     up = false;
                     lastHealthProbeAtMs = 0L;
+                    try {
+                        org.colgram.core.net.MasqueH2Engine.setSuspendedForWarpTun(false);
+                    } catch (Throwable ignored) {}
                     String stage = data == null ? null : data.getString("stage");
                     String err = data == null ? null : data.getString("error");
                     if ("offline".equals(stage)) {
@@ -685,10 +718,26 @@ private static volatile String udpRelay;
             }
         };
         try {
+            String hintEdge = null;
+            String hintMode = null;
+            try {
+                String lastEdge = org.colgram.core.net.MasqueH2Engine.getLastWorkingEdgeIp();
+                if (lastEdge != null && !lastEdge.trim().isEmpty()) {
+                    hintEdge = lastEdge.trim();
+                }
+                org.colgram.core.net.MasqueTlsDialer.TlsMode lastMode =
+                        org.colgram.core.net.MasqueH2Engine.getLastWorkingTlsMode();
+                if (lastMode != null) {
+                    hintMode = lastMode.name();
+                }
+            } catch (Throwable ignored) {}
+            final String finalHintEdge = hintEdge;
+            final String finalHintMode = hintMode;
             AtomicReference<android.content.Intent> consent = new AtomicReference<>();
             boolean requested = ColgramRouteEpoch.runIfCurrent(routeEpoch, () -> consent.set(
                     ColgramMasqueVpnService.start(serviceContext, localAddress(serviceContext),
-                            effectiveEdgeForDial(serviceContext), socksFront, callback)));
+                            effectiveEdgeForDial(serviceContext), socksFront, callback,
+                            finalHintEdge, finalHintMode)));
             if (!requested) throw new InterruptedException("Запуск WARP отменён");
             if (consent.get() != null) throw new IllegalStateException("Нужно разрешение Android на VPN");
             long deadline = android.os.SystemClock.elapsedRealtime() + ATTEMPT_TIMEOUT_MS;
@@ -696,6 +745,10 @@ private static volatile String udpRelay;
                 if (!serviceState.isCurrent(attempt) || !ColgramRouteEpoch.isCurrent(routeEpoch)) throw new InterruptedException("Запуск WARP отменён");
                 if (android.os.SystemClock.elapsedRealtime() >= deadline) {
                     String phase = startupStage;
+                    Context stopCtx = serviceContext;
+                    if (stopCtx != null) {
+                        try { ColgramMasqueVpnService.stop(stopCtx); } catch (Throwable ignored) {}
+                    }
                     throw new IllegalStateException((phase == null ? "Запуск WARP" : phase) + " — время ожидания истекло");
                 }
             }
@@ -741,8 +794,8 @@ private static volatile String udpRelay;
      */
     private static boolean deviceWideRequested(Context ctx) {
         if (ctx == null) return false;
-        return ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .getBoolean("device_wide", false);
+        return ColgramConfig.safeGetBoolean(
+                ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE), "device_wide", false);
     }
 
     /** Turns the device-wide interface on or off. */
@@ -1506,10 +1559,10 @@ private static volatile String udpRelay;
         if (ctx != null) {
             try {
                 SharedPreferences prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-                String privB64 = prefs.getString(bulk ? KEY_H2_BULK_PRIV_B64 : KEY_H2_PRIV_B64, null);
-                String pubB64 = prefs.getString(bulk ? KEY_H2_BULK_PUB_B64 : KEY_H2_PUB_B64, null);
-                String peerB64 = prefs.getString(bulk ? KEY_H2_BULK_PEER_SPKI_B64 : KEY_H2_PEER_SPKI_B64, null);
-                String v4 = prefs.getString(bulk ? KEY_H2_BULK_TUNNEL_V4 : KEY_H2_TUNNEL_V4, null);
+                String privB64 = ColgramConfig.safeGetString(prefs, bulk ? KEY_H2_BULK_PRIV_B64 : KEY_H2_PRIV_B64, null);
+                String pubB64 = ColgramConfig.safeGetString(prefs, bulk ? KEY_H2_BULK_PUB_B64 : KEY_H2_PUB_B64, null);
+                String peerB64 = ColgramConfig.safeGetString(prefs, bulk ? KEY_H2_BULK_PEER_SPKI_B64 : KEY_H2_PEER_SPKI_B64, null);
+                String v4 = ColgramConfig.safeGetString(prefs, bulk ? KEY_H2_BULK_TUNNEL_V4 : KEY_H2_TUNNEL_V4, null);
                 if (privB64 != null && pubB64 != null && peerB64 != null && v4 != null) {
                     byte[] privDer = b64Decode(privB64);
                     byte[] pubDer = b64Decode(pubB64);

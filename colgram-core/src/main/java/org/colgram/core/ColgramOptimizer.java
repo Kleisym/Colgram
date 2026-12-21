@@ -62,7 +62,7 @@ public final class ColgramOptimizer {
             Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
             SharedPreferences sp = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
             if (sp.contains(KEY_ECO_MODE)) {
-                ecoMode = clampEcoMode(sp.getInt(KEY_ECO_MODE, ECO_SMART));
+                ecoMode = clampEcoMode(ColgramConfig.safeGetInt(sp, KEY_ECO_MODE, ECO_SMART));
             } else {
                 // First migration: inherit any pre-existing ColgramTrafficSaver preference without recursion.
                 ecoMode = clampEcoMode(ColgramTrafficSaver.getMode(app));

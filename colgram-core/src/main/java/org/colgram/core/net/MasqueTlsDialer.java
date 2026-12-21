@@ -120,6 +120,22 @@ public final class MasqueTlsDialer {
         }
     }
 
+    static final class ActiveNetworkSnapshot {
+        final android.net.Network network;
+        final long handle;
+
+        ActiveNetworkSnapshot(android.net.Network network, long handle) {
+            this.network = network;
+            this.handle = handle;
+        }
+    }
+
+    static ActiveNetworkSnapshot snapshotActivePhysicalNetwork() {
+        synchronized (ACTIVE_NETWORK_LOCK) {
+            return new ActiveNetworkSnapshot(activePhysicalNetwork, activePhysicalNetworkHandle);
+        }
+    }
+
     private static Method resolveSetApplicationProtocolsMethod() {
         try {
             return SSLParameters.class.getMethod("setApplicationProtocols", String[].class);
@@ -351,8 +367,20 @@ public final class MasqueTlsDialer {
                         }
                         ColgramNativeDesync.FdProtector fdProtector =
                                 (protect == null) ? null : protect::protectFd;
-                        ColgramNativeDesync.NativeSocket ns = ColgramNativeDesync.connect(
-                                ipLiteral, effectivePort, effectiveTimeoutMs, 0, 0, fdProtector, handle);
+                        ColgramNativeDesync.NativeSocket ns;
+                        try {
+                            ns = ColgramNativeDesync.connect(
+                                    ipLiteral, effectivePort, effectiveTimeoutMs, 0, 0, fdProtector, handle);
+                        } catch (ColgramNativeDesync.NetworkBindException bindErr) {
+                            clearActivePhysicalNetworkIfHandle(handle);
+                            if (cancelled != null && cancelled.get()) {
+                                throw new IOException("phase=cancelled edge=" + cleanEdge + ":" + effectivePort
+                                        + " dial cancelled", bindErr);
+                            }
+                            int retryTimeoutMs = Math.max(250, remainingMs(deadlineNs));
+                            ns = ColgramNativeDesync.connect(
+                                    ipLiteral, effectivePort, retryTimeoutMs, 0, 0, fdProtector, 0L);
+                        }
                         raw = ns;
                         if (activeJavaSockets != null) {
                             registeredRaw = ns;

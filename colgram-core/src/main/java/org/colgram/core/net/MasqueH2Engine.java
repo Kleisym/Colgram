@@ -68,6 +68,7 @@ public final class MasqueH2Engine {
     private static final int PER_MODE_DIAL_CAP_MS = 1_800;
     private static final long PHASE1_RACE_TIMEOUT_MS = 3_800L;
     private static final long PHASE2_RACE_TIMEOUT_MS = 3_200L;
+    private static final long[] DUAL_STACK_STAGGER_MS = {0L, 40L, 80L, 160L, 350L, 650L};
     private static final long[] SINGLE_EDGE_STAGGER_MS = {0L, 80L, 200L, 350L};
     private static final long[] BACKOFF_FG_MS = {1_000L, 4_000L, 5_000L, 6_000L, 8_000L};
     private static final long[] DIAL_FAIL_BACKOFF_FG_MS = {1_000L, 2_000L, 4_000L, 6_000L, 8_000L};
@@ -81,6 +82,7 @@ public final class MasqueH2Engine {
     private static final long ACTIVE_QUIET_TIMER_MS = 1_000L;
     private static final long FLOW_HANDSHAKE_TIMEOUT_MS = 4_000L;
     private static final long CARRIER_WAIT_TIMEOUT_MS = 4_500L;
+    private static final long UNREACHABLE_CARRIER_WAIT_MS = 400L;
     private static final long V6_UPGRADE_BACKOFF_MS = 30_000L;
     private static final long PIN_MISMATCH_NEG_CACHE_TTL_MS = 8L * 60_000L;
     private static final int DEFAULT_TUNNEL_IPV4 = 0xAC100002; // 172.16.0.2
@@ -122,6 +124,8 @@ public final class MasqueH2Engine {
     private volatile boolean foreground = true;
     private volatile boolean screenOn = true;
     private volatile boolean suspendedForWarpTun;
+    private static volatile boolean suspendedForExternalVpn;
+    private volatile boolean v6UnreachableForNetwork;
 
     private volatile MasqueIdentityStore.Identity identity;
     private volatile long lastV6UpgradeAttemptMs;
@@ -243,6 +247,27 @@ public final class MasqueH2Engine {
         return INSTANCE.activeEdgeIp;
     }
 
+    public static String getLastWorkingEdgeIp() {
+        String active = getActiveEdgeIp();
+        if (active != null && !active.isEmpty()) {
+            return active;
+        }
+        String last = INSTANCE.lastWorkingEdgeIp;
+        return last != null ? last : "";
+    }
+
+    public static MasqueTlsDialer.TlsMode getLastWorkingTlsMode() {
+        MasqueH2Carrier c0 = INSTANCE.slot0;
+        if (c0 != null && c0.isOpen() && c0.getTlsMode() != null) {
+            return c0.getTlsMode();
+        }
+        MasqueH2Carrier c1 = INSTANCE.slot1;
+        if (c1 != null && c1.isOpen() && c1.getTlsMode() != null) {
+            return c1.getTlsMode();
+        }
+        return INSTANCE.lastWorkingTlsMode;
+    }
+
     public static String unifiedUserStatus() {
         return INSTANCE.formatStatus();
     }
@@ -300,6 +325,18 @@ public final class MasqueH2Engine {
         return INSTANCE.suspendedForWarpTun;
     }
 
+    public static void setSuspendedForExternalVpn(boolean suspended) {
+        INSTANCE.handleSuspendedForExternalVpn(suspended);
+    }
+
+    public static boolean isSuspendedForExternalVpn() {
+        return suspendedForExternalVpn;
+    }
+
+    private boolean isSuspended() {
+        return suspendedForWarpTun || suspendedForExternalVpn;
+    }
+
     public static MasqueH2Carrier.PacketHandler getPacketHandler() {
         return INSTANCE.packetHandler;
     }
@@ -329,7 +366,7 @@ public final class MasqueH2Engine {
             }
         }
         if (running && bound) {
-            if (!suspendedForWarpTun) {
+            if (!isSuspended()) {
                 triggerSlot0DialIfNeeded(false);
             }
             return true;
@@ -378,7 +415,7 @@ public final class MasqueH2Engine {
         accept.start();
 
         scheduleTimerTick(ACTIVE_QUIET_TIMER_MS);
-        if (online && !suspendedForWarpTun && !isCarrierOpen(slot0)) {
+        if (online && !isSuspended() && !isCarrierOpen(slot0)) {
             triggerSlot0DialIfNeeded(false);
         }
         return true;
@@ -470,6 +507,8 @@ public final class MasqueH2Engine {
             foreground = true;
             screenOn = true;
             suspendedForWarpTun = false;
+            suspendedForExternalVpn = false;
+            v6UnreachableForNetwork = false;
             identity = null;
             lastV6UpgradeAttemptMs = 0L;
             v6UpgradeInFlight.set(false);
@@ -601,16 +640,79 @@ public final class MasqueH2Engine {
                     lastCarrierFailMs = 0L;
                     reconnectStep = 0;
                     nextReconnectAtMs = 0L;
-                    needWake = running && online;
+                    v6UnreachableForNetwork = false;
+                    needWake = running && online && !isSuspended();
                 }
             }
         }
         abortDetachedDialEpoch(detachedEpoch);
+        if (suspended) {
+            synchronized (carrierReadyLock) {
+                carrierReadyLock.notifyAll();
+            }
+        }
         if (idleC0 != null) {
             idleC0.close("warp-tun-suspended");
         }
         if (idleC1 != null && idleC1 != idleC0) {
             idleC1.close("warp-tun-suspended");
+        }
+        if (suspended && running) {
+            scheduleTimerTick(MasqueH2Carrier.PING_INTERVAL_BG_MS);
+        } else if (needWake) {
+            handleWakePulse();
+        }
+    }
+
+    private void handleSuspendedForExternalVpn(boolean suspended) {
+        MasqueH2Carrier closeC0 = null;
+        MasqueH2Carrier closeC1 = null;
+        DetachedDialEpoch detachedEpoch = null;
+        boolean needWake = false;
+        synchronized (stateLock) {
+            if (suspended) {
+                suspendedForExternalVpn = true;
+                detachedEpoch = bumpDialEpochAndDetachLocked();
+                swapGen.incrementAndGet();
+                if (pendingSwapFuture != null) {
+                    pendingSwapFuture.cancel(false);
+                    pendingSwapFuture = null;
+                }
+                closeC0 = slot0;
+                slot0 = null;
+                slot0HealthVerified = false;
+                closeC1 = slot1;
+                slot1 = null;
+                slot1HealthVerified = false;
+                activeEdgeIp = "";
+                if (running) {
+                    state = online ? State.CONNECTING : State.OFFLINE;
+                }
+            } else {
+                boolean wasSuspended = suspendedForExternalVpn;
+                suspendedForExternalVpn = false;
+                if (wasSuspended) {
+                    lastCarrierFailMs = 0L;
+                    reconnectStep = 0;
+                    nextReconnectAtMs = 0L;
+                    v6UnreachableForNetwork = false;
+                    needWake = running && online && !isSuspended();
+                }
+            }
+        }
+        abortDetachedDialEpoch(detachedEpoch);
+        if (suspended) {
+            synchronized (carrierReadyLock) {
+                carrierReadyLock.notifyAll();
+            }
+            abortAllFlows("external-vpn-suspended");
+            MasqueUdpSession.closeAll();
+        }
+        if (closeC0 != null) {
+            closeC0.close("external-vpn-suspended");
+        }
+        if (closeC1 != null && closeC1 != closeC0) {
+            closeC1.close("external-vpn-suspended");
         }
         if (suspended && running) {
             scheduleTimerTick(MasqueH2Carrier.PING_INTERVAL_BG_MS);
@@ -660,6 +762,7 @@ public final class MasqueH2Engine {
                     reconnectStep = 0;
                     nextReconnectAtMs = 0L;
                     lastZeroRxTlsMode = null;
+                    v6UnreachableForNetwork = false;
                     edgePinMismatchUntilMs.clear();
                     detachedEpoch = bumpDialEpochAndDetachLocked();
                 }
@@ -670,7 +773,7 @@ public final class MasqueH2Engine {
                 if (transportChanged) {
                     lastWorkingEdgeIp = "";
                 }
-                if (running && !suspendedForWarpTun) {
+                if (running && !isSuspended()) {
                     if (transportChanged) {
                         // Hard Wi-Fi <-> LTE transport change: drop dead carriers and dial at t=0ms.
                         swapGen.incrementAndGet();
@@ -709,7 +812,7 @@ public final class MasqueH2Engine {
             final long expectedGen = mySwapGen;
             try {
                 ScheduledFuture<?> f = sched.schedule(() -> {
-                    if (!running || !online || suspendedForWarpTun || swapGen.get() != expectedGen) return;
+                    if (!running || !online || isSuspended() || swapGen.get() != expectedGen) return;
                     triggerSlot0DialIfNeeded(true);
                 }, NETWORK_SWAP_DEBOUNCE_MS, TimeUnit.MILLISECONDS);
                 synchronized (stateLock) {
@@ -754,7 +857,7 @@ public final class MasqueH2Engine {
     }
 
     private void handleWakePulse() {
-        if (!running || !online || suspendedForWarpTun) return;
+        if (!running || !online || isSuspended()) return;
         MasqueH2Carrier c0 = slot0;
         if (c0 != null && c0.isOpen()) {
             long now = MasqueTcpFlow.NetPacketCodec.nowMs();
@@ -798,7 +901,7 @@ public final class MasqueH2Engine {
             changed = !newHost.equals(customEdgeHost) || newPort != customEdgePort;
             customEdgeHost = newHost;
             customEdgePort = newPort;
-            needSwap = changed && running && online && !suspendedForWarpTun;
+            needSwap = changed && running && online && !isSuspended();
             if (changed) {
                 edgePinMismatchUntilMs.clear();
             }
@@ -850,7 +953,7 @@ public final class MasqueH2Engine {
         Set<Socket> epochSockets;
         Set<Runnable> epochAbortHooks;
         synchronized (stateLock) {
-            if (!running || !online || suspendedForWarpTun || slot0DialInFlight) return;
+            if (!running || !online || isSuspended() || slot0DialInFlight) return;
             if (!makeBeforeBreak) {
                 if (isCarrierOpen(slot0)) return;
                 long now = MasqueTcpFlow.NetPacketCodec.nowMs();
@@ -897,7 +1000,7 @@ public final class MasqueH2Engine {
         Set<Socket> epochSockets;
         Set<Runnable> epochAbortHooks;
         synchronized (stateLock) {
-            if (!running || !online || suspendedForWarpTun || slot1DialInFlight) return;
+            if (!running || !online || isSuspended() || slot1DialInFlight) return;
             if (!makeBeforeBreak && isCarrierOpen(slot1)) return;
             slot1DialInFlight = true;
             dial = dialWorkers;
@@ -934,7 +1037,7 @@ public final class MasqueH2Engine {
         MasqueH2Carrier opened = null;
         AtomicBoolean sawPrimaryAuthFailure = new AtomicBoolean(false);
         AtomicBoolean allAuthFailures = new AtomicBoolean(true);
-        AtomicBoolean v6TcpUnreachable = new AtomicBoolean(false);
+        AtomicBoolean v6TcpUnreachable = new AtomicBoolean(this.v6UnreachableForNetwork);
         try {
             if (!shouldContinueDial(epoch) || (epochCancel != null && epochCancel.get())) {
                 return;
@@ -1012,7 +1115,11 @@ public final class MasqueH2Engine {
                 }
 
                 if (opened != null) {
-                    if (!running || !online || suspendedForWarpTun || epoch != dialEpoch) {
+                    String openedEdgeIp = opened.getEdgeIp();
+                    if (openedEdgeIp != null && openedEdgeIp.indexOf(':') >= 0) {
+                        v6UnreachableForNetwork = false;
+                    }
+                    if (!running || !online || isSuspended() || epoch != dialEpoch) {
                         closeOpenedUnused = true;
                     } else if (slot == 0) {
                         toCloseOld = slot0;
@@ -1134,6 +1241,24 @@ public final class MasqueH2Engine {
         }
     }
 
+    private static boolean hasDialLeg(List<DialLeg> legs, String edge, MasqueTlsDialer.TlsMode mode) {
+        for (int i = 0; i < legs.size(); i++) {
+            DialLeg l = legs.get(i);
+            if (l.mode == mode && edge.equalsIgnoreCase(l.edge)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void addUniqueDialLeg(List<DialLeg> legs, String edge, int port,
+                                         MasqueTlsDialer.TlsMode mode, long delayMs, boolean ipv6) {
+        if (edge == null || edge.isEmpty() || mode == null) return;
+        if (isSniRequiredEdge(edge) && mode == MasqueTlsDialer.TlsMode.NO_SNI) return;
+        if (hasDialLeg(legs, edge, mode)) return;
+        legs.add(new DialLeg(edge, port, mode, delayMs, ipv6));
+    }
+
     private List<DialLeg> buildPhase1Legs(String[] phase1Edges, String customHost, int customPort) {
         List<DialLeg> legs = new ArrayList<>(6);
         if (phase1Edges == null || phase1Edges.length == 0) {
@@ -1157,24 +1282,80 @@ public final class MasqueH2Engine {
             }
         }
 
-        if (!hasCustom && v6Edge != null && v4Edge != null) {
+        boolean v6Blocked = this.v6UnreachableForNetwork;
+        MasqueTlsDialer.TlsMode lockedMode = this.lastWorkingTlsMode;
+        if (!hasCustom && this.verifiedTlsModeLocked && lockedMode != null) {
+            String workingEdge = this.lastWorkingEdgeIp;
+            boolean workingIsV6 = workingEdge != null && workingEdge.indexOf(':') >= 0;
+            String primaryEdge = null;
+            if (workingEdge != null && !workingEdge.isEmpty()
+                    && !isEdgeNegativelyCached(workingEdge)
+                    && !(v6Blocked && workingIsV6)) {
+                primaryEdge = workingEdge;
+            } else if (!v6Blocked && v6Edge != null) {
+                primaryEdge = v6Edge;
+            } else if (v4Edge != null) {
+                primaryEdge = v4Edge;
+            } else {
+                primaryEdge = phase1Edges[0];
+            }
+            boolean primaryIsV6 = primaryEdge != null && primaryEdge.indexOf(':') >= 0;
+            MasqueTlsDialer.TlsMode effectiveLocked = lockedMode;
+            if (effectiveLocked == MasqueTlsDialer.TlsMode.NATIVE_OOB_SPLIT && !preferNativeOob) {
+                effectiveLocked = MasqueTlsDialer.TlsMode.RECORD_SPLIT;
+            }
+            if (effectiveLocked == MasqueTlsDialer.TlsMode.NO_SNI && isSniRequiredEdge(primaryEdge)) {
+                effectiveLocked = MasqueTlsDialer.TlsMode.RECORD_SPLIT;
+            }
+            String altEdge = primaryIsV6 ? v4Edge : (!v6Blocked ? v6Edge : null);
+            boolean altIsV6 = altEdge != null && altEdge.indexOf(':') >= 0;
+
+            MasqueTlsDialer.TlsMode[] primaryModes = orderedTlsModesForEdge(
+                    primaryEdge, effectiveLocked, preferNativeOob, this.lastZeroRxTlsMode);
+            addUniqueDialLeg(legs, primaryEdge, 443, primaryModes[0], DUAL_STACK_STAGGER_MS[0], primaryIsV6);
+            if (altEdge != null && !altEdge.equalsIgnoreCase(primaryEdge)) {
+                MasqueTlsDialer.TlsMode altFirst = (effectiveLocked == MasqueTlsDialer.TlsMode.NO_SNI
+                        && isSniRequiredEdge(altEdge))
+                        ? MasqueTlsDialer.TlsMode.RECORD_SPLIT : effectiveLocked;
+                addUniqueDialLeg(legs, altEdge, 443, altFirst,
+                        DUAL_STACK_STAGGER_MS[Math.min(legs.size(), DUAL_STACK_STAGGER_MS.length - 1)], altIsV6);
+            }
+            for (int i = 1; i < primaryModes.length && legs.size() < DUAL_STACK_STAGGER_MS.length; i++) {
+                addUniqueDialLeg(legs, primaryEdge, 443, primaryModes[i],
+                        DUAL_STACK_STAGGER_MS[legs.size()], primaryIsV6);
+            }
+            if (altEdge != null && !altEdge.equalsIgnoreCase(primaryEdge)
+                    && legs.size() < DUAL_STACK_STAGGER_MS.length) {
+                MasqueTlsDialer.TlsMode[] altModes = orderedTlsModesForEdge(
+                        altEdge, effectiveLocked, preferNativeOob, this.lastZeroRxTlsMode);
+                for (int i = 0; i < altModes.length && legs.size() < DUAL_STACK_STAGGER_MS.length; i++) {
+                    addUniqueDialLeg(legs, altEdge, 443, altModes[i],
+                            DUAL_STACK_STAGGER_MS[legs.size()], altIsV6);
+                }
+            }
+            if (!legs.isEmpty()) {
+                return legs;
+            }
+        }
+
+        if (!hasCustom && v6Edge != null && v4Edge != null && !v6Blocked) {
             legs.add(new DialLeg(v6Edge, 443, MasqueTlsDialer.TlsMode.NO_SNI, 0L, true));
             legs.add(new DialLeg(v4Edge, 443, MasqueTlsDialer.TlsMode.NO_SNI, 40L, false));
             if (preferNativeOob) {
-                legs.add(new DialLeg(v6Edge, 443, MasqueTlsDialer.TlsMode.NATIVE_OOB_SPLIT, 80L, true));
-                legs.add(new DialLeg(v4Edge, 443, MasqueTlsDialer.TlsMode.NATIVE_OOB_SPLIT, 160L, false));
+                legs.add(new DialLeg(v4Edge, 443, MasqueTlsDialer.TlsMode.NATIVE_OOB_SPLIT, 80L, false));
+                legs.add(new DialLeg(v4Edge, 443, MasqueTlsDialer.TlsMode.RECORD_SPLIT, 160L, false));
+                legs.add(new DialLeg(v6Edge, 443, MasqueTlsDialer.TlsMode.NO_SNI, 350L, true));
+                legs.add(new DialLeg(v4Edge, 443, MasqueTlsDialer.TlsMode.PLAIN, 650L, false));
             } else {
                 legs.add(new DialLeg(v4Edge, 443, MasqueTlsDialer.TlsMode.RECORD_SPLIT, 80L, false));
-                legs.add(new DialLeg(v4Edge, 443, MasqueTlsDialer.TlsMode.RECORD_SPLIT, 160L, false));
+                legs.add(new DialLeg(v4Edge, 443, MasqueTlsDialer.TlsMode.PLAIN, 160L, false));
+                legs.add(new DialLeg(v6Edge, 443, MasqueTlsDialer.TlsMode.NO_SNI, 350L, true));
+                legs.add(new DialLeg(v6Edge, 443, MasqueTlsDialer.TlsMode.RECORD_SPLIT, 650L, true));
             }
-            legs.add(new DialLeg(v6Edge, 443, MasqueTlsDialer.TlsMode.NO_SNI, 350L, true));
-            legs.add(new DialLeg(v6Edge, 443,
-                    preferNativeOob ? MasqueTlsDialer.TlsMode.NATIVE_OOB_SPLIT : MasqueTlsDialer.TlsMode.NO_SNI,
-                    650L, true));
             return legs;
         }
 
-        String edge = phase1Edges[0];
+        String edge = (!hasCustom && v6Blocked && v4Edge != null) ? v4Edge : phase1Edges[0];
         int port = portForEdge(edge, customHost, customPort);
         MasqueTlsDialer.TlsMode preferred = this.lastWorkingTlsMode;
         if (preferred == null) preferred = MasqueTlsDialer.TlsMode.NO_SNI;
@@ -1412,7 +1593,7 @@ public final class MasqueH2Engine {
                                               Set<Socket> raceSockets,
                                               Set<Socket> epochSockets,
                                               AtomicBoolean v6TcpUnreachable) {
-        if (isDialCancelled(raceCancel, epochCancel) || !running || !online || suspendedForWarpTun) {
+        if (isDialCancelled(raceCancel, epochCancel) || !running || !online || isSuspended()) {
             return null;
         }
         boolean isIpv6 = edge != null && edge.indexOf(':') >= 0;
@@ -1440,7 +1621,7 @@ public final class MasqueH2Engine {
                 if (raceSockets != null) raceSockets.add(regTls);
                 if (epochSockets != null) epochSockets.add(regTls);
             }
-            if (isDialCancelled(raceCancel, epochCancel) || !running || !online || suspendedForWarpTun) {
+            if (isDialCancelled(raceCancel, epochCancel) || !running || !online || isSuspended()) {
                 closeQuietly(regTls);
                 closeQuietly(regRaw);
                 return null;
@@ -1448,7 +1629,7 @@ public final class MasqueH2Engine {
             phase = "h2-open";
             long h2DeadlineNs = Math.max(System.nanoTime() + 600_000_000L, legDeadlineNs);
             MasqueH2Carrier carrier = MasqueH2Carrier.open(dialed, packetHandler, h2DeadlineNs);
-            if (isDialCancelled(raceCancel, epochCancel) || !running || !online || suspendedForWarpTun) {
+            if (isDialCancelled(raceCancel, epochCancel) || !running || !online || isSuspended()) {
                 if (carrier != null) carrier.close("race-lost");
                 return null;
             }
@@ -1456,7 +1637,7 @@ public final class MasqueH2Engine {
                 boolean pingOk = carrier.verifyPostOpenPingBlocking(1_200L);
                 safeLog(edge + ":" + port + " mode=" + mode + " pingOk=" + pingOk
                         + " rttMs=" + carrier.getLastPingRttMs());
-                if (isDialCancelled(raceCancel, epochCancel) || !running || !online || suspendedForWarpTun) {
+                if (isDialCancelled(raceCancel, epochCancel) || !running || !online || isSuspended()) {
                     carrier.close("race-lost");
                     return null;
                 }
@@ -1493,8 +1674,11 @@ public final class MasqueH2Engine {
             if (pinMismatch) {
                 recordPinMismatchNegativeCache(edge);
             }
-            if (isIpv6 && isTcpPhaseError(ex) && v6TcpUnreachable != null) {
-                v6TcpUnreachable.set(true);
+            if (isIpv6 && isTcpPhaseError(ex)) {
+                if (v6TcpUnreachable != null) {
+                    v6TcpUnreachable.set(true);
+                }
+                v6UnreachableForNetwork = true;
             }
             if (primaryEdge) {
                 if (isAuthOrPinFailure(ex)) {
@@ -1654,7 +1838,12 @@ public final class MasqueH2Engine {
     }
 
     private static boolean isTcpPhaseError(Throwable ex) {
-        return ex != null && ex.getMessage() != null && ex.getMessage().contains("phase=tcp ");
+        if (ex == null || ex.getMessage() == null) return false;
+        if (ex.getCause() instanceof org.colgram.core.ColgramNativeDesync.ProtectRejectedException) {
+            return false;
+        }
+        String msg = ex.getMessage();
+        return msg.contains("phase=tcp ") || msg.contains("phase=native-oob ");
     }
 
     private static boolean isBenignCloseReason(String reason) {
@@ -1662,6 +1851,7 @@ public final class MasqueH2Engine {
                 || "network-handover".equals(reason)
                 || "bulk-idle".equals(reason)
                 || "warp-tun-suspended".equals(reason)
+                || "external-vpn-suspended".equals(reason)
                 || "engine-stop".equals(reason)
                 || "dial-cancelled".equals(reason)
                 || "test-replace".equals(reason);
@@ -1698,14 +1888,14 @@ public final class MasqueH2Engine {
     }
 
     private boolean shouldContinueDial(long epoch) {
-        return running && online && !suspendedForWarpTun && epoch == dialEpoch;
+        return running && online && !isSuspended() && epoch == dialEpoch;
     }
 
     private MasqueIdentityStore.Identity ensureIdentity() {
         MasqueIdentityStore.Identity existing = this.identity;
         if (existing != null) {
             MasqueUdpSession.setDefaultTunnelIpv4(existing.tunnelIpv4());
-            if (!existing.hasTunnelIpv6() && online && !suspendedForWarpTun) {
+            if (!existing.hasTunnelIpv6() && online && !isSuspended()) {
                 triggerAsyncV6UpgradeIfNeeded();
             }
             return existing;
@@ -1716,7 +1906,7 @@ public final class MasqueH2Engine {
             if (cached != null) {
                 this.identity = cached;
                 MasqueUdpSession.setDefaultTunnelIpv4(cached.tunnelIpv4());
-                if (!cached.hasTunnelIpv6() && online && !suspendedForWarpTun) {
+                if (!cached.hasTunnelIpv6() && online && !isSuspended()) {
                     triggerAsyncV6UpgradeIfNeeded();
                 }
                 return cached;
@@ -1737,7 +1927,7 @@ public final class MasqueH2Engine {
 
     private void triggerAsyncV6UpgradeIfNeeded() {
         MasqueIdentityStore.Identity cur = this.identity;
-        if (!running || !online || suspendedForWarpTun || cur == null || cur.hasTunnelIpv6()) return;
+        if (!running || !online || isSuspended() || cur == null || cur.hasTunnelIpv6()) return;
         long nowMs = MasqueTcpFlow.NetPacketCodec.nowMs();
         long prev = lastV6UpgradeAttemptMs;
         if (prev > 0L && nowMs >= prev && (nowMs - prev) < V6_UPGRADE_BACKOFF_MS) {
@@ -1759,7 +1949,7 @@ public final class MasqueH2Engine {
                         MasqueUdpSession.setDefaultTunnelIpv4(upgraded.tunnelIpv4());
                         safeLog("async v6-upgrade OK v6=" + upgraded.tunnelIpv6Str
                                 + "; scheduling make-before-break handover");
-                        if (running && online) {
+                        if (running && online && !isSuspended()) {
                             triggerSlot0DialIfNeeded(true);
                             if (isCarrierOpen(slot1)) {
                                 triggerSlot1Dial(true);
@@ -1899,10 +2089,38 @@ public final class MasqueH2Engine {
                 return;
             }
 
+            if (suspendedForExternalVpn) {
+                sendSocksReply(out, 0x04);
+                return;
+            }
             MasqueH2Carrier readyCarrier = pickInteractiveCarrier();
-            if (readyCarrier == null && online && !suspendedForWarpTun) {
-                triggerSlot0DialIfNeeded(false);
-                readyCarrier = awaitAnyCarrier(CARRIER_WAIT_TIMEOUT_MS);
+            boolean waitedForCarrier = false;
+            if (readyCarrier == null) {
+                if (!running || !online || isSuspended()) {
+                    sendSocksReply(out, 0x04);
+                    return;
+                }
+                if (state == State.UNREACHABLE) {
+                    long now = MasqueTcpFlow.NetPacketCodec.nowMs();
+                    if (!slot0DialInFlight && now >= nextReconnectAtMs) {
+                        triggerSlot0DialIfNeeded(false);
+                    }
+                    if (slot0DialInFlight) {
+                        readyCarrier = awaitAnyCarrier(UNREACHABLE_CARRIER_WAIT_MS);
+                    }
+                    if (readyCarrier == null || !readyCarrier.isOpen()) {
+                        sendSocksReply(out, 0x04);
+                        return;
+                    }
+                } else {
+                    waitedForCarrier = true;
+                    triggerSlot0DialIfNeeded(false);
+                    readyCarrier = awaitAnyCarrier(CARRIER_WAIT_TIMEOUT_MS);
+                    if (readyCarrier == null || !readyCarrier.isOpen()) {
+                        sendSocksReply(out, 0x04);
+                        return;
+                    }
+                }
             }
 
             MasqueIdentityStore.Identity curId = this.identity;
@@ -1957,9 +2175,15 @@ public final class MasqueH2Engine {
             }
 
             MasqueH2Carrier carrier = pickCarrierForFlow(bulk);
-            if (carrier == null && online && !suspendedForWarpTun) {
-                triggerSlot0DialIfNeeded(false);
-                carrier = awaitAnyCarrier(CARRIER_WAIT_TIMEOUT_MS);
+            if (carrier == null && running && online && !isSuspended()) {
+                if (state == State.UNREACHABLE) {
+                    if (slot0DialInFlight) {
+                        carrier = awaitAnyCarrier(UNREACHABLE_CARRIER_WAIT_MS);
+                    }
+                } else if (!waitedForCarrier) {
+                    triggerSlot0DialIfNeeded(false);
+                    carrier = awaitAnyCarrier(CARRIER_WAIT_TIMEOUT_MS);
+                }
             }
             if (carrier == null || !carrier.isOpen()) {
                 sendSocksReply(out, 0x04);
@@ -2081,7 +2305,7 @@ public final class MasqueH2Engine {
         MasqueH2Carrier c1 = slot1;
         if (c1 != null && c1.isOpen()) {
             long now = MasqueTcpFlow.NetPacketCodec.nowMs();
-            if (!suspendedForWarpTun && now >= nextReconnectAtMs) {
+            if (!isSuspended() && now >= nextReconnectAtMs) {
                 triggerSlot0DialIfNeeded(false);
             }
             return c1;
@@ -2109,7 +2333,7 @@ public final class MasqueH2Engine {
     private MasqueH2Carrier awaitAnyCarrier(long timeoutMs) {
         long deadlineNs = System.nanoTime() + timeoutMs * 1_000_000L;
         synchronized (carrierReadyLock) {
-            while (running && online) {
+            while (running && online && !isSuspended()) {
                 MasqueH2Carrier c0 = slot0;
                 if (c0 != null && c0.isOpen()) return c0;
                 MasqueH2Carrier c1 = slot1;
@@ -2197,16 +2421,17 @@ public final class MasqueH2Engine {
 
         boolean hasUdpRelays = MasqueUdpSession.getActiveRelayCount() > 0;
         boolean hasAnyFlow = hasSlot0Flow || hasSlot1Flow || hasUdpRelays;
-        boolean suspended = this.suspendedForWarpTun;
+        boolean suspended = isSuspended();
+        String suspendedReason = suspendedForExternalVpn ? "external-vpn-suspended" : "warp-tun-suspended";
 
         MasqueH2Carrier closeIdleC0 = null;
         MasqueH2Carrier closeIdleC1 = null;
         String closeIdleC1Reason = null;
 
         if (c0 != null && c0.isOpen()) {
-            if (suspended && !hasSlot0Flow && !hasUdpRelays) {
+            if (suspended && (suspendedForExternalVpn || (!hasSlot0Flow && !hasUdpRelays))) {
                 synchronized (stateLock) {
-                    if (slot0 == c0 && suspendedForWarpTun) {
+                    if (slot0 == c0 && isSuspended()) {
                         slot0 = null;
                         slot0HealthVerified = false;
                         closeIdleC0 = c0;
@@ -2220,13 +2445,13 @@ public final class MasqueH2Engine {
             }
         }
         if (c1 != null && c1 != c0 && c1.isOpen()) {
-            if (suspended && !hasSlot1Flow) {
+            if (suspended && (suspendedForExternalVpn || !hasSlot1Flow)) {
                 synchronized (stateLock) {
-                    if (slot1 == c1 && suspendedForWarpTun) {
+                    if (slot1 == c1 && isSuspended()) {
                         slot1 = null;
                         slot1HealthVerified = false;
                         closeIdleC1 = c1;
-                        closeIdleC1Reason = "warp-tun-suspended";
+                        closeIdleC1Reason = suspendedReason;
                     }
                 }
             } else {
@@ -2254,7 +2479,7 @@ public final class MasqueH2Engine {
             }
         }
         if (closeIdleC0 != null) {
-            closeIdleC0.close("warp-tun-suspended");
+            closeIdleC0.close(suspendedReason);
         }
         if (closeIdleC1 != null) {
             closeIdleC1.close(closeIdleC1Reason);
@@ -2278,7 +2503,7 @@ public final class MasqueH2Engine {
         synchronized (stateLock) {
             if (!running || gen != timerGen.get()) return;
             boolean c0Open = isCarrierOpen(slot0);
-            if (!c0Open && isCarrierOpen(slot1) && slot1.hasPostOpenRx() && online && !suspendedForWarpTun) {
+            if (!c0Open && isCarrierOpen(slot1) && slot1.hasPostOpenRx() && online && !isSuspended()) {
                 MasqueH2Carrier promoted = slot1;
                 slot0 = promoted;
                 slot0HealthVerified = true;
@@ -2305,7 +2530,7 @@ public final class MasqueH2Engine {
                     abortedSlot0Epoch = bumpDialEpochAndDetachLocked();
                 }
             }
-            if (!c0Open && online && !suspendedForWarpTun && (foreground || hasAnyFlow) && !slot0DialInFlight) {
+            if (!c0Open && online && !isSuspended() && (foreground || hasAnyFlow) && !slot0DialInFlight) {
                 boolean cooldownOk = lastCarrierFailMs == 0L
                         || (now >= lastCarrierFailMs && (now - lastCarrierFailMs) >= CARRIER_FAIL_COOLDOWN_MS);
                 if (cooldownOk && now >= nextReconnectAtMs) {
@@ -2322,7 +2547,7 @@ public final class MasqueH2Engine {
                 nextDelayMs = ACTIVE_QUIET_TIMER_MS;
             } else {
                 long deadlineMs = Math.min(minFlowDelayMs, minCarrierDelayMs);
-                if (!c0Open && online && !suspendedForWarpTun && (foreground || hasAnyFlow)) {
+                if (!c0Open && online && !isSuspended() && (foreground || hasAnyFlow)) {
                     long reconnectRem = 0L;
                     if (nextReconnectAtMs > now) {
                         reconnectRem = nextReconnectAtMs - now;
@@ -2337,7 +2562,7 @@ public final class MasqueH2Engine {
                         deadlineMs = Math.min(deadlineMs, Math.max(250L, reconnectRem));
                     }
                 }
-                long capMs = (!online || suspendedForWarpTun || (!foreground && !hasAnyFlow))
+                long capMs = (!online || isSuspended() || (!foreground && !hasAnyFlow))
                         ? MasqueH2Carrier.PING_INTERVAL_BG_MS
                         : (fgActive ? MasqueH2Carrier.PING_INTERVAL_FG_MS : MasqueH2Carrier.PING_INTERVAL_BG_MS);
                 nextDelayMs = Math.max(FAST_TIMER_MS, Math.min(deadlineMs, capMs));
@@ -2774,7 +2999,7 @@ public final class MasqueH2Engine {
                         }
                     }
                 }
-                if (wasSlot0 && running && online && !suspendedForWarpTun && !isCarrierOpen(slot0)) {
+                if (wasSlot0 && running && online && !isSuspended() && !isCarrierOpen(slot0)) {
                     MasqueH2Carrier liveSlot1 = slot1;
                     if (liveSlot1 != null && liveSlot1.isOpen() && liveSlot1.hasPostOpenRx()) {
                         slot0 = liveSlot1;
@@ -2820,7 +3045,7 @@ public final class MasqueH2Engine {
                     activeEdgeIp = "";
                     state = State.CONNECTING;
                 }
-                if (wasSlot0 && running && online && !suspendedForWarpTun && !isCarrierOpen(slot0)
+                if (wasSlot0 && running && online && !isSuspended() && !isCarrierOpen(slot0)
                         && (foreground || !tcpFlows.isEmpty())) {
                     needReconnect = true;
                 }

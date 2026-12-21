@@ -66,30 +66,44 @@ public final class ColgramMasqueVpnService extends VpnService {
     private volatile boolean foregroundPromoted;
     private volatile int consecutiveHeartbeatMisses;
     private volatile int reconnectFailures;
+    private volatile boolean sessionEverReachedUp;
+    private volatile int midBootstrapTopologyRestarts;
+    private volatile long lastMidBootstrapTopologyRestartMs;
     private volatile long lastPhysicalHandle = -1L;
+    private volatile String lastV2WorkingEdgeIp;
+    private volatile org.colgram.core.net.MasqueTlsDialer.TlsMode lastV2WorkingTlsMode;
     private volatile org.colgram.core.net.MasqueH2Carrier v2Carrier;
     private volatile java.io.FileOutputStream v2TunOut;
     private final Object v2TunWriteLock = new Object();
     private final java.util.concurrent.atomic.AtomicBoolean v2WatchdogInFlight =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    private final java.util.concurrent.atomic.AtomicBoolean v2Ipv6UpgradeInFlight =
             new java.util.concurrent.atomic.AtomicBoolean(false);
     private volatile java.util.concurrent.atomic.AtomicBoolean activeDialCancelled;
     private volatile java.util.concurrent.atomic.AtomicBoolean activeRaceCancelled;
     private volatile java.util.Set<java.net.Socket> activeRaceSockets;
     private final java.util.Set<java.net.Socket> activeDialSockets =
             java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<java.net.Socket, Boolean>());
-    private static final long V2_ENROL_BUDGET_MS = 10_000L;
-    private static final long V2_BOOTSTRAP_DIAL_BUDGET_MS = 16_000L;
-    private static final int V2_EDGE_DIAL_TIMEOUT_MS = 2_000;
-    private static final long V2_POST_OPEN_PING_TIMEOUT_MS = 1_000L;
-    private static final long V2_PHASE1_RACE_BUDGET_MS = 3_600L;
+    private static final ThreadLocal<String> START_HINT_EDGE = new ThreadLocal<>();
+    private static final ThreadLocal<String> START_HINT_MODE = new ThreadLocal<>();
+    private static final long V2_ENROL_BUDGET_MS = 8_000L;
+    private static final long V2_BOOTSTRAP_DIAL_BUDGET_MS = 10_000L;
+    private static final int V2_EDGE_DIAL_TIMEOUT_MS = 2_500;
+    private static final long V2_POST_OPEN_PING_TIMEOUT_MS = 1_800L;
+    private static final long V2_PHASE1_RACE_BUDGET_MS = 4_500L;
     private static final long V2_PHASE2_RACE_BUDGET_MS = 3_600L;
     private static final long V2_FAST_INITIAL_HEARTBEAT_MS = 3_000L;
     private static final String EXTRA_EXCLUDE_STOCK_TG = "exclude_stock_tg";
     private static final String EXTRA_V2_MODE = "v2_mode";
+    static final String EXTRA_HINT_EDGE_IP = "extra_hint_edge_ip";
+    static final String EXTRA_HINT_TLS_MODE = "extra_hint_tls_mode";
     private android.net.ConnectivityManager.NetworkCallback physicalCallback;
     private Runnable pendingNetworkReconnect;
     private Runnable pendingNetworkProbe;
+    private static final int MAX_INITIAL_STARTUP_RETRIES = 1;
     private static final int MAX_RECONNECT_FAILURES = 6;
+    private static final int MAX_MID_BOOTSTRAP_TOPOLOGY_RESTARTS = 2;
+    private static final long MID_BOOTSTRAP_TOPOLOGY_DEBOUNCE_MS = 1_500L;
     private static final long NETWORK_RECONNECT_DEBOUNCE_MS = 1_500L;
     static final long NETWORK_PROBE_DEBOUNCE_MS = 3_000L;
     static final long OFFLINE_HEARTBEAT_INTERVAL_MS = 8_000L;
@@ -294,7 +308,12 @@ public final class ColgramMasqueVpnService extends VpnService {
     }
 
     private static boolean isTcpPhaseError(Throwable ex) {
-        return ex != null && ex.getMessage() != null && ex.getMessage().contains("phase=tcp ");
+        if (ex == null || ex.getMessage() == null) return false;
+        String msg = ex.getMessage();
+        if (msg.contains("phase=tcp ")) return true;
+        return msg.contains("phase=native-oob ")
+                && !msg.contains("ProtectRejected")
+                && !msg.contains("NetworkBind");
     }
 
     private static boolean isAuthOrPinFailure(Throwable ex) {
@@ -658,6 +677,18 @@ public final class ColgramMasqueVpnService extends VpnService {
         }
     }
 
+    public static Intent start(Context context, String bind, String edge, String socks,
+                               ResultReceiver receiver, String hintEdgeIp, String hintTlsMode) {
+        START_HINT_EDGE.set(hintEdgeIp);
+        START_HINT_MODE.set(hintTlsMode);
+        try {
+            return start(context, bind, edge, socks, receiver);
+        } finally {
+            START_HINT_EDGE.remove();
+            START_HINT_MODE.remove();
+        }
+    }
+
     public static Intent start(Context context, String bind, String edge, String socks, ResultReceiver receiver) {
         Intent consent;
         try {
@@ -682,6 +713,14 @@ public final class ColgramMasqueVpnService extends VpnService {
             intent.putExtra(EXTRA_EXCLUDE_STOCK_TG, ColgramConfig.isExcludeStockTelegramFromVpn());
             intent.putExtra(EXTRA_V2_MODE, ColgramConfig.isNetPulseMobileV2Enabled());
         } catch (Throwable ignored) {}
+        String hintEdge = START_HINT_EDGE.get();
+        if (hintEdge != null && !hintEdge.trim().isEmpty()) {
+            intent.putExtra(EXTRA_HINT_EDGE_IP, hintEdge.trim());
+        }
+        String hintMode = START_HINT_MODE.get();
+        if (hintMode != null && !hintMode.trim().isEmpty()) {
+            intent.putExtra(EXTRA_HINT_TLS_MODE, hintMode.trim());
+        }
         if (receiver != null) intent.putExtra("status_receiver", receiver);
         android.content.ComponentName component;
         try {
@@ -764,8 +803,9 @@ public final class ColgramMasqueVpnService extends VpnService {
             return false;
         }
         try {
-            return getSharedPreferences(PREFS_ALWAYS_ON, MODE_PRIVATE)
-                    .getBoolean(KEY_ALWAYS_ON_ACTIVE, false);
+            return ColgramConfig.safeGetBoolean(
+                    getSharedPreferences(PREFS_ALWAYS_ON, MODE_PRIVATE),
+                    KEY_ALWAYS_ON_ACTIVE, false);
         } catch (Throwable ignored) {
             return false;
         }
@@ -874,6 +914,25 @@ public final class ColgramMasqueVpnService extends VpnService {
             handler.post(heartbeat);
             return START_STICKY;
         }
+        lastPhysicalHandle = -1L;
+        sessionEverReachedUp = false;
+        midBootstrapTopologyRestarts = 0;
+        lastMidBootstrapTopologyRestartMs = 0L;
+        try {
+            org.colgram.core.net.MasqueTlsDialer.setActivePhysicalNetwork(null, 0L);
+        } catch (Throwable ignored) {}
+        if (intent != null) {
+            String hintEdge = intent.getStringExtra(EXTRA_HINT_EDGE_IP);
+            if (hintEdge != null && !hintEdge.trim().isEmpty()) {
+                lastV2WorkingEdgeIp = hintEdge.trim();
+            }
+            String hintModeRaw = intent.getStringExtra(EXTRA_HINT_TLS_MODE);
+            if (hintModeRaw != null && !hintModeRaw.trim().isEmpty()) {
+                try {
+                    lastV2WorkingTlsMode = org.colgram.core.net.MasqueTlsDialer.TlsMode.valueOf(hintModeRaw.trim());
+                } catch (IllegalArgumentException ignored) {}
+            }
+        }
         boolean hadPreviousSession = hadPriorCleanup || running || tun != null
                 || (worker != null && worker.isAlive());
         if (hadPreviousSession) {
@@ -914,9 +973,9 @@ public final class ColgramMasqueVpnService extends VpnService {
         final String socks;
         if (alwaysOnRestore) {
             android.content.SharedPreferences sp = getSharedPreferences(PREFS_ALWAYS_ON, MODE_PRIVATE);
-            bind = sp.getString(KEY_ALWAYS_ON_BIND, null);
-            edge = sp.getString(KEY_ALWAYS_ON_EDGE, null);
-            socks = sp.getString(KEY_ALWAYS_ON_SOCKS, null);
+            bind = ColgramConfig.safeGetString(sp, KEY_ALWAYS_ON_BIND, null);
+            edge = ColgramConfig.safeGetString(sp, KEY_ALWAYS_ON_EDGE, null);
+            socks = ColgramConfig.safeGetString(sp, KEY_ALWAYS_ON_SOCKS, null);
         } else {
             bind = intent.getStringExtra("bind");
             edge = intent.getStringExtra("edge");
@@ -982,9 +1041,17 @@ public final class ColgramMasqueVpnService extends VpnService {
             synchronized (ColgramMasqueVpnService.this) {
                 pendingNetworkReconnect = null;
                 if (userStopped || cleanupScheduled.get()) return;
-                if (!reason.startsWith("network")) {
+                if ("v2-data-plane-blackout".equals(reason)
+                        || reason.contains("zero-rx")
+                        || reason.contains("post-tun-ping")) {
+                    lastV2WorkingEdgeIp = null;
+                    lastV2WorkingTlsMode = null;
+                }
+                if ("bootstrap-network-changed".equals(reason)) {
+                    // Mid-bootstrap topology switch: never reset reconnectFailures during an active retry storm.
+                } else if (!reason.startsWith("network")) {
                     reconnectFailures++;
-                } else {
+                } else if (sessionEverReachedUp) {
                     reconnectFailures = 0;
                 }
                 failuresSnapshot = reconnectFailures;
@@ -1060,7 +1127,8 @@ public final class ColgramMasqueVpnService extends VpnService {
             if (address == null || address.isEmpty()) throw new IllegalStateException(nativeFailure());
             InetAddress ip = InetAddress.getByName(address);
             if (!(ip instanceof Inet4Address)) throw new IllegalStateException("WARP не выдал IPv4-адрес");
-            report(ColgramWarpState.STARTING, null, "trace");
+            report(retryAttempt > 0 ? ColgramWarpState.RECONNECTING : ColgramWarpState.STARTING,
+                    retryAttempt > 0 ? "Переподключение WARP…" : null, "trace");
             String trace = ColgramMasqueNative.trace(); // The SAME session, not a second measurement.
             if (!current(attempt)) return;
             if (!ColgramMasqueNative.traceIsWarpOn(trace)) {
@@ -1113,6 +1181,9 @@ public final class ColgramMasqueVpnService extends VpnService {
                 if (!current(attempt)) { descriptor.close(); return; }
                 tun = descriptor;
                 running = true;
+                sessionEverReachedUp = true;
+                midBootstrapTopologyRestarts = 0;
+                lastMidBootstrapTopologyRestartMs = 0L;
                 consecutiveHeartbeatMisses = 0;
                 consecutiveBlackoutChecks = 0;
                 reconnectFailures = 0;
@@ -1149,17 +1220,19 @@ public final class ColgramMasqueVpnService extends VpnService {
         } catch (Throwable error) {
             if (current(attempt)) {
                 running = false;
+                int retryLimit = sessionEverReachedUp ? MAX_RECONNECT_FAILURES : MAX_INITIAL_STARTUP_RETRIES;
                 if (!userStopped && !cleanupScheduled.get()
                         && isRecoverableBootstrapError(error)
-                        && reconnectFailures < MAX_RECONNECT_FAILURES) {
+                        && reconnectFailures < retryLimit) {
                     scheduleReconnect("bootstrap:" + error.getClass().getSimpleName(), 1_000L);
                     return;
                 }
                 fail(error.getMessage() == null ? "Ошибка запуска WARP" : error.getMessage());
             }
         } finally {
+            int finalRetryLimit = sessionEverReachedUp ? MAX_RECONNECT_FAILURES : MAX_INITIAL_STARTUP_RETRIES;
             if (generation == attempt && (userStopped || cleanupScheduled.get() || terminalReported
-                    || reconnectFailures >= MAX_RECONNECT_FAILURES)) {
+                    || reconnectFailures >= finalRetryLimit)) {
                 final int stopId = lastStartId;
                 stopTunnel();
                 postGuardedStopSelf(generation, stopId);
@@ -1248,10 +1321,31 @@ public final class ColgramMasqueVpnService extends VpnService {
         }
     }
 
+    private static void addV2LegUnique(java.util.List<V2DialLeg> legs,
+                                       String edgeIp,
+                                       int port,
+                                       org.colgram.core.net.MasqueTlsDialer.TlsMode mode,
+                                       long delayMs) {
+        if (legs == null || edgeIp == null || edgeIp.isEmpty() || mode == null) return;
+        if (mode == org.colgram.core.net.MasqueTlsDialer.TlsMode.NO_SNI && isSniRequiredV2Edge(edgeIp)) {
+            return;
+        }
+        for (int i = 0; i < legs.size(); i++) {
+            V2DialLeg cur = legs.get(i);
+            if (cur.port == port && cur.mode == mode && edgeIp.equalsIgnoreCase(cur.edgeIp)) {
+                return;
+            }
+        }
+        legs.add(new V2DialLeg(edgeIp, port, mode, delayMs, isIpv6Edge(edgeIp)));
+    }
+
     private org.colgram.core.net.MasqueH2Carrier raceV2Edges(
+            final String[] allEdges,
             final String[] phase1Edges,
             final String customHost,
             final int customPort,
+            final String hintEdgeIp,
+            final org.colgram.core.net.MasqueTlsDialer.TlsMode hintTlsMode,
             final org.colgram.core.net.MasqueIdentityStore.Identity identity,
             final org.colgram.core.net.MasqueTlsDialer.TlsMode[] modes,
             final org.colgram.core.net.MasqueIdentityStore.ProtectSocket preDialProtect,
@@ -1266,68 +1360,75 @@ public final class ColgramMasqueVpnService extends VpnService {
         if (phase1Edges == null || phase1Edges.length == 0) return null;
         final boolean nativeOobAvail = hasMode(modes, org.colgram.core.net.MasqueTlsDialer.TlsMode.NATIVE_OOB_SPLIT);
         String v6Edge = null;
-        String v4Edge = null;
+        String v4Edge1 = null;
+        String v4Edge2 = null;
         for (String e : phase1Edges) {
             if (e == null || e.isEmpty()) continue;
             if (isIpv6Edge(e)) {
                 if (v6Edge == null) v6Edge = e;
             } else {
-                if (v4Edge == null) v4Edge = e;
+                if (v4Edge1 == null) v4Edge1 = e;
+                else if (v4Edge2 == null && !v4Edge1.equalsIgnoreCase(e)) v4Edge2 = e;
             }
         }
-        final java.util.List<V2DialLeg> legs = new java.util.ArrayList<>(6);
-        if (v6Edge != null && v4Edge != null && (customHost == null || customHost.isEmpty())) {
-            legs.add(new V2DialLeg(v6Edge, 443, org.colgram.core.net.MasqueTlsDialer.TlsMode.NO_SNI, 0L, true));
-            legs.add(new V2DialLeg(v4Edge, 443, org.colgram.core.net.MasqueTlsDialer.TlsMode.NO_SNI, 30L, false));
-            if (nativeOobAvail) {
-                legs.add(new V2DialLeg(v6Edge, 443, org.colgram.core.net.MasqueTlsDialer.TlsMode.NATIVE_OOB_SPLIT, 60L, true));
-                legs.add(new V2DialLeg(v4Edge, 443, org.colgram.core.net.MasqueTlsDialer.TlsMode.NATIVE_OOB_SPLIT, 120L, false));
-            } else {
-                legs.add(new V2DialLeg(v4Edge, 443, org.colgram.core.net.MasqueTlsDialer.TlsMode.RECORD_SPLIT, 60L, false));
-                legs.add(new V2DialLeg(v4Edge, 443, org.colgram.core.net.MasqueTlsDialer.TlsMode.RECORD_SPLIT, 120L, false));
+        if (allEdges != null && (customHost == null || customHost.isEmpty())) {
+            for (String e : allEdges) {
+                if (e == null || e.isEmpty()) continue;
+                if (isIpv6Edge(e)) {
+                    if (v6Edge == null) v6Edge = e;
+                } else {
+                    if (v4Edge1 == null) v4Edge1 = e;
+                    else if (v4Edge2 == null && !v4Edge1.equalsIgnoreCase(e)) v4Edge2 = e;
+                }
             }
-            legs.add(new V2DialLeg(v6Edge, 443, org.colgram.core.net.MasqueTlsDialer.TlsMode.NO_SNI, 300L, true));
-            legs.add(new V2DialLeg(v6Edge, 443,
-                    nativeOobAvail ? org.colgram.core.net.MasqueTlsDialer.TlsMode.NATIVE_OOB_SPLIT
-                            : org.colgram.core.net.MasqueTlsDialer.TlsMode.NO_SNI,
-                    550L, true));
-        } else if (phase1Edges.length == 1 || (customHost != null && !customHost.isEmpty())) {
-            String edgeIp = phase1Edges[0];
-            int port = (customHost != null && !customHost.isEmpty() && customHost.equalsIgnoreCase(edgeIp))
-                    ? customPort : 443;
-            boolean ipv6 = isIpv6Edge(edgeIp);
-            boolean sniRequired = isSniRequiredV2Edge(edgeIp);
-            long[] singleDelays = {0L, 60L, 180L, 300L};
-            int mi = 0;
-            for (org.colgram.core.net.MasqueTlsDialer.TlsMode m : modes) {
-                if (sniRequired && m == org.colgram.core.net.MasqueTlsDialer.TlsMode.NO_SNI) continue;
-                long delayMs = mi < singleDelays.length ? singleDelays[mi] : 300L;
-                legs.add(new V2DialLeg(edgeIp, port, m, delayMs, ipv6));
-                mi++;
+        }
+        final java.util.List<V2DialLeg> legs = new java.util.ArrayList<>(8);
+        if (customHost == null || customHost.isEmpty()) {
+            boolean hintAdded = false;
+            if (hintEdgeIp != null && !hintEdgeIp.isEmpty() && hintTlsMode != null
+                    && (hintTlsMode != org.colgram.core.net.MasqueTlsDialer.TlsMode.NATIVE_OOB_SPLIT || nativeOobAvail)
+                    && !(hintTlsMode == org.colgram.core.net.MasqueTlsDialer.TlsMode.NO_SNI && isSniRequiredV2Edge(hintEdgeIp))) {
+                addV2LegUnique(legs, hintEdgeIp, 443, hintTlsMode, 0L);
+                hintAdded = !legs.isEmpty();
             }
-            if (!sniRequired) {
-                legs.add(new V2DialLeg(edgeIp, port, org.colgram.core.net.MasqueTlsDialer.TlsMode.NO_SNI, 350L, ipv6));
+            if (v6Edge != null) {
+                addV2LegUnique(legs, v6Edge, 443, org.colgram.core.net.MasqueTlsDialer.TlsMode.NO_SNI,
+                        hintAdded ? 25L : 0L);
+            }
+            if (v4Edge1 != null) {
+                addV2LegUnique(legs, v4Edge1, 443, org.colgram.core.net.MasqueTlsDialer.TlsMode.NO_SNI,
+                        (v6Edge == null && !hintAdded) ? 0L : 30L);
+                addV2LegUnique(legs, v4Edge1, 443, org.colgram.core.net.MasqueTlsDialer.TlsMode.RECORD_SPLIT, 60L);
+                if (nativeOobAvail) {
+                    addV2LegUnique(legs, v4Edge1, 443, org.colgram.core.net.MasqueTlsDialer.TlsMode.NATIVE_OOB_SPLIT, 90L);
+                }
+                addV2LegUnique(legs, v4Edge1, 443, org.colgram.core.net.MasqueTlsDialer.TlsMode.PLAIN, 180L);
+            }
+            if (v6Edge != null && nativeOobAvail) {
+                addV2LegUnique(legs, v6Edge, 443, org.colgram.core.net.MasqueTlsDialer.TlsMode.NATIVE_OOB_SPLIT, 120L);
+            }
+            if (v4Edge2 != null) {
+                addV2LegUnique(legs, v4Edge2, 443, org.colgram.core.net.MasqueTlsDialer.TlsMode.RECORD_SPLIT, 120L);
+                addV2LegUnique(legs, v4Edge2, 443, org.colgram.core.net.MasqueTlsDialer.TlsMode.NO_SNI, 150L);
+                if (!nativeOobAvail) {
+                    addV2LegUnique(legs, v4Edge2, 443, org.colgram.core.net.MasqueTlsDialer.TlsMode.PLAIN, 210L);
+                }
             }
         } else {
-            String e0 = phase1Edges[0];
-            String e1 = phase1Edges[1];
-            boolean v60 = isIpv6Edge(e0);
-            boolean v61 = isIpv6Edge(e1);
-            org.colgram.core.net.MasqueTlsDialer.TlsMode m0 = isSniRequiredV2Edge(e0)
-                    ? org.colgram.core.net.MasqueTlsDialer.TlsMode.RECORD_SPLIT
-                    : org.colgram.core.net.MasqueTlsDialer.TlsMode.NO_SNI;
-            org.colgram.core.net.MasqueTlsDialer.TlsMode m1 = isSniRequiredV2Edge(e1)
-                    ? org.colgram.core.net.MasqueTlsDialer.TlsMode.RECORD_SPLIT
-                    : org.colgram.core.net.MasqueTlsDialer.TlsMode.NO_SNI;
-            org.colgram.core.net.MasqueTlsDialer.TlsMode alt = nativeOobAvail
-                    ? org.colgram.core.net.MasqueTlsDialer.TlsMode.NATIVE_OOB_SPLIT
-                    : org.colgram.core.net.MasqueTlsDialer.TlsMode.RECORD_SPLIT;
-            legs.add(new V2DialLeg(e0, 443, m0, 0L, v60));
-            legs.add(new V2DialLeg(e1, 443, m1, 30L, v61));
-            legs.add(new V2DialLeg(e0, 443, alt, 60L, v60));
-            legs.add(new V2DialLeg(e1, 443, alt, 120L, v61));
-            legs.add(new V2DialLeg(e0, 443, org.colgram.core.net.MasqueTlsDialer.TlsMode.RECORD_SPLIT, 240L, v60));
-            legs.add(new V2DialLeg(e0, 443, org.colgram.core.net.MasqueTlsDialer.TlsMode.PLAIN, 360L, v60));
+            String edgeIp = phase1Edges[0];
+            int port = customHost.equalsIgnoreCase(edgeIp) ? customPort : 443;
+            boolean sniRequired = isSniRequiredV2Edge(edgeIp);
+            if (hintTlsMode != null && edgeIp.equalsIgnoreCase(hintEdgeIp)
+                    && (hintTlsMode != org.colgram.core.net.MasqueTlsDialer.TlsMode.NATIVE_OOB_SPLIT || nativeOobAvail)
+                    && !(sniRequired && hintTlsMode == org.colgram.core.net.MasqueTlsDialer.TlsMode.NO_SNI)) {
+                addV2LegUnique(legs, edgeIp, port, hintTlsMode, 0L);
+            }
+            long[] singleDelays = {0L, 60L, 150L, 240L};
+            for (org.colgram.core.net.MasqueTlsDialer.TlsMode m : modes) {
+                if (sniRequired && m == org.colgram.core.net.MasqueTlsDialer.TlsMode.NO_SNI) continue;
+                long delayMs = legs.size() < singleDelays.length ? singleDelays[legs.size()] : 240L;
+                addV2LegUnique(legs, edgeIp, port, m, delayMs);
+            }
         }
         return runV2LegRace(legs, identity, preDialProtect, cellular, dialDeadlineNs, attempt,
                 dialCancelled, handlerBridge, lastErrRef, primaryAuthOrPinFailure,
@@ -1339,6 +1440,7 @@ public final class ColgramMasqueVpnService extends VpnService {
             final String[] phase1Edges,
             final String customHost,
             final int customPort,
+            final org.colgram.core.net.MasqueTlsDialer.TlsMode[] modes,
             final org.colgram.core.net.MasqueIdentityStore.Identity identity,
             final org.colgram.core.net.MasqueIdentityStore.ProtectSocket preDialProtect,
             final boolean cellular,
@@ -1351,6 +1453,7 @@ public final class ColgramMasqueVpnService extends VpnService {
             final java.util.concurrent.atomic.AtomicBoolean v6TcpUnreachable,
             final long raceBudgetMs) {
         if (allEdges == null || allEdges.length == 0) return null;
+        final boolean nativeOobAvail = hasMode(modes, org.colgram.core.net.MasqueTlsDialer.TlsMode.NATIVE_OOB_SPLIT);
         String v6Edge = null;
         String primaryV4 = null;
         if (phase1Edges != null) {
@@ -1361,7 +1464,7 @@ public final class ColgramMasqueVpnService extends VpnService {
                 }
             }
         }
-        java.util.List<String> nextV4 = new java.util.ArrayList<>(2);
+        java.util.List<String> otherV4 = new java.util.ArrayList<>(4);
         int maxEdges = Math.min(allEdges.length, 6);
         for (int i = 0; i < maxEdges; i++) {
             String e = allEdges[i];
@@ -1369,41 +1472,46 @@ public final class ColgramMasqueVpnService extends VpnService {
             if (isIpv6Edge(e)) {
                 if (v6Edge == null) v6Edge = e;
             } else {
-                if (!containsEdgeIgnoreCase(phase1Edges, e) && nextV4.size() < 2) {
-                    nextV4.add(e);
+                if (primaryV4 == null) {
+                    primaryV4 = e;
+                } else if (!primaryV4.equalsIgnoreCase(e) && !otherV4.contains(e)) {
+                    otherV4.add(e);
                 }
-                if (primaryV4 == null) primaryV4 = e;
             }
         }
-        final java.util.List<V2DialLeg> legs = new java.util.ArrayList<>(6);
+        final java.util.List<V2DialLeg> legs = new java.util.ArrayList<>(8);
         if (v6Edge != null && (v6TcpUnreachable == null || !v6TcpUnreachable.get())) {
             int v6Port = (customHost != null && !customHost.isEmpty() && customHost.equalsIgnoreCase(v6Edge))
                     ? customPort : 443;
-            if (!isSniRequiredV2Edge(v6Edge)) {
-                legs.add(new V2DialLeg(v6Edge, v6Port, org.colgram.core.net.MasqueTlsDialer.TlsMode.NO_SNI, 0L, true));
-            }
-            legs.add(new V2DialLeg(v6Edge, v6Port, org.colgram.core.net.MasqueTlsDialer.TlsMode.RECORD_SPLIT, 80L, true));
+            addV2LegUnique(legs, v6Edge, v6Port, org.colgram.core.net.MasqueTlsDialer.TlsMode.RECORD_SPLIT, 0L);
+            addV2LegUnique(legs, v6Edge, v6Port, org.colgram.core.net.MasqueTlsDialer.TlsMode.PLAIN, 120L);
         }
-        long[] nextV4Delays = {0L, 60L};
-        for (int i = 0; i < nextV4.size(); i++) {
-            String e = nextV4.get(i);
+        // Prioritize remaining IPv4 edges (including .4 and .5, which Phase 1 didn't try).
+        int startIdx = (otherV4.size() >= 3) ? 1 : 0;
+        long delay = 0L;
+        for (int i = startIdx; i < otherV4.size(); i++) {
+            String e = otherV4.get(i);
             int port = (customHost != null && !customHost.isEmpty() && customHost.equalsIgnoreCase(e))
                     ? customPort : 443;
-            org.colgram.core.net.MasqueTlsDialer.TlsMode m = isSniRequiredV2Edge(e)
-                    ? org.colgram.core.net.MasqueTlsDialer.TlsMode.RECORD_SPLIT
-                    : org.colgram.core.net.MasqueTlsDialer.TlsMode.NO_SNI;
-            legs.add(new V2DialLeg(e, port, m, nextV4Delays[i], false));
+            addV2LegUnique(legs, e, port, org.colgram.core.net.MasqueTlsDialer.TlsMode.RECORD_SPLIT, delay);
+            addV2LegUnique(legs, e, port, org.colgram.core.net.MasqueTlsDialer.TlsMode.NO_SNI, delay + 60L);
+            addV2LegUnique(legs, e, port, org.colgram.core.net.MasqueTlsDialer.TlsMode.PLAIN, delay + 120L);
+            if (nativeOobAvail && i == startIdx) {
+                addV2LegUnique(legs, e, port, org.colgram.core.net.MasqueTlsDialer.TlsMode.NATIVE_OOB_SPLIT, delay + 180L);
+            }
+            delay += 60L;
         }
-        String v4ForFallbackModes = (customHost == null || customHost.isEmpty())
-                ? primaryV4
-                : (!nextV4.isEmpty() ? nextV4.get(0) : primaryV4);
-        if (v4ForFallbackModes != null) {
-            int port = (customHost != null && !customHost.isEmpty() && customHost.equalsIgnoreCase(v4ForFallbackModes))
+        if (startIdx > 0 && !otherV4.isEmpty()) {
+            String secondV4 = otherV4.get(0);
+            int port = (customHost != null && !customHost.isEmpty() && customHost.equalsIgnoreCase(secondV4))
                     ? customPort : 443;
-            legs.add(new V2DialLeg(v4ForFallbackModes, port,
-                    org.colgram.core.net.MasqueTlsDialer.TlsMode.RECORD_SPLIT, 120L, false));
-            legs.add(new V2DialLeg(v4ForFallbackModes, port,
-                    org.colgram.core.net.MasqueTlsDialer.TlsMode.PLAIN, 240L, false));
+            addV2LegUnique(legs, secondV4, port, org.colgram.core.net.MasqueTlsDialer.TlsMode.PLAIN, 180L);
+        }
+        if (legs.isEmpty() && primaryV4 != null) {
+            int port = (customHost != null && !customHost.isEmpty() && customHost.equalsIgnoreCase(primaryV4))
+                    ? customPort : 443;
+            addV2LegUnique(legs, primaryV4, port, org.colgram.core.net.MasqueTlsDialer.TlsMode.RECORD_SPLIT, 0L);
+            addV2LegUnique(legs, primaryV4, port, org.colgram.core.net.MasqueTlsDialer.TlsMode.PLAIN, 90L);
         }
         return runV2LegRace(legs, identity, preDialProtect, cellular, dialDeadlineNs, attempt,
                 dialCancelled, handlerBridge, lastErrRef, primaryAuthOrPinFailure,
@@ -1657,6 +1765,30 @@ public final class ColgramMasqueVpnService extends VpnService {
         }
     }
 
+    private void scheduleAsyncV2Ipv6Upgrade(final org.colgram.core.net.MasqueIdentityStore.ProtectSocket vpnProtect) {
+        if (!v2Ipv6UpgradeInFlight.compareAndSet(false, true)) return;
+        Thread t = new Thread(() -> {
+            try {
+                if (!running || userStopped || cleanupScheduled.get()) return;
+                long deadlineNs = System.nanoTime() + (V2_ENROL_BUDGET_MS * 1_000_000L);
+                org.colgram.core.net.MasqueIdentityStore.Identity upgraded =
+                        org.colgram.core.net.MasqueIdentityStore.loadOrUpgradeIpv6(
+                                getApplicationContext(), deadlineNs, vpnProtect);
+                if (upgraded != null && upgraded.hasTunnelIpv6()) {
+                    Log.i(TAG, "WARP V2 async IPv6 identity upgrade OK v6=" + upgraded.tunnelIpv6Str);
+                }
+            } catch (Throwable ex) {
+                Log.w(TAG, "WARP V2 async IPv6 upgrade deferred: " + ex.getMessage());
+            } finally {
+                v2Ipv6UpgradeInFlight.set(false);
+            }
+        }, "colgram-masque-v6-upgrade");
+        t.setDaemon(true);
+        t.setUncaughtExceptionHandler((th, e) ->
+                Log.w(TAG, "uncaught in colgram-masque-v6-upgrade: " + e.getClass().getSimpleName()));
+        t.start();
+    }
+
     private void bootstrapV2(long attempt, int retryAttempt) throws Exception {
         // CG54 P0: When tun == null (cold start or after oldTun.close()), netd/FwmarkServer has NOT
         // authorized VpnService.protect() yet (it returns false until builder.establish() succeeds!).
@@ -1673,13 +1805,20 @@ public final class ColgramMasqueVpnService extends VpnService {
         android.net.ConnectivityManager cmPre =
                 (android.net.ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
         android.net.Network physicalPre = findBestPhysicalNetwork(cmPre);
+        boolean thirdPartyVpnPre = (tun == null) && hasActiveExternalVpn(cmPre);
         if (physicalPre != null) {
             if (lastPhysicalHandle == -1L) {
                 lastPhysicalHandle = networkHandleOf(physicalPre);
             }
+        }
+        if (physicalPre != null && !thirdPartyVpnPre) {
             try {
                 org.colgram.core.net.MasqueTlsDialer.setActivePhysicalNetwork(
-                        physicalPre, physicalPre.getNetworkHandle());
+                        physicalPre, networkHandleOf(physicalPre));
+            } catch (Throwable ignored) {}
+        } else {
+            try {
+                org.colgram.core.net.MasqueTlsDialer.setActivePhysicalNetwork(null, 0L);
             } catch (Throwable ignored) {}
         }
         boolean cellular = isPhysicalNetworkCellular(cmPre, physicalPre);
@@ -1691,18 +1830,22 @@ public final class ColgramMasqueVpnService extends VpnService {
         Log.i(TAG, "bootstrapV2 start gen=" + attempt + " retry=" + retryAttempt
                 + " preProtect=" + (preDialProtect != null ? "socket+fd" : "route-exclude+post-establish")
                 + " nativeOob=" + nativeDesyncAvail + " cellular=" + cellular
+                + " extVpn=" + thirdPartyVpnPre
+                + " hint=" + (lastV2WorkingEdgeIp == null ? "none" : (lastV2WorkingEdgeIp + "/" + lastV2WorkingTlsMode))
                 + " override=" + (explicitEdgeOverride == null ? "none" : explicitEdgeOverride));
 
         long enrolDeadlineNs = System.nanoTime() + (V2_ENROL_BUDGET_MS * 1_000_000L);
         org.colgram.core.net.MasqueIdentityStore.Identity identity =
-                org.colgram.core.net.MasqueIdentityStore.loadOrUpgradeIpv6(
-                        getApplicationContext(), enrolDeadlineNs, preDialProtect);
+                org.colgram.core.net.MasqueIdentityStore.loadOrEnrol(
+                        getApplicationContext(), enrolDeadlineNs, preDialProtect,
+                        dialCancelled, activeDialSockets);
         if (identity == null) {
             throw new IllegalStateException("Не удалось получить ключ WARP MASQUE");
         }
         if (!current(attempt) || dialCancelled.get()) return;
 
-        report(ColgramWarpState.STARTING, null, "dialing");
+        report(retryAttempt > 0 ? ColgramWarpState.RECONNECTING : ColgramWarpState.STARTING,
+                retryAttempt > 0 ? "Переподключение WARP…" : null, "dialing");
         String customHost = "";
         int customPort = 443;
         if (explicitEdgeOverride != null && !explicitEdgeOverride.trim().isEmpty()) {
@@ -1798,11 +1941,12 @@ public final class ColgramMasqueVpnService extends VpnService {
                     new java.util.concurrent.atomic.AtomicBoolean(false);
             final org.colgram.core.net.MasqueIdentityStore.Identity curId = identity;
 
-            // Phase 1: parallel mode×edge Happy Eyeballs race across native IPv6 2606:4700:103::
-            // and primary IPv4 (or all modes on a custom override) so any blackholed path/port fails fast.
+            // Phase 1: parallel mode×edge Happy Eyeballs race across warm hint, native IPv6,
+            // and >=2 IPv4 edges with NO_SNI + RECORD_SPLIT + NATIVE_OOB_SPLIT + PLAIN.
             String[] phase1Edges = selectV2Phase1Edges(edges, finalCustomHost);
             if (phase1Edges.length > 0 && current(attempt) && !dialCancelled.get()) {
-                opened = raceV2Edges(phase1Edges, finalCustomHost, finalCustomPort, curId, modes,
+                opened = raceV2Edges(edges, phase1Edges, finalCustomHost, finalCustomPort,
+                        lastV2WorkingEdgeIp, lastV2WorkingTlsMode, curId, modes,
                         preDialProtect, cellular, dialDeadlineNs, attempt, dialCancelled,
                         handlerBridge, lastErrRef, primaryAuthOrPinFailure, v6TcpUnreachable);
             }
@@ -1810,7 +1954,7 @@ public final class ColgramMasqueVpnService extends VpnService {
             // Phase 2: parallel fallback race across remaining edges + alternate TLS modes.
             if (opened == null && current(attempt) && !dialCancelled.get()) {
                 opened = raceV2FallbackLegs(edges, phase1Edges, finalCustomHost, finalCustomPort,
-                        curId, preDialProtect, cellular, dialDeadlineNs, attempt, dialCancelled,
+                        modes, curId, preDialProtect, cellular, dialDeadlineNs, attempt, dialCancelled,
                         handlerBridge, lastErrRef, primaryAuthOrPinFailure, v6TcpUnreachable,
                         V2_PHASE2_RACE_BUDGET_MS);
             }
@@ -1824,8 +1968,9 @@ public final class ColgramMasqueVpnService extends VpnService {
                 Log.i(TAG, "bootstrapV2 primary edge SPKI/401/403; clearing cached identity and re-enrolling 1x");
                 org.colgram.core.net.MasqueIdentityStore.clearCached(getApplicationContext());
                 long reEnrolDeadlineNs = System.nanoTime() + (V2_ENROL_BUDGET_MS * 1_000_000L);
-                identity = org.colgram.core.net.MasqueIdentityStore.loadOrUpgradeIpv6(
-                        getApplicationContext(), reEnrolDeadlineNs, preDialProtect);
+                identity = org.colgram.core.net.MasqueIdentityStore.loadOrEnrol(
+                        getApplicationContext(), reEnrolDeadlineNs, preDialProtect,
+                        dialCancelled, activeDialSockets);
                 if (identity == null) {
                     throw new IllegalStateException("Не удалось обновить ключ WARP MASQUE");
                 }
@@ -1910,13 +2055,14 @@ public final class ColgramMasqueVpnService extends VpnService {
         }
         if (v6Bytes != null && v6Bytes.length == 16) {
             try {
-                boolean nativeOobOnLegacyV6 = edgeIsIpv6
-                        && android.os.Build.VERSION.SDK_INT < 33
-                        && opened.getTlsMode() == org.colgram.core.net.MasqueTlsDialer.TlsMode.NATIVE_OOB_SPLIT;
+                boolean legacyV6EdgeNeedsUncaptured = edgeIsIpv6
+                        && android.os.Build.VERSION.SDK_INT < 33;
                 builder.addAddress(InetAddress.getByAddress(v6Bytes), 128)
                         .addDnsServer("2606:4700:4700::1111");
                 if (!v6EdgeExcluded) {
-                    if (nativeOobOnLegacyV6) {
+                    if (legacyV6EdgeNeedsUncaptured) {
+                        // SDK < 33 lacks excludeRoute(IpPrefix); never install unexcluded ::/0
+                        // before postProtected is confirmed on an IPv6 carrier.
                         edgeOnUncapturedV6 = true;
                     } else {
                         builder.addRoute("::", 0);
@@ -1973,9 +2119,19 @@ public final class ColgramMasqueVpnService extends VpnService {
                 + " postProt=" + postProtected + " postTunPing=" + postTunPing
                 + " physHandle=" + lastPhysicalHandle);
         if (!postTunPing) {
+            lastV2WorkingEdgeIp = null;
+            lastV2WorkingTlsMode = null;
             try { descriptor.close(); } catch (Throwable ignored) {}
             opened.close("v2-post-tun-ping-failed");
             throw new java.io.IOException("phase=probe post-TUN PING failed (possible routing loop)");
+        }
+        lastV2WorkingEdgeIp = opened.getEdgeIp();
+        lastV2WorkingTlsMode = opened.getTlsMode();
+        if (physical != null) {
+            try {
+                org.colgram.core.net.MasqueTlsDialer.setActivePhysicalNetwork(
+                        physical, networkHandleOf(physical));
+            } catch (Throwable ignored) {}
         }
         FileOutputStream tunOut = new FileOutputStream(descriptor.getFileDescriptor());
         synchronized (this) {
@@ -1989,6 +2145,9 @@ public final class ColgramMasqueVpnService extends VpnService {
             v2Carrier = opened;
             v2TunOut = tunOut;
             running = true;
+            sessionEverReachedUp = true;
+            midBootstrapTopologyRestarts = 0;
+            lastMidBootstrapTopologyRestartMs = 0L;
             consecutiveHeartbeatMisses = 0;
             consecutiveBlackoutChecks = 0;
             lastHeartbeatZeroTrafficDelta = false;
@@ -2007,6 +2166,9 @@ public final class ColgramMasqueVpnService extends VpnService {
             } catch (Throwable ignored) {}
         }
         report(ColgramWarpState.UP, null);
+        if (!identity.hasTunnelIpv6()) {
+            scheduleAsyncV2Ipv6Upgrade(vpnProtect);
+        }
         handler.post(() -> {
             if (generation == attempt && running) {
                 foregroundSafe("WARP: защищённый канал подключён");
@@ -2390,7 +2552,22 @@ public final class ColgramMasqueVpnService extends VpnService {
                 scheduleDebouncedNetworkProbe(cm, prevHandle);
             } else if (prevHandle != -1L && !running && activeWorker != null && activeWorker.isAlive()
                     && !terminalReported) {
-                scheduleReconnect("network-changed", 0L);
+                long nowMs = android.os.SystemClock.elapsedRealtime();
+                boolean canRestart = false;
+                synchronized (this) {
+                    long sincePrev = nowMs - lastMidBootstrapTopologyRestartMs;
+                    if (midBootstrapTopologyRestarts < MAX_MID_BOOTSTRAP_TOPOLOGY_RESTARTS
+                            && (lastMidBootstrapTopologyRestartMs == 0L || sincePrev >= MID_BOOTSTRAP_TOPOLOGY_DEBOUNCE_MS)) {
+                        midBootstrapTopologyRestarts++;
+                        lastMidBootstrapTopologyRestartMs = nowMs;
+                        canRestart = true;
+                    }
+                }
+                if (canRestart) {
+                    scheduleReconnect("bootstrap-network-changed", MID_BOOTSTRAP_TOPOLOGY_DEBOUNCE_MS);
+                } else {
+                    Log.i(TAG, "skipping mid-bootstrap topology restart (restarts=" + midBootstrapTopologyRestarts + ")");
+                }
             }
         } catch (Throwable t) {
             Log.w(TAG, "onPhysicalTopologyEvent guarded: " + t.getClass().getSimpleName());
@@ -2459,6 +2636,30 @@ public final class ColgramMasqueVpnService extends VpnService {
         return network.hashCode();
     }
 
+    private static boolean hasActiveExternalVpn(android.net.ConnectivityManager cm) {
+        if (cm == null) return false;
+        try {
+            android.net.Network active = cm.getActiveNetwork();
+            if (active != null) {
+                android.net.NetworkCapabilities caps = cm.getNetworkCapabilities(active);
+                if (caps != null && caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) {
+                    return true;
+                }
+            }
+            android.net.Network[] all = cm.getAllNetworks();
+            if (all != null) {
+                for (android.net.Network net : all) {
+                    if (net == null) continue;
+                    android.net.NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+                    if (caps != null && caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) {
+                        return true;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
     private static android.net.Network findBestPhysicalNetwork(android.net.ConnectivityManager cm) {
         if (cm == null) return null;
         try {
@@ -2467,7 +2668,9 @@ public final class ColgramMasqueVpnService extends VpnService {
                 android.net.NetworkCapabilities caps = cm.getNetworkCapabilities(active);
                 if (caps != null
                         && caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-                        && caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                        && caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                        && caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                        && !caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)) {
                     return active;
                 }
             }
@@ -2484,22 +2687,31 @@ public final class ColgramMasqueVpnService extends VpnService {
                     continue;
                 }
                 android.net.LinkProperties lp = cm.getLinkProperties(net);
+                boolean validated = caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED);
                 boolean nonCaptive = !caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL);
                 boolean hasUsableLink = lp != null
                         && lp.getLinkAddresses() != null && !lp.getLinkAddresses().isEmpty()
                         && lp.getRoutes() != null && !lp.getRoutes().isEmpty();
                 int score = 0;
+                if (validated && nonCaptive) {
+                    score += 10_000;
+                } else if (nonCaptive) {
+                    score += 1_000;
+                }
+                if (hasUsableLink) {
+                    score += 500;
+                }
                 if (caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)) {
-                    score += (nonCaptive && hasUsableLink) ? 2000 : 300;
+                    score += 300;
                 } else if (caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET)) {
-                    score += (nonCaptive && hasUsableLink) ? 1800 : 200;
+                    score += 250;
                 } else if (caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR)) {
-                    score += 100;
+                    score += 150;
                 } else {
                     score += 50;
                 }
-                if (caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
-                    score += 400;
+                if (net.equals(active)) {
+                    score += 25;
                 }
                 if (score > bestScore) {
                     bestScore = score;
@@ -2533,6 +2745,13 @@ public final class ColgramMasqueVpnService extends VpnService {
         if (!cleanupScheduled.compareAndSet(false, true)) return;
         userStopped = true;
         ++generation; running = false;
+        sessionEverReachedUp = false;
+        midBootstrapTopologyRestarts = 0;
+        lastMidBootstrapTopologyRestartMs = 0L;
+        lastPhysicalHandle = -1L;
+        try {
+            org.colgram.core.net.MasqueTlsDialer.setActivePhysicalNetwork(null, 0L);
+        } catch (Throwable ignored) {}
         Log.i(TAG, "stopTunnel gen=" + generation + " tx=" + packetsHandled
                 + " rx=" + repliesWritten + " synthRej=" + syntheticRejects);
         handler.removeCallbacks(heartbeat);

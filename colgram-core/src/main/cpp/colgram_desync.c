@@ -852,6 +852,7 @@ static int try_bind_sock_network(int fd, int64_t network_handle) {
     if (rc != 0) {
         LOGW("android_setsocknetwork(handle=%lld, fd=%d) failed rc=%d errno=%d (%s)",
              (long long)network_handle, fd, rc, errno, strerror(errno));
+        return -1;
     }
     return 0;
 }
@@ -944,8 +945,9 @@ static jlong native_connect_impl(JNIEnv *env, jstring jIp, jint port,
         return 0;
     }
 
-    if (networkHandle != 0) {
-        (void)try_bind_sock_network(fd, (int64_t)networkHandle);
+    if (networkHandle != 0 && try_bind_sock_network(fd, (int64_t)networkHandle) != 0) {
+        close(fd);
+        return -2;
     }
 
     int rc = connect(fd, (const struct sockaddr *)&sa, sa_len);
@@ -1042,6 +1044,21 @@ Java_org_colgram_core_ColgramNativeDesync_nativeConnectBound(JNIEnv *env, jclass
                                                              jlong networkHandle) {
     (void)clazz;
     return native_connect_impl(env, jIp, port, timeoutMs, mssClamp, windowClamp, protector, networkHandle);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_org_colgram_core_ColgramNativeDesync_nativeProtectHandle(JNIEnv *env, jclass clazz,
+                                                              jlong handle, jobject protector) {
+    (void)clazz;
+    if (protector == NULL || handle <= 0) return JNI_FALSE;
+    DesyncConn *conn = conn_acquire(handle);
+    if (conn == NULL) return JNI_FALSE;
+    jboolean ok = JNI_FALSE;
+    if (!atomic_load_explicit(&conn->closed, memory_order_acquire) && conn->fd >= 0) {
+        ok = invoke_fd_protector(env, protector, conn->fd) ? JNI_TRUE : JNI_FALSE;
+    }
+    conn_release(conn);
+    return ok;
 }
 
 JNIEXPORT void JNICALL

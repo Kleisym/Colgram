@@ -75,6 +75,15 @@ public final class ColgramNativeDesync {
         }
     }
 
+    /** Signals that {@code android_setsocknetwork} rejected binding the native fd to the given handle. */
+    public static final class NetworkBindException extends IOException {
+        private static final long serialVersionUID = 1L;
+
+        public NetworkBindException(String msg) {
+            super(msg);
+        }
+    }
+
     private static final boolean LOADED;
     private static volatile String tempDirPath;
     private static volatile int selfTestFlags = -1;
@@ -366,6 +375,10 @@ public final class ColgramNativeDesync {
             handle = nativeConnect(ipLiteral, port, effTimeout,
                     safeMss, windowClamp, trackedProtector);
         }
+        if (handle == -2L) {
+            throw new NetworkBindException("Native network bind rejected handle=" + networkHandle
+                    + " for " + ipLiteral + ":" + port);
+        }
         if (handle <= 0L) {
             if (protectRejected.get()) {
                 throw new ProtectRejectedException("Native connect fd protector rejected " + ipLiteral + ":" + port);
@@ -590,6 +603,20 @@ public final class ColgramNativeDesync {
 
         public long getNativeHandle() {
             return handle;
+        }
+
+        /** Protects the open native socket fd via {@link FdProtector} (e.g. post-establish VpnService.protect). */
+        public boolean protectFd(FdProtector protector) {
+            if (protector == null || closed.get() || !LOADED || handle <= 0L) {
+                return false;
+            }
+            try {
+                return nativeProtectHandle(handle, protector);
+            } catch (UnsatisfiedLinkError | NoSuchMethodError ignored) {
+                return false;
+            } catch (Throwable ignored) {
+                return false;
+            }
         }
 
         /** Updates TCP keepalive and TCP_USER_TIMEOUT parameters cleanly on an open socket. */
@@ -918,6 +945,7 @@ public final class ColgramNativeDesync {
     private static native long nativeConnectBound(String ipLiteral, int port, int timeoutMs,
                                                   int mssClamp, int windowClamp,
                                                   FdProtector protector, long networkHandle);
+    private static native boolean nativeProtectHandle(long handle, FdProtector protector);
     private static native void nativeUnclampWindow(long handle);
     private static native boolean nativeIsSocketIdleClean(long handle);
     private static native boolean nativeIsTcpStalled(long handle);

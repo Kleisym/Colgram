@@ -34,12 +34,18 @@ import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.TimeZone;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLContext;
@@ -80,6 +86,8 @@ public final class MasqueIdentityStore {
     private static final long PER_ATTEMPT_CAP_MS = 2_000L;
     private static final long CERT_REFRESH_MARGIN_MS = 10L * 60_000L;
     private static final int MAX_HTTP_BODY_BYTES = 262_144;
+    private static final int API_RACE_WAVE_SIZE = 3;
+    private static final long[] API_RACE_STAGGER_MS = {0L, 150L, 300L};
 
     public static final String[] CF_API_IPS = {
             "8.47.69.0", "8.6.112.0", "162.159.143.174", "172.66.3.170",
@@ -234,6 +242,15 @@ public final class MasqueIdentityStore {
      */
     public static Identity loadOrEnrol(Context ctx, long deadlineNs, ProtectSocket protect)
             throws IOException {
+        return loadOrEnrol(ctx, deadlineNs, protect, null, null);
+    }
+
+    public static Identity loadOrEnrol(Context ctx,
+                                       long deadlineNs,
+                                       ProtectSocket protect,
+                                       AtomicBoolean cancelled,
+                                       Set<Socket> activeSockets)
+            throws IOException {
         Identity existing = loadCached(ctx);
         if (existing != null) {
             return existing;
@@ -243,6 +260,9 @@ public final class MasqueIdentityStore {
             if (existing != null) {
                 return existing;
             }
+            if (isCancelled(cancelled)) {
+                throw new IOException("phase=cancelled WARP MASQUE enrolment cancelled");
+            }
             long nowNs = System.nanoTime();
             long maxDeadlineNs = nowNs + TimeUnit.MILLISECONDS.toNanos(DEFAULT_ENROL_BUDGET_MS);
             long effectiveDeadlineNs = (deadlineNs > 0L)
@@ -251,7 +271,7 @@ public final class MasqueIdentityStore {
             if (effectiveDeadlineNs <= nowNs) {
                 throw new IOException("phase=enrol-post WARP MASQUE enrolment deadline already expired");
             }
-            Identity fresh = enrolFresh(effectiveDeadlineNs, protect);
+            Identity fresh = enrolFresh(effectiveDeadlineNs, protect, cancelled, activeSockets);
             cachedIdentity = fresh;
             MasqueTlsDialer.clearSslContextCache();
             persistIdentity(ctx, fresh);
@@ -266,6 +286,15 @@ public final class MasqueIdentityStore {
      */
     public static Identity loadOrUpgradeIpv6(Context ctx, long deadlineNs, ProtectSocket protect)
             throws IOException {
+        return loadOrUpgradeIpv6(ctx, deadlineNs, protect, null, null);
+    }
+
+    public static Identity loadOrUpgradeIpv6(Context ctx,
+                                             long deadlineNs,
+                                             ProtectSocket protect,
+                                             AtomicBoolean cancelled,
+                                             Set<Socket> activeSockets)
+            throws IOException {
         Identity existing = loadCached(ctx);
         if (existing != null && existing.hasTunnelIpv6()) {
             return existing;
@@ -274,6 +303,12 @@ public final class MasqueIdentityStore {
             existing = loadCached(ctx);
             if (existing != null && existing.hasTunnelIpv6()) {
                 return existing;
+            }
+            if (isCancelled(cancelled)) {
+                if (existing != null) {
+                    return existing;
+                }
+                throw new IOException("phase=cancelled WARP MASQUE enrolment cancelled");
             }
             long nowNs = System.nanoTime();
             long maxDeadlineNs = nowNs + TimeUnit.MILLISECONDS.toNanos(DEFAULT_ENROL_BUDGET_MS);
@@ -287,7 +322,7 @@ public final class MasqueIdentityStore {
                 throw new IOException("phase=enrol-post WARP MASQUE enrolment deadline already expired");
             }
             try {
-                Identity fresh = enrolFresh(effectiveDeadlineNs, protect);
+                Identity fresh = enrolFresh(effectiveDeadlineNs, protect, cancelled, activeSockets);
                 if (existing == null || fresh.hasTunnelIpv6()) {
                     cachedIdentity = fresh;
                     MasqueTlsDialer.clearSslContextCache();
@@ -325,10 +360,10 @@ public final class MasqueIdentityStore {
         try {
             SharedPreferences prefs = ctx.getSharedPreferences(prefsName, Context.MODE_PRIVATE);
             if (prefs == null) return null;
-            String privB64 = prefs.getString(KEY_H2_PRIV_B64, null);
-            String pubB64 = prefs.getString(KEY_H2_PUB_B64, null);
-            String peerB64 = prefs.getString(KEY_H2_PEER_SPKI_B64, null);
-            String v4 = prefs.getString(KEY_H2_TUNNEL_V4, null);
+            String privB64 = org.colgram.core.ColgramConfig.safeGetString(prefs, KEY_H2_PRIV_B64, null);
+            String pubB64 = org.colgram.core.ColgramConfig.safeGetString(prefs, KEY_H2_PUB_B64, null);
+            String peerB64 = org.colgram.core.ColgramConfig.safeGetString(prefs, KEY_H2_PEER_SPKI_B64, null);
+            String v4 = org.colgram.core.ColgramConfig.safeGetString(prefs, KEY_H2_TUNNEL_V4, null);
             if (isBlank(privB64) || isBlank(pubB64) || isBlank(peerB64) || isBlank(v4)) {
                 return null;
             }
@@ -344,7 +379,7 @@ public final class MasqueIdentityStore {
             kf.generatePublic(new X509EncodedKeySpec(pubDer));
             kf.generatePublic(new X509EncodedKeySpec(peerDer));
             X509Certificate cert = mintSelfSignedCert(privKey, pubDer);
-            String v6 = prefs.getString(KEY_H2_TUNNEL_V6, null);
+            String v6 = org.colgram.core.ColgramConfig.safeGetString(prefs, KEY_H2_TUNNEL_V6, null);
             byte[] v6Bytes = parseIpv6Bytes(v6);
             String v6Clean = (v6Bytes != null && v6 != null) ? v6.trim() : null;
             return new Identity(privKey, pubDer, encodeBase64(peerDer), ipHostOrder.intValue(),
@@ -371,7 +406,7 @@ public final class MasqueIdentityStore {
             } else {
                 editor.remove(KEY_H2_TUNNEL_V6);
             }
-            editor.apply();
+            editor.commit();
         } catch (Throwable ignored) {}
     }
 
@@ -390,12 +425,22 @@ public final class MasqueIdentityStore {
                         .remove(KEY_H2_PEER_SPKI_B64)
                         .remove(KEY_H2_TUNNEL_V4)
                         .remove(KEY_H2_TUNNEL_V6)
-                        .apply();
+                        .commit();
             }
         } catch (Throwable ignored) {}
     }
 
-    private static Identity enrolFresh(long deadlineNs, ProtectSocket protect) throws IOException {
+    private static boolean isCancelled(AtomicBoolean cancelled) {
+        return (cancelled != null && cancelled.get()) || Thread.currentThread().isInterrupted();
+    }
+
+    private static Identity enrolFresh(long deadlineNs,
+                                       ProtectSocket protect,
+                                       AtomicBoolean cancelled,
+                                       Set<Socket> activeSockets) throws IOException {
+        if (isCancelled(cancelled)) {
+            throw new IOException("phase=cancelled WARP MASQUE enrolment cancelled");
+        }
         KeyPair kp;
         try {
             KeyPairGenerator kpg = KeyPairGenerator.getInstance("EC");
@@ -423,7 +468,11 @@ public final class MasqueIdentityStore {
                 + "}";
 
         String regResp = callCloudflareApi(
-                "enrol-post", "POST", "/v0a4471/reg", null, regBody, deadlineNs, protect);
+                "enrol-post", "POST", "/v0a4471/reg", null, regBody,
+                deadlineNs, protect, cancelled, activeSockets);
+        if (isCancelled(cancelled)) {
+            throw new IOException("phase=cancelled WARP MASQUE enrolment cancelled after POST");
+        }
         String accountId = extractJsonString(regResp, "id");
         String token = extractJsonString(regResp, "token");
         if (isBlank(accountId) || isBlank(token)) {
@@ -442,7 +491,8 @@ public final class MasqueIdentityStore {
                 + "\"tunnel_type\":\"masque\""
                 + "}";
         String patchResp = callCloudflareApi(
-                "enrol-patch", "PATCH", "/v0a4471/reg/" + accountId, token, patchBody, deadlineNs, protect);
+                "enrol-patch", "PATCH", "/v0a4471/reg/" + accountId, token, patchBody,
+                deadlineNs, protect, cancelled, activeSockets);
 
         String v4Str = extractInterfaceIpv4(patchResp);
         Integer parsedIp = parseIpv4HostOrder(v4Str);
@@ -497,25 +547,42 @@ public final class MasqueIdentityStore {
         return order;
     }
 
-    private static List<MasqueTlsDialer.TlsMode> buildApiModes(String ip, ProtectSocket protect) {
+    private static List<MasqueTlsDialer.TlsMode> buildApiModesForLane(String ip,
+                                                                    ProtectSocket protect,
+                                                                    int laneIdx) {
         List<MasqueTlsDialer.TlsMode> modes = new ArrayList<>(3);
         MasqueTlsDialer.TlsMode remembered = lastWorkingCfApiMode;
         boolean nativeOk = (protect == null || protect.supportsFdProtect()) && isNativeDesyncAvailable();
-        if (remembered != null && ip.equals(lastWorkingCfApiIp)) {
+        if (laneIdx == 0 && remembered != null && ip.equals(lastWorkingCfApiIp)) {
             if (remembered != MasqueTlsDialer.TlsMode.NATIVE_OOB_SPLIT || nativeOk) {
                 modes.add(remembered);
             }
         }
-        if (nativeOk && !modes.contains(MasqueTlsDialer.TlsMode.NATIVE_OOB_SPLIT)) {
-            modes.add(MasqueTlsDialer.TlsMode.NATIVE_OOB_SPLIT);
-        }
-        if (!modes.contains(MasqueTlsDialer.TlsMode.PLAIN)) {
-            modes.add(MasqueTlsDialer.TlsMode.PLAIN);
-        }
-        if (!modes.contains(MasqueTlsDialer.TlsMode.RECORD_SPLIT)) {
-            modes.add(MasqueTlsDialer.TlsMode.RECORD_SPLIT);
+        if (laneIdx == 1) {
+            addModeUnique(modes, MasqueTlsDialer.TlsMode.RECORD_SPLIT, nativeOk);
+            addModeUnique(modes, MasqueTlsDialer.TlsMode.PLAIN, nativeOk);
+            addModeUnique(modes, MasqueTlsDialer.TlsMode.NATIVE_OOB_SPLIT, nativeOk);
+        } else if (laneIdx == 2) {
+            addModeUnique(modes, MasqueTlsDialer.TlsMode.NATIVE_OOB_SPLIT, nativeOk);
+            addModeUnique(modes, MasqueTlsDialer.TlsMode.RECORD_SPLIT, nativeOk);
+            addModeUnique(modes, MasqueTlsDialer.TlsMode.PLAIN, nativeOk);
+        } else {
+            addModeUnique(modes, MasqueTlsDialer.TlsMode.PLAIN, nativeOk);
+            addModeUnique(modes, MasqueTlsDialer.TlsMode.RECORD_SPLIT, nativeOk);
+            addModeUnique(modes, MasqueTlsDialer.TlsMode.NATIVE_OOB_SPLIT, nativeOk);
         }
         return modes;
+    }
+
+    private static void addModeUnique(List<MasqueTlsDialer.TlsMode> modes,
+                                      MasqueTlsDialer.TlsMode mode,
+                                      boolean nativeOk) {
+        if (mode == MasqueTlsDialer.TlsMode.NATIVE_OOB_SPLIT && !nativeOk) {
+            return;
+        }
+        if (!modes.contains(mode)) {
+            modes.add(mode);
+        }
     }
 
     private static boolean isNativeDesyncAvailable() {
@@ -526,57 +593,167 @@ public final class MasqueIdentityStore {
         }
     }
 
-    private static String callCloudflareApi(String phase,
-                                            String method,
-                                            String path,
-                                            String bearerToken,
-                                            String jsonBody,
-                                            long deadlineNs,
-                                            ProtectSocket protect) throws IOException {
-        List<String> ips = buildApiIpOrder();
-        byte[] bodyBytes = jsonBody.getBytes(StandardCharsets.UTF_8);
-        IOException lastErr = null;
-
-        for (int i = 0; i < ips.size(); i++) {
-            long remIpMs = remainingMs(deadlineNs);
-            if (remIpMs < MIN_ATTEMPT_BUDGET_MS) {
-                lastErr = (lastErr != null) ? lastErr
-                        : new IOException("phase=" + phase + " Cloudflare API deadline exceeded");
-                break;
+    private static void closeSocketsQuietly(Set<Socket> sockets) {
+        if (sockets == null || sockets.isEmpty()) return;
+        for (Socket s : sockets) {
+            if (s != null) {
+                try { s.close(); } catch (Throwable ignored) {}
             }
-            String ip = ips.get(i);
-            List<MasqueTlsDialer.TlsMode> modes = buildApiModes(ip, protect);
+        }
+        sockets.clear();
+    }
 
-            for (int m = 0; m < modes.size(); m++) {
-                long remTryMs = remainingMs(deadlineNs);
-                if (remTryMs < MIN_ATTEMPT_BUDGET_MS) {
-                    lastErr = (lastErr != null) ? lastErr
-                            : new IOException("phase=" + phase + " Cloudflare API deadline exceeded");
-                    break;
+    private static String callCloudflareApi(final String phase,
+                                            final String method,
+                                            final String path,
+                                            final String bearerToken,
+                                            final String jsonBody,
+                                            final long deadlineNs,
+                                            final ProtectSocket protect,
+                                            final AtomicBoolean cancelled,
+                                            final Set<Socket> activeSockets) throws IOException {
+        final List<String> ips = buildApiIpOrder();
+        final byte[] bodyBytes = jsonBody.getBytes(StandardCharsets.UTF_8);
+        final AtomicReference<IOException> lastErrRef = new AtomicReference<>(null);
+
+        for (int waveStart = 0; waveStart < ips.size(); waveStart += API_RACE_WAVE_SIZE) {
+            if (isCancelled(cancelled)) {
+                throw new IOException("phase=" + phase + " Cloudflare API cancelled");
+            }
+            long remWaveMs = remainingMs(deadlineNs);
+            if (remWaveMs < MIN_ATTEMPT_BUDGET_MS) {
+                IOException prev = lastErrRef.get();
+                throw (prev != null) ? prev
+                        : new IOException("phase=" + phase + " Cloudflare API deadline exceeded");
+            }
+            final int waveEnd = Math.min(ips.size(), waveStart + API_RACE_WAVE_SIZE);
+            final int laneCount = waveEnd - waveStart;
+            final AtomicBoolean waveCancelled = new AtomicBoolean(false);
+            final AtomicReference<String> winnerResp = new AtomicReference<>(null);
+            final Set<Socket> waveSockets = Collections.newSetFromMap(new ConcurrentHashMap<Socket, Boolean>());
+            final CountDownLatch waveDone = new CountDownLatch(laneCount);
+            final Thread[] lanes = new Thread[laneCount];
+
+            for (int lane = 0; lane < laneCount; lane++) {
+                final int laneIdx = lane;
+                final String ip = ips.get(waveStart + lane);
+                final long staggerMs = API_RACE_STAGGER_MS[Math.min(laneIdx, API_RACE_STAGGER_MS.length - 1)];
+                final List<MasqueTlsDialer.TlsMode> modes = buildApiModesForLane(ip, protect, laneIdx);
+                Thread t = new Thread(() -> {
+                    try {
+                        if (staggerMs > 0L) {
+                            if (waveCancelled.get() || isCancelled(cancelled) || winnerResp.get() != null) {
+                                return;
+                            }
+                            try {
+                                Thread.sleep(staggerMs);
+                            } catch (InterruptedException ie) {
+                                Thread.currentThread().interrupt();
+                                return;
+                            }
+                        }
+                        for (int m = 0; m < modes.size(); m++) {
+                            if (waveCancelled.get() || isCancelled(cancelled) || winnerResp.get() != null) {
+                                return;
+                            }
+                            long remTryMs = remainingMs(deadlineNs);
+                            if (remTryMs < MIN_ATTEMPT_BUDGET_MS) {
+                                lastErrRef.compareAndSet(null,
+                                        new IOException("phase=" + phase + " Cloudflare API deadline exceeded"));
+                                return;
+                            }
+                            int perTryMs = (int) Math.max(MIN_ATTEMPT_BUDGET_MS,
+                                    Math.min(remTryMs, PER_ATTEMPT_CAP_MS));
+                            MasqueTlsDialer.TlsMode mode = modes.get(m);
+                            boolean[] tcpConnected = new boolean[]{false};
+                            try {
+                                String resp = callCloudflareApiSingleAttempt(
+                                        phase, ip, method, path, bearerToken, bodyBytes,
+                                        perTryMs, mode, protect, cancelled, waveCancelled,
+                                        waveSockets, activeSockets, tcpConnected);
+                                if (winnerResp.compareAndSet(null, resp)) {
+                                    waveCancelled.set(true);
+                                    lastWorkingCfApiIp = ip;
+                                    lastWorkingCfApiMode = mode;
+                                    closeSocketsQuietly(waveSockets);
+                                    for (Thread other : lanes) {
+                                        if (other != null && other != Thread.currentThread()) {
+                                            try { other.interrupt(); } catch (Throwable ignored) {}
+                                        }
+                                    }
+                                    while (waveDone.getCount() > 1L) {
+                                        waveDone.countDown();
+                                    }
+                                }
+                                return;
+                            } catch (IOException ex) {
+                                if (!waveCancelled.get() && !isCancelled(cancelled)) {
+                                    IOException wrapped = new IOException("phase=" + phase + " api=" + ip + ":" + CF_API_PORT
+                                            + " mode=" + mode + " (" + ex.getClass().getSimpleName()
+                                            + ": " + ex.getMessage() + ")", ex);
+                                    lastErrRef.set(wrapped);
+                                    safeLogW(wrapped.getMessage());
+                                }
+                                // Never skip Java PLAIN/RECORD_SPLIT modes when native OOB connect failed!
+                                if (!tcpConnected[0] && mode != MasqueTlsDialer.TlsMode.NATIVE_OOB_SPLIT) {
+                                    break;
+                                }
+                            }
+                        }
+                    } catch (Throwable err) {
+                        if (!waveCancelled.get() && !isCancelled(cancelled)) {
+                            lastErrRef.compareAndSet(null, new IOException("phase=" + phase + " api=" + ip
+                                    + " (" + err.getClass().getSimpleName() + ": " + err.getMessage() + ")", err));
+                        }
+                    } finally {
+                        waveDone.countDown();
+                    }
+                }, "masque-enrol-" + laneIdx);
+                t.setDaemon(true);
+                t.setUncaughtExceptionHandler((th, e) ->
+                        safeLogW("uncaught in " + (th != null ? th.getName() : "masque-enrol")
+                                + ": " + (e != null ? e.getClass().getSimpleName() : "unknown")));
+                lanes[lane] = t;
+            }
+
+            for (int lane = 0; lane < laneCount; lane++) {
+                if (waveCancelled.get() || isCancelled(cancelled) || winnerResp.get() != null) {
+                    waveDone.countDown();
+                    continue;
                 }
-                int perTryMs = (int) Math.max(MIN_ATTEMPT_BUDGET_MS,
-                        Math.min(remTryMs, PER_ATTEMPT_CAP_MS));
-                MasqueTlsDialer.TlsMode mode = modes.get(m);
-                boolean[] tcpConnected = new boolean[]{false};
-                try {
-                    String resp = callCloudflareApiSingleAttempt(
-                            phase, ip, method, path, bearerToken, bodyBytes,
-                            perTryMs, mode, protect, tcpConnected);
-                    lastWorkingCfApiIp = ip;
-                    lastWorkingCfApiMode = mode;
-                    return resp;
-                } catch (IOException ex) {
-                    lastErr = new IOException("phase=" + phase + " api=" + ip + ":" + CF_API_PORT
-                            + " mode=" + mode + " (" + ex.getClass().getSimpleName()
-                            + ": " + ex.getMessage() + ")", ex);
-                    safeLogW(lastErr.getMessage());
-                    if (!tcpConnected[0]) {
-                        // TCP connect itself failed on this IP; skip alternate TLS modes on the same IP.
+                lanes[lane].start();
+            }
+
+            try {
+                while (winnerResp.get() == null && !isCancelled(cancelled)) {
+                    long remWaitMs = remainingMs(deadlineNs);
+                    if (remWaitMs <= 0L) break;
+                    long sliceMs = Math.min(remWaitMs, 150L);
+                    if (waveDone.await(sliceMs, TimeUnit.MILLISECONDS)) {
                         break;
                     }
                 }
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            } finally {
+                waveCancelled.set(true);
+                for (Thread laneThread : lanes) {
+                    if (laneThread != null) {
+                        try { laneThread.interrupt(); } catch (Throwable ignored) {}
+                    }
+                }
+                closeSocketsQuietly(waveSockets);
+            }
+
+            String won = winnerResp.get();
+            if (won != null) {
+                return won;
+            }
+            if (isCancelled(cancelled)) {
+                throw new IOException("phase=" + phase + " Cloudflare API cancelled");
             }
         }
+        IOException lastErr = lastErrRef.get();
         throw (lastErr != null)
                 ? lastErr
                 : new IOException("phase=" + phase + " Cloudflare API unreachable");
@@ -591,10 +768,19 @@ public final class MasqueIdentityStore {
                                                          int timeoutMs,
                                                          MasqueTlsDialer.TlsMode mode,
                                                          ProtectSocket protect,
+                                                         AtomicBoolean cancelled,
+                                                         AtomicBoolean waveCancelled,
+                                                         Set<Socket> waveSockets,
+                                                         Set<Socket> activeSockets,
                                                          boolean[] tcpConnectedOut) throws IOException {
+        if ((waveCancelled != null && waveCancelled.get()) || isCancelled(cancelled)) {
+            throw new IOException("phase=cancelled api=" + ip + ":" + CF_API_PORT);
+        }
         long attemptDeadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
         String cleanIp = MasqueTlsDialer.stripBrackets(ip);
+        MasqueTlsDialer.ActiveNetworkSnapshot netSnap = MasqueTlsDialer.snapshotActivePhysicalNetwork();
         Socket raw = null;
+        Socket registeredRaw = null;
         Socket transport = null;
         SSLSocket ssl = null;
         try {
@@ -603,20 +789,44 @@ public final class MasqueIdentityStore {
                 try {
                     ColgramNativeDesync.FdProtector fdProtector =
                             (protect == null) ? null : protect::protectFd;
-                    ColgramNativeDesync.NativeSocket ns = ColgramNativeDesync.connect(
-                            cleanIp, CF_API_PORT, timeoutMs, 0, fdProtector);
+                    ColgramNativeDesync.NativeSocket ns;
+                    try {
+                        ns = ColgramNativeDesync.connect(
+                                cleanIp, CF_API_PORT, timeoutMs, 0, 0, fdProtector, netSnap.handle);
+                    } catch (ColgramNativeDesync.NetworkBindException bindErr) {
+                        MasqueTlsDialer.clearActivePhysicalNetworkIfHandle(netSnap.handle);
+                        if ((waveCancelled != null && waveCancelled.get()) || isCancelled(cancelled)) {
+                            throw new IOException("phase=cancelled api=" + cleanIp + ":" + CF_API_PORT, bindErr);
+                        }
+                        int retryMs = (int) Math.max(MIN_ATTEMPT_BUDGET_MS, remainingMs(attemptDeadlineNs));
+                        ns = ColgramNativeDesync.connect(
+                                cleanIp, CF_API_PORT, retryMs, 0, 0, fdProtector, 0L);
+                    }
                     raw = ns;
+                    registeredRaw = ns;
+                    if (waveSockets != null) waveSockets.add(ns);
+                    if (activeSockets != null) activeSockets.add(ns);
                     tcpConnectedOut[0] = true;
+                    if ((waveCancelled != null && waveCancelled.get()) || isCancelled(cancelled)) {
+                        throw new IOException("phase=cancelled api=" + cleanIp + ":" + CF_API_PORT);
+                    }
                     transport = ColgramNativeDesync.wrapForFirstTlsHello(
                             ns, ColgramNativeDesync.MODE_OOB_BYTE1_ONLY, 0, true, true, false, 0);
                 } catch (UnsatisfiedLinkError | NoClassDefFoundError fallback) {
                     raw = null;
+                    registeredRaw = null;
                     transport = null;
                 }
             }
 
             if (raw == null) {
                 raw = new Socket(Proxy.NO_PROXY);
+                registeredRaw = raw;
+                if (waveSockets != null) waveSockets.add(raw);
+                if (activeSockets != null) activeSockets.add(raw);
+                if ((waveCancelled != null && waveCancelled.get()) || isCancelled(cancelled)) {
+                    throw new IOException("phase=cancelled api=" + cleanIp + ":" + CF_API_PORT);
+                }
                 raw.setTcpNoDelay(true);
                 if (protect != null) {
                     boolean protectedOk;
@@ -630,8 +840,19 @@ public final class MasqueIdentityStore {
                         throw new IOException("phase=" + phase + " VpnService.protect(Socket) returned false");
                     }
                 }
-                raw.connect(new InetSocketAddress(cleanIp, CF_API_PORT), timeoutMs);
+                if (netSnap.network != null) {
+                    try {
+                        netSnap.network.bindSocket(raw);
+                    } catch (IOException | RuntimeException staleNetErr) {
+                        MasqueTlsDialer.clearActivePhysicalNetworkIfHandle(netSnap.handle);
+                    }
+                }
+                int connMs = (int) Math.max(MIN_ATTEMPT_BUDGET_MS, remainingMs(attemptDeadlineNs));
+                raw.connect(new InetSocketAddress(cleanIp, CF_API_PORT), connMs);
                 tcpConnectedOut[0] = true;
+                if ((waveCancelled != null && waveCancelled.get()) || isCancelled(cancelled)) {
+                    throw new IOException("phase=cancelled api=" + cleanIp + ":" + CF_API_PORT);
+                }
                 transport = (mode == MasqueTlsDialer.TlsMode.RECORD_SPLIT)
                         ? MasqueTlsDialer.wrapRecordSplitSocket(raw, CF_API_HOST)
                         : raw;
@@ -652,6 +873,9 @@ public final class MasqueIdentityStore {
             ssl.setSoTimeout(tlsRemMs);
             ssl.startHandshake();
             verifyTlsPeerHost(CF_API_HOST, ssl.getSession());
+            if ((waveCancelled != null && waveCancelled.get()) || isCancelled(cancelled)) {
+                throw new IOException("phase=cancelled api=" + cleanIp + ":" + CF_API_PORT);
+            }
 
             int ioRemMs = (int) Math.max(MIN_ATTEMPT_BUDGET_MS, remainingMs(attemptDeadlineNs));
             ssl.setSoTimeout(ioRemMs);
@@ -675,6 +899,10 @@ public final class MasqueIdentityStore {
 
             return readHttp1ResponseBody(phase, ssl.getInputStream());
         } finally {
+            if (registeredRaw != null) {
+                if (waveSockets != null) waveSockets.remove(registeredRaw);
+                if (activeSockets != null) activeSockets.remove(registeredRaw);
+            }
             if (ssl != null) {
                 try { ssl.close(); } catch (Throwable ignored) {}
             }

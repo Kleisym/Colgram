@@ -50,8 +50,8 @@ public final class ColgramCallRoutes {
 
     public static Mode mode() {
         SharedPreferences p = prefs();
-        String saved = p.getString(MODE_KEY, null);
-        if (saved == null || (!p.getBoolean(MODE_DEFAULT_MIGRATED_KEY, false) && "CURRENT".equalsIgnoreCase(saved.trim()))) {
+        String saved = ColgramConfig.safeGetString(p, MODE_KEY, null);
+        if (saved == null || (!ColgramConfig.safeGetBoolean(p, MODE_DEFAULT_MIGRATED_KEY, false) && "CURRENT".equalsIgnoreCase(saved.trim()))) {
             p.edit()
                     .putString(MODE_KEY, Mode.LOCAL_DPI.name())
                     .putBoolean(MODE_DEFAULT_MIGRATED_KEY, true)
@@ -134,7 +134,7 @@ public final class ColgramCallRoutes {
             );
             return;
         }
-        String savedId = prefs().getString(SOCKS_KEY, "");
+        String savedId = ColgramConfig.safeGetString(prefs(), SOCKS_KEY, "");
         java.util.List<ColgramUiKit.ChoiceItem> choiceItems = new java.util.ArrayList<>(labels.size());
         for (int i = 0; i < labels.size(); i++) {
             String lbl = labels.get(i);
@@ -169,7 +169,7 @@ public final class ColgramCallRoutes {
     }
 
     private static ProxySettings selectedSocks() {
-        String selected = prefs().getString(SOCKS_KEY, "");
+        String selected = ColgramConfig.safeGetString(prefs(), SOCKS_KEY, "");
         for (SharedConfig.ProxyInfo info : new java.util.ArrayList<>(SharedConfig.proxyList)) {
             if (info != null && isSocks(info.settings) && selected.equals(identity(info.settings))
                     && ColgramProxyManager.isProxyCatalogVisible(info)) return info.settings;

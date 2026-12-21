@@ -392,7 +392,6 @@ final class ColgramSubscriptionControls {
                     try {
                         ColgramRouteEpoch.runIfCurrent(token, () -> {
                             ColgramConfig.setAutoProxyEnabled(false);
-                            ColgramProxyManager.ensureLocalBaseRoute(context);
                             ColgramConfig.setDcRemapEnabled(false);
                             ColgramConfig.setIpv6BypassEnabled(false);
                             if (ColgramProxyManager.isDcRemapActive()) ColgramProxyManager.applyDcRemap(false);

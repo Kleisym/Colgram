@@ -273,9 +273,9 @@ public final class ColgramWarp {
         long now = System.currentTimeMillis();
         boolean usedCache = false;
         if (prefs != null) {
-            long at = prefs.getLong(KEY_ENDPOINT_IPS_AT, 0L);
+            long at = ColgramConfig.safeGetLong(prefs, KEY_ENDPOINT_IPS_AT, 0L);
             if (at > 0 && now - at < ENDPOINT_IPS_TTL_MS) {
-                String cached = prefs.getString(KEY_ENDPOINT_IPS, null);
+                String cached = ColgramConfig.safeGetString(prefs, KEY_ENDPOINT_IPS, null);
                 if (cached != null && !cached.trim().isEmpty()) {
                     for (String ip : cached.split(",")) {
                         if (isPlausibleCloudflareWarpIp(ip)) {
@@ -338,7 +338,7 @@ public final class ColgramWarp {
         if (ips.length == 0) return null;
         Context ctx = ColgramPythonEngine.appContext();
         SharedPreferences prefs = ctx == null ? null : ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        int i = prefs != null ? prefs.getInt(KEY_ENDPOINT_INDEX, 0) : 0;
+        int i = prefs != null ? ColgramConfig.safeGetInt(prefs, KEY_ENDPOINT_INDEX, 0) : 0;
         return ips[Math.floorMod(i / Math.max(1, endpointPorts().length), ips.length)];
     }
 
@@ -347,7 +347,7 @@ public final class ColgramWarp {
         Context ctx = ColgramPythonEngine.appContext();
         SharedPreferences prefs = ctx == null ? null : ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         if (prefs != null) {
-            int i = prefs.getInt(KEY_ENDPOINT_INDEX, 0);
+            int i = ColgramConfig.safeGetInt(prefs, KEY_ENDPOINT_INDEX, 0);
             prefs.edit().putInt(KEY_ENDPOINT_INDEX, i + 1).apply();
         }
     }
@@ -363,7 +363,7 @@ public final class ColgramWarp {
         if (ips.length == 0) return null;
         Context ctx = ColgramPythonEngine.appContext();
         SharedPreferences prefs = ctx == null ? null : ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        int i = prefs != null ? prefs.getInt(KEY_ENDPOINT_INDEX, 0) : 0;
+        int i = prefs != null ? ColgramConfig.safeGetInt(prefs, KEY_ENDPOINT_INDEX, 0) : 0;
         int chosen = Math.floorMod(i / Math.max(1, endpointPorts().length), ips.length);
         if (prefs != null) prefs.edit().putInt(KEY_ENDPOINT_INDEX, i + 1).apply();
         return ips[chosen];
@@ -386,8 +386,8 @@ public final class ColgramWarp {
         if (cachedRegistration != null) return cachedRegistration;
         Context ctx = ColgramPythonEngine.appContext();
         if (ctx == null) return null;
-        cachedRegistration = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .getString(KEY_REGISTRATION, null);
+        cachedRegistration = ColgramConfig.safeGetString(
+                ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE), KEY_REGISTRATION, null);
         return cachedRegistration;
     }
 
@@ -395,8 +395,8 @@ public final class ColgramWarp {
         if (cachedPrivateKey != null) return cachedPrivateKey;
         Context ctx = ColgramPythonEngine.appContext();
         if (ctx == null) return null;
-        cachedPrivateKey = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .getString(KEY_PRIVATE, null);
+        cachedPrivateKey = ColgramConfig.safeGetString(
+                ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE), KEY_PRIVATE, null);
         return cachedPrivateKey;
     }
 
@@ -591,7 +591,7 @@ public final class ColgramWarp {
     public static synchronized int nextEndpointPort() {
         Context ctx = ColgramPythonEngine.appContext();
         SharedPreferences prefs = ctx == null ? null : ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        int i = prefs != null ? prefs.getInt(KEY_ENDPOINT_INDEX, 0) : 0;
+        int i = prefs != null ? ColgramConfig.safeGetInt(prefs, KEY_ENDPOINT_INDEX, 0) : 0;
         int[] ports = endpointPorts();
         int port = ports[Math.floorMod(i, ports.length)];
         if (prefs != null) prefs.edit().putInt(KEY_ENDPOINT_INDEX, i + 1).apply();
@@ -601,7 +601,7 @@ public final class ColgramWarp {
     public static int currentEndpointPort() {
         Context ctx = ColgramPythonEngine.appContext();
         SharedPreferences prefs = ctx == null ? null : ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        int i = prefs != null ? prefs.getInt(KEY_ENDPOINT_INDEX, 0) : 0;
+        int i = prefs != null ? ColgramConfig.safeGetInt(prefs, KEY_ENDPOINT_INDEX, 0) : 0;
         int[] ports = endpointPorts();
         return ports[Math.floorMod(i, ports.length)];
     }
@@ -676,28 +676,28 @@ public final class ColgramWarp {
     public static String relayAddress() {
         Context ctx = ColgramPythonEngine.appContext();
         if (ctx == null) return null;
-        String address = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .getString(KEY_RELAY_ADDRESS, null);
+        String address = ColgramConfig.safeGetString(
+                ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE), KEY_RELAY_ADDRESS, null);
         return address == null || address.trim().isEmpty() ? null : address.trim();
     }
 
     public static int relayPort() {
         Context ctx = ColgramPythonEngine.appContext();
         return ctx == null ? 0
-                : ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                        .getInt(KEY_RELAY_PORT, 0);
+                : ColgramConfig.safeGetInt(
+                        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE), KEY_RELAY_PORT, 0);
     }
 
     public static String relayPublicKey() {
         Context ctx = ColgramPythonEngine.appContext();
-        return ctx == null ? null : ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .getString(KEY_RELAY_PUBLIC_KEY, null);
+        return ctx == null ? null : ColgramConfig.safeGetString(
+                ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE), KEY_RELAY_PUBLIC_KEY, null);
     }
 
     public static String relayPresharedKey() {
         Context ctx = ColgramPythonEngine.appContext();
-        return ctx == null ? null : ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .getString(KEY_RELAY_PRESHARED_KEY, null);
+        return ctx == null ? null : ColgramConfig.safeGetString(
+                ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE), KEY_RELAY_PRESHARED_KEY, null);
     }
 
     /** A short description for the settings row, so it never claims a relay it does not have. */

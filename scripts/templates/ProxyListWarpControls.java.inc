@@ -99,6 +99,13 @@
                     "Выключен · трафик через Cloudflare WARP",
                     "Off · routed via Cloudflare WARP");
         }
+        android.content.Context subCtx = getContext();
+        if (!remoteOn && !pending && subCtx != null
+                && org.colgram.core.ColgramProxyManager.hasExternalSystemVpn(subCtx)) {
+            return ColgramSubscriptionControls.label(
+                    "Внешний VPN активен · локальный обход на паузе",
+                    "External VPN active · local bypass paused");
+        }
         return org.colgram.core.ColgramProxyManager.getProxySelectionStatus();
     }
 
@@ -158,6 +165,12 @@
     }
 
     private String colgramDpiStatus() {
+        android.content.Context dpiCtx = getContext();
+        if (dpiCtx != null && org.colgram.core.ColgramProxyManager.hasExternalSystemVpn(dpiCtx)) {
+            return ColgramSubscriptionControls.label(
+                    "Внешний VPN активен · локальный обход на паузе",
+                    "External VPN active · local bypass paused");
+        }
         if (!org.colgram.core.ColgramDpiBypass.isBound()) return org.colgram.core.ColgramDpiBypass.upstreamStatus();
         if (org.colgram.core.ColgramConfig.isWarpEnabled() && org.colgram.core.ColgramWarpTunnel.isConnected()) {
             return ColgramSubscriptionControls.label("всегда включён · поверх WARP", "Always on · WARP active above it");
@@ -257,6 +270,7 @@
                 }
                 // MASQUE obtains its own identity in the isolated service. Only WireGuard needs this registration.
                 if (!org.colgram.core.ColgramMasqueNative.isAvailableForProbe()
+                        && !org.colgram.core.ColgramConfig.isNetPulseMobileV2Enabled()
                         && !org.colgram.core.ColgramWarp.isRegistered()) {
                     org.colgram.core.ColgramWarp.register(context);
                 }

@@ -716,6 +716,66 @@ public final class ColgramWarpTunnel {
         bringUpWireGuard(ctx);
     }
 
+    /** Returns true when this process runs on 32-bit ARM ({@code armeabi-v7a} / {@code armeabi}). */
+    static boolean isProcess32BitArm() {
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= 23 && android.os.Process.is64Bit()) {
+                return false;
+            }
+        } catch (Throwable ignored) {}
+        try {
+            String arch = System.getProperty("os.arch", "");
+            if (arch != null) {
+                String low = arch.toLowerCase(java.util.Locale.US);
+                if (low.contains("64")) return false;
+                if (low.contains("arm")) return true;
+            }
+        } catch (Throwable ignored) {}
+        try {
+            String[] abis = android.os.Build.SUPPORTED_ABIS;
+            if (abis != null && abis.length > 0 && abis[0] != null) {
+                return abis[0].toLowerCase(java.util.Locale.US).startsWith("armeabi");
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    /**
+     * Checks whether {@code libbox.so} is already mapped into this process without loading
+     * {@code Libbox} (whose static initializer would load {@code libbox.so}).
+     */
+    static boolean isLibboxLoadedInCurrentProcess() {
+        try (java.io.BufferedReader br = new java.io.BufferedReader(
+                new java.io.FileReader("/proc/self/maps"))) {
+            String line;
+            while ((line = br.readLine()) != null) {
+                if (line.contains("libbox.so")) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {}
+        try {
+            Class<?> vpnCls = Class.forName("org.colgram.singbox.ColgramVpnService");
+            Object live = vpnCls.getMethod("isAnyLiveOrStopping").invoke(null);
+            if (Boolean.TRUE.equals(live)) {
+                return true;
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    /** Pure collision guard: never load {@code libwg-go.so} after {@code libbox.so} in the same process. */
+    static boolean shouldBlockWireguardForLibboxCollision(boolean wireguardAlreadyReady,
+                                                          boolean libboxLoaded,
+                                                          boolean arm32Process) {
+        if (wireguardAlreadyReady || !libboxLoaded) {
+            return false;
+        }
+        // On 32-bit armeabi-v7a (and any ABI where libbox initialized its Go runtime first),
+        // loading libwg-go.so second in the same address space causes SIGSEGV.
+        return arm32Process || libboxLoaded;
+    }
+
     /**
      * The original WireGuard path, kept as the fallback.
      *
@@ -729,6 +789,14 @@ public final class ColgramWarpTunnel {
         // it. They are public for that reason and are not called from anywhere in the app.
         // A verdict from a previous attempt must never be shown against a fresh one.
         lastFailure = null;
+        boolean arm32 = isProcess32BitArm();
+        if (shouldBlockWireguardForLibboxCollision(wireguardGoReady, isLibboxLoadedInCurrentProcess(), arm32)) {
+            String msg = "WireGuard недоступен после запуска VPN sing-box (активен авто-обход)";
+            lastFailure = msg;
+            Log.w(TAG, "blocking WireGuard fallback (arm32=" + arm32
+                    + ") because libbox.so is already loaded in main process; failing over cleanly");
+            throw new IllegalStateException(msg);
+        }
         if (!ColgramWarp.isRegistered()) throw new Exception("WARP не зарегистрирован");
         // The embedded WireGuard backend is executed BEFORE the engine is started, and that ordering
         // is the whole reason it can be used at all. libwg-go.so and libbox.so are each a complete

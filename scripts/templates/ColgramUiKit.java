@@ -3049,6 +3049,7 @@ public final class ColgramUiKit {
             boolean externalVpn = false;
             boolean warpActive = false;
             boolean userProxyActive = false;
+            boolean localRouteDetached = false;
             try {
                 Context ctx = getContext();
                 sysWideActive = ctx != null && org.colgram.core.ColgramCallSocksTunnel.isSystemDpiStartingOrRunning(ctx);
@@ -3056,6 +3057,7 @@ public final class ColgramUiKit {
                 warpActive = ColgramConfig.isWarpEnabled() && org.colgram.core.ColgramWarpTunnel.isConnected();
                 org.colgram.core.ColgramProxyManager.ProxyItem route =
                         org.colgram.core.ColgramProxyManager.getCurrentActiveProxy();
+                localRouteDetached = route == null;
                 userProxyActive = ctx != null
                         && org.colgram.core.ColgramProxyManager.isProxyEnabled(ctx)
                         && route != null && !route.isLocalDpi();
@@ -3135,7 +3137,8 @@ public final class ColgramUiKit {
             } else {
                 plainRoute = isRu() ? "Подключение к Telegram…" : "Connecting to Telegram…";
             }
-            String bridgeText = plainRoute + (bound && port > 0 ? (" · 127.0.0.1:" + port) : "");
+            String bridgeText = plainRoute
+                    + (bound && port > 0 && !externalVpn && !localRouteDetached ? (" · 127.0.0.1:" + port) : "");
             if (!TextUtils.equals(bridgeText, lastBridgeText)) {
                 lastBridgeText = bridgeText;
                 lineBridge.setText(bridgeText);

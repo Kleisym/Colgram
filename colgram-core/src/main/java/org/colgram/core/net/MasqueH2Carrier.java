@@ -377,15 +377,23 @@ public final class MasqueH2Carrier {
     /**
      * Attempts to protect the underlying raw TCP socket via {@link MasqueIdentityStore.ProtectSocket}
      * after {@code VpnService.Builder.establish()} authorizes {@code VpnService.protect()} in netd.
-     * Returns {@code true} only if protection succeeded (false for native-handle sockets without a
-     * Java fd or if {@code protect()} rejected the socket).
+     * Supports both standard Java sockets ({@code protect(Socket)}) and native desync sockets
+     * ({@code NativeSocket.protectFd(FdProtector)}).
      */
     public boolean tryProtectRawSocket(MasqueIdentityStore.ProtectSocket protector) {
         if (protector == null || rawSocket == null || rawSocket.isClosed()) {
             return false;
         }
-        if ("org.colgram.core.ColgramNativeDesync$NativeSocket".equals(rawSocket.getClass().getName())) {
-            return false;
+        if (rawSocket instanceof org.colgram.core.ColgramNativeDesync.NativeSocket) {
+            if (!protector.supportsFdProtect()) {
+                return false;
+            }
+            try {
+                return ((org.colgram.core.ColgramNativeDesync.NativeSocket) rawSocket)
+                        .protectFd(protector::protectFd);
+            } catch (Throwable ignored) {
+                return false;
+            }
         }
         try {
             return protector.protect(rawSocket);

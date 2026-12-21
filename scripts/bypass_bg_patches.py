@@ -6063,6 +6063,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                         cell.getTextView().setClickable(false);
                     } else if (position == colgramBackgroundProxyRow) {""",
         "ProxyListActivity.java wire colgramDpiRow tap to recheckBypassListener() and L3 recovery sheet",
+        superseded_marker="// colgram-cg58-dpi-row-external-vpn",
     )
 
     # CG16-A2: Smooth useProxyRow state/animation sync, zero double gaps/stray dividers,

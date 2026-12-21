@@ -232,9 +232,25 @@ public class ColgramSettingsActivity extends BaseFragment {
     private String lastVisibleNetworkState = "";
     private String lastHeroStateKey = "";
 
+    private final java.util.concurrent.atomic.AtomicBoolean warpVerifyInFlight =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+
+    private void verifyWarpLiveStateAsync(Context ctx) {
+        if (ctx == null || !warpVerifyInFlight.compareAndSet(false, true)) return;
+        final Context appCtx = ctx.getApplicationContext();
+        org.telegram.messenger.Utilities.globalQueue.postRunnable(() -> {
+            try {
+                org.colgram.core.ColgramWarpTunnel.verifyLiveState(appCtx);
+            } catch (Throwable ignored) {
+            } finally {
+                warpVerifyInFlight.set(false);
+            }
+        });
+    }
+
     private String buildVisibleNetworkState() {
         Context ctx = getContext();
-        org.colgram.core.ColgramWarpTunnel.verifyLiveState(ctx);
+        verifyWarpLiveStateAsync(ctx);
         boolean sysOrStopping = ctx != null && org.colgram.core.ColgramCallSocksTunnel.isSystemDpiActiveOrStopping(ctx);
         return warpStatusLine() + "|" + ColgramProxyDoctor.getStatusSummary()
                 + "|" + ColgramConfig.isWarpEnabled() + "|" + warpOperationsGate.isPending()
@@ -1613,7 +1629,10 @@ public class ColgramSettingsActivity extends BaseFragment {
                 toggleSystemDpiFromSettings();
             } else if (position == dpiBypassRow) {
                 ColgramProxyManager.recheckBypassListener();
-                if (ColgramDpiBypass.isStrictL3WhitelistDetected()
+                if (isAndroidVpnActive()) {
+                    ColgramUiKit.showNotice(this, R.drawable.outline_shield_check,
+                            "Внешний VPN активен — локальный обход на паузе", false);
+                } else if (ColgramDpiBypass.isStrictL3WhitelistDetected()
                         && !ColgramDpiBypass.isL3RelayCascadeActive()
                         && ColgramDpiBypass.isL3SearchExhausted()) {
                     showStrictL3RecoverySheet();
@@ -2456,7 +2475,7 @@ public class ColgramSettingsActivity extends BaseFragment {
         long now = android.os.SystemClock.elapsedRealtime();
         if (org.colgram.core.ColgramWarpState.shouldIgnoreRapidTap(lastWarpTapElapsedMs, now)) return;
         lastWarpTapElapsedMs = now;
-        org.colgram.core.ColgramWarpTunnel.verifyLiveState(context);
+        verifyWarpLiveStateAsync(context);
         if (org.colgram.core.ColgramWarpState.shouldCancelOnTap(
                 ColgramConfig.isWarpEnabled(),
                 warpOperationsGate.isPending(),
@@ -2479,6 +2498,9 @@ public class ColgramSettingsActivity extends BaseFragment {
         // This is the desired route, not proof of a connection. It also suppresses late proxy results.
         ColgramConfig.setWarpEnabled(true);
         org.colgram.core.ColgramWarpTunnel.clearFailure();
+        if (isAndroidVpnActive()) {
+            ColgramUiKit.showNotice(context, R.drawable.msg_info, "Заменяет внешний VPN…", false);
+        }
         refreshSettings();
         warpOperations.execute(() -> {
             if (!warpRequested(token)) {
@@ -2487,6 +2509,7 @@ public class ColgramSettingsActivity extends BaseFragment {
             }
             try {
                 if (!org.colgram.core.ColgramMasqueNative.isAvailableForProbe()
+                        && !ColgramConfig.isNetPulseMobileV2Enabled()
                         && !org.colgram.core.ColgramWarp.isRegistered()) {
                     org.colgram.core.ColgramWarp.register(context.getApplicationContext());
                 }
@@ -2586,6 +2609,9 @@ public class ColgramSettingsActivity extends BaseFragment {
                 warpOperationsGate.finish(token);
                 return;
             }
+            boolean prevAutoProxy = ColgramConfig.isAutoProxyEnabled();
+            boolean prevDcRemap = ColgramConfig.isDcRemapEnabled();
+            boolean prevIpv6Bypass = ColgramConfig.isIpv6BypassEnabled();
             String error = null;
             try {
                 ColgramConfig.setAutoProxyEnabled(false);
@@ -2605,6 +2631,15 @@ public class ColgramSettingsActivity extends BaseFragment {
                 org.colgram.core.ColgramWarpTunnel.bringUp(context.getApplicationContext(), routeEpoch);
             } catch (Throwable failure) {
                 error = failure.getMessage() == null ? failure.toString() : failure.getMessage();
+            }
+            if (ColgramRouteEpoch.isCurrent(routeEpoch)
+                    && (error != null || !org.colgram.core.ColgramWarpTunnel.isUp())) {
+                if (prevAutoProxy) ColgramConfig.setAutoProxyEnabled(true);
+                if (prevDcRemap) {
+                    ColgramConfig.setDcRemapEnabled(true);
+                    ColgramProxyManager.applyDcRemap(true);
+                }
+                if (prevIpv6Bypass) ColgramConfig.setIpv6BypassEnabled(true);
             }
             if (!warpRequested(token)) {
                 warpOperationsGate.finish(token);
@@ -2646,6 +2681,7 @@ public class ColgramSettingsActivity extends BaseFragment {
     }
 
     private String dpiStatusLine() {
+        if (isAndroidVpnActive()) return "Внешний VPN активен · локальный обход на паузе";
         if (!ColgramDpiBypass.isBound()) return "локальный транспорт ещё не запущен";
         ColgramProxyManager.ProxyItem route = ColgramProxyManager.getCurrentActiveProxy();
         if (route == null || !route.isLocalDpi()) return "поверх локального слоя выбран другой транспорт";
@@ -2793,10 +2829,14 @@ public class ColgramSettingsActivity extends BaseFragment {
                 || "stopping".equals(org.colgram.core.ColgramCallSocksTunnel.systemDpiStatus(context))) {
             return false;
         }
-        android.net.ConnectivityManager manager = context.getSystemService(android.net.ConnectivityManager.class);
-        android.net.Network active = manager == null ? null : manager.getActiveNetwork();
-        android.net.NetworkCapabilities caps = active == null ? null : manager.getNetworkCapabilities(active);
-        return caps != null && caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN);
+        try {
+            android.net.ConnectivityManager manager = context.getSystemService(android.net.ConnectivityManager.class);
+            android.net.Network active = manager == null ? null : manager.getActiveNetwork();
+            android.net.NetworkCapabilities caps = active == null ? null : manager.getNetworkCapabilities(active);
+            return caps != null && caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN);
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     /**
@@ -3329,12 +3369,6 @@ public class ColgramSettingsActivity extends BaseFragment {
 
         public ListAdapter(Context context) {
             mContext = context;
-            setHasStableIds(true);
-        }
-
-        @Override
-        public long getItemId(int position) {
-            return position;
         }
 
         @Override
@@ -4290,7 +4324,9 @@ public class ColgramSettingsActivity extends BaseFragment {
                 }
                 case 4: {
                     TextInfoPrivacyCell statusCell = (TextInfoPrivacyCell) holder.itemView;
-                    statusCell.setText("Локальный слой всегда включён\n" + dpiStatusLine());
+                    statusCell.setText(isAndroidVpnActive()
+                            ? dpiStatusLine()
+                            : ("Локальный слой всегда включён\n" + dpiStatusLine()));
                     break;
                 }
             }

@@ -1871,12 +1871,27 @@ def _patch_proxy_list_warp_ui(repo_path: str, eol_patch_fn=None) -> bool:
                 "                        subtitle = \"Оператор блокирует прямое подключение · включите WARP или VPN\";\n"
                 "                    } else if (org.colgram.core.ColgramConfig.isNetPulseMobileV2Enabled()) {\n"
                 "                        // colgram-cg51-netpulse-v2-hero\n"
-                "                        boolean v2Up = org.colgram.core.ColgramDpiBypass.isL3RelayCascadeActive();\n"
-                "                        accent = v2Up ? ColgramMenuChrome.COLOR_EMERALD : ColgramMenuChrome.COLOR_AMBER;\n"
-                "                        badgeIcon = v2Up ? R.drawable.outline_shield_check : R.drawable.outline_shield_plain_24;\n"
-                "                        subtitle = v2Up\n"
-                "                                ? \"NetPulse V2 активен · защищённый резервный маршрут\"\n"
-                "                                : \"NetPulse V2 · подбор защищённого маршрута…\";\n"
+                "                        // colgram-cg58-v2-hero-state\n"
+                "                        org.colgram.core.net.MasqueH2Engine.State v2State =\n"
+                "                                org.colgram.core.net.MasqueH2Engine.getState();\n"
+                "                        boolean v2Up = org.colgram.core.net.MasqueH2Engine.isConnected();\n"
+                "                        if (v2Up) {\n"
+                "                            accent = ColgramMenuChrome.COLOR_EMERALD;\n"
+                "                            badgeIcon = R.drawable.outline_shield_check;\n"
+                "                            subtitle = \"NetPulse V2 активен · защищённый резервный маршрут\";\n"
+                "                        } else if (v2State == org.colgram.core.net.MasqueH2Engine.State.UNREACHABLE) {\n"
+                "                            accent = ColgramMenuChrome.COLOR_CRIMSON;\n"
+                "                            badgeIcon = R.drawable.outline_shield_plain_24;\n"
+                "                            subtitle = \"NetPulse V2 · сервер WARP недоступен\";\n"
+                "                        } else if (v2State == org.colgram.core.net.MasqueH2Engine.State.OFFLINE) {\n"
+                "                            accent = ColgramMenuChrome.COLOR_AMBER;\n"
+                "                            badgeIcon = R.drawable.outline_shield_plain_24;\n"
+                "                            subtitle = \"NetPulse V2 · нет сети\";\n"
+                "                        } else {\n"
+                "                            accent = ColgramMenuChrome.COLOR_AMBER;\n"
+                "                            badgeIcon = R.drawable.outline_shield_plain_24;\n"
+                "                            subtitle = \"NetPulse V2 · подбор защищённого маршрута…\";\n"
+                "                        }\n"
                 "                    } else if (l3CascadeActive) {\n"
                 "                        accent = ColgramMenuChrome.COLOR_EMERALD;\n"
                 "                        badgeIcon = R.drawable.outline_shield_check;\n"
@@ -1962,6 +1977,262 @@ def _patch_proxy_list_warp_ui(repo_path: str, eol_patch_fn=None) -> bool:
             ),
             "ProxyListActivity unify colgramSystemDpiStatus copy and separator with ColgramSettingsActivity (CG54)",
             marker="// colgram-cg54-sysdpi-status-unified",
+            eol_patch_fn=eol_patch_fn,
+        )
+
+    # CG58: ProxyListActivity CME fix, 32-bit V2 WG register skip, V2 hero state, 3rd-party VPN status
+    changed |= _patch_variants(
+        path,
+        [
+            (
+                "        if (notify) {\n"
+                "            proxyList.clear();\n"
+                "            for (SharedConfig.ProxyInfo item : SharedConfig.proxyList) {\n"
+                "                if (org.colgram.core.ColgramProxyManager.isProxyCatalogVisible(item)) proxyList.add(item);\n"
+                "            }"
+            ),
+        ],
+        (
+            "        if (notify) {\n"
+            "            proxyList.clear();\n"
+            "            // colgram-cg58-proxylist-snapshot\n"
+            "            java.util.ArrayList<SharedConfig.ProxyInfo> snapshot;\n"
+            "            synchronized (SharedConfig.proxyList) {\n"
+            "                snapshot = new java.util.ArrayList<>(SharedConfig.proxyList);\n"
+            "            }\n"
+            "            for (SharedConfig.ProxyInfo item : snapshot) {\n"
+            "                if (org.colgram.core.ColgramProxyManager.isProxyCatalogVisible(item)) proxyList.add(item);\n"
+            "            }"
+        ),
+        "ProxyListActivity snapshot SharedConfig.proxyList under lock in updateRows (CG58)",
+        marker="// colgram-cg58-proxylist-snapshot",
+        eol_patch_fn=eol_patch_fn,
+    )
+    norm_now, _ = _read_norm(path)
+    if (
+        "!org.colgram.core.ColgramConfig.isNetPulseMobileV2Enabled()\n                        && !org.colgram.core.ColgramWarp.isRegistered()"
+        not in norm_now
+    ):
+        changed |= _patch_variants(
+            path,
+            [
+                (
+                    "                if (!org.colgram.core.ColgramMasqueNative.isAvailableForProbe()\n"
+                    "                        && !org.colgram.core.ColgramWarp.isRegistered()) {\n"
+                    "                    org.colgram.core.ColgramWarp.register(context);\n"
+                    "                }"
+                ),
+            ],
+            (
+                "                // colgram-cg58-v2-skip-wg-register\n"
+                "                if (!org.colgram.core.ColgramMasqueNative.isAvailableForProbe()\n"
+                "                        && !org.colgram.core.ColgramConfig.isNetPulseMobileV2Enabled()\n"
+                "                        && !org.colgram.core.ColgramWarp.isRegistered()) {\n"
+                "                    org.colgram.core.ColgramWarp.register(context);\n"
+                "                }"
+            ),
+            "ProxyListActivity skip WireGuard register when NetPulse V2 is enabled (CG58)",
+            marker="// colgram-cg58-v2-skip-wg-register",
+            eol_patch_fn=eol_patch_fn,
+        )
+    norm_now, _ = _read_norm(path)
+    if "// colgram-cg51-netpulse-v2-hero" in norm_now and "// colgram-cg58-v2-hero-state" not in norm_now:
+        changed |= _patch_variants(
+            path,
+            [
+                (
+                    "                    } else if (org.colgram.core.ColgramConfig.isNetPulseMobileV2Enabled()) {\n"
+                    "                        // colgram-cg51-netpulse-v2-hero\n"
+                    "                        boolean v2Up = org.colgram.core.ColgramDpiBypass.isL3RelayCascadeActive();\n"
+                    "                        accent = v2Up ? ColgramMenuChrome.COLOR_EMERALD : ColgramMenuChrome.COLOR_AMBER;\n"
+                    "                        badgeIcon = v2Up ? R.drawable.outline_shield_check : R.drawable.outline_shield_plain_24;\n"
+                    "                        subtitle = v2Up\n"
+                    "                                ? \"NetPulse V2 активен · защищённый резервный маршрут\"\n"
+                    "                                : \"NetPulse V2 · подбор защищённого маршрута…\";"
+                ),
+            ],
+            (
+                "                    } else if (org.colgram.core.ColgramConfig.isNetPulseMobileV2Enabled()) {\n"
+                "                        // colgram-cg51-netpulse-v2-hero\n"
+                "                        // colgram-cg58-v2-hero-state\n"
+                "                        org.colgram.core.net.MasqueH2Engine.State v2State =\n"
+                "                                org.colgram.core.net.MasqueH2Engine.getState();\n"
+                "                        boolean v2Up = org.colgram.core.net.MasqueH2Engine.isConnected();\n"
+                "                        if (v2Up) {\n"
+                "                            accent = ColgramMenuChrome.COLOR_EMERALD;\n"
+                "                            badgeIcon = R.drawable.outline_shield_check;\n"
+                "                            subtitle = \"NetPulse V2 активен · защищённый резервный маршрут\";\n"
+                "                        } else if (v2State == org.colgram.core.net.MasqueH2Engine.State.UNREACHABLE) {\n"
+                "                            accent = ColgramMenuChrome.COLOR_CRIMSON;\n"
+                "                            badgeIcon = R.drawable.outline_shield_plain_24;\n"
+                "                            subtitle = \"NetPulse V2 · сервер WARP недоступен\";\n"
+                "                        } else if (v2State == org.colgram.core.net.MasqueH2Engine.State.OFFLINE) {\n"
+                "                            accent = ColgramMenuChrome.COLOR_AMBER;\n"
+                "                            badgeIcon = R.drawable.outline_shield_plain_24;\n"
+                "                            subtitle = \"NetPulse V2 · нет сети\";\n"
+                "                        } else {\n"
+                "                            accent = ColgramMenuChrome.COLOR_AMBER;\n"
+                "                            badgeIcon = R.drawable.outline_shield_plain_24;\n"
+                "                            subtitle = \"NetPulse V2 · подбор защищённого маршрута…\";\n"
+                "                        }"
+            ),
+            "ProxyListActivity drive NetPulse V2 hero from MasqueH2Engine state (CG58)",
+            marker="// colgram-cg58-v2-hero-state",
+            eol_patch_fn=eol_patch_fn,
+        )
+    norm_now, _ = _read_norm(path)
+    if (
+        "hasExternalSystemVpn(subCtx)" not in norm_now
+        and "if (!remoteOn && !pending) {" in norm_now
+    ):
+        changed |= _patch_variants(
+            path,
+            [
+                (
+                    "            if (org.colgram.core.ColgramConfig.isWarpEnabled()) {\n"
+                    "                return ColgramSubscriptionControls.label(\n"
+                    "                        \"Выключен · трафик через Cloudflare WARP\",\n"
+                    "                        \"Off · routed via Cloudflare WARP\");\n"
+                    "            }"
+                ),
+            ],
+            (
+                "            if (org.colgram.core.ColgramConfig.isWarpEnabled()) {\n"
+                "                return ColgramSubscriptionControls.label(\n"
+                "                        \"Выключен · трафик через Cloudflare WARP\",\n"
+                "                        \"Off · routed via Cloudflare WARP\");\n"
+                "            }\n"
+                "            // colgram-cg58-proxy-sub-external-vpn\n"
+                "            android.content.Context subCtx = getContext();\n"
+                "            if (subCtx != null && org.colgram.core.ColgramProxyManager.hasExternalSystemVpn(subCtx)) {\n"
+                "                return ColgramSubscriptionControls.label(\n"
+                "                        \"Внешний VPN активен · локальный обход на паузе\",\n"
+                "                        \"External VPN active · local bypass paused\");\n"
+                "            }"
+            ),
+            "ProxyListActivity show external VPN status in colgramUseProxySubtitle (CG58)",
+            marker="// colgram-cg58-proxy-sub-external-vpn",
+            eol_patch_fn=eol_patch_fn,
+        )
+    elif "hasExternalSystemVpn(subCtx)" not in norm_now:
+        changed |= _patch_variants(
+            path,
+            [
+                (
+                    "        if (!remoteOn && !pending && org.colgram.core.ColgramConfig.isWarpEnabled()) {\n"
+                    "            return ColgramSubscriptionControls.label(\n"
+                    "                    \"Выключен · трафик через Cloudflare WARP\",\n"
+                    "                    \"Off · routed via Cloudflare WARP\");\n"
+                    "        }"
+                ),
+            ],
+            (
+                "        if (!remoteOn && !pending && org.colgram.core.ColgramConfig.isWarpEnabled()) {\n"
+                "            return ColgramSubscriptionControls.label(\n"
+                "                    \"Выключен · трафик через Cloudflare WARP\",\n"
+                "                    \"Off · routed via Cloudflare WARP\");\n"
+                "        }\n"
+                "        // colgram-cg58-proxy-sub-external-vpn\n"
+                "        android.content.Context subCtx = getContext();\n"
+                "        if (!remoteOn && !pending && subCtx != null\n"
+                "                && org.colgram.core.ColgramProxyManager.hasExternalSystemVpn(subCtx)) {\n"
+                "            return ColgramSubscriptionControls.label(\n"
+                "                    \"Внешний VPN активен · локальный обход на паузе\",\n"
+                "                    \"External VPN active · local bypass paused\");\n"
+                "        }"
+            ),
+            "ProxyListActivity show external VPN status in colgramUseProxySubtitle (CG58)",
+            marker="// colgram-cg58-proxy-sub-external-vpn",
+            eol_patch_fn=eol_patch_fn,
+        )
+    norm_now, _ = _read_norm(path)
+    if "hasExternalSystemVpn(dpiCtx)" not in norm_now:
+        changed |= _patch_variants(
+            path,
+            [
+                (
+                    "    private String colgramDpiStatus() {\n"
+                    "        if (!org.colgram.core.ColgramDpiBypass.isBound()) return org.colgram.core.ColgramDpiBypass.upstreamStatus();"
+                ),
+            ],
+            (
+                "    private String colgramDpiStatus() {\n"
+                "        // colgram-cg58-dpi-external-vpn\n"
+                "        android.content.Context dpiCtx = getContext();\n"
+                "        if (dpiCtx != null && org.colgram.core.ColgramProxyManager.hasExternalSystemVpn(dpiCtx)) {\n"
+                "            return ColgramSubscriptionControls.label(\n"
+                "                    \"Внешний VPN активен · локальный обход на паузе\",\n"
+                "                    \"External VPN active · local bypass paused\");\n"
+                "        }\n"
+                "        if (!org.colgram.core.ColgramDpiBypass.isBound()) return org.colgram.core.ColgramDpiBypass.upstreamStatus();"
+            ),
+            "ProxyListActivity show external VPN status in colgramDpiStatus (CG58)",
+            marker="// colgram-cg58-dpi-external-vpn",
+            eol_patch_fn=eol_patch_fn,
+        )
+    norm_now, _ = _read_norm(path)
+    if "поверх выбранный транспорт" in norm_now:
+        changed |= _patch_variants(
+            path,
+            ["всегда включён · поверх выбранный транспорт"],
+            "всегда включён · поверх выбранного транспорта",
+            "ProxyListActivity fix Russian grammar typo in colgramDpiStatus (CG58)",
+            eol_patch_fn=eol_patch_fn,
+        )
+    norm_now, _ = _read_norm(path)
+    if (
+        "colgramShowStrictL3RecoverySheet();" in norm_now
+        and "// colgram-cg58-dpi-row-external-vpn" not in norm_now
+    ):
+        changed |= _patch_variants(
+            path,
+            [
+                (
+                    "                    if (position == colgramDpiRow) {\n"
+                    "                        cell.setText(ColgramSubscriptionControls.label(\"Локальный слой всегда включён\", \"Local base is always on\")\n"
+                    "                                + \"\\n\" + colgramDpiStatus());\n"
+                    "                        cell.setOnClickListener(v -> {\n"
+                    "                            org.colgram.core.ColgramProxyManager.recheckBypassListener();\n"
+                    "                            if (org.colgram.core.ColgramDpiBypass.isStrictL3WhitelistDetected()\n"
+                    "                                    && !org.colgram.core.ColgramDpiBypass.isL3RelayCascadeActive()\n"
+                    "                                    && org.colgram.core.ColgramDpiBypass.isL3SearchExhausted()) {\n"
+                    "                                colgramShowStrictL3RecoverySheet();\n"
+                    "                            } else {\n"
+                    "                                ColgramUiKit.showNotice(ProxyListActivity.this, org.telegram.messenger.R.drawable.msg_info,\n"
+                    "                                        ColgramSubscriptionControls.label(\"Перепроверка локального транспорта…\", \"Re-checking local bypass listener…\"),\n"
+                    "                                        false);\n"
+                    "                            }\n"
+                    "                        });"
+                ),
+            ],
+            (
+                "                    if (position == colgramDpiRow) {\n"
+                "                        // colgram-cg58-dpi-row-external-vpn\n"
+                "                        android.content.Context dpiRowCtx = getContext();\n"
+                "                        boolean dpiExtVpn = dpiRowCtx != null && org.colgram.core.ColgramProxyManager.hasExternalSystemVpn(dpiRowCtx);\n"
+                "                        cell.setText(dpiExtVpn ? colgramDpiStatus()\n"
+                "                                : (ColgramSubscriptionControls.label(\"Локальный слой всегда включён\", \"Local base is always on\")\n"
+                "                                        + \"\\n\" + colgramDpiStatus()));\n"
+                "                        cell.setOnClickListener(v -> {\n"
+                "                            org.colgram.core.ColgramProxyManager.recheckBypassListener();\n"
+                "                            android.content.Context tapCtx = getContext();\n"
+                "                            if (tapCtx != null && org.colgram.core.ColgramProxyManager.hasExternalSystemVpn(tapCtx)) {\n"
+                "                                ColgramUiKit.showNotice(ProxyListActivity.this, org.telegram.messenger.R.drawable.msg_info,\n"
+                "                                        ColgramSubscriptionControls.label(\"Внешний VPN активен — локальный обход на паузе\", \"External VPN active — local bypass paused\"),\n"
+                "                                        false);\n"
+                "                            } else if (org.colgram.core.ColgramDpiBypass.isStrictL3WhitelistDetected()\n"
+                "                                    && !org.colgram.core.ColgramDpiBypass.isL3RelayCascadeActive()\n"
+                "                                    && org.colgram.core.ColgramDpiBypass.isL3SearchExhausted()) {\n"
+                "                                colgramShowStrictL3RecoverySheet();\n"
+                "                            } else {\n"
+                "                                ColgramUiKit.showNotice(ProxyListActivity.this, org.telegram.messenger.R.drawable.msg_info,\n"
+                "                                        ColgramSubscriptionControls.label(\"Перепроверка локального транспорта…\", \"Re-checking local bypass listener…\"),\n"
+                "                                        false);\n"
+                "                            }\n"
+                "                        });"
+            ),
+            "ProxyListActivity show paused notice on colgramDpiRow under external VPN (CG58)",
+            marker="// colgram-cg58-dpi-row-external-vpn",
             eol_patch_fn=eol_patch_fn,
         )
 
