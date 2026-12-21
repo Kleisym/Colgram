@@ -22,6 +22,10 @@ def _read_norm(path: str):
         return fh.read().replace("\r\n", "\n")
 
 
+def _is_full_telegram_source(norm) -> bool:
+    return norm is not None and "package org.telegram." in norm
+
+
 def _eol_replace(path: str, old: str, new: str, label: str, eol_patch_fn, marker: str = "") -> None:
     norm = _read_norm(path)
     if norm is not None:
@@ -85,7 +89,307 @@ def _patch_action_bar_layout(repo_path: str, eol_patch_fn) -> None:
         repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "ActionBar", "ActionBarLayout.java"
     )
 
-    # 1. Helper methods: direct removal (without needCloseLastFragment activity finish) + stale auth pruning below top
+    _cg59_abl_helpers = (
+        "    // colgram-cg59-safe-detach-attach\n"
+        "    private boolean colgramDetachViewSafe(View view, BaseFragment ownerFragment, boolean inLayout) {\n"
+        "        if (view == null) {\n"
+        "            return true;\n"
+        "        }\n"
+        "        android.view.ViewParent initialParent = view.getParent();\n"
+        "        if (initialParent == null) {\n"
+        "            return true;\n"
+        "        }\n"
+        "        if (ownerFragment != null) {\n"
+        "            try {\n"
+        "                ownerFragment.onRemoveFromParent();\n"
+        "            } catch (Throwable t) {\n"
+        "                FileLog.e(t);\n"
+        "            }\n"
+        "        }\n"
+        "        for (int attempt = 0; attempt < 4; attempt++) {\n"
+        "            android.view.ViewParent vp = view.getParent();\n"
+        "            if (vp == null) {\n"
+        "                return true;\n"
+        "            }\n"
+        "            if (!(vp instanceof ViewGroup)) {\n"
+        "                return false;\n"
+        "            }\n"
+        "            ViewGroup parent = (ViewGroup) vp;\n"
+        "            try {\n"
+        "                if (view.getAnimation() != null) {\n"
+        "                    view.clearAnimation();\n"
+        "                }\n"
+        "                parent.endViewTransition(view);\n"
+        "            } catch (Throwable t) {\n"
+        "                FileLog.e(t);\n"
+        "            }\n"
+        "            if (view.getParent() == null) {\n"
+        "                return true;\n"
+        "            }\n"
+        "            try {\n"
+        "                if (inLayout && attempt == 0) {\n"
+        "                    parent.removeViewInLayout(view);\n"
+        "                } else {\n"
+        "                    parent.removeView(view);\n"
+        "                }\n"
+        "            } catch (Throwable t) {\n"
+        "                FileLog.e(t);\n"
+        "            }\n"
+        "            if (view.getParent() == null) {\n"
+        "                return true;\n"
+        "            }\n"
+        "            try {\n"
+        "                if (parent.indexOfChild(view) < 0) {\n"
+        "                    parent.clearDisappearingChildren();\n"
+        "                    parent.endViewTransition(view);\n"
+        "                }\n"
+        "            } catch (Throwable t) {\n"
+        "                FileLog.e(t);\n"
+        "            }\n"
+        "        }\n"
+        "        return view.getParent() == null;\n"
+        "    }\n"
+        "\n"
+        "    private View colgramEnsureAttachedToContainer(\n"
+        "            LayoutContainer target,\n"
+        "            BaseFragment fragment,\n"
+        "            View fragmentView,\n"
+        "            int index,\n"
+        "            ViewGroup.LayoutParams params,\n"
+        "            boolean makeTargetVisible) {\n"
+        "        if (target == null) {\n"
+        "            return fragmentView;\n"
+        "        }\n"
+        "        if (fragmentView == null) {\n"
+        "            if (makeTargetVisible) {\n"
+        "                target.setVisibility(View.VISIBLE);\n"
+        "            }\n"
+        "            return null;\n"
+        "        }\n"
+        "        if (fragmentView.getParent() != null) {\n"
+        "            colgramDetachViewSafe(fragmentView, fragment, false);\n"
+        "        }\n"
+        "        if (makeTargetVisible) {\n"
+        "            target.setVisibility(View.VISIBLE);\n"
+        "        }\n"
+        "        if (fragmentView.getParent() == target) {\n"
+        "            if (params != null) {\n"
+        "                fragmentView.setLayoutParams(params);\n"
+        "            }\n"
+        "            target.bringChildToFront(fragmentView);\n"
+        "            return fragmentView;\n"
+        "        }\n"
+        "        if (fragmentView.getParent() != null && fragment != null && parentActivity != null) {\n"
+        '            FileLog.e("ActionBarLayout: fragmentView stuck in foreign parent; recreating view for " + fragment.getClass().getSimpleName());\n'
+        "            fragment.fragmentView = null;\n"
+        "            View recreated = fragment.performCreateView(parentActivity);\n"
+        "            if (recreated != null) {\n"
+        "                fragment.fragmentView = recreated;\n"
+        "                fragmentView = recreated;\n"
+        "                if (fragment.isSupportEdgeToEdge() && fragment.drawEdgeNavigationBar()) {\n"
+        "                    ViewCompat.setOnApplyWindowInsetsListener(fragmentView, fragment::onInsetsInternal);\n"
+        "                    target.invalidate();\n"
+        "                }\n"
+        "                if (fragmentView.getParent() != null) {\n"
+        "                    colgramDetachViewSafe(fragmentView, fragment, false);\n"
+        "                }\n"
+        "            }\n"
+        "        }\n"
+        "        if (fragmentView.getParent() == null) {\n"
+        "            if (index >= 0 && params != null) {\n"
+        "                target.addView(fragmentView, Utilities.clamp(index, target.getChildCount(), 0), params);\n"
+        "            } else if (params != null) {\n"
+        "                target.addView(fragmentView, params);\n"
+        "            } else {\n"
+        "                target.addView(fragmentView);\n"
+        "            }\n"
+        "        } else if (fragmentView.getParent() == target) {\n"
+        "            if (params != null) {\n"
+        "                fragmentView.setLayoutParams(params);\n"
+        "            }\n"
+        "            target.bringChildToFront(fragmentView);\n"
+        "        }\n"
+        "        return fragmentView;\n"
+        "    }\n"
+        "\n"
+        "    private void colgramAttachActionBarSafe(LayoutContainer target, ActionBar actionBar) {\n"
+        "        if (target == null || actionBar == null) {\n"
+        "            return;\n"
+        "        }\n"
+        "        if (removeActionBarExtraHeight) {\n"
+        "            actionBar.setOccupyStatusBar(false);\n"
+        "        }\n"
+        "        colgramDetachViewSafe(actionBar, null, false);\n"
+        "        if (actionBar.getParent() == null) {\n"
+        "            target.addView(actionBar);\n"
+        "        } else if (actionBar.getParent() == target) {\n"
+        "            target.bringChildToFront(actionBar);\n"
+        "        } else {\n"
+        '            FileLog.e("ActionBarLayout: actionBar stuck in foreign parent; skipping duplicate addView");\n'
+        "        }\n"
+        "    }\n"
+        "\n"
+        "    public void colgramRemoveFragmentDirect(BaseFragment fragment) {\n"
+        "        if (fragment == null || !fragmentsStack.contains(fragment)) {\n"
+        "            return;\n"
+        "        }\n"
+        "        if ((fragmentsStack.size() > 0 && fragmentsStack.get(fragmentsStack.size() - 1) == fragment)\n"
+        "                || (fragmentsStack.size() > 1 && fragmentsStack.get(fragmentsStack.size() - 2) == fragment)) {\n"
+        "            onOpenAnimationEnd();\n"
+        "            onCloseAnimationEnd();\n"
+        "        }\n"
+        "        // colgram-cg59-remove-direct-full-detach\n"
+        "        if (!fragmentsStack.contains(fragment)) {\n"
+        "            return;\n"
+        "        }\n"
+        "        if (fragment.fragmentView != null) {\n"
+        "            colgramDetachViewSafe(fragment.fragmentView, fragment, false);\n"
+        "        }\n"
+        "        if (fragment.actionBar != null && fragment.actionBar.shouldAddToContainer()) {\n"
+        "            colgramDetachViewSafe(fragment.actionBar, null, false);\n"
+        "        }\n"
+        "        fragment.detachSheets();\n"
+        "        // colgram-cg44-remove-direct-finishing\n"
+        "        if (!fragment.isFinished) {\n"
+        "            fragment.setFinishing(true);\n"
+        "            fragment.onPause();\n"
+        "            fragment.onFragmentDestroy();\n"
+        "        }\n"
+        "        fragment.setParentLayout(null);\n"
+        "        if (fragment.fragmentView != null && fragment.fragmentView.getParent() != null) {\n"
+        "            colgramDetachViewSafe(fragment.fragmentView, null, false);\n"
+        "        }\n"
+        "        if (fragment.actionBar != null && fragment.actionBar.shouldAddToContainer() && fragment.actionBar.getParent() != null) {\n"
+        "            colgramDetachViewSafe(fragment.actionBar, null, false);\n"
+        "        }\n"
+        "        fragmentsStack.remove(fragment);\n"
+        '        onFragmentStackChanged("colgramRemoveFragmentDirect");\n'
+        "    }\n"
+        "\n"
+        "    public void colgramPruneStaleAuthBelowTop() {\n"
+        "        if (fragmentsStack.size() <= 1 || checkTransitionAnimation() || startedTracking || animationInProgress || predictiveBackInProgress || inPreviewMode) {\n"
+        "            return;\n"
+        "        }\n"
+        "        final BaseFragment top = fragmentsStack.get(fragmentsStack.size() - 1);\n"
+        "        if (top == null) {\n"
+        "            return;\n"
+        "        }\n"
+        "        final boolean topIsRootHome = org.telegram.ui.LaunchActivity.colgramIsRootHomeFragment(top);\n"
+        "        final boolean hasActivated = org.telegram.messenger.UserConfig.getActivatedAccountsCount() > 0;\n"
+        "        if (!topIsRootHome && (!hasActivated || org.telegram.ui.LaunchActivity.colgramIsAuthEntryFragment(top))) {\n"
+        "            return;\n"
+        "        }\n"
+        "        ArrayList<BaseFragment> toRemove = null;\n"
+        "        for (int i = fragmentsStack.size() - 2; i >= 0; i--) {\n"
+        "            BaseFragment prev = fragmentsStack.get(i);\n"
+        "            if (prev == null || prev == top) {\n"
+        "                continue;\n"
+        "            }\n"
+        "            boolean remove = false;\n"
+        "            if (topIsRootHome) {\n"
+        "                remove = org.telegram.ui.LaunchActivity.colgramIsAuthEntryFragment(prev);\n"
+        "            } else if (hasActivated) {\n"
+        "                if (prev instanceof org.telegram.ui.IntroActivity) {\n"
+        "                    remove = true;\n"
+        "                } else if (prev instanceof org.telegram.ui.LoginActivity\n"
+        "                        && ((org.telegram.ui.LoginActivity) prev).colgramIsLoginMode()\n"
+        "                        && org.telegram.messenger.UserConfig.getInstance(prev.getCurrentAccount()).isClientActivated()) {\n"
+        "                    remove = true;\n"
+        "                }\n"
+        "            }\n"
+        "            if (remove) {\n"
+        "                if (toRemove == null) {\n"
+        "                    toRemove = new ArrayList<>();\n"
+        "                }\n"
+        "                toRemove.add(prev);\n"
+        "            }\n"
+        "        }\n"
+        "        if (toRemove != null) {\n"
+        "            for (int i = 0; i < toRemove.size(); i++) {\n"
+        "                colgramRemoveFragmentDirect(toRemove.get(i));\n"
+        "            }\n"
+        "        }\n"
+        "    }"
+    )
+
+    _cg44_abl_helpers = (
+        "    public void colgramRemoveFragmentDirect(BaseFragment fragment) {\n"
+        "        if (fragment == null || !fragmentsStack.contains(fragment)) {\n"
+        "            return;\n"
+        "        }\n"
+        "        if ((fragmentsStack.size() > 0 && fragmentsStack.get(fragmentsStack.size() - 1) == fragment)\n"
+        "                || (fragmentsStack.size() > 1 && fragmentsStack.get(fragmentsStack.size() - 2) == fragment)) {\n"
+        "            onOpenAnimationEnd();\n"
+        "            onCloseAnimationEnd();\n"
+        "        }\n"
+        "        if (fragment.fragmentView != null) {\n"
+        "            ViewGroup parent = (ViewGroup) fragment.fragmentView.getParent();\n"
+        "            if (parent != null) {\n"
+        "                fragment.onRemoveFromParent();\n"
+        "                try {\n"
+        "                    parent.removeView(fragment.fragmentView);\n"
+        "                } catch (Exception ignore) {\n"
+        "                }\n"
+        "            }\n"
+        "        }\n"
+        "        // colgram-cg44-remove-direct-finishing\n"
+        "        if (!fragment.isFinished) {\n"
+        "            fragment.setFinishing(true);\n"
+        "            fragment.onPause();\n"
+        "            fragment.onFragmentDestroy();\n"
+        "        }\n"
+        "        fragment.setParentLayout(null);\n"
+        "        fragmentsStack.remove(fragment);\n"
+        '        onFragmentStackChanged("colgramRemoveFragmentDirect");\n'
+        "    }\n"
+        "\n"
+        "    public void colgramPruneStaleAuthBelowTop() {\n"
+        "        if (fragmentsStack.size() <= 1 || checkTransitionAnimation() || startedTracking || predictiveBackInProgress || inPreviewMode) {\n"
+        "            return;\n"
+        "        }\n"
+        "        final BaseFragment top = fragmentsStack.get(fragmentsStack.size() - 1);\n"
+        "        if (top == null) {\n"
+        "            return;\n"
+        "        }\n"
+        "        final boolean topIsRootHome = org.telegram.ui.LaunchActivity.colgramIsRootHomeFragment(top);\n"
+        "        final boolean hasActivated = org.telegram.messenger.UserConfig.getActivatedAccountsCount() > 0;\n"
+        "        if (!topIsRootHome && (!hasActivated || org.telegram.ui.LaunchActivity.colgramIsAuthEntryFragment(top))) {\n"
+        "            return;\n"
+        "        }\n"
+        "        ArrayList<BaseFragment> toRemove = null;\n"
+        "        for (int i = fragmentsStack.size() - 2; i >= 0; i--) {\n"
+        "            BaseFragment prev = fragmentsStack.get(i);\n"
+        "            if (prev == null || prev == top) {\n"
+        "                continue;\n"
+        "            }\n"
+        "            boolean remove = false;\n"
+        "            if (topIsRootHome) {\n"
+        "                remove = org.telegram.ui.LaunchActivity.colgramIsAuthEntryFragment(prev);\n"
+        "            } else if (hasActivated) {\n"
+        "                if (prev instanceof org.telegram.ui.IntroActivity) {\n"
+        "                    remove = true;\n"
+        "                } else if (prev instanceof org.telegram.ui.LoginActivity\n"
+        "                        && ((org.telegram.ui.LoginActivity) prev).colgramIsLoginMode()\n"
+        "                        && org.telegram.messenger.UserConfig.getInstance(prev.getCurrentAccount()).isClientActivated()) {\n"
+        "                    remove = true;\n"
+        "                }\n"
+        "            }\n"
+        "            if (remove) {\n"
+        "                if (toRemove == null) {\n"
+        "                    toRemove = new ArrayList<>();\n"
+        "                }\n"
+        "                toRemove.add(prev);\n"
+        "            }\n"
+        "        }\n"
+        "        if (toRemove != null) {\n"
+        "            for (int i = 0; i < toRemove.size(); i++) {\n"
+        "                colgramRemoveFragmentDirect(toRemove.get(i));\n"
+        "            }\n"
+        "        }\n"
+        "    }"
+    )
+
+    # 1. Helper methods: safe detach/attach + direct removal + stale auth pruning below top
     _eol_replace(
         abl_path,
         (
@@ -114,80 +418,7 @@ def _patch_action_bar_layout(repo_path: str, eol_patch_fn) -> None:
             "        }\n"
             "    }\n"
             "\n"
-            "    public void colgramRemoveFragmentDirect(BaseFragment fragment) {\n"
-            "        if (fragment == null || !fragmentsStack.contains(fragment)) {\n"
-            "            return;\n"
-            "        }\n"
-            "        if ((fragmentsStack.size() > 0 && fragmentsStack.get(fragmentsStack.size() - 1) == fragment)\n"
-            "                || (fragmentsStack.size() > 1 && fragmentsStack.get(fragmentsStack.size() - 2) == fragment)) {\n"
-            "            onOpenAnimationEnd();\n"
-            "            onCloseAnimationEnd();\n"
-            "        }\n"
-            "        if (fragment.fragmentView != null) {\n"
-            "            ViewGroup parent = (ViewGroup) fragment.fragmentView.getParent();\n"
-            "            if (parent != null) {\n"
-            "                fragment.onRemoveFromParent();\n"
-            "                try {\n"
-            "                    parent.removeView(fragment.fragmentView);\n"
-            "                } catch (Exception ignore) {\n"
-            "                }\n"
-            "            }\n"
-            "        }\n"
-            "        // colgram-cg44-remove-direct-finishing\n"
-            "        if (!fragment.isFinished) {\n"
-            "            fragment.setFinishing(true);\n"
-            "            fragment.onPause();\n"
-            "            fragment.onFragmentDestroy();\n"
-            "        }\n"
-            "        fragment.setParentLayout(null);\n"
-            "        fragmentsStack.remove(fragment);\n"
-            '        onFragmentStackChanged("colgramRemoveFragmentDirect");\n'
-            "    }\n"
-            "\n"
-            "    public void colgramPruneStaleAuthBelowTop() {\n"
-            "        if (fragmentsStack.size() <= 1 || checkTransitionAnimation() || startedTracking || predictiveBackInProgress || inPreviewMode) {\n"
-            "            return;\n"
-            "        }\n"
-            "        final BaseFragment top = fragmentsStack.get(fragmentsStack.size() - 1);\n"
-            "        if (top == null) {\n"
-            "            return;\n"
-            "        }\n"
-            "        final boolean topIsRootHome = org.telegram.ui.LaunchActivity.colgramIsRootHomeFragment(top);\n"
-            "        final boolean hasActivated = org.telegram.messenger.UserConfig.getActivatedAccountsCount() > 0;\n"
-            "        if (!topIsRootHome && (!hasActivated || org.telegram.ui.LaunchActivity.colgramIsAuthEntryFragment(top))) {\n"
-            "            return;\n"
-            "        }\n"
-            "        ArrayList<BaseFragment> toRemove = null;\n"
-            "        for (int i = fragmentsStack.size() - 2; i >= 0; i--) {\n"
-            "            BaseFragment prev = fragmentsStack.get(i);\n"
-            "            if (prev == null || prev == top) {\n"
-            "                continue;\n"
-            "            }\n"
-            "            boolean remove = false;\n"
-            "            if (topIsRootHome) {\n"
-            "                remove = org.telegram.ui.LaunchActivity.colgramIsAuthEntryFragment(prev);\n"
-            "            } else if (hasActivated) {\n"
-            "                if (prev instanceof org.telegram.ui.IntroActivity) {\n"
-            "                    remove = true;\n"
-            "                } else if (prev instanceof org.telegram.ui.LoginActivity\n"
-            "                        && ((org.telegram.ui.LoginActivity) prev).colgramIsLoginMode()\n"
-            "                        && org.telegram.messenger.UserConfig.getInstance(prev.getCurrentAccount()).isClientActivated()) {\n"
-            "                    remove = true;\n"
-            "                }\n"
-            "            }\n"
-            "            if (remove) {\n"
-            "                if (toRemove == null) {\n"
-            "                    toRemove = new ArrayList<>();\n"
-            "                }\n"
-            "                toRemove.add(prev);\n"
-            "            }\n"
-            "        }\n"
-            "        if (toRemove != null) {\n"
-            "            for (int i = 0; i < toRemove.size(); i++) {\n"
-            "                colgramRemoveFragmentDirect(toRemove.get(i));\n"
-            "            }\n"
-            "        }\n"
-            "    }"
+            + _cg59_abl_helpers
         ),
         "ActionBarLayout.java add colgramRemoveFragmentDirect and colgramPruneStaleAuthBelowTop",
         eol_patch_fn,
@@ -252,18 +483,10 @@ def _patch_action_bar_layout(repo_path: str, eol_patch_fn) -> None:
         ),
     )
 
-    # 4. Prune before onBackPressed
-    _eol_replace(
-        abl_path,
-        (
-            "    @Override\n"
-            "    public void onBackPressed() {\n"
-            "        if (transitionAnimationPreviewMode || startedTracking || checkTransitionAnimation() || fragmentsStack.isEmpty()) {\n"
-            "            return;\n"
-            "        }\n"
-            "        if (GroupCallPip.onBackPressed()) {"
-        ),
-        (
+    # 4. Prune and guard animationInProgress/predictiveBackInProgress in onBackPressed (CG13+CG59)
+    _abl_norm = _read_norm(abl_path)
+    if _abl_norm is None or "// colgram-cg59-onbackpressed-anim-guard" not in _abl_norm:
+        _onback_cg13 = (
             "    @Override\n"
             "    public void onBackPressed() {\n"
             "        if (transitionAnimationPreviewMode || startedTracking || checkTransitionAnimation() || fragmentsStack.isEmpty()) {\n"
@@ -271,29 +494,39 @@ def _patch_action_bar_layout(repo_path: str, eol_patch_fn) -> None:
             "        }\n"
             "        colgramPruneStaleAuthBelowTop();\n"
             "        if (GroupCallPip.onBackPressed()) {"
-        ),
-        "ActionBarLayout.java prune stale auth in onBackPressed",
-        eol_patch_fn,
-        marker=(
+        )
+        _onback_orig = (
+            "    @Override\n"
+            "    public void onBackPressed() {\n"
+            "        if (transitionAnimationPreviewMode || startedTracking || checkTransitionAnimation() || fragmentsStack.isEmpty()) {\n"
+            "            return;\n"
+            "        }\n"
+            "        if (GroupCallPip.onBackPressed()) {"
+        )
+        _onback_new = (
+            "    @Override\n"
+            "    public void onBackPressed() {\n"
+            "        // colgram-cg59-onbackpressed-anim-guard\n"
+            "        if (transitionAnimationPreviewMode || startedTracking || animationInProgress || predictiveBackInProgress || checkTransitionAnimation() || fragmentsStack.isEmpty()) {\n"
+            "            return;\n"
+            "        }\n"
             "        colgramPruneStaleAuthBelowTop();\n"
             "        if (GroupCallPip.onBackPressed()) {"
-        ),
-    )
+        )
+        _onback_old = _onback_cg13 if (_abl_norm is not None and _onback_cg13 in _abl_norm) else _onback_orig
+        _eol_replace(
+            abl_path,
+            _onback_old,
+            _onback_new,
+            "ActionBarLayout.java prune stale auth and guard slide/predictive back in onBackPressed",
+            eol_patch_fn,
+            marker="// colgram-cg59-onbackpressed-anim-guard",
+        )
 
-    # 5. Prune before needCloseLastFragment in closeLastFragment
-    _eol_replace(
-        abl_path,
-        (
-            "    public void closeLastFragment(boolean animated, boolean forceNoAnimation) {\n"
-            "        BaseFragment fragment = getLastFragment();\n"
-            "        if (fragment != null && fragment.closeLastFragment()) {\n"
-            "            return;\n"
-            "        }\n"
-            "        if (delegate != null && !delegate.needCloseLastFragment(this) || checkTransitionAnimation() || fragmentsStack.isEmpty()) {\n"
-            "            return;\n"
-            "        }"
-        ),
-        (
+    # 5. Guard active slide/predictive-back and prune before needCloseLastFragment in closeLastFragment (CG13+CG59)
+    _abl_norm = _read_norm(abl_path)
+    if _abl_norm is None or "// colgram-cg59-close-slide-guard" not in _abl_norm:
+        _close_cg13 = (
             "    public void closeLastFragment(boolean animated, boolean forceNoAnimation) {\n"
             "        BaseFragment fragment = getLastFragment();\n"
             "        if (fragment != null && fragment.closeLastFragment()) {\n"
@@ -305,15 +538,57 @@ def _patch_action_bar_layout(repo_path: str, eol_patch_fn) -> None:
             "        if (delegate != null && !delegate.needCloseLastFragment(this) || checkTransitionAnimation() || fragmentsStack.isEmpty()) {\n"
             "            return;\n"
             "        }"
-        ),
-        "ActionBarLayout.java prune stale auth in closeLastFragment",
-        eol_patch_fn,
-        marker=(
+        )
+        _close_orig = (
+            "    public void closeLastFragment(boolean animated, boolean forceNoAnimation) {\n"
+            "        BaseFragment fragment = getLastFragment();\n"
+            "        if (fragment != null && fragment.closeLastFragment()) {\n"
+            "            return;\n"
+            "        }\n"
+            "        if (delegate != null && !delegate.needCloseLastFragment(this) || checkTransitionAnimation() || fragmentsStack.isEmpty()) {\n"
+            "            return;\n"
+            "        }"
+        )
+        _close_new = (
+            "    public void closeLastFragment(boolean animated, boolean forceNoAnimation) {\n"
+            "        BaseFragment fragment = getLastFragment();\n"
+            "        if (fragment != null && fragment.closeLastFragment()) {\n"
+            "            return;\n"
+            "        }\n"
+            "        // colgram-cg59-close-slide-guard\n"
+            "        if (animationInProgress) {\n"
+            "            if (!backAnimatorIsBack) {\n"
+            "                return;\n"
+            "            }\n"
+            "            if (backAnimator != null) {\n"
+            "                backAnimator.end();\n"
+            "                backAnimator = null;\n"
+            "            }\n"
+            "            if (animationInProgress) {\n"
+            "                return;\n"
+            "            }\n"
+            "        } else if (startedTracking || predictiveBackInProgress || predictiveInput) {\n"
+            "            maybeStartTracking = false;\n"
+            "            predictiveBackInProgress = false;\n"
+            "            predictiveInput = false;\n"
+            "            onSlideAnimationEnd(true);\n"
+            "        }\n"
             "        if (!checkTransitionAnimation() && !fragmentsStack.isEmpty()) {\n"
             "            colgramPruneStaleAuthBelowTop();\n"
+            "        }\n"
+            "        if (delegate != null && !delegate.needCloseLastFragment(this) || checkTransitionAnimation() || fragmentsStack.isEmpty()) {\n"
+            "            return;\n"
             "        }"
-        ),
-    )
+        )
+        _close_old = _close_cg13 if (_abl_norm is not None and _close_cg13 in _abl_norm) else _close_orig
+        _eol_replace(
+            abl_path,
+            _close_old,
+            _close_new,
+            "ActionBarLayout.java guard active slide and prune stale auth in closeLastFragment",
+            eol_patch_fn,
+            marker="// colgram-cg59-close-slide-guard",
+        )
 
     # 6. CG44: Upgrade legacy colgramRemoveFragmentDirect on already-patched trees
     _eol_replace(
@@ -339,6 +614,16 @@ def _patch_action_bar_layout(repo_path: str, eol_patch_fn) -> None:
         "ActionBarLayout.java colgramRemoveFragmentDirect finishing guard",
         eol_patch_fn,
         marker="// colgram-cg44-remove-direct-finishing",
+    )
+
+    # 6b. CG59: Upgrade CG44 colgramRemoveFragmentDirect + colgramPruneStaleAuthBelowTop with safe detach/attach helpers
+    _eol_replace(
+        abl_path,
+        _cg44_abl_helpers,
+        _cg59_abl_helpers,
+        "ActionBarLayout.java upgrade colgramRemoveFragmentDirect with safe detach/attach helpers (CG59)",
+        eol_patch_fn,
+        marker="// colgram-cg59-safe-detach-attach",
     )
 
     # 7. CG44: Guard fragmentsStack.size() >= 2 in animateBackEndAnimation
@@ -399,6 +684,615 @@ def _patch_action_bar_layout(repo_path: str, eol_patch_fn) -> None:
         eol_patch_fn,
         marker="// colgram-cg44-remove-internal-finishing",
     )
+
+    # 9-17. CG59: Full ActionBarLayout.java parent/child detach-attach hardening (real Telegram-Src)
+    _abl_full = _read_norm(abl_path)
+    if _is_full_telegram_source(_abl_full):
+        # 9. Defense-in-depth guard in LayoutContainer.addView
+        _eol_replace(
+            abl_path,
+            (
+                "        @Override\n"
+                "        public void addView(View child, int index, ViewGroup.LayoutParams params) {\n"
+                "            super.addView(child, index, params);\n"
+                "            ViewCompat.requestApplyInsets(this);\n"
+                "        }"
+            ),
+            (
+                "        @Override\n"
+                "        public void addView(View child, int index, ViewGroup.LayoutParams params) {\n"
+                "            // colgram-cg59-layoutcontainer-addview-guard\n"
+                "            if (child == null) {\n"
+                "                return;\n"
+                "            }\n"
+                "            if (child.getParent() != null) {\n"
+                "                colgramDetachViewSafe(child, null, false);\n"
+                "                if (child.getParent() == this) {\n"
+                "                    if (params != null) {\n"
+                "                        child.setLayoutParams(checkLayoutParams(params) ? params : generateLayoutParams(params));\n"
+                "                    }\n"
+                "                    bringChildToFront(child);\n"
+                "                    ViewCompat.requestApplyInsets(this);\n"
+                "                    return;\n"
+                "                }\n"
+                "                if (child.getParent() != null) {\n"
+                '                    FileLog.e("ActionBarLayout.LayoutContainer.addView: child still has parent; skipping duplicate addView: " + child.getClass().getName());\n'
+                "                    return;\n"
+                "                }\n"
+                "            }\n"
+                "            super.addView(child, index, params);\n"
+                "            ViewCompat.requestApplyInsets(this);\n"
+                "        }"
+            ),
+            "ActionBarLayout.java LayoutContainer.addView parent-safety guard (CG59)",
+            eol_patch_fn,
+            marker="// colgram-cg59-layoutcontainer-addview-guard",
+        )
+
+        # 10. onSlideAnimationEnd: safe detach on cancel & complete flag reset on < 2 early exit
+        _eol_replace(
+            abl_path,
+            (
+                "    private void onSlideAnimationEnd(final boolean backAnimation) {\n"
+                "        if (!backAnimation) {\n"
+                "            if (fragmentsStack.size() < 2) {\n"
+                '                checkBlackScreen("onSlideAnimationEnd exit");\n'
+                "                return;\n"
+                "            }\n"
+                "            BaseFragment lastFragment = fragmentsStack.get(fragmentsStack.size() - 1);\n"
+                "            lastFragment.prepareFragmentToSlide(true, false);\n"
+                "            lastFragment.onPause();\n"
+                "            lastFragment.onFragmentDestroy();\n"
+                "            lastFragment.setParentLayout(null);"
+            ),
+            (
+                "    private void onSlideAnimationEnd(final boolean backAnimation) {\n"
+                "        // colgram-cg59-slide-end-safe-detach\n"
+                "        if (!backAnimation) {\n"
+                "            if (fragmentsStack.size() < 2) {\n"
+                '                checkBlackScreen("onSlideAnimationEnd exit");\n'
+                "                containerViewBack.setVisibility(View.INVISIBLE);\n"
+                "                startedTracking = false;\n"
+                "                animationInProgress = false;\n"
+                "                predictiveBackInProgress = false;\n"
+                "                predictiveInput = false;\n"
+                "                layoutToIgnore = null;\n"
+                "                containerView.setTranslationX(0);\n"
+                "                containerViewBack.setTranslationX(0);\n"
+                "                containerView.setLayerType(LAYER_TYPE_NONE, null);\n"
+                "                setInnerTranslationX(0);\n"
+                "                return;\n"
+                "            }\n"
+                "            BaseFragment lastFragment = fragmentsStack.get(fragmentsStack.size() - 1);\n"
+                "            lastFragment.prepareFragmentToSlide(true, false);\n"
+                "            lastFragment.onPause();\n"
+                "            lastFragment.onFragmentDestroy();\n"
+                "            lastFragment.setParentLayout(null);\n"
+                "            if (lastFragment.fragmentView != null && lastFragment.fragmentView.getParent() != null) {\n"
+                "                colgramDetachViewSafe(lastFragment.fragmentView, null, true);\n"
+                "            }\n"
+                "            if (lastFragment.actionBar != null && lastFragment.actionBar.shouldAddToContainer() && lastFragment.actionBar.getParent() != null) {\n"
+                "                colgramDetachViewSafe(lastFragment.actionBar, null, true);\n"
+                "            }\n"
+                "            lastFragment.detachSheets();"
+            ),
+            "ActionBarLayout.java onSlideAnimationEnd forward cleanup and exit reset (CG59)",
+            eol_patch_fn,
+            marker="// colgram-cg59-slide-end-safe-detach",
+        )
+
+        _eol_replace(
+            abl_path,
+            (
+                "                if (lastFragment.fragmentView != null) {\n"
+                "                    ViewGroup parent = (ViewGroup) lastFragment.fragmentView.getParent();\n"
+                "                    if (parent != null) {\n"
+                "                        lastFragment.onRemoveFromParent();\n"
+                "                        parent.removeViewInLayout(lastFragment.fragmentView);\n"
+                "                    }\n"
+                "                }\n"
+                "                if (lastFragment.actionBar != null && lastFragment.actionBar.shouldAddToContainer()) {\n"
+                "                    ViewGroup parent = (ViewGroup) lastFragment.actionBar.getParent();\n"
+                "                    if (parent != null) {\n"
+                "                        parent.removeViewInLayout(lastFragment.actionBar);\n"
+                "                    }\n"
+                "                }\n"
+                "                lastFragment.detachSheets();"
+            ),
+            (
+                "                // colgram-cg59-slide-cancel-safe-detach\n"
+                "                if (lastFragment.fragmentView != null) {\n"
+                "                    colgramDetachViewSafe(lastFragment.fragmentView, lastFragment, true);\n"
+                "                }\n"
+                "                if (lastFragment.actionBar != null && lastFragment.actionBar.shouldAddToContainer()) {\n"
+                "                    colgramDetachViewSafe(lastFragment.actionBar, null, true);\n"
+                "                }\n"
+                "                lastFragment.detachSheets();"
+            ),
+            "ActionBarLayout.java onSlideAnimationEnd cancel safe detach (CG59)",
+            eol_patch_fn,
+            marker="// colgram-cg59-slide-cancel-safe-detach",
+        )
+
+        # 11. prepareForMoving: detach before VISIBLE + safe attach
+        _eol_replace(
+            abl_path,
+            (
+                "    private void prepareForMoving() {\n"
+                "        maybeStartTracking = false;\n"
+                "        startedTracking = true;\n"
+                "        layoutToIgnore = containerViewBack;\n"
+                "        containerViewBack.setVisibility(View.VISIBLE);\n"
+                "        beginTrackingSent = false;\n"
+                "\n"
+                "        BaseFragment lastFragment = fragmentsStack.get(fragmentsStack.size() - 2);\n"
+                "        View fragmentView = lastFragment.fragmentView;\n"
+                "        if (fragmentView == null) {\n"
+                "            fragmentView = lastFragment.performCreateView(parentActivity);\n"
+                "            if (fragmentView != null && lastFragment.isSupportEdgeToEdge() && lastFragment.drawEdgeNavigationBar()) {\n"
+                "                ViewCompat.setOnApplyWindowInsetsListener(fragmentView, lastFragment::onInsetsInternal);\n"
+                "                containerViewBack.invalidate();\n"
+                "            }\n"
+                "        }\n"
+                "        ViewGroup parent = (ViewGroup) fragmentView.getParent();\n"
+                "        if (parent != null) {\n"
+                "            lastFragment.onRemoveFromParent();\n"
+                "            parent.removeView(fragmentView);\n"
+                "        }\n"
+                "        containerViewBack.addView(fragmentView);\n"
+                "        containerViewBack.setShouldHandleBottomInsets(lastFragment.getEdgeToEdgeSupportMode());\n"
+                "        containerViewBack.setDrawNavigationBar(lastFragment.drawEdgeNavigationBar());\n"
+                "        FrameLayout.LayoutParams layoutParams = (FrameLayout.LayoutParams) fragmentView.getLayoutParams();\n"
+                "        layoutParams.width = LayoutHelper.MATCH_PARENT;\n"
+                "        layoutParams.height = LayoutHelper.MATCH_PARENT;\n"
+                "        layoutParams.topMargin = layoutParams.bottomMargin = layoutParams.rightMargin = layoutParams.leftMargin = 0;\n"
+                "        fragmentView.setLayoutParams(layoutParams);\n"
+                "        if (lastFragment.actionBar != null && lastFragment.actionBar.shouldAddToContainer()) {\n"
+                "            AndroidUtilities.removeFromParent(lastFragment.actionBar);\n"
+                "            if (removeActionBarExtraHeight) {\n"
+                "                lastFragment.actionBar.setOccupyStatusBar(false);\n"
+                "            }\n"
+                "            containerViewBack.addView(lastFragment.actionBar);\n"
+                "        }"
+            ),
+            (
+                "    private void prepareForMoving() {\n"
+                "        // colgram-cg59-prepare-moving-safe-attach\n"
+                "        maybeStartTracking = false;\n"
+                "        if (fragmentsStack.size() < 2) {\n"
+                "            startedTracking = false;\n"
+                "            layoutToIgnore = null;\n"
+                "            return;\n"
+                "        }\n"
+                "        startedTracking = true;\n"
+                "        layoutToIgnore = containerViewBack;\n"
+                "        beginTrackingSent = false;\n"
+                "\n"
+                "        BaseFragment lastFragment = fragmentsStack.get(fragmentsStack.size() - 2);\n"
+                "        View fragmentView = lastFragment.fragmentView;\n"
+                "        if (fragmentView == null) {\n"
+                "            fragmentView = lastFragment.performCreateView(parentActivity);\n"
+                "            if (fragmentView != null && lastFragment.isSupportEdgeToEdge() && lastFragment.drawEdgeNavigationBar()) {\n"
+                "                ViewCompat.setOnApplyWindowInsetsListener(fragmentView, lastFragment::onInsetsInternal);\n"
+                "                containerViewBack.invalidate();\n"
+                "            }\n"
+                "        }\n"
+                "        fragmentView = colgramEnsureAttachedToContainer(containerViewBack, lastFragment, fragmentView, -1, null, true);\n"
+                "        containerViewBack.setShouldHandleBottomInsets(lastFragment.getEdgeToEdgeSupportMode());\n"
+                "        containerViewBack.setDrawNavigationBar(lastFragment.drawEdgeNavigationBar());\n"
+                "        if (fragmentView != null && fragmentView.getLayoutParams() instanceof FrameLayout.LayoutParams) {\n"
+                "            FrameLayout.LayoutParams layoutParams = (FrameLayout.LayoutParams) fragmentView.getLayoutParams();\n"
+                "            layoutParams.width = LayoutHelper.MATCH_PARENT;\n"
+                "            layoutParams.height = LayoutHelper.MATCH_PARENT;\n"
+                "            layoutParams.topMargin = layoutParams.bottomMargin = layoutParams.rightMargin = layoutParams.leftMargin = 0;\n"
+                "            fragmentView.setLayoutParams(layoutParams);\n"
+                "        }\n"
+                "        if (lastFragment.actionBar != null && lastFragment.actionBar.shouldAddToContainer()) {\n"
+                "            colgramAttachActionBarSafe(containerViewBack, lastFragment.actionBar);\n"
+                "        }"
+            ),
+            "ActionBarLayout.java prepareForMoving safe detach and attach (CG59)",
+            eol_patch_fn,
+            marker="// colgram-cg59-prepare-moving-safe-attach",
+        )
+
+        # 12. presentFragmentInternalRemoveOld: bounded retry detach so views never stay stuck in containerViewBack
+        _eol_replace(
+            abl_path,
+            (
+                "        if (removeLast) {\n"
+                "            fragment.onFragmentDestroy();\n"
+                "            fragment.setParentLayout(null);\n"
+                "            fragmentsStack.remove(fragment);\n"
+                '            onFragmentStackChanged("presentFragmentInternalRemoveOld");\n'
+                "        } else {\n"
+                "            if (fragment.fragmentView != null) {\n"
+                "                ViewGroup parent = (ViewGroup) fragment.fragmentView.getParent();\n"
+                "                if (parent != null) {\n"
+                "                    fragment.onRemoveFromParent();\n"
+                "                    try {\n"
+                "                        parent.removeViewInLayout(fragment.fragmentView);\n"
+                "                    } catch (Exception e) {\n"
+                "                        FileLog.e(e);\n"
+                "                        try {\n"
+                "                            parent.removeView(fragment.fragmentView);\n"
+                "                        } catch (Exception e2) {\n"
+                "                            FileLog.e(e2);\n"
+                "                        }\n"
+                "                    }\n"
+                "                }\n"
+                "            }\n"
+                "            if (fragment.actionBar != null && fragment.actionBar.shouldAddToContainer()) {\n"
+                "                ViewGroup parent = (ViewGroup) fragment.actionBar.getParent();\n"
+                "                if (parent != null) {\n"
+                "                    parent.removeViewInLayout(fragment.actionBar);\n"
+                "                }\n"
+                "            }\n"
+                "            fragment.detachSheets();\n"
+                "        }"
+            ),
+            (
+                "        // colgram-cg59-present-remove-old-detach\n"
+                "        if (removeLast) {\n"
+                "            fragment.onFragmentDestroy();\n"
+                "            fragment.setParentLayout(null);\n"
+                "            if (fragment.fragmentView != null && fragment.fragmentView.getParent() != null) {\n"
+                "                colgramDetachViewSafe(fragment.fragmentView, null, true);\n"
+                "            }\n"
+                "            if (fragment.actionBar != null && fragment.actionBar.shouldAddToContainer() && fragment.actionBar.getParent() != null) {\n"
+                "                colgramDetachViewSafe(fragment.actionBar, null, true);\n"
+                "            }\n"
+                "            fragment.detachSheets();\n"
+                "            fragmentsStack.remove(fragment);\n"
+                '            onFragmentStackChanged("presentFragmentInternalRemoveOld");\n'
+                "        } else {\n"
+                "            if (fragment.fragmentView != null) {\n"
+                "                colgramDetachViewSafe(fragment.fragmentView, fragment, true);\n"
+                "            }\n"
+                "            if (fragment.actionBar != null && fragment.actionBar.shouldAddToContainer()) {\n"
+                "                colgramDetachViewSafe(fragment.actionBar, null, true);\n"
+                "            }\n"
+                "            fragment.detachSheets();\n"
+                "        }"
+            ),
+            "ActionBarLayout.java presentFragmentInternalRemoveOld safe detach (CG59)",
+            eol_patch_fn,
+            marker="// colgram-cg59-present-remove-old-detach",
+        )
+
+        # 13. presentFragment: safe attach for fragmentView, preview menu, and actionBar
+        _eol_replace(
+            abl_path,
+            (
+                "        fragment.setParentLayout(this);\n"
+                "        View fragmentView = fragment.fragmentView;\n"
+                "        if (fragmentView == null) {\n"
+                "            fragmentView = fragment.performCreateView(parentActivity);\n"
+                "            if (fragmentView != null && fragment.isSupportEdgeToEdge() && fragment.drawEdgeNavigationBar()) {\n"
+                "                ViewCompat.setOnApplyWindowInsetsListener(fragmentView, fragment::onInsetsInternal);\n"
+                "                containerViewBack.invalidate();\n"
+                "            }\n"
+                "        } else {\n"
+                "            ViewGroup parent = (ViewGroup) fragmentView.getParent();\n"
+                "            if (parent != null) {\n"
+                "                fragment.onRemoveFromParent();\n"
+                "                parent.removeView(fragmentView);\n"
+                "            }\n"
+                "        }\n"
+                "\n"
+                "        View wrappedView = fragmentView;\n"
+                "        containerViewBack.addView(wrappedView);"
+            ),
+            (
+                "        // colgram-cg59-present-safe-attach\n"
+                "        fragment.setParentLayout(this);\n"
+                "        View fragmentView = fragment.fragmentView;\n"
+                "        if (fragmentView == null) {\n"
+                "            fragmentView = fragment.performCreateView(parentActivity);\n"
+                "            if (fragmentView != null && fragment.isSupportEdgeToEdge() && fragment.drawEdgeNavigationBar()) {\n"
+                "                ViewCompat.setOnApplyWindowInsetsListener(fragmentView, fragment::onInsetsInternal);\n"
+                "                containerViewBack.invalidate();\n"
+                "            }\n"
+                "        }\n"
+                "\n"
+                "        fragmentView = colgramEnsureAttachedToContainer(containerViewBack, fragment, fragmentView, -1, null, false);\n"
+                "        View wrappedView = fragmentView;"
+            ),
+            "ActionBarLayout.java presentFragment safe attach fragmentView (CG59)",
+            eol_patch_fn,
+            marker="// colgram-cg59-present-safe-attach",
+        )
+
+        _eol_replace(
+            abl_path,
+            (
+                "        if (fragment.actionBar != null && fragment.actionBar.shouldAddToContainer()) {\n"
+                "            if (removeActionBarExtraHeight) {\n"
+                "                fragment.actionBar.setOccupyStatusBar(false);\n"
+                "            }\n"
+                "            AndroidUtilities.removeFromParent(fragment.actionBar);\n"
+                "            containerViewBack.addView(fragment.actionBar);\n"
+                "        }"
+            ),
+            (
+                "        // colgram-cg59-present-safe-actionbar\n"
+                "        if (fragment.actionBar != null && fragment.actionBar.shouldAddToContainer()) {\n"
+                "            colgramAttachActionBarSafe(containerViewBack, fragment.actionBar);\n"
+                "        }"
+            ),
+            "ActionBarLayout.java presentFragment safe attach actionBar (CG59)",
+            eol_patch_fn,
+            marker="// colgram-cg59-present-safe-actionbar",
+        )
+
+        # 14. attachView & attachViewTo: safe attach
+        _eol_replace(
+            abl_path,
+            (
+                "    private void attachView(BaseFragment fragment) {\n"
+                "        View fragmentView = fragment.fragmentView;\n"
+                "        if (fragmentView == null) {\n"
+                "            fragmentView = fragment.performCreateView(parentActivity);\n"
+                "            if (fragmentView != null && fragment.isSupportEdgeToEdge() && fragment.drawEdgeNavigationBar()) {\n"
+                "                ViewCompat.setOnApplyWindowInsetsListener(fragmentView, fragment::onInsetsInternal);\n"
+                "                containerView.invalidate();\n"
+                "            }\n"
+                "        } else {\n"
+                "            ViewGroup parent = (ViewGroup) fragmentView.getParent();\n"
+                "            if (parent != null) {\n"
+                "                fragment.onRemoveFromParent();\n"
+                "                parent.removeView(fragmentView);\n"
+                "            }\n"
+                "        }\n"
+                "        if (!fragment.hasOwnBackground && fragmentView.getBackground() == null) {\n"
+                "            fragmentView.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite));\n"
+                "        }\n"
+                "        containerView.addView(fragmentView, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT));\n"
+                "        containerView.setShouldHandleBottomInsets(fragment.getEdgeToEdgeSupportMode());\n"
+                "        containerView.setDrawNavigationBar(fragment.drawEdgeNavigationBar());\n"
+                "        if (fragment.actionBar != null && fragment.actionBar.shouldAddToContainer()) {\n"
+                "            if (removeActionBarExtraHeight) {\n"
+                "                fragment.actionBar.setOccupyStatusBar(false);\n"
+                "            }\n"
+                "            ViewGroup parent = (ViewGroup) fragment.actionBar.getParent();\n"
+                "            if (parent != null) {\n"
+                "                parent.removeView(fragment.actionBar);\n"
+                "            }\n"
+                "            containerView.addView(fragment.actionBar);\n"
+                "        }"
+            ),
+            (
+                "    private void attachView(BaseFragment fragment) {\n"
+                "        // colgram-cg59-attachview-safe\n"
+                "        View fragmentView = fragment.fragmentView;\n"
+                "        if (fragmentView == null) {\n"
+                "            fragmentView = fragment.performCreateView(parentActivity);\n"
+                "            if (fragmentView != null && fragment.isSupportEdgeToEdge() && fragment.drawEdgeNavigationBar()) {\n"
+                "                ViewCompat.setOnApplyWindowInsetsListener(fragmentView, fragment::onInsetsInternal);\n"
+                "                containerView.invalidate();\n"
+                "            }\n"
+                "        }\n"
+                "        fragmentView = colgramEnsureAttachedToContainer(containerView, fragment, fragmentView, -1, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT), false);\n"
+                "        if (!fragment.hasOwnBackground && fragmentView != null && fragmentView.getBackground() == null) {\n"
+                "            fragmentView.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite));\n"
+                "        }\n"
+                "        containerView.setShouldHandleBottomInsets(fragment.getEdgeToEdgeSupportMode());\n"
+                "        containerView.setDrawNavigationBar(fragment.drawEdgeNavigationBar());\n"
+                "        if (fragment.actionBar != null && fragment.actionBar.shouldAddToContainer()) {\n"
+                "            colgramAttachActionBarSafe(containerView, fragment.actionBar);\n"
+                "        }"
+            ),
+            "ActionBarLayout.java attachView safe detach and attach (CG59)",
+            eol_patch_fn,
+            marker="// colgram-cg59-attachview-safe",
+        )
+
+        _eol_replace(
+            abl_path,
+            (
+                "    private void attachViewTo(BaseFragment fragment, int position) {\n"
+                "        View fragmentView = fragment.fragmentView;\n"
+                "        if (fragmentView == null) {\n"
+                "            fragmentView = fragment.performCreateView(parentActivity);\n"
+                "            if (fragmentView != null && fragment.isSupportEdgeToEdge() && fragment.drawEdgeNavigationBar()) {\n"
+                "                ViewCompat.setOnApplyWindowInsetsListener(fragmentView, fragment::onInsetsInternal);\n"
+                "                containerView.invalidate();\n"
+                "            }\n"
+                "        } else {\n"
+                "            ViewGroup parent = (ViewGroup) fragmentView.getParent();\n"
+                "            if (parent != null) {\n"
+                "                fragment.onRemoveFromParent();\n"
+                "                parent.removeView(fragmentView);\n"
+                "            }\n"
+                "        }\n"
+                "        if (!fragment.hasOwnBackground && fragmentView.getBackground() == null) {\n"
+                "            fragmentView.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite));\n"
+                "        }\n"
+                "        containerView.addView(fragmentView, Utilities.clamp(position, containerView.getChildCount(), 0), LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT));\n"
+                "        containerView.setShouldHandleBottomInsets(fragment.getEdgeToEdgeSupportMode());\n"
+                "        containerView.setDrawNavigationBar(fragment.drawEdgeNavigationBar());\n"
+                "        if (fragment.actionBar != null && fragment.actionBar.shouldAddToContainer()) {\n"
+                "            if (removeActionBarExtraHeight) {\n"
+                "                fragment.actionBar.setOccupyStatusBar(false);\n"
+                "            }\n"
+                "            ViewGroup parent = (ViewGroup) fragment.actionBar.getParent();\n"
+                "            if (parent != null) {\n"
+                "                parent.removeView(fragment.actionBar);\n"
+                "            }\n"
+                "            containerView.addView(fragment.actionBar);\n"
+                "        }"
+            ),
+            (
+                "    private void attachViewTo(BaseFragment fragment, int position) {\n"
+                "        // colgram-cg59-attachviewto-safe\n"
+                "        View fragmentView = fragment.fragmentView;\n"
+                "        if (fragmentView == null) {\n"
+                "            fragmentView = fragment.performCreateView(parentActivity);\n"
+                "            if (fragmentView != null && fragment.isSupportEdgeToEdge() && fragment.drawEdgeNavigationBar()) {\n"
+                "                ViewCompat.setOnApplyWindowInsetsListener(fragmentView, fragment::onInsetsInternal);\n"
+                "                containerView.invalidate();\n"
+                "            }\n"
+                "        }\n"
+                "        fragmentView = colgramEnsureAttachedToContainer(containerView, fragment, fragmentView, position, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT), false);\n"
+                "        if (!fragment.hasOwnBackground && fragmentView != null && fragmentView.getBackground() == null) {\n"
+                "            fragmentView.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite));\n"
+                "        }\n"
+                "        containerView.setShouldHandleBottomInsets(fragment.getEdgeToEdgeSupportMode());\n"
+                "        containerView.setDrawNavigationBar(fragment.drawEdgeNavigationBar());\n"
+                "        if (fragment.actionBar != null && fragment.actionBar.shouldAddToContainer()) {\n"
+                "            colgramAttachActionBarSafe(containerView, fragment.actionBar);\n"
+                "        }"
+            ),
+            "ActionBarLayout.java attachViewTo safe detach and attach (CG59)",
+            eol_patch_fn,
+            marker="// colgram-cg59-attachviewto-safe",
+        )
+
+        # 15. closeLastFragmentInternalRemoveOld: guarantee old fragment views don't linger in containerViewBack
+        _eol_replace(
+            abl_path,
+            (
+                "    private void closeLastFragmentInternalRemoveOld(BaseFragment fragment) {\n"
+                "        fragment.finishing = true;\n"
+                "        fragment.onPause();\n"
+                "        fragment.onFragmentDestroy();\n"
+                "        fragment.setParentLayout(null);\n"
+                "        fragmentsStack.remove(fragment);"
+            ),
+            (
+                "    private void closeLastFragmentInternalRemoveOld(BaseFragment fragment) {\n"
+                "        fragment.finishing = true;\n"
+                "        fragment.onPause();\n"
+                "        fragment.onFragmentDestroy();\n"
+                "        fragment.setParentLayout(null);\n"
+                "        // colgram-cg59-close-remove-old-detach\n"
+                "        if (fragment.fragmentView != null && fragment.fragmentView.getParent() != null) {\n"
+                "            colgramDetachViewSafe(fragment.fragmentView, null, true);\n"
+                "        }\n"
+                "        if (fragment.actionBar != null && fragment.actionBar.shouldAddToContainer() && fragment.actionBar.getParent() != null) {\n"
+                "            colgramDetachViewSafe(fragment.actionBar, null, true);\n"
+                "        }\n"
+                "        fragment.detachSheets();\n"
+                "        fragmentsStack.remove(fragment);"
+            ),
+            "ActionBarLayout.java closeLastFragmentInternalRemoveOld safe detach (CG59)",
+            eol_patch_fn,
+            marker="// colgram-cg59-close-remove-old-detach",
+        )
+
+        # 16. closeLastFragment: SMOKING-GUN CRASH SITE — detach BEFORE setVisibility(VISIBLE) + safe attach
+        _eol_replace(
+            abl_path,
+            (
+                "            if (!inPreviewMode) {\n"
+                "                containerView.setVisibility(View.VISIBLE);\n"
+                "                ViewGroup parent = (ViewGroup) fragmentView.getParent();\n"
+                "                if (parent != null) {\n"
+                "                    previousFragment.onRemoveFromParent();\n"
+                "                    try {\n"
+                "                        parent.removeView(fragmentView);\n"
+                "                    } catch (Exception e) {\n"
+                "                        FileLog.e(e);\n"
+                "                    }\n"
+                "                }\n"
+                "                containerView.addView(fragmentView);\n"
+                "                containerView.setShouldHandleBottomInsets(previousFragment.getEdgeToEdgeSupportMode());\n"
+                "                containerView.setDrawNavigationBar(previousFragment.drawEdgeNavigationBar());\n"
+                "                FrameLayout.LayoutParams layoutParams = (FrameLayout.LayoutParams) fragmentView.getLayoutParams();\n"
+                "                layoutParams.width = LayoutHelper.MATCH_PARENT;\n"
+                "                layoutParams.height = LayoutHelper.MATCH_PARENT;\n"
+                "                layoutParams.topMargin = layoutParams.bottomMargin = layoutParams.rightMargin = layoutParams.leftMargin = 0;\n"
+                "                fragmentView.setLayoutParams(layoutParams);\n"
+                "                if (previousFragment.actionBar != null && previousFragment.actionBar.shouldAddToContainer()) {\n"
+                "                    if (removeActionBarExtraHeight) {\n"
+                "                        previousFragment.actionBar.setOccupyStatusBar(false);\n"
+                "                    }\n"
+                "                    AndroidUtilities.removeFromParent(previousFragment.actionBar);\n"
+                "                    containerView.addView(previousFragment.actionBar);\n"
+                "                }\n"
+                "                previousFragment.setTitleOverlayTextIfActionBarAttached(titleOverlayText, titleOverlayTextId, overlayAction);\n"
+                "                previousFragment.attachSheets(containerView);\n"
+                "            }"
+            ),
+            (
+                "            if (!inPreviewMode) {\n"
+                "                // colgram-cg59-close-safe-attach\n"
+                "                fragmentView = colgramEnsureAttachedToContainer(containerView, previousFragment, fragmentView, -1, null, true);\n"
+                "                containerView.setShouldHandleBottomInsets(previousFragment.getEdgeToEdgeSupportMode());\n"
+                "                containerView.setDrawNavigationBar(previousFragment.drawEdgeNavigationBar());\n"
+                "                if (fragmentView != null && fragmentView.getLayoutParams() instanceof FrameLayout.LayoutParams) {\n"
+                "                    FrameLayout.LayoutParams layoutParams = (FrameLayout.LayoutParams) fragmentView.getLayoutParams();\n"
+                "                    layoutParams.width = LayoutHelper.MATCH_PARENT;\n"
+                "                    layoutParams.height = LayoutHelper.MATCH_PARENT;\n"
+                "                    layoutParams.topMargin = layoutParams.bottomMargin = layoutParams.rightMargin = layoutParams.leftMargin = 0;\n"
+                "                    fragmentView.setLayoutParams(layoutParams);\n"
+                "                }\n"
+                "                if (previousFragment.actionBar != null && previousFragment.actionBar.shouldAddToContainer()) {\n"
+                "                    colgramAttachActionBarSafe(containerView, previousFragment.actionBar);\n"
+                "                }\n"
+                "                previousFragment.setTitleOverlayTextIfActionBarAttached(titleOverlayText, titleOverlayTextId, overlayAction);\n"
+                "                previousFragment.attachSheets(containerView);\n"
+                "            }"
+            ),
+            "ActionBarLayout.java closeLastFragment safe detach-before-visible and attach (CG59)",
+            eol_patch_fn,
+            marker="// colgram-cg59-close-safe-attach",
+        )
+
+        # 17. bringToFront: safe detach and attach
+        _eol_replace(
+            abl_path,
+            (
+                "        BaseFragment previousFragment = fragmentsStack.get(i);\n"
+                "        previousFragment.setParentLayout(this);\n"
+                "        View fragmentView = previousFragment.fragmentView;\n"
+                "        if (fragmentView == null) {\n"
+                "            fragmentView = previousFragment.performCreateView(parentActivity);\n"
+                "            if (fragmentView != null && previousFragment.isSupportEdgeToEdge() && previousFragment.drawEdgeNavigationBar()) {\n"
+                "                ViewCompat.setOnApplyWindowInsetsListener(fragmentView, previousFragment::onInsetsInternal);\n"
+                "                containerView.invalidate();\n"
+                "            }\n"
+                "        } else {\n"
+                "            ViewGroup parent = (ViewGroup) fragmentView.getParent();\n"
+                "            if (parent != null) {\n"
+                "                previousFragment.onRemoveFromParent();\n"
+                "                parent.removeView(fragmentView);\n"
+                "            }\n"
+                "        }\n"
+                "        containerView.addView(fragmentView, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT));\n"
+                "        containerView.setShouldHandleBottomInsets(previousFragment.getEdgeToEdgeSupportMode());\n"
+                "        containerView.setDrawNavigationBar(previousFragment.drawEdgeNavigationBar());\n"
+                "        if (previousFragment.actionBar != null && previousFragment.actionBar.shouldAddToContainer()) {\n"
+                "            if (removeActionBarExtraHeight) {\n"
+                "                previousFragment.actionBar.setOccupyStatusBar(false);\n"
+                "            }\n"
+                "            AndroidUtilities.removeFromParent(previousFragment.actionBar);\n"
+                "            containerView.addView(previousFragment.actionBar);\n"
+                "        }"
+            ),
+            (
+                "        // colgram-cg59-bringtofront-safe\n"
+                "        BaseFragment previousFragment = fragmentsStack.get(i);\n"
+                "        previousFragment.setParentLayout(this);\n"
+                "        View fragmentView = previousFragment.fragmentView;\n"
+                "        if (fragmentView == null) {\n"
+                "            fragmentView = previousFragment.performCreateView(parentActivity);\n"
+                "            if (fragmentView != null && previousFragment.isSupportEdgeToEdge() && previousFragment.drawEdgeNavigationBar()) {\n"
+                "                ViewCompat.setOnApplyWindowInsetsListener(fragmentView, previousFragment::onInsetsInternal);\n"
+                "                containerView.invalidate();\n"
+                "            }\n"
+                "        }\n"
+                "        fragmentView = colgramEnsureAttachedToContainer(containerView, previousFragment, fragmentView, -1, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT), false);\n"
+                "        containerView.setShouldHandleBottomInsets(previousFragment.getEdgeToEdgeSupportMode());\n"
+                "        containerView.setDrawNavigationBar(previousFragment.drawEdgeNavigationBar());\n"
+                "        if (previousFragment.actionBar != null && previousFragment.actionBar.shouldAddToContainer()) {\n"
+                "            colgramAttachActionBarSafe(containerView, previousFragment.actionBar);\n"
+                "        }"
+            ),
+            "ActionBarLayout.java bringToFront safe detach and attach (CG59)",
+            eol_patch_fn,
+            marker="// colgram-cg59-bringtofront-safe",
+        )
 
 
 def _patch_main_tabs_activity(repo_path: str, eol_patch_fn) -> None:
@@ -936,6 +1830,168 @@ def _patch_launch_activity(repo_path: str, eol_patch_fn) -> None:
             marker="// colgram-cg57-clear-fragments-snapshot",
         )
 
+    # 11. CG59: Cancel active predictive back when onBackPressed(true) consumes back + lifecycle guards on API 34+ callbacks
+    _launch_full = _read_norm(launch_path)
+    if _is_full_telegram_source(_launch_full):
+        _eol_replace(
+            launch_path,
+            (
+                "                        if (AndroidUtilities.isTablet()) {\n"
+                "                            onBackPressed();\n"
+                "                            return;\n"
+                "                        }\n"
+                "                        if (!onBackPressed(true))\n"
+                "                            return;\n"
+                "                        if (actionBarLayout != null) {\n"
+                "                            actionBarLayout.onBackInvoked();\n"
+                "                        } else {\n"
+                "                            onBackPressed();\n"
+                "                        }\n"
+                "                    }\n"
+                "\n"
+                "                    @Override\n"
+                "                    public void onBackStarted(@NonNull BackEvent backEvent) {\n"
+                "                        started = true;\n"
+                "                        invoked = false;\n"
+                "                        predictiveBackStarted = false;\n"
+                "                    }\n"
+                "\n"
+                "                    private void onBackStartedInternal(BackEvent backEvent) {\n"
+                "                        if (AndroidUtilities.isTablet()) return;\n"
+                "                        if (!onBackPressed(false)) return;\n"
+                "                        if (actionBarLayout != null) {\n"
+                "                            boolean started = actionBarLayout.onBackStarted(backEvent.getTouchX(), backEvent.getTouchY());\n"
+                "                            if (started && !locked) {\n"
+                "                                locker.lock();\n"
+                "                                locked = true;\n"
+                "                            }\n"
+                "                        }\n"
+                "                    }\n"
+                "\n"
+                "                    private static final float LAZY_START = 0.015f;\n"
+                "                    private boolean predictiveBackStarted;\n"
+                "                    private boolean predictiveBackInvoked;\n"
+                "\n"
+                "                    @Override\n"
+                "                    public void onBackProgressed(@NonNull BackEvent backEvent) {\n"
+                "                        if (started && invoked) return;\n"
+                "\n"
+                "                        final float progress = backEvent.getProgress();\n"
+                "                        if (!predictiveBackStarted && progress > LAZY_START) {\n"
+                "                            predictiveBackStarted = true;\n"
+                "                            onBackStartedInternal(backEvent);\n"
+                "                        }\n"
+                "\n"
+                "                        final float fixedProgress = Math.max(0, progress - LAZY_START) / (1 - LAZY_START);\n"
+                "\n"
+                "                        if (AndroidUtilities.isTablet()) return;\n"
+                "                        if (actionBarLayout != null) {\n"
+                "                            actionBarLayout.onBackProgress(fixedProgress);\n"
+                "                        }\n"
+                "                    }\n"
+                "\n"
+                "                    @Override\n"
+                "                    public void onBackCancelled() {\n"
+                "                        started = false;\n"
+                "                        invoked = false;\n"
+                "                        if (locked) {\n"
+                "                            locker.unlock();\n"
+                "                            locked = false;\n"
+                "                        }\n"
+                "\n"
+                "                        if (AndroidUtilities.isTablet()) return;\n"
+                "                        if (actionBarLayout != null) {\n"
+                "                            actionBarLayout.onBackCancelled();\n"
+                "                        }\n"
+                "                    }"
+            ),
+            (
+                "                        // colgram-cg59-launch-predictive-back-cancel\n"
+                "                        final boolean wasPredictive = predictiveBackStarted;\n"
+                "                        predictiveBackStarted = false;\n"
+                "                        started = false;\n"
+                "                        if (AndroidUtilities.isTablet()) {\n"
+                "                            onBackPressed();\n"
+                "                            return;\n"
+                "                        }\n"
+                "                        if (!onBackPressed(true)) {\n"
+                "                            if (wasPredictive && actionBarLayout != null) {\n"
+                "                                actionBarLayout.onBackCancelled();\n"
+                "                            }\n"
+                "                            return;\n"
+                "                        }\n"
+                "                        if (actionBarLayout != null) {\n"
+                "                            actionBarLayout.onBackInvoked();\n"
+                "                        } else {\n"
+                "                            onBackPressed();\n"
+                "                        }\n"
+                "                    }\n"
+                "\n"
+                "                    @Override\n"
+                "                    public void onBackStarted(@NonNull BackEvent backEvent) {\n"
+                "                        if (isFinishing() || isDestroyed() || finished) return;\n"
+                "                        started = true;\n"
+                "                        invoked = false;\n"
+                "                        predictiveBackStarted = false;\n"
+                "                    }\n"
+                "\n"
+                "                    private void onBackStartedInternal(BackEvent backEvent) {\n"
+                "                        if (isFinishing() || isDestroyed() || finished) return;\n"
+                "                        if (AndroidUtilities.isTablet()) return;\n"
+                "                        if (!onBackPressed(false)) return;\n"
+                "                        if (actionBarLayout != null) {\n"
+                "                            boolean started = actionBarLayout.onBackStarted(backEvent.getTouchX(), backEvent.getTouchY());\n"
+                "                            if (started && !locked) {\n"
+                "                                locker.lock();\n"
+                "                                locked = true;\n"
+                "                            }\n"
+                "                        }\n"
+                "                    }\n"
+                "\n"
+                "                    private static final float LAZY_START = 0.015f;\n"
+                "                    private boolean predictiveBackStarted;\n"
+                "                    private boolean predictiveBackInvoked;\n"
+                "\n"
+                "                    @Override\n"
+                "                    public void onBackProgressed(@NonNull BackEvent backEvent) {\n"
+                "                        if (isFinishing() || isDestroyed() || finished) return;\n"
+                "                        if (started && invoked) return;\n"
+                "\n"
+                "                        final float progress = backEvent.getProgress();\n"
+                "                        if (!predictiveBackStarted && progress > LAZY_START) {\n"
+                "                            predictiveBackStarted = true;\n"
+                "                            onBackStartedInternal(backEvent);\n"
+                "                        }\n"
+                "\n"
+                "                        final float fixedProgress = Math.max(0, progress - LAZY_START) / (1 - LAZY_START);\n"
+                "\n"
+                "                        if (AndroidUtilities.isTablet()) return;\n"
+                "                        if (actionBarLayout != null) {\n"
+                "                            actionBarLayout.onBackProgress(fixedProgress);\n"
+                "                        }\n"
+                "                    }\n"
+                "\n"
+                "                    @Override\n"
+                "                    public void onBackCancelled() {\n"
+                "                        started = false;\n"
+                "                        invoked = false;\n"
+                "                        predictiveBackStarted = false;\n"
+                "                        if (locked) {\n"
+                "                            locker.unlock();\n"
+                "                            locked = false;\n"
+                "                        }\n"
+                "                        if (isFinishing() || isDestroyed() || finished) return;\n"
+                "                        if (AndroidUtilities.isTablet()) return;\n"
+                "                        if (actionBarLayout != null) {\n"
+                "                            actionBarLayout.onBackCancelled();\n"
+                "                        }\n"
+                "                    }"
+            ),
+            "LaunchActivity.java API 34+ predictive back cancel-on-consume and lifecycle guards (CG59)",
+            eol_patch_fn,
+            marker="// colgram-cg59-launch-predictive-back-cancel",
+        )
+
 
 def _patch_login_activity(repo_path: str, eol_patch_fn) -> None:
     login_path = os.path.join(
@@ -1327,6 +2383,108 @@ def _patch_base_fragment(repo_path: str, eol_patch_fn) -> None:
         eol_patch_fn,
         marker="// colgram-cg44-basefragment-parentlayout-npe",
     )
+
+    _bf_full = _read_norm(bf_path)
+    if _is_full_telegram_source(_bf_full):
+        _eol_replace(
+            bf_path,
+            (
+                "    public void attachSheets(ActionBarLayout.LayoutContainer parentLayout) {\n"
+                "        if (sheetsStack != null) {\n"
+                "            for (int i = 0; i < sheetsStack.size(); ++i) {\n"
+                "                AttachedSheet sheet = sheetsStack.get(i);\n"
+                "                if (sheet != null && sheet.attachedToParent()) {\n"
+                "                    AndroidUtilities.removeFromParent(sheet.getWindowView());\n"
+                "                    parentLayout.addView(sheet.getWindowView());\n"
+                "                }\n"
+                "            }\n"
+                "        }\n"
+                "    }\n"
+                "\n"
+                "    public void detachSheets() {\n"
+                "        if (sheetsStack != null) {\n"
+                "            for (int i = 0; i < sheetsStack.size(); ++i) {\n"
+                "                AttachedSheet sheet = sheetsStack.get(i);\n"
+                "                if (sheet != null && sheet.attachedToParent()) {\n"
+                "                    AndroidUtilities.removeFromParent(sheet.getWindowView());\n"
+                "                }\n"
+                "            }\n"
+                "        }\n"
+                "    }"
+            ),
+            (
+                "    public void attachSheets(ActionBarLayout.LayoutContainer parentLayout) {\n"
+                "        // colgram-cg59-basefragment-attach-sheets\n"
+                "        if (parentLayout == null || sheetsStack == null) {\n"
+                "            return;\n"
+                "        }\n"
+                "        for (int i = 0; i < sheetsStack.size(); ++i) {\n"
+                "            AttachedSheet sheet = sheetsStack.get(i);\n"
+                "            if (sheet != null && sheet.attachedToParent()) {\n"
+                "                View windowView = sheet.getWindowView();\n"
+                "                if (windowView == null) {\n"
+                "                    continue;\n"
+                "                }\n"
+                "                for (int attempt = 0; attempt < 3 && windowView.getParent() != null; attempt++) {\n"
+                "                    ViewParent vp = windowView.getParent();\n"
+                "                    if (!(vp instanceof ViewGroup)) {\n"
+                "                        break;\n"
+                "                    }\n"
+                "                    ViewGroup vg = (ViewGroup) vp;\n"
+                "                    try {\n"
+                "                        if (windowView.getAnimation() != null) {\n"
+                "                            windowView.clearAnimation();\n"
+                "                        }\n"
+                "                        vg.endViewTransition(windowView);\n"
+                "                        vg.removeView(windowView);\n"
+                "                    } catch (Throwable t) {\n"
+                "                        FileLog.e(t);\n"
+                "                    }\n"
+                "                }\n"
+                "                if (windowView.getParent() == null) {\n"
+                "                    parentLayout.addView(windowView);\n"
+                "                } else if (windowView.getParent() == parentLayout) {\n"
+                "                    parentLayout.bringChildToFront(windowView);\n"
+                "                }\n"
+                "            }\n"
+                "        }\n"
+                "    }\n"
+                "\n"
+                "    public void detachSheets() {\n"
+                "        if (sheetsStack == null) {\n"
+                "            return;\n"
+                "        }\n"
+                "        for (int i = 0; i < sheetsStack.size(); ++i) {\n"
+                "            AttachedSheet sheet = sheetsStack.get(i);\n"
+                "            if (sheet != null && sheet.attachedToParent()) {\n"
+                "                View windowView = sheet.getWindowView();\n"
+                "                if (windowView == null) {\n"
+                "                    continue;\n"
+                "                }\n"
+                "                for (int attempt = 0; attempt < 3 && windowView.getParent() != null; attempt++) {\n"
+                "                    ViewParent vp = windowView.getParent();\n"
+                "                    if (!(vp instanceof ViewGroup)) {\n"
+                "                        break;\n"
+                "                    }\n"
+                "                    ViewGroup vg = (ViewGroup) vp;\n"
+                "                    try {\n"
+                "                        if (windowView.getAnimation() != null) {\n"
+                "                            windowView.clearAnimation();\n"
+                "                        }\n"
+                "                        vg.endViewTransition(windowView);\n"
+                "                        vg.removeView(windowView);\n"
+                "                    } catch (Throwable t) {\n"
+                "                        FileLog.e(t);\n"
+                "                    }\n"
+                "                }\n"
+                "            }\n"
+                "        }\n"
+                "    }"
+            ),
+            "BaseFragment.java attachSheets and detachSheets safe parent handling (CG59)",
+            eol_patch_fn,
+            marker="// colgram-cg59-basefragment-attach-sheets",
+        )
 
 
 def _patch_dialogs_activity(repo_path: str, eol_patch_fn) -> None:

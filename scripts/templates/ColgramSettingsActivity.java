@@ -218,14 +218,108 @@ public class ColgramSettingsActivity extends BaseFragment {
     private boolean waitingSystemDpiConsent;
     private boolean systemDpiPending;
     private boolean screenVisible;
+    private boolean destroyed;
+    private boolean pendingNotifyAll;
+    private boolean pendingNotifyScheduled;
+    private final java.util.HashSet<Integer> pendingNotifyRows = new java.util.HashSet<>();
     private long lastNavTapMs;
+    private static final String NET_STATE_DELIM = "\u0001";
+
+    private boolean isListBusy() {
+        return listView != null
+                && (listView.isComputingLayout() || listView.getScrollState() != RecyclerView.SCROLL_STATE_IDLE);
+    }
+
+    private final Runnable flushPendingNotifications = new Runnable() {
+        @Override
+        public void run() {
+            pendingNotifyScheduled = false;
+            if (destroyed || isFinishing() || listAdapter == null) {
+                pendingNotifyAll = false;
+                pendingNotifyRows.clear();
+                return;
+            }
+            if (isListBusy()) {
+                if (listView.isComputingLayout()) {
+                    schedulePendingNotifications();
+                }
+                return;
+            }
+            if (pendingNotifyAll) {
+                pendingNotifyAll = false;
+                pendingNotifyRows.clear();
+                listAdapter.notifyDataSetChanged();
+            } else if (!pendingNotifyRows.isEmpty()) {
+                int[] rows = new int[pendingNotifyRows.size()];
+                int idx = 0;
+                for (Integer r : pendingNotifyRows) {
+                    rows[idx++] = r;
+                }
+                pendingNotifyRows.clear();
+                for (int r : rows) {
+                    if (r >= 0 && r < rowCount) {
+                        listAdapter.notifyItemChanged(r);
+                    }
+                }
+            }
+        }
+    };
+
+    private void schedulePendingNotifications() {
+        if (destroyed || isFinishing() || pendingNotifyScheduled || listView == null) return;
+        pendingNotifyScheduled = true;
+        listView.post(flushPendingNotifications);
+    }
+
+    private void safeNotifyDataSetChanged() {
+        if (destroyed || isFinishing() || listAdapter == null) return;
+        if (isListBusy()) {
+            pendingNotifyAll = true;
+            pendingNotifyRows.clear();
+            if (listView.isComputingLayout()) {
+                schedulePendingNotifications();
+            }
+            return;
+        }
+        pendingNotifyAll = false;
+        pendingNotifyRows.clear();
+        listAdapter.notifyDataSetChanged();
+    }
+
+    private void safeNotifyItemChanged(int position) {
+        if (destroyed || isFinishing() || listAdapter == null || position < 0 || position >= rowCount) return;
+        if (isListBusy()) {
+            if (!pendingNotifyAll) {
+                pendingNotifyRows.add(position);
+            }
+            if (listView.isComputingLayout()) {
+                schedulePendingNotifications();
+            }
+            return;
+        }
+        listAdapter.notifyItemChanged(position);
+    }
+
+    private void safeNotifyItemRangeChanged(int positionStart, int itemCount) {
+        if (destroyed || isFinishing() || listAdapter == null || itemCount <= 0) return;
+        if (isListBusy()) {
+            pendingNotifyAll = true;
+            pendingNotifyRows.clear();
+            if (listView.isComputingLayout()) {
+                schedulePendingNotifications();
+            }
+            return;
+        }
+        listAdapter.notifyItemRangeChanged(positionStart, itemCount);
+    }
+
     private final Runnable proxyCheckRefreshRunnable = new Runnable() {
         @Override
         public void run() {
-            if (!isFinishing() && listAdapter != null) {
-                if (proxyStatusRow >= 0) listAdapter.notifyItemChanged(proxyStatusRow);
-                if (currentProxyRow >= 0) listAdapter.notifyItemChanged(currentProxyRow);
-                if (publicProxyRow >= 0) listAdapter.notifyItemChanged(publicProxyRow);
+            if (!destroyed && !isFinishing() && listAdapter != null) {
+                if (proxyStatusRow >= 0) safeNotifyItemChanged(proxyStatusRow);
+                if (currentProxyRow >= 0) safeNotifyItemChanged(currentProxyRow);
+                if (publicProxyRow >= 0) safeNotifyItemChanged(publicProxyRow);
             }
         }
     };
@@ -248,19 +342,32 @@ public class ColgramSettingsActivity extends BaseFragment {
         });
     }
 
+    private boolean netStateSnapActive;
+    private String netStateSnapSysStatus;
+    private boolean netStateSnapSysActiveOrStopping;
+
     private String buildVisibleNetworkState() {
         Context ctx = getContext();
         verifyWarpLiveStateAsync(ctx);
         boolean sysOrStopping = ctx != null && org.colgram.core.ColgramCallSocksTunnel.isSystemDpiActiveOrStopping(ctx);
-        return warpStatusLine() + "|" + ColgramProxyDoctor.getStatusSummary()
-                + "|" + ColgramConfig.isWarpEnabled() + "|" + warpOperationsGate.isPending()
-                + "|" + org.colgram.core.ColgramWarpTunnel.isUp()
-                + "|" + org.colgram.core.ColgramWarpTunnel.isReconnecting()
-                + "|" + dpiStatusLine()
-                + "|" + systemDpiStatusLine() + "|" + systemDpiPending + "|" + sysOrStopping
-                + "|" + ColgramProxyManager.hasActiveRouteForUi()
-                + "|" + ColgramProxyManager.getProxySelectionStatus() + "|" + subscriptionStatusLine()
-                + "|" + isAndroidVpnActive();
+        String sysStatus = ctx == null ? "unavailable" : org.colgram.core.ColgramCallSocksTunnel.systemDpiStatus(ctx);
+        netStateSnapSysActiveOrStopping = sysOrStopping;
+        netStateSnapSysStatus = sysStatus;
+        netStateSnapActive = true;
+        try {
+            return warpStatusLine() + NET_STATE_DELIM + ColgramProxyDoctor.getStatusSummary()
+                    + NET_STATE_DELIM + ColgramConfig.isWarpEnabled() + NET_STATE_DELIM + warpOperationsGate.isPending()
+                    + NET_STATE_DELIM + org.colgram.core.ColgramWarpTunnel.isUp()
+                    + NET_STATE_DELIM + org.colgram.core.ColgramWarpTunnel.isReconnecting()
+                    + NET_STATE_DELIM + dpiStatusLine()
+                    + NET_STATE_DELIM + systemDpiStatusLine() + NET_STATE_DELIM + systemDpiPending + NET_STATE_DELIM + sysOrStopping
+                    + NET_STATE_DELIM + ColgramProxyManager.hasActiveRouteForUi()
+                    + NET_STATE_DELIM + ColgramProxyManager.getProxySelectionStatus() + NET_STATE_DELIM + subscriptionStatusLine()
+                    + NET_STATE_DELIM + isAndroidVpnActive();
+        } finally {
+            netStateSnapActive = false;
+            netStateSnapSysStatus = null;
+        }
     }
 
     private static final long NETWORK_STATE_POLL_INTERVAL_MS = 5000L;
@@ -282,8 +389,8 @@ public class ColgramSettingsActivity extends BaseFragment {
             }
             String state = buildVisibleNetworkState();
             if (!state.equals(lastVisibleNetworkState)) {
-                String[] prevParts = lastVisibleNetworkState.split("\\|", -1);
-                String[] nextParts = state.split("\\|", -1);
+                String[] prevParts = lastVisibleNetworkState.split(NET_STATE_DELIM, -1);
+                String[] nextParts = state.split(NET_STATE_DELIM, -1);
                 lastVisibleNetworkState = state;
                 if (listAdapter != null && pollCtx != null) {
                     boolean heroChanged = !state.equals(lastHeroStateKey);
@@ -300,20 +407,20 @@ public class ColgramSettingsActivity extends BaseFragment {
                         heroChanged = warpChanged || dpiChanged || sysDpiChanged || proxyChanged;
                         if (heroChanged && heroBannerRow >= 0 && heroBannerRow < rowCount) {
                             lastHeroStateKey = state;
-                            listAdapter.notifyItemChanged(heroBannerRow);
+                            safeNotifyItemChanged(heroBannerRow);
                         }
-                        if (heroChanged && catNetworkRow >= 0 && catNetworkRow < rowCount) listAdapter.notifyItemChanged(catNetworkRow);
-                        if ((proxyChanged || dpiChanged) && directConnectionRow >= 0 && directConnectionRow < rowCount) listAdapter.notifyItemChanged(directConnectionRow);
-                        if (proxyChanged && publicProxyRow >= 0 && publicProxyRow < rowCount) listAdapter.notifyItemChanged(publicProxyRow);
-                        if (warpChanged && cloudflareWarpRow >= 0 && cloudflareWarpRow < rowCount) listAdapter.notifyItemChanged(cloudflareWarpRow);
-                        if (subChanged && subscriptionRow >= 0 && subscriptionRow < rowCount) listAdapter.notifyItemChanged(subscriptionRow);
-                        if (subChanged && subscriptionNodeRow >= 0 && subscriptionNodeRow < rowCount) listAdapter.notifyItemChanged(subscriptionNodeRow);
-                        if (proxyChanged && currentProxyRow >= 0 && currentProxyRow < rowCount) listAdapter.notifyItemChanged(currentProxyRow);
-                        if (proxyChanged && proxyStatusRow >= 0 && proxyStatusRow < rowCount) listAdapter.notifyItemChanged(proxyStatusRow);
-                        if (dpiChanged && dpiBypassRow >= 0 && dpiBypassRow < rowCount) listAdapter.notifyItemChanged(dpiBypassRow);
-                        if (sysDpiChanged && systemDpiRow >= 0 && systemDpiRow < rowCount) listAdapter.notifyItemChanged(systemDpiRow);
-                        if ((proxyChanged || warpChanged) && callsRow >= 0 && callsRow < rowCount) listAdapter.notifyItemChanged(callsRow);
-                        if ((proxyChanged || warpChanged) && browserRow >= 0 && browserRow < rowCount) listAdapter.notifyItemChanged(browserRow);
+                        if (heroChanged && catNetworkRow >= 0 && catNetworkRow < rowCount) safeNotifyItemChanged(catNetworkRow);
+                        if ((proxyChanged || dpiChanged || warpChanged || subChanged) && directConnectionRow >= 0 && directConnectionRow < rowCount) safeNotifyItemChanged(directConnectionRow);
+                        if (proxyChanged && publicProxyRow >= 0 && publicProxyRow < rowCount) safeNotifyItemChanged(publicProxyRow);
+                        if (warpChanged && cloudflareWarpRow >= 0 && cloudflareWarpRow < rowCount) safeNotifyItemChanged(cloudflareWarpRow);
+                        if (subChanged && subscriptionRow >= 0 && subscriptionRow < rowCount) safeNotifyItemChanged(subscriptionRow);
+                        if (subChanged && subscriptionNodeRow >= 0 && subscriptionNodeRow < rowCount) safeNotifyItemChanged(subscriptionNodeRow);
+                        if (proxyChanged && currentProxyRow >= 0 && currentProxyRow < rowCount) safeNotifyItemChanged(currentProxyRow);
+                        if (proxyChanged && proxyStatusRow >= 0 && proxyStatusRow < rowCount) safeNotifyItemChanged(proxyStatusRow);
+                        if (dpiChanged && dpiBypassRow >= 0 && dpiBypassRow < rowCount) safeNotifyItemChanged(dpiBypassRow);
+                        if (sysDpiChanged && systemDpiRow >= 0 && systemDpiRow < rowCount) safeNotifyItemChanged(systemDpiRow);
+                        if ((proxyChanged || warpChanged) && callsRow >= 0 && callsRow < rowCount) safeNotifyItemChanged(callsRow);
+                        if ((proxyChanged || warpChanged) && browserRow >= 0 && browserRow < rowCount) safeNotifyItemChanged(browserRow);
                     } else {
                         lastHeroStateKey = state;
                         int[] rowsToUpdate = {
@@ -323,7 +430,7 @@ public class ColgramSettingsActivity extends BaseFragment {
                         };
                         for (int r : rowsToUpdate) {
                             if (r >= 0 && r < rowCount) {
-                                listAdapter.notifyItemChanged(r);
+                                safeNotifyItemChanged(r);
                             }
                         }
                     }
@@ -825,9 +932,7 @@ public class ColgramSettingsActivity extends BaseFragment {
             aboutSectionRow = rowCount++;
         }
 
-        if (listAdapter != null) {
-            listAdapter.notifyDataSetChanged();
-        }
+        safeNotifyDataSetChanged();
     }
 
     @Override
@@ -863,6 +968,15 @@ public class ColgramSettingsActivity extends BaseFragment {
         listView.setLayoutManager(new LinearLayoutManager(context, LinearLayoutManager.VERTICAL, false));
         listView.setVerticalScrollBarEnabled(false);
         ColgramMenuChrome.setupTelegramSectionsList(listView);
+        listView.addOnScrollListener(new RecyclerView.OnScrollListener() {
+            @Override
+            public void onScrollStateChanged(RecyclerView recyclerView, int newState) {
+                if (newState == RecyclerView.SCROLL_STATE_IDLE
+                        && (pendingNotifyAll || !pendingNotifyRows.isEmpty())) {
+                    schedulePendingNotifications();
+                }
+            }
+        });
         frameLayout.addView(listView, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT));
 
         listAdapter = new ListAdapter(context);
@@ -931,7 +1045,7 @@ public class ColgramSettingsActivity extends BaseFragment {
                 return;
             } else if (position == guidesResetRow) {
                 ColgramGuideSheet.resetSeenGuides(getContext());
-                if (listAdapter != null) listAdapter.notifyDataSetChanged();
+                safeNotifyDataSetChanged();
                 ColgramUiKit.showNotice(this, R.drawable.msg_reset, "Отметки прохождения гайдов сброшены", false);
                 return;
             } else if (position == newsOpenFeedRow) {
@@ -1049,7 +1163,7 @@ public class ColgramSettingsActivity extends BaseFragment {
                         LaunchActivity.colgramSyncAllPanesAfterTheme(cur, false);
                     }
                 } catch (Throwable ignored) {}
-                if (listAdapter != null) listAdapter.notifyDataSetChanged();
+                safeNotifyDataSetChanged();
                 ColgramUiKit.showNotice(this, R.drawable.settings_power,
                         "Применён лёгкий чистый интерфейс (минимум анимаций и расхода батареи)", false);
                 return;
@@ -1718,9 +1832,9 @@ public class ColgramSettingsActivity extends BaseFragment {
                     ColgramUiKit.showNotice(this, R.drawable.msg_bots, "Проверяю Bot API…", false);
                 }
                 ColgramBotSync.selfTestBotApi(getContext(), currentAccount, text -> {
-                    if (isFinishing()) return;
+                    if (destroyed || isFinishing()) return;
                     lastBotTestReport = text;
-                    if (listAdapter != null && botTestRow >= 0) listAdapter.notifyItemChanged(botTestRow);
+                    safeNotifyItemChanged(botTestRow);
                     android.app.Activity act = getParentActivity();
                     if (act == null || act.isFinishing() || act.isDestroyed()) return;
                     ColgramUiKit.showInfoSheet(
@@ -1757,24 +1871,32 @@ public class ColgramSettingsActivity extends BaseFragment {
         boolean netStateChanged = !resumedNetState.equals(lastVisibleNetworkState);
         lastVisibleNetworkState = resumedNetState;
         if (listAdapter != null) {
-            if (netStateChanged) {
-                if (heroBannerRow >= 0) listAdapter.notifyItemChanged(heroBannerRow);
-                if (catNetworkRow >= 0) listAdapter.notifyItemChanged(catNetworkRow);
-                if (cloudflareWarpRow >= 0) listAdapter.notifyItemChanged(cloudflareWarpRow);
-                if (directConnectionRow >= 0) listAdapter.notifyItemChanged(directConnectionRow);
-                if (dpiBypassRow >= 0) listAdapter.notifyItemChanged(dpiBypassRow);
-                if (systemDpiRow >= 0) listAdapter.notifyItemChanged(systemDpiRow);
-            }
-            if (localProfileRow >= 0) listAdapter.notifyItemChanged(localProfileRow);
-            if (fakeChatToggleRow >= 0) listAdapter.notifyItemChanged(fakeChatToggleRow);
-            if (fakeChatListRow >= 0) listAdapter.notifyItemChanged(fakeChatListRow);
-            if (antiReactionsRow >= 0) listAdapter.notifyItemChanged(antiReactionsRow);
-            if (batteryAutostartRow >= 0) listAdapter.notifyItemChanged(batteryAutostartRow);
-            if (category == CATEGORY_HUB && getContext() != null) {
-                boolean shouldShowBatteryRow = !org.colgram.core.ColgramPowerGuard.isBatteryExemptionGranted(getContext());
-                if (shouldShowBatteryRow != (batteryExemptionStatusRow >= 0)) {
-                    updateRows();
-                    listAdapter.notifyDataSetChanged();
+            if (isListBusy()) {
+                pendingNotifyAll = true;
+                pendingNotifyRows.clear();
+                if (listView.isComputingLayout()) {
+                    schedulePendingNotifications();
+                }
+            } else {
+                if (netStateChanged) {
+                    if (heroBannerRow >= 0) listAdapter.notifyItemChanged(heroBannerRow);
+                    if (catNetworkRow >= 0) listAdapter.notifyItemChanged(catNetworkRow);
+                    if (cloudflareWarpRow >= 0) listAdapter.notifyItemChanged(cloudflareWarpRow);
+                    if (directConnectionRow >= 0) listAdapter.notifyItemChanged(directConnectionRow);
+                    if (dpiBypassRow >= 0) listAdapter.notifyItemChanged(dpiBypassRow);
+                    if (systemDpiRow >= 0) listAdapter.notifyItemChanged(systemDpiRow);
+                }
+                if (localProfileRow >= 0) listAdapter.notifyItemChanged(localProfileRow);
+                if (fakeChatToggleRow >= 0) listAdapter.notifyItemChanged(fakeChatToggleRow);
+                if (fakeChatListRow >= 0) listAdapter.notifyItemChanged(fakeChatListRow);
+                if (antiReactionsRow >= 0) listAdapter.notifyItemChanged(antiReactionsRow);
+                if (batteryAutostartRow >= 0) listAdapter.notifyItemChanged(batteryAutostartRow);
+                if (category == CATEGORY_HUB && getContext() != null) {
+                    boolean shouldShowBatteryRow = !org.colgram.core.ColgramPowerGuard.isBatteryExemptionGranted(getContext());
+                    if (shouldShowBatteryRow != (batteryExemptionStatusRow >= 0)) {
+                        updateRows();
+                        safeNotifyDataSetChanged();
+                    }
                 }
             }
         }
@@ -1793,7 +1915,14 @@ public class ColgramSettingsActivity extends BaseFragment {
 
     @Override
     public void onFragmentDestroy() {
+        destroyed = true;
         screenVisible = false;
+        pendingNotifyAll = false;
+        pendingNotifyScheduled = false;
+        pendingNotifyRows.clear();
+        if (listView != null) {
+            listView.removeCallbacks(flushPendingNotifications);
+        }
         uiHandler.removeCallbacks(refreshVisibleNetworkState);
         uiHandler.removeCallbacks(proxyCheckRefreshRunnable);
         subscription.abandonConsent();
@@ -1806,9 +1935,9 @@ public class ColgramSettingsActivity extends BaseFragment {
     }
 
     private void refreshSettings() {
-        if (isFinishing() || listAdapter == null || getParentActivity() == null) return;
+        if (destroyed || isFinishing() || listAdapter == null || getParentActivity() == null) return;
         lastVisibleNetworkState = buildVisibleNetworkState();
-        listAdapter.notifyItemRangeChanged(0, rowCount);
+        safeNotifyItemRangeChanged(0, rowCount);
     }
 
     private void showSettingsBackupDialog() {
@@ -2622,8 +2751,11 @@ public class ColgramSettingsActivity extends BaseFragment {
                 ColgramConfig.setIpv6BypassEnabled(false);
                 ColgramProxyManager.ensureLocalBaseRoute(context);
                 ColgramProxyManager.applyDcRemap(false);
-                ColgramProxyManager.disableProxy(context);
-                ColgramProxyManager.notifyProxySettingsChanged();
+                ColgramProxyManager.ProxyItem currentRoute = ColgramProxyManager.getCurrentActiveProxy();
+                if (currentRoute != null && !currentRoute.isLocalDpi()) {
+                    ColgramProxyManager.disableProxy(context);
+                    ColgramProxyManager.notifyProxySettingsChanged();
+                }
                 if (!warpRequested(token) || !ColgramRouteEpoch.isCurrent(routeEpoch)) {
                     warpOperationsGate.finish(token);
                     return;
@@ -2702,9 +2834,10 @@ public class ColgramSettingsActivity extends BaseFragment {
 
     private String systemDpiStatusLine() {
         Context ctx = getContext();
-        String st = org.colgram.core.ColgramCallSocksTunnel.systemDpiStatus(ctx);
-        boolean activeOrStopping = ctx != null
-                && org.colgram.core.ColgramCallSocksTunnel.isSystemDpiActiveOrStopping(ctx);
+        String st = netStateSnapActive ? netStateSnapSysStatus
+                : org.colgram.core.ColgramCallSocksTunnel.systemDpiStatus(ctx);
+        boolean activeOrStopping = netStateSnapActive ? netStateSnapSysActiveOrStopping
+                : (ctx != null && org.colgram.core.ColgramCallSocksTunnel.isSystemDpiActiveOrStopping(ctx));
         if ("running".equals(st)) {
             return "Активен для всего телефона (SNI-разрез + DoH + QUIC-блок)";
         }
@@ -2824,16 +2957,31 @@ public class ColgramSettingsActivity extends BaseFragment {
     private boolean isAndroidVpnActive() {
         Context context = getContext();
         if (context == null) return false;
+        boolean sysActiveOrStopping = netStateSnapActive ? netStateSnapSysActiveOrStopping
+                : org.colgram.core.ColgramCallSocksTunnel.isSystemDpiActiveOrStopping(context);
+        String sysStatus = netStateSnapActive ? netStateSnapSysStatus
+                : org.colgram.core.ColgramCallSocksTunnel.systemDpiStatus(context);
         if (ColgramDpiBypass.activeSystemDpiVpn() != null
-                || org.colgram.core.ColgramCallSocksTunnel.isSystemDpiActiveOrStopping(context)
-                || "stopping".equals(org.colgram.core.ColgramCallSocksTunnel.systemDpiStatus(context))) {
+                || sysActiveOrStopping
+                || "stopping".equals(sysStatus)
+                || org.colgram.core.ColgramWarpTunnel.isUp()) {
             return false;
         }
         try {
             android.net.ConnectivityManager manager = context.getSystemService(android.net.ConnectivityManager.class);
             android.net.Network active = manager == null ? null : manager.getActiveNetwork();
             android.net.NetworkCapabilities caps = active == null ? null : manager.getNetworkCapabilities(active);
-            return caps != null && caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN);
+            if (caps == null || !caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) {
+                return false;
+            }
+            if (android.os.Build.VERSION.SDK_INT >= 30) {
+                try {
+                    if (caps.getOwnerUid() == android.os.Process.myUid()) {
+                        return false;
+                    }
+                } catch (Throwable ignored) {}
+            }
+            return true;
         } catch (Throwable ignored) {
             return false;
         }
@@ -4153,8 +4301,11 @@ public class ColgramSettingsActivity extends BaseFragment {
                                 && !ColgramProxyManager.isProxySelectionPending() && !vpnActive
                                 && !"running".equals(subscriptionState) && !"starting".equals(subscriptionState)
                                 && !"stopping".equals(subscriptionState) && !"consent".equals(subscriptionState);
+                        boolean ownWarpUp = ColgramConfig.isWarpEnabled() && org.colgram.core.ColgramWarpTunnel.isUp();
                         ColgramMenuChrome.applyDetailIcon(detailCell, "Обычный интернет · локальный слой",
-                                direct ? "выбран · " + dpiStatusLine() : vpnActive ? "активен Android VPN" : "нажмите для переключения",
+                                direct ? "выбран · " + dpiStatusLine()
+                                        : ownWarpUp ? "активен встроенный WARP"
+                                        : vpnActive ? "активен Android VPN" : "нажмите для переключения",
                                 R.drawable.outline_shield_plain_24, ColgramMenuChrome.COLOR_EMERALD, true);
                     } else if (position == publicProxyRow) {
                         String status = ColgramProxyManager.getProxySelectionStatus();
@@ -4383,9 +4534,7 @@ public class ColgramSettingsActivity extends BaseFragment {
                     }
                 }
             }
-            if (listAdapter != null) {
-                listAdapter.notifyDataSetChanged();
-            }
+            safeNotifyDataSetChanged();
         }, Theme.key_windowBackgroundWhite));
         return list;
     }

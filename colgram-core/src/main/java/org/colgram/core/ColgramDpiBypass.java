@@ -424,6 +424,22 @@ public class ColgramDpiBypass {
     private static final long DIAL_FAIL_LOG_INTERVAL_MS = 30_000L;
     private static final java.util.Map<String, Long> dialFailLastLogAt =
             new java.util.concurrent.ConcurrentHashMap<>();
+    private static final long DESYNC_OK_FAST_LOG_INTERVAL_MS = 60_000L;
+    private static final java.util.Map<String, Long> desyncOkFastLastLogAt =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static boolean shouldLogDesyncOkFast(String hostKey, long nowMs) {
+        if (hostKey == null || hostKey.isEmpty()) return false;
+        if (desyncOkFastLastLogAt.size() >= MAX_TRACKED_MAP_ENTRIES) {
+            desyncOkFastLastLogAt.clear();
+        }
+        Long prev = desyncOkFastLastLogAt.get(hostKey);
+        if (prev == null || nowMs < prev || (nowMs - prev) >= DESYNC_OK_FAST_LOG_INTERVAL_MS) {
+            desyncOkFastLastLogAt.put(hostKey, nowMs);
+            return true;
+        }
+        return false;
+    }
     private static final long[] V2_CALL_DEAD_DC_BACKOFF_MS = {4_000L, 8_000L, 16_000L, 30_000L, 60_000L};
     private static final java.util.Map<String, Integer> v2CallFailStreak =
             new java.util.concurrent.ConcurrentHashMap<>();
@@ -6064,6 +6080,7 @@ public class ColgramDpiBypass {
         bgDialFailStreak.clear();
         bgDialNextAllowedAt.clear();
         dialFailLastLogAt.clear();
+        desyncOkFastLastLogAt.clear();
         synchronized (v2CallFailStreak) {
             v2CallFailStreak.clear();
             v2CallNextAllowedAt.clear();
@@ -6086,6 +6103,7 @@ public class ColgramDpiBypass {
         bgDialFailStreak.clear();
         bgDialNextAllowedAt.clear();
         dialFailLastLogAt.clear();
+        desyncOkFastLastLogAt.clear();
         synchronized (v2CallFailStreak) {
             v2CallFailStreak.clear();
             v2CallNextAllowedAt.clear();
@@ -6301,6 +6319,7 @@ public class ColgramDpiBypass {
         bgDialFailStreak.clear();
         bgDialNextAllowedAt.clear();
         dialFailLastLogAt.clear();
+        desyncOkFastLastLogAt.clear();
         synchronized (v2CallFailStreak) {
             v2CallFailStreak.clear();
             v2CallNextAllowedAt.clear();
@@ -6462,13 +6481,20 @@ public class ColgramDpiBypass {
         // default network (NetworkCapabilities.TRANSPORT_VPN), excluding our own whole-device
         // local DPI VPN across starting/running/stopping states. NEVER scan NetworkInterface for tun*/ppp*/wg*.
         if (ColgramWarpTunnel.isConnected()) return true;
-        android.content.Context ctx = resolveAppContext();
-        boolean ownSystemDpi = activeSystemDpiVpn != null
-                || (ctx != null && (ColgramCallSocksTunnel.isSystemDpiStartingOrRunning(ctx)
-                        || "stopping".equals(ColgramCallSocksTunnel.systemDpiStatus(ctx))));
-        if (ownSystemDpi) return false;
+        if (activeSystemDpiVpn != null) return false;
         long now = safeElapsedRealtime();
-        if (now - lastTunCheckAt < 1000L) return cachedTunUp;
+        long prevCheck = lastTunCheckAt;
+        if (prevCheck > 0L && now >= prevCheck && (now - prevCheck) < 1000L) return cachedTunUp;
+        android.content.Context ctx = resolveAppContext();
+        long stampedNow = now > 0L ? now : 1L;
+        if (ctx != null) {
+            String sysSt = ColgramCallSocksTunnel.systemDpiStatus(ctx);
+            if ("starting".equals(sysSt) || "running".equals(sysSt) || "stopping".equals(sysSt)) {
+                cachedTunUp = false;
+                lastTunCheckAt = stampedNow;
+                return false;
+            }
+        }
         boolean hasTransportVpn = false;
         if (ctx != null) {
             try {
@@ -6487,7 +6513,7 @@ public class ColgramDpiBypass {
         }
         boolean up = isOverlayVpnActive(false, false, hasTransportVpn);
         cachedTunUp = up;
-        lastTunCheckAt = now;
+        lastTunCheckAt = stampedNow;
         return up;
     }
 
@@ -6499,7 +6525,8 @@ public class ColgramDpiBypass {
      */
     public static void primeOverlayVpnHint(boolean active) {
         cachedTunUp = active;
-        lastTunCheckAt = safeElapsedRealtime();
+        long now = safeElapsedRealtime();
+        lastTunCheckAt = now > 0L ? now : 1L;
     }
 
     private static InetSocketAddress resolveBypassEndpoint(String host, int port) {
@@ -11634,7 +11661,8 @@ public class ColgramDpiBypass {
             addFromTargetBytes(outcome.firstReplyLen);
             reportStrategyResult(outcome.winningStrategy, true, dcBucketFor(destHost), startEpoch);
         }
-        if (outcome.attempts > 1 || (call != null && call.systemWide)) {
+        if (outcome.attempts > 1 || (call != null && call.systemWide
+                && shouldLogDesyncOkFast(hostKey, safeElapsedRealtime()))) {
             Log.i(TAG, "DESYNC_OK host=" + hostKey + " strat=" + outcome.winningStrategy
                     + " attempt=" + outcome.attempts + " net=" + (cellular ? "4G" : "WiFi")
                     + " native=" + (winner instanceof ColgramNativeDesync.NativeSocket));

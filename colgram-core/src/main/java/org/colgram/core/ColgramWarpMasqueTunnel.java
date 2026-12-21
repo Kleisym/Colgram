@@ -142,6 +142,11 @@ private static volatile String udpRelay;
     static final long STALE_HEARTBEAT_PING_GRACE_MS = 5_000L;
     private static volatile long staleHeartbeatPingSentAtMs;
     private static volatile long lastHealthProbeAtMs;
+    private static final Object STOP_DISPATCH_LOCK = new Object();
+    private static final java.util.concurrent.atomic.AtomicBoolean vpnServiceStartDispatched =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    private static volatile long lastStopDispatchedAtMs = 0L;
+    private static final long STOP_DISPATCH_DEDUP_MS = 1_500L;
     private static final java.util.concurrent.atomic.AtomicBoolean zombieCleanupInFlight =
             new java.util.concurrent.atomic.AtomicBoolean(false);
     // Package-private deterministic hooks for pure-JVM liveness/zombie unit tests.
@@ -169,6 +174,8 @@ private static volatile String udpRelay;
         testNowOverrideMs = -1L;
         lastHealthProbeAtMs = 0L;
         staleHeartbeatPingSentAtMs = 0L;
+        vpnServiceStartDispatched.set(false);
+        lastStopDispatchedAtMs = 0L;
         zombieCleanupInFlight.set(false);
         serviceState.stop();
         up = false;
@@ -477,6 +484,34 @@ private static volatile String udpRelay;
         return serviceState.isStartingOrReconnecting();
     }
 
+    public static boolean isStartingOrUp() {
+        return isUp() || serviceState.isStartingOrReconnecting();
+    }
+
+    private static boolean dispatchVpnServiceStopOnce(Context ctx, boolean forceIfCold) {
+        if (ctx == null) return false;
+        synchronized (STOP_DISPATCH_LOCK) {
+            long now = safeElapsedMs();
+            boolean hadStart = vpnServiceStartDispatched.getAndSet(false);
+            if (!hadStart) {
+                if (lastStopDispatchedAtMs > 0L && now >= lastStopDispatchedAtMs
+                        && (now - lastStopDispatchedAtMs) < STOP_DISPATCH_DEDUP_MS) {
+                    return false;
+                }
+                if (!forceIfCold && !isMasqueProcessAlive(ctx, 0)) {
+                    return false;
+                }
+            }
+            lastStopDispatchedAtMs = now;
+        }
+        try {
+            ColgramMasqueVpnService.stop(ctx);
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     public static int currentStateCode() {
         verifyLiveState(serviceContext, false);
         return serviceState.state();
@@ -685,7 +720,14 @@ private static volatile String udpRelay;
                     if (firstUp) {
                         ColgramDpiBypass.clearConnectionFailureBackoff();
                     }
+                    boolean autonomousReconnectUp = firstUp && done.getCount() == 0L;
                     done.countDown();
+                    if (autonomousReconnectUp && serviceContext != null) {
+                        try {
+                            ColgramProxyManager.onOverlayTransportChanged(
+                                    serviceContext, ColgramRouteEpoch.snapshot());
+                        } catch (Throwable ignored) {}
+                    }
                 } else if (code == ColgramWarpState.FAILED || code == ColgramWarpState.STOPPED) {
                     boolean wasUp = up;
                     try {
@@ -734,10 +776,23 @@ private static volatile String udpRelay;
             final String finalHintEdge = hintEdge;
             final String finalHintMode = hintMode;
             AtomicReference<android.content.Intent> consent = new AtomicReference<>();
-            boolean requested = ColgramRouteEpoch.runIfCurrent(routeEpoch, () -> consent.set(
-                    ColgramMasqueVpnService.start(serviceContext, localAddress(serviceContext),
+            boolean requested = ColgramRouteEpoch.runIfCurrent(routeEpoch, () -> {
+                synchronized (STOP_DISPATCH_LOCK) {
+                    vpnServiceStartDispatched.set(true);
+                    lastStopDispatchedAtMs = 0L;
+                }
+                try {
+                    consent.set(ColgramMasqueVpnService.start(serviceContext, localAddress(serviceContext),
                             effectiveEdgeForDial(serviceContext), socksFront, callback,
-                            finalHintEdge, finalHintMode)));
+                            finalHintEdge, finalHintMode));
+                } catch (RuntimeException startErr) {
+                    vpnServiceStartDispatched.set(false);
+                    throw startErr;
+                }
+                if (consent.get() != null) {
+                    vpnServiceStartDispatched.set(false);
+                }
+            });
             if (!requested) throw new InterruptedException("Запуск WARP отменён");
             if (consent.get() != null) throw new IllegalStateException("Нужно разрешение Android на VPN");
             long deadline = android.os.SystemClock.elapsedRealtime() + ATTEMPT_TIMEOUT_MS;
@@ -747,6 +802,10 @@ private static volatile String udpRelay;
                     String phase = startupStage;
                     Context stopCtx = serviceContext;
                     if (stopCtx != null) {
+                        synchronized (STOP_DISPATCH_LOCK) {
+                            vpnServiceStartDispatched.set(false);
+                            lastStopDispatchedAtMs = safeElapsedMs();
+                        }
                         try { ColgramMasqueVpnService.stop(stopCtx); } catch (Throwable ignored) {}
                     }
                     throw new IllegalStateException((phase == null ? "Запуск WARP" : phase) + " — время ожидания истекло");
@@ -777,9 +836,7 @@ private static volatile String udpRelay;
         staleHeartbeatPingSentAtMs = 0L;
         Context ctx = serviceContext;
         if (ctx != null) {
-            try {
-                ColgramMasqueVpnService.stop(ctx);
-            } catch (Throwable ignored) {}
+            dispatchVpnServiceStopOnce(ctx, true);
             try {
                 persist(ctx, lastTrace, false);
             } catch (Throwable ignored) {}
@@ -818,7 +875,7 @@ private static volatile String udpRelay;
             try {
                 org.colgram.core.net.MasqueH2Engine.setSuspendedForWarpTun(false);
             } catch (Throwable ignored) {}
-            ColgramMasqueVpnService.stop(ctx.getApplicationContext());
+            dispatchVpnServiceStopOnce(ctx.getApplicationContext(), true);
         }
     }
 

@@ -4136,9 +4136,11 @@ public class ColgramBroadcastActivity extends BaseFragment {
 
         private void stopAnim() {
             if (pulseAnim != null) {
-                pulseAnim.cancel();
-                pulseAnim.removeAllUpdateListeners();
+                ValueAnimator a = pulseAnim;
                 pulseAnim = null;
+                a.removeAllUpdateListeners();
+                a.removeAllListeners();
+                a.cancel();
             }
             pulsePhase = 0f;
         }

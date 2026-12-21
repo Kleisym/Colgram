@@ -385,7 +385,7 @@ class Cg13FixLocksTest(unittest.TestCase):
 
         csa = _read(ROOT / "scripts/templates/ColgramSettingsActivity.java")
         self.assertIn("checkCell.setColgramWrapTitle(true);", csa)
-        self.assertIn("if (isFinishing() || listAdapter == null || getParentActivity() == null) return;", csa)
+        self.assertIn("if (destroyed || isFinishing() || listAdapter == null || getParentActivity() == null) return;", csa)
         self.assertIn("LiveTelemetryCardView", csa)
         self.assertIn(".bindTheme()", csa)
 

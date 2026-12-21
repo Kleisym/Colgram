@@ -604,7 +604,9 @@ public final class MasqueH2Engine {
         MasqueH2Carrier idleC1 = null;
         DetachedDialEpoch detachedEpoch = null;
         boolean needWake = false;
+        boolean changed;
         synchronized (stateLock) {
+            changed = (this.suspendedForWarpTun != suspended);
             if (suspended) {
                 this.suspendedForWarpTun = true;
                 detachedEpoch = bumpDialEpochAndDetachLocked();
@@ -636,7 +638,10 @@ public final class MasqueH2Engine {
             } else {
                 boolean wasSuspended = this.suspendedForWarpTun;
                 this.suspendedForWarpTun = false;
-                if (wasSuspended) {
+                boolean idleWedgedConnecting = running && online && !isSuspended()
+                        && !isCarrierOpen(slot0) && !isCarrierOpen(slot1)
+                        && !slot0DialInFlight && state == State.CONNECTING;
+                if (wasSuspended || idleWedgedConnecting) {
                     lastCarrierFailMs = 0L;
                     reconnectStep = 0;
                     nextReconnectAtMs = 0L;
@@ -644,6 +649,10 @@ public final class MasqueH2Engine {
                     needWake = running && online && !isSuspended();
                 }
             }
+        }
+        if (changed) {
+            safeLog("suspendedForWarpTun=" + suspended + " extVpn=" + suspendedForExternalVpn
+                    + " running=" + running + " online=" + online + " needWake=" + needWake);
         }
         abortDetachedDialEpoch(detachedEpoch);
         if (suspended) {
@@ -669,7 +678,9 @@ public final class MasqueH2Engine {
         MasqueH2Carrier closeC1 = null;
         DetachedDialEpoch detachedEpoch = null;
         boolean needWake = false;
+        boolean changed;
         synchronized (stateLock) {
+            changed = (suspendedForExternalVpn != suspended);
             if (suspended) {
                 suspendedForExternalVpn = true;
                 detachedEpoch = bumpDialEpochAndDetachLocked();
@@ -691,7 +702,10 @@ public final class MasqueH2Engine {
             } else {
                 boolean wasSuspended = suspendedForExternalVpn;
                 suspendedForExternalVpn = false;
-                if (wasSuspended) {
+                boolean idleWedgedConnecting = running && online && !isSuspended()
+                        && !isCarrierOpen(slot0) && !isCarrierOpen(slot1)
+                        && !slot0DialInFlight && state == State.CONNECTING;
+                if (wasSuspended || idleWedgedConnecting) {
                     lastCarrierFailMs = 0L;
                     reconnectStep = 0;
                     nextReconnectAtMs = 0L;
@@ -699,6 +713,10 @@ public final class MasqueH2Engine {
                     needWake = running && online && !isSuspended();
                 }
             }
+        }
+        if (changed) {
+            safeLog("suspendedForExternalVpn=" + suspended + " warpTun=" + suspendedForWarpTun
+                    + " running=" + running + " online=" + online + " needWake=" + needWake);
         }
         abortDetachedDialEpoch(detachedEpoch);
         if (suspended) {
@@ -2052,6 +2070,10 @@ public final class MasqueH2Engine {
                 }
                 byte[] portBuf = readFully(in, 2);
                 int hintPort = ((portBuf[0] & 0xFF) << 8) | (portBuf[1] & 0xFF);
+                if (isSuspended()) {
+                    sendSocksReply(out, 0x04);
+                    return;
+                }
                 MasqueUdpSession.startUdpAssociate(
                         client, in, out, hintAddr, hintPort, tunnelIpv4(),
                         this::pickInteractiveCarrier, MasqueUdpSession.DEFAULT_UDP_IDLE_MS);

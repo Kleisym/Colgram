@@ -173,8 +173,10 @@ class TestCg39TgMotionContracts(unittest.TestCase):
         # Find HeroBannerCell's onDetachedFromWindow specifically
         hero_src = chrome[chrome.index("public static final class HeroBannerCell"):]
         hero_detach = _extract_method_body(hero_src, "protected void onDetachedFromWindow()")
-        self.assertIn("livePulseAnim.cancel()", hero_detach)
-        self.assertIn("livePulseAnim = null", hero_detach)
+        self.assertIn("ValueAnimator a = livePulseAnim;", hero_detach)
+        self.assertIn("livePulseAnim = null;", hero_detach)
+        self.assertIn("a.removeAllUpdateListeners();", hero_detach)
+        self.assertIn("a.cancel();", hero_detach)
 
     def test_03_uikit_bypass_shield_pulse_sheets_and_koliti_tip_banner(self):
         uikit = _read(TEMPLATES / "ColgramUiKit.java")

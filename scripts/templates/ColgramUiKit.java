@@ -1677,8 +1677,11 @@ public final class ColgramUiKit {
             }
             targetFraction = clamped;
             if (fractionAnim != null) {
-                fractionAnim.cancel();
+                ObjectAnimator a = fractionAnim;
                 fractionAnim = null;
+                a.removeAllUpdateListeners();
+                a.removeAllListeners();
+                a.cancel();
             }
             if (animate && Math.abs(clamped - animatedFraction) > 0.002f) {
                 fractionAnim = ObjectAnimator.ofFloat(this, "animatedFraction", animatedFraction, clamped);
@@ -1694,8 +1697,11 @@ public final class ColgramUiKit {
             if (this.indeterminate != ind) {
                 this.indeterminate = ind;
                 if (ind && fractionAnim != null) {
-                    fractionAnim.cancel();
+                    ObjectAnimator a = fractionAnim;
                     fractionAnim = null;
+                    a.removeAllUpdateListeners();
+                    a.removeAllListeners();
+                    a.cancel();
                 }
                 syncShimmerAnim();
                 invalidate();
@@ -1704,12 +1710,18 @@ public final class ColgramUiKit {
 
         public void stopAnimations() {
             if (fractionAnim != null) {
-                fractionAnim.cancel();
+                ObjectAnimator a = fractionAnim;
                 fractionAnim = null;
+                a.removeAllUpdateListeners();
+                a.removeAllListeners();
+                a.cancel();
             }
             if (shimmerAnim != null) {
-                shimmerAnim.cancel();
+                ValueAnimator a = shimmerAnim;
                 shimmerAnim = null;
+                a.removeAllUpdateListeners();
+                a.removeAllListeners();
+                a.cancel();
             }
         }
 
@@ -1748,8 +1760,11 @@ public final class ColgramUiKit {
                 });
                 shimmerAnim.start();
             } else if (!shouldRun && shimmerAnim != null) {
-                shimmerAnim.cancel();
+                ValueAnimator a = shimmerAnim;
                 shimmerAnim = null;
+                a.removeAllUpdateListeners();
+                a.removeAllListeners();
+                a.cancel();
             }
         }
 
@@ -2116,7 +2131,7 @@ public final class ColgramUiKit {
             }
             card.cancelEnterSprings();
             float targetY = card.topOverlay ? -dp(24) : dp(24);
-            card.animate().cancel();
+            card.animate().setListener(null).cancel();
             card.animate()
                     .alpha(0f)
                     .translationY(targetY)
@@ -2295,16 +2310,19 @@ public final class ColgramUiKit {
 
             void cancelEnterSprings() {
                 if (enterTy != null) {
-                    enterTy.cancel();
+                    androidx.dynamicanimation.animation.SpringAnimation s = enterTy;
                     enterTy = null;
+                    s.cancel();
                 }
                 if (enterSx != null) {
-                    enterSx.cancel();
+                    androidx.dynamicanimation.animation.SpringAnimation s = enterSx;
                     enterSx = null;
+                    s.cancel();
                 }
                 if (enterSy != null) {
-                    enterSy.cancel();
+                    androidx.dynamicanimation.animation.SpringAnimation s = enterSy;
                     enterSy = null;
+                    s.cancel();
                 }
             }
 
@@ -2728,11 +2746,27 @@ public final class ColgramUiKit {
                     @Override
                     public void onAnimationEnd(android.animation.Animator animation) {
                         if (pulseAnim == animation) {
-                            pulseAnim.removeAllUpdateListeners();
+                            ValueAnimator a = pulseAnim;
                             pulseAnim = null;
+                            if (a != null) {
+                                a.removeAllUpdateListeners();
+                                a.removeAllListeners();
+                            }
                         }
                         pulsePhase = 0f;
                         invalidate();
+                    }
+
+                    @Override
+                    public void onAnimationCancel(android.animation.Animator animation) {
+                        if (pulseAnim == animation) {
+                            ValueAnimator a = pulseAnim;
+                            pulseAnim = null;
+                            if (a != null) {
+                                a.removeAllUpdateListeners();
+                                a.removeAllListeners();
+                            }
+                        }
                     }
                 });
                 pulseAnim.start();
@@ -2743,9 +2777,11 @@ public final class ColgramUiKit {
 
         public void stopAnimations() {
             if (pulseAnim != null) {
-                pulseAnim.cancel();
-                pulseAnim.removeAllUpdateListeners();
+                ValueAnimator a = pulseAnim;
                 pulseAnim = null;
+                a.removeAllUpdateListeners();
+                a.removeAllListeners();
+                a.cancel();
             }
             pulsePhase = 0f;
         }

@@ -116,9 +116,11 @@ public final class ColgramIntroArtView extends View {
 
     private void cancelEntryAnimation() {
         if (entryAnimator != null) {
-            entryAnimator.cancel();
-            entryAnimator.removeAllUpdateListeners();
+            ValueAnimator a = entryAnimator;
             entryAnimator = null;
+            a.removeAllUpdateListeners();
+            a.removeAllListeners();
+            a.cancel();
         }
     }
 

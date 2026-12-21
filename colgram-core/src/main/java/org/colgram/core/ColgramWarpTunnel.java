@@ -1021,6 +1021,10 @@ public final class ColgramWarpTunnel {
         return masqueSession ? ColgramWarpMasqueTunnel.isUp() : up;
     }
 
+    public static boolean isStartingOrUp() {
+        return isUp() || ColgramWarpMasqueTunnel.isStartingOrUp();
+    }
+
     public static boolean isReconnecting() {
         return masqueSession && ColgramWarpMasqueTunnel.isReconnecting();
     }

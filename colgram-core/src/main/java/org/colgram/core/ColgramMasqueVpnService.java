@@ -64,6 +64,7 @@ public final class ColgramMasqueVpnService extends VpnService {
     private volatile Boolean intentV2Mode;
     private volatile boolean userStopped;
     private volatile boolean foregroundPromoted;
+    private volatile boolean everPromotedInCycle;
     private volatile int consecutiveHeartbeatMisses;
     private volatile int reconnectFailures;
     private volatile boolean sessionEverReachedUp;
@@ -824,7 +825,7 @@ public final class ColgramMasqueVpnService extends VpnService {
                 if (!terminalReported) {
                     report(ColgramWarpState.STOPPED, null);
                 }
-                if (!foregroundPromoted) {
+                if (!foregroundPromoted && !everPromotedInCycle && !cleanupScheduled.get()) {
                     foregroundSafe("WARP: остановка");
                 }
                 stopForegroundSafe();
@@ -835,9 +836,14 @@ public final class ColgramMasqueVpnService extends VpnService {
         if (ACTION_STOP.equals(action)) {
             userStopped = true;
             persistAlwaysOnState(false, null, null, null);
+            if (cleanupScheduled.get()) {
+                stopForegroundSafe();
+                stopSelf(startId);
+                return START_NOT_STICKY;
+            }
             // Android 12-15 FGS contract: if ACTION_STOP is queued behind startForegroundService(ACTION_START),
-            // promote briefly before stopForeground/stopSelf so ForegroundServiceDidNotStartInTimeException never fires.
-            if (!foregroundPromoted) {
+            // promote briefly once before stopForeground/stopSelf so ForegroundServiceDidNotStartInTimeException never fires.
+            if (!foregroundPromoted && !everPromotedInCycle) {
                 foregroundSafe("WARP: завершение работы");
             }
             stopTunnel(); stopSelf(startId); return START_NOT_STICKY;
@@ -846,14 +852,14 @@ public final class ColgramMasqueVpnService extends VpnService {
                 action, intent == null, ColgramBootJobService.isUserUnlocked(this), isAlwaysOnWarpActive());
         if (intent == null && !alwaysOnRestore) {
             userStopped = true;
-            if (!foregroundPromoted) {
+            if (!foregroundPromoted && !everPromotedInCycle && !cleanupScheduled.get()) {
                 foregroundSafe("WARP: завершение работы");
             }
             stopTunnel(); stopSelf(startId); return START_NOT_STICKY;
         }
         if (VpnService.SERVICE_INTERFACE.equals(action) && !alwaysOnRestore) {
             if (!running) {
-                if (!foregroundPromoted) {
+                if (!foregroundPromoted && !everPromotedInCycle && !cleanupScheduled.get()) {
                     foregroundSafe("WARP: остановка");
                 }
                 stopForegroundSafe();
@@ -863,7 +869,7 @@ public final class ColgramMasqueVpnService extends VpnService {
         }
         if (!ACTION_START.equals(action) && !alwaysOnRestore) {
             if (!running) {
-                if (!foregroundPromoted) {
+                if (!foregroundPromoted && !everPromotedInCycle && !cleanupScheduled.get()) {
                     foregroundSafe("WARP: остановка");
                 }
                 stopForegroundSafe();
@@ -874,7 +880,7 @@ public final class ColgramMasqueVpnService extends VpnService {
         if (alwaysOnRestore && !isVpnPreparedSafe()) {
             Log.i(TAG, "Always-On WARP restore skipped: VPN permission not prepared");
             persistAlwaysOnState(false, null, null, null);
-            if (!foregroundPromoted) {
+            if (!foregroundPromoted && !everPromotedInCycle && !cleanupScheduled.get()) {
                 foregroundSafe("WARP: остановка");
             }
             stopForegroundSafe();
@@ -892,6 +898,7 @@ public final class ColgramMasqueVpnService extends VpnService {
             intentV2Mode = null;
         }
         boolean hadPriorCleanup = cleanupScheduled.getAndSet(false);
+        everPromotedInCycle = false;
         userStopped = false;
         terminalReported = false;
         consecutiveHeartbeatMisses = 0;
@@ -2636,13 +2643,23 @@ public final class ColgramMasqueVpnService extends VpnService {
         return network.hashCode();
     }
 
+    private static boolean isOwnUidVpnCaps(android.net.NetworkCapabilities caps) {
+        if (caps == null || android.os.Build.VERSION.SDK_INT < 30) return false;
+        try {
+            return caps.getOwnerUid() == android.os.Process.myUid();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     private static boolean hasActiveExternalVpn(android.net.ConnectivityManager cm) {
         if (cm == null) return false;
         try {
             android.net.Network active = cm.getActiveNetwork();
             if (active != null) {
                 android.net.NetworkCapabilities caps = cm.getNetworkCapabilities(active);
-                if (caps != null && caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) {
+                if (caps != null && caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)
+                        && !isOwnUidVpnCaps(caps)) {
                     return true;
                 }
             }
@@ -2651,7 +2668,8 @@ public final class ColgramMasqueVpnService extends VpnService {
                 for (android.net.Network net : all) {
                     if (net == null) continue;
                     android.net.NetworkCapabilities caps = cm.getNetworkCapabilities(net);
-                    if (caps != null && caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) {
+                    if (caps != null && caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)
+                            && !isOwnUidVpnCaps(caps)) {
                         return true;
                     }
                 }
@@ -2821,6 +2839,7 @@ public final class ColgramMasqueVpnService extends VpnService {
             startForeground(FOREGROUND_ID, notification);
         }
         foregroundPromoted = true;
+        everPromotedInCycle = true;
     }
 
     public void onTimeout(int startId) {

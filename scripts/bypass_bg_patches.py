@@ -9971,3 +9971,22 @@ def apply_post_cg35(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         "MessagesController.colgramTriggerHotMediaPrefetch skip speculative cellular hot prefetch under Smart/Ultra Saver (CG44)",
         superseded_marker="// colgram-cg44-skip-hotmedia-prefetch",
     )
+
+    # 8. JobIntentService.java: drop redundant NETWORK_TYPE_ANY alongside overrideDeadline(0)
+    #    to eliminate Android JobInfo 0ms time-window warning spam on KeepAliveJob#1000 (CG59).
+    job_intent_service = os.path.join(
+        repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "support", "JobIntentService.java"
+    )
+    _safe_patch_eol_variants(
+        eol_patch_fn,
+        job_intent_service,
+        [
+            """            JobInfo.Builder b = new JobInfo.Builder(jobId, mComponentName);
+            mJobInfo = b.setOverrideDeadline(0).setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY).build();""",
+        ],
+        """            JobInfo.Builder b = new JobInfo.Builder(jobId, mComponentName);
+            // colgram-cg59-keepalive-no-0ms-constraint-warn
+            mJobInfo = b.setOverrideDeadline(0).build();""",
+        "JobIntentService.java drop redundant NETWORK_TYPE_ANY with overrideDeadline(0) (CG59)",
+        superseded_marker="// colgram-cg59-keepalive-no-0ms-constraint-warn",
+    )

@@ -107,6 +107,35 @@ public class ColgramVersionsActivity extends BaseFragment {
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private volatile boolean destroyed = false;
+    private boolean pendingRebuildRows = false;
+    private boolean pendingNotifyAll = false;
+    private boolean pendingNotifyPosted = false;
+    private final Runnable flushPendingListUpdates = new Runnable() {
+        @Override
+        public void run() {
+            pendingNotifyPosted = false;
+            if (destroyed || isFinishing() || listAdapter == null) {
+                pendingRebuildRows = false;
+                pendingNotifyAll = false;
+                return;
+            }
+            if (listView != null && (listView.isComputingLayout()
+                    || listView.getScrollState() != RecyclerView.SCROLL_STATE_IDLE)) {
+                if (listView.isComputingLayout()) {
+                    schedulePendingListFlush();
+                }
+                return;
+            }
+            if (pendingRebuildRows) {
+                pendingRebuildRows = false;
+                pendingNotifyAll = false;
+                rebuildRows();
+            } else if (pendingNotifyAll) {
+                pendingNotifyAll = false;
+                listAdapter.notifyDataSetChanged();
+            }
+        }
+    };
 
     private static final int FETCH_ATTEMPTS = 3;
     private static final long FETCH_RETRY_BASE_MS = 1200L;
@@ -208,6 +237,15 @@ public class ColgramVersionsActivity extends BaseFragment {
         listView.setLayoutManager(new LinearLayoutManager(context, LinearLayoutManager.VERTICAL, false));
         listView.setVerticalScrollBarEnabled(false);
         ColgramMenuChrome.setupTelegramSectionsList(listView);
+        listView.addOnScrollListener(new RecyclerView.OnScrollListener() {
+            @Override
+            public void onScrollStateChanged(RecyclerView recyclerView, int newState) {
+                if (newState == RecyclerView.SCROLL_STATE_IDLE
+                        && (pendingRebuildRows || pendingNotifyAll)) {
+                    schedulePendingListFlush();
+                }
+            }
+        });
         frameLayout.addView(listView, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT));
 
         listAdapter = new ListAdapter(context);
@@ -274,6 +312,12 @@ public class ColgramVersionsActivity extends BaseFragment {
     @Override
     public void onFragmentDestroy() {
         destroyed = true;
+        pendingRebuildRows = false;
+        pendingNotifyAll = false;
+        pendingNotifyPosted = false;
+        if (listView != null) {
+            listView.removeCallbacks(flushPendingListUpdates);
+        }
         stopRefreshSpinAnim();
         ColgramUpdater.attachProgressListener(null);
         mainHandler.removeCallbacksAndMessages(null);
@@ -306,13 +350,44 @@ public class ColgramVersionsActivity extends BaseFragment {
 
     private void stopRefreshSpinAnim() {
         if (refreshSpinAnim != null) {
-            refreshSpinAnim.cancel();
+            ObjectAnimator a = refreshSpinAnim;
             refreshSpinAnim = null;
+            a.removeAllUpdateListeners();
+            a.removeAllListeners();
+            a.cancel();
         }
         if (refreshMenuItem != null) {
             View target = refreshMenuItem.getContentView() != null ? refreshMenuItem.getContentView() : refreshMenuItem;
             target.setRotation(0f);
         }
+    }
+
+    private boolean isListBusy() {
+        return listView != null
+                && (listView.isComputingLayout() || listView.getScrollState() != RecyclerView.SCROLL_STATE_IDLE);
+    }
+
+    private void schedulePendingListFlush() {
+        if (destroyed || isFinishing() || listView == null || pendingNotifyPosted) {
+            return;
+        }
+        pendingNotifyPosted = true;
+        listView.post(flushPendingListUpdates);
+    }
+
+    private void safeNotifyDataSetChanged() {
+        if (destroyed || isFinishing() || listAdapter == null) {
+            return;
+        }
+        if (isListBusy()) {
+            pendingNotifyAll = true;
+            if (listView.isComputingLayout()) {
+                schedulePendingListFlush();
+            }
+            return;
+        }
+        pendingNotifyAll = false;
+        listAdapter.notifyDataSetChanged();
     }
 
     private boolean safeExecute(Runnable task) {
@@ -330,6 +405,16 @@ public class ColgramVersionsActivity extends BaseFragment {
     // ---------------------------------------------------------------- row assembly
 
     private void rebuildRows() {
+        if (destroyed || isFinishing()) {
+            return;
+        }
+        if (isListBusy()) {
+            pendingRebuildRows = true;
+            if (listView.isComputingLayout()) {
+                schedulePendingListFlush();
+            }
+            return;
+        }
         String colgramRepo = getColgramRepo();
         rows.clear();
 
@@ -415,7 +500,7 @@ public class ColgramVersionsActivity extends BaseFragment {
                 null, null, "https://github.com/" + colgramRepo + "/actions/workflows/build-colgram.yml"));
         rows.add(new Row(5, null, null, null, null, null));
 
-        if (listAdapter != null) listAdapter.notifyDataSetChanged();
+        safeNotifyDataSetChanged();
         syncRefreshSpinAnim();
     }
 
@@ -1356,9 +1441,7 @@ public class ColgramVersionsActivity extends BaseFragment {
                     }
                 }
             }
-            if (listAdapter != null) {
-                listAdapter.notifyDataSetChanged();
-            }
+            safeNotifyDataSetChanged();
         };
         list.add(new ThemeDescription(fragmentView, ThemeDescription.FLAG_BACKGROUND,
                 null, null, null, null, Theme.key_windowBackgroundGray));

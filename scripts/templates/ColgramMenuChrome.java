@@ -646,8 +646,11 @@ public final class ColgramMenuChrome {
             }
             Object ca = v.getTag(TAG_PILL_COLOR_ANIM);
             if (ca instanceof ValueAnimator) {
-                ((ValueAnimator) ca).cancel();
+                ValueAnimator a = (ValueAnimator) ca;
                 v.setTag(TAG_PILL_COLOR_ANIM, null);
+                a.removeAllUpdateListeners();
+                a.removeAllListeners();
+                a.cancel();
             }
         }
 
@@ -1383,8 +1386,11 @@ public final class ColgramMenuChrome {
                 });
                 anim.start();
             } else if (!run && anim != null) {
-                anim.cancel();
+                ValueAnimator a = anim;
                 anim = null;
+                a.removeAllUpdateListeners();
+                a.removeAllListeners();
+                a.cancel();
             }
         }
 
@@ -1415,8 +1421,11 @@ public final class ColgramMenuChrome {
         protected void onDetachedFromWindow() {
             super.onDetachedFromWindow();
             if (anim != null) {
-                anim.cancel();
+                ValueAnimator a = anim;
                 anim = null;
+                a.removeAllUpdateListeners();
+                a.removeAllListeners();
+                a.cancel();
             }
         }
 
@@ -1728,15 +1737,22 @@ public final class ColgramMenuChrome {
                 rippleX = -1f;
                 rippleY = -1f;
                 if (rippleAnim != null) {
-                    rippleAnim.cancel();
+                    ValueAnimator a = rippleAnim;
                     rippleAnim = null;
+                    a.removeAllUpdateListeners();
+                    a.removeAllListeners();
+                    a.cancel();
                 }
                 return;
             }
             rippleX = x;
             rippleY = y;
             if (rippleAnim != null) {
-                rippleAnim.cancel();
+                ValueAnimator a = rippleAnim;
+                rippleAnim = null;
+                a.removeAllUpdateListeners();
+                a.removeAllListeners();
+                a.cancel();
             }
             rippleAnim = ValueAnimator.ofFloat(0f, 1f);
             rippleAnim.setDuration(520L);
@@ -1755,7 +1771,11 @@ public final class ColgramMenuChrome {
             }
             sheenPlayed = true;
             if (sheenAnim != null) {
-                sheenAnim.cancel();
+                ValueAnimator a = sheenAnim;
+                sheenAnim = null;
+                a.removeAllUpdateListeners();
+                a.removeAllListeners();
+                a.cancel();
             }
             sheenAnim = ValueAnimator.ofFloat(0f, 1f);
             sheenAnim.setDuration(720L);
@@ -1767,15 +1787,31 @@ public final class ColgramMenuChrome {
             sheenAnim.addListener(new android.animation.AnimatorListenerAdapter() {
                 @Override
                 public void onAnimationEnd(android.animation.Animator animation) {
+                    if (sheenAnim != animation) {
+                        return;
+                    }
                     sheenProgress = -1f;
+                    ValueAnimator a = sheenAnim;
                     sheenAnim = null;
+                    if (a != null) {
+                        a.removeAllUpdateListeners();
+                        a.removeAllListeners();
+                    }
                     card.invalidate();
                 }
 
                 @Override
                 public void onAnimationCancel(android.animation.Animator animation) {
+                    if (sheenAnim != animation) {
+                        return;
+                    }
                     sheenProgress = -1f;
+                    ValueAnimator a = sheenAnim;
                     sheenAnim = null;
+                    if (a != null) {
+                        a.removeAllUpdateListeners();
+                        a.removeAllListeners();
+                    }
                 }
             });
             sheenAnim.start();
@@ -1828,22 +1864,40 @@ public final class ColgramMenuChrome {
                         @Override
                         public void onAnimationEnd(android.animation.Animator animation) {
                             if (livePulseAnim == animation) {
-                                livePulseAnim.removeAllUpdateListeners();
+                                ValueAnimator a = livePulseAnim;
                                 livePulseAnim = null;
+                                if (a != null) {
+                                    a.removeAllUpdateListeners();
+                                    a.removeAllListeners();
+                                }
                             }
                             livePulsePhase = livePulseActive ? 0.28f : 0f;
                             if (isAttachedToWindow()) {
                                 card.invalidate();
                             }
                         }
+
+                        @Override
+                        public void onAnimationCancel(android.animation.Animator animation) {
+                            if (livePulseAnim == animation) {
+                                ValueAnimator a = livePulseAnim;
+                                livePulseAnim = null;
+                                if (a != null) {
+                                    a.removeAllUpdateListeners();
+                                    a.removeAllListeners();
+                                }
+                            }
+                        }
                     });
                     livePulseAnim.start();
                 }
             } else {
-                if (livePulseAnim != null) {
-                    livePulseAnim.cancel();
-                    livePulseAnim.removeAllUpdateListeners();
-                    livePulseAnim = null;
+                ValueAnimator a = livePulseAnim;
+                livePulseAnim = null;
+                if (a != null) {
+                    a.removeAllUpdateListeners();
+                    a.removeAllListeners();
+                    a.cancel();
                 }
                 livePulsePhase = livePulseActive ? 0.28f : 0f;
                 if (isAttachedToWindow()) {
@@ -1855,13 +1909,19 @@ public final class ColgramMenuChrome {
         private void syncWaveAnim(boolean visible) {
             // Static crisp wave phase (0.35f) -> 0 invalidations/sec, 0% idle GPU/CPU drain.
             if (waveAnim != null) {
-                waveAnim.cancel();
+                ValueAnimator a = waveAnim;
                 waveAnim = null;
+                a.removeAllUpdateListeners();
+                a.removeAllListeners();
+                a.cancel();
             }
             wavePhase = 0.35f;
             if (!visible && sheenAnim != null) {
-                sheenAnim.cancel();
+                ValueAnimator a = sheenAnim;
                 sheenAnim = null;
+                a.removeAllUpdateListeners();
+                a.removeAllListeners();
+                a.cancel();
                 sheenProgress = -1f;
             }
             syncLivePulseAnim();
@@ -1887,23 +1947,34 @@ public final class ColgramMenuChrome {
             super.onDetachedFromWindow();
             sheenPlayed = false;
             if (sheenAnim != null) {
-                sheenAnim.cancel();
+                ValueAnimator a = sheenAnim;
                 sheenAnim = null;
+                a.removeAllUpdateListeners();
+                a.removeAllListeners();
+                a.cancel();
             }
             sheenProgress = -1f;
             if (waveAnim != null) {
-                waveAnim.cancel();
+                ValueAnimator a = waveAnim;
                 waveAnim = null;
+                a.removeAllUpdateListeners();
+                a.removeAllListeners();
+                a.cancel();
             }
             if (livePulseAnim != null) {
-                livePulseAnim.cancel();
-                livePulseAnim.removeAllUpdateListeners();
+                ValueAnimator a = livePulseAnim;
                 livePulseAnim = null;
+                a.removeAllUpdateListeners();
+                a.removeAllListeners();
+                a.cancel();
             }
             livePulsePhase = 0f;
             if (rippleAnim != null) {
-                rippleAnim.cancel();
+                ValueAnimator a = rippleAnim;
                 rippleAnim = null;
+                a.removeAllUpdateListeners();
+                a.removeAllListeners();
+                a.cancel();
             }
         }
 
@@ -1951,8 +2022,11 @@ public final class ColgramMenuChrome {
                 surfaceCol = pal.cardSurface;
             }
             if (!effectsOn && rippleAnim != null) {
-                rippleAnim.cancel();
+                ValueAnimator a = rippleAnim;
                 rippleAnim = null;
+                a.removeAllUpdateListeners();
+                a.removeAllListeners();
+                a.cancel();
                 rippleProgress = 1f;
                 rippleX = -1f;
                 rippleY = -1f;

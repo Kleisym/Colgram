@@ -541,11 +541,13 @@ public final class ColgramSpotlightOverlay extends FrameLayout {
             pendingAutoAdvanceTask = null;
         }
         mainHandler.removeCallbacksAndMessages(null);
-        animate().cancel();
+        animate().setListener(null).cancel();
         if (morphAnimator != null) {
-            morphAnimator.cancel();
-            morphAnimator.removeAllUpdateListeners();
+            ValueAnimator a = morphAnimator;
             morphAnimator = null;
+            a.removeAllUpdateListeners();
+            a.removeAllListeners();
+            a.cancel();
         }
         stopPulseAnimator();
 
@@ -622,9 +624,11 @@ public final class ColgramSpotlightOverlay extends FrameLayout {
 
     private void stopPulseAnimator() {
         if (pulseAnimator != null) {
-            pulseAnimator.cancel();
-            pulseAnimator.removeAllUpdateListeners();
+            ValueAnimator a = pulseAnimator;
             pulseAnimator = null;
+            a.removeAllUpdateListeners();
+            a.removeAllListeners();
+            a.cancel();
         }
     }
 
@@ -864,8 +868,11 @@ public final class ColgramSpotlightOverlay extends FrameLayout {
             return;
         }
         if (morphAnimator != null) {
-            morphAnimator.cancel();
-            morphAnimator.removeAllUpdateListeners();
+            ValueAnimator a = morphAnimator;
+            morphAnimator = null;
+            a.removeAllUpdateListeners();
+            a.removeAllListeners();
+            a.cancel();
         }
         startCutoutRect.set(currentCutoutRect);
         targetCutoutRect.set(nextRect);

@@ -321,9 +321,11 @@ public final class ColgramGuideStageView extends View {
 
     private void cancelAnimator() {
         if (cycleAnimator != null) {
-            cycleAnimator.cancel();
-            cycleAnimator.removeAllUpdateListeners();
+            ValueAnimator a = cycleAnimator;
             cycleAnimator = null;
+            a.removeAllUpdateListeners();
+            a.removeAllListeners();
+            a.cancel();
         }
     }
 
