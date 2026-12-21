@@ -66,6 +66,15 @@ public final class ColgramNativeDesync {
         boolean protectFd(int fd);
     }
 
+    /** Signals that {@link FdProtector#protectFd(int)} rejected or threw for the socket fd. */
+    public static final class ProtectRejectedException extends IOException {
+        private static final long serialVersionUID = 1L;
+
+        public ProtectRejectedException(String msg) {
+            super(msg);
+        }
+    }
+
     private static final boolean LOADED;
     private static volatile String tempDirPath;
     private static volatile int selfTestFlags = -1;
@@ -316,6 +325,13 @@ public final class ColgramNativeDesync {
     public static NativeSocket connect(String ipLiteral, int port, int timeoutMs,
                                        int mssClamp, int windowClamp,
                                        FdProtector protector) throws IOException {
+        return connect(ipLiteral, port, timeoutMs, mssClamp, windowClamp, protector, 0L);
+    }
+
+    public static NativeSocket connect(String ipLiteral, int port, int timeoutMs,
+                                       int mssClamp, int windowClamp,
+                                       FdProtector protector,
+                                       long networkHandle) throws IOException {
         if (!LOADED) {
             throw new IOException("libcolgramdesync not loaded");
         }
@@ -323,9 +339,37 @@ public final class ColgramNativeDesync {
             throw new IOException("Invalid native target " + ipLiteral + ":" + port);
         }
         int safeMss = (mssClamp > 0 && mssClamp < 88) ? 88 : mssClamp;
-        long handle = nativeConnect(ipLiteral, port, timeoutMs > 0 ? timeoutMs : 5000,
-                safeMss, windowClamp, protector);
+        int effTimeout = timeoutMs > 0 ? timeoutMs : 5000;
+        final AtomicBoolean protectRejected = new AtomicBoolean(false);
+        final FdProtector trackedProtector = (protector == null) ? null : fd -> {
+            try {
+                boolean ok = protector.protectFd(fd);
+                if (!ok) {
+                    protectRejected.set(true);
+                }
+                return ok;
+            } catch (Throwable ignored) {
+                protectRejected.set(true);
+                return false;
+            }
+        };
+        long handle;
+        if (networkHandle != 0L) {
+            try {
+                handle = nativeConnectBound(ipLiteral, port, effTimeout,
+                        safeMss, windowClamp, trackedProtector, networkHandle);
+            } catch (UnsatisfiedLinkError | NoSuchMethodError ignored) {
+                handle = nativeConnect(ipLiteral, port, effTimeout,
+                        safeMss, windowClamp, trackedProtector);
+            }
+        } else {
+            handle = nativeConnect(ipLiteral, port, effTimeout,
+                    safeMss, windowClamp, trackedProtector);
+        }
         if (handle <= 0L) {
+            if (protectRejected.get()) {
+                throw new ProtectRejectedException("Native connect fd protector rejected " + ipLiteral + ":" + port);
+            }
             throw new IOException("Native connect failed to " + ipLiteral + ":" + port);
         }
         InetAddress addr;
@@ -871,6 +915,9 @@ public final class ColgramNativeDesync {
     private static native int nativeSelfTest(String tmpDir);
     private static native long nativeConnect(String ipLiteral, int port, int timeoutMs,
                                              int mssClamp, int windowClamp, FdProtector protector);
+    private static native long nativeConnectBound(String ipLiteral, int port, int timeoutMs,
+                                                  int mssClamp, int windowClamp,
+                                                  FdProtector protector, long networkHandle);
     private static native void nativeUnclampWindow(long handle);
     private static native boolean nativeIsSocketIdleClean(long handle);
     private static native boolean nativeIsTcpStalled(long handle);

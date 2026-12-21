@@ -421,6 +421,14 @@ public class ColgramDpiBypass {
     private static final long REJECT_RETRY_DELAY_MS = 120L;
     private static final long CONNECT_FAILURE_BASE_DELAY_MS = 400L;
     private static final long CONNECT_FAILURE_MAX_DELAY_MS = 4000L;
+    private static final long DIAL_FAIL_LOG_INTERVAL_MS = 30_000L;
+    private static final java.util.Map<String, Long> dialFailLastLogAt =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final long[] V2_CALL_DEAD_DC_BACKOFF_MS = {4_000L, 8_000L, 16_000L, 30_000L, 60_000L};
+    private static final java.util.Map<String, Integer> v2CallFailStreak =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final java.util.Map<String, Long> v2CallNextAllowedAt =
+            new java.util.concurrent.ConcurrentHashMap<>();
     private static final ColgramConnectFailureBackoff connectFailures =
             new ColgramConnectFailureBackoff(CONNECT_FAILURE_BASE_DELAY_MS,
                     CONNECT_FAILURE_MAX_DELAY_MS, 12);
@@ -3658,6 +3666,12 @@ public class ColgramDpiBypass {
     /** Active whole-device local DPI VpnService (non-null ONLY while our own local DPI TUN is up). */
     private static volatile android.net.VpnService activeSystemDpiVpn;
     private static volatile CallListener activeSystemDpiListener;
+    private static final java.util.concurrent.atomic.AtomicInteger activeCallListenerCount =
+            new java.util.concurrent.atomic.AtomicInteger(0);
+
+    private static boolean hasActiveCallOrSystemDpiListener() {
+        return hasActiveSystemDpiListener() || activeCallListenerCount.get() > 0;
+    }
 
     public static android.net.VpnService activeSystemDpiVpn() {
         return activeSystemDpiVpn;
@@ -3771,6 +3785,7 @@ public class ColgramDpiBypass {
             this.localDns = dns;
             safeLogI("CallListener ready systemWide=" + systemWide + " dualStackIpv6=" + dualStack
                     + " localDnsPort=" + (dns != null ? dns.port() : 0));
+            activeCallListenerCount.incrementAndGet();
             Thread acceptThread = new Thread(this::accept, "colgram-call-accept");
             acceptThread.setDaemon(true);
             acceptThread.start();
@@ -4099,6 +4114,7 @@ public class ColgramDpiBypass {
         @Override public synchronized void close() {
             if (closed) return;
             closed = true;
+            activeCallListenerCount.updateAndGet(c -> Math.max(0, c - 1));
             android.net.VpnService prevVpn = vpn;
             vpn = null;
             if (systemWide) {
@@ -5737,6 +5753,13 @@ public class ColgramDpiBypass {
                 && !isNonWssEndpoint(host, port)) {
             return null;
         }
+        boolean v2CallDial = call != null && isNetPulseV2();
+        if (v2CallDial) {
+            long v2BlockedUntil = v2CallNextAllowedAt.getOrDefault(endpoint, 0L);
+            if (safeElapsedRealtime() < v2BlockedUntil) {
+                return null;
+            }
+        }
         boolean inBackground = !(call != null && call.systemWide) && !ColgramUiBridge.isForegroundOrLaunching();
         if (inBackground) {
             long blockedUntil = bgDialNextAllowedAt.getOrDefault(endpoint, 0L);
@@ -5832,13 +5855,43 @@ public class ColgramDpiBypass {
                 long step = BG_DIAL_BACKOFF_STEPS_MS[Math.min(streak - 1, BG_DIAL_BACKOFF_STEPS_MS.length - 1)];
                 bgDialNextAllowedAt.put(endpoint, safeElapsedRealtime() + step);
             }
-            long delay = connectFailures.finish(endpoint, ticket, false, SystemClock.elapsedRealtime());
+            long finishNow = SystemClock.elapsedRealtime();
+            long delay = connectFailures.finish(endpoint, ticket, false, finishNow);
+            if (v2CallDial) {
+                long v2Now = safeElapsedRealtime();
+                synchronized (v2CallFailStreak) {
+                    Long prevUntil = v2CallNextAllowedAt.get(endpoint);
+                    // Bump at most once per cooldown window so concurrent dials don't jump straight to 60s.
+                    if (prevUntil == null || v2Now >= prevUntil) {
+                        if (v2CallFailStreak.size() >= MAX_TRACKED_MAP_ENTRIES) {
+                            v2CallFailStreak.clear();
+                            v2CallNextAllowedAt.clear();
+                        }
+                        int streak = v2CallFailStreak.merge(endpoint, 1, Integer::sum);
+                        long step = V2_CALL_DEAD_DC_BACKOFF_MS[Math.min(streak - 1, V2_CALL_DEAD_DC_BACKOFF_MS.length - 1)];
+                        v2CallNextAllowedAt.put(endpoint, v2Now + step);
+                        delay = Math.max(delay, step);
+                    }
+                }
+            }
             if (delay > 0L) {
-                Log.i(TAG, "direct TCP dial failed for " + endpoint + "; retry in " + delay + "ms");
+                if (dialFailLastLogAt.size() >= MAX_TRACKED_MAP_ENTRIES) {
+                    dialFailLastLogAt.clear();
+                }
+                Long prevLogAt = dialFailLastLogAt.get(endpoint);
+                if (prevLogAt == null || finishNow < prevLogAt || (finishNow - prevLogAt) >= DIAL_FAIL_LOG_INTERVAL_MS) {
+                    dialFailLastLogAt.put(endpoint, finishNow);
+                    Log.i(TAG, "direct TCP dial failed for " + endpoint + "; retry in " + delay + "ms");
+                }
             }
         } else {
             bgDialFailStreak.remove(endpoint);
             bgDialNextAllowedAt.remove(endpoint);
+            dialFailLastLogAt.remove(endpoint);
+            synchronized (v2CallFailStreak) {
+                v2CallFailStreak.remove(endpoint);
+                v2CallNextAllowedAt.remove(endpoint);
+            }
             connectFailures.finish(endpoint, ticket, true, SystemClock.elapsedRealtime());
         }
         return socket;
@@ -6006,10 +6059,15 @@ public class ColgramDpiBypass {
 
     /** Clears per-DC backoff/cooldowns without resetting working WS preferences, DNS cache, or L3 relay penalties. */
     public static void clearTransientCooldowns() {
-        if (isNetPulseV2()) return;
+        if (isNetPulseV2() && !hasActiveCallOrSystemDpiListener()) return;
         connectFailures.clear();
         bgDialFailStreak.clear();
         bgDialNextAllowedAt.clear();
+        dialFailLastLogAt.clear();
+        synchronized (v2CallFailStreak) {
+            v2CallFailStreak.clear();
+            v2CallNextAllowedAt.clear();
+        }
         for (int i = 0; i < MAX_DC_BUCKETS; i++) {
             dcBackoffUntil.set(i, 0L);
         }
@@ -6022,11 +6080,16 @@ public class ColgramDpiBypass {
     }
 
     public static void clearConnectionFailureBackoff(boolean wipePersistedHints, boolean runWsWarmup) {
-        if (isNetPulseV2()) return;
+        if (isNetPulseV2() && !hasActiveCallOrSystemDpiListener()) return;
         networkEpoch.incrementAndGet();
         connectFailures.clear();
         bgDialFailStreak.clear();
         bgDialNextAllowedAt.clear();
+        dialFailLastLogAt.clear();
+        synchronized (v2CallFailStreak) {
+            v2CallFailStreak.clear();
+            v2CallNextAllowedAt.clear();
+        }
         silentEndpoints.clear();
         silentEndpointCounts.clear();
         resetDcTrackers();
@@ -6229,7 +6292,7 @@ public class ColgramDpiBypass {
      * when foreground & not strict-L3.
      */
     public static void onTransportSwitch(boolean toCellular) {
-        if (isNetPulseV2()) {
+        if (isNetPulseV2() && !hasActiveCallOrSystemDpiListener()) {
             cellularNetwork = toCellular;
             return;
         }
@@ -6237,6 +6300,11 @@ public class ColgramDpiBypass {
         connectFailures.clear();
         bgDialFailStreak.clear();
         bgDialNextAllowedAt.clear();
+        dialFailLastLogAt.clear();
+        synchronized (v2CallFailStreak) {
+            v2CallFailStreak.clear();
+            v2CallNextAllowedAt.clear();
+        }
         silentEndpoints.clear();
         silentEndpointCounts.clear();
         resetDcTrackers();
@@ -6256,7 +6324,22 @@ public class ColgramDpiBypass {
         lastDirectLayer1SuccessEpoch = -1L;
         resetL3WhitelistCache();
         clearPinnedTelegramL3Relay();
-        closeAllActiveSessions();
+        if (isNetPulseV2()) {
+            networkEpoch.incrementAndGet();
+            ColgramTelegramWsBridge.drainPrewarmedPool();
+            for (ActiveSession s : ACTIVE_SESSIONS) {
+                if (s != null) {
+                    s.closeNow();
+                }
+            }
+            for (Socket dial : new java.util.ArrayList<>(ACTIVE_DIAL_SOCKETS)) {
+                if (dial != null && ACTIVE_DIAL_SOCKETS.remove(dial)) {
+                    closeQuietly(dial);
+                }
+            }
+        } else {
+            closeAllActiveSessions();
+        }
         closeAllSystemWideSessions();
         flushSystemDpiDnsCache();
         ColgramCallUdpRelay.onNetworkChanged();
@@ -6290,7 +6373,7 @@ public class ColgramDpiBypass {
             int savedSni = toCellular ? cellularWssSniHint : wifiWssSniHint;
             ColgramTelegramWsBridge.restoreBypassHint(toCellular, savedFrag, savedSni);
         }
-        if (!strictL3WhitelistDetected && !isOverlayVpnActive()) {
+        if (!isNetPulseV2() && !strictL3WhitelistDetected && !isOverlayVpnActive()) {
             if (ColgramUiBridge.isForegroundOrLaunching()) {
                 ColgramTelegramWsBridge.warmUp();
             } else if (ColgramConfig.isAlwaysBackgroundEnabled()) {
@@ -8270,7 +8353,7 @@ public class ColgramDpiBypass {
     private static volatile boolean cellularNetwork = false;
 
     public static void setCellularNetwork(boolean cellular) {
-        if (isNetPulseV2()) {
+        if (isNetPulseV2() && !hasActiveCallOrSystemDpiListener()) {
             cellularNetwork = cellular;
             return;
         }

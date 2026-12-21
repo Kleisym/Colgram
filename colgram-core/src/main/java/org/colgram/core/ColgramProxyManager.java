@@ -518,6 +518,59 @@ public class ColgramProxyManager {
     private static boolean isNetPulseV2() {
         return ColgramConfig.isNetPulseMobileV2Enabled();
     }
+    private static final java.util.concurrent.atomic.AtomicBoolean masqueConnectedListenerRegistered =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    private static final long V2_HANDOVER_RESUME_DEBOUNCE_MS = 250L;
+    private static final long V2_CONNECTED_RESUME_DEBOUNCE_MS = 150L;
+    private static final Object v2ResumeLock = new Object();
+    private static java.util.concurrent.ScheduledFuture<?> v2ResumeFuture;
+    private static volatile String pendingV2ResumeReason = "";
+
+    private static void ensureMasqueConnectedListenerRegistered() {
+        if (!masqueConnectedListenerRegistered.compareAndSet(false, true)) return;
+        try {
+            org.colgram.core.net.MasqueH2Engine.setOnConnectedListener(
+                    () -> scheduleV2TgnetSoftResume("masque-connected", V2_CONNECTED_RESUME_DEBOUNCE_MS));
+        } catch (Throwable ignored) {
+            masqueConnectedListenerRegistered.set(false);
+        }
+    }
+
+    private static void scheduleV2TgnetSoftResume(String reason, long delayMs) {
+        if (reason != null && !reason.isEmpty()) {
+            pendingV2ResumeReason = reason;
+        }
+        long waitMs = Math.max(0L, delayMs);
+        synchronized (v2ResumeLock) {
+            if (v2ResumeFuture != null) {
+                v2ResumeFuture.cancel(false);
+                v2ResumeFuture = null;
+            }
+            Runnable task = () -> {
+                synchronized (v2ResumeLock) {
+                    v2ResumeFuture = null;
+                }
+                String r = pendingV2ResumeReason;
+                executor.execute(() -> tgnetSoftResume(r.isEmpty() ? "v2-resume" : r));
+            };
+            if (waitMs == 0L) {
+                executor.execute(task);
+            } else {
+                v2ResumeFuture = scheduler.schedule(task, waitMs, TimeUnit.MILLISECONDS);
+            }
+        }
+    }
+
+    private static void triggerV2HandoverRecovery(String reason) {
+        executor.execute(() -> {
+            try { ColgramDohResolver.onNetworkChanged(); } catch (Throwable ignored) {}
+            try { ColgramDpiBypass.flushSystemDpiDnsCache(); } catch (Throwable ignored) {}
+            try { ColgramDpiBypass.clearTransientCooldowns(); } catch (Throwable ignored) {}
+            try { ColgramCallUdpRelay.onNetworkChanged(); } catch (Throwable ignored) {}
+        });
+        long delayMs = org.colgram.core.net.MasqueH2Engine.isConnected() ? 0L : V2_HANDOVER_RESUME_DEBOUNCE_MS;
+        scheduleV2TgnetSoftResume(reason, delayMs);
+    }
     private static volatile boolean lastDesiredOverlayDetach = false;
     private static volatile long overlayDesiredStateSinceElapsedMs = 0L;
     static final long WAKE_RECOVERY_DEDUP_MS = 9_000L;
@@ -871,6 +924,23 @@ public class ColgramProxyManager {
             } catch (Throwable t) {
                 Log.e(TAG, "V2 cold-start proxy route setup failed", t);
             }
+            ensureMasqueConnectedListenerRegistered();
+            try {
+                if (android.os.Build.VERSION.SDK_INT >= 23 && appContext != null) {
+                    Object svc = appContext.getSystemService(Context.CONNECTIVITY_SERVICE);
+                    if (svc instanceof ConnectivityManager) {
+                        ConnectivityManager cm = (ConnectivityManager) svc;
+                        Network activePhys = cm.getActiveNetwork();
+                        android.net.NetworkCapabilities ac = activePhys != null ? cm.getNetworkCapabilities(activePhys) : null;
+                        if (activePhys != null && ac != null
+                                && !ac.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)
+                                && ac.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                            org.colgram.core.net.MasqueTlsDialer.setActivePhysicalNetwork(
+                                    activePhys, networkHandleOf(activePhys));
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
             try {
                 org.colgram.core.net.MasqueH2Engine.onNetworkChanged(
                         !defaultNetworkLost, ColgramDpiBypass.isCellularNetwork(), false);
@@ -1007,6 +1077,12 @@ public class ColgramProxyManager {
                         String iface = interfaceNameOf(lastLinkSignature);
                         if (!iface.isEmpty()) {
                             lastConfirmedIface = iface;
+                        }
+                        if (isNetPulseV2() && activeCaps != null
+                                && !activeCaps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)
+                                && activeCaps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                            org.colgram.core.net.MasqueTlsDialer.setActivePhysicalNetwork(
+                                    activeNet, lastActiveNetworkHandle);
                         }
                     }
                 }
@@ -1283,6 +1359,7 @@ public class ColgramProxyManager {
                                 if (crossTransport) {
                                     org.colgram.core.net.MasqueH2Engine.onNetworkChanged(
                                             !defaultNetworkLost, ColgramDpiBypass.isCellularNetwork(), true);
+                                    triggerV2HandoverRecovery("v2-vpn-transport-changed");
                                 }
                                 return;
                             }
@@ -1341,11 +1418,20 @@ public class ColgramProxyManager {
                                 lastThirdPartyVpnActive);
                         if (isNetPulseV2()) {
                             clearOwnWarpVpnStoppingIfNoVpnActive(manager);
+                            if (caps == null || !caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) {
+                                org.colgram.core.net.MasqueTlsDialer.setActivePhysicalNetwork(network, handle);
+                            }
                             reconcileLocalBaseRouteAfterOverlayChange(appContext);
+                            boolean topologyChanged = handleChanged || crossTransport || linkChanged || wasLost;
                             org.colgram.core.net.MasqueH2Engine.onNetworkChanged(
                                     true,
                                     ColgramDpiBypass.isCellularNetwork(),
-                                    handleChanged || crossTransport || linkChanged || wasLost);
+                                    topologyChanged);
+                            if (topologyChanged) {
+                                triggerV2HandoverRecovery(crossTransport ? "v2-transport-changed"
+                                        : (wasLost ? "v2-network-recovered"
+                                        : (linkChanged ? "v2-link-changed" : "v2-network-available")));
+                            }
                             return;
                         }
                         if (firstStartup) {
@@ -1449,6 +1535,12 @@ public class ColgramProxyManager {
                                 if (crossTransport) {
                                     org.colgram.core.net.MasqueH2Engine.onNetworkChanged(
                                             !defaultNetworkLost, ColgramDpiBypass.isCellularNetwork(), true);
+                                    triggerV2HandoverRecovery("v2-vpn-transport-changed");
+                                } else if (validatedRecovered) {
+                                    defaultNetworkLost = false;
+                                    org.colgram.core.net.MasqueH2Engine.onNetworkChanged(
+                                            true, ColgramDpiBypass.isCellularNetwork(), false);
+                                    triggerV2HandoverRecovery("v2-vpn-validated");
                                 }
                                 return;
                             }
@@ -1476,14 +1568,13 @@ public class ColgramProxyManager {
                         long handle = networkHandleOf(network);
 
                         // Ignore LTE RSSI / link-bandwidth ticks when handle, (wifi,cell,hotspot), and validation didn't change.
-                        if (handle == lastCapNetworkHandle
+                        if (!defaultNetworkLost
+                                && lastActiveNetworkHandle != -1L
+                                && handle == lastCapNetworkHandle
                                 && transportMask == lastCapTransportMask
                                 && validated == lastCapValidated) {
                             return;
                         }
-                        lastCapNetworkHandle = handle;
-                        lastCapTransportMask = transportMask;
-                        lastCapValidated = validated;
 
                         int newTransport = classifyTransport(caps);
                         int prevTransport = lastConfirmedTransport;
@@ -1497,18 +1588,30 @@ public class ColgramProxyManager {
                                 && prevTransport != newTransport);
                         boolean validatedRecovered = (!lastNetworkValidated && validated);
                         lastNetworkValidated = validated;
-                        boolean handleChanged = initialNetworkSeen
-                                && lastActiveNetworkHandle != -1L
-                                && handle != lastActiveNetworkHandle;
+                        boolean wasLost = defaultNetworkLost;
+                        boolean handleChanged = isNetPulseV2()
+                                ? (lastActiveNetworkHandle == -1L || handle != lastActiveNetworkHandle)
+                                : (initialNetworkSeen && lastActiveNetworkHandle != -1L && handle != lastActiveNetworkHandle);
                         if (handleChanged) {
                             lastActiveNetworkHandle = handle;
                         }
+                        lastCapNetworkHandle = handle;
+                        lastCapTransportMask = transportMask;
+                        lastCapValidated = validated;
                         if (isNetPulseV2()) {
+                            initialNetworkSeen = true;
+                            defaultNetworkLost = false;
+                            lastActiveNetworkHandle = handle;
                             clearOwnWarpVpnStoppingIfNoVpnActive(manager);
-                            if (crossTransport || handleChanged) {
+                            org.colgram.core.net.MasqueTlsDialer.setActivePhysicalNetwork(network, handle);
+                            if (crossTransport || handleChanged || wasLost) {
                                 ColgramDpiBypass.setCellularNetwork(cellular);
-                                org.colgram.core.net.MasqueH2Engine.onNetworkChanged(
-                                        true, cellular, handleChanged || crossTransport);
+                                org.colgram.core.net.MasqueH2Engine.onNetworkChanged(true, cellular, true);
+                                triggerV2HandoverRecovery(crossTransport ? "v2-caps-transport" : "v2-caps-handover");
+                            } else if (validatedRecovered) {
+                                ColgramDpiBypass.setCellularNetwork(cellular);
+                                org.colgram.core.net.MasqueH2Engine.onNetworkChanged(true, cellular, false);
+                                triggerV2HandoverRecovery("v2-caps-validated");
                             }
                             reconcileLocalBaseRouteAfterOverlayChange(appContext);
                             return;
@@ -1551,7 +1654,35 @@ public class ColgramProxyManager {
                             return;
                         }
                         long handle = networkHandleOf(network);
-                        if (lastActiveNetworkHandle != -1L && handle != 0L && handle != lastActiveNetworkHandle) {
+                        boolean handleDiffers = (lastActiveNetworkHandle == -1L)
+                                || (handle != 0L && handle != lastActiveNetworkHandle);
+                        boolean linkUp = caps != null
+                                && caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET);
+                        boolean linkCellular = ColgramDpiBypass.isCellularNetwork();
+                        if (isNetPulseV2()) {
+                            if (linkUp) {
+                                boolean hasWifi = caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI);
+                                boolean hasCell = caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR);
+                                linkCellular = (hasCell && !hasWifi) || isMeteredWifiHotspot(caps);
+                            }
+                            if (handle != 0L && handle != lastActiveNetworkHandle) {
+                                if (!linkUp) {
+                                    return;
+                                }
+                                defaultNetworkLost = false;
+                                lastActiveNetworkHandle = handle;
+                                lastCapNetworkHandle = -1L;
+                                lastCapTransportMask = -1;
+                                int newLinkTransport = classifyTransport(caps);
+                                if (newLinkTransport != TRANSPORT_NONE) {
+                                    lastConfirmedTransport = newLinkTransport;
+                                }
+                                ColgramDpiBypass.setCellularNetwork(linkCellular);
+                            }
+                            if (handle != 0L && linkUp) {
+                                org.colgram.core.net.MasqueTlsDialer.setActivePhysicalNetwork(network, handle);
+                            }
+                        } else if (lastActiveNetworkHandle != -1L && handle != 0L && handle != lastActiveNetworkHandle) {
                             return;
                         }
                         String newSig = linkSignatureOf(lp);
@@ -1559,32 +1690,52 @@ public class ColgramProxyManager {
                         String iface = interfaceNameOf(newSig);
                         if (!iface.isEmpty()) lastConfirmedIface = iface;
                         publishNetworkWinnerFingerprint(
-                                ColgramDpiBypass.isCellularNetwork(),
+                                isNetPulseV2() ? linkCellular : ColgramDpiBypass.isCellularNetwork(),
                                 lastConfirmedIface,
                                 lastThirdPartyVpnActive);
                         String prevSig = lastLinkSignature;
                         lastLinkSignature = newSig;
                         if (initialNetworkSeen && !prevSig.isEmpty() && !prevSig.equals(newSig)) {
-                            // Ignore pure DNS/RA wobbles on the same interface; debounce genuine iface swaps.
+                            // Ignore pure DNS/RA wobbles on the same interface in V1; in V2 allow IP/DNS link changes.
                             int sepOld = prevSig.indexOf('|');
                             int sepNew = newSig.indexOf('|');
                             String prevIface = sepOld >= 0 ? prevSig.substring(0, sepOld) : prevSig;
                             String newIface = sepNew >= 0 ? newSig.substring(0, sepNew) : newSig;
                             long nowMs = SystemClock.elapsedRealtime();
+                            if (isNetPulseV2()) {
+                                if (!linkUp) {
+                                    return;
+                                }
+                                boolean ifaceChanged = !prevIface.equals(newIface);
+                                long cooldownMs = (ifaceChanged || handleDiffers) ? 1_000L : 1_500L;
+                                if (!handleDiffers && lastLinkInvalidateAtMs > 0L && nowMs - lastLinkInvalidateAtMs < cooldownMs) {
+                                    return;
+                                }
+                                lastLinkInvalidateAtMs = nowMs;
+                                defaultNetworkLost = false;
+                                if (handleDiffers) {
+                                    ColgramDpiBypass.setCellularNetwork(linkCellular);
+                                }
+                                clearOwnWarpVpnStoppingIfNoVpnActive(manager);
+                                reconcileLocalBaseRouteAfterOverlayChange(appContext);
+                                org.colgram.core.net.MasqueH2Engine.onNetworkChanged(true, linkCellular, true);
+                                triggerV2HandoverRecovery(ifaceChanged || handleDiffers ? "v2-link-handover" : "v2-link-props");
+                                return;
+                            }
                             if (prevIface.equals(newIface)
                                     || (lastLinkInvalidateAtMs > 0L && nowMs - lastLinkInvalidateAtMs < 2_000L)) {
                                 return;
                             }
                             lastLinkInvalidateAtMs = nowMs;
-                            if (isNetPulseV2()) {
-                                clearOwnWarpVpnStoppingIfNoVpnActive(manager);
-                                reconcileLocalBaseRouteAfterOverlayChange(appContext);
-                                org.colgram.core.net.MasqueH2Engine.onNetworkChanged(
-                                        !defaultNetworkLost, ColgramDpiBypass.isCellularNetwork(), true);
-                                return;
-                            }
                             Log.i(TAG, "network link properties changed: " + prevSig + " -> " + newSig);
                             executor.execute(() -> invalidateNetworkProbeState("link properties changed"));
+                        } else if (isNetPulseV2() && handleDiffers && linkUp && initialNetworkSeen) {
+                            defaultNetworkLost = false;
+                            ColgramDpiBypass.setCellularNetwork(linkCellular);
+                            clearOwnWarpVpnStoppingIfNoVpnActive(manager);
+                            reconcileLocalBaseRouteAfterOverlayChange(appContext);
+                            org.colgram.core.net.MasqueH2Engine.onNetworkChanged(true, linkCellular, true);
+                            triggerV2HandoverRecovery("v2-link-handle");
                         }
                     } catch (Throwable t) {
                         Log.w(TAG, "NetworkCallback.onLinkPropertiesChanged failed", t);
@@ -1641,26 +1792,37 @@ public class ColgramProxyManager {
                         }
                         boolean wasCellular = (lastConfirmedTransport == TRANSPORT_CELLULAR)
                                 || (lastConfirmedTransport == TRANSPORT_NONE && ColgramDpiBypass.isCellularNetwork());
-                        defaultNetworkLost = true;
-                        lastLostAtMs = SystemClock.elapsedRealtime();
-                        lastNetworkValidated = false;
-                        lastActiveNetworkHandle = -1L;
                         if (isNetPulseV2()) {
+                            Network activeNowV2 = null;
+                            android.net.NetworkCapabilities acV2 = null;
                             boolean alternateUpV2 = false;
                             try {
-                                Network activeNowV2 = manager.getActiveNetwork();
+                                activeNowV2 = manager.getActiveNetwork();
                                 if (activeNowV2 != null && networkHandleOf(activeNowV2) != handle) {
-                                    android.net.NetworkCapabilities acV2 = manager.getNetworkCapabilities(activeNowV2);
+                                    acV2 = manager.getNetworkCapabilities(activeNowV2);
                                     alternateUpV2 = acV2 != null
                                             && acV2.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET);
                                 }
                             } catch (Throwable ignored) {}
-                            if (!alternateUpV2) {
-                                org.colgram.core.net.MasqueH2Engine.onNetworkChanged(
-                                        false, ColgramDpiBypass.isCellularNetwork(), false);
+                            if (alternateUpV2) {
+                                applyV2AlternateNetworkOnLost(manager, handle, activeNowV2, acV2);
+                                return;
                             }
+                            defaultNetworkLost = true;
+                            lastLostAtMs = SystemClock.elapsedRealtime();
+                            lastNetworkValidated = false;
+                            lastActiveNetworkHandle = -1L;
+                            lastCapNetworkHandle = -1L;
+                            lastCapTransportMask = -1;
+                            org.colgram.core.net.MasqueTlsDialer.clearActivePhysicalNetworkIfHandle(handle);
+                            org.colgram.core.net.MasqueH2Engine.onNetworkChanged(
+                                    false, ColgramDpiBypass.isCellularNetwork(), true);
                             return;
                         }
+                        defaultNetworkLost = true;
+                        lastLostAtMs = SystemClock.elapsedRealtime();
+                        lastNetworkValidated = false;
+                        lastActiveNetworkHandle = -1L;
                         // Never wipe lastConfirmedTransport/lastConfirmedIface or flip cellularNetwork here:
                         // Android brings up LTE before onLost(wifi) fires, so flipping early causes onAvailable(cell)
                         // to hit sameCellular and skip handoff cleanup.
@@ -1694,6 +1856,42 @@ public class ColgramProxyManager {
             manager.registerDefaultNetworkCallback(callback);
             return callback;
         }
+    }
+
+    private static void applyV2AlternateNetworkOnLost(ConnectivityManager manager, long lostHandle,
+                                                      Network activeNowV2, android.net.NetworkCapabilities acV2) {
+        defaultNetworkLost = false;
+        lastCapNetworkHandle = -1L;
+        lastCapTransportMask = -1;
+        if (!acV2.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) {
+            long altHandle = networkHandleOf(activeNowV2);
+            boolean altCellular = (acV2.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR)
+                    && !acV2.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI))
+                    || isMeteredWifiHotspot(acV2);
+            int altTransport = classifyTransport(acV2);
+            if (altTransport == TRANSPORT_NONE) {
+                altTransport = altCellular ? TRANSPORT_CELLULAR : TRANSPORT_WIFI;
+            }
+            boolean altValidated = acV2.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+            String altLinkSig = linkSignatureOf(manager, activeNowV2);
+            String altIface = interfaceNameOf(altLinkSig);
+            lastActiveNetworkHandle = altHandle;
+            lastConfirmedTransport = altTransport;
+            lastNetworkValidated = altValidated;
+            if (!altIface.isEmpty()) lastConfirmedIface = altIface;
+            if (!altLinkSig.isEmpty()) lastLinkSignature = altLinkSig;
+            ColgramDpiBypass.setCellularNetwork(altCellular);
+            publishNetworkWinnerFingerprint(altCellular, lastConfirmedIface, NetworkCallbackBridge.lastThirdPartyVpnActive);
+            org.colgram.core.net.MasqueTlsDialer.setActivePhysicalNetwork(activeNowV2, altHandle);
+            org.colgram.core.net.MasqueH2Engine.onNetworkChanged(true, altCellular, true);
+        } else {
+            lastActiveNetworkHandle = -1L;
+            org.colgram.core.net.MasqueTlsDialer.clearActivePhysicalNetworkIfHandle(lostHandle);
+            updateTransportCapabilities(manager, null);
+            org.colgram.core.net.MasqueH2Engine.onNetworkChanged(
+                    true, ColgramDpiBypass.isCellularNetwork(), true);
+        }
+        triggerV2HandoverRecovery("v2-handover-onlost");
     }
 
     private static void updateTransportCapabilities(ConnectivityManager manager, Network network) {
@@ -2140,14 +2338,60 @@ public class ColgramProxyManager {
      * Propagates physical interface changes observed inside ColgramVpnService (System-Wide DPI VPN)
      * into bypass session teardown, DNS/UDP flushing, and tgnet reconnection.
      */
+    @SuppressWarnings("deprecation")
+    private static Network findPhysicalNetwork(ConnectivityManager cm) {
+        if (cm == null || android.os.Build.VERSION.SDK_INT < 23) return null;
+        try {
+            Network active = cm.getActiveNetwork();
+            if (active != null) {
+                android.net.NetworkCapabilities ac = cm.getNetworkCapabilities(active);
+                if (ac != null && !ac.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)
+                        && ac.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                    return active;
+                }
+            }
+            Network[] all = cm.getAllNetworks();
+            if (all == null) return null;
+            Network bestValidated = null;
+            Network fallback = null;
+            for (Network n : all) {
+                if (n == null) continue;
+                android.net.NetworkCapabilities c = cm.getNetworkCapabilities(n);
+                if (c == null || c.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)
+                        || !c.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                    continue;
+                }
+                if (c.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                    if (c.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)) return n;
+                    if (bestValidated == null) bestValidated = n;
+                } else if (fallback == null) {
+                    fallback = n;
+                }
+            }
+            return bestValidated != null ? bestValidated : fallback;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
     public static void onVpnPhysicalNetworkChanged(boolean cellular, boolean hasNetwork) {
         lastSystemVpnCheckedAtMs = 0L;
         if (!hasNetwork) {
+            long lostHandle = lastActiveNetworkHandle;
             defaultNetworkLost = true;
             long nowLost = safeClockMs();
             lastLostAtMs = nowLost;
             lastVpnLossWipeAtMs = nowLost;
             lastNetworkValidated = false;
+            if (isNetPulseV2()) {
+                lastActiveNetworkHandle = -1L;
+                lastCapNetworkHandle = -1L;
+                lastCapTransportMask = -1;
+                if (lostHandle != -1L) {
+                    org.colgram.core.net.MasqueTlsDialer.clearActivePhysicalNetworkIfHandle(lostHandle);
+                }
+                org.colgram.core.net.MasqueH2Engine.onNetworkChanged(false, cellular, true);
+            }
             ColgramDpiBypass.closeAllActiveSessions();
             ColgramDpiBypass.closeAllSystemWideSessions();
             ColgramDpiBypass.flushSystemDpiDnsCache();
@@ -2156,9 +2400,10 @@ public class ColgramProxyManager {
         }
         int newTransport = cellular ? TRANSPORT_CELLULAR : TRANSPORT_WIFI;
         Context ctx = appContext;
+        ConnectivityManager cm = null;
         if (ctx != null) {
             try {
-                ConnectivityManager cm = (ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+                cm = (ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
                 int classified = classifyTransport(findPhysicalNetworkCapabilities(cm));
                 if (classified != TRANSPORT_NONE) {
                     newTransport = classified;
@@ -2172,9 +2417,25 @@ public class ColgramProxyManager {
         lastConfirmedTransport = newTransport;
         publishNetworkWinnerFingerprint(cellular, lastConfirmedIface, false);
         ColgramDpiBypass.setCellularNetwork(cellular);
+        if (isNetPulseV2() && cm != null) {
+            Network physNet = findPhysicalNetwork(cm);
+            if (physNet != null) {
+                long physHandle = networkHandleOf(physNet);
+                lastActiveNetworkHandle = physHandle;
+                org.colgram.core.net.MasqueTlsDialer.setActivePhysicalNetwork(physNet, physHandle);
+            }
+        }
         boolean transportChanged = (cellular != prevCellular)
                 || (prevTransport != TRANSPORT_NONE && prevTransport != newTransport);
         if (!transportChanged && !wasLost) {
+            return;
+        }
+        if (isNetPulseV2()) {
+            if (transportChanged && ColgramDpiBypass.hasActiveSystemDpiListener()) {
+                ColgramDpiBypass.onTransportSwitch(cellular);
+            }
+            org.colgram.core.net.MasqueH2Engine.onNetworkChanged(true, cellular, true);
+            triggerV2HandoverRecovery(transportChanged ? "v2-vpn-phys-transport" : "v2-vpn-phys-recovered");
             return;
         }
         long nowVpnMs = safeClockMs();
@@ -6484,6 +6745,13 @@ public static void reportProxyFailure() {
     }
 
     private static void fetchAndVerifyAllSources(boolean foreground) {
+        if (isNetPulseV2()) {
+            if (!manualCatalogScanRequested && !isProxySelectionPending()) return;
+            if (org.colgram.core.net.MasqueH2Engine.getState()
+                    != org.colgram.core.net.MasqueH2Engine.State.CONNECTED) {
+                return;
+            }
+        }
         if (!foreground && isBackgroundCellularCatalogSuppressed()) return;
         if (!foreground && !catalogDiscoveryNeeded() && !backgroundRelayOrProxyWorkNeeded(false)) return;
         if (!foreground && isPassiveCatalogWorkSuppressedWhenLocalHealthy()) return;
@@ -9220,7 +9488,9 @@ public static void reportProxyFailure() {
     }
 
     public static String getBackgroundProxyStatus() {
-        markProxyScreenActive();
+        if (!isNetPulseV2()) {
+            markProxyScreenActive();
+        }
         if (!ColgramConfig.isBuiltinProxyEnabled()) return "Фоновая проверка отключена";
         SourceBatch batch = lastSourceBatch;
         return backgroundProxyStatus + " · Доступно: " + getSelectableProxies().size()
@@ -10855,7 +11125,9 @@ public static void reportProxyFailure() {
      * a zeroed or stale-red proxy list.
      */
     public static void hydrateStockProxyListNow() {
-        markProxyScreenActive();
+        if (!isNetPulseV2()) {
+            markProxyScreenActive();
+        }
         if (getSelectableProxies().isEmpty()) {
             lastCatalogCycleFinishedAtMs = 0L;
             lastCatalogCycleCooldownMs = 0L;

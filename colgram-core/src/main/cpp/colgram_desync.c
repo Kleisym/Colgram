@@ -3,6 +3,7 @@
 #include <jni.h>
 #include <android/log.h>
 #include <arpa/inet.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -802,12 +803,38 @@ Java_org_colgram_core_ColgramNativeDesync_nativeSelfTest(JNIEnv *env, jclass cla
     return flags;
 }
 
-JNIEXPORT jlong JNICALL
-Java_org_colgram_core_ColgramNativeDesync_nativeConnect(JNIEnv *env, jclass clazz,
-                                                        jstring jIp, jint port,
-                                                        jint timeoutMs, jint mssClamp,
-                                                        jint windowClamp, jobject protector) {
-    (void)clazz;
+typedef int (*android_setsocknetwork_fn)(uint64_t network, int fd);
+static pthread_once_t g_setsocknet_once = PTHREAD_ONCE_INIT;
+static android_setsocknetwork_fn g_setsocknet_fn = NULL;
+
+static void init_setsocknetwork_fn(void) {
+    void *h = dlopen("libandroid.so", RTLD_LAZY);
+    if (h != NULL) {
+        void *sym = dlsym(h, "android_setsocknetwork");
+        if (sym != NULL) {
+            android_setsocknetwork_fn fn = NULL;
+            memcpy(&fn, &sym, sizeof(fn));
+            g_setsocknet_fn = fn;
+        }
+    }
+}
+
+static int try_bind_sock_network(int fd, int64_t network_handle) {
+    if (fd < 0 || network_handle <= 0) return 0;
+    pthread_once(&g_setsocknet_once, init_setsocknetwork_fn);
+    if (g_setsocknet_fn == NULL) return 0;
+    int rc = g_setsocknet_fn((uint64_t)network_handle, fd);
+    if (rc != 0) {
+        LOGW("android_setsocknetwork(handle=%lld, fd=%d) failed rc=%d errno=%d (%s)",
+             (long long)network_handle, fd, rc, errno, strerror(errno));
+    }
+    return 0;
+}
+
+static jlong native_connect_impl(JNIEnv *env, jstring jIp, jint port,
+                                 jint timeoutMs, jint mssClamp,
+                                 jint windowClamp, jobject protector,
+                                 jlong networkHandle) {
     if (jIp == NULL || port <= 0 || port > 65535) return 0;
 
     const char *ip_str = (*env)->GetStringUTFChars(env, jIp, NULL);
@@ -892,6 +919,10 @@ Java_org_colgram_core_ColgramNativeDesync_nativeConnect(JNIEnv *env, jclass claz
         return 0;
     }
 
+    if (networkHandle != 0) {
+        (void)try_bind_sock_network(fd, (int64_t)networkHandle);
+    }
+
     int rc = connect(fd, (const struct sockaddr *)&sa, sa_len);
     if (rc != 0) {
         int conn_err = errno;
@@ -967,6 +998,25 @@ Java_org_colgram_core_ColgramNativeDesync_nativeConnect(JNIEnv *env, jclass claz
         return 0;
     }
     return handle;
+}
+
+JNIEXPORT jlong JNICALL
+Java_org_colgram_core_ColgramNativeDesync_nativeConnect(JNIEnv *env, jclass clazz,
+                                                        jstring jIp, jint port,
+                                                        jint timeoutMs, jint mssClamp,
+                                                        jint windowClamp, jobject protector) {
+    (void)clazz;
+    return native_connect_impl(env, jIp, port, timeoutMs, mssClamp, windowClamp, protector, 0);
+}
+
+JNIEXPORT jlong JNICALL
+Java_org_colgram_core_ColgramNativeDesync_nativeConnectBound(JNIEnv *env, jclass clazz,
+                                                             jstring jIp, jint port,
+                                                             jint timeoutMs, jint mssClamp,
+                                                             jint windowClamp, jobject protector,
+                                                             jlong networkHandle) {
+    (void)clazz;
+    return native_connect_impl(env, jIp, port, timeoutMs, mssClamp, windowClamp, protector, networkHandle);
 }
 
 JNIEXPORT void JNICALL

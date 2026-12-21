@@ -95,6 +95,30 @@ public final class MasqueTlsDialer {
     private static final Method SET_APPLICATION_PROTOCOLS_METHOD = resolveSetApplicationProtocolsMethod();
     private static final char[] HEX_LOWER = "0123456789abcdef".toCharArray();
     private static volatile boolean cellularHint;
+    private static final Object ACTIVE_NETWORK_LOCK = new Object();
+    private static volatile android.net.Network activePhysicalNetwork;
+    private static volatile long activePhysicalNetworkHandle;
+
+    public static void setActivePhysicalNetwork(android.net.Network network, long networkHandle) {
+        synchronized (ACTIVE_NETWORK_LOCK) {
+            if (network == null) {
+                activePhysicalNetwork = null;
+                activePhysicalNetworkHandle = 0L;
+            } else {
+                activePhysicalNetwork = network;
+                activePhysicalNetworkHandle = networkHandle;
+            }
+        }
+    }
+
+    public static void clearActivePhysicalNetworkIfHandle(long lostHandle) {
+        synchronized (ACTIVE_NETWORK_LOCK) {
+            if (lostHandle != 0L && activePhysicalNetworkHandle == lostHandle) {
+                activePhysicalNetwork = null;
+                activePhysicalNetworkHandle = 0L;
+            }
+        }
+    }
 
     private static Method resolveSetApplicationProtocolsMethod() {
         try {
@@ -293,6 +317,13 @@ public final class MasqueTlsDialer {
         TlsMode requestedMode = (mode != null) ? mode : TlsMode.NO_SNI;
         long deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(effectiveTimeoutMs);
 
+        final android.net.Network net;
+        final long handle;
+        synchronized (ACTIVE_NETWORK_LOCK) {
+            net = activePhysicalNetwork;
+            handle = activePhysicalNetworkHandle;
+        }
+
         final X509Certificate clientCert = identity.activeClientCert();
         final PrivateKey privKey = identity.privateKey;
         final SSLSocketFactory sf = getOrCreateMtlsSocketFactory(clientCert, privKey, identity.peerSpkiPin);
@@ -311,7 +342,7 @@ public final class MasqueTlsDialer {
         boolean ok = false;
         try {
             if (useNativeOob) {
-                String ipLiteral = resolveIpLiteralOrNull(cleanEdge);
+                String ipLiteral = resolveIpLiteralOrNull(cleanEdge, net);
                 if (ipLiteral != null) {
                     try {
                         if (cancelled != null && cancelled.get()) {
@@ -321,7 +352,7 @@ public final class MasqueTlsDialer {
                         ColgramNativeDesync.FdProtector fdProtector =
                                 (protect == null) ? null : protect::protectFd;
                         ColgramNativeDesync.NativeSocket ns = ColgramNativeDesync.connect(
-                                ipLiteral, effectivePort, effectiveTimeoutMs, 0, fdProtector);
+                                ipLiteral, effectivePort, effectiveTimeoutMs, 0, 0, fdProtector, handle);
                         raw = ns;
                         if (activeJavaSockets != null) {
                             registeredRaw = ns;
@@ -392,6 +423,13 @@ public final class MasqueTlsDialer {
                     if (!protectedOk) {
                         throw new IOException("phase=tcp edge=" + cleanEdge + ":" + effectivePort
                                 + " mode=" + effectiveMode + " VpnService.protect(Socket) returned false");
+                    }
+                }
+                if (net != null) {
+                    try {
+                        net.bindSocket(raw);
+                    } catch (IOException | RuntimeException staleNetErr) {
+                        clearActivePhysicalNetworkIfHandle(handle);
                     }
                 }
                 int connTimeoutMs = Math.max(250, remainingMs(deadlineNs));
@@ -582,6 +620,13 @@ public final class MasqueTlsDialer {
                 }
             };
             sslCtx.init(new KeyManager[]{km}, new TrustManager[]{tm}, new SecureRandom());
+            try {
+                javax.net.ssl.SSLSessionContext sessCtx = sslCtx.getClientSessionContext();
+                if (sessCtx != null) {
+                    sessCtx.setSessionCacheSize(32);
+                    sessCtx.setSessionTimeout(3600);
+                }
+            } catch (Throwable ignored) {}
             return sslCtx;
         } catch (GeneralSecurityException ex) {
             throw new IOException("phase=tls SSLContext init failed: " + ex.getMessage(), ex);
@@ -863,9 +908,17 @@ public final class MasqueTlsDialer {
         }
     }
 
-    private static String resolveIpLiteralOrNull(String host) {
+    private static String resolveIpLiteralOrNull(String host, android.net.Network net) {
         if (isIpLiteral(host)) {
             return host;
+        }
+        if (net != null) {
+            try {
+                InetAddress addr = net.getByName(host);
+                if (addr != null) {
+                    return addr.getHostAddress();
+                }
+            } catch (Throwable ignored) {}
         }
         try {
             InetAddress addr = InetAddress.getByName(host);

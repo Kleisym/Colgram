@@ -2273,11 +2273,12 @@ class Cg27FixLocksTest(unittest.TestCase):
         for abi in ("arm64-v8a", "armeabi-v7a", "x86", "x86_64"):
             so_bytes = (ROOT / "colgram-core/src/main/jniLibs" / abi / "libcolgramdesync.so").read_bytes()
             exports = set(re.findall(rb"Java_org_colgram_core_ColgramNativeDesync_[A-Za-z0-9_]+", so_bytes))
-            self.assertEqual(len(exports), 15, f"{abi} expected 15 JNI exports, got {len(exports)}")
+            self.assertEqual(len(exports), 16, f"{abi} expected 16 JNI exports, got {len(exports)}")
             for req in (
                 b"Java_org_colgram_core_ColgramNativeDesync_nativeIsTcpStalled",
                 b"Java_org_colgram_core_ColgramNativeDesync_nativeIsFdTcpStalled",
                 b"Java_org_colgram_core_ColgramNativeDesync_nativeApplyFdKeepalive",
+                b"Java_org_colgram_core_ColgramNativeDesync_nativeConnectBound",
             ):
                 self.assertIn(req, exports, f"{abi} missing {req.decode()}")
 

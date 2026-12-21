@@ -2641,7 +2641,8 @@ public final class ColgramDohResolver {
                     nativeSock = ColgramNativeDesync.connect(
                             endpoint.ip, endpoint.port, connectTimeout, 0, 0, fdProtector);
                 } catch (Throwable connectErr) {
-                    if (softProtectFallback && fdProtector != null) {
+                    if (softProtectFallback && fdProtector != null
+                            && connectErr instanceof ColgramNativeDesync.ProtectRejectedException) {
                         safeLogW("DoH protected native connect failed on self-excluded app for "
                                 + endpoint.key() + "; retrying unprotected native");
                         try {

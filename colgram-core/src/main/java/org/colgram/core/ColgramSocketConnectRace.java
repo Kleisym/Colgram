@@ -159,7 +159,8 @@ public final class ColgramSocketConnectRace {
             return ColgramNativeDesync.connect(
                     ip, endpoint.getPort(), timeoutMs, mssClamp, windowClamp, fdProtector);
         } catch (IOException | RuntimeException primaryErr) {
-            if (!softProtectFallback || fdProtector == null) {
+            if (!softProtectFallback || fdProtector == null
+                    || !(primaryErr instanceof ColgramNativeDesync.ProtectRejectedException)) {
                 return null;
             }
             long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNs);

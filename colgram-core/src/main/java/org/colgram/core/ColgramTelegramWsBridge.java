@@ -5529,7 +5529,8 @@ public final class ColgramTelegramWsBridge {
                                 sock = ColgramNativeDesync.connect(
                                         ep.ip, 443, attemptTimeoutMs, mssClamp, windowClamp, fdProtector);
                             } catch (Throwable nativeErr) {
-                                if (softProtectFallback && fdProtector != null && !done.get()) {
+                                if (softProtectFallback && fdProtector != null && !done.get()
+                                        && nativeErr instanceof ColgramNativeDesync.ProtectRejectedException) {
                                     Log.w(TAG, "WS protected native connect failed on self-excluded app for "
                                             + ep.ip + " (" + nativeErr.getClass().getSimpleName()
                                             + "); retrying unprotected native/Java socket");
