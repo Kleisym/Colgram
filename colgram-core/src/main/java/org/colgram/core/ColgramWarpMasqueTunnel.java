@@ -242,11 +242,17 @@ private static volatile String udpRelay;
             }
             java.io.File cmdlineFile = new java.io.File(procDir, "cmdline");
             try (java.io.FileInputStream fis = new java.io.FileInputStream(cmdlineFile)) {
-                byte[] buf = new byte[128];
+                byte[] buf = new byte[256];
                 int n = fis.read(buf);
                 if (n > 0) {
                     String cmd = new String(buf, 0, n, StandardCharsets.US_ASCII);
-                    return cmd.contains(":colgram_masque");
+                    int nul = cmd.indexOf('\0');
+                    String procName = (nul >= 0 ? cmd.substring(0, nul) : cmd).trim();
+                    if (!procName.isEmpty() && !procName.contains("<pre-initialized>")) {
+                        return procName.contains(":colgram_masque");
+                    }
+                    // Empty / pre-initialized cmdline under hidepid or zygote rename window: accept dir.
+                    return true;
                 }
             } catch (Throwable ignored) {
                 // If /proc/<pid> exists for same-UID process but cmdline isn't readable, accept dir presence.
@@ -262,11 +268,12 @@ private static volatile String udpRelay;
         if (probeTestOverrideActive) return probeTestProcessAlive;
         if (ctx == null) return true;
         // CG64 [TOP-3]: Fast /proc/<pid> check avoids ActivityManager.getRunningAppProcesses() Binder IPC
-        // on steady-state live-health probes when expectedPid is known.
+        // on steady-state live-health probes, falling back to ActivityManager before declaring death
+        // (avoids false "Сервис WARP остановлен системой" on Android hidepid/SELinux/short cmdline).
         if (expectedPid > 0) {
             try {
-                if (new java.io.File("/proc/self").exists()) {
-                    return checkProcPidAlive(expectedPid);
+                if (new java.io.File("/proc/self").exists() && checkProcPidAlive(expectedPid)) {
+                    return true;
                 }
             } catch (Throwable ignored) {}
         }
@@ -301,6 +308,20 @@ private static volatile String udpRelay;
             return android.net.VpnService.prepare(ctx) != null;
         } catch (Throwable ignored) {
             return false;
+        }
+    }
+
+    private static void unregisterVpnCallbackLocked(Context ctx) {
+        android.net.ConnectivityManager.NetworkCallback prev = vpnNetCallback;
+        vpnNetCallback = null;
+        vpnCallbackRegistered = false;
+        CACHED_VPN_NETWORKS.clear();
+        if (prev != null && ctx != null && android.os.Build.VERSION.SDK_INT >= 21) {
+            try {
+                android.net.ConnectivityManager cm =
+                        (android.net.ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+                if (cm != null) cm.unregisterNetworkCallback(prev);
+            } catch (Throwable ignored) {}
         }
     }
 
@@ -551,9 +572,7 @@ private static volatile String udpRelay;
         lastFailure = reason;
         lastHealthProbeAtMs = 0L;
         staleHeartbeatPingSentAtMs = 0L;
-        vpnCallbackRegistered = false;
-        vpnNetCallback = null;
-        CACHED_VPN_NETWORKS.clear();
+        unregisterVpnCallbackLocked(target);
         if (!zombieCleanupInFlight.compareAndSet(false, true)) return;
         try {
             if (target != null) {
@@ -759,9 +778,7 @@ private static volatile String udpRelay;
         lastFailure = null;
         lastHealthProbeAtMs = 0L;
         staleHeartbeatPingSentAtMs = 0L;
-        vpnCallbackRegistered = false;
-        vpnNetCallback = null;
-        CACHED_VPN_NETWORKS.clear();
+        unregisterVpnCallbackLocked(serviceContext);
         startupStage = "Запуск сервиса";
         final CountDownLatch done = new CountDownLatch(1);
         android.os.ResultReceiver callback = new android.os.ResultReceiver(null) {
@@ -941,9 +958,7 @@ private static volatile String udpRelay;
         up = false;
         lastHealthProbeAtMs = 0L;
         staleHeartbeatPingSentAtMs = 0L;
-        vpnCallbackRegistered = false;
-        vpnNetCallback = null;
-        CACHED_VPN_NETWORKS.clear();
+        unregisterVpnCallbackLocked(serviceContext);
         Context ctx = serviceContext;
         if (ctx != null) {
             dispatchVpnServiceStopOnce(ctx, true);
