@@ -7054,46 +7054,55 @@ def _patch_cg46_connections_manager(repo_path: str, eol_patch_fn=None) -> bool:
         eol_patch_fn=eol_patch_fn,
         marker="// colgram-cg47-push-wake-1s",
     )
-    changed |= _patch_eol_variants(
-        path,
-        [
-            (
-                "                        if (!ApplicationLoader.mainInterfacePaused) {\n"
-                "                            mc.colgramKickActiveShortPollChannels();\n"
-                "                        } else if (org.colgram.core.ColgramConfig.isAntiDeleteEnabled()\n"
-                "                                && org.colgram.core.ColgramTrafficSaver.isPreserveAntiDeleteMedia(ApplicationLoader.applicationContext)) {\n"
-                "                            org.telegram.messenger.AndroidUtilities.runOnUIThread(() -> {\n"
-                "                                org.telegram.messenger.DownloadController.getInstance(currentAccount).colgramTriggerAntiDeleteDownloads(\n"
-                "                                        org.telegram.messenger.DownloadController.AUTODOWNLOAD_TYPE_PHOTO\n"
-                "                                                | org.telegram.messenger.DownloadController.AUTODOWNLOAD_TYPE_AUDIO\n"
-                "                                                | org.telegram.messenger.DownloadController.AUTODOWNLOAD_TYPE_VIDEO);\n"
-                "                            });\n"
-                "                        }"
-            ),
-            (
-                "                        if (!ApplicationLoader.mainInterfacePaused) {\n"
-                "                            mc.colgramKickActiveShortPollChannels();\n"
-                "                        } else if (org.colgram.core.ColgramConfig.isAntiDeleteEnabled()\n"
-                "                                && org.colgram.core.ColgramTrafficSaver.isPreserveAntiDeleteMedia(ApplicationLoader.applicationContext)) {\n"
-                "                            org.telegram.messenger.AndroidUtilities.runOnUIThread(() -> {\n"
-                "                                org.telegram.messenger.DownloadController.getInstance(currentAccount).newDownloadObjectsAvailable(\n"
-                "                                        org.telegram.messenger.DownloadController.AUTODOWNLOAD_TYPE_PHOTO\n"
-                "                                                | org.telegram.messenger.DownloadController.AUTODOWNLOAD_TYPE_AUDIO\n"
-                "                                                | org.telegram.messenger.DownloadController.AUTODOWNLOAD_TYPE_VIDEO);\n"
-                "                            });\n"
-                "                        }"
-            ),
-        ],
-        (
-            "                        // colgram-cg64-no-speculative-push-antidelete-scan\n"
-            "                        if (!ApplicationLoader.mainInterfacePaused) {\n"
-            "                            mc.colgramKickActiveShortPollChannels();\n"
-            "                        }"
-        ),
-        "ConnectionsManager.onInternalPushReceived remove speculative 3x SQLite anti-delete download scan (moved to MessagesStorage.putMessagesInternal) (CG64)",
-        eol_patch_fn=eol_patch_fn,
-        marker="// colgram-cg64-no-speculative-push-antidelete-scan",
-    )
+    # NOTE: On a fresh CI checkout, colgram-cg47-push-wake-1s emits the clean
+    # onInternalPushReceived block without the old speculative 3x SQLite scan.
+    # Only strip that scan when upgrading an already-patched tree that contains it.
+    if os.path.isfile(path):
+        with open(path, "r", encoding="utf-8", errors="replace") as _fh:
+            _cm_txt = _fh.read()
+        if "colgram-cg64-no-speculative-push-antidelete-scan" not in _cm_txt and (
+            "isPreserveAntiDeleteMedia(ApplicationLoader.applicationContext)" in _cm_txt
+        ):
+            changed |= _patch_eol_variants(
+                path,
+                [
+                    (
+                        "                        if (!ApplicationLoader.mainInterfacePaused) {\n"
+                        "                            mc.colgramKickActiveShortPollChannels();\n"
+                        "                        } else if (org.colgram.core.ColgramConfig.isAntiDeleteEnabled()\n"
+                        "                                && org.colgram.core.ColgramTrafficSaver.isPreserveAntiDeleteMedia(ApplicationLoader.applicationContext)) {\n"
+                        "                            org.telegram.messenger.AndroidUtilities.runOnUIThread(() -> {\n"
+                        "                                org.telegram.messenger.DownloadController.getInstance(currentAccount).colgramTriggerAntiDeleteDownloads(\n"
+                        "                                        org.telegram.messenger.DownloadController.AUTODOWNLOAD_TYPE_PHOTO\n"
+                        "                                                | org.telegram.messenger.DownloadController.AUTODOWNLOAD_TYPE_AUDIO\n"
+                        "                                                | org.telegram.messenger.DownloadController.AUTODOWNLOAD_TYPE_VIDEO);\n"
+                        "                            });\n"
+                        "                        }"
+                    ),
+                    (
+                        "                        if (!ApplicationLoader.mainInterfacePaused) {\n"
+                        "                            mc.colgramKickActiveShortPollChannels();\n"
+                        "                        } else if (org.colgram.core.ColgramConfig.isAntiDeleteEnabled()\n"
+                        "                                && org.colgram.core.ColgramTrafficSaver.isPreserveAntiDeleteMedia(ApplicationLoader.applicationContext)) {\n"
+                        "                            org.telegram.messenger.AndroidUtilities.runOnUIThread(() -> {\n"
+                        "                                org.telegram.messenger.DownloadController.getInstance(currentAccount).newDownloadObjectsAvailable(\n"
+                        "                                        org.telegram.messenger.DownloadController.AUTODOWNLOAD_TYPE_PHOTO\n"
+                        "                                                | org.telegram.messenger.DownloadController.AUTODOWNLOAD_TYPE_AUDIO\n"
+                        "                                                | org.telegram.messenger.DownloadController.AUTODOWNLOAD_TYPE_VIDEO);\n"
+                        "                            });\n"
+                        "                        }"
+                    ),
+                ],
+                (
+                    "                        // colgram-cg64-no-speculative-push-antidelete-scan\n"
+                    "                        if (!ApplicationLoader.mainInterfacePaused) {\n"
+                    "                            mc.colgramKickActiveShortPollChannels();\n"
+                    "                        }"
+                ),
+                "ConnectionsManager.onInternalPushReceived remove speculative 3x SQLite anti-delete download scan (moved to MessagesStorage.putMessagesInternal) (CG64)",
+                eol_patch_fn=eol_patch_fn,
+                marker="// colgram-cg64-no-speculative-push-antidelete-scan",
+            )
     changed |= _patch_eol_variants(
         path,
         [
