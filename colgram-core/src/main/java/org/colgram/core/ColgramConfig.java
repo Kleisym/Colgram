@@ -204,6 +204,9 @@ public class ColgramConfig {
     private static volatile String keywordAlertsList = "";
     private static volatile String[] keywordAlertsTokens = new String[0];
     private static volatile boolean messageLoggerEnabled = false;
+    private static final String WARP_DESIRED_MARKER_FILE = "colgram_warp_desired";
+    private static final Object WARP_DESIRED_MARKER_LOCK = new Object();
+    private static volatile java.io.File markerDirRef;
     private static volatile boolean warpEnabled = false;
     private static volatile String botTokenPrefill = "";
     private static volatile boolean autoProxyEnabled = false;
@@ -398,6 +401,7 @@ public class ColgramConfig {
             Context probeCtx = context.getApplicationContext();
             if (probeCtx == null) probeCtx = context;
             appContextRef = probeCtx;
+            resolveMarkerDir(probeCtx);
             ColgramMasqueNative.setProbeContext(probeCtx);
             try {
                 ColgramDesignConfig.init(probeCtx);
@@ -419,6 +423,7 @@ public class ColgramConfig {
             if (appCtx == null) appCtx = context;
             synchronized (INIT_LOCK) {
                 appContextRef = appCtx;
+                resolveMarkerDir(appCtx);
                 try {
                     prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
                 } catch (Throwable t) {
@@ -453,6 +458,7 @@ public class ColgramConfig {
                 }
                 prefs = sp;
                 initialized = true;
+                syncWarpDesiredMarker(appContextRef);
             }
         }
     }
@@ -614,6 +620,9 @@ public class ColgramConfig {
                 defenderStatsDirty = false;
             }
             appContextRef = null;
+            synchronized (WARP_DESIRED_MARKER_LOCK) {
+                markerDirRef = null;
+            }
             cloakEnabled = true;
             cloakUserExplicit = false;
             spoofDeviceModel = DEFAULT_MODEL;
@@ -2044,14 +2053,95 @@ public class ColgramConfig {
     // to grey until the screen was reopened.
     private static final String KEY_WARP_ENABLED = "warp_enabled";
 
+    private static java.io.File resolveMarkerDir(Context ctx) {
+        if (ctx != null) {
+            try {
+                if (!ColgramBootJobService.isUserUnlocked(ctx)) {
+                    return null;
+                }
+            } catch (Throwable ignored) {}
+            java.io.File dir = null;
+            try {
+                if (android.os.Build.VERSION.SDK_INT >= 21) {
+                    dir = ctx.getNoBackupFilesDir();
+                }
+            } catch (Throwable ignored) {}
+            if (dir == null) {
+                try {
+                    dir = ctx.getFilesDir();
+                } catch (Throwable ignored) {}
+            }
+            if (dir != null) {
+                markerDirRef = dir;
+                return dir;
+            }
+            return null;
+        }
+        return markerDirRef;
+    }
+
+    private static void syncWarpDesiredMarker(Context ctx) {
+        synchronized (WARP_DESIRED_MARKER_LOCK) {
+            try {
+                java.io.File dir = resolveMarkerDir(ctx != null ? ctx : appContextRef);
+                if (dir == null) return;
+                boolean desired = warpEnabled;
+                java.io.File marker = new java.io.File(dir, WARP_DESIRED_MARKER_FILE);
+                if (desired) {
+                    if (!dir.exists()) {
+                        dir.mkdirs();
+                    }
+                    if (!marker.exists()) {
+                        marker.createNewFile();
+                    }
+                } else if (marker.exists()) {
+                    marker.delete();
+                }
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    /** Zero-cache cross-process read of desired WARP state (falls back to cached pref if storage unavailable). */
+    public static boolean isWarpDesiredCrossProcess(Context context) {
+        synchronized (WARP_DESIRED_MARKER_LOCK) {
+            try {
+                java.io.File dir = resolveMarkerDir(context);
+                if (dir != null) {
+                    return new java.io.File(dir, WARP_DESIRED_MARKER_FILE).exists();
+                }
+            } catch (Throwable ignored) {}
+            return isWarpEnabled();
+        }
+    }
+
     public static boolean isWarpEnabled() {
         return warpEnabled;
     }
 
     public static void setWarpEnabled(boolean enabled) {
-        warpEnabled = enabled;
-        if (prefs != null) {
-            prefs.edit().putBoolean(KEY_WARP_ENABLED, enabled).apply();
+        setWarpEnabled(appContextRef, enabled);
+    }
+
+    public static void setWarpEnabled(Context ctx, boolean enabled) {
+        Context targetCtx = ctx;
+        if (targetCtx != null) {
+            try {
+                Context app = targetCtx.getApplicationContext();
+                if (app != null) targetCtx = app;
+            } catch (Throwable ignored) {}
+        }
+        synchronized (WARP_DESIRED_MARKER_LOCK) {
+            warpEnabled = enabled;
+            SharedPreferences sp = prefs;
+            if (sp == null && targetCtx != null) {
+                try {
+                    sp = targetCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+                } catch (Throwable ignored) {}
+            }
+            if (sp != null) {
+                sp.edit().putBoolean(KEY_WARP_ENABLED, enabled).apply();
+            }
+            syncWarpDesiredMarker(targetCtx);
         }
     }
 

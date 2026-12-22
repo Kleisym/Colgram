@@ -6434,6 +6434,8 @@ def inject_hooks(repo_path):
             ' android:foregroundServiceType="specialUse">'
             '\n            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"'
             ' android:value="Colgram VPN tunnel" />'
+            '\n            <meta-data android:name="android.net.VpnService.SUPPORTS_ALWAYS_ON"'
+            ' android:value="false" />'
             '\n            <intent-filter>'
             '\n                <action android:name="android.net.VpnService" />'
             '\n            </intent-filter>'
@@ -8353,17 +8355,32 @@ def inject_bypass_boot_and_manifest_hotfixes(repo_path):
         if idx == 0 and "org.colgram.singbox.ColgramVpnService" in updated:
             def _ensure_vpn_filter(match):
                 block = match.group(0)
-                if "android.net.VpnService" in block:
+                has_filter = bool(re.search(r'android:name=["\']android\.net\.VpnService["\']', block))
+                has_always_on = "android.net.VpnService.SUPPORTS_ALWAYS_ON" in block
+                if has_filter and has_always_on:
                     return block
-                if block.endswith("/>"):
-                    return (
-                        block[:-2]
-                        + f">{eol}            <intent-filter>{eol}                <action android:name=\"android.net.VpnService\" />{eol}            </intent-filter>{eol}        </service>"
+                additions = []
+                if not has_always_on:
+                    additions.append(
+                        '            <meta-data android:name="android.net.VpnService.SUPPORTS_ALWAYS_ON" android:value="false" />'
                     )
-                return block.replace(
-                    "</service>",
-                    f"    <intent-filter>{eol}                <action android:name=\"android.net.VpnService\" />{eol}            </intent-filter>{eol}        </service>",
-                    1,
+                if not has_filter:
+                    additions.append(
+                        f'            <intent-filter>{eol}                <action android:name="android.net.VpnService" />{eol}            </intent-filter>'
+                    )
+                extra = eol.join(additions)
+                if re.search(r'/\s*>$', block):
+                    return re.sub(
+                        r'/\s*>$',
+                        f">{eol}{extra}{eol}        </service>",
+                        block,
+                        count=1,
+                    )
+                return re.sub(
+                    r'(\r?\n)?([ \t]*)</service>',
+                    lambda m: f"{eol}{extra}{eol}{m.group(2)}</service>",
+                    block,
+                    count=1,
                 )
 
             updated = re.sub(

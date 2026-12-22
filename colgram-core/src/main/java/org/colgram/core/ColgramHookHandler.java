@@ -152,37 +152,75 @@ public class ColgramHookHandler {
             android.util.Log.w("ColgramHookHandler", "Spool drain schedule failed", t);
         }
         try {
-            // WARP that was left on: re-establish it on every start (consent is already
-            // granted system-wide after the first dialog; prepare() returns null then).
+            // WARP that was left on: re-establish it on every start ONLY if consent is still
+            // prepared, no revoke marker was persisted by :colgram_masque, and no external VPN
+            // currently holds the Android VPN slot.
             if (ColgramConfig.isWarpEnabled()) {
-                final long restoreEpoch = ColgramRouteEpoch.snapshot();
-                Thread restoreThread = new Thread(() -> {
-                    try {
+                boolean revokedMarker = ColgramWarpMasqueTunnel.hasRevokedMarker(appContext);
+                boolean vpnRevoked;
+                try {
+                    vpnRevoked = android.net.VpnService.prepare(appContext) != null;
+                } catch (Throwable ignored) {
+                    vpnRevoked = true;
+                }
+                boolean externalVpn = ColgramWarpMasqueTunnel.hasAuthoritativeExternalVpn(appContext)
+                        || ColgramProxyManager.hasExternalSystemVpn(appContext);
+                if (revokedMarker || vpnRevoked || externalVpn) {
+                    ColgramWarpTunnel.yieldToExternalVpn(
+                            appContext,
+                            externalVpn ? "Активен другой Android VPN" : "Разрешение Android VPN отозвано");
+                    android.util.Log.i("ColgramHookHandler",
+                            "WARP restore skipped (revokedMarker=" + revokedMarker
+                                    + ", vpnRevoked=" + vpnRevoked
+                                    + ", externalVpn=" + externalVpn + ")");
+                } else {
+                    final long restoreEpoch = ColgramRouteEpoch.snapshot();
+                    Thread restoreThread = new Thread(() -> {
                         try {
-                            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
-                        } catch (Throwable ignored) {}
-                        if (!ColgramRouteEpoch.isCurrent(restoreEpoch) || !ColgramConfig.isWarpEnabled()) return;
-                        try {
-                            ColgramWarpTunnel.bringUp(appContext, restoreEpoch);
-                        } catch (Throwable t) {
                             try {
-                                ColgramRouteEpoch.runIfCurrent(restoreEpoch, () -> {
-                                    ColgramWarpTunnel.engageBypassFailover(appContext, t.getMessage(), true);
-                                });
-                            } catch (Throwable failoverErr) {
-                                android.util.Log.w("ColgramHookHandler", "WARP failover engagement failed", failoverErr);
+                                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+                            } catch (Throwable ignored) {}
+                            if (!ColgramRouteEpoch.isCurrent(restoreEpoch) || !ColgramConfig.isWarpEnabled()) return;
+                            boolean revokedMarkerNow = ColgramWarpMasqueTunnel.hasRevokedMarker(appContext);
+                            boolean revokeNow;
+                            try {
+                                revokeNow = android.net.VpnService.prepare(appContext) != null;
+                            } catch (Throwable ignored) {
+                                revokeNow = true;
                             }
-                            android.util.Log.w("ColgramHookHandler", "WARP restore failed (bypass failover active): " + t.getMessage());
+                            boolean externalNow = ColgramWarpMasqueTunnel.hasAuthoritativeExternalVpn(appContext)
+                                    || ColgramProxyManager.hasExternalSystemVpn(appContext);
+                            if (revokedMarkerNow || revokeNow || externalNow) {
+                                ColgramWarpTunnel.yieldToExternalVpn(
+                                        appContext,
+                                        externalNow ? "Активен другой Android VPN" : "Разрешение Android VPN отозвано");
+                                return;
+                            }
+                            try {
+                                ColgramWarpTunnel.bringUp(appContext, restoreEpoch);
+                            } catch (Throwable t) {
+                                try {
+                                    final boolean allowAutoRecover =
+                                            !ColgramWarpTunnel.isRevokeOrExternalVpnReason(t.getMessage());
+                                    ColgramRouteEpoch.runIfCurrent(restoreEpoch, () -> {
+                                        ColgramWarpTunnel.engageBypassFailover(
+                                                appContext, t.getMessage(), allowAutoRecover);
+                                    });
+                                } catch (Throwable failoverErr) {
+                                    android.util.Log.w("ColgramHookHandler", "WARP failover engagement failed", failoverErr);
+                                }
+                                android.util.Log.w("ColgramHookHandler", "WARP restore failed (bypass failover active): " + t.getMessage());
+                            }
+                        } catch (Throwable outer) {
+                            android.util.Log.w("ColgramHookHandler", "WARP restore thread error", outer);
                         }
-                    } catch (Throwable outer) {
-                        android.util.Log.w("ColgramHookHandler", "WARP restore thread error", outer);
-                    }
-                }, "colgram-warp-restore");
-                restoreThread.setDaemon(true);
-                restoreThread.setUncaughtExceptionHandler((t, e) ->
-                        android.util.Log.w("ColgramHookHandler",
-                                "uncaught in " + (t != null ? t.getName() : "colgram-warp-restore"), e));
-                restoreThread.start();
+                    }, "colgram-warp-restore");
+                    restoreThread.setDaemon(true);
+                    restoreThread.setUncaughtExceptionHandler((t, e) ->
+                            android.util.Log.w("ColgramHookHandler",
+                                    "uncaught in " + (t != null ? t.getName() : "colgram-warp-restore"), e));
+                    restoreThread.start();
+                }
             }
         } catch (Throwable t) {
             android.util.Log.w("ColgramHookHandler", "WARP restore launch failed", t);

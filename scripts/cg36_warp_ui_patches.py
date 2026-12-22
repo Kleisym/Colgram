@@ -571,7 +571,8 @@ def _patch_proxy_list_warp_ui(repo_path: str, eol_patch_fn=None) -> bool:
         "                    warpOperationsGate.finish(token);\n"
         "                    return;\n"
         "                }\n"
-        "                org.colgram.core.ColgramWarpTunnel.bringUp(context, routeEpoch);\n"
+        "                // COLGRAM_CG36_WARP_EXPLICIT_START = 1\n"
+        "                org.colgram.core.ColgramWarpTunnel.bringUp(context, routeEpoch, true);\n"
         "                if (org.colgram.core.ColgramWarpTunnel.isUp() && warpRequested(token)) {\n"
         "                    org.colgram.core.ColgramProxyManager.onOverlayTransportChanged(context, routeEpoch);\n"
         "                }\n"
@@ -602,7 +603,8 @@ def _patch_proxy_list_warp_ui(repo_path: str, eol_patch_fn=None) -> bool:
         "            }\n"
         "            warpStartPending = false;\n"
         "            if (error != null || !org.colgram.core.ColgramWarpTunnel.isUp()) {\n"
-        "                org.colgram.core.ColgramWarpTunnel.engageBypassFailover(context, error, true);\n"
+        "                // COLGRAM_CG36_WARP_NO_AUTO_RECOVER = 1\n"
+        "                org.colgram.core.ColgramWarpTunnel.engageBypassFailover(context, error, false);\n"
         "                warpUiFailure = org.colgram.core.ColgramWarpTunnel.failoverStatus();\n"
         "                if (warpUiFailure == null || warpUiFailure.isEmpty()) {\n"
         "                    warpUiFailure = error == null ? \"туннель не запущен · работает авто-обход\" : error;\n"
@@ -649,6 +651,26 @@ def _patch_proxy_list_warp_ui(repo_path: str, eol_patch_fn=None) -> bool:
             new_methods,
             "ProxyListActivity upgrade WARP start/cancel/complete/status controls (CG36)",
             marker="// COLGRAM_CG36_WARP_CONTROLS = 1",
+            eol_patch_fn=eol_patch_fn,
+        )
+
+    norm_now, _ = _read_norm(path)
+    if "org.colgram.core.ColgramWarpTunnel.engageBypassFailover(context, error, true);" in norm_now:
+        changed |= _patch_variants(
+            path,
+            [
+                (
+                    "            if (error != null || !org.colgram.core.ColgramWarpTunnel.isUp()) {\n"
+                    "                org.colgram.core.ColgramWarpTunnel.engageBypassFailover(context, error, true);"
+                ),
+            ],
+            (
+                "            if (error != null || !org.colgram.core.ColgramWarpTunnel.isUp()) {\n"
+                "                // COLGRAM_CG36_WARP_NO_AUTO_RECOVER = 1\n"
+                "                org.colgram.core.ColgramWarpTunnel.engageBypassFailover(context, error, false);"
+            ),
+            "ProxyListActivity completeWarpAttempt disable autoRecover on UI failure",
+            marker="// COLGRAM_CG36_WARP_NO_AUTO_RECOVER = 1",
             eol_patch_fn=eol_patch_fn,
         )
 
@@ -894,6 +916,26 @@ def _patch_proxy_list_warp_ui(repo_path: str, eol_patch_fn=None) -> bool:
                 "                    warpOperationsGate.finish(token);\n"
                 "                    return;\n"
                 "                }\n"
+                "                org.colgram.core.ColgramWarpTunnel.bringUp(context, routeEpoch, true);\n"
+                "            } catch (Throwable failure) {\n"
+                "                error = failure.getMessage() == null ? failure.getClass().getSimpleName() : failure.getMessage();\n"
+                "            }\n"
+                "            completeWarpAttempt(token, context, error);"
+            ),
+            (
+                "            String error = null;\n"
+                "            try {\n"
+                "                ColgramSubscriptionControls.stopStoredProfile(context);\n"
+                "                org.colgram.core.ColgramConfig.setAutoProxyEnabled(false);\n"
+                "                org.colgram.core.ColgramConfig.setDcRemapEnabled(false);\n"
+                "                org.colgram.core.ColgramConfig.setIpv6BypassEnabled(false);\n"
+                "                org.colgram.core.ColgramProxyManager.applyDcRemap(false);\n"
+                "                // colgram-cg54-disable-proxy-sync\n"
+                "                org.colgram.core.ColgramProxyManager.disableProxySync(context);\n"
+                "                if (!warpRequested(token)) {\n"
+                "                    warpOperationsGate.finish(token);\n"
+                "                    return;\n"
+                "                }\n"
                 "                org.colgram.core.ColgramWarpTunnel.bringUp(context, routeEpoch);\n"
                 "            } catch (Throwable failure) {\n"
                 "                error = failure.getMessage() == null ? failure.getClass().getSimpleName() : failure.getMessage();\n"
@@ -937,7 +979,8 @@ def _patch_proxy_list_warp_ui(repo_path: str, eol_patch_fn=None) -> bool:
             "                    warpOperationsGate.finish(token);\n"
             "                    return;\n"
             "                }\n"
-            "                org.colgram.core.ColgramWarpTunnel.bringUp(context, routeEpoch);\n"
+            "                // COLGRAM_CG36_WARP_EXPLICIT_START = 1\n"
+            "                org.colgram.core.ColgramWarpTunnel.bringUp(context, routeEpoch, true);\n"
             "                if (org.colgram.core.ColgramWarpTunnel.isUp() && warpRequested(token)) {\n"
             "                    org.colgram.core.ColgramProxyManager.onOverlayTransportChanged(context, routeEpoch);\n"
             "                }\n"
@@ -959,6 +1002,22 @@ def _patch_proxy_list_warp_ui(repo_path: str, eol_patch_fn=None) -> bool:
         marker="// COLGRAM_CG41_RESTORE_BYPASS_ON_WARP_FAIL = 1",
         eol_patch_fn=eol_patch_fn,
     )
+
+    norm_now, _ = _read_norm(path)
+    if "org.colgram.core.ColgramWarpTunnel.bringUp(context, routeEpoch);" in norm_now:
+        changed |= _patch_variants(
+            path,
+            [
+                "                org.colgram.core.ColgramWarpTunnel.bringUp(context, routeEpoch);\n",
+            ],
+            (
+                "                // COLGRAM_CG36_WARP_EXPLICIT_START = 1\n"
+                "                org.colgram.core.ColgramWarpTunnel.bringUp(context, routeEpoch, true);\n"
+            ),
+            "ProxyListActivity pass explicitUserStart=true to ColgramWarpTunnel.bringUp",
+            marker="// COLGRAM_CG36_WARP_EXPLICIT_START = 1",
+            eol_patch_fn=eol_patch_fn,
+        )
 
     # 11. CG41: Fix colgramRefreshBoundRow(colgramTelemetryRow) so LiveTelemetryCardView.refreshTelemetry() runs
     norm_now, _ = _read_norm(path)
@@ -2233,6 +2292,116 @@ def _patch_proxy_list_warp_ui(repo_path: str, eol_patch_fn=None) -> bool:
             ),
             "ProxyListActivity show paused notice on colgramDpiRow under external VPN (CG58)",
             marker="// colgram-cg58-dpi-row-external-vpn",
+            eol_patch_fn=eol_patch_fn,
+        )
+
+    norm_now, _ = _read_norm(path)
+    if "REQ_SYSTEM_DPI_CONSENT" in norm_now:
+        changed |= _patch_variants(
+            path,
+            [
+                "    private boolean colgramSystemDpiPending;\n",
+            ],
+            (
+                "    // COLGRAM_CG36_SYSDPI_CONSENT_GUARD = 1\n"
+                "    private boolean colgramSystemDpiPending;\n"
+                "    private boolean colgramWaitingSystemDpiConsent;\n"
+                "    private long colgramSystemDpiConsentEpoch;\n"
+            ),
+            "ProxyListActivity add waitingSystemDpiConsent and consent epoch fields",
+            marker="// COLGRAM_CG36_SYSDPI_CONSENT_GUARD = 1",
+            eol_patch_fn=eol_patch_fn,
+        )
+        changed |= _patch_variants(
+            path,
+            [
+                (
+                    "        if (\"running\".equals(st) || \"starting\".equals(st) || \"stopping\".equals(st)\n"
+                    "                || colgramSystemDpiPending\n"
+                    "                || org.colgram.core.ColgramCallSocksTunnel.isSystemDpiActiveOrStopping(app)) {\n"
+                    "            colgramSystemDpiPending = false;"
+                ),
+            ],
+            (
+                "        if (\"running\".equals(st) || \"starting\".equals(st) || \"stopping\".equals(st)\n"
+                "                || colgramSystemDpiPending\n"
+                "                || org.colgram.core.ColgramCallSocksTunnel.isSystemDpiActiveOrStopping(app)) {\n"
+                "            // COLGRAM_CG36_SYSDPI_CONSENT_CANCEL = 1\n"
+                "            colgramWaitingSystemDpiConsent = false;\n"
+                "            colgramSystemDpiPending = false;"
+            ),
+            "ProxyListActivity clear waitingSystemDpiConsent on toggle-off",
+            marker="// COLGRAM_CG36_SYSDPI_CONSENT_CANCEL = 1",
+            eol_patch_fn=eol_patch_fn,
+        )
+        changed |= _patch_variants(
+            path,
+            [
+                (
+                    "            if (prepare != null) {\n"
+                    "                colgramSystemDpiPending = true;\n"
+                    "                startActivityForResult(prepare, REQ_SYSTEM_DPI_CONSENT);\n"
+                    "                refreshWarpState();\n"
+                    "            } else {\n"
+                    "                startSystemDpiNow(app);\n"
+                    "            }"
+                ),
+            ],
+            (
+                "            if (prepare != null) {\n"
+                "                // COLGRAM_CG36_SYSDPI_CONSENT_START = 1\n"
+                "                colgramWaitingSystemDpiConsent = false;\n"
+                "                long consentEpoch = org.colgram.core.ColgramRouteEpoch.next();\n"
+                "                colgramSystemDpiPending = true;\n"
+                "                startActivityForResult(prepare, REQ_SYSTEM_DPI_CONSENT);\n"
+                "                colgramSystemDpiConsentEpoch = consentEpoch;\n"
+                "                colgramWaitingSystemDpiConsent = true;\n"
+                "                refreshWarpState();\n"
+                "            } else {\n"
+                "                colgramWaitingSystemDpiConsent = false;\n"
+                "                startSystemDpiNow(app);\n"
+                "            }"
+            ),
+            "ProxyListActivity track waitingSystemDpiConsent and route epoch before consent",
+            marker="// COLGRAM_CG36_SYSDPI_CONSENT_START = 1",
+            eol_patch_fn=eol_patch_fn,
+        )
+        changed |= _patch_variants(
+            path,
+            [
+                (
+                    "        if (requestCode == REQ_SYSTEM_DPI_CONSENT) {\n"
+                    "            if (resultCode == android.app.Activity.RESULT_OK && getContext() != null) {\n"
+                    "                startSystemDpiNow(getContext().getApplicationContext());\n"
+                    "            } else {\n"
+                    "                colgramSystemDpiPending = false;\n"
+                    "                refreshWarpState();\n"
+                    "            }\n"
+                    "            return;\n"
+                    "        }"
+                ),
+            ],
+            (
+                "        if (requestCode == REQ_SYSTEM_DPI_CONSENT) {\n"
+                "            // COLGRAM_CG36_SYSDPI_CONSENT_RESULT = 1\n"
+                "            if (!colgramWaitingSystemDpiConsent) return;\n"
+                "            colgramWaitingSystemDpiConsent = false;\n"
+                "            if (!org.colgram.core.ColgramRouteEpoch.isCurrent(colgramSystemDpiConsentEpoch)) {\n"
+                "                colgramSystemDpiPending = false;\n"
+                "                refreshWarpState();\n"
+                "                return;\n"
+                "            }\n"
+                "            if (resultCode == android.app.Activity.RESULT_OK && getContext() != null) {\n"
+                "                startSystemDpiNow(getContext().getApplicationContext());\n"
+                "            } else {\n"
+                "                colgramSystemDpiPending = false;\n"
+                "                refreshWarpState();\n"
+                "            }\n"
+                "            return;\n"
+                "        }"
+            ),
+            "ProxyListActivity guard REQ_SYSTEM_DPI_CONSENT result with waiting flag and route epoch",
+            marker="// COLGRAM_CG36_SYSDPI_CONSENT_RESULT = 1",
             eol_patch_fn=eol_patch_fn,
         )
 

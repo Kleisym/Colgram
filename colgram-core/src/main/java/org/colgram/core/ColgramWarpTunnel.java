@@ -124,6 +124,89 @@ public final class ColgramWarpTunnel {
         return "WARP недоступен (" + trimmed + ") · активен авто-обход (WSS/DPI)";
     }
 
+    /** True when failure reason indicates Android revoked VPN consent. */
+    static boolean isRevokeReasonOnly(String reason) {
+        if (reason == null || reason.isEmpty()) return false;
+        String lower = reason.toLowerCase(java.util.Locale.ROOT);
+        return lower.contains("отозвано")
+                || lower.contains("revoked")
+                || lower.contains("разрешение android")
+                || lower.contains("разрешение на vpn")
+                || lower.contains("vpn permission")
+                || lower.contains("vpn consent");
+    }
+
+    /** True when failure reason indicates another VPN holds the Android VPN slot. */
+    static boolean isExternalVpnReasonOnly(String reason) {
+        if (reason == null || reason.isEmpty()) return false;
+        String lower = reason.toLowerCase(java.util.Locale.ROOT);
+        return lower.contains("другой android vpn")
+                || lower.contains("внешний vpn")
+                || lower.contains("external vpn")
+                || lower.contains("не создал интерфейс vpn");
+    }
+
+    /** True when failure reason indicates Android revoked VPN consent or another VPN is active. */
+    static boolean isRevokeOrExternalVpnReason(String reason) {
+        return isRevokeReasonOnly(reason) || isExternalVpnReasonOnly(reason);
+    }
+
+    /** Pure gate: never re-arm background WARP auto-recovery after revoke or while another VPN is active. */
+    static boolean shouldAllowAutoRecover(boolean requested, String reason,
+                                          boolean externalVpnActive, boolean vpnPermissionRevoked) {
+        return requested && !externalVpnActive && !vpnPermissionRevoked
+                && !isRevokeOrExternalVpnReason(reason);
+    }
+
+    private static boolean isVpnPermissionRevokedSafe(Context ctx) {
+        if (ctx == null) return false;
+        try {
+            return android.net.VpnService.prepare(ctx) != null;
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
+
+    private static boolean hasExternalVpnSafe(Context ctx) {
+        if (ctx == null) return false;
+        try {
+            return ColgramWarpMasqueTunnel.hasAuthoritativeExternalVpn(ctx);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static boolean hasExternalSystemVpnSafe(Context ctx) {
+        if (ctx == null) return false;
+        try {
+            return ColgramProxyManager.hasExternalSystemVpn(ctx);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * Immediately yields the Android VPN slot when another VPN app takes over or consent is revoked:
+     * disarms auto-recovery, clears persisted WARP desired state, and stops any pending/stale session
+     * without ever attempting to re-establish.
+     */
+    public static void yieldToExternalVpn(Context ctx, String reason) {
+        final String effectiveReason = (reason == null || reason.trim().isEmpty())
+                ? "Активен другой Android VPN"
+                : reason.trim();
+        boolean hadState = up || connected || masqueSession || autoRecoverWanted
+                || ColgramWarpMasqueTunnel.isStartingOrReconnecting()
+                || ColgramWarpMasqueTunnel.isStateUpRaw();
+        try {
+            if (ColgramConfig.isWarpEnabled()) hadState = true;
+        } catch (Throwable ignored) {}
+        autoRecoverWanted = false;
+        if (!hadState) {
+            return;
+        }
+        engageBypassFailover(ctx, effectiveReason, false);
+    }
+
     /** Pure decision gate for network-change WARP auto-recovery after bypass failover. */
     static boolean shouldAttemptAutoRecovery(boolean wanted, boolean warpUp, boolean inForeground,
                                              long lastAttemptMs, long nowMs) {
@@ -183,10 +266,13 @@ public final class ColgramWarpTunnel {
         rotating = false;
         lastFailure = reason;
         failoverBypassActive = true;
-        autoRecoverWanted = enableAutoRecover;
         failoverNotice = buildFailoverStatusMessage(reason);
         try {
-            ColgramConfig.setWarpEnabled(false);
+            if (ctx != null) {
+                ColgramConfig.setWarpEnabled(ctx, false);
+            } else {
+                ColgramConfig.setWarpEnabled(false);
+            }
         } catch (Throwable ignored) {}
         if (hadMasque || ColgramWarpMasqueTunnel.isStartingOrReconnecting() || ColgramWarpMasqueTunnel.isUp()) {
             try {
@@ -196,6 +282,10 @@ public final class ColgramWarpTunnel {
         if (wireguardSessionStarted && ctx != null) {
             stopWireguardSession(ctx);
         }
+        boolean revoked = isVpnPermissionRevokedSafe(ctx)
+                || ColgramWarpMasqueTunnel.hasRevokedMarker(ctx);
+        autoRecoverWanted = shouldAllowAutoRecover(
+                enableAutoRecover, reason, hasExternalVpnSafe(ctx), revoked);
         try {
             if (!ColgramDpiBypass.wasExplicitlyStopped() && !ColgramDpiBypass.isBound()) {
                 ColgramDpiBypass.startImmediately();
@@ -225,12 +315,14 @@ public final class ColgramWarpTunnel {
         if (masqueSession) {
             ColgramWarpMasqueTunnel.verifyLiveState(ctx, false);
         } else if (up && ctx != null) {
-            try {
-                if (android.net.VpnService.prepare(ctx) != null) {
-                    disableStalledTunnel(ctx, "Разрешение Android VPN отозвано");
-                    return;
-                }
-            } catch (Throwable ignored) {}
+            if (isVpnPermissionRevokedSafe(ctx)) {
+                disableStalledTunnel(ctx, "Разрешение Android VPN отозвано");
+                return;
+            }
+            if (hasExternalVpnSafe(ctx)) {
+                disableStalledTunnel(ctx, "Активен другой Android VPN");
+                return;
+            }
         }
         if (ColgramConfig.isWarpEnabled()
                 && !isUp()
@@ -266,9 +358,11 @@ public final class ColgramWarpTunnel {
             return;
         }
         final Context app = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
-        try {
-            if (android.net.VpnService.prepare(app) != null) return;
-        } catch (Throwable ignored) {
+        if (ColgramWarpMasqueTunnel.hasRevokedMarker(app)
+                || isVpnPermissionRevokedSafe(app)
+                || hasExternalVpnSafe(app)
+                || hasExternalSystemVpnSafe(app)) {
+            autoRecoverWanted = false;
             return;
         }
         if (!autoRecoverInFlight.compareAndSet(false, true)) return;
@@ -277,6 +371,13 @@ public final class ColgramWarpTunnel {
         Thread t = new Thread(() -> {
             try {
                 if (!ColgramRouteEpoch.isCurrent(epoch) || !autoRecoverWanted || isUp()) return;
+                if (ColgramWarpMasqueTunnel.hasRevokedMarker(app)
+                        || isVpnPermissionRevokedSafe(app)
+                        || hasExternalVpnSafe(app)
+                        || hasExternalSystemVpnSafe(app)) {
+                    autoRecoverWanted = false;
+                    return;
+                }
                 Log.i(TAG, "network changed; attempting silent WARP auto-recovery after bypass failover");
                 bringUp(app, epoch);
                 if (isUp() && ColgramRouteEpoch.isCurrent(epoch)) {
@@ -286,7 +387,8 @@ public final class ColgramWarpTunnel {
                 }
             } catch (Throwable failed) {
                 Log.w(TAG, "WARP auto-recovery deferred (staying on WSS/DPI bypass): " + failed.getMessage());
-                engageBypassFailover(app, failed.getMessage(), true);
+                engageBypassFailover(app, failed.getMessage(),
+                        !isRevokeOrExternalVpnReason(failed.getMessage()));
             } finally {
                 autoRecoverInFlight.set(false);
             }
@@ -688,11 +790,24 @@ public final class ColgramWarpTunnel {
      * @throws Exception for missing registration, missing backend or backend errors
      */
     public static void bringUp(Context ctx) throws Exception {
-        bringUp(ctx, ColgramRouteEpoch.snapshot());
+        bringUp(ctx, ColgramRouteEpoch.snapshot(), false);
     }
 
     public static void bringUp(Context ctx, long routeEpoch) throws Exception {
+        bringUp(ctx, routeEpoch, false);
+    }
+
+    public static void bringUp(Context ctx, long routeEpoch, boolean explicitUserStart) throws Exception {
         if (!ColgramRouteEpoch.isCurrent(routeEpoch)) throw new InterruptedException("Запуск WARP отменён");
+        if (isVpnPermissionRevokedSafe(ctx)
+                || (!explicitUserStart && ColgramWarpMasqueTunnel.hasRevokedMarker(ctx))) {
+            autoRecoverWanted = false;
+            throw new IllegalStateException("Разрешение Android VPN отозвано");
+        }
+        if (hasExternalVpnSafe(ctx)) {
+            autoRecoverWanted = false;
+            throw new IllegalStateException("Активен другой Android VPN");
+        }
         // MASQUE first, and it is not a preference. Every WireGuard edge address is silent on this
         // network - 162.159.192.1 and 162.159.198.2 on 443, 500, 4500, 4443, 8443 and 8095 answer
         // no initiation at all - while the same 162.159.198.2 answers a QUIC Initial with a Retry in
@@ -700,7 +815,7 @@ public final class ColgramWarpTunnel {
         // below is used only when the native client is genuinely unavailable.
         if (ColgramWarpMasqueTunnel.isAvailable(ctx)) {
             masqueSession = true;
-            ColgramWarpMasqueTunnel.bringUp(ctx, routeEpoch);
+            ColgramWarpMasqueTunnel.bringUp(ctx, routeEpoch, explicitUserStart);
             up = ColgramWarpMasqueTunnel.isUp();
             connected = up;
             if (!up) throw new IllegalStateException(ColgramWarpMasqueTunnel.failure());
@@ -714,6 +829,9 @@ public final class ColgramWarpTunnel {
         }
         masqueSession = false;
         bringUpWireGuard(ctx);
+        if (up && explicitUserStart && !isVpnPermissionRevokedSafe(ctx) && !hasExternalVpnSafe(ctx)) {
+            ColgramWarpMasqueTunnel.setRevokedMarker(ctx, false);
+        }
     }
 
     /** Returns true when this process runs on 32-bit ARM ({@code armeabi-v7a} / {@code armeabi}). */
@@ -1143,12 +1261,14 @@ public final class ColgramWarpTunnel {
                                     screenOn, throttleBg, warmOrHot, recentTraffic || hasActiveCallOrRecentTransfer(ctx));
                             Thread.sleep(pollSleepMs);
                             if (!up || masqueSession) break;
-                            try {
-                                if (ctx != null && android.net.VpnService.prepare(ctx) != null) {
-                                    disableStalledTunnel(ctx, "Разрешение Android VPN отозвано");
-                                    return;
-                                }
-                            } catch (Throwable ignored) {}
+                            if (ctx != null && isVpnPermissionRevokedSafe(ctx)) {
+                                disableStalledTunnel(ctx, "Разрешение Android VPN отозвано");
+                                return;
+                            }
+                            if (ctx != null && hasExternalVpnSafe(ctx)) {
+                                disableStalledTunnel(ctx, "Активен другой Android VPN");
+                                return;
+                            }
                             long prevRx = lastSessionRx;
                             long prevTx = lastSessionTx;
                             long[] cur = readWireguardCounters(ctx);
@@ -1211,6 +1331,14 @@ public final class ColgramWarpTunnel {
                             break;
                         }
                     } else if (portRounds % endpointCount == 0) {
+                        if (ctx != null && isVpnPermissionRevokedSafe(ctx)) {
+                            disableStalledTunnel(ctx, "Разрешение Android VPN отозвано");
+                            return;
+                        }
+                        if (ctx != null && hasExternalVpnSafe(ctx)) {
+                            disableStalledTunnel(ctx, "Активен другой Android VPN");
+                            return;
+                        }
                         // A full pass over every advertised port has failed. Restarting on the same
                         // profile is what re-attempts the handshake - the engine does its own
                         // WireGuard retry, and rotating only helps if another port is genuinely
@@ -1219,6 +1347,14 @@ public final class ColgramWarpTunnel {
                         restartWireguardSession(ctx);
                         activeProfile = next;
                     } else {
+                        if (ctx != null && isVpnPermissionRevokedSafe(ctx)) {
+                            disableStalledTunnel(ctx, "Разрешение Android VPN отозвано");
+                            return;
+                        }
+                        if (ctx != null && hasExternalVpnSafe(ctx)) {
+                            disableStalledTunnel(ctx, "Активен другой Android VPN");
+                            return;
+                        }
                         stopWireguardSession(ctx);
                         restartWireguardSession(ctx);
                         activeProfile = next;
@@ -1234,7 +1370,14 @@ public final class ColgramWarpTunnel {
                 }
             } catch (Throwable t) {
                 Log.e(TAG, "endpoint watchdog failed; disabling the stalled tunnel", t);
-                if (up) disableStalledTunnel(ctx, "endpoint watchdog failed");
+                if (up) {
+                    String errReason = (ctx != null && isVpnPermissionRevokedSafe(ctx))
+                            ? "Разрешение Android VPN отозвано"
+                            : ((ctx != null && hasExternalVpnSafe(ctx))
+                                    ? "Активен другой Android VPN"
+                                    : "endpoint watchdog failed");
+                    disableStalledTunnel(ctx, errReason);
+                }
             } finally {
                 rotating = false;
             }
@@ -1246,7 +1389,7 @@ public final class ColgramWarpTunnel {
     private static void disableStalledTunnel(Context ctx, String reason) {
         Log.e(TAG, "Disabling stalled WARP and engaging WSS/DPI bypass failover: " + reason);
         bringDown(ctx);
-        engageBypassFailover(ctx, reason, true);
+        engageBypassFailover(ctx, reason, !isRevokeOrExternalVpnReason(reason));
     }
 
     private static Object stateState(Class<?> stateCls, String name) throws Exception {

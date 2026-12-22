@@ -121,7 +121,7 @@ class FunctionalRouteUiTests(unittest.TestCase):
         self.assertIn("tgCmSetNetAvail.invoke", hook)
         self.assertIn("ColgramRouteEpoch.isCurrent", hook)
         warp = (ROOT / "colgram-core/src/main/java/org/colgram/core/ColgramWarpTunnel.java").read_text(encoding="utf-8")
-        self.assertIn("ColgramProxyManager.onOverlayTransportChanged(ctx, routeEpoch)", method(warp, "public static void bringUp(Context ctx, long routeEpoch)"))
+        self.assertIn("ColgramProxyManager.onOverlayTransportChanged(ctx, routeEpoch)", method(warp, "public static void bringUp(Context ctx, long routeEpoch, boolean explicitUserStart)"))
 
     def test_warp_transport_status_does_not_claim_telegram_is_connected(self):
         shield = (ROOT / "scripts/templates/ProxyListWarpControls.java.inc").read_text(encoding="utf-8")
@@ -159,7 +159,7 @@ class FunctionalRouteUiTests(unittest.TestCase):
         self.assertIn("warpRequested(token)", result)
         self.assertIn("RESULT_OK", result)
         self.assertIn("cancelWarpFromProxyScreen()", result)
-        self.assertIn("bringUp(context, routeEpoch)", method(proxy, "private void bringWarpUp()"))
+        self.assertIn("bringUp(context, routeEpoch, true)", method(proxy, "private void bringWarpUp()"))
         completion = method(proxy, "private void completeWarpAttempt(")
         self.assertIn("ColgramRouteEpoch.isCurrent(warpRouteEpoch)", completion)
         self.assertIn("warpOperationsGate.finish(token)", completion)
@@ -291,7 +291,7 @@ class FunctionalRouteUiTests(unittest.TestCase):
         start = method(settings, "private void startWarpTunnel(")
         self.assertIn("final long routeEpoch = warpRouteEpoch", start)
         self.assertIn("setIpv6BypassEnabled(false)", start)
-        self.assertIn("bringUp(context.getApplicationContext(), routeEpoch)", start)
+        self.assertIn("bringUp(context.getApplicationContext(), routeEpoch, true)", start)
 
     def test_subscription_service_reports_only_observed_tun_state_and_can_reload(self):
         source = (ROOT / "vendor/colgram-singbox/src/main/java/org/colgram/singbox/ColgramVpnService.java").read_text(encoding="utf-8")

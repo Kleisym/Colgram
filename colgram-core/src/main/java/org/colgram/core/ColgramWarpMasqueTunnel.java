@@ -302,12 +302,120 @@ private static volatile String udpRelay;
         return true;
     }
 
+    private static final String REVOKED_MARKER_FILE = "colgram_masque_vpn_revoked";
+    private static final Object REVOKED_MARKER_LOCK = new Object();
+
     private static boolean isVpnPermissionRevoked(Context ctx) {
         if (ctx == null) return false;
         try {
             return android.net.VpnService.prepare(ctx) != null;
         } catch (Throwable ignored) {
+            return true;
+        }
+    }
+
+    private static boolean isOwnVpnCaps(android.net.NetworkCapabilities caps) {
+        if (caps == null || !caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) {
             return false;
+        }
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            try {
+                int ownerUid = caps.getOwnerUid();
+                if (ownerUid > 0) {
+                    return ownerUid == android.os.Process.myUid();
+                }
+            } catch (Throwable ignored) {}
+        }
+        return true;
+    }
+
+    /** Returns true on API 30+ when a VPN owned by another app UID is active. */
+    static boolean hasAuthoritativeExternalVpn(Context ctx) {
+        if (ctx == null || android.os.Build.VERSION.SDK_INT < 30) return false;
+        try {
+            android.net.ConnectivityManager cm =
+                    (android.net.ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return false;
+            int myUid = android.os.Process.myUid();
+            android.net.Network active = cm.getActiveNetwork();
+            if (active != null) {
+                android.net.NetworkCapabilities caps = cm.getNetworkCapabilities(active);
+                if (caps != null && caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) {
+                    int ownerUid = caps.getOwnerUid();
+                    if (ownerUid > 0 && ownerUid != myUid) return true;
+                }
+            }
+            android.net.Network[] all = cm.getAllNetworks();
+            if (all != null) {
+                for (android.net.Network net : all) {
+                    if (net == null) continue;
+                    android.net.NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+                    if (caps != null && caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) {
+                        int ownerUid = caps.getOwnerUid();
+                        if (ownerUid > 0 && ownerUid != myUid) return true;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    private static java.io.File resolveRevokedMarkerFile(Context ctx) {
+        if (ctx == null) return null;
+        Context app = null;
+        try {
+            app = ctx.getApplicationContext();
+        } catch (Throwable ignored) {}
+        Context target = app != null ? app : ctx;
+        try {
+            if (!ColgramBootJobService.isUserUnlocked(target)) {
+                return null;
+            }
+        } catch (Throwable ignored) {}
+        java.io.File dir = null;
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= 21) {
+                dir = target.getNoBackupFilesDir();
+            }
+        } catch (Throwable ignored) {}
+        if (dir == null) {
+            try {
+                dir = target.getFilesDir();
+            } catch (Throwable ignored) {}
+        }
+        return dir == null ? null : new java.io.File(dir, REVOKED_MARKER_FILE);
+    }
+
+    /** Zero-cache cross-process revoke marker written by :colgram_masque on onRevoke()/stopRevoked(). */
+    public static void setRevokedMarker(Context ctx, boolean revoked) {
+        synchronized (REVOKED_MARKER_LOCK) {
+            try {
+                java.io.File marker = resolveRevokedMarkerFile(ctx);
+                if (marker == null) return;
+                if (revoked) {
+                    java.io.File parent = marker.getParentFile();
+                    if (parent != null && !parent.exists()) {
+                        parent.mkdirs();
+                    }
+                    if (!marker.exists()) {
+                        marker.createNewFile();
+                    }
+                } else if (marker.exists()) {
+                    marker.delete();
+                }
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    /** Zero-cache cross-process read of the revoke marker file written by :colgram_masque. */
+    public static boolean hasRevokedMarker(Context ctx) {
+        synchronized (REVOKED_MARKER_LOCK) {
+            try {
+                java.io.File marker = resolveRevokedMarkerFile(ctx);
+                return marker != null && marker.exists();
+            } catch (Throwable ignored) {
+                return false;
+            }
         }
     }
 
@@ -339,7 +447,17 @@ private static volatile String udpRelay;
                         new android.net.ConnectivityManager.NetworkCallback() {
                             @Override
                             public void onAvailable(android.net.Network network) {
-                                if (network != null) CACHED_VPN_NETWORKS.add(network);
+                                if (network == null) return;
+                                try {
+                                    android.net.NetworkCapabilities nc = cm.getNetworkCapabilities(network);
+                                    if (nc != null && isOwnVpnCaps(nc)) {
+                                        CACHED_VPN_NETWORKS.add(network);
+                                    } else {
+                                        CACHED_VPN_NETWORKS.remove(network);
+                                    }
+                                } catch (Throwable ignored) {
+                                    CACHED_VPN_NETWORKS.remove(network);
+                                }
                             }
 
                             @Override
@@ -350,12 +468,12 @@ private static volatile String udpRelay;
                 cm.registerNetworkCallback(req, cb);
                 vpnNetCallback = cb;
                 vpnCallbackRegistered = true;
-                // Prime once on initial registration so immediate checks see already-up VPNs.
+                // Prime once on initial registration so immediate checks see already-up own VPNs.
                 try {
                     android.net.Network active = cm.getActiveNetwork();
                     if (active != null) {
                         android.net.NetworkCapabilities ac = cm.getNetworkCapabilities(active);
-                        if (ac != null && ac.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) {
+                        if (ac != null && isOwnVpnCaps(ac)) {
                             CACHED_VPN_NETWORKS.add(active);
                         }
                     }
@@ -370,6 +488,7 @@ private static volatile String udpRelay;
         if (probeTestOverrideActive) return probeTestVpnActive;
         if (ctx == null) return true;
         if (isVpnPermissionRevoked(ctx)) return false;
+        if (hasAuthoritativeExternalVpn(ctx)) return false;
         if (firstUpAtMs >= 0L && nowMs >= firstUpAtMs && (nowMs - firstUpAtMs) < VPN_ESTABLISH_GRACE_MS) {
             return true;
         }
@@ -380,12 +499,18 @@ private static volatile String udpRelay;
             ensureVpnCallbackRegistered(cm);
             if (vpnCallbackRegistered) {
                 if (!CACHED_VPN_NETWORKS.isEmpty()) {
-                    return true;
+                    for (android.net.Network cached : CACHED_VPN_NETWORKS) {
+                        android.net.NetworkCapabilities cc = cm.getNetworkCapabilities(cached);
+                        if (cc != null && isOwnVpnCaps(cc)) {
+                            return true;
+                        }
+                    }
+                    CACHED_VPN_NETWORKS.clear();
                 }
                 android.net.Network active = cm.getActiveNetwork();
                 if (active != null) {
                     android.net.NetworkCapabilities caps = cm.getNetworkCapabilities(active);
-                    if (caps != null && caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) {
+                    if (caps != null && isOwnVpnCaps(caps)) {
                         CACHED_VPN_NETWORKS.add(active);
                         return true;
                     }
@@ -395,7 +520,7 @@ private static volatile String udpRelay;
             android.net.Network active = cm.getActiveNetwork();
             if (active != null) {
                 android.net.NetworkCapabilities caps = cm.getNetworkCapabilities(active);
-                if (caps != null && caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) {
+                if (caps != null && isOwnVpnCaps(caps)) {
                     return true;
                 }
             }
@@ -404,7 +529,7 @@ private static volatile String udpRelay;
                 for (android.net.Network net : all) {
                     if (net == null) continue;
                     android.net.NetworkCapabilities caps = cm.getNetworkCapabilities(net);
-                    if (caps != null && caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) {
+                    if (caps != null && isOwnVpnCaps(caps)) {
                         return true;
                     }
                 }
@@ -480,7 +605,9 @@ private static volatile String udpRelay;
                     ? "Сервис WARP остановлен системой"
                     : (isVpnPermissionRevoked(target)
                             ? "Разрешение Android VPN отозвано"
-                            : "VPN-соединение WARP прервано");
+                            : (hasAuthoritativeExternalVpn(target)
+                                    ? "Активен другой Android VPN"
+                                    : "VPN-соединение WARP прервано"));
             if (serviceState.invalidateIfUnhealthy(now, processAlive, vpnLive)) {
                 handleZombieUpCleared(target, reason);
             } else {
@@ -524,7 +651,9 @@ private static volatile String udpRelay;
                     ? "Сервис WARP остановлен системой"
                     : (isVpnPermissionRevoked(target)
                             ? "Разрешение Android VPN отозвано"
-                            : "VPN-соединение WARP прервано");
+                            : (hasAuthoritativeExternalVpn(target)
+                                    ? "Активен другой Android VPN"
+                                    : "VPN-соединение WARP прервано"));
             if (serviceState.invalidateIfUnhealthy(now, processAlive, vpnLive)) {
                 handleZombieUpCleared(target, reason);
             } else {
@@ -586,7 +715,11 @@ private static volatile String udpRelay;
             try {
                 ColgramDpiBypass.clearConnectionFailureBackoff();
             } catch (Throwable ignored) {}
-            ColgramWarpTunnel.onBackgroundWarpDropped(target, reason, true);
+            boolean allowAutoRecover = !ColgramWarpTunnel.isRevokeOrExternalVpnReason(reason)
+                    && !isVpnPermissionRevoked(target)
+                    && !hasRevokedMarker(target)
+                    && !hasAuthoritativeExternalVpn(target);
+            ColgramWarpTunnel.onBackgroundWarpDropped(target, reason, allowAutoRecover);
             try {
                 ColgramProxyManager.notifyProxySettingsChanged();
             } catch (Throwable ignored) {}
@@ -766,12 +899,20 @@ private static volatile String udpRelay;
      * response, none of which belongs on the main thread. Callers are expected to own a worker.
      */
     public static void bringUp(Context ctx) throws Exception {
-        bringUp(ctx, ColgramRouteEpoch.snapshot());
+        bringUp(ctx, ColgramRouteEpoch.snapshot(), false);
     }
 
     public static void bringUp(Context ctx, long routeEpoch) throws Exception {
+        bringUp(ctx, routeEpoch, false);
+    }
+
+    public static void bringUp(Context ctx, long routeEpoch, boolean explicitUserStart) throws Exception {
         if (!ColgramRouteEpoch.isCurrent(routeEpoch)) throw new InterruptedException("Запуск WARP отменён");
         if (ctx == null || !isAvailable(ctx)) throw new IllegalStateException(lastFailure);
+        if (isVpnPermissionRevoked(ctx) || (!explicitUserStart && hasRevokedMarker(ctx))) {
+            throw new IllegalStateException("Разрешение Android VPN отозвано");
+        }
+        if (hasAuthoritativeExternalVpn(ctx)) throw new IllegalStateException("Активен другой Android VPN");
         serviceContext = ctx.getApplicationContext();
         final long attempt = serviceState.begin();
         up = false;
@@ -871,12 +1012,19 @@ private static volatile String udpRelay;
                     }
                     persist(serviceContext, lastTrace, false);
                     final Context ctxForNotify = serviceContext;
-                    if (wasUp || ColgramConfig.isWarpEnabled()) {
+                    boolean revokeOrExternal = ColgramWarpTunnel.isRevokeOrExternalVpnReason(lastFailure);
+                    if (wasUp || ColgramConfig.isWarpEnabled()
+                            || (revokeOrExternal && ColgramWarpTunnel.isAutoRecoverWanted())) {
                         ColgramDpiBypass.clearConnectionFailureBackoff();
+                        boolean allowAutoRecover = (code == ColgramWarpState.FAILED)
+                                && !revokeOrExternal
+                                && !isVpnPermissionRevoked(ctxForNotify)
+                                && !hasRevokedMarker(ctxForNotify)
+                                && !hasAuthoritativeExternalVpn(ctxForNotify);
                         ColgramWarpTunnel.onBackgroundWarpDropped(
                                 ctxForNotify,
                                 lastFailure,
-                                code == ColgramWarpState.FAILED);
+                                allowAutoRecover);
                     }
                     done.countDown();
                 }
@@ -908,7 +1056,7 @@ private static volatile String udpRelay;
                 try {
                     consent.set(ColgramMasqueVpnService.start(serviceContext, localAddress(serviceContext),
                             effectiveEdgeForDial(serviceContext), socksFront, callback,
-                            finalHintEdge, finalHintMode));
+                            finalHintEdge, finalHintMode, explicitUserStart));
                 } catch (RuntimeException startErr) {
                     vpnServiceStartDispatched.set(false);
                     throw startErr;
@@ -922,6 +1070,12 @@ private static volatile String udpRelay;
             long deadline = android.os.SystemClock.elapsedRealtime() + ATTEMPT_TIMEOUT_MS;
             while (!done.await(250L, TimeUnit.MILLISECONDS)) {
                 if (!serviceState.isCurrent(attempt) || !ColgramRouteEpoch.isCurrent(routeEpoch)) throw new InterruptedException("Запуск WARP отменён");
+                if (serviceContext != null && isVpnPermissionRevoked(serviceContext)) {
+                    throw new IllegalStateException("Разрешение Android VPN отозвано");
+                }
+                if (serviceContext != null && hasAuthoritativeExternalVpn(serviceContext)) {
+                    throw new IllegalStateException("Активен другой Android VPN");
+                }
                 if (android.os.SystemClock.elapsedRealtime() >= deadline) {
                     String phase = startupStage;
                     Context stopCtx = serviceContext;
@@ -932,10 +1086,24 @@ private static volatile String udpRelay;
                         }
                         try { ColgramMasqueVpnService.stop(stopCtx); } catch (Throwable ignored) {}
                     }
+                    if (stopCtx != null && isVpnPermissionRevoked(stopCtx)) {
+                        throw new IllegalStateException("Разрешение Android VPN отозвано");
+                    }
+                    if (stopCtx != null && hasAuthoritativeExternalVpn(stopCtx)) {
+                        throw new IllegalStateException("Активен другой Android VPN");
+                    }
                     throw new IllegalStateException((phase == null ? "Запуск WARP" : phase) + " — время ожидания истекло");
                 }
             }
-            if (!serviceState.isCurrent(attempt) || !isUp()) throw new IllegalStateException(lastFailure == null ? "WARP не подключён" : lastFailure);
+            if (!serviceState.isCurrent(attempt) || !isUp()) {
+                if (serviceContext != null && isVpnPermissionRevoked(serviceContext)) {
+                    throw new IllegalStateException("Разрешение Android VPN отозвано");
+                }
+                if (serviceContext != null && hasAuthoritativeExternalVpn(serviceContext)) {
+                    throw new IllegalStateException("Активен другой Android VPN");
+                }
+                throw new IllegalStateException(lastFailure == null ? "WARP не подключён" : lastFailure);
+            }
         } catch (Exception error) {
             if (serviceState.isCurrent(attempt)) {
                 lastFailure = error.getMessage();

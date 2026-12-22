@@ -228,7 +228,8 @@ class Cg36WarpUiStateContractsTest(unittest.TestCase):
                 "// COLGRAM_CG36_WARP_ATTACH = 1",
                 "toggleWarpFromProxyScreen();",
                 "ColgramWarpTunnel.verifyLiveState(getContext());",
-                "ColgramWarpTunnel.engageBypassFailover(context, error, true);",
+                "// COLGRAM_CG36_WARP_NO_AUTO_RECOVER = 1",
+                "ColgramWarpTunnel.engageBypassFailover(context, error, false);",
                 "checkCell.setEnabled(true);",
                 "checkCell.setAlpha(1.0f);",
             ):

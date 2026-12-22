@@ -364,7 +364,7 @@
                     warpOperationsGate.finish(token);
                     return;
                 }
-                org.colgram.core.ColgramWarpTunnel.bringUp(context, routeEpoch);
+                org.colgram.core.ColgramWarpTunnel.bringUp(context, routeEpoch, true);
             } catch (Throwable failure) {
                 error = failure.getMessage() == null ? failure.getClass().getSimpleName() : failure.getMessage();
             }
@@ -383,7 +383,7 @@
             }
             warpStartPending = false;
             if (error != null || !org.colgram.core.ColgramWarpTunnel.isUp()) {
-                org.colgram.core.ColgramWarpTunnel.engageBypassFailover(context, error, true);
+                org.colgram.core.ColgramWarpTunnel.engageBypassFailover(context, error, false);
                 warpUiFailure = org.colgram.core.ColgramWarpTunnel.failoverStatus();
                 if (warpUiFailure == null || warpUiFailure.isEmpty()) {
                     warpUiFailure = error == null ? "туннель не запущен · работает авто-обход" : error;

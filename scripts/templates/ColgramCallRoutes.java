@@ -348,7 +348,7 @@ public final class ColgramCallRoutes {
                     case WARP:
                         ColgramConfig.setWarpEnabled(true);
                         ColgramWarpTunnel.clearFailure();
-                        ColgramWarpTunnel.bringUp(work.app, work.epoch);
+                        ColgramWarpTunnel.bringUp(work.app, work.epoch, true);
                         break;
                     case VPN:
                         ColgramVpnService.start(work.app, work.subscription);
@@ -447,7 +447,8 @@ public final class ColgramCallRoutes {
             }
             if (work.wasSystemDpiRunning && ColgramRouteEpoch.isCurrent(work.epoch)) {
                 if (ColgramCallSocksTunnel.awaitStopped(work.app, 3_500L)
-                        && ColgramRouteEpoch.isCurrent(work.epoch)) {
+                        && ColgramRouteEpoch.isCurrent(work.epoch)
+                        && !hasVpn(work.app)) {
                     try {
                         ColgramCallSocksTunnel.startSystemDpi(work.app);
                     } catch (Throwable ignored) {}

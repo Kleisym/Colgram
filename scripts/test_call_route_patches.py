@@ -52,7 +52,7 @@ class CallRoutePatchesTest(unittest.TestCase):
         self.assertNotIn("start(", block)
         self.assertIn("putString(MODE_KEY, mode.name())", ui)
         self.assertIn("ColgramCallSocksTunnel.start", ui)
-        self.assertIn("ColgramWarpTunnel.bringUp(work.app, work.epoch)", ui)
+        self.assertIn("ColgramWarpTunnel.bringUp(work.app, work.epoch, true)", ui)
         self.assertIn("ColgramVpnService.start(work.app, work.subscription)", ui)
 
 

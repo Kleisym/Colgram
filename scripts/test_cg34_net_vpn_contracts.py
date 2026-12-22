@@ -350,6 +350,8 @@ class Cg34NetVpnContractsTest(unittest.TestCase):
                     "        if (\"running\".equals(st) || \"starting\".equals(st) || \"stopping\".equals(st)\n"
                     "                || colgramSystemDpiPending\n"
                     "                || org.colgram.core.ColgramCallSocksTunnel.isSystemDpiActiveOrStopping(app)) {\n"
+                    "            // COLGRAM_CG36_SYSDPI_CONSENT_CANCEL = 1\n"
+                    "            colgramWaitingSystemDpiConsent = false;\n"
                     "            colgramSystemDpiPending = false;\n"
                     "            // colgram-cg54-sysdpi-poll-cancel-toggle\n"
                     "            if (colgramSystemDpiPollRunnable != null) {\n"

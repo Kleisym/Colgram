@@ -1925,6 +1925,32 @@ public class ColgramProxyManager {
                 lastSystemVpnCheckedAtMs = 0L;
                 lastSystemVpnResult = thirdPartyVpnNow;
             }
+            if (thirdPartyVpnNow && appContext != null) {
+                boolean authExternal = ColgramWarpMasqueTunnel.hasAuthoritativeExternalVpn(appContext);
+                boolean ownVpnRevoked = false;
+                try {
+                    ownVpnRevoked = android.net.VpnService.prepare(appContext) != null;
+                } catch (Throwable ignored) {
+                    ownVpnRevoked = true;
+                }
+                boolean ownSysDpi = isOwnSystemDpiActive(appContext);
+                if (authExternal
+                        || ownVpnRevoked
+                        || (!ColgramWarpTunnel.isUp()
+                                && !ColgramWarpMasqueTunnel.isStartingOrUp()
+                                && !ownSysDpi)) {
+                    ColgramWarpTunnel.yieldToExternalVpn(
+                            appContext,
+                            authExternal ? "Активен другой Android VPN"
+                                    : (ownVpnRevoked ? "Разрешение Android VPN отозвано" : "Активен другой Android VPN"));
+                    if ((authExternal || ownVpnRevoked) && (ownSysDpi || ColgramConfig.isSystemDpiVpnEnabled())) {
+                        try { ColgramCallSocksTunnel.stopSystemDpi(appContext); } catch (Throwable ignored) {}
+                    }
+                    if (authExternal || ownVpnRevoked || !ownSysDpi) {
+                        try { ColgramConfig.setSystemDpiVpnEnabled(false); } catch (Throwable ignored) {}
+                    }
+                }
+            }
             if (isNetPulseV2()) {
                 if (thirdPartyVpnNow) {
                     lastActiveNetworkHandle = -1L;
@@ -13348,7 +13374,11 @@ public static void reportProxyFailure() {
                 Log.i(TAG, "strict-L3 0-relay: local WARP MASQUE H2 bridge active/starting (no VPN consent needed)");
                 return;
             }
-            if (ColgramWarpMasqueTunnel.isLocalSocksBridgeActive()) {
+            if (ColgramWarpMasqueTunnel.hasRevokedMarker(ctx)
+                    || ColgramWarpMasqueTunnel.hasAuthoritativeExternalVpn(ctx)
+                    || hasSystemVpn(ctx)
+                    || hasThirdPartyVpn(ctx)
+                    || ColgramWarpMasqueTunnel.isLocalSocksBridgeActive()) {
                 return;
             }
             Log.w(TAG, "strict-L3 0-relay: triggering emergency WARP/MASQUE L3 fallback");
@@ -13356,7 +13386,19 @@ public static void reportProxyFailure() {
             executor.execute(() -> {
                 try {
                     String st = ColgramCallSocksTunnel.systemDpiStatus(ctx);
-                    if (ColgramDpiBypass.activeSystemDpiVpn() == null
+                    boolean vpnRevoked = false;
+                    try {
+                        vpnRevoked = android.net.VpnService.prepare(ctx) != null;
+                    } catch (Throwable ignored) {
+                        vpnRevoked = true;
+                    }
+                    if (!vpnRevoked
+                            && !ColgramWarpMasqueTunnel.hasRevokedMarker(ctx)
+                            && !ColgramWarpMasqueTunnel.hasAuthoritativeExternalVpn(ctx)
+                            && !hasSystemVpn(ctx)
+                            && !hasThirdPartyVpn(ctx)
+                            && !ColgramDpiBypass.isOverlayVpnActive()
+                            && ColgramDpiBypass.activeSystemDpiVpn() == null
                             && !"starting".equals(st) && !"running".equals(st)
                             && ColgramDpiBypass.isStrictL3WhitelistDetected()
                             && !ColgramWarpMasqueTunnel.isLocalSocksBridgeActive()

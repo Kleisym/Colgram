@@ -241,8 +241,10 @@ public final class GoBackend implements Backend {
             if (config == null)
                 throw new BackendException(Reason.TUNNEL_MISSING_CONFIG);
 
-            if (VpnService.prepare(context) != null)
+            if (!isVpnPreparedSafe(context))
                 throw new BackendException(Reason.VPN_NOT_AUTHORIZED);
+            if (hasActiveExternalVpn(context))
+                throw new BackendException(Reason.TUN_CREATION_ERROR);
 
             final VpnService service;
             if (!vpnService.isDone()) {
@@ -336,6 +338,10 @@ public final class GoBackend implements Backend {
                 service.setUnderlyingNetworks(null);
 
             builder.setBlocking(true);
+            if (!isVpnPreparedSafe(service))
+                throw new BackendException(Reason.VPN_NOT_AUTHORIZED);
+            if (hasActiveExternalVpn(service))
+                throw new BackendException(Reason.TUN_CREATION_ERROR);
             try (final ParcelFileDescriptor tun = builder.establish()) {
                 if (tun == null)
                     throw new BackendException(Reason.TUN_CREATION_ERROR);
@@ -405,6 +411,45 @@ public final class GoBackend implements Backend {
         }
     }
 
+    private static boolean isVpnPreparedSafe(@Nullable final Context ctx) {
+        if (ctx == null) return false;
+        try {
+            return android.net.VpnService.prepare(ctx) == null;
+        } catch (final Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static boolean hasActiveExternalVpn(@Nullable final Context ctx) {
+        if (ctx == null || Build.VERSION.SDK_INT < 30) return false;
+        try {
+            final android.net.ConnectivityManager cm =
+                    (android.net.ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return false;
+            final int myUid = android.os.Process.myUid();
+            final android.net.Network active = cm.getActiveNetwork();
+            if (active != null) {
+                final android.net.NetworkCapabilities caps = cm.getNetworkCapabilities(active);
+                if (caps != null && caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) {
+                    final int ownerUid = caps.getOwnerUid();
+                    if (ownerUid > 0 && ownerUid != myUid) return true;
+                }
+            }
+            final android.net.Network[] all = cm.getAllNetworks();
+            if (all != null) {
+                for (final android.net.Network net : all) {
+                    if (net == null) continue;
+                    final android.net.NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+                    if (caps != null && caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) {
+                        final int ownerUid = caps.getOwnerUid();
+                        if (ownerUid > 0 && ownerUid != myUid) return true;
+                    }
+                }
+            }
+        } catch (final Throwable ignored) {}
+        return false;
+    }
+
     /**
      * {@link android.net.VpnService} implementation for {@link GoBackend}
      */
@@ -442,15 +487,29 @@ public final class GoBackend implements Backend {
         public int onStartCommand(@Nullable final Intent intent, final int flags, final int startId) {
             vpnService.complete(this);
             if (intent == null || intent.getComponent() == null || !intent.getComponent().getPackageName().equals(getPackageName())) {
-                Log.d(TAG, "Service started by Always-on VPN feature");
-                if (alwaysOnCallback != null)
-                    alwaysOnCallback.alwaysOnTriggered();
+                if (isVpnPreparedSafe(this) && !hasActiveExternalVpn(this)) {
+                    Log.d(TAG, "Service started by Always-on VPN feature");
+                    if (alwaysOnCallback != null)
+                        alwaysOnCallback.alwaysOnTriggered();
+                } else {
+                    Log.i(TAG, "Always-on VPN trigger ignored: consent revoked or external VPN active");
+                    try {
+                        stopSelf(startId);
+                    } catch (final Throwable ignored) {}
+                    return START_NOT_STICKY;
+                }
             }
-            return super.onStartCommand(intent, flags, startId);
+            return START_NOT_STICKY;
         }
 
         @Override
         public void onRevoke() {
+            try {
+                final Context app = getApplicationContext();
+                Class.forName("org.colgram.core.ColgramWarpTunnel")
+                        .getMethod("yieldToExternalVpn", Context.class, String.class)
+                        .invoke(null, app != null ? app : this, "Разрешение Android VPN отозвано");
+            } catch (final Throwable ignored) {}
             try {
                 if (owner != null) {
                     final Tunnel tunnel = owner.currentTunnel;

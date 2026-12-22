@@ -2683,7 +2683,7 @@ public class ColgramSettingsActivity extends BaseFragment {
                 return;
             }
             if (error != null || !org.colgram.core.ColgramWarpTunnel.isUp()) {
-                org.colgram.core.ColgramWarpTunnel.engageBypassFailover(context, error, true);
+                org.colgram.core.ColgramWarpTunnel.engageBypassFailover(context, error, false);
                 String failoverMsg = org.colgram.core.ColgramWarpTunnel.failoverStatus();
                 if (getParentActivity() != null) {
                     ColgramUiKit.showNotice(context, R.drawable.msg_info,
@@ -2760,7 +2760,7 @@ public class ColgramSettingsActivity extends BaseFragment {
                     warpOperationsGate.finish(token);
                     return;
                 }
-                org.colgram.core.ColgramWarpTunnel.bringUp(context.getApplicationContext(), routeEpoch);
+                org.colgram.core.ColgramWarpTunnel.bringUp(context.getApplicationContext(), routeEpoch, true);
             } catch (Throwable failure) {
                 error = failure.getMessage() == null ? failure.toString() : failure.getMessage();
             }
@@ -2957,6 +2957,27 @@ public class ColgramSettingsActivity extends BaseFragment {
     private boolean isAndroidVpnActive() {
         Context context = getContext();
         if (context == null) return false;
+        android.net.NetworkCapabilities caps = null;
+        try {
+            android.net.ConnectivityManager manager = context.getSystemService(android.net.ConnectivityManager.class);
+            android.net.Network active = manager == null ? null : manager.getActiveNetwork();
+            caps = active == null ? null : manager.getNetworkCapabilities(active);
+        } catch (Throwable ignored) {
+            return false;
+        }
+        if (caps == null || !caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) {
+            return false;
+        }
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            try {
+                if (caps.getOwnerUid() == android.os.Process.myUid()) {
+                    return false;
+                }
+                if (caps.getOwnerUid() > 0) {
+                    return true;
+                }
+            } catch (Throwable ignored) {}
+        }
         boolean sysActiveOrStopping = netStateSnapActive ? netStateSnapSysActiveOrStopping
                 : org.colgram.core.ColgramCallSocksTunnel.isSystemDpiActiveOrStopping(context);
         String sysStatus = netStateSnapActive ? netStateSnapSysStatus
@@ -2967,24 +2988,7 @@ public class ColgramSettingsActivity extends BaseFragment {
                 || org.colgram.core.ColgramWarpTunnel.isUp()) {
             return false;
         }
-        try {
-            android.net.ConnectivityManager manager = context.getSystemService(android.net.ConnectivityManager.class);
-            android.net.Network active = manager == null ? null : manager.getActiveNetwork();
-            android.net.NetworkCapabilities caps = active == null ? null : manager.getNetworkCapabilities(active);
-            if (caps == null || !caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) {
-                return false;
-            }
-            if (android.os.Build.VERSION.SDK_INT >= 30) {
-                try {
-                    if (caps.getOwnerUid() == android.os.Process.myUid()) {
-                        return false;
-                    }
-                } catch (Throwable ignored) {}
-            }
-            return true;
-        } catch (Throwable ignored) {
-            return false;
-        }
+        return true;
     }
 
     /**

@@ -131,13 +131,21 @@ class TestCg46BootConflictContracts(unittest.TestCase):
         for sym in (
             "VpnService.SERVICE_INTERFACE",
             "shouldRestoreFromAlwaysOn(",
-            "return START_STICKY;",
+            "return START_NOT_STICKY;",
             "ColgramConfig.isExcludeStockTelegramFromVpn()",
             'addDisallowedApplication(STOCK_TELEGRAM_PACKAGE)',
             "NameNotFoundException",
         ):
             self.assertIn(sym, masque, f"ColgramMasqueVpnService missing {sym}")
         self.assertNotIn("builder.addDisallowedApplication(getPackageName())", masque)
+
+        for manifest_path in (
+            REPO / "colgram-core" / "src" / "main" / "AndroidManifest.xml",
+            REPO / "vendor" / "colgram-wireguard" / "src" / "main" / "AndroidManifest.xml",
+        ):
+            manifest = _read_norm(manifest_path)
+            self.assertIn("android.net.VpnService.SUPPORTS_ALWAYS_ON", manifest, f"Missing SUPPORTS_ALWAYS_ON in {manifest_path}")
+            self.assertIn('android:value="false"', manifest, f"SUPPORTS_ALWAYS_ON must be false in {manifest_path}")
 
         sing = _read_norm(SINGBOX / "ColgramVpnService.java")
         for sym in (
