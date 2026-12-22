@@ -4107,6 +4107,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
     if _afd_norm is not None and "// colgram-cg64-afd-schedule-gate" not in _afd_norm:
         eol_patch_fn(
             anim_file,
+            "    @AnyThread  // maybe ui thread only\n"
             "    private void scheduleNextGetFrame(boolean wait, boolean cancel) {\n"
             "        final boolean ignoreScheduleNext = loadFrameTask != null && !cancel\n"
             "            || (!PRERENDER_FRAME || nextRenderingBuffer2 != null && !(!scheduledForSeek && pendingSeekToUI >= 0)) && nextRenderingBuffer != null\n"
@@ -4145,6 +4146,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             "        return org.colgram.core.ColgramOptimizer.getRecommendedDecorativeFpsIntervalMs(ctx);\n"
             "    }\n"
             "\n"
+            "    @AnyThread  // maybe ui thread only\n"
             "    private void scheduleNextGetFrame(boolean wait, boolean cancel) {\n"
             "        if (renderingBuffer != null && colgramIsHardPausedNow()) {\n"
             "            return;\n"

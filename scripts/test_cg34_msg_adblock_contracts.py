@@ -630,6 +630,21 @@ class Cg34MsgAdblockContractsTest(unittest.TestCase):
             "        boolean antiDeleteMarked = org.colgram.core.ColgramConfig.isAntiDeleteHighlightEnabled()\n"
             "                && org.colgram.core.ColgramHookHandler.isMessageMarkedDeleted(currentAccount, deleteDialogId, deleteMessageId);"
         )
+        cg64_cmc_time_check = (
+            "        // colgram-cg64-reuse-marked-delete-time\n"
+            "        if (currentMessageObject != null\n"
+            "                && (colgramMarkedDeleteStateKnown\n"
+            "                        && colgramMarkedDeleteDialogId == currentMessageObject.getDialogId()\n"
+            "                        && colgramMarkedDeleteMessageId == currentMessageObject.getId()\n"
+            "                        ? colgramMarkedDeleteVisible\n"
+            "                        : (org.colgram.core.ColgramConfig.isAntiDeleteHighlightEnabled()\n"
+            "                                && org.colgram.core.ColgramHookHandler.isMessageMarkedDeleted(currentAccount, currentMessageObject.getDialogId(), currentMessageObject.getId())))) {"
+        )
+        cg34_cmc_time_check = (
+            "        if (currentMessageObject != null\n"
+            "                && org.colgram.core.ColgramConfig.isAntiDeleteHighlightEnabled()\n"
+            "                && org.colgram.core.ColgramHookHandler.isMessageMarkedDeleted(currentAccount, currentMessageObject.getDialogId(), currentMessageObject.getId())) {"
+        )
 
         with tempfile.TemporaryDirectory(prefix="cg34-msg-adblock-pre-") as tmp:
             work = Path(tmp)
@@ -647,6 +662,8 @@ class Cg34MsgAdblockContractsTest(unittest.TestCase):
                     norm = norm.replace(cg37_chat_field_ext, "", 1)
                 if rel == TARGET_RELS[4] and cg50_cmc_check2 in norm:
                     norm = norm.replace(cg50_cmc_check2, cg34_cmc_check2, 1)
+                if rel == TARGET_RELS[4] and cg64_cmc_time_check in norm:
+                    norm = norm.replace(cg64_cmc_time_check, cg34_cmc_time_check, 1)
                 expected_bytes = (norm.replace("\n", "\r\n") if use_crlf else norm).encode("utf-8")
                 live_shas[rel] = hashlib.sha256(expected_bytes).hexdigest()
                 for patched_blk, pre_blk, marker in strip_pairs[rel]:
