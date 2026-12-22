@@ -22,6 +22,7 @@ import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
 
 import javax.crypto.Cipher;
+import javax.crypto.Mac;
 import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 
@@ -35,6 +36,9 @@ public final class ColgramBackupCodec {
     static final byte[] STREAM_MAGIC = new byte[]{'C', 'G', 'B', '2'};
     static final byte FLAG_DEVICE_KEY = 0x00;
     static final byte FLAG_USER_PASSPHRASE = 0x01;
+    static final byte FLAG_DEVICE_KEY_HKDF = 0x02;
+    private static final byte[] HKDF_INFO_DEVICE_BACKUP =
+            "colgram-backup-hkdf-v1".getBytes(java.nio.charset.StandardCharsets.UTF_8);
     static final int SALT_LEN = 16;
     static final int HEADER_LEN = ENVELOPE_MAGIC.length + 1 + SALT_LEN;
     static final int STREAM_NONCE_PREFIX_LEN = 8;
@@ -236,6 +240,47 @@ public final class ColgramBackupCodec {
         return envelope[ENVELOPE_MAGIC.length] == FLAG_USER_PASSPHRASE;
     }
 
+    /**
+     * Single-pass RFC 5869 HKDF-SHA256 (extract + 1-block expand = 2 HMAC-SHA256 ops) for
+     * already high-entropy 256-bit AndroidKeyStore device keys. Avoids burning 210,000 PBKDF2
+     * iterations on every automatic snapshot while preserving domain separation and per-file salt.
+     */
+    static byte[] deriveDeviceKeyHkdf(char[] keyMaterial, byte[] salt) throws GeneralSecurityException {
+        if (keyMaterial == null || keyMaterial.length == 0) {
+            throw new GeneralSecurityException("Empty key material");
+        }
+        byte[] ikm = new byte[keyMaterial.length];
+        byte[] prk = null;
+        try {
+            for (int i = 0; i < keyMaterial.length; i++) {
+                ikm[i] = (byte) (keyMaterial[i] & 0xFF);
+            }
+            Mac mac = Mac.getInstance("HmacSHA256");
+            byte[] effectiveSalt = (salt != null && salt.length > 0) ? salt : new byte[32];
+            mac.init(new SecretKeySpec(effectiveSalt, "HmacSHA256"));
+            prk = mac.doFinal(ikm);
+
+            mac.init(new SecretKeySpec(prk, "HmacSHA256"));
+            mac.update(HKDF_INFO_DEVICE_BACKUP);
+            mac.update((byte) 0x01);
+            return mac.doFinal();
+        } finally {
+            ColgramCryptoVault.zeroize(ikm);
+            ColgramCryptoVault.zeroize(prk);
+        }
+    }
+
+    private static byte[] deriveBackupKeyForFlags(byte flags, char[] keyMaterial, byte[] salt)
+            throws GeneralSecurityException {
+        if (flags == FLAG_DEVICE_KEY_HKDF) {
+            return deriveDeviceKeyHkdf(keyMaterial, salt);
+        }
+        if (flags == FLAG_DEVICE_KEY || flags == FLAG_USER_PASSPHRASE) {
+            return ColgramCryptoVault.deriveKey(keyMaterial, salt);
+        }
+        throw new GeneralSecurityException("Invalid backup flags: " + (flags & 0xFF));
+    }
+
     public static byte[] encryptEnvelope(byte[] snapshotPlain, char[] keyMaterial, boolean userPassphrase)
             throws GeneralSecurityException {
         if (snapshotPlain == null || snapshotPlain.length == 0) {
@@ -245,12 +290,13 @@ public final class ColgramBackupCodec {
             throw new GeneralSecurityException("Empty key material");
         }
         byte[] salt = ColgramCryptoVault.newSalt();
+        byte flags = userPassphrase ? FLAG_USER_PASSPHRASE : FLAG_DEVICE_KEY_HKDF;
         byte[] header = new byte[HEADER_LEN];
         System.arraycopy(ENVELOPE_MAGIC, 0, header, 0, ENVELOPE_MAGIC.length);
-        header[ENVELOPE_MAGIC.length] = userPassphrase ? FLAG_USER_PASSPHRASE : FLAG_DEVICE_KEY;
+        header[ENVELOPE_MAGIC.length] = flags;
         System.arraycopy(salt, 0, header, ENVELOPE_MAGIC.length + 1, SALT_LEN);
 
-        byte[] key = ColgramCryptoVault.deriveKey(keyMaterial, salt);
+        byte[] key = deriveBackupKeyForFlags(flags, keyMaterial, salt);
         try {
             byte[] iv = new byte[GCM_IV_LEN];
             RANDOM.nextBytes(iv);
@@ -290,8 +336,9 @@ public final class ColgramBackupCodec {
         if (envelope[HEADER_LEN] != VAULT_BLOB_MAGIC) {
             throw new GeneralSecurityException("bad vault blob");
         }
+        byte flags = envelope[ENVELOPE_MAGIC.length];
         byte[] salt = Arrays.copyOfRange(envelope, ENVELOPE_MAGIC.length + 1, HEADER_LEN);
-        byte[] key = ColgramCryptoVault.deriveKey(keyMaterial, salt);
+        byte[] key = deriveBackupKeyForFlags(flags, keyMaterial, salt);
         try {
             Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
             SecretKeySpec k = new SecretKeySpec(key, "AES");
@@ -580,13 +627,14 @@ public final class ColgramBackupCodec {
         byte[] salt = ColgramCryptoVault.newSalt();
         byte[] noncePrefix = new byte[STREAM_NONCE_PREFIX_LEN];
         RANDOM.nextBytes(noncePrefix);
+        byte flags = userPassphrase ? FLAG_USER_PASSPHRASE : FLAG_DEVICE_KEY_HKDF;
         byte[] header = new byte[STREAM_HEADER_LEN];
         System.arraycopy(STREAM_MAGIC, 0, header, 0, STREAM_MAGIC.length);
-        header[STREAM_MAGIC.length] = userPassphrase ? FLAG_USER_PASSPHRASE : FLAG_DEVICE_KEY;
+        header[STREAM_MAGIC.length] = flags;
         System.arraycopy(salt, 0, header, STREAM_MAGIC.length + 1, SALT_LEN);
         System.arraycopy(noncePrefix, 0, header, STREAM_MAGIC.length + 1 + SALT_LEN, STREAM_NONCE_PREFIX_LEN);
 
-        byte[] key = ColgramCryptoVault.deriveKey(keyMaterial, salt);
+        byte[] key = deriveBackupKeyForFlags(flags, keyMaterial, salt);
         ChunkedAeadOutputStream aeadOut = null;
         try {
             out.write(header);
@@ -642,12 +690,12 @@ public final class ColgramBackupCodec {
             throw new GeneralSecurityException("Invalid Colgram stream backup header");
         }
         byte flags = header[STREAM_MAGIC.length];
-        if (flags != FLAG_DEVICE_KEY && flags != FLAG_USER_PASSPHRASE) {
+        if (flags != FLAG_DEVICE_KEY && flags != FLAG_USER_PASSPHRASE && flags != FLAG_DEVICE_KEY_HKDF) {
             throw new GeneralSecurityException("Invalid stream backup flags");
         }
         byte[] salt = Arrays.copyOfRange(header, STREAM_MAGIC.length + 1, STREAM_MAGIC.length + 1 + SALT_LEN);
         byte[] noncePrefix = Arrays.copyOfRange(header, STREAM_MAGIC.length + 1 + SALT_LEN, STREAM_HEADER_LEN);
-        byte[] key = ColgramCryptoVault.deriveKey(keyMaterial, salt);
+        byte[] key = deriveBackupKeyForFlags(flags, keyMaterial, salt);
         ChunkedAeadInputStream aeadIn = null;
         try {
             aeadIn = new ChunkedAeadInputStream(in, key, header, noncePrefix);

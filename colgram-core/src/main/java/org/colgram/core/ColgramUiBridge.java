@@ -2,7 +2,9 @@ package org.colgram.core;
 
 import android.app.Activity;
 import android.app.Application;
+import android.content.ComponentCallbacks2;
 import android.content.Context;
+import android.content.res.Configuration;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -163,6 +165,7 @@ public final class ColgramUiBridge {
                         }
                         try { ColgramProxyManager.onAppBackgrounded(); } catch (Throwable ignored) {}
                         try { ColgramForegroundService.onAppBackgrounded(); } catch (Throwable ignored) {}
+                        triggerBackgroundDurabilityDrain(activity);
                         try { ColgramPersistentBackup.scheduleAutoBackup(activity); } catch (Throwable ignored) {}
                         try { ColgramStorageCapEnforcer.onAppBackgrounded(activity); } catch (Throwable ignored) {}
                     } else if (isCurrent(activity)) {
@@ -182,10 +185,36 @@ public final class ColgramUiBridge {
                     }
                 }
             });
+            try {
+                final Application appRef = app;
+                app.registerComponentCallbacks(new ComponentCallbacks2() {
+                    @Override
+                    public void onTrimMemory(int level) {
+                        if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+                            triggerBackgroundDurabilityDrain(appRef);
+                        }
+                    }
+
+                    @Override
+                    public void onConfigurationChanged(Configuration newConfig) {}
+
+                    @Override
+                    public void onLowMemory() {
+                        triggerBackgroundDurabilityDrain(appRef);
+                    }
+                });
+            } catch (Throwable ignored) {}
             registered = true;
         } catch (Throwable t) {
             Log.w(TAG, "could not register activity lifecycle callbacks: " + t.getMessage());
         }
+    }
+
+    /** Offloads CryoVault coalescer + CryoPrefs durability flush strictly off the UI thread. */
+    public static void triggerBackgroundDurabilityDrain(Context ctx) {
+        try {
+            ColgramCryoWriteCoalescer.drainAllBackgroundAsync(ctx);
+        } catch (Throwable ignored) {}
     }
 
     private static boolean isCurrent(Activity activity) {

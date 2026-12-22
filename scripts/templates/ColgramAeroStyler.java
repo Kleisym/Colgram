@@ -681,11 +681,11 @@ public final class ColgramAeroStyler {
             strokeCol = cachedRowStrokeNormal;
         }
 
-        if (cardBg != 0) {
+        if ((cardBg >>> 24) != 0) {
             ROW_CARD_PAINT.setColor(cardBg);
             canvas.drawRoundRect(ROW_RECT, radius, radius, ROW_CARD_PAINT);
         }
-        if (strokeCol != 0) {
+        if ((strokeCol >>> 24) != 0) {
             ROW_STROKE_PAINT.setStrokeWidth(cachedRowStrokeW);
             ROW_STROKE_PAINT.setColor(strokeCol);
             canvas.drawRoundRect(ROW_RECT, radius, radius, ROW_STROKE_PAINT);
@@ -900,6 +900,23 @@ public final class ColgramAeroStyler {
         private boolean cachedDark;
         private boolean cachedCyber;
         private float cachedDensity;
+        private Context trimCallbackCtx;
+        private final android.content.ComponentCallbacks2 trimCallbacks = new android.content.ComponentCallbacks2() {
+            @Override
+            public void onTrimMemory(int level) {
+                if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+                    releaseCachedBitmap();
+                }
+            }
+
+            @Override
+            public void onConfigurationChanged(android.content.res.Configuration newConfig) {}
+
+            @Override
+            public void onLowMemory() {
+                releaseCachedBitmap();
+            }
+        };
 
         public AmbientMenuBackdropView(Context ctx) {
             super(ctx);
@@ -940,10 +957,12 @@ public final class ColgramAeroStyler {
             super.onSizeChanged(w, h, oldw, oldh);
             if (w <= 0 || h <= 0
                     || !org.colgram.core.ColgramDesignConfig.isMenuEffectsEnabled()
-                    || org.colgram.core.ColgramConfig.getLiveWallpaperStyle() == org.colgram.core.ColgramLiveWallpaper.STYLE_OFF
-                    || org.telegram.messenger.ApplicationLoader.mainInterfacePaused
-                    || !org.colgram.core.ColgramOptimizer.snapshotMotionState(getContext())) {
+                    || org.colgram.core.ColgramConfig.getLiveWallpaperStyle() == org.colgram.core.ColgramLiveWallpaper.STYLE_OFF) {
                 releaseCachedBitmap();
+                return;
+            }
+            if (org.telegram.messenger.ApplicationLoader.mainInterfacePaused
+                    || !org.colgram.core.ColgramOptimizer.snapshotMotionState(getContext())) {
                 return;
             }
             try {
@@ -960,9 +979,8 @@ public final class ColgramAeroStyler {
         @Override
         protected void onWindowVisibilityChanged(int visibility) {
             super.onWindowVisibilityChanged(visibility);
-            if (visibility != VISIBLE || org.telegram.messenger.ApplicationLoader.mainInterfacePaused) {
-                releaseCachedBitmap();
-            } else {
+            // Retain the 0.25x cached bitmap across chat open/close; freed on detach or TRIM_MEMORY_UI_HIDDEN.
+            if (visibility == VISIBLE && !org.telegram.messenger.ApplicationLoader.mainInterfacePaused) {
                 invalidate();
             }
         }
@@ -970,9 +988,7 @@ public final class ColgramAeroStyler {
         @Override
         protected void onVisibilityChanged(View changedView, int visibility) {
             super.onVisibilityChanged(changedView, visibility);
-            if (visibility != VISIBLE || !isShown()) {
-                releaseCachedBitmap();
-            } else {
+            if (visibility == VISIBLE && isShown()) {
                 invalidate();
             }
         }
@@ -980,12 +996,27 @@ public final class ColgramAeroStyler {
         @Override
         protected void onAttachedToWindow() {
             super.onAttachedToWindow();
+            if (trimCallbackCtx == null && getContext() != null) {
+                Context app = getContext().getApplicationContext();
+                if (app != null) {
+                    try {
+                        app.registerComponentCallbacks(trimCallbacks);
+                        trimCallbackCtx = app;
+                    } catch (Throwable ignored) {}
+                }
+            }
             invalidate();
         }
 
         @Override
         protected void onDetachedFromWindow() {
             super.onDetachedFromWindow();
+            if (trimCallbackCtx != null) {
+                try {
+                    trimCallbackCtx.unregisterComponentCallbacks(trimCallbacks);
+                } catch (Throwable ignored) {}
+                trimCallbackCtx = null;
+            }
             releaseCachedBitmap();
         }
 
@@ -1003,7 +1034,6 @@ public final class ColgramAeroStyler {
             if (!isAttachedToWindow() || getWindowVisibility() != VISIBLE
                     || org.telegram.messenger.ApplicationLoader.mainInterfacePaused
                     || !org.colgram.core.ColgramOptimizer.snapshotMotionState(getContext())) {
-                releaseCachedBitmap();
                 return;
             }
             boolean dark = Theme.isCurrentThemeDark();

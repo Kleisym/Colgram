@@ -1294,7 +1294,108 @@ def _patch_pillar3_local_read_watermark(repo_path: str, eol_patch_fn) -> None:
     )
 
     # 5. Clamp in MessagesStorage.putDialogsInternal & TL_channelFull handler ONLY when Ghost Read is ON
-    #    (CG28: hole-aware unread_count clamping so uncached messages in messages_holes never collapse to 0/1)
+    #    (CG28: hole-aware unread_count clamping; CG64: per-MessagesStorage LRU cache invalidated on message/read mutations)
+    if os.path.isfile(ms_path):
+        _ms_norm = open(ms_path, "r", encoding="utf-8", errors="ignore").read().replace("\r\n", "\n")
+        if "// colgram-cg64-unread-clamp-lru" not in _ms_norm and "private final LongSparseIntArray dialogIsForumTyped = new LongSparseIntArray();" in _ms_norm:
+            _eol_replace(
+                ms_path,
+                "    private final LongSparseIntArray dialogIsForumTyped = new LongSparseIntArray();",
+                (
+                    "    private final LongSparseIntArray dialogIsForumTyped = new LongSparseIntArray();\n"
+                    "    // colgram-cg64-unread-clamp-lru\n"
+                    "    private final java.util.LinkedHashMap<String, Integer> colgramClampedUnreadLru =\n"
+                    "            new java.util.LinkedHashMap<String, Integer>(64, 0.75f, true) {\n"
+                    "                @Override\n"
+                    "                protected boolean removeEldestEntry(java.util.Map.Entry<String, Integer> eldest) {\n"
+                    "                    return size() > 128;\n"
+                    "                }\n"
+                    "            };\n"
+                    "    private final java.util.HashMap<Long, java.util.ArrayList<String>> colgramClampedUnreadKeysByUid = new java.util.HashMap<>();\n\n"
+                    "    private void colgramInvalidateClampedUnread(long uid) {\n"
+                    "        if (colgramClampedUnreadLru.isEmpty()) return;\n"
+                    "        java.util.ArrayList<String> keys = colgramClampedUnreadKeysByUid.remove(uid);\n"
+                    "        if (keys != null) {\n"
+                    "            for (int i = 0; i < keys.size(); i++) {\n"
+                    "                colgramClampedUnreadLru.remove(keys.get(i));\n"
+                    "            }\n"
+                    "        }\n"
+                    "    }\n\n"
+                    "    private int colgramQueryUnreadAfterLocalMaxCached(long uid, int localMax, int serverMax) throws Exception {\n"
+                    "        String lruKey = uid + \":\" + localMax + \":\" + serverMax;\n"
+                    "        Integer cached = colgramClampedUnreadLru.get(lruKey);\n"
+                    "        if (cached != null) {\n"
+                    "            return cached;\n"
+                    "        }\n"
+                    "        int count = 0;\n"
+                    "        SQLiteCursor uc = null;\n"
+                    "        try {\n"
+                    '            uc = database.queryFinalized("SELECT COUNT(*) FROM messages_v2 WHERE uid = ? AND mid > ? AND out = 0 AND read_state IN(0,2)", uid, localMax);\n'
+                    "            if (uc.next()) {\n"
+                    "                count = uc.intValue(0);\n"
+                    "            }\n"
+                    "        } finally {\n"
+                    "            if (uc != null) {\n"
+                    "                uc.dispose();\n"
+                    "            }\n"
+                    "        }\n"
+                    "        colgramClampedUnreadLru.put(lruKey, count);\n"
+                    "        java.util.ArrayList<String> byUid = colgramClampedUnreadKeysByUid.get(uid);\n"
+                    "        if (byUid == null) {\n"
+                    "            byUid = new java.util.ArrayList<>(2);\n"
+                    "            colgramClampedUnreadKeysByUid.put(uid, byUid);\n"
+                    "        }\n"
+                    "        if (!byUid.contains(lruKey)) {\n"
+                    "            byUid.add(lruKey);\n"
+                    "        }\n"
+                    "        return count;\n"
+                    "    }"
+                ),
+                "MessagesStorage add per-instance (uid, localMax, serverMax) clampedUnread LRU cache (CG64)",
+                eol_patch_fn,
+                marker="// colgram-cg64-unread-clamp-lru",
+            )
+        if "// colgram-cg64-lru-inv-putmsg" not in _ms_norm and "                    dids.add(key);\n                    if (exists) {" in _ms_norm:
+            _eol_replace(
+                ms_path,
+                "                    dids.add(key);\n                    if (exists) {",
+                "                    dids.add(key);\n                    colgramInvalidateClampedUnread(key); // colgram-cg64-lru-inv-putmsg\n                    if (exists) {",
+                "MessagesStorage.putMessagesInternal invalidate clampedUnread LRU on message writes (CG64)",
+                eol_patch_fn,
+                marker="// colgram-cg64-lru-inv-putmsg",
+            )
+        if "// colgram-cg64-lru-inv-read" not in _ms_norm and "                    database.executeFast(String.format(Locale.US, \"UPDATE messages_v2 SET read_state = read_state | 1 WHERE uid = %d AND mid > 0 AND mid <= %d AND read_state IN(0,2) AND out = 0\", key, messageId)).stepThis().dispose();" in _ms_norm:
+            _eol_replace(
+                ms_path,
+                "                    database.executeFast(String.format(Locale.US, \"UPDATE messages_v2 SET read_state = read_state | 1 WHERE uid = %d AND mid > 0 AND mid <= %d AND read_state IN(0,2) AND out = 0\", key, messageId)).stepThis().dispose();",
+                "                    database.executeFast(String.format(Locale.US, \"UPDATE messages_v2 SET read_state = read_state | 1 WHERE uid = %d AND mid > 0 AND mid <= %d AND read_state IN(0,2) AND out = 0\", key, messageId)).stepThis().dispose();\n                    colgramInvalidateClampedUnread(key); // colgram-cg64-lru-inv-read",
+                "MessagesStorage.markMessagesAsReadInternal invalidate clampedUnread LRU on inbox read update (CG64)",
+                eol_patch_fn,
+                marker="// colgram-cg64-lru-inv-read",
+            )
+    _ms_has_lru = os.path.isfile(ms_path) and "// colgram-cg64-unread-clamp-lru" in open(ms_path, "r", encoding="utf-8", errors="ignore").read()
+    _put_dialogs_unread_block = (
+        "                                if (!colgramHasHole) {\n"
+        "                                    int colgramUnread = colgramQueryUnreadAfterLocalMaxCached(dialog.id, colgramLocalMax, colgramServerReadMax);\n"
+        "                                    dialog.unread_count = Math.min(dialog.unread_count, colgramUnread);\n"
+        "                                } else {\n"
+    ) if _ms_has_lru else (
+        "                                if (!colgramHasHole) {\n"
+        "                                    int colgramUnread = 0;\n"
+        "                                    SQLiteCursor colgramUc = null;\n"
+        "                                    try {\n"
+        '                                        colgramUc = database.queryFinalized("SELECT COUNT(*) FROM messages_v2 WHERE uid = ? AND mid > ? AND out = 0 AND read_state IN(0,2)", dialog.id, colgramLocalMax);\n'
+        "                                        if (colgramUc.next()) {\n"
+        "                                            colgramUnread = colgramUc.intValue(0);\n"
+        "                                        }\n"
+        "                                    } finally {\n"
+        "                                        if (colgramUc != null) {\n"
+        "                                            colgramUc.dispose();\n"
+        "                                        }\n"
+        "                                    }\n"
+        "                                    dialog.unread_count = Math.min(dialog.unread_count, colgramUnread);\n"
+        "                                } else {\n"
+    )
     _upgrade_or_patch(
         ms_path,
         (
@@ -1394,21 +1495,7 @@ def _patch_pillar3_local_read_watermark(repo_path: str, eol_patch_fn) -> None:
             "                                        colgramHc.dispose();\n"
             "                                    }\n"
             "                                }\n"
-            "                                if (!colgramHasHole) {\n"
-            "                                    int colgramUnread = 0;\n"
-            "                                    SQLiteCursor colgramUc = null;\n"
-            "                                    try {\n"
-            '                                        colgramUc = database.queryFinalized("SELECT COUNT(*) FROM messages_v2 WHERE uid = ? AND mid > ? AND out = 0 AND read_state IN(0,2)", dialog.id, colgramLocalMax);\n'
-            "                                        if (colgramUc.next()) {\n"
-            "                                            colgramUnread = colgramUc.intValue(0);\n"
-            "                                        }\n"
-            "                                    } finally {\n"
-            "                                        if (colgramUc != null) {\n"
-            "                                            colgramUc.dispose();\n"
-            "                                        }\n"
-            "                                    }\n"
-            "                                    dialog.unread_count = Math.min(dialog.unread_count, colgramUnread);\n"
-            "                                } else {\n"
+            + _put_dialogs_unread_block +
             "                                    int colgramLocallyRead = 0;\n"
             "                                    SQLiteCursor colgramRc = null;\n"
             "                                    try {\n"
@@ -1434,6 +1521,61 @@ def _patch_pillar3_local_read_watermark(repo_path: str, eol_patch_fn) -> None:
         "MessagesStorage.putDialogsInternal hole-aware Ghost-gated clamp against ColgramLocalReadStore",
         eol_patch_fn,
         marker="boolean colgramHasHole = false;",
+    )
+    if _ms_has_lru:
+        _eol_replace(
+            ms_path,
+            (
+                "                                if (!colgramHasHole) {\n"
+                "                                    int colgramUnread = 0;\n"
+                "                                    SQLiteCursor colgramUc = null;\n"
+                "                                    try {\n"
+                '                                        colgramUc = database.queryFinalized("SELECT COUNT(*) FROM messages_v2 WHERE uid = ? AND mid > ? AND out = 0 AND read_state IN(0,2)", dialog.id, colgramLocalMax);\n'
+                "                                        if (colgramUc.next()) {\n"
+                "                                            colgramUnread = colgramUc.intValue(0);\n"
+                "                                        }\n"
+                "                                    } finally {\n"
+                "                                        if (colgramUc != null) {\n"
+                "                                            colgramUc.dispose();\n"
+                "                                        }\n"
+                "                                    }\n"
+                "                                    dialog.unread_count = Math.min(dialog.unread_count, colgramUnread);\n"
+                "                                } else {"
+            ),
+            (
+                "                                if (!colgramHasHole) {\n"
+                "                                    int colgramUnread = colgramQueryUnreadAfterLocalMaxCached(dialog.id, colgramLocalMax, colgramServerReadMax);\n"
+                "                                    dialog.unread_count = Math.min(dialog.unread_count, colgramUnread);\n"
+                "                                } else {"
+            ),
+            "MessagesStorage.putDialogsInternal use clampedUnread LRU cache (CG64)",
+            eol_patch_fn,
+            marker="colgramQueryUnreadAfterLocalMaxCached(dialog.id, colgramLocalMax, colgramServerReadMax)",
+        )
+    _ch_full_unread_block = (
+        "                            int colgramServerChReadMax = info.read_inbox_max_id;\n"
+        "                            info.read_inbox_max_id = colgramChannelLocalMax;\n"
+        "                            if (info.unread_count > 0) {\n"
+        "                                int colgramUnread = colgramQueryUnreadAfterLocalMaxCached(-info.id, colgramChannelLocalMax, colgramServerChReadMax);\n"
+        "                                info.unread_count = Math.min(info.unread_count, colgramUnread);\n"
+        "                            }\n"
+    ) if _ms_has_lru else (
+        "                            info.read_inbox_max_id = colgramChannelLocalMax;\n"
+        "                            if (info.unread_count > 0) {\n"
+        "                                int colgramUnread = 0;\n"
+        "                                SQLiteCursor colgramUc = null;\n"
+        "                                try {\n"
+        '                                    colgramUc = database.queryFinalized("SELECT COUNT(*) FROM messages_v2 WHERE uid = ? AND mid > ? AND out = 0 AND read_state IN(0,2)", -info.id, colgramChannelLocalMax);\n'
+        "                                    if (colgramUc.next()) {\n"
+        "                                        colgramUnread = colgramUc.intValue(0);\n"
+        "                                    }\n"
+        "                                } finally {\n"
+        "                                    if (colgramUc != null) {\n"
+        "                                        colgramUc.dispose();\n"
+        "                                    }\n"
+        "                                }\n"
+        "                                info.unread_count = Math.min(info.unread_count, colgramUnread);\n"
+        "                            }\n"
     )
     _upgrade_or_patch(
         ms_path,
@@ -1465,6 +1607,33 @@ def _patch_pillar3_local_read_watermark(repo_path: str, eol_patch_fn) -> None:
                 "                    }\n"
                 '                    cursor = database.queryFinalized("SELECT inbox_max, outbox_max FROM dialogs WHERE did = " + (-info.id));'
             ),
+            (
+                "                if (info instanceof TLRPC.TL_channelFull) {\n"
+                "                    int colgramChannelLocalMax = org.colgram.core.ColgramLocalReadStore.getLocalReadMax(ApplicationLoader.applicationContext, currentAccount, -info.id);\n"
+                "                    if (colgramChannelLocalMax > 0) {\n"
+                "                        if (info.read_inbox_max_id >= colgramChannelLocalMax) {\n"
+                "                            org.colgram.core.ColgramLocalReadStore.clearIfCaughtUp(ApplicationLoader.applicationContext, currentAccount, -info.id, info.read_inbox_max_id);\n"
+                "                        } else if (org.colgram.core.ColgramConfig.isGhostReadEnabled()) {\n"
+                "                            info.read_inbox_max_id = colgramChannelLocalMax;\n"
+                "                            if (info.unread_count > 0) {\n"
+                "                                int colgramUnread = 0;\n"
+                "                                SQLiteCursor colgramUc = null;\n"
+                "                                try {\n"
+                '                                    colgramUc = database.queryFinalized("SELECT COUNT(*) FROM messages_v2 WHERE uid = ? AND mid > ? AND out = 0 AND read_state IN(0,2)", -info.id, colgramChannelLocalMax);\n'
+                "                                    if (colgramUc.next()) {\n"
+                "                                        colgramUnread = colgramUc.intValue(0);\n"
+                "                                    }\n"
+                "                                } finally {\n"
+                "                                    if (colgramUc != null) {\n"
+                "                                        colgramUc.dispose();\n"
+                "                                    }\n"
+                "                                }\n"
+                "                                info.unread_count = Math.min(info.unread_count, colgramUnread);\n"
+                "                            }\n"
+                "                        }\n"
+                "                    }\n"
+                '                    cursor = database.queryFinalized("SELECT inbox_max, outbox_max FROM dialogs WHERE did = " + (-info.id));'
+            ) if _ms_has_lru else "",
         ),
         (
             "                if (info instanceof TLRPC.TL_channelFull) {\n"
@@ -1477,29 +1646,14 @@ def _patch_pillar3_local_read_watermark(repo_path: str, eol_patch_fn) -> None:
             "                        if (info.read_inbox_max_id >= colgramChannelLocalMax) {\n"
             "                            org.colgram.core.ColgramLocalReadStore.clearIfCaughtUp(ApplicationLoader.applicationContext, currentAccount, -info.id, info.read_inbox_max_id);\n"
             "                        } else if (org.colgram.core.ColgramConfig.isGhostReadEnabled()) {\n"
-            "                            info.read_inbox_max_id = colgramChannelLocalMax;\n"
-            "                            if (info.unread_count > 0) {\n"
-            "                                int colgramUnread = 0;\n"
-            "                                SQLiteCursor colgramUc = null;\n"
-            "                                try {\n"
-            '                                    colgramUc = database.queryFinalized("SELECT COUNT(*) FROM messages_v2 WHERE uid = ? AND mid > ? AND out = 0 AND read_state IN(0,2)", -info.id, colgramChannelLocalMax);\n'
-            "                                    if (colgramUc.next()) {\n"
-            "                                        colgramUnread = colgramUc.intValue(0);\n"
-            "                                    }\n"
-            "                                } finally {\n"
-            "                                    if (colgramUc != null) {\n"
-            "                                        colgramUc.dispose();\n"
-            "                                    }\n"
-            "                                }\n"
-            "                                info.unread_count = Math.min(info.unread_count, colgramUnread);\n"
-            "                            }\n"
+            + _ch_full_unread_block +
             "                        }\n"
             "                    }\n"
             '                    cursor = database.queryFinalized("SELECT inbox_max, outbox_max FROM dialogs WHERE did = " + (-info.id));'
         ),
         "MessagesStorage TL_channelFull Ghost-gated clamp read_inbox_max_id & unread_count",
         eol_patch_fn,
-        marker="} else if (org.colgram.core.ColgramConfig.isGhostReadEnabled()) {\n                            info.read_inbox_max_id = colgramChannelLocalMax;",
+        marker="colgramQueryUnreadAfterLocalMaxCached(-info.id, colgramChannelLocalMax, colgramServerChReadMax)" if _ms_has_lru else "} else if (org.colgram.core.ColgramConfig.isGhostReadEnabled()) {\n                            info.read_inbox_max_id = colgramChannelLocalMax;",
     )
 
     # 6. Firewall hygiene: guard markPollVotesAsRead (top-of-method, unique marker), LocationController res.pts > 0,

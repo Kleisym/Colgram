@@ -1981,6 +1981,7 @@ public final class ColgramStorageCapEnforcer {
                     db = ColgramDatabase.getInstance(appCtx);
                 } catch (Throwable ignored) {}
             }
+            List<long[]> evictedShadowTriples = db != null ? new ArrayList<>() : null;
             for (FileMeta meta : previews) {
                 if (current <= hardCapBytes) break;
                 File f = meta.file;
@@ -1990,15 +1991,18 @@ public final class ColgramStorageCapEnforcer {
                 if (f.delete()) {
                     current -= len;
                     report.shadowPreviewsEvictedBytes += len;
-                    if (db != null) {
+                    if (evictedShadowTriples != null) {
                         long[] parsed = parseShadowPreviewKeyWithAccount(fileName);
                         if (parsed != null) {
-                            try {
-                                db.clearShadowPreviewPath((int) parsed[0], parsed[1], (int) parsed[2]);
-                            } catch (Throwable ignored) {}
+                            evictedShadowTriples.add(parsed);
                         }
                     }
                 }
+            }
+            if (db != null && evictedShadowTriples != null && !evictedShadowTriples.isEmpty()) {
+                try {
+                    db.clearShadowPreviewPathsBatch(evictedShadowTriples);
+                } catch (Throwable ignored) {}
             }
         }
         return current - startBytes;

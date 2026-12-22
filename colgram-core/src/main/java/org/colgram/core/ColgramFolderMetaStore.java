@@ -35,6 +35,7 @@ public final class ColgramFolderMetaStore {
     private static final Object LOCK = new Object();
     private static volatile SharedPreferences prefs;
     private static volatile Object prefListener;
+    private static volatile boolean internalWrite = false;
 
     private static final ConcurrentHashMap<Integer, Boolean> tagsEnabledCache = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Integer, List<Integer>> orderCache = new ConcurrentHashMap<>();
@@ -106,7 +107,7 @@ public final class ColgramFolderMetaStore {
         if (sp == null) return;
         if (prefListener == null) {
             prefListener = (SharedPreferences.OnSharedPreferenceChangeListener) (sharedPreferences, key) -> {
-                if (sharedPreferences == null) return;
+                if (internalWrite || sharedPreferences == null) return;
                 synchronized (LOCK) {
                     loadAllLocked(sharedPreferences);
                 }
@@ -216,12 +217,22 @@ public final class ColgramFolderMetaStore {
         return tagsEnabledCache.containsKey(normAccount(account));
     }
 
+    private static void applyInternal(SharedPreferences.Editor ed) {
+        if (ed == null) return;
+        internalWrite = true;
+        try {
+            ed.apply();
+        } finally {
+            internalWrite = false;
+        }
+    }
+
     public static void setLocalFolderTagsEnabled(int account, boolean enabled) {
         int acc = normAccount(account);
         tagsEnabledCache.put(acc, enabled);
         SharedPreferences sp = prefs;
         if (sp != null) {
-            sp.edit().putBoolean(PREFIX_TAGS_ENABLED + acc, enabled).apply();
+            applyInternal(sp.edit().putBoolean(PREFIX_TAGS_ENABLED + acc, enabled));
         }
     }
 
@@ -257,12 +268,12 @@ public final class ColgramFolderMetaStore {
         if (color < 0) {
             colorCache.remove(suffix);
             if (sp != null) {
-                sp.edit().remove(PREFIX_COLOR + suffix).apply();
+                applyInternal(sp.edit().remove(PREFIX_COLOR + suffix));
             }
         } else {
             colorCache.put(suffix, color);
             if (sp != null) {
-                sp.edit().putInt(PREFIX_COLOR + suffix, color).apply();
+                applyInternal(sp.edit().putInt(PREFIX_COLOR + suffix, color));
             }
         }
     }
@@ -285,22 +296,20 @@ public final class ColgramFolderMetaStore {
         if (safeText.isEmpty() || (safeEnt.isEmpty() && !noAnimate)) {
             richTitleCache.remove(suffix);
             if (sp != null) {
-                sp.edit()
+                applyInternal(sp.edit()
                         .remove(PREFIX_TITLE_TEXT + suffix)
                         .remove(PREFIX_TITLE_ENTITIES + suffix)
-                        .remove(PREFIX_TITLE_NOANIMATE + suffix)
-                        .apply();
+                        .remove(PREFIX_TITLE_NOANIMATE + suffix));
             }
             return;
         }
         RichTitle rt = new RichTitle(safeText, safeEnt, noAnimate);
         richTitleCache.put(suffix, rt);
         if (sp != null) {
-            sp.edit()
+            applyInternal(sp.edit()
                     .putString(PREFIX_TITLE_TEXT + suffix, safeText)
                     .putString(PREFIX_TITLE_ENTITIES + suffix, safeEnt)
-                    .putBoolean(PREFIX_TITLE_NOANIMATE + suffix, noAnimate)
-                    .apply();
+                    .putBoolean(PREFIX_TITLE_NOANIMATE + suffix, noAnimate));
         }
     }
 
@@ -393,7 +402,7 @@ public final class ColgramFolderMetaStore {
         if (order == null || order.isEmpty()) {
             orderCache.remove(acc);
             if (sp != null) {
-                sp.edit().remove(PREFIX_ORDER + acc).apply();
+                applyInternal(sp.edit().remove(PREFIX_ORDER + acc));
             }
             return;
         }
@@ -410,7 +419,7 @@ public final class ColgramFolderMetaStore {
         }
         orderCache.put(acc, deduped);
         if (sp != null) {
-            sp.edit().putString(PREFIX_ORDER + acc, csv.toString()).apply();
+            applyInternal(sp.edit().putString(PREFIX_ORDER + acc, csv.toString()));
         }
     }
 
@@ -486,6 +495,7 @@ public final class ColgramFolderMetaStore {
         synchronized (LOCK) {
             prefs = null;
             prefListener = null;
+            internalWrite = false;
             tagsEnabledCache.clear();
             orderCache.clear();
             colorCache.clear();

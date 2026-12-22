@@ -70,16 +70,28 @@ public final class ColgramLocalTranslator {
     private static volatile boolean diskLoaded = false;
     private static final AtomicBoolean persistScheduled = new AtomicBoolean(false);
 
-    private static final ExecutorService EXEC = Executors.newFixedThreadPool(2, r -> {
-        Thread t = new Thread(() -> {
-            try {
-                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
-            } catch (Throwable ignored) {}
-            r.run();
-        }, "colgram-local-translate");
-        t.setDaemon(true);
-        return t;
-    });
+    private static final ExecutorService EXEC = createMainExecutor();
+
+    private static ExecutorService createMainExecutor() {
+        ThreadPoolExecutor pool = new ThreadPoolExecutor(
+                2,
+                2,
+                30L,
+                TimeUnit.SECONDS,
+                new LinkedBlockingQueue<>(),
+                r -> {
+                    Thread t = new Thread(() -> {
+                        try {
+                            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+                        } catch (Throwable ignored) {}
+                        r.run();
+                    }, "colgram-local-translate");
+                    t.setDaemon(true);
+                    return t;
+                });
+        pool.allowCoreThreadTimeOut(true);
+        return pool;
+    }
 
     private static final ExecutorService CHUNK_EXEC = createChunkExecutor();
     private static final ScheduledThreadPoolExecutor PERSIST_SCHEDULER = createPersistScheduler();

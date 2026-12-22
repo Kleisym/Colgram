@@ -75,7 +75,20 @@ public class ColgramPluginManager {
             new java.util.concurrent.CopyOnWriteArrayList<>();
     private static final java.util.regex.Pattern ON_MESSAGE_DEF_PATTERN =
             java.util.regex.Pattern.compile("^\\s*(?:async\\s+)?def\\s+on_message\\s*\\(");
+    private static final Map<String, java.util.regex.Pattern> METADATA_PATTERNS = buildMetadataPatterns();
+    private static final String KEY_EXTERA_SHIM_STAMP = "extera_compat_shim_stamp";
+    private static final String KEY_EXTERA_SHIM_SIZE = "extera_compat_shim_size";
     private static final ExecutorService PLUGIN_TASK_EXECUTOR = createBoundedPluginExecutor();
+
+    private static Map<String, java.util.regex.Pattern> buildMetadataPatterns() {
+        Map<String, java.util.regex.Pattern> m = new HashMap<>();
+        String[] keys = {"__name__", "__description__", "__author__", "__version__", "__command__", "__min_version__"};
+        for (String key : keys) {
+            m.put(key, java.util.regex.Pattern.compile(
+                    "^" + key + "\\s*=\\s*[\"'](.+?)[\"']", java.util.regex.Pattern.MULTILINE));
+        }
+        return Collections.unmodifiableMap(m);
+    }
     private static volatile android.os.Handler cachedMainHandler;
     private static volatile boolean initialized = false;
     private static final java.util.concurrent.atomic.AtomicBoolean initInProgress =
@@ -228,9 +241,16 @@ public class ColgramPluginManager {
                     }
                 } catch (Throwable ignored) {}
 
-                installExteraCompatShim(internalPluginsDir);
                 installBundledCatalog();
-                reloadPlugins();
+                if (hasAnyUserPluginFiles(internalPluginsDir, externalPluginsDir, legacyPublicPluginsDir)) {
+                    installExteraCompatShim(internalPluginsDir);
+                    reloadPlugins();
+                } else {
+                    synchronized (loadedPlugins) {
+                        loadedPlugins.clear();
+                        activeCommands.clear();
+                    }
+                }
                 initialized = true;
             } catch (Throwable err) {
                 Log.e(TAG, "Failed to initialize ColgramPluginManager", err);
@@ -275,48 +295,79 @@ public class ColgramPluginManager {
                 || "chat_exporter.py".equals(fileName);
     }
 
+    private static boolean dirHasUserPluginFiles(File dir) {
+        if (dir == null || !dir.isDirectory()) return false;
+        String[] names = dir.list();
+        if (names == null || names.length == 0) return false;
+        for (String name : names) {
+            if (name == null || "extera_compat.py".equals(name)) continue;
+            String low = name.toLowerCase(java.util.Locale.ROOT);
+            if (low.endsWith(".py") || low.endsWith(".plugin")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasAnyUserPluginFiles(File... dirs) {
+        if (dirs == null) return false;
+        for (File d : dirs) {
+            if (dirHasUserPluginFiles(d)) return true;
+        }
+        return false;
+    }
+
     public static void reloadPlugins() {
         List<PluginInfo> snapshot;
         synchronized (RELOAD_LOCK) {
             if (internalPluginsDir == null) return;
 
-            SharedPreferences prefs = appContext != null ? appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) : null;
+            if (!hasAnyUserPluginFiles(internalPluginsDir, externalPluginsDir, legacyPublicPluginsDir)) {
+                synchronized (loadedPlugins) {
+                    loadedPlugins.clear();
+                    activeCommands.clear();
+                }
+                snapshot = Collections.emptyList();
+            } else {
+                installExteraCompatShim(internalPluginsDir);
+                SharedPreferences prefs = appContext != null ? appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) : null;
 
-            // Register internal plugins directory in Python sys.path
-            ColgramPythonEngine.addPythonPath(internalPluginsDir.getAbsolutePath());
-            if (externalPluginsDir != null && externalPluginsDir.exists()) {
-                ColgramPythonEngine.addPythonPath(externalPluginsDir.getAbsolutePath());
-            }
-            if (legacyPublicPluginsDir != null && legacyPublicPluginsDir.exists()) {
-                ColgramPythonEngine.addPythonPath(legacyPublicPluginsDir.getAbsolutePath());
-            }
+                // Register internal plugins directory in Python sys.path
+                ColgramPythonEngine.addPythonPath(internalPluginsDir.getAbsolutePath());
+                if (externalPluginsDir != null && externalPluginsDir.exists()) {
+                    ColgramPythonEngine.addPythonPath(externalPluginsDir.getAbsolutePath());
+                }
+                if (legacyPublicPluginsDir != null && legacyPublicPluginsDir.exists()) {
+                    ColgramPythonEngine.addPythonPath(legacyPublicPluginsDir.getAbsolutePath());
+                }
 
-            // Build fresh lists/maps completely off-lock during disk I/O so readers never see empty/partial state.
-            List<PluginInfo> nextPlugins = new ArrayList<>();
-            Map<String, PluginInfo> nextCommands = new HashMap<>();
-            java.util.Set<String> seenFileNames = new java.util.HashSet<>();
+                // Build fresh lists/maps completely off-lock during disk I/O so readers never see empty/partial state.
+                List<PluginInfo> nextPlugins = new ArrayList<>();
+                Map<String, PluginInfo> nextCommands = new HashMap<>();
+                java.util.Set<String> seenFileNames = new java.util.HashSet<>();
 
-            normalizePluginExtensions(internalPluginsDir);
-            normalizePluginExtensions(externalPluginsDir);
-            normalizePluginExtensionsToTarget(legacyPublicPluginsDir, internalPluginsDir);
-            scanDir(internalPluginsDir, prefs, nextPlugins, nextCommands, seenFileNames);
-            if (externalPluginsDir != null && externalPluginsDir.exists()) {
-                scanDir(externalPluginsDir, prefs, nextPlugins, nextCommands, seenFileNames);
-            }
-            if (legacyPublicPluginsDir != null && legacyPublicPluginsDir.exists()) {
-                scanDir(legacyPublicPluginsDir, prefs, nextPlugins, nextCommands, seenFileNames);
-            }
+                normalizePluginExtensions(internalPluginsDir);
+                normalizePluginExtensions(externalPluginsDir);
+                normalizePluginExtensionsToTarget(legacyPublicPluginsDir, internalPluginsDir);
+                scanDir(internalPluginsDir, prefs, nextPlugins, nextCommands, seenFileNames);
+                if (externalPluginsDir != null && externalPluginsDir.exists()) {
+                    scanDir(externalPluginsDir, prefs, nextPlugins, nextCommands, seenFileNames);
+                }
+                if (legacyPublicPluginsDir != null && legacyPublicPluginsDir.exists()) {
+                    scanDir(legacyPublicPluginsDir, prefs, nextPlugins, nextCommands, seenFileNames);
+                }
 
-            // Atomically swap published plugin list & command map under the shared loadedPlugins monitor.
-            synchronized (loadedPlugins) {
-                loadedPlugins.clear();
-                loadedPlugins.addAll(nextPlugins);
-                activeCommands.clear();
-                activeCommands.putAll(nextCommands);
-            }
-            snapshot = Collections.unmodifiableList(new ArrayList<>(nextPlugins));
-            if (ColgramPythonEngine.isPythonReady()) {
-                syncActiveExteraPlugins();
+                // Atomically swap published plugin list & command map under the shared loadedPlugins monitor.
+                synchronized (loadedPlugins) {
+                    loadedPlugins.clear();
+                    loadedPlugins.addAll(nextPlugins);
+                    activeCommands.clear();
+                    activeCommands.putAll(nextCommands);
+                }
+                snapshot = Collections.unmodifiableList(new ArrayList<>(nextPlugins));
+                if (ColgramPythonEngine.isPythonReady()) {
+                    syncActiveExteraPlugins();
+                }
             }
         }
         for (ReloadListener listener : reloadListeners) {
@@ -476,11 +527,14 @@ public class ColgramPluginManager {
         }
     }
 
-    /** Pull a module-level string constant (`__name__ = "..."`) out of the file head. */
+    /** Pull a module-level string constant (`__name__ = "..."`) out of the file head using pre-compiled patterns. */
     private static String stringConst(String head, String varName) {
-        java.util.regex.Matcher m = java.util.regex.Pattern.compile(
-                "^" + varName + "\\s*=\\s*[\"'](.+?)[\"']", java.util.regex.Pattern.MULTILINE)
-                .matcher(head);
+        java.util.regex.Pattern pat = METADATA_PATTERNS.get(varName);
+        if (pat == null) {
+            pat = java.util.regex.Pattern.compile(
+                    "^" + varName + "\\s*=\\s*[\"'](.+?)[\"']", java.util.regex.Pattern.MULTILINE);
+        }
+        java.util.regex.Matcher m = pat.matcher(head);
         return m.find() ? m.group(1) : null;
     }
 
@@ -707,12 +761,26 @@ public class ColgramPluginManager {
         ColgramPythonEngine.sendMessage(account, dialogId, info);
     }
 
-    private static final java.util.concurrent.ExecutorService PLUGIN_EXECUTOR =
-            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
-                Thread t = new Thread(r, "colgram-plugin-worker");
-                t.setDaemon(true);
-                return t;
-            });
+    private static final java.util.concurrent.ExecutorService PLUGIN_EXECUTOR = createIdleExpiringPluginSingleExecutor();
+
+    private static java.util.concurrent.ExecutorService createIdleExpiringPluginSingleExecutor() {
+        ThreadPoolExecutor pool = new ThreadPoolExecutor(
+                1, 1, 30L, TimeUnit.SECONDS,
+                new LinkedBlockingQueue<>(PLUGIN_TASK_QUEUE_CAPACITY),
+                r -> {
+                    Thread t = new Thread(() -> {
+                        try {
+                            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+                        } catch (Throwable ignored) {}
+                        r.run();
+                    }, "colgram-plugin-worker");
+                    t.setDaemon(true);
+                    return t;
+                },
+                new ThreadPoolExecutor.DiscardOldestPolicy());
+        pool.allowCoreThreadTimeOut(true);
+        return pool;
+    }
 
     private static void executePluginCommand(int account, long dialogId, PluginInfo plugin, String cmd, String args) {
         if (dialogId == 0L) return;
@@ -1102,6 +1170,17 @@ public class ColgramPluginManager {
      *
      * Also exports COLGRAM_PLUGINS_DIR so the Python bootstrap can locate it.
      */
+    private static String resolveAppVersionStamp(Context ctx) {
+        if (ctx == null) return "0";
+        try {
+            android.content.pm.PackageInfo pi = ctx.getPackageManager().getPackageInfo(ctx.getPackageName(), 0);
+            if (pi != null) {
+                return (pi.versionName != null ? pi.versionName : "0") + ":" + pi.lastUpdateTime;
+            }
+        } catch (Throwable ignored) {}
+        return "0";
+    }
+
     private static void installExteraCompatShim(File dir) {
         if (dir == null || appContext == null) return;
         try {
@@ -1109,14 +1188,29 @@ public class ColgramPluginManager {
             System.setProperty("COLGRAM_PLUGINS_DIR", dir.getAbsolutePath());
 
             File out = new File(dir, "extera_compat.py");
+            String currentStamp = resolveAppVersionStamp(appContext);
+            SharedPreferences sp = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            String savedStamp = sp != null ? ColgramConfig.safeGetString(sp, KEY_EXTERA_SHIM_STAMP, "") : "";
+            long savedSize = sp != null ? ColgramConfig.safeGetLong(sp, KEY_EXTERA_SHIM_SIZE, -1L) : -1L;
+            if (out.isFile() && out.length() > 0L && savedSize == out.length() && currentStamp.equals(savedStamp)) {
+                return;
+            }
+            long written = 0L;
             try (java.io.InputStream in = appContext.getAssets().open("plugins/extera_compat.py");
                  java.io.FileOutputStream fos = new java.io.FileOutputStream(out, false)) {
                 byte[] buf = new byte[8192];
                 int n;
                 while ((n = in.read(buf)) > 0) {
                     fos.write(buf, 0, n);
+                    written += n;
                 }
                 fos.flush();
+            }
+            if (sp != null) {
+                sp.edit()
+                        .putString(KEY_EXTERA_SHIM_STAMP, currentStamp)
+                        .putLong(KEY_EXTERA_SHIM_SIZE, written)
+                        .apply();
             }
             Log.i(TAG, "exteraGram compat shim installed at " + out.getAbsolutePath());
         } catch (Throwable t) {

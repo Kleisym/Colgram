@@ -1,5 +1,12 @@
 package org.colgram.core;
 
+import java.io.BufferedInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.InetAddress;
+import java.net.Proxy;
+import java.net.URL;
 import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
@@ -9,13 +16,18 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import javax.net.ssl.HttpsURLConnection;
 
 /**
  * Keyless, parallel multi-source live internet search, instant live market/math resolver,
@@ -68,11 +80,105 @@ public final class ColgramAiWebSearch {
     private static final Pattern JSON_KV_RELATED_REV = Pattern.compile("\"Text\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"[\\s\\S]*?\"FirstURL\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"");
     private static final Pattern MATH_EXTRACT = Pattern.compile("^[\\s()0-9.,+\\-*/^]+$");
 
-    private static final ExecutorService SEARCH_POOL = Executors.newFixedThreadPool(4, r -> {
-        Thread t = new Thread(r, "colgram-ai-search");
-        t.setDaemon(true);
-        return t;
-    });
+    private static final int MAX_HTML_BYTES = 262_144;
+    private static final int SEARCH_CONNECT_TIMEOUT_MS = 2200;
+    private static final int SEARCH_READ_TIMEOUT_MS = 2800;
+    private static final int MAX_SEARCH_CACHE_ENTRIES = 64;
+    private static final int MAX_RAW_CACHE_ENTRIES = 24;
+    private static final long CACHE_TTL_FINANCE_MS = 5L * 60_000L;
+    private static final long CACHE_TTL_NEWS_MS = 10L * 60_000L;
+    private static final long CACHE_TTL_SEARCH_MS = 30L * 60_000L;
+
+    private static final class CacheEntry<T> {
+        final T value;
+        final long expiresAtMs;
+
+        CacheEntry(T value, long expiresAtMs) {
+            this.value = value;
+            this.expiresAtMs = expiresAtMs;
+        }
+    }
+
+    private static final class SearchCtx {
+        final AtomicBoolean cancelled = new AtomicBoolean(false);
+        final Set<HttpURLConnection> activeConns =
+                Collections.newSetFromMap(new ConcurrentHashMap<>());
+
+        void cancelAll() {
+            cancelled.set(true);
+            for (HttpURLConnection conn : activeConns) {
+                try {
+                    conn.disconnect();
+                } catch (Throwable ignored) {}
+            }
+            activeConns.clear();
+        }
+    }
+
+    private static final Object CACHE_LOCK = new Object();
+    private static final LinkedHashMap<String, CacheEntry<List<SearchHit>>> SEARCH_CACHE =
+            new LinkedHashMap<String, CacheEntry<List<SearchHit>>>(32, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, CacheEntry<List<SearchHit>>> eldest) {
+                    return size() > MAX_SEARCH_CACHE_ENTRIES;
+                }
+            };
+    private static final LinkedHashMap<String, CacheEntry<String>> RAW_CACHE =
+            new LinkedHashMap<String, CacheEntry<String>>(16, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, CacheEntry<String>> eldest) {
+                    return size() > MAX_RAW_CACHE_ENTRIES;
+                }
+            };
+
+    private static final ExecutorService SEARCH_POOL = createSearchPool();
+
+    private static ExecutorService createSearchPool() {
+        ThreadPoolExecutor pool = new ThreadPoolExecutor(
+                4,
+                4,
+                30L,
+                TimeUnit.SECONDS,
+                new LinkedBlockingQueue<>(),
+                r -> {
+                    Thread t = new Thread(r, "colgram-ai-search");
+                    t.setDaemon(true);
+                    return t;
+                });
+        pool.allowCoreThreadTimeOut(true);
+        return pool;
+    }
+
+    private static List<SearchHit> copyHits(List<SearchHit> src) {
+        List<SearchHit> out = new ArrayList<>(src.size());
+        for (SearchHit h : src) {
+            if (h == null) continue;
+            SearchHit c = new SearchHit(h.title, h.url, h.snippet, h.source);
+            c.pageExcerpt = h.pageExcerpt;
+            out.add(c);
+        }
+        return out;
+    }
+
+    private static List<SearchHit> getCachedSearch(String key) {
+        long now = System.currentTimeMillis();
+        synchronized (CACHE_LOCK) {
+            CacheEntry<List<SearchHit>> e = SEARCH_CACHE.get(key);
+            if (e == null) return null;
+            if (now >= e.expiresAtMs) {
+                SEARCH_CACHE.remove(key);
+                return null;
+            }
+            return copyHits(e.value);
+        }
+    }
+
+    private static void putCachedSearch(String key, List<SearchHit> hits, long ttlMs) {
+        if (hits == null || hits.isEmpty() || ttlMs <= 0L) return;
+        synchronized (CACHE_LOCK) {
+            SEARCH_CACHE.put(key, new CacheEntry<>(copyHits(hits), System.currentTimeMillis() + ttlMs));
+        }
+    }
 
     private ColgramAiWebSearch() {}
 
@@ -82,6 +188,15 @@ public final class ColgramAiWebSearch {
             return Collections.emptyList();
         }
         int limit = Math.max(1, Math.min(8, maxResults));
+        boolean isFinance = looksLikeFinanceQuery(query);
+        boolean isNews = looksLikeNewsQuery(query);
+        String cacheKey = (isFinance ? rawQuery.trim() : query).toLowerCase(Locale.ROOT)
+                + "|" + limit + "|" + (fetchTopPages ? 1 : 0);
+        List<SearchHit> cached = getCachedSearch(cacheKey);
+        if (cached != null) {
+            return cached;
+        }
+
         Map<String, SearchHit> merged = new LinkedHashMap<>();
         boolean cyrillic = containsCyrillic(query);
 
@@ -93,23 +208,28 @@ public final class ColgramAiWebSearch {
 
         // Fast-path: for currency / crypto conversion queries, fetch ONLY live structured market/FX APIs
         // so we never waste 25 seconds scraping unrelated SEO pages or flooding the model with noise.
-        if (looksLikeFinanceQuery(query)) {
+        if (isFinance) {
             List<SearchHit> liveFin = fetchLiveFinanceHits(rawQuery);
             if (!liveFin.isEmpty()) {
                 addAllUnique(merged, liveFin);
                 List<SearchHit> fastOut = new ArrayList<>(merged.values());
-                return fastOut.size() > limit ? new ArrayList<>(fastOut.subList(0, limit)) : fastOut;
+                if (fastOut.size() > limit) {
+                    fastOut = new ArrayList<>(fastOut.subList(0, limit));
+                }
+                putCachedSearch(cacheKey, fastOut, CACHE_TTL_FINANCE_MS);
+                return fastOut;
             }
         }
 
         // Launch live web engines in parallel with bounded timeout so offline/blocked providers never stall UX.
+        final SearchCtx engineCtx = new SearchCtx();
         List<Callable<List<SearchHit>>> tasks = new ArrayList<>();
-        if (looksLikeNewsQuery(query)) {
-            tasks.add(() -> fetchLiveNewsHits(query, cyrillic, limit));
+        if (isNews) {
+            tasks.add(() -> fetchLiveNewsHits(query, cyrillic, limit, engineCtx));
         }
         tasks.add(() -> {
             String bingLocale = cyrillic ? "&setlang=ru&cc=ru" : "&setlang=en&cc=us";
-            String rss = fetchText("https://www.bing.com/search?q=" + urlEncode(query) + "&format=rss" + bingLocale);
+            String rss = fetchText("https://www.bing.com/search?q=" + urlEncode(query) + "&format=rss" + bingLocale, engineCtx);
             return parseBingRssXml(rss, limit);
         });
         tasks.add(() -> {
@@ -117,35 +237,35 @@ public final class ColgramAiWebSearch {
             String wikiRichUrl = "https://" + wikiHost + "/w/api.php?action=query&generator=search&gsrsearch="
                     + urlEncode(query) + "&gsrlimit=" + Math.min(4, limit)
                     + "&prop=extracts|info&inprop=url&exintro=1&explaintext=1&exchars=750&format=json&utf8=1";
-            List<SearchHit> wiki = parseWikipediaGeneratorJson(fetchText(wikiRichUrl), wikiHost, limit);
-            if (wiki.isEmpty()) {
+            List<SearchHit> wiki = parseWikipediaGeneratorJson(fetchText(wikiRichUrl, engineCtx), wikiHost, limit);
+            if (wiki.isEmpty() && !engineCtx.cancelled.get()) {
                 String wikiUrl = "https://" + wikiHost + "/w/api.php?action=query&list=search&srsearch="
                         + urlEncode(query) + "&utf8=1&format=json&srlimit=" + Math.min(4, limit);
-                wiki = parseWikipediaJson(fetchText(wikiUrl), wikiHost, limit);
+                wiki = parseWikipediaJson(fetchText(wikiUrl, engineCtx), wikiHost, limit);
             }
-            if (wiki.isEmpty() && cyrillic) {
+            if (wiki.isEmpty() && cyrillic && !engineCtx.cancelled.get()) {
                 String enRichUrl = "https://en.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch="
                         + urlEncode(query) + "&gsrlimit=2&prop=extracts|info&inprop=url&exintro=1&explaintext=1&exchars=600&format=json&utf8=1";
-                wiki = parseWikipediaGeneratorJson(fetchText(enRichUrl), "en.wikipedia.org", 2);
+                wiki = parseWikipediaGeneratorJson(fetchText(enRichUrl, engineCtx), "en.wikipedia.org", 2);
             }
             return wiki;
         });
         tasks.add(() -> {
             String iaUrl = "https://api.duckduckgo.com/?q=" + urlEncode(query)
                     + "&format=json&no_html=1&skip_disambig=1";
-            List<SearchHit> ia = parseDuckDuckGoInstantJson(fetchText(iaUrl), limit);
-            if (ia.isEmpty()) {
-                String ddgHtml = fetchText("https://html.duckduckgo.com/html/?q=" + urlEncode(query));
+            List<SearchHit> ia = parseDuckDuckGoInstantJson(fetchText(iaUrl, engineCtx), limit);
+            if (ia.isEmpty() && !engineCtx.cancelled.get()) {
+                String ddgHtml = fetchText("https://html.duckduckgo.com/html/?q=" + urlEncode(query), engineCtx);
                 ia = parseDuckDuckGoHtml(ddgHtml, limit);
-                if (ia.isEmpty()) {
-                    ia = parseDuckDuckGoLite(fetchText("https://lite.duckduckgo.com/lite/?q=" + urlEncode(query)), limit);
+                if (ia.isEmpty() && !engineCtx.cancelled.get()) {
+                    ia = parseDuckDuckGoLite(fetchText("https://lite.duckduckgo.com/lite/?q=" + urlEncode(query), engineCtx), limit);
                 }
             }
             return ia;
         });
         if (!cyrillic || query.toLowerCase(Locale.ROOT).matches(".*(ai|llm|python|java|rust|git|api|linux|qwen|deepseek|docker|code).*")) {
             tasks.add(() -> parseHnAlgoliaJson(
-                    fetchText("https://hn.algolia.com/api/v1/search?query=" + urlEncode(query) + "&hitsPerPage=3"),
+                    fetchText("https://hn.algolia.com/api/v1/search?query=" + urlEncode(query) + "&hitsPerPage=3", engineCtx),
                     limit));
         }
 
@@ -161,7 +281,10 @@ public final class ColgramAiWebSearch {
                     } catch (Throwable ignored) {}
                 }
             }
-        } catch (Throwable ignored) {}
+        } catch (Throwable ignored) {
+        } finally {
+            engineCtx.cancelAll();
+        }
 
         List<SearchHit> filtered = new ArrayList<>();
         for (SearchHit hit : merged.values()) {
@@ -176,6 +299,7 @@ public final class ColgramAiWebSearch {
 
         // Parallel full-article reading of top external hits (up to 3) to eliminate truncated snippets.
         if (fetchTopPages && !out.isEmpty()) {
+            final SearchCtx pageCtx = new SearchCtx();
             List<Callable<Void>> pageTasks = new ArrayList<>();
             int pagesToRead = Math.min(3, out.size());
             for (int i = 0; i < pagesToRead; i++) {
@@ -188,7 +312,7 @@ public final class ColgramAiWebSearch {
                         && hit.url.startsWith("http")
                         && hit.pageExcerpt.length() < 300) {
                     pageTasks.add(() -> {
-                        String html = fetchText(hit.url);
+                        String html = fetchText(hit.url, pageCtx);
                         if (!html.isEmpty()) {
                             String cleaned = extractCleanPageText(html, 2200);
                             if (cleaned.length() > hit.pageExcerpt.length()) {
@@ -202,8 +326,14 @@ public final class ColgramAiWebSearch {
             if (!pageTasks.isEmpty()) {
                 try {
                     SEARCH_POOL.invokeAll(pageTasks, 3600L, TimeUnit.MILLISECONDS);
-                } catch (Throwable ignored) {}
+                } catch (Throwable ignored) {
+                } finally {
+                    pageCtx.cancelAll();
+                }
             }
+        }
+        if (!out.isEmpty()) {
+            putCachedSearch(cacheKey, out, isNews ? CACHE_TTL_NEWS_MS : CACHE_TTL_SEARCH_MS);
         }
         return out;
     }
@@ -262,18 +392,18 @@ public final class ColgramAiWebSearch {
                 || l.contains("it ") || l.contains(" ит ") || l.contains("news") || l.contains("headlines");
     }
 
-    private static List<SearchHit> fetchLiveNewsHits(String query, boolean cyrillic, int limit) {
+    private static List<SearchHit> fetchLiveNewsHits(String query, boolean cyrillic, int limit, SearchCtx ctx) {
         List<SearchHit> out = new ArrayList<>();
         String l = query.toLowerCase(Locale.ROOT);
         boolean wantsIt = l.contains("it") || l.contains("ит") || l.contains("технолог") || l.contains("ии") || l.contains("ai");
         if (wantsIt) {
-            String habr = fetchText("https://habr.com/ru/rss/news/?fl=ru");
+            String habr = fetchTextWithTtl("https://habr.com/ru/rss/news/?fl=ru", ctx, CACHE_TTL_NEWS_MS);
             out.addAll(parseNewsRssXml(habr, "Habr", Math.min(3, limit)));
         }
         String gnewsUrl = cyrillic
                 ? "https://news.google.com/rss?hl=ru&gl=RU&ceid=RU:ru"
                 : "https://news.google.com/rss?hl=en-US&gl=US&ceid=US:en";
-        String gnews = fetchText(gnewsUrl);
+        String gnews = fetchTextWithTtl(gnewsUrl, ctx, CACHE_TTL_NEWS_MS);
         out.addAll(parseNewsRssXml(gnews, "Google News", Math.max(2, limit - out.size())));
         if (out.size() > limit) {
             return new ArrayList<>(out.subList(0, limit));
@@ -345,11 +475,14 @@ public final class ColgramAiWebSearch {
                 || STRICT_MONEY_SIGN.matcher(query).find()
                 || query.toLowerCase(Locale.ROOT).contains("usdt");
         if (wantsFiat) {
-            String fx = fetchText("https://open.er-api.com/v6/latest/USD");
+            String fx = fetchTextWithTtl("https://open.er-api.com/v6/latest/USD", null, CACHE_TTL_FINANCE_MS);
             out.addAll(parseExchangeRateJson(fx, query));
         }
         if (wantsCrypto) {
-            String cg = fetchText("https://api.coingecko.com/api/v3/simple/price?ids=bitcoin,ethereum,the-open-network,tether&vs_currencies=usd,rub,eur");
+            String cg = fetchTextWithTtl(
+                    "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin,ethereum,the-open-network,tether&vs_currencies=usd,rub,eur",
+                    null,
+                    CACHE_TTL_FINANCE_MS);
             out.addAll(parseCoinGeckoPriceJson(cg, query));
         }
         return out;
@@ -724,7 +857,8 @@ public final class ColgramAiWebSearch {
 
     public static String extractCleanPageText(String html, int maxChars) {
         if (html == null || html.isEmpty()) return "";
-        String body = SCRIPT_STYLE_STRIP.matcher(html).replaceAll(" ");
+        String boundedHtml = html.length() > MAX_HTML_BYTES ? html.substring(0, MAX_HTML_BYTES) : html;
+        String body = SCRIPT_STYLE_STRIP.matcher(boundedHtml).replaceAll(" ");
         StringBuilder sb = new StringBuilder();
         Matcher pm = PARAGRAPH_SPLIT.matcher(body);
         while (pm.find() && sb.length() < maxChars) {
@@ -838,13 +972,133 @@ public final class ColgramAiWebSearch {
         }
     }
 
-    private static String fetchText(String url) {
-        try {
-            ColgramHttp.Response resp = ColgramHttp.get(url);
-            if (resp != null && resp.code >= 200 && resp.code < 300 && resp.body != null) {
-                return resp.body;
+    private static String fetchTextWithTtl(String url, SearchCtx ctx, long ttlMs) {
+        long now = System.currentTimeMillis();
+        synchronized (CACHE_LOCK) {
+            CacheEntry<String> e = RAW_CACHE.get(url);
+            if (e != null) {
+                if (now < e.expiresAtMs) {
+                    return e.value;
+                }
+                RAW_CACHE.remove(url);
             }
+        }
+        String body = fetchText(url, ctx);
+        if (!body.isEmpty() && ttlMs > 0L) {
+            synchronized (CACHE_LOCK) {
+                RAW_CACHE.put(url, new CacheEntry<>(body, System.currentTimeMillis() + ttlMs));
+            }
+        }
+        return body;
+    }
+
+    private static String fetchText(String url, SearchCtx ctx) {
+        if (url == null || url.isEmpty()) return "";
+        if ((ctx != null && ctx.cancelled.get()) || Thread.currentThread().isInterrupted()) {
+            return "";
+        }
+        Proxy proxy = null;
+        try {
+            proxy = ColgramHttp.pickRelayProxy();
         } catch (Throwable ignored) {}
+        String body = fetchTextBoundedOnce(url, proxy, ctx);
+        if (body.isEmpty()
+                && proxy != null
+                && (ctx == null || !ctx.cancelled.get())
+                && !Thread.currentThread().isInterrupted()
+                && ColgramLocalTranslator.shouldAllowNoProxyFallback()) {
+            body = fetchTextBoundedOnce(url, Proxy.NO_PROXY, ctx);
+        }
+        return body;
+    }
+
+    private static String fetchTextBoundedOnce(String startUrl, Proxy proxy, SearchCtx ctx) {
+        String currentUrl = startUrl;
+        Proxy effectiveProxy = proxy != null ? proxy : Proxy.NO_PROXY;
+        for (int hop = 0; hop <= 3; hop++) {
+            if ((ctx != null && ctx.cancelled.get()) || Thread.currentThread().isInterrupted()) {
+                return "";
+            }
+            HttpURLConnection conn = null;
+            try {
+                URL url = new URL(currentUrl);
+                String proto = url.getProtocol();
+                if (!"https".equalsIgnoreCase(proto) && !"http".equalsIgnoreCase(proto)) {
+                    return "";
+                }
+                if (!ColgramLocalTranslator.isProxyAllowedUnderPolicy(
+                        effectiveProxy,
+                        ColgramConfig.isMaxAnonymityEnabled(),
+                        ColgramHttp.isExternalAnonymizingVpnActive())) {
+                    return "";
+                }
+                conn = (HttpURLConnection) url.openConnection(effectiveProxy);
+                conn.setInstanceFollowRedirects(false);
+                if (conn instanceof HttpsURLConnection) {
+                    InetAddress via = null;
+                    try {
+                        via = ColgramDohResolver.resolveOrNull(url.getHost());
+                    } catch (Throwable ignored) {}
+                    if (via != null || effectiveProxy.type() == Proxy.Type.SOCKS) {
+                        conn = ColgramPinnedConnection.create((HttpsURLConnection) conn, url, via, effectiveProxy);
+                    } else if (ColgramLocalTranslator.shouldFailClosedWhenUnpinned(via, effectiveProxy)) {
+                        conn.disconnect();
+                        return "";
+                    }
+                }
+                if (ctx != null) {
+                    ctx.activeConns.add(conn);
+                    if (ctx.cancelled.get()) {
+                        return "";
+                    }
+                }
+                conn.setRequestMethod("GET");
+                conn.setConnectTimeout(SEARCH_CONNECT_TIMEOUT_MS);
+                conn.setReadTimeout(SEARCH_READ_TIMEOUT_MS);
+                conn.setRequestProperty("User-Agent", ColgramPolymorphicStealth.pickBrowserUserAgent());
+                conn.setRequestProperty("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,application/json;q=0.8,*/*;q=0.7");
+                int code = conn.getResponseCode();
+                if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                    String loc = conn.getHeaderField("Location");
+                    if (loc == null || loc.isEmpty()) return "";
+                    URL nextUrl = new URL(url, loc);
+                    if ("https".equalsIgnoreCase(url.getProtocol()) && !"https".equalsIgnoreCase(nextUrl.getProtocol())) {
+                        return "";
+                    }
+                    currentUrl = nextUrl.toString();
+                    continue;
+                }
+                if (code < 200 || code >= 300) {
+                    return "";
+                }
+                try (InputStream is = new BufferedInputStream(conn.getInputStream());
+                     ByteArrayOutputStream bos = new ByteArrayOutputStream(8192)) {
+                    byte[] buf = new byte[8192];
+                    int total = 0;
+                    int n;
+                    while (total < MAX_HTML_BYTES) {
+                        if ((ctx != null && ctx.cancelled.get()) || Thread.currentThread().isInterrupted()) {
+                            return "";
+                        }
+                        int toRead = Math.min(buf.length, MAX_HTML_BYTES - total);
+                        n = is.read(buf, 0, toRead);
+                        if (n == -1) break;
+                        bos.write(buf, 0, n);
+                        total += n;
+                    }
+                    return bos.toString("UTF-8");
+                }
+            } catch (Throwable ignored) {
+                return "";
+            } finally {
+                if (conn != null) {
+                    if (ctx != null) {
+                        ctx.activeConns.remove(conn);
+                    }
+                    try { conn.disconnect(); } catch (Throwable ignored) {}
+                }
+            }
+        }
         return "";
     }
 

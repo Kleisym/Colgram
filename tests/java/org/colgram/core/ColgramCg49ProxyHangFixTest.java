@@ -357,8 +357,8 @@ public final class ColgramCg49ProxyHangFixTest {
                 "Secondary DC keeps 120s Doze keepalive");
         check(ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_ECO, true)[0] <= 45,
                 "Main-DC ECO keepalive idle must be <= 45s");
-        check(ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_DOZE, true)[0] <= 45,
-                "Main-DC Doze keepalive idle must be <= 45s");
+        check(ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_DOZE, true)[0] == 90,
+                "CG64: Main-DC Doze keepalive idle stretched to 90s");
         checkEq(24, ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_ACTIVE, true)[0],
                 "Main-DC ACTIVE keepalive stays 24s");
 

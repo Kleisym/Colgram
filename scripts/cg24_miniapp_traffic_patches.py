@@ -155,6 +155,280 @@ def _patch_bot_web_view_sheet(repo_path: str, eol_patch_fn=None) -> None:
         marker="fw.closeKeepingContent();",
     )
 
+    # 5. CG64 TOP-3: pauseTimers()/resumeTimers() coordination & colgramSetHostPaused(boolean)
+    _patch_eol_variants(
+        path,
+        [
+            """    public boolean isColgramFloatingPinned() {
+        return colgramFloatingWindow != null;
+    }""",
+        ],
+        """    public boolean isColgramFloatingPinned() {
+        return colgramFloatingWindow != null;
+    }
+
+    // colgram-cg64-webview-host-pause
+    private static volatile boolean colgramTimersPaused = false;
+
+    private static boolean colgramHasActiveAudioFocus() {
+        try {
+            android.content.Context ctx = org.telegram.messenger.ApplicationLoader.applicationContext;
+            if (ctx != null) {
+                android.media.AudioManager am = (android.media.AudioManager) ctx.getSystemService(android.content.Context.AUDIO_SERVICE);
+                if (am != null && am.isMusicActive()) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    public static void colgramPauseAllWebTimersIfIdle(android.webkit.WebView anchorWebView) {
+        if (anchorWebView == null || colgramTimersPaused || colgramHasActiveAudioFocus()) {
+            return;
+        }
+        try {
+            anchorWebView.pauseTimers();
+            colgramTimersPaused = true;
+        } catch (Throwable ignored) {}
+    }
+
+    public static void colgramResumeAllWebTimers(android.webkit.WebView anchorWebView) {
+        if (anchorWebView == null || !colgramTimersPaused) {
+            return;
+        }
+        try {
+            anchorWebView.resumeTimers();
+            colgramTimersPaused = false;
+        } catch (Throwable ignored) {}
+    }
+
+    public static void colgramSetHostPaused(boolean paused) {
+        android.webkit.WebView timerAnchor = null;
+        try {
+            java.util.ArrayList<BotWebViewSheet> snapshot = new java.util.ArrayList<>(activeSheets);
+            for (int i = 0; i < snapshot.size(); i++) {
+                BotWebViewSheet sheet = snapshot.get(i);
+                if (sheet == null || sheet.dismissed) {
+                    continue;
+                }
+                BotWebViewContainer.MyWebView wv = sheet.webViewContainer != null ? sheet.webViewContainer.getWebView() : null;
+                if (wv == null) {
+                    continue;
+                }
+                if (timerAnchor == null) {
+                    timerAnchor = wv;
+                }
+                if (paused) {
+                    wv.onPause();
+                } else if (sheet.isShowing() && !sheet.isColgramFloatingPinned()) {
+                    colgramResumeAllWebTimers(wv);
+                    wv.onResume();
+                }
+            }
+            if (paused) {
+                for (java.util.ArrayList<org.telegram.ui.ActionBar.BottomSheetTabs.WebTabData> tabList : org.telegram.ui.ActionBar.BottomSheetTabs.tabs.values()) {
+                    if (tabList == null) continue;
+                    for (int i = 0; i < tabList.size(); i++) {
+                        org.telegram.ui.ActionBar.BottomSheetTabs.WebTabData tab = tabList.get(i);
+                        if (tab != null && tab.webView != null) {
+                            if (timerAnchor == null) {
+                                timerAnchor = tab.webView;
+                            }
+                            tab.webView.onPause();
+                        }
+                    }
+                }
+                boolean anyFloatingVisible = org.telegram.ui.ColgramFloatWindowManager.hasVisibleUnpausedWebView();
+                if (!anyFloatingVisible && timerAnchor != null) {
+                    colgramPauseAllWebTimersIfIdle(timerAnchor);
+                }
+            } else if (timerAnchor != null) {
+                colgramResumeAllWebTimers(timerAnchor);
+            }
+        } catch (Throwable ignored) {}
+    }""",
+        "BotWebViewSheet add CG64 colgramSetHostPaused & timer pause/resume coordination",
+        eol_patch_fn=eol_patch_fn,
+        marker="// colgram-cg64-webview-host-pause",
+    )
+    _patch_eol_variants(
+        path,
+        [
+            """            webView.onPause();
+//            webView.pauseTimers();""",
+        ],
+        """            webView.onPause();
+            if (activeSheets.size() <= 1 && !org.telegram.ui.ColgramFloatWindowManager.hasVisibleUnpausedWebView()) {
+                colgramPauseAllWebTimersIfIdle(webView);
+            }""",
+        "BotWebViewSheet.saveState pause WebView timers when minimizing last active MiniApp (CG64)",
+        eol_patch_fn=eol_patch_fn,
+        marker="colgramPauseAllWebTimersIfIdle(webView);",
+    )
+    _patch_eol_variants(
+        path,
+        [
+            """//            tab.webView.resumeTimers();
+            tab.webView.onResume();""",
+        ],
+        """            colgramResumeAllWebTimers(tab.webView);
+            tab.webView.onResume();""",
+        "BotWebViewSheet.restoreState resume WebView timers before onResume (CG64)",
+        eol_patch_fn=eol_patch_fn,
+        marker="colgramResumeAllWebTimers(tab.webView);",
+    )
+
+
+def _patch_float_window_manager(repo_path: str, eol_patch_fn=None) -> None:
+    path = os.path.join(
+        repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "ColgramFloatWindowManager.java"
+    )
+    if not os.path.isfile(path):
+        return
+
+    _patch_eol_variants(
+        path,
+        [
+            """    public static void closeAll() {""",
+        ],
+        """    // colgram-cg64-float-webview-pause
+    private static volatile boolean hostPaused = false;
+
+    private static android.webkit.WebView findWebViewRecursive(View view) {
+        if (view instanceof android.webkit.WebView) {
+            return (android.webkit.WebView) view;
+        }
+        if (view instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) view;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                android.webkit.WebView found = findWebViewRecursive(vg.getChildAt(i));
+                if (found != null) {
+                    return found;
+                }
+            }
+        }
+        return null;
+    }
+
+    public static boolean hasVisibleUnpausedWebView() {
+        if (hostPaused || windows.isEmpty()) {
+            return false;
+        }
+        for (int i = 0; i < windows.size(); i++) {
+            FloatWindow w = windows.get(i);
+            if (w != null && w.attached && !w.collapsed && findWebViewRecursive(w.content) != null) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public static void setHostPaused(boolean paused) {
+        hostPaused = paused;
+        if (windows.isEmpty()) {
+            return;
+        }
+        android.webkit.WebView timerAnchor = null;
+        for (int i = 0; i < windows.size(); i++) {
+            FloatWindow w = windows.get(i);
+            if (w == null || !w.attached) {
+                continue;
+            }
+            android.webkit.WebView wv = findWebViewRecursive(w.content);
+            if (wv == null) {
+                continue;
+            }
+            if (timerAnchor == null) {
+                timerAnchor = wv;
+            }
+            try {
+                if (paused) {
+                    wv.onPause();
+                } else if (!w.collapsed) {
+                    org.telegram.ui.bots.BotWebViewSheet.colgramResumeAllWebTimers(wv);
+                    wv.onResume();
+                }
+            } catch (Throwable ignored) {}
+        }
+        if (paused && timerAnchor != null && org.telegram.ui.bots.BotWebViewSheet.activeSheets.isEmpty()) {
+            org.telegram.ui.bots.BotWebViewSheet.colgramPauseAllWebTimersIfIdle(timerAnchor);
+        }
+    }
+
+    public static void closeAll() {""",
+        "ColgramFloatWindowManager add CG64 setHostPaused & WebView timer coordination",
+        eol_patch_fn=eol_patch_fn,
+        marker="// colgram-cg64-float-webview-pause",
+    )
+
+
+def _patch_article_viewer(repo_path: str, eol_patch_fn=None) -> None:
+    path = os.path.join(
+        repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "ArticleViewer.java"
+    )
+    if not os.path.isfile(path):
+        return
+
+    _patch_eol_variants(
+        path,
+        [
+            """    public boolean isVisible() {
+        return isVisible;
+    }""",
+        ],
+        """    public boolean isVisible() {
+        return isVisible;
+    }
+
+    // colgram-cg64-article-webview-pause
+    public void colgramSetHostPaused(boolean paused) {
+        try {
+            android.webkit.WebView timerAnchor = null;
+            if (pages != null) {
+                for (int i = 0; i < pages.length; i++) {
+                    if (pages[i] != null && pages[i].getWebView() != null) {
+                        android.webkit.WebView wv = pages[i].getWebView();
+                        if (timerAnchor == null) {
+                            timerAnchor = wv;
+                        }
+                        if (paused) {
+                            wv.onPause();
+                        } else if (isVisible && i == 0) {
+                            org.telegram.ui.bots.BotWebViewSheet.colgramResumeAllWebTimers(wv);
+                            wv.onResume();
+                        }
+                    }
+                }
+            }
+            if (createdWebViews != null) {
+                for (int a = 0; a < createdWebViews.size(); a++) {
+                    BlockEmbedCell cell = createdWebViews.get(a);
+                    if (cell != null && cell.webView != null) {
+                        if (timerAnchor == null) {
+                            timerAnchor = cell.webView;
+                        }
+                        if (paused) {
+                            cell.webView.onPause();
+                        } else if (isVisible) {
+                            org.telegram.ui.bots.BotWebViewSheet.colgramResumeAllWebTimers(cell.webView);
+                            cell.webView.onResume();
+                        }
+                    }
+                }
+            }
+            if (paused && timerAnchor != null
+                    && org.telegram.ui.bots.BotWebViewSheet.activeSheets.isEmpty()
+                    && !org.telegram.ui.ColgramFloatWindowManager.hasVisibleUnpausedWebView()) {
+                org.telegram.ui.bots.BotWebViewSheet.colgramPauseAllWebTimersIfIdle(timerAnchor);
+            }
+        } catch (Throwable ignored) {}
+    }""",
+        "ArticleViewer add CG64 colgramSetHostPaused for embedded/browser WebViews",
+        eol_patch_fn=eol_patch_fn,
+        marker="// colgram-cg64-article-webview-pause",
+    )
+
 
 def _patch_launch_activity(repo_path: str, eol_patch_fn=None) -> None:
     path = os.path.join(
@@ -259,6 +533,75 @@ def _patch_launch_activity(repo_path: str, eol_patch_fn=None) -> None:
                 eol_patch_fn=eol_patch_fn,
                 marker="org.telegram.ui.ColgramFloatWindowManager.closeForActivity(this);",
             )
+
+    # 4. CG64 TOP-3 + TOP-2 + TOP-7: hook WebView host pause/resume, MediaController resume sync, and WAL checkpoint onStop
+    _patch_eol_variants(
+        path,
+        [
+            """        SpoilerEffect2.pause(true);""",
+        ],
+        """        SpoilerEffect2.pause(true);
+        // colgram-cg64-la-pause-webviews
+        try {
+            org.telegram.ui.bots.BotWebViewSheet.colgramSetHostPaused(true);
+        } catch (Throwable ignored) {}
+        try {
+            org.telegram.ui.ColgramFloatWindowManager.setHostPaused(true);
+        } catch (Throwable ignored) {}
+        try {
+            if (ArticleViewer.hasInstance()) {
+                ArticleViewer.getInstance().colgramSetHostPaused(true);
+            }
+        } catch (Throwable ignored) {}""",
+        "LaunchActivity.onPause pause open/minimized/floating MiniApp and ArticleViewer WebViews (CG64)",
+        eol_patch_fn=eol_patch_fn,
+        marker="// colgram-cg64-la-pause-webviews",
+    )
+    _patch_eol_variants(
+        path,
+        [
+            """        SpoilerEffect2.pause(false);""",
+        ],
+        """        SpoilerEffect2.pause(false);
+        // colgram-cg64-la-resume-webviews-media
+        try {
+            org.telegram.ui.bots.BotWebViewSheet.colgramSetHostPaused(false);
+        } catch (Throwable ignored) {}
+        try {
+            org.telegram.ui.ColgramFloatWindowManager.setHostPaused(false);
+        } catch (Throwable ignored) {}
+        try {
+            if (ArticleViewer.hasInstance()) {
+                ArticleViewer.getInstance().colgramSetHostPaused(false);
+            }
+        } catch (Throwable ignored) {}
+        try {
+            MediaController.getInstance().colgramSyncProgressOnResume();
+        } catch (Throwable ignored) {}""",
+        "LaunchActivity.onResume resume visible MiniApp/ArticleViewer WebViews and sync MediaController progress (CG64)",
+        eol_patch_fn=eol_patch_fn,
+        marker="// colgram-cg64-la-resume-webviews-media",
+    )
+    _patch_eol_variants(
+        path,
+        [
+            """        ApplicationLoader.mainInterfaceStopped = true;
+        GroupCallPip.updateVisibility(this);""",
+        ],
+        """        ApplicationLoader.mainInterfaceStopped = true;
+        // colgram-cg64-la-onstop-wal-checkpoint
+        for (int colgramWalAcc = 0; colgramWalAcc < UserConfig.MAX_ACCOUNT_COUNT; colgramWalAcc++) {
+            try {
+                if (UserConfig.getInstance(colgramWalAcc).isClientActivated()) {
+                    MessagesStorage.getInstance(colgramWalAcc).colgramScheduleWalCheckpointIfIdle(false);
+                }
+            } catch (Throwable ignored) {}
+        }
+        GroupCallPip.updateVisibility(this);""",
+        "LaunchActivity.onStop schedule idle PASSIVE WAL checkpoint across activated accounts (CG64)",
+        eol_patch_fn=eol_patch_fn,
+        marker="// colgram-cg64-la-onstop-wal-checkpoint",
+    )
 
 
 def _patch_bottom_sheet_tabs_overlay(repo_path: str, eol_patch_fn=None) -> None:
@@ -1039,6 +1382,8 @@ def _patch_file_loader(repo_path: str, eol_patch_fn=None) -> None:
 def apply(repo_path: str, patch_file_fn=None, eol_patch_fn=None) -> None:
     """Apply CG24 mini-app floating persistence and traffic/data-saver patches idempotently."""
     _patch_bot_web_view_sheet(repo_path, eol_patch_fn=eol_patch_fn)
+    _patch_float_window_manager(repo_path, eol_patch_fn=eol_patch_fn)
+    _patch_article_viewer(repo_path, eol_patch_fn=eol_patch_fn)
     _patch_launch_activity(repo_path, eol_patch_fn=eol_patch_fn)
     _patch_bottom_sheet_tabs_overlay(repo_path, eol_patch_fn=eol_patch_fn)
     _patch_download_controller(repo_path, eol_patch_fn=eol_patch_fn)

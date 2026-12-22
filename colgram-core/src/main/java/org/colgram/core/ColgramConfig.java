@@ -9,6 +9,9 @@ import android.content.SharedPreferences;
  */
 public class ColgramConfig {
     private static final String PREFS_NAME = "colgram_secure_config";
+    /** Non-backed-up telemetry file isolating high-frequency defender counter churn from auto-backup fingerprints. */
+    public static final String TELEMETRY_PREFS_NAME = "colgram_defender_stats";
+    private static final long DEFENDER_STATS_FLUSH_DEBOUNCE_MS = 60_000L;
 
     // Cloaking
     private static final String KEY_CLOAK_ENABLED = "cloak_enabled";
@@ -119,6 +122,11 @@ public class ColgramConfig {
     private static volatile boolean initialized = false;
     private static volatile Context appContextRef;
     private static volatile SharedPreferences prefs;
+    private static volatile SharedPreferences telemetryPrefs;
+    private static volatile boolean defenderStatsDirty = false;
+    private static final Object TELEMETRY_FLUSH_LOCK = new Object();
+    private static volatile java.util.concurrent.ScheduledExecutorService configPersistExecutor;
+    private static volatile java.util.concurrent.ScheduledFuture<?> pendingDefenderStatsFlush;
 
     // In-memory volatile caches populated in init() and kept synchronized via setters +
     // SharedPreferences.OnSharedPreferenceChangeListener so UI/network threads never block
@@ -346,6 +354,9 @@ public class ColgramConfig {
                     try {
                         sp = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
                         prefs = sp;
+                        try {
+                            telemetryPrefs = appCtx.getSharedPreferences(TELEMETRY_PREFS_NAME, Context.MODE_PRIVATE);
+                        } catch (Throwable ignored) {}
                         applyStartupMigrations(sp);
                     } catch (Throwable migErr) {
                         logInitFailure("startup migration failed", migErr);
@@ -594,6 +605,14 @@ public class ColgramConfig {
         synchronized (INIT_LOCK) {
             initialized = false;
             prefs = null;
+            telemetryPrefs = null;
+            synchronized (TELEMETRY_FLUSH_LOCK) {
+                if (pendingDefenderStatsFlush != null) {
+                    pendingDefenderStatsFlush.cancel(false);
+                    pendingDefenderStatsFlush = null;
+                }
+                defenderStatsDirty = false;
+            }
             appContextRef = null;
             cloakEnabled = true;
             cloakUserExplicit = false;
@@ -752,10 +771,19 @@ public class ColgramConfig {
         defenderBlockBotLocationEnabled = safeGetBoolean(p, KEY_DEFENDER_BLOCK_BOT_LOCATION, true);
         defenderStripTrackersEnabled = safeGetBoolean(p, KEY_DEFENDER_STRIP_TRACKERS, true);
         defenderWebViewHardeningEnabled = safeGetBoolean(p, KEY_DEFENDER_WEBVIEW_HARDENING, true);
-        defenderLastScanMs = safeGetLong(p, KEY_DEFENDER_LAST_SCAN_MS, 0L);
-        defenderFixedTotal = safeGetInt(p, KEY_DEFENDER_FIXED_TOTAL, 0);
-        defenderTrackersStripped = safeGetInt(p, KEY_DEFENDER_TRACKERS_STRIPPED, 0);
-        defenderP2pBlocked = safeGetInt(p, KEY_DEFENDER_P2P_BLOCKED, 0);
+        SharedPreferences tp = telemetryPrefs;
+        defenderLastScanMs = Math.max(
+                safeGetLong(p, KEY_DEFENDER_LAST_SCAN_MS, 0L),
+                tp != null ? safeGetLong(tp, KEY_DEFENDER_LAST_SCAN_MS, 0L) : 0L);
+        defenderFixedTotal = Math.max(
+                safeGetInt(p, KEY_DEFENDER_FIXED_TOTAL, 0),
+                tp != null ? safeGetInt(tp, KEY_DEFENDER_FIXED_TOTAL, 0) : 0);
+        defenderTrackersStripped = Math.max(
+                safeGetInt(p, KEY_DEFENDER_TRACKERS_STRIPPED, 0),
+                tp != null ? safeGetInt(tp, KEY_DEFENDER_TRACKERS_STRIPPED, 0) : 0);
+        defenderP2pBlocked = Math.max(
+                safeGetInt(p, KEY_DEFENDER_P2P_BLOCKED, 0),
+                tp != null ? safeGetInt(tp, KEY_DEFENDER_P2P_BLOCKED, 0) : 0);
         quickBarEnabled = safeGetBoolean(p, KEY_QUICK_BAR_ENABLED, true);
         quickBarItems = parseQuickBarItems(safeGetString(p, KEY_QUICK_BAR_ITEMS, DEFAULT_QUICK_BAR_ITEMS));
         fakeChatEnabled = safeGetBoolean(p, KEY_FAKE_CHAT_ENABLED, false);
@@ -1299,11 +1327,66 @@ public class ColgramConfig {
         } catch (Throwable ignored) {}
     }
 
+    private static java.util.concurrent.ScheduledExecutorService getConfigPersistExecutor() {
+        java.util.concurrent.ScheduledExecutorService ex = configPersistExecutor;
+        if (ex == null || ex.isShutdown()) {
+            synchronized (TELEMETRY_FLUSH_LOCK) {
+                ex = configPersistExecutor;
+                if (ex == null || ex.isShutdown()) {
+                    java.util.concurrent.ScheduledThreadPoolExecutor ste =
+                            new java.util.concurrent.ScheduledThreadPoolExecutor(1, r -> {
+                                Thread t = new Thread(() -> {
+                                    try {
+                                        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+                                    } catch (Throwable ignored) {}
+                                    r.run();
+                                }, "colgram-config-persist");
+                                t.setDaemon(true);
+                                return t;
+                            });
+                    ste.setKeepAliveTime(30L, java.util.concurrent.TimeUnit.SECONDS);
+                    ste.allowCoreThreadTimeOut(true);
+                    ste.setRemoveOnCancelPolicy(true);
+                    ex = ste;
+                    configPersistExecutor = ex;
+                }
+            }
+        }
+        return ex;
+    }
+
+    private static boolean isOnMainThreadSafe() {
+        try {
+            android.os.Looper main = android.os.Looper.getMainLooper();
+            return main != null && main == android.os.Looper.myLooper();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     private static void persistSync(SharedPreferences.Editor ed) {
         if (ed == null) return;
-        try {
-            ed.commit();
-        } catch (Throwable ignored) {}
+        // On Android UI thread, offload the synchronous fsync commit onto a dedicated idle-expiring
+        // single-thread writer so rapid Ghost/Stealth toggles never jank/ANR frames while staying
+        // immediately durable; on background threads & pure-JVM tests (Looper.getMainLooper()==null),
+        // commit synchronously directly.
+        final Runnable commitTask = () -> {
+            try {
+                ed.commit();
+            } catch (Throwable ignored) {}
+        };
+        if (isOnMainThreadSafe()) {
+            try {
+                getConfigPersistExecutor().execute(commitTask);
+                return;
+            } catch (Throwable ignored) {
+                try {
+                    ed.apply();
+                } catch (Throwable ignored2) {}
+                return;
+            }
+        }
+        commitTask.run();
     }
 
     // --- Ghost Mode & Presence ---
@@ -2971,9 +3054,7 @@ public class ColgramConfig {
 
     public static void setDefenderLastScanMs(long tsMs) {
         defenderLastScanMs = tsMs;
-        if (prefs != null) {
-            prefs.edit().putLong(KEY_DEFENDER_LAST_SCAN_MS, tsMs).apply();
-        }
+        scheduleDefenderStatsFlush();
     }
 
     public static int getDefenderFixedTotal() {
@@ -2981,12 +3062,11 @@ public class ColgramConfig {
     }
 
     public static void addDefenderFixedCount(int delta) {
-        if (prefs != null && delta > 0) {
+        if (delta > 0) {
             synchronized (DEFENDER_COUNTER_LOCK) {
-                int next = defenderFixedTotal + delta;
-                defenderFixedTotal = next;
-                prefs.edit().putInt(KEY_DEFENDER_FIXED_TOTAL, next).apply();
+                defenderFixedTotal = defenderFixedTotal + delta;
             }
+            scheduleDefenderStatsFlush();
         }
     }
 
@@ -2995,12 +3075,11 @@ public class ColgramConfig {
     }
 
     public static void addDefenderTrackersStripped(int delta) {
-        if (prefs != null && delta > 0) {
+        if (delta > 0) {
             synchronized (DEFENDER_COUNTER_LOCK) {
-                int next = defenderTrackersStripped + delta;
-                defenderTrackersStripped = next;
-                prefs.edit().putInt(KEY_DEFENDER_TRACKERS_STRIPPED, next).apply();
+                defenderTrackersStripped = defenderTrackersStripped + delta;
             }
+            scheduleDefenderStatsFlush();
         }
     }
 
@@ -3009,12 +3088,62 @@ public class ColgramConfig {
     }
 
     public static void incrementDefenderP2pBlocked() {
-        if (prefs != null) {
-            synchronized (DEFENDER_COUNTER_LOCK) {
-                int next = defenderP2pBlocked + 1;
-                defenderP2pBlocked = next;
-                prefs.edit().putInt(KEY_DEFENDER_P2P_BLOCKED, next).apply();
+        synchronized (DEFENDER_COUNTER_LOCK) {
+            defenderP2pBlocked = defenderP2pBlocked + 1;
+        }
+        scheduleDefenderStatsFlush();
+    }
+
+    private static void scheduleDefenderStatsFlush() {
+        SharedPreferences target = telemetryPrefs != null ? telemetryPrefs : prefs;
+        if (target == null) return;
+        defenderStatsDirty = true;
+        synchronized (TELEMETRY_FLUSH_LOCK) {
+            if (pendingDefenderStatsFlush != null && !pendingDefenderStatsFlush.isDone()) {
+                return;
             }
+            try {
+                pendingDefenderStatsFlush = getConfigPersistExecutor().schedule(
+                        ColgramConfig::flushDefenderStatsNow,
+                        DEFENDER_STATS_FLUSH_DEBOUNCE_MS,
+                        java.util.concurrent.TimeUnit.MILLISECONDS);
+            } catch (Throwable ignored) {
+                pendingDefenderStatsFlush = null;
+            }
+        }
+    }
+
+    /** Flushes debounced defender telemetry counters to the dedicated non-backed-up stats file. */
+    public static void flushDefenderStatsNow() {
+        SharedPreferences target = telemetryPrefs != null ? telemetryPrefs : prefs;
+        if (target == null || !defenderStatsDirty) return;
+        synchronized (TELEMETRY_FLUSH_LOCK) {
+            if (pendingDefenderStatsFlush != null) {
+                pendingDefenderStatsFlush.cancel(false);
+                pendingDefenderStatsFlush = null;
+            }
+            if (!defenderStatsDirty) return;
+            defenderStatsDirty = false;
+        }
+        final long scanMs;
+        final int fixed;
+        final int stripped;
+        final int p2p;
+        synchronized (DEFENDER_COUNTER_LOCK) {
+            scanMs = defenderLastScanMs;
+            fixed = defenderFixedTotal;
+            stripped = defenderTrackersStripped;
+            p2p = defenderP2pBlocked;
+        }
+        try {
+            target.edit()
+                    .putLong(KEY_DEFENDER_LAST_SCAN_MS, scanMs)
+                    .putInt(KEY_DEFENDER_FIXED_TOTAL, fixed)
+                    .putInt(KEY_DEFENDER_TRACKERS_STRIPPED, stripped)
+                    .putInt(KEY_DEFENDER_P2P_BLOCKED, p2p)
+                    .apply();
+        } catch (Throwable ignored) {
+            defenderStatsDirty = true;
         }
     }
 

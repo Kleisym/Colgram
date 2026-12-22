@@ -328,9 +328,11 @@ public final class ColgramCg46HardeningTest {
         check(Arrays.equals(new int[]{4, 1, 3, 5, -4, -5, -1, -3}, ColgramTelegramWsBridge.secondaryPrewarmOrder(false)),
                 "wifi secondary stagger covers 4,1,3,5,-4,-5,-1,-3");
         checkEq(7, ColgramTelegramWsBridge.CELLULAR_HOT_POOL_MAX_TOTAL, "cellular hot pool cap <= 7");
-        checkEq(24_000L, ColgramTelegramWsBridge.HOT_POOL_IDLE_REFRESH_MS, "CG50: idle refresh = 24s (< 35s TTL)");
+        checkEq(45_000L, ColgramTelegramWsBridge.HOT_POOL_IDLE_REFRESH_MS, "CG64: idle refresh = 45s (< 54s TTL)");
         checkEq(24_000L, ColgramTelegramWsBridge.HOT_POOL_CELLULAR_REFRESH_MS, "CG50: cellular idle refresh = 24s");
         check(ColgramTelegramWsBridge.HOT_POOL_IDLE_TTL_MS < 57_000L, "idle TTL < 57s /apiws cutoff");
+        check(ColgramTelegramWsBridge.HOT_POOL_IDLE_TTL_MS >= ColgramTelegramWsBridge.HOT_POOL_IDLE_REFRESH_MS + 6_000L,
+                "CG64: idle TTL leaves >= 6s slack past idle refresh");
 
         AtomicBoolean cancelled = new AtomicBoolean(true);
         check(ColgramTelegramWsBridge.dialSignedDc(2, null, null, true, cancelled) == null,

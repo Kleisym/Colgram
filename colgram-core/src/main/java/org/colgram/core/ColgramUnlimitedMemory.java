@@ -515,51 +515,32 @@ public final class ColgramUnlimitedMemory {
                             ? getCompressionPreset(appCtx)
                             : ColgramStorageOptimizer.PRESET_LOSSLESS);
 
-            // 1. Reclaim regenerable transient waste (acache/.pcache2, stale .temp/.cgtmp, >7d inbox)
-            long wasteFreed = ColgramStorageOptimizer.pruneRegenerableWaste(roots, inboxDir, activePaths, nowMs);
-            if (externalInboxDir != null && !externalInboxDir.equals(inboxDir)) {
-                wasteFreed += ColgramStorageOptimizer.pruneRegenerableWaste(
-                        java.util.Collections.emptyList(), externalInboxDir, activePaths, nowMs);
-            }
-            total.wasteReclaimedBytes += wasteFreed;
-
-            // 2. Content-addressed SHA-256 deduplication across sandbox, media_history, and inbox
+            // Unified single-walk optimization pass (waste + SHA-256 dedup + image compression + low-disk guard)
             int maxHashes = manualForce ? 300 : maxFilesPerSweep * 2;
-            ColgramStorageOptimizer.SweepResult dedup = ColgramStorageOptimizer.runDeduplicationSweep(
-                    roots, casDir, activePaths, nowMs, maxHashes);
-            total.add(dedup);
-
-            // 3. EXIF-safe, ARGB_8888 single-pass indexed image compression (skipped in uncapped mode to preserve originals)
-            if (preset != ColgramStorageOptimizer.PRESET_LOSSLESS) {
-                ColgramStorageOptimizer.SweepResult comp = ColgramStorageOptimizer.runImageCompressionSweep(
-                        roots, preset, activePaths, nowMs, maxFilesPerSweep, ANDROID_BITMAP_TRANSCODER);
-                total.add(comp);
-            }
-
-            // 4. Own ColgramDatabase incremental vacuum & WAL truncate checkpoint
-            try {
-                ColgramDatabase.getInstance(appCtx).compactOwnDatabase();
-            } catch (Throwable ignored) {}
-
-            // 5. Emergency low-disk Virtual Cloud Guard (< 1.5 GB free space safety valve)
             File storageProbe = ColgramStorageSandbox.getSandboxRootDir(appCtx);
             if (storageProbe == null) storageProbe = appCtx.getFilesDir();
             long[] diskSpace = queryDiskSpace(storageProbe);
-            if (diskSpace[0] > 0L && diskSpace[1] > 0L) {
-                ColgramStorageOptimizer.SweepResult lowDisk = ColgramStorageOptimizer.runEmergencyLowDiskGuard(
-                        roots,
-                        casDir,
-                        inboxDir,
-                        activePaths,
-                        nowMs,
-                        diskSpace[0],
-                        diskSpace[1],
-                        isSmartCloudOffloadEnabled(appCtx),
-                        preset,
-                        ANDROID_BITMAP_TRANSCODER,
-                        file -> ColgramHookHandler.shouldPreventMediaDeletion(file));
-                total.add(lowDisk);
-            }
+            ColgramStorageOptimizer.SweepResult unified = ColgramStorageOptimizer.runUnifiedOptimizationSweep(
+                    roots,
+                    casDir,
+                    inboxDir,
+                    externalInboxDir,
+                    activePaths,
+                    nowMs,
+                    maxHashes,
+                    preset,
+                    maxFilesPerSweep,
+                    ANDROID_BITMAP_TRANSCODER,
+                    diskSpace[0],
+                    diskSpace[1],
+                    isSmartCloudOffloadEnabled(appCtx),
+                    file -> ColgramHookHandler.shouldPreventMediaDeletion(file));
+            total.add(unified);
+
+            // Own ColgramDatabase incremental vacuum & WAL truncate checkpoint
+            try {
+                ColgramDatabase.getInstance(appCtx).compactOwnDatabase();
+            } catch (Throwable ignored) {}
 
             if (casDir != null) {
                 ColgramStorageIndex.flushToDirectory(casDir);

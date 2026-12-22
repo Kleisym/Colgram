@@ -46,6 +46,8 @@ public final class ColgramGlobalOrbController {
     private final Rect tmpRect = new Rect();
     private final Rect enterRect = new Rect();
     private final Rect kbRect = new Rect();
+    private final Rect lastKbRect = new Rect();
+    private int lastRootHeight = -1;
     private final int[] hostLoc = new int[2];
     private boolean orbEntranceAnimating = false;
 
@@ -91,7 +93,18 @@ public final class ColgramGlobalOrbController {
         if (!orbIntendedVisible && !lastKeyboardOpen) {
             return;
         }
-        boolean kbOpen = isGlobalKeyboardVisible();
+        View root = overlayHost.getRootView();
+        int rootH = root != null ? root.getHeight() : 0;
+        if (rootH <= 0) {
+            return;
+        }
+        overlayHost.getWindowVisibleDisplayFrame(kbRect);
+        if (rootH == lastRootHeight && kbRect.equals(lastKbRect)) {
+            return;
+        }
+        lastRootHeight = rootH;
+        lastKbRect.set(kbRect);
+        boolean kbOpen = (rootH - kbRect.bottom) > dp(150);
         if (kbOpen != lastKeyboardOpen) {
             lastKeyboardOpen = kbOpen;
             scheduleRelayout();
@@ -329,7 +342,9 @@ public final class ColgramGlobalOrbController {
             View root = overlayHost.getRootView();
             if (root == null || root.getHeight() <= 0) return false;
             overlayHost.getWindowVisibleDisplayFrame(kbRect);
-            int obscured = root.getHeight() - kbRect.bottom;
+            lastRootHeight = root.getHeight();
+            lastKbRect.set(kbRect);
+            int obscured = lastRootHeight - kbRect.bottom;
             return obscured > dp(150);
         } catch (Throwable ignored) {
             return false;

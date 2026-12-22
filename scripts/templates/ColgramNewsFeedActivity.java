@@ -1360,13 +1360,21 @@ public class ColgramNewsFeedActivity extends BaseFragment
                                 blurDirty = false;
                                 lastBlurStateHash = stateHash;
                                 blur3_InvalidateBlurNow();
-                                if (iBlur3SourceGlassFrosted != null && !iBlur3SourceGlassFrosted.inRecording()) {
+                                // COLGRAM_CG64_CRYOCORE_NEWS_BLUR_GATE = 1
+                                final boolean frostedVisible = premiumHeaderContainer != null
+                                        && premiumHeaderContainer.getVisibility() == View.VISIBLE
+                                        && headerFadeDrawable != null;
+                                if (frostedVisible && iBlur3SourceGlassFrosted != null && !iBlur3SourceGlassFrosted.inRecording()) {
                                     final Canvas c = iBlur3SourceGlassFrosted.beginRecording(width, height);
                                     c.drawColor(bgColor);
                                     scrollableViewNoiseSuppressor.draw(c, DownscaleScrollableNoiseSuppressor.DRAW_FROSTED_GLASS);
                                     iBlur3SourceGlassFrosted.endRecording();
                                 }
-                                if (iBlur3SourceGlass != null && !iBlur3SourceGlass.inRecording()) {
+                                final boolean glassVisible = (backGlassBtn != null && backGlassBtn.getVisibility() == View.VISIBLE)
+                                        || (slidersGlassBtn != null && slidersGlassBtn.getVisibility() == View.VISIBLE)
+                                        || (segmentedCapsule != null && segmentedCapsule.getVisibility() == View.VISIBLE)
+                                        || (expandGlassBtn != null && expandGlassBtn.getVisibility() == View.VISIBLE);
+                                if (glassVisible && iBlur3SourceGlass != null && !iBlur3SourceGlass.inRecording()) {
                                     final Canvas c = iBlur3SourceGlass.beginRecording(width, height);
                                     c.drawColor(bgColor);
                                     scrollableViewNoiseSuppressor.draw(c, DownscaleScrollableNoiseSuppressor.DRAW_GLASS);

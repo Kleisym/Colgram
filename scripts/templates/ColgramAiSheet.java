@@ -792,6 +792,19 @@ public final class ColgramAiSheet {
             }
             return false;
         });
+        if (promptInput != null) {
+            final boolean[] warmedOnType = {false};
+            promptInput.addTextChangedListener(new android.text.TextWatcher() {
+                @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+                @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
+                    if (!warmedOnType[0] && s != null && s.length() > 0 && !cleanedUp.get()) {
+                        warmedOnType[0] = true;
+                        ColgramAiEngine.getInstance().warmUpAsync(root.getContext());
+                    }
+                }
+                @Override public void afterTextChanged(android.text.Editable s) {}
+            });
+        }
         inputRow.addView(promptInput, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f, 0, 0, 4, 0));
 
         micButton = makeIconBtn(act, R.drawable.input_mic, cChipBg, cIconMuted);
@@ -870,6 +883,8 @@ public final class ColgramAiSheet {
                 stopThinkingPulse();
                 stopVoiceRecognition();
                 ColgramKolitiVoice.stopAll();
+                ColgramKolitiVoice.scheduleDismissGraceUnload(25_000L);
+                ColgramAiChatStore.flushPendingSavesAsync();
                 setOrbState(ColgramAiOrbView.State.IDLE);
             }
         };
@@ -924,8 +939,7 @@ public final class ColgramAiSheet {
                 }
             });
         } else {
-            // Silently warm text core while the user reads/types so first reply is immediate
-            ColgramAiEngine.getInstance().warmUpAsync(root.getContext());
+            // Defer LLM warm-up until first keystroke or Send so opening history / mis-taps stay 0-load.
             if (shouldWelcomeAudio) {
                 pendingWelcomeRunnable = () -> {
                     pendingWelcomeRunnable = null;
@@ -4236,10 +4250,8 @@ public final class ColgramAiSheet {
             if (ColgramKolitiVoice.startRecording(out)) {
                 recordingVoiceNote = true;
                 voiceRecordStartMs = System.currentTimeMillis();
-                // Pre-warm BOTH offline ASR & local Koliti LLM while the user is speaking so
-                // Koliti starts streaming his reply immediately after release!
+                // Sequence mic flow: warm offline ASR first while speaking; warm LLM only after recording stops.
                 ColgramKolitiVoice.warmUpOfflineAsrAsync(act);
-                ColgramAiEngine.getInstance().warmUpAsync(act);
                 updateMicButtonUi();
                 statusLine.setText("Запись голоса… Нажмите микрофон или Отправить");
             } else {
@@ -4282,11 +4294,12 @@ public final class ColgramAiSheet {
                 }
                 statusLine.setText("Слушаю ваше ГС…");
                 setOrbState(ColgramAiOrbView.State.THINKING);
-                // 100% offline Vosk Zipformer ASR — Koliti hears and replies immediately!
+                // 100% offline Vosk Zipformer ASR — sequence ASR first, then warm LLM once transcript arrives.
                 ColgramKolitiVoice.transcribeAudioFileAsync(act, recorded, transcript -> AndroidUtilities.runOnUIThread(() -> {
                     if (cleanedUp.get() || !sheet.isShowing()) return;
                     String clean = transcript == null ? "" : transcript.trim();
                     if (!clean.isEmpty()) {
+                        ColgramAiEngine.getInstance().warmUpAsync(act);
                         String bubbleCap = "«" + clean + "»";
                         if (captionView != null) {
                             captionView.setText(bubbleCap);

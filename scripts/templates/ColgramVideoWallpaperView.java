@@ -1,7 +1,10 @@
 package org.telegram.ui;
 
+import android.app.Activity;
+import android.app.Dialog;
 import android.content.ContentResolver;
 import android.content.Context;
+import android.content.ContextWrapper;
 import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -18,6 +21,9 @@ import android.util.LruCache;
 import android.view.Surface;
 import android.view.TextureView;
 import android.view.View;
+import android.view.ViewGroup;
+import android.view.ViewParent;
+import android.view.Window;
 import android.widget.Toast;
 
 import androidx.annotation.NonNull;
@@ -28,6 +34,9 @@ import org.telegram.messenger.ApplicationLoader;
 import org.telegram.messenger.DispatchQueue;
 import org.telegram.messenger.NotificationCenter;
 import org.telegram.messenger.Utilities;
+import org.telegram.ui.ActionBar.BaseFragment;
+import org.telegram.ui.ActionBar.BottomSheet;
+import org.telegram.ui.Stories.StoryViewer;
 
 import java.io.File;
 import java.io.FileInputStream;
@@ -59,6 +68,8 @@ public final class ColgramVideoWallpaperView extends TextureView implements Text
     private static final int MAX_PATH_META_CACHE = 256;
     private static final ConcurrentHashMap<String, Boolean> FILE_EXISTS_CACHE = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, String> VIDEO_POSTER_PATH_CACHE = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, Float> VIDEO_FPS_CACHE = new ConcurrentHashMap<>();
+    private static final long OCCLUSION_RECHECK_MS = 650L;
     private static void cacheFileExists(String key, boolean exists) {
         if (key == null || key.isEmpty()) return;
         if (FILE_EXISTS_CACHE.size() >= MAX_PATH_META_CACHE && !FILE_EXISTS_CACHE.containsKey(key)) {
@@ -73,6 +84,13 @@ public final class ColgramVideoWallpaperView extends TextureView implements Text
         }
         VIDEO_POSTER_PATH_CACHE.put(key, poster);
     }
+    private static void cacheVideoFps(String key, float fps) {
+        if (key == null || key.isEmpty() || fps <= 0f) return;
+        if (VIDEO_FPS_CACHE.size() >= MAX_PATH_META_CACHE && !VIDEO_FPS_CACHE.containsKey(key)) {
+            VIDEO_FPS_CACHE.clear();
+        }
+        VIDEO_FPS_CACHE.put(key, fps);
+    }
     private static final DispatchQueue RELEASE_QUEUE = new DispatchQueue("ColgramVideoReleaseQueue");
     private static final long BACKGROUND_RELEASE_GRACE_MS = 1500L;
 
@@ -82,8 +100,13 @@ public final class ColgramVideoWallpaperView extends TextureView implements Text
     private Surface renderSurface;
     private int videoWidth;
     private int videoHeight;
+    private float videoFps;
     private boolean pausedByHost;
     private boolean windowVisible = true;
+    private boolean windowFocused = true;
+    private boolean hostViewVisible = true;
+    private boolean awaitingFirstFrame;
+    private boolean occludedPaused;
     private boolean surfaceReady;
     private boolean playerPrepared;
     private boolean firstFrameRendered;
@@ -95,6 +118,7 @@ public final class ColgramVideoWallpaperView extends TextureView implements Text
     private Runnable watchdogCheckRunnable;
     private Runnable retryRunnable;
     private Runnable delayedReleaseRunnable;
+    private Runnable occlusionRecheckRunnable;
 
     public ColgramVideoWallpaperView(@NonNull Context context) {
         super(context);
@@ -147,6 +171,17 @@ public final class ColgramVideoWallpaperView extends TextureView implements Text
         });
     }
 
+    private void setAwaitingFirstFrame(boolean waiting) {
+        awaitingFirstFrame = waiting;
+        int desired = waiting ? View.INVISIBLE : (hostViewVisible ? View.VISIBLE : View.INVISIBLE);
+        if (getVisibility() != desired) {
+            super.setVisibility(desired);
+        }
+        if (getAlpha() != 1f) {
+            setAlpha(1f);
+        }
+    }
+
     private void applyValidatedVideoPath(String clean) {
         if (clean.equals(this.activePlayerPath) && mediaPlayer != null) {
             setVisibility(View.VISIBLE);
@@ -162,9 +197,10 @@ public final class ColgramVideoWallpaperView extends TextureView implements Text
                         if (!mediaPlayer.isPlaying()) {
                             mediaPlayer.start();
                         }
-                        if ((firstFrameRendered || mediaPlayer.isPlaying()) && getAlpha() < 1f) {
-                            setAlpha(1f);
+                        if (firstFrameRendered || mediaPlayer.isPlaying()) {
+                            setAwaitingFirstFrame(false);
                         }
+                        notifyVideoFrameRate(videoFps);
                         scheduleStartFallbackCheck(playerGeneration);
                     } catch (Throwable ignored) {}
                 }
@@ -201,16 +237,131 @@ public final class ColgramVideoWallpaperView extends TextureView implements Text
         }
     }
 
+    private boolean isAncestorsVisible() {
+        ViewParent p = getParent();
+        while (p instanceof View) {
+            View pv = (View) p;
+            if (pv.getVisibility() != View.VISIBLE) {
+                return false;
+            }
+            p = pv.getParent();
+        }
+        return true;
+    }
+
+    private static boolean isCoveringDialog(Dialog d) {
+        if (d == null || !d.isShowing()) {
+            return false;
+        }
+        String name = d.getClass().getName();
+        if (name.contains("ChatThemeBottomSheet") || name.contains("WallpapersListActivity")) {
+            return false;
+        }
+        if (d instanceof BottomSheet) {
+            try {
+                ViewGroup sc = ((BottomSheet) d).getSheetContainer();
+                int displayH = AndroidUtilities.displaySize.y;
+                if (sc != null && displayH > 0 && sc.getHeight() >= Math.round(displayH * 0.80f)) {
+                    return true;
+                }
+            } catch (Throwable ignored) {}
+            return false;
+        }
+        Window w = d.getWindow();
+        if (w != null && w.getAttributes() != null) {
+            return w.getAttributes().height == ViewGroup.LayoutParams.MATCH_PARENT
+                    && w.getAttributes().width == ViewGroup.LayoutParams.MATCH_PARENT;
+        }
+        return false;
+    }
+
+    private boolean isOccludedByOverlay() {
+        try {
+            if (PhotoViewer.hasInstance() && PhotoViewer.getInstance().isVisible()) {
+                return true;
+            }
+        } catch (Throwable ignored) {}
+        try {
+            for (int i = StoryViewer.globalInstances.size() - 1; i >= 0; i--) {
+                StoryViewer sv = StoryViewer.globalInstances.get(i);
+                if (sv != null && sv.isShown()) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {}
+        try {
+            BaseFragment top = LaunchActivity.getSafeLastFragment();
+            if (top != null) {
+                if (BaseFragment.hasFullyVisibleSheets(top)) {
+                    return true;
+                }
+                if (isCoveringDialog(top.visibleDialog)) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {}
+        if (!windowFocused) {
+            return true;
+        }
+        return false;
+    }
+
+    private void cancelOcclusionRecheck() {
+        if (occlusionRecheckRunnable != null) {
+            removeCallbacks(occlusionRecheckRunnable);
+            occlusionRecheckRunnable = null;
+        }
+    }
+
+    private void scheduleOcclusionRecheck() {
+        cancelOcclusionRecheck();
+        if (pausedByHost || !windowVisible || !isAttachedToWindow() || !hostViewVisible
+                || videoPath == null || videoPath.isEmpty()) {
+            return;
+        }
+        occlusionRecheckRunnable = () -> {
+            occlusionRecheckRunnable = null;
+            if (pausedByHost || !windowVisible || !isAttachedToWindow() || !hostViewVisible
+                    || videoPath == null || videoPath.isEmpty()) {
+                occludedPaused = false;
+                return;
+            }
+            if (isOccludedByOverlay()) {
+                occludedPaused = true;
+                pausePlaybackOnly();
+                scheduleOcclusionRecheck();
+            } else {
+                occludedPaused = false;
+                resumePlaybackIfReady();
+            }
+        };
+        postDelayed(occlusionRecheckRunnable, OCCLUSION_RECHECK_MS);
+    }
+
     private boolean shouldBePlaying() {
         Context ctx = getContext();
-        return !pausedByHost
+        boolean baseAllowed = !pausedByHost
                 && windowVisible
                 && isAttachedToWindow()
-                && getVisibility() == View.VISIBLE
-                && isShown()
+                && hostViewVisible
+                && (getVisibility() == View.VISIBLE || awaitingFirstFrame)
+                && isAncestorsVisible()
                 && videoPath != null
                 && !videoPath.isEmpty()
                 && org.colgram.core.ColgramOptimizer.snapshotMotionState(ctx);
+        if (!baseAllowed) {
+            occludedPaused = false;
+            cancelOcclusionRecheck();
+            return false;
+        }
+        if (isOccludedByOverlay()) {
+            occludedPaused = true;
+            scheduleOcclusionRecheck();
+            return false;
+        }
+        occludedPaused = false;
+        cancelOcclusionRecheck();
+        return true;
     }
 
     private void cancelDelayedRelease() {
@@ -250,8 +401,59 @@ public final class ColgramVideoWallpaperView extends TextureView implements Text
         }
     }
 
+    private void notifyVideoFrameRate(float fps) {
+        Window w = ColgramAdaptiveHz.resolveWindow(this);
+        if (w != null) {
+            ColgramAdaptiveHz.setActiveVideoFps(w, fps);
+        }
+    }
+
+    private static float resolveVideoFpsBlocking(File f, String cacheKey) {
+        Float cached = VIDEO_FPS_CACHE.get(cacheKey);
+        if (cached != null && cached > 0f) {
+            return cached;
+        }
+        float detected = 30f;
+        MediaMetadataRetriever mmr = new MediaMetadataRetriever();
+        try {
+            try {
+                mmr.setDataSource(cacheKey);
+            } catch (Throwable primaryErr) {
+                try (FileInputStream fis = new FileInputStream(f)) {
+                    mmr.setDataSource(fis.getFD());
+                }
+            }
+            String fpsStr = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE);
+            if (fpsStr != null && !fpsStr.isEmpty()) {
+                float parsed = Float.parseFloat(fpsStr.trim());
+                if (parsed >= 1f && parsed <= 144f) {
+                    detected = parsed;
+                }
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                String frameCountStr = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_FRAME_COUNT);
+                String durationStr = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
+                if (frameCountStr != null && durationStr != null) {
+                    long frames = Long.parseLong(frameCountStr.trim());
+                    long durationMs = Long.parseLong(durationStr.trim());
+                    if (frames > 0 && durationMs > 0) {
+                        float computed = (frames * 1000f) / durationMs;
+                        if (computed >= 1f && computed <= 144f) {
+                            detected = computed;
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            try { mmr.release(); } catch (Throwable ignored) {}
+        }
+        cacheVideoFps(cacheKey, detected);
+        return detected;
+    }
+
     private void pausePlaybackOnly() {
         cancelScheduledChecks();
+        notifyVideoFrameRate(0f);
         if (mediaPlayer != null && playerPrepared) {
             try {
                 if (mediaPlayer.isPlaying()) {
@@ -282,9 +484,10 @@ public final class ColgramVideoWallpaperView extends TextureView implements Text
                 if (!mediaPlayer.isPlaying()) {
                     mediaPlayer.start();
                 }
-                if ((firstFrameRendered || mediaPlayer.isPlaying()) && getAlpha() < 1f) {
-                    setAlpha(1f);
+                if (firstFrameRendered || mediaPlayer.isPlaying()) {
+                    setAwaitingFirstFrame(false);
                 }
+                notifyVideoFrameRate(videoFps);
                 scheduleStartFallbackCheck(playerGeneration);
             } catch (Throwable ignored) {}
         }
@@ -301,8 +504,8 @@ public final class ColgramVideoWallpaperView extends TextureView implements Text
                 if (!mediaPlayer.isPlaying()) {
                     mediaPlayer.start();
                 }
-                if ((firstFrameRendered || mediaPlayer.isPlaying()) && getAlpha() < 1f) {
-                    setAlpha(1f);
+                if (firstFrameRendered || mediaPlayer.isPlaying()) {
+                    setAwaitingFirstFrame(false);
                 }
             } catch (Throwable ignored) {}
         };
@@ -322,8 +525,8 @@ public final class ColgramVideoWallpaperView extends TextureView implements Text
                 if (!mediaPlayer.isPlaying()) {
                     mediaPlayer.start();
                 }
-                if ((firstFrameRendered || mediaPlayer.isPlaying()) && getAlpha() < 1f) {
-                    setAlpha(1f);
+                if (firstFrameRendered || mediaPlayer.isPlaying()) {
+                    setAwaitingFirstFrame(false);
                 }
             } catch (Throwable ignored) {}
         };
@@ -336,7 +539,11 @@ public final class ColgramVideoWallpaperView extends TextureView implements Text
         activePlayerPath = null;
         playerPrepared = false;
         firstFrameRendered = false;
+        awaitingFirstFrame = false;
+        videoFps = 0f;
         cancelScheduledChecks();
+        cancelOcclusionRecheck();
+        notifyVideoFrameRate(0f);
         final MediaPlayer mp = mediaPlayer;
         mediaPlayer = null;
         if (mp != null) {
@@ -380,8 +587,8 @@ public final class ColgramVideoWallpaperView extends TextureView implements Text
             return;
         }
         final int gen = playerGeneration;
-        // Keep underlying poster crisp during ~100ms codec warmup without triggering HWUI skip-draw (0.01f > 0).
-        setAlpha(0.01f);
+        // Keep underlying poster crisp behind INVISIBLE TextureView until MEDIA_INFO_VIDEO_RENDERING_START.
+        setAwaitingFirstFrame(true);
         firstFrameRendered = false;
         activePlayerPath = targetPath;
         final Surface surface = new Surface(texture);
@@ -400,6 +607,7 @@ public final class ColgramVideoWallpaperView extends TextureView implements Text
                     return;
                 }
                 FILE_EXISTS_CACHE.put(targetPath, Boolean.TRUE);
+                final float detectedFps = resolveVideoFpsBlocking(f, targetPath);
                 mp = new MediaPlayer();
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
                     mp.setAudioAttributes(new AudioAttributes.Builder()
@@ -419,6 +627,8 @@ public final class ColgramVideoWallpaperView extends TextureView implements Text
                         return;
                     }
                     try {
+                        videoFps = detectedFps;
+                        ColgramAdaptiveHz.applySurfaceFrameRate(surface, detectedFps, true);
                         preparedMp.setSurface(surface);
                         preparedMp.setOnVideoSizeChangedListener((player, width, height) -> {
                             if (mediaPlayer != player) return;
@@ -429,8 +639,9 @@ public final class ColgramVideoWallpaperView extends TextureView implements Text
                         preparedMp.setOnInfoListener((player, what, extra) -> {
                             if (mediaPlayer == player && what == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) {
                                 firstFrameRendered = true;
-                                if (shouldBePlaying() && getAlpha() < 1f) {
-                                    setAlpha(1f);
+                                if (shouldBePlaying()) {
+                                    setAwaitingFirstFrame(false);
+                                    notifyVideoFrameRate(videoFps);
                                 }
                                 applyCenterCropTransform();
                             }
@@ -455,8 +666,9 @@ public final class ColgramVideoWallpaperView extends TextureView implements Text
                             if (shouldBePlaying()) {
                                 try {
                                     player.start();
-                                    if ((firstFrameRendered || player.isPlaying()) && getAlpha() < 1f) {
-                                        setAlpha(1f);
+                                    notifyVideoFrameRate(videoFps);
+                                    if (firstFrameRendered) {
+                                        setAwaitingFirstFrame(false);
                                     }
                                     scheduleStartFallbackCheck(gen);
                                 } catch (Throwable ignored) {}
@@ -495,7 +707,7 @@ public final class ColgramVideoWallpaperView extends TextureView implements Text
 
     private void handlePlayerFailure() {
         releasePlayer();
-        setAlpha(0.01f);
+        setAwaitingFirstFrame(true);
         if (shouldBePlaying() && errorRetryCount < 2) {
             errorRetryCount++;
             final int retryGen = playerGeneration;
@@ -566,9 +778,26 @@ public final class ColgramVideoWallpaperView extends TextureView implements Text
     }
 
     @Override
+    public void onWindowFocusChanged(boolean hasWindowFocus) {
+        super.onWindowFocusChanged(hasWindowFocus);
+        windowFocused = hasWindowFocus;
+        if (!hasWindowFocus) {
+            pausePlaybackOnly();
+            scheduleOcclusionRecheck();
+        } else {
+            cancelOcclusionRecheck();
+            occludedPaused = false;
+            resumePlaybackIfReady();
+        }
+    }
+
+    @Override
     protected void onVisibilityChanged(@NonNull View changedView, int visibility) {
         super.onVisibilityChanged(changedView, visibility);
-        if (visibility != View.VISIBLE || !isShown()) {
+        if (changedView == this && awaitingFirstFrame && visibility == View.INVISIBLE) {
+            return;
+        }
+        if (visibility != View.VISIBLE || (!awaitingFirstFrame && !isShown()) || (awaitingFirstFrame && !isAncestorsVisible())) {
             pausePlaybackOnly();
             scheduleDelayedRelease();
         } else if (windowVisible && !pausedByHost) {
@@ -579,14 +808,19 @@ public final class ColgramVideoWallpaperView extends TextureView implements Text
 
     @Override
     public void setVisibility(int visibility) {
-        int prev = getVisibility();
-        super.setVisibility(visibility);
+        boolean prevHostVisible = hostViewVisible;
+        hostViewVisible = (visibility == View.VISIBLE);
         if (visibility != View.VISIBLE) {
+            awaitingFirstFrame = false;
+            super.setVisibility(visibility);
             pausePlaybackOnly();
             scheduleDelayedRelease();
-        } else if (prev != View.VISIBLE || !pausedByHost) {
-            cancelDelayedRelease();
-            resumePlaybackIfReady();
+        } else {
+            super.setVisibility(awaitingFirstFrame ? View.INVISIBLE : View.VISIBLE);
+            if (!prevHostVisible || !pausedByHost) {
+                cancelDelayedRelease();
+                resumePlaybackIfReady();
+            }
         }
     }
 
@@ -622,15 +856,12 @@ public final class ColgramVideoWallpaperView extends TextureView implements Text
 
     @Override
     public void onSurfaceTextureUpdated(@NonNull SurfaceTexture surface) {
-        firstFrameRendered = true;
-        if (mediaPlayer != null) {
-            if (!shouldBePlaying()) {
-                pausePlaybackOnly();
-                scheduleDelayedRelease();
-                return;
-            }
-            if (getAlpha() < 1f) {
-                setAlpha(1f);
+        // State transitions are driven by host/window/focus/occlusion callbacks, not per-frame polling.
+        if (!firstFrameRendered) {
+            firstFrameRendered = true;
+            if (awaitingFirstFrame && mediaPlayer != null) {
+                setAwaitingFirstFrame(false);
+                notifyVideoFrameRate(videoFps);
             }
         }
     }
@@ -758,6 +989,7 @@ public final class ColgramVideoWallpaperView extends TextureView implements Text
         }
         FILE_EXISTS_CACHE.remove(path);
         WALLPAPER_BITMAP_CACHE.remove(path);
+        VIDEO_FPS_CACHE.remove(path);
         String poster = VIDEO_POSTER_PATH_CACHE.remove(path);
         if (poster != null && !poster.isEmpty()) {
             FILE_EXISTS_CACHE.remove(poster);

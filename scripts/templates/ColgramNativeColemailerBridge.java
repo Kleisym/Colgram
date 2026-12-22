@@ -442,6 +442,7 @@ public final class ColgramNativeColemailerBridge {
         ColgramColemailerEngine.getInstance().clearAllInFlightLeases();
         releaseDispatchWakeLock(true);
         stopActiveRun();
+        ColgramColemailerEngine.getInstance().flushPersistNow();
         syncBackgroundBroadcastState(false);
     }
 
@@ -682,6 +683,7 @@ public final class ColgramNativeColemailerBridge {
             engine.clearAllInFlightLeases();
             releaseDispatchWakeLock(true);
             ColgramColemailerEngine.setLiveRunActive(false);
+            engine.flushPersistNow();
             Context app = ApplicationLoader.applicationContext;
             ColgramForegroundService.updateBroadcastNotification(app, false, null, null);
             if (app != null && !ColgramConfig.isAlwaysBackgroundEnabled()) {
@@ -701,6 +703,7 @@ public final class ColgramNativeColemailerBridge {
             activeRunLock.notifyAll();
         }
         syncBackgroundBroadcastState(false);
+        ColgramColemailerEngine.getInstance().flushPersistNow();
         notifyRunStateTransition();
         return true;
     }
@@ -751,6 +754,7 @@ public final class ColgramNativeColemailerBridge {
             queuedBroadcastCount.updateAndGet(v -> Math.max(0, v - rem));
         }
         syncBackgroundBroadcastState(false);
+        ColgramColemailerEngine.getInstance().flushPersistNow();
         notifyRunStateTransition();
     }
 
@@ -831,16 +835,18 @@ public final class ColgramNativeColemailerBridge {
                 if (am == null) return;
                 PendingIntent pi = buildBroadcastTickPendingIntent(ctx, PendingIntent.FLAG_UPDATE_CURRENT);
                 if (pi == null) return;
+                long delayMs = Math.max(0L, triggerAtWallMs - System.currentTimeMillis());
+                long triggerAtElapsedMs = SystemClock.elapsedRealtime() + delayMs;
                 if (Build.VERSION.SDK_INT >= 31) {
                     if (am.canScheduleExactAlarms()) {
-                        am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtWallMs, pi);
+                        am.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAtElapsedMs, pi);
                     } else {
-                        am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtWallMs, pi);
+                        am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAtElapsedMs, pi);
                     }
                 } else if (Build.VERSION.SDK_INT >= 23) {
-                    am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtWallMs, pi);
+                    am.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAtElapsedMs, pi);
                 } else {
-                    am.set(AlarmManager.RTC_WAKEUP, triggerAtWallMs, pi);
+                    am.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAtElapsedMs, pi);
                 }
             } catch (SecurityException se) {
                 try {
@@ -848,10 +854,12 @@ public final class ColgramNativeColemailerBridge {
                     AlarmManager am = ctx != null ? (AlarmManager) ctx.getSystemService(Context.ALARM_SERVICE) : null;
                     PendingIntent pi = ctx != null ? buildBroadcastTickPendingIntent(ctx, PendingIntent.FLAG_UPDATE_CURRENT) : null;
                     if (am != null && pi != null) {
+                        long delayMs = Math.max(0L, triggerAtWallMs - System.currentTimeMillis());
+                        long triggerAtElapsedMs = SystemClock.elapsedRealtime() + delayMs;
                         if (Build.VERSION.SDK_INT >= 23) {
-                            am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtWallMs, pi);
+                            am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAtElapsedMs, pi);
                         } else {
-                            am.set(AlarmManager.RTC_WAKEUP, triggerAtWallMs, pi);
+                            am.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAtElapsedMs, pi);
                         }
                     }
                 } catch (Throwable ignored) {}
@@ -1795,7 +1803,15 @@ public final class ColgramNativeColemailerBridge {
                         }
                         if (fromDeferred && remMs > 0L && remSec <= 300L) {
                             long waitMs = Math.min(remMs + 250L, 300_250L);
-                            stepWakeLock = refreshScopedBroadcastWakeLock(stepWakeLock, waitMs + ACTIVE_RUN_STEP_WAKELOCK_BUFFER_MS);
+                            if (waitMs > 10_000L) {
+                                // CryoPulse [P1-6]: release PARTIAL_WAKE_LOCK across >10s flood waits;
+                                // re-acquire strictly for the next RPC send step.
+                                releaseWakeLockSafe(stepWakeLock);
+                                stepWakeLock = null;
+                                scheduleDozeResilientAlarm(System.currentTimeMillis() + waitMs);
+                            } else {
+                                stepWakeLock = refreshScopedBroadcastWakeLock(stepWakeLock, waitMs + ACTIVE_RUN_STEP_WAKELOCK_BUFFER_MS);
+                            }
                             if (!sleepInterruptible(waitMs, state.epoch, state.bEpoch)) {
                                 synchronized (activeRunLock) {
                                     if (activeRunPaused && activeRunEpoch == state.epoch
@@ -1871,7 +1887,15 @@ public final class ColgramNativeColemailerBridge {
                     updateActiveRunNotificationThrottled(false);
 
                     if (sleepMs > 0L) {
-                        stepWakeLock = refreshScopedBroadcastWakeLock(stepWakeLock, sleepMs + ACTIVE_RUN_STEP_WAKELOCK_BUFFER_MS);
+                        if (sleepMs > 10_000L) {
+                            // CryoPulse [P1-6]: release PARTIAL_WAKE_LOCK before any >10s batch pause;
+                            // re-acquire at top of next loop strictly for RPC send.
+                            releaseWakeLockSafe(stepWakeLock);
+                            stepWakeLock = null;
+                            scheduleDozeResilientAlarm(System.currentTimeMillis() + sleepMs);
+                        } else {
+                            stepWakeLock = refreshScopedBroadcastWakeLock(stepWakeLock, sleepMs + ACTIVE_RUN_STEP_WAKELOCK_BUFFER_MS);
+                        }
                         if (!sleepInterruptible(sleepMs, state.epoch, state.bEpoch)) {
                             synchronized (activeRunLock) {
                                 if (activeRunPaused && activeRunEpoch == state.epoch
@@ -3767,16 +3791,26 @@ public final class ColgramNativeColemailerBridge {
                 return true;
             }
             if (!ColgramConfig.isSpamGuardEnabled()) return false;
+            String earlyCacheKey = msg.id > 0 ? (account + ":" + dialogId + ":" + msg.id + ":" + msg.edit_date) : null;
+            long earlyNowMs = System.currentTimeMillis();
             if (!isContactOrWhitelisted
                     && ColgramPremiumConfig.isBlockSponsoredAdsEnabled()
                     && ColgramShieldConfig.isCollapseSpamPingsEnabled()
                     && !TextUtils.isEmpty(msg.message)
                     && colgramMaybeHasExplicitAdMarker(msg.message)) {
-                ColgramSpamGuard.SpamReport adReport = ColgramSpamGuard.diagnose(
-                        msg.message, "", null, msg.mentioned, msg.via_bot_id != 0,
-                        isVisualMedia(msg), false, false, Collections.emptyList(),
-                        hasInlineUrlButtons(msg), isForwardedFromChannel(msg),
-                        countCustomEmojiEntities(msg), hasAnyUrlEntity(msg));
+                CachedSpamVerdict earlyCached = getCachedSpamVerdict(earlyCacheKey, false, earlyNowMs);
+                ColgramSpamGuard.SpamReport adReport = earlyCached != null ? earlyCached.report : null;
+                if (adReport == null) {
+                    adReport = ColgramSpamGuard.diagnose(
+                            msg.message, "", null, msg.mentioned, msg.via_bot_id != 0,
+                            isVisualMedia(msg), false, false, Collections.emptyList(),
+                            hasInlineUrlButtons(msg), isForwardedFromChannel(msg),
+                            countCustomEmojiEntities(msg), hasAnyUrlEntity(msg));
+                    if (adReport != null && earlyCacheKey != null && !msg.mentioned) {
+                        putCachedSpamVerdict(earlyCacheKey, new CachedSpamVerdict(
+                                adReport, null, false, false, false, earlyNowMs));
+                    }
+                }
                 if (adReport != null && adReport.isExplicitAd && !adReport.isLead) {
                     clearMentionFlagsAndEnqueueClear(account, dialogId, msg, senderId, "explicit_ad_disclosure", true);
                     return true;
@@ -5096,12 +5130,48 @@ public final class ColgramNativeColemailerBridge {
         return TextUtils.isEmpty(uname) ? "" : uname;
     }
 
+    private static final class CachedOwnLabels {
+        final long selfId;
+        final String publicUsername;
+        final String firstName;
+        final String lastName;
+        final int usernamesSize;
+        final List<String> labels;
+
+        CachedOwnLabels(long selfId, String publicUsername, String firstName, String lastName,
+                        int usernamesSize, List<String> labels) {
+            this.selfId = selfId;
+            this.publicUsername = publicUsername;
+            this.firstName = firstName;
+            this.lastName = lastName;
+            this.usernamesSize = usernamesSize;
+            this.labels = labels;
+        }
+    }
+
+    private static final CachedOwnLabels[] cachedOwnLabelsByAccount = new CachedOwnLabels[8];
+
     private static List<String> ownLabels(int account) {
         TLRPC.User self = UserConfig.getInstance(account).getCurrentUser();
         if (self == null) return Collections.emptyList();
-        List<String> out = new ArrayList<>();
         String uname = UserObject.getPublicUsername(self);
-        if (!TextUtils.isEmpty(uname)) out.add(uname);
+        String safeUname = uname == null ? "" : uname;
+        String safeFirst = self.first_name == null ? "" : self.first_name;
+        String safeLast = self.last_name == null ? "" : self.last_name;
+        int unamesSize = self.usernames == null ? 0 : self.usernames.size();
+        if (account >= 0 && account < cachedOwnLabelsByAccount.length) {
+            CachedOwnLabels cached = cachedOwnLabelsByAccount[account];
+            if (cached != null
+                    && cached.selfId == self.id
+                    && cached.usernamesSize == unamesSize
+                    && cached.publicUsername.equals(safeUname)
+                    && cached.firstName.equals(safeFirst)
+                    && cached.lastName.equals(safeLast)) {
+                return cached.labels;
+            }
+        }
+        List<String> out = new ArrayList<>();
+        if (!TextUtils.isEmpty(safeUname)) out.add(safeUname);
         if (self.usernames != null) {
             for (int i = 0; i < self.usernames.size(); i++) {
                 TLRPC.TL_username u = self.usernames.get(i);
@@ -5110,9 +5180,14 @@ public final class ColgramNativeColemailerBridge {
                 }
             }
         }
-        if (!TextUtils.isEmpty(self.first_name)) out.add(self.first_name);
-        if (!TextUtils.isEmpty(self.last_name)) out.add(self.last_name);
-        return out;
+        if (!TextUtils.isEmpty(safeFirst)) out.add(safeFirst);
+        if (!TextUtils.isEmpty(safeLast)) out.add(safeLast);
+        List<String> immutable = out.isEmpty() ? Collections.emptyList() : Collections.unmodifiableList(out);
+        if (account >= 0 && account < cachedOwnLabelsByAccount.length) {
+            cachedOwnLabelsByAccount[account] = new CachedOwnLabels(
+                    self.id, safeUname, safeFirst, safeLast, unamesSize, immutable);
+        }
+        return immutable;
     }
 
     private static boolean isUserContact(int account, long userId) {

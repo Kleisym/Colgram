@@ -36,6 +36,8 @@ public class ColgramStorageSandbox {
     private static volatile File ensuredCacheRootFile;
     private static volatile File cachedCasDir;
     private static volatile File cachedCasDirRoot;
+    private static volatile File cachedShadowPreviewsDir;
+    private static volatile File cachedShadowPreviewsFilesDir;
     private static volatile String lastWritableProbePath;
     private static volatile boolean lastWritableProbeResult;
 
@@ -45,6 +47,8 @@ public class ColgramStorageSandbox {
         ensuredCacheRootFile = null;
         cachedCasDir = null;
         cachedCasDirRoot = null;
+        cachedShadowPreviewsDir = null;
+        cachedShadowPreviewsFilesDir = null;
     }
 
     public static void init(Context context) {
@@ -147,7 +151,15 @@ public class ColgramStorageSandbox {
 
     /** Ensures directory exists and contains a .nomedia marker so Android MediaStore never indexes it. */
     public static void ensureDirWithNoMedia(File dir) {
-        if (dir == null) return;
+        ensureDirWithNoMediaCreated(dir);
+    }
+
+    /**
+     * Ensures {@code dir} exists with a {@code .nomedia} marker.
+     * @return {@code true} ONLY when a brand-new {@code .nomedia} file was created on this call.
+     */
+    private static boolean ensureDirWithNoMediaCreated(File dir) {
+        if (dir == null) return false;
         try {
             if (!dir.exists()) {
                 dir.mkdirs();
@@ -156,15 +168,20 @@ public class ColgramStorageSandbox {
                 File noMedia = new File(dir, ".nomedia");
                 if (!noMedia.exists()) {
                     try {
-                        noMedia.createNewFile();
+                        if (noMedia.createNewFile()) {
+                            return true;
+                        }
                     } catch (Throwable ignored) {
                         try (java.io.FileOutputStream fos = new java.io.FileOutputStream(noMedia)) {
                             // empty marker
+                            return true;
                         } catch (Throwable ignored2) {}
                     }
+                    return noMedia.exists();
                 }
             }
         } catch (Throwable ignored) {}
+        return false;
     }
 
     public static void ensureAllSubdirsWithNoMedia(File root) {
@@ -240,7 +257,10 @@ public class ColgramStorageSandbox {
 
     private static void collectNoMediaScanPaths(File dir, java.util.Set<String> scanPaths) {
         if (dir == null) return;
-        ensureDirWithNoMedia(dir);
+        // Only wake Android MediaScannerConnection when a NEW .nomedia marker was actually created (CG64).
+        if (!ensureDirWithNoMediaCreated(dir)) {
+            return;
+        }
         scanPaths.add(dir.getAbsolutePath());
         File noMedia = new File(dir, ".nomedia");
         if (noMedia.exists()) {
@@ -307,15 +327,21 @@ public class ColgramStorageSandbox {
         return cas;
     }
 
-    /** Dedicated preview store inside files/colgram_vault/shadow_previews protected from cache eviction. */
+    /** Dedicated preview store inside files/colgram_vault/shadow_previews protected from cache eviction (cached). */
     public static File getShadowPreviewsDir(Context context) {
         if (context == null) return null;
         File filesDir = context.getFilesDir();
         if (filesDir == null) return null;
+        File cached = cachedShadowPreviewsDir;
+        if (cached != null && filesDir.equals(cachedShadowPreviewsFilesDir)) {
+            return cached;
+        }
         File vault = new File(filesDir, "colgram_vault");
         ensureDirWithNoMedia(vault);
         File previews = new File(vault, "shadow_previews");
         ensureDirWithNoMedia(previews);
+        cachedShadowPreviewsFilesDir = filesDir;
+        cachedShadowPreviewsDir = previews;
         return previews;
     }
 

@@ -14,7 +14,7 @@ Verifies:
 6. `ColgramNativeColemailerBridge.java`:
    - `PendingIntent.getBroadcast` -> `ColgramBootReceiver.ACTION_BROADCAST_TICK` (zero `OnAlarmListener`)
      for ALL `safeDelay > 0L` (API 31+ exact-alarm check + fallback, API 23-30 `setExactAndAllowWhileIdle`),
-     keeping `AlarmManager.RTC_WAKEUP` & `cancelScheduledDozeAlarm()` intact for CG41 parity.
+     keeping `AlarmManager.ELAPSED_REALTIME_WAKEUP` & `cancelScheduledDozeAlarm()` intact (CG64).
    - `onDozeBroadcastAlarm(Context, BroadcastReceiver.PendingResult)` with bounded `PARTIAL_WAKE_LOCK`
      `"colgram:broadcast_dispatch"` and safe `pending.finish()` in `finally`.
    - Bounded `PARTIAL_WAKE_LOCK` `"colgram:broadcast_dispatch"` in `submitActiveRunWorker()`
@@ -185,11 +185,11 @@ class TestCg43BroadcastBgContracts(unittest.TestCase):
             "ColgramInternalReceiver.class",
             "ColgramBootReceiver.ACTION_BROADCAST_TICK",
             "PendingIntent.getBroadcast(",
-            "AlarmManager.RTC_WAKEUP",
+            "AlarmManager.ELAPSED_REALTIME_WAKEUP",
             "cancelScheduledDozeAlarm()",
             "am.canScheduleExactAlarms()",
-            "am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP",
-            "am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP",
+            "am.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP",
+            "am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP",
             "public static void onDozeBroadcastAlarm(Context ctx, BroadcastReceiver.PendingResult pending)",
             "public static void pauseOrStopFromNotification()",
             "ColgramColemailerEngine.setLiveRunActive(",

@@ -141,7 +141,7 @@ public final class ColgramCg48StartupNoFreezeTest {
                 batchCalls.incrementAndGet();
                 totalFlushed.addAndGet(batch.size());
                 String tName = Thread.currentThread().getName();
-                if (tName != null && tName.contains("colgram-edit-history")) {
+                if (tName != null && tName.contains(ColgramCryoWriteCoalescer.WRITER_THREAD_NAME)) {
                     flushWorkerThread.compareAndSet(null, tName);
                 }
                 for (ColgramDatabase.ProfileSnapshot s : batch) {
@@ -167,11 +167,12 @@ public final class ColgramCg48StartupNoFreezeTest {
             check(ColgramHookHandler.getSyncSpoolWritesCountForTest() == 0L,
                     "recordPeerProfileSnapshot must NEVER invoke sync appendSpoolLine on caller");
 
-            // Background batch flush must fire automatically on colgram-edit-history (threshold >= 256)
+            // CG64: Background batch flush must fire automatically on unified colgram-vault-writer
             check(firstBatchLatch.await(3L, TimeUnit.SECONDS),
-                    "Coalesced profile batch flush must fire automatically when >=256 dirty entries accumulate");
-            check(flushWorkerThread.get() != null && flushWorkerThread.get().contains("colgram-edit-history"),
-                    "Async profile batch flush must run on colgram-edit-history, got " + flushWorkerThread.get());
+                    "Coalesced profile batch flush must fire automatically when >=128 dirty entries accumulate");
+            check(flushWorkerThread.get() != null
+                            && flushWorkerThread.get().contains(ColgramCryoWriteCoalescer.WRITER_THREAD_NAME),
+                    "CG64: Async profile batch flush must run on colgram-vault-writer, got " + flushWorkerThread.get());
 
             // Drain any remaining chunks deterministically and verify every unique peer was coalesced
             ColgramHookHandler.flushPendingProfileSnapshotsSyncForTest();

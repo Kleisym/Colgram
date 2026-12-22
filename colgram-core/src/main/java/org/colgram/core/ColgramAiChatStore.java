@@ -85,24 +85,92 @@ public final class ColgramAiChatStore {
 
     public static final int MAX_SESSIONS = 500;
     public static final int MAX_MESSAGES_PER_SESSION = 2000;
+    private static final long SAVE_DEBOUNCE_MS = 1800L;
     private static final Object LOCK = new Object();
-    private static final java.util.concurrent.ExecutorService SAVE_EXEC =
-            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
-                Thread t = new Thread(r, "koliti-chat-store-io");
-                t.setDaemon(true);
-                t.setPriority(Thread.NORM_PRIORITY - 1);
-                return t;
-            });
+    private static final java.util.concurrent.ExecutorService SAVE_EXEC = createSaveExecutor();
+    private static final java.util.concurrent.ScheduledThreadPoolExecutor SAVE_SCHED = createSaveScheduler();
+
+    private static java.util.concurrent.ExecutorService createSaveExecutor() {
+        java.util.concurrent.ThreadPoolExecutor pool = new java.util.concurrent.ThreadPoolExecutor(
+                1,
+                1,
+                30L,
+                java.util.concurrent.TimeUnit.SECONDS,
+                new java.util.concurrent.LinkedBlockingQueue<>(),
+                r -> {
+                    Thread t = new Thread(r, "koliti-chat-store-io");
+                    t.setDaemon(true);
+                    t.setPriority(Thread.NORM_PRIORITY - 1);
+                    return t;
+                });
+        pool.allowCoreThreadTimeOut(true);
+        return pool;
+    }
+
+    private static java.util.concurrent.ScheduledThreadPoolExecutor createSaveScheduler() {
+        java.util.concurrent.ScheduledThreadPoolExecutor sched =
+                new java.util.concurrent.ScheduledThreadPoolExecutor(1, r -> {
+                    Thread t = new Thread(r, "koliti-chat-store-debounce");
+                    t.setDaemon(true);
+                    t.setPriority(Thread.NORM_PRIORITY - 1);
+                    return t;
+                });
+        sched.setKeepAliveTime(30L, java.util.concurrent.TimeUnit.SECONDS);
+        sched.allowCoreThreadTimeOut(true);
+        sched.setRemoveOnCancelPolicy(true);
+        return sched;
+    }
 
     private static File storeFile;
     private static File legacyStoreFile;
     private static final List<ChatSession> sessions = new ArrayList<>();
     private static String activeSessionId = "";
     private static boolean loaded = false;
+    private static volatile boolean saveDirty = false;
+    private static java.util.concurrent.ScheduledFuture<?> pendingSaveFuture;
 
     private ColgramAiChatStore() {}
 
+    /** Immediately flushes any debounced chat-history write on the background I/O thread. */
+    public static void flushPendingSavesAsync() {
+        synchronized (LOCK) {
+            if (pendingSaveFuture != null) {
+                pendingSaveFuture.cancel(false);
+                pendingSaveFuture = null;
+            }
+            if (!saveDirty || storeFile == null) {
+                return;
+            }
+            saveDirty = false;
+            enqueueSnapshotWriteLocked();
+        }
+    }
+
     private static void flushPendingSaves() {
+        synchronized (LOCK) {
+            if (pendingSaveFuture != null) {
+                pendingSaveFuture.cancel(false);
+                pendingSaveFuture = null;
+            }
+            if (saveDirty && storeFile != null) {
+                saveDirty = false;
+                enqueueSnapshotWriteLocked();
+            }
+        }
+        try {
+            SAVE_EXEC.submit(() -> {}).get(3000L, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (Throwable ignored) {}
+    }
+
+    private static void flushPendingSavesHoldingLock() {
+        if (pendingSaveFuture != null) {
+            pendingSaveFuture.cancel(false);
+            pendingSaveFuture = null;
+        }
+        if (saveDirty && storeFile != null) {
+            saveDirty = false;
+            enqueueSnapshotWriteLocked();
+        }
         try {
             SAVE_EXEC.submit(() -> {}).get(3000L, java.util.concurrent.TimeUnit.MILLISECONDS);
         } catch (Throwable ignored) {}
@@ -353,7 +421,7 @@ public final class ColgramAiChatStore {
 
     @SuppressWarnings("unchecked")
     private static void loadLocked() {
-        flushPendingSaves();
+        flushPendingSavesHoldingLock();
         sessions.clear();
         activeSessionId = "";
         loaded = true;
@@ -424,6 +492,48 @@ public final class ColgramAiChatStore {
 
     private static void saveLocked(boolean async) {
         if (storeFile == null) return;
+        if (async) {
+            saveDirty = true;
+            if (pendingSaveFuture == null || pendingSaveFuture.isDone()) {
+                try {
+                    pendingSaveFuture = SAVE_SCHED.schedule(() -> {
+                        synchronized (LOCK) {
+                            pendingSaveFuture = null;
+                            if (!saveDirty || storeFile == null) {
+                                return;
+                            }
+                            saveDirty = false;
+                            enqueueSnapshotWriteLocked();
+                        }
+                    }, SAVE_DEBOUNCE_MS, java.util.concurrent.TimeUnit.MILLISECONDS);
+                } catch (Throwable ignored) {
+                    saveDirty = false;
+                    enqueueSnapshotWriteLocked();
+                }
+            }
+            return;
+        }
+        if (pendingSaveFuture != null) {
+            pendingSaveFuture.cancel(false);
+            pendingSaveFuture = null;
+        }
+        saveDirty = false;
+        final Runnable writeTask = buildSnapshotWriteTaskLocked();
+        if (writeTask != null) {
+            flushPendingSavesHoldingLock();
+            writeTask.run();
+        }
+    }
+
+    private static void enqueueSnapshotWriteLocked() {
+        final Runnable writeTask = buildSnapshotWriteTaskLocked();
+        if (writeTask != null) {
+            SAVE_EXEC.execute(writeTask);
+        }
+    }
+
+    private static Runnable buildSnapshotWriteTaskLocked() {
+        if (storeFile == null) return null;
         try {
             File parent = storeFile.getParentFile();
             if (parent != null && !parent.exists()) parent.mkdirs();
@@ -470,7 +580,7 @@ public final class ColgramAiChatStore {
             final byte[] bytes = sb.toString().getBytes(StandardCharsets.UTF_8);
             final File targetStore = storeFile;
             final File targetLegacy = legacyStoreFile;
-            Runnable writeTask = () -> {
+            return () -> {
                 try {
                     if (ColgramStorageOptimizer.writeGzipBytesAtomic(targetStore, bytes)) {
                         if (targetLegacy != null && targetLegacy.isFile()) {
@@ -480,13 +590,9 @@ public final class ColgramAiChatStore {
                     }
                 } catch (Throwable ignored) {}
             };
-            if (async) {
-                SAVE_EXEC.execute(writeTask);
-            } else {
-                flushPendingSaves();
-                writeTask.run();
-            }
-        } catch (Throwable ignored) {}
+        } catch (Throwable ignored) {
+            return null;
+        }
     }
 
     private static String asString(Object o, String fallback) {

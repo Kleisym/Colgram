@@ -156,7 +156,7 @@ class Cg44OptimizerTrafficContractsTest(unittest.TestCase):
         for sym in (
             "ACTIVE_HEARTBEAT_INTERVAL_MS = 20_000L;",
             "DOZE_HEARTBEAT_INTERVAL_MS = 25_000L;",
-            "IDLE_DOZE_HEARTBEAT_INTERVAL_MS = 35_000L;",
+            "IDLE_DOZE_HEARTBEAT_INTERVAL_MS = 90_000L;",
             "lastHeartbeatZeroTrafficDelta",
         ):
             self.assertIn(sym, masque, f"ColgramMasqueVpnService missing {sym}")

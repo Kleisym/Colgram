@@ -702,13 +702,8 @@ public final class ColgramPersistentBackup {
                 if (vaultDeferredByPowerThermal) {
                     return new BackupResult(false, 0, 0, outFile.getAbsolutePath(), ERROR_DEFERRED_POWER_THERMAL);
                 }
+                // Update in-memory timestamp only; skip redundant SharedPreferences XML rewrite + fsync on no-op.
                 lastAutoBackupAtMs = nowMs;
-                try {
-                    app.getSharedPreferences(PREFS_LOCAL_BACKUP, Context.MODE_PRIVATE)
-                            .edit()
-                            .putLong(KEY_LAST_AUTO_AT_MS, nowMs)
-                            .apply();
-                } catch (Throwable ignored) {}
                 return new BackupResult(true, 0, 0, outFile.getAbsolutePath(), "");
             }
 
@@ -752,6 +747,10 @@ public final class ColgramPersistentBackup {
 
                 if (vaultEligible && dbFile != null && dbFile.isFile() && dbFile.length() > 0L) {
                     try {
+                        // Drain coalesced vault writes before checkpointing & streaming colgram_vault.db.
+                        try {
+                            ColgramCryoWriteCoalescer.drainForBackupSync(app);
+                        } catch (Throwable ignored) {}
                         if (dbFile.length() <= MAX_VAULT_DB_BYTES) {
                             File walFile = new File(dbFile.getAbsolutePath() + "-wal");
                             boolean walNonEmpty = walFile.isFile() && walFile.length() > 0L;
@@ -1147,6 +1146,9 @@ public final class ColgramPersistentBackup {
         //    - Auto-backup (isAutoBackup == true): handled separately by the >= 6h charging/cool+idle
         //      streaming CGB2 companion backup so prefs/account snapshots stay < 100 KB with zero LOS churn.
         if (!isAutoBackup) {
+            try {
+                ColgramCryoWriteCoalescer.drainForBackupSync(app);
+            } catch (Throwable ignored) {}
             File dbFile = app.getDatabasePath("colgram_vault.db");
             if (dbFile != null && dbFile.isFile() && dbFile.length() > 0L) {
                 try {

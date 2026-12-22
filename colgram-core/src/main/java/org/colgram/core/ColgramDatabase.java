@@ -214,6 +214,571 @@ public class ColgramDatabase extends SQLiteOpenHelper {
     private static volatile ColgramDatabase instance;
     private volatile boolean closedForReplace = false;
 
+    private static final int ACCOUNT_SLOTS = 16;
+
+    /**
+     * Zero-allocation lock-free primitive int set for 120Hz UI bind/draw lookups.
+     * Uses open addressing with linear probing; key 0 is forbidden (messageId != 0).
+     * Mutating operations synchronize on this instance and publish immutable/volatile table swaps.
+     */
+    private static final class PrimitiveIntSet {
+        private volatile int[] table = new int[16];
+        private int size = 0;
+
+        private static int mix(int k) {
+            int h = k * 0x9E3779B9;
+            return h ^ (h >>> 16);
+        }
+
+        boolean contains(int key) {
+            if (key == 0) return false;
+            int[] t = table;
+            int mask = t.length - 1;
+            int idx = mix(key) & mask;
+            while (true) {
+                int cur = t[idx];
+                if (cur == key) return true;
+                if (cur == 0) return false;
+                idx = (idx + 1) & mask;
+            }
+        }
+
+        boolean isEmpty() {
+            return size == 0;
+        }
+
+        synchronized boolean add(int key) {
+            if (key == 0) return false;
+            int[] t = table;
+            int mask = t.length - 1;
+            int idx = mix(key) & mask;
+            while (true) {
+                int cur = t[idx];
+                if (cur == key) return false;
+                if (cur == 0) break;
+                idx = (idx + 1) & mask;
+            }
+            if ((size + 1) * 10 >= t.length * 7) {
+                rehash(t.length << 1);
+                t = table;
+                mask = t.length - 1;
+                idx = mix(key) & mask;
+                while (t[idx] != 0) {
+                    idx = (idx + 1) & mask;
+                }
+            }
+            t[idx] = key;
+            size++;
+            return true;
+        }
+
+        synchronized boolean remove(int key) {
+            if (key == 0 || size == 0) return false;
+            int[] t = table;
+            int mask = t.length - 1;
+            int idx = mix(key) & mask;
+            int found = -1;
+            while (true) {
+                int cur = t[idx];
+                if (cur == key) {
+                    found = idx;
+                    break;
+                }
+                if (cur == 0) return false;
+                idx = (idx + 1) & mask;
+            }
+            // Rebuild compact copy so concurrent lock-free readers never observe broken probe chains.
+            int[] next = new int[t.length];
+            int nMask = next.length - 1;
+            int nextSize = 0;
+            for (int i = 0; i < t.length; i++) {
+                if (i == found) continue;
+                int v = t[i];
+                if (v != 0) {
+                    int ni = mix(v) & nMask;
+                    while (next[ni] != 0) ni = (ni + 1) & nMask;
+                    next[ni] = v;
+                    nextSize++;
+                }
+            }
+            table = next;
+            size = nextSize;
+            return true;
+        }
+
+        synchronized void copyTo(List<Integer> out) {
+            int[] t = table;
+            for (int i = 0; i < t.length; i++) {
+                int v = t[i];
+                if (v != 0) out.add(v);
+            }
+        }
+
+        private void rehash(int newCap) {
+            int[] old = table;
+            int[] next = new int[newCap];
+            int mask = newCap - 1;
+            for (int i = 0; i < old.length; i++) {
+                int v = old[i];
+                if (v != 0) {
+                    int idx = mix(v) & mask;
+                    while (next[idx] != 0) idx = (idx + 1) & mask;
+                    next[idx] = v;
+                }
+            }
+            table = next;
+        }
+    }
+
+    /** Zero-allocation lock-free primitive long set (key 0 forbidden: dialogId != 0). */
+    private static final class PrimitiveLongSet {
+        private volatile long[] table = new long[16];
+        private int size = 0;
+
+        private static int mix(long k) {
+            long h = k * 0x9E3779B97F4A7C15L;
+            return (int) (h ^ (h >>> 32));
+        }
+
+        boolean contains(long key) {
+            if (key == 0L) return false;
+            long[] t = table;
+            int mask = t.length - 1;
+            int idx = mix(key) & mask;
+            while (true) {
+                long cur = t[idx];
+                if (cur == key) return true;
+                if (cur == 0L) return false;
+                idx = (idx + 1) & mask;
+            }
+        }
+
+        boolean isEmpty() {
+            return size == 0;
+        }
+
+        synchronized boolean add(long key) {
+            if (key == 0L) return false;
+            long[] t = table;
+            int mask = t.length - 1;
+            int idx = mix(key) & mask;
+            while (true) {
+                long cur = t[idx];
+                if (cur == key) return false;
+                if (cur == 0L) break;
+                idx = (idx + 1) & mask;
+            }
+            if ((size + 1) * 10 >= t.length * 7) {
+                rehash(t.length << 1);
+                t = table;
+                mask = t.length - 1;
+                idx = mix(key) & mask;
+                while (t[idx] != 0L) idx = (idx + 1) & mask;
+            }
+            t[idx] = key;
+            size++;
+            return true;
+        }
+
+        synchronized boolean remove(long key) {
+            if (key == 0L || size == 0) return false;
+            long[] t = table;
+            int mask = t.length - 1;
+            int idx = mix(key) & mask;
+            int found = -1;
+            while (true) {
+                long cur = t[idx];
+                if (cur == key) {
+                    found = idx;
+                    break;
+                }
+                if (cur == 0L) return false;
+                idx = (idx + 1) & mask;
+            }
+            long[] next = new long[t.length];
+            int nMask = next.length - 1;
+            int nextSize = 0;
+            for (int i = 0; i < t.length; i++) {
+                if (i == found) continue;
+                long v = t[i];
+                if (v != 0L) {
+                    int ni = mix(v) & nMask;
+                    while (next[ni] != 0L) ni = (ni + 1) & nMask;
+                    next[ni] = v;
+                    nextSize++;
+                }
+            }
+            table = next;
+            size = nextSize;
+            return true;
+        }
+
+        private void rehash(int newCap) {
+            long[] old = table;
+            long[] next = new long[newCap];
+            int mask = newCap - 1;
+            for (int i = 0; i < old.length; i++) {
+                long v = old[i];
+                if (v != 0L) {
+                    int idx = mix(v) & mask;
+                    while (next[idx] != 0L) idx = (idx + 1) & mask;
+                    next[idx] = v;
+                }
+            }
+            table = next;
+        }
+    }
+
+    /** Zero-allocation lock-free primitive long -> Object map (key 0 forbidden: dialogId != 0). */
+    private static final class PrimitiveLongObjMap<V> {
+        private static final class Table {
+            final long[] keys;
+            final Object[] vals;
+            Table(int cap) {
+                this.keys = new long[cap];
+                this.vals = new Object[cap];
+            }
+        }
+
+        private volatile Table table = new Table(16);
+        private int size = 0;
+
+        private static int mix(long k) {
+            long h = k * 0x9E3779B97F4A7C15L;
+            return (int) (h ^ (h >>> 32));
+        }
+
+        @SuppressWarnings("unchecked")
+        V get(long key) {
+            if (key == 0L) return null;
+            Table t = table;
+            long[] ks = t.keys;
+            int mask = ks.length - 1;
+            int idx = mix(key) & mask;
+            while (true) {
+                long cur = ks[idx];
+                if (cur == key) return (V) t.vals[idx];
+                if (cur == 0L) return null;
+                idx = (idx + 1) & mask;
+            }
+        }
+
+        int size() {
+            return size;
+        }
+
+        synchronized V getOrCreate(long key, java.util.function.Supplier<V> factory) {
+            if (key == 0L) return null;
+            Table t = table;
+            long[] ks = t.keys;
+            int mask = ks.length - 1;
+            int idx = mix(key) & mask;
+            while (true) {
+                long cur = ks[idx];
+                if (cur == key) {
+                    @SuppressWarnings("unchecked")
+                    V existing = (V) t.vals[idx];
+                    return existing;
+                }
+                if (cur == 0L) break;
+                idx = (idx + 1) & mask;
+            }
+            V created = factory.get();
+            if ((size + 1) * 10 >= ks.length * 7) {
+                rehash(ks.length << 1);
+                t = table;
+                ks = t.keys;
+                mask = ks.length - 1;
+                idx = mix(key) & mask;
+                while (ks[idx] != 0L) idx = (idx + 1) & mask;
+            }
+            t.vals[idx] = created;
+            t.keys[idx] = key;
+            size++;
+            return created;
+        }
+
+        synchronized void removeIfValue(long key, V expected) {
+            if (key == 0L || size == 0) return;
+            Table t = table;
+            long[] ks = t.keys;
+            int mask = ks.length - 1;
+            int idx = mix(key) & mask;
+            int found = -1;
+            while (true) {
+                long cur = ks[idx];
+                if (cur == key) {
+                    if (expected == null || t.vals[idx] == expected) {
+                        found = idx;
+                    }
+                    break;
+                }
+                if (cur == 0L) return;
+                idx = (idx + 1) & mask;
+            }
+            if (found < 0) return;
+            Table next = new Table(ks.length);
+            int nMask = ks.length - 1;
+            int nextSize = 0;
+            for (int i = 0; i < ks.length; i++) {
+                if (i == found) continue;
+                long k = ks[i];
+                if (k != 0L) {
+                    int ni = mix(k) & nMask;
+                    while (next.keys[ni] != 0L) ni = (ni + 1) & nMask;
+                    next.vals[ni] = t.vals[i];
+                    next.keys[ni] = k;
+                    nextSize++;
+                }
+            }
+            table = next;
+            size = nextSize;
+        }
+
+        synchronized void evictFirstIfFull(int maxSize) {
+            if (size < maxSize) return;
+            Table t = table;
+            for (int i = 0; i < t.keys.length; i++) {
+                long k = t.keys[i];
+                if (k != 0L) {
+                    removeIfValue(k, null);
+                    return;
+                }
+            }
+        }
+
+        synchronized void clear() {
+            table = new Table(16);
+            size = 0;
+        }
+
+        private void rehash(int newCap) {
+            Table old = table;
+            Table next = new Table(newCap);
+            int mask = newCap - 1;
+            for (int i = 0; i < old.keys.length; i++) {
+                long k = old.keys[i];
+                if (k != 0L) {
+                    int idx = mix(k) & mask;
+                    while (next.keys[idx] != 0L) idx = (idx + 1) & mask;
+                    next.vals[idx] = old.vals[i];
+                    next.keys[idx] = k;
+                }
+            }
+            table = next;
+        }
+    }
+
+    /** Zero-allocation lock-free primitive int -> Object map (key 0 forbidden: messageId != 0). */
+    private static final class PrimitiveIntObjMap<V> {
+        private static final class Table {
+            final int[] keys;
+            final Object[] vals;
+            Table(int cap) {
+                this.keys = new int[cap];
+                this.vals = new Object[cap];
+            }
+        }
+
+        private volatile Table table = new Table(16);
+        private int size = 0;
+
+        private static int mix(int k) {
+            int h = k * 0x9E3779B9;
+            return h ^ (h >>> 16);
+        }
+
+        @SuppressWarnings("unchecked")
+        V get(int key) {
+            if (key == 0) return null;
+            Table t = table;
+            int[] ks = t.keys;
+            int mask = ks.length - 1;
+            int idx = mix(key) & mask;
+            while (true) {
+                int cur = ks[idx];
+                if (cur == key) return (V) t.vals[idx];
+                if (cur == 0) return null;
+                idx = (idx + 1) & mask;
+            }
+        }
+
+        boolean containsKey(int key) {
+            return get(key) != null;
+        }
+
+        boolean isEmpty() {
+            return size == 0;
+        }
+
+        int size() {
+            return size;
+        }
+
+        synchronized void put(int key, V value) {
+            if (key == 0 || value == null) return;
+            Table t = table;
+            int[] ks = t.keys;
+            int mask = ks.length - 1;
+            int idx = mix(key) & mask;
+            while (true) {
+                int cur = ks[idx];
+                if (cur == key) {
+                    t.vals[idx] = value;
+                    return;
+                }
+                if (cur == 0) break;
+                idx = (idx + 1) & mask;
+            }
+            if ((size + 1) * 10 >= ks.length * 7) {
+                rehash(ks.length << 1);
+                t = table;
+                ks = t.keys;
+                mask = ks.length - 1;
+                idx = mix(key) & mask;
+                while (ks[idx] != 0) idx = (idx + 1) & mask;
+            }
+            t.vals[idx] = value;
+            t.keys[idx] = key;
+            size++;
+        }
+
+        synchronized void evictFirstIfFull(int maxSize) {
+            if (size < maxSize) return;
+            Table t = table;
+            for (int i = 0; i < t.keys.length; i++) {
+                int k = t.keys[i];
+                if (k != 0) {
+                    remove(k);
+                    return;
+                }
+            }
+        }
+
+        synchronized void remove(int key) {
+            if (key == 0 || size == 0) return;
+            Table t = table;
+            int[] ks = t.keys;
+            int mask = ks.length - 1;
+            int idx = mix(key) & mask;
+            int found = -1;
+            while (true) {
+                int cur = ks[idx];
+                if (cur == key) {
+                    found = idx;
+                    break;
+                }
+                if (cur == 0) return;
+                idx = (idx + 1) & mask;
+            }
+            Table next = new Table(ks.length);
+            int nMask = ks.length - 1;
+            int nextSize = 0;
+            for (int i = 0; i < ks.length; i++) {
+                if (i == found) continue;
+                int k = ks[i];
+                if (k != 0) {
+                    int ni = mix(k) & nMask;
+                    while (next.keys[ni] != 0) ni = (ni + 1) & nMask;
+                    next.vals[ni] = t.vals[i];
+                    next.keys[ni] = k;
+                    nextSize++;
+                }
+            }
+            table = next;
+            size = nextSize;
+        }
+
+        synchronized void clear() {
+            table = new Table(16);
+            size = 0;
+        }
+
+        private void rehash(int newCap) {
+            Table old = table;
+            Table next = new Table(newCap);
+            int mask = newCap - 1;
+            for (int i = 0; i < old.keys.length; i++) {
+                int k = old.keys[i];
+                if (k != 0) {
+                    int idx = mix(k) & mask;
+                    while (next.keys[idx] != 0) idx = (idx + 1) & mask;
+                    next.vals[idx] = old.vals[i];
+                    next.keys[idx] = k;
+                }
+            }
+            table = next;
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private volatile PrimitiveLongObjMap<PrimitiveIntSet>[] deletedMessagesFast = createLongObjMapArray();
+    private volatile boolean hasAnyDeletedMessages = false;
+    private volatile PrimitiveLongSet[] deletedDialogsFast = createLongSetArray();
+    private volatile boolean hasAnyDeletedDialogs = false;
+    @SuppressWarnings("unchecked")
+    private volatile PrimitiveLongObjMap<PrimitiveIntObjMap<String>>[] collapsedSpamFast = createLongObjMapArray();
+    private volatile boolean hasAnyCollapsedSpam = false;
+    @SuppressWarnings("unchecked")
+    private volatile PrimitiveLongObjMap<PrimitiveIntObjMap<String>>[] shadowPreviewFast = createLongObjMapArray();
+    private volatile boolean hasAnyShadowPreview = false;
+
+    @SuppressWarnings("unchecked")
+    private PrimitiveLongObjMap<PrimitiveIntSet>[] ensureDeletedMessagesFast() {
+        PrimitiveLongObjMap<PrimitiveIntSet>[] arr = deletedMessagesFast;
+        if (arr == null) {
+            arr = createLongObjMapArray();
+            deletedMessagesFast = arr;
+        }
+        return arr;
+    }
+
+    private PrimitiveLongSet[] ensureDeletedDialogsFast() {
+        PrimitiveLongSet[] arr = deletedDialogsFast;
+        if (arr == null) {
+            arr = createLongSetArray();
+            deletedDialogsFast = arr;
+        }
+        return arr;
+    }
+
+    @SuppressWarnings("unchecked")
+    private PrimitiveLongObjMap<PrimitiveIntObjMap<String>>[] ensureCollapsedSpamFast() {
+        PrimitiveLongObjMap<PrimitiveIntObjMap<String>>[] arr = collapsedSpamFast;
+        if (arr == null) {
+            arr = createLongObjMapArray();
+            collapsedSpamFast = arr;
+        }
+        return arr;
+    }
+
+    @SuppressWarnings("unchecked")
+    private PrimitiveLongObjMap<PrimitiveIntObjMap<String>>[] ensureShadowPreviewFast() {
+        PrimitiveLongObjMap<PrimitiveIntObjMap<String>>[] arr = shadowPreviewFast;
+        if (arr == null) {
+            arr = createLongObjMapArray();
+            shadowPreviewFast = arr;
+        }
+        return arr;
+    }
+
+    @SuppressWarnings("rawtypes")
+    private static PrimitiveLongObjMap[] createLongObjMapArray() {
+        PrimitiveLongObjMap[] arr = new PrimitiveLongObjMap[ACCOUNT_SLOTS];
+        for (int i = 0; i < ACCOUNT_SLOTS; i++) {
+            arr[i] = new PrimitiveLongObjMap();
+        }
+        return arr;
+    }
+
+    private static PrimitiveLongSet[] createLongSetArray() {
+        PrimitiveLongSet[] arr = new PrimitiveLongSet[ACCOUNT_SLOTS];
+        for (int i = 0; i < ACCOUNT_SLOTS; i++) {
+            arr[i] = new PrimitiveLongSet();
+        }
+        return arr;
+    }
+
     private final ConcurrentHashMap<String, Set<Integer>> deletedMessagesByDialog = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, ConcurrentHashMap<Integer, String>> collapsedSpamByDialog = new ConcurrentHashMap<>();
     private static final int MAX_SHADOW_PREVIEW_CACHE_RAM = 4096;
@@ -254,6 +819,8 @@ public class ColgramDatabase extends SQLiteOpenHelper {
             };
     private final AtomicInteger collapsedInsertTick = new AtomicInteger(0);
     private final AtomicInteger shadowInsertTick = new AtomicInteger(0);
+    private final AtomicInteger shadowRowCount = new AtomicInteger(-1);
+    private final AtomicInteger collapsedSpamRowCount = new AtomicInteger(-1);
     private final Set<String> deletedDialogsCache = Collections.newSetFromMap(new ConcurrentHashMap<>());
     private final Set<String> blockedUsersCache = ConcurrentHashMap.newKeySet();
     private final ConcurrentHashMap<String, Long> blockedUsersAddedAt = new ConcurrentHashMap<>();
@@ -263,6 +830,247 @@ public class ColgramDatabase extends SQLiteOpenHelper {
     private volatile boolean deletedCachesLoaded = false;
     private volatile boolean deletedCacheLoadStarted = false;
     private volatile boolean blockedUsersLoaded = false;
+    private volatile boolean mediaLocalPathIndexEnsured = false;
+
+    // Cached prepared statements bound to the currently open writable SQLiteDatabase instance (CG64).
+    private final Object stmtCacheLock = new Object();
+    private SQLiteDatabase cachedStmtDb;
+    private SQLiteStatement stmtShadowInsertIgnore;
+    private SQLiteStatement stmtShadowUpdateWithPreview;
+    private SQLiteStatement stmtShadowUpdateKeepPreview;
+    private SQLiteStatement stmtDeleteMsgInsertIgnore;
+    private SQLiteStatement stmtDeleteDlgReplace;
+    private SQLiteStatement stmtEditInsert;
+    private SQLiteStatement stmtSpamReplace;
+    private SQLiteStatement stmtProfileInsert;
+    private SQLiteStatement stmtShadowClearPreview;
+    private SQLiteStatement stmtMediaClearPath;
+
+    private void closeCachedStatementsLocked() {
+        closeStmtQuietly(stmtShadowInsertIgnore); stmtShadowInsertIgnore = null;
+        closeStmtQuietly(stmtShadowUpdateWithPreview); stmtShadowUpdateWithPreview = null;
+        closeStmtQuietly(stmtShadowUpdateKeepPreview); stmtShadowUpdateKeepPreview = null;
+        closeStmtQuietly(stmtDeleteMsgInsertIgnore); stmtDeleteMsgInsertIgnore = null;
+        closeStmtQuietly(stmtDeleteDlgReplace); stmtDeleteDlgReplace = null;
+        closeStmtQuietly(stmtEditInsert); stmtEditInsert = null;
+        closeStmtQuietly(stmtSpamReplace); stmtSpamReplace = null;
+        closeStmtQuietly(stmtProfileInsert); stmtProfileInsert = null;
+        closeStmtQuietly(stmtShadowClearPreview); stmtShadowClearPreview = null;
+        closeStmtQuietly(stmtMediaClearPath); stmtMediaClearPath = null;
+        cachedStmtDb = null;
+    }
+
+    private static void closeStmtQuietly(SQLiteStatement s) {
+        if (s != null) {
+            try { s.close(); } catch (Throwable ignored) {}
+        }
+    }
+
+    private void ensureStatementCacheForDbLocked(SQLiteDatabase db) {
+        if (cachedStmtDb != db) {
+            closeCachedStatementsLocked();
+            cachedStmtDb = db;
+        }
+    }
+
+    private SQLiteStatement getShadowInsertIgnoreStmtLocked(SQLiteDatabase db) {
+        ensureStatementCacheForDbLocked(db);
+        if (stmtShadowInsertIgnore == null) {
+            stmtShadowInsertIgnore = db.compileStatement("INSERT OR IGNORE INTO " + TABLE_SHADOW_MESSAGES + " ("
+                    + COL_ACCOUNT + ", " + COL_SHADOW_DIALOG_ID + ", " + COL_SHADOW_MSG_ID + ", "
+                    + COL_SHADOW_SENDER_ID + ", " + COL_SHADOW_DATE_SEC + ", "
+                    + COL_SHADOW_MEDIA_TYPE + ", " + COL_SHADOW_MEDIA_SIZE + ", "
+                    + COL_SHADOW_META_ZLIB + ", " + COL_SHADOW_PREVIEW_PATH + ", "
+                    + COL_SHADOW_DEHYDRATED + ", " + COL_SHADOW_CAPTURED_AT
+                    + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+        }
+        return stmtShadowInsertIgnore;
+    }
+
+    private SQLiteStatement getShadowUpdateWithPreviewStmtLocked(SQLiteDatabase db) {
+        ensureStatementCacheForDbLocked(db);
+        if (stmtShadowUpdateWithPreview == null) {
+            stmtShadowUpdateWithPreview = db.compileStatement("UPDATE " + TABLE_SHADOW_MESSAGES + " SET "
+                    + COL_SHADOW_SENDER_ID + "=?, " + COL_SHADOW_DATE_SEC + "=?, "
+                    + COL_SHADOW_MEDIA_TYPE + "=?, " + COL_SHADOW_MEDIA_SIZE + "=?, "
+                    + COL_SHADOW_META_ZLIB + "=COALESCE(?, " + COL_SHADOW_META_ZLIB + "), "
+                    + COL_SHADOW_PREVIEW_PATH + "=?, "
+                    + COL_SHADOW_DEHYDRATED + "=?, " + COL_SHADOW_CAPTURED_AT + "=? "
+                    + "WHERE " + COL_ACCOUNT + "=? AND " + COL_SHADOW_DIALOG_ID + "=? AND " + COL_SHADOW_MSG_ID + "=?");
+        }
+        return stmtShadowUpdateWithPreview;
+    }
+
+    private SQLiteStatement getShadowUpdateKeepPreviewStmtLocked(SQLiteDatabase db) {
+        ensureStatementCacheForDbLocked(db);
+        if (stmtShadowUpdateKeepPreview == null) {
+            stmtShadowUpdateKeepPreview = db.compileStatement("UPDATE " + TABLE_SHADOW_MESSAGES + " SET "
+                    + COL_SHADOW_SENDER_ID + "=?, " + COL_SHADOW_DATE_SEC + "=?, "
+                    + COL_SHADOW_MEDIA_TYPE + "=?, " + COL_SHADOW_MEDIA_SIZE + "=?, "
+                    + COL_SHADOW_META_ZLIB + "=COALESCE(?, " + COL_SHADOW_META_ZLIB + "), "
+                    + COL_SHADOW_DEHYDRATED + "=?, " + COL_SHADOW_CAPTURED_AT + "=? "
+                    + "WHERE " + COL_ACCOUNT + "=? AND " + COL_SHADOW_DIALOG_ID + "=? AND " + COL_SHADOW_MSG_ID + "=?");
+        }
+        return stmtShadowUpdateKeepPreview;
+    }
+
+    private SQLiteStatement getDeleteMsgInsertStmtLocked(SQLiteDatabase db) {
+        ensureStatementCacheForDbLocked(db);
+        if (stmtDeleteMsgInsertIgnore == null) {
+            stmtDeleteMsgInsertIgnore = db.compileStatement("INSERT OR IGNORE INTO " + TABLE_DELETED + " ("
+                    + COL_ACCOUNT + ", " + COL_DEL_DIALOG_ID + ", " + COL_DEL_MSG_ID + ", " + COL_DEL_TIMESTAMP
+                    + ") VALUES (?, ?, ?, ?)");
+        }
+        return stmtDeleteMsgInsertIgnore;
+    }
+
+    private SQLiteStatement getDeleteDlgReplaceStmtLocked(SQLiteDatabase db) {
+        ensureStatementCacheForDbLocked(db);
+        if (stmtDeleteDlgReplace == null) {
+            stmtDeleteDlgReplace = db.compileStatement("INSERT OR REPLACE INTO " + TABLE_DELETED_DIALOGS + " ("
+                    + COL_ACCOUNT + ", " + COL_DEL_DLG_ID + ", " + COL_DEL_DLG_TIMESTAMP + ", " + COL_DEL_DLG_TITLE
+                    + ") VALUES (?, ?, ?, ?)");
+        }
+        return stmtDeleteDlgReplace;
+    }
+
+    private SQLiteStatement getEditInsertStmtLocked(SQLiteDatabase db) {
+        ensureStatementCacheForDbLocked(db);
+        if (stmtEditInsert == null) {
+            stmtEditInsert = db.compileStatement("INSERT INTO " + TABLE_EDITS + " ("
+                    + COL_ACCOUNT + ", " + COL_EDIT_DIALOG_ID + ", " + COL_EDIT_MSG_ID + ", "
+                    + COL_EDIT_PREV_TEXT + ", " + COL_EDIT_TIMESTAMP + ", " + COL_EDIT_ENTITIES
+                    + ") VALUES (?, ?, ?, ?, ?, ?)");
+        }
+        return stmtEditInsert;
+    }
+
+    private SQLiteStatement getSpamReplaceStmtLocked(SQLiteDatabase db) {
+        ensureStatementCacheForDbLocked(db);
+        if (stmtSpamReplace == null) {
+            stmtSpamReplace = db.compileStatement("INSERT OR REPLACE INTO " + TABLE_COLLAPSED_SPAM + " ("
+                    + COL_ACCOUNT + ", " + COL_SPAM_DIALOG_ID + ", " + COL_SPAM_MSG_ID + ", "
+                    + COL_SPAM_SENDER_ID + ", " + COL_SPAM_REASON + ", " + COL_SPAM_AT
+                    + ") VALUES (?, ?, ?, ?, ?, ?)");
+        }
+        return stmtSpamReplace;
+    }
+
+    private SQLiteStatement getProfileInsertStmtLocked(SQLiteDatabase db) {
+        ensureStatementCacheForDbLocked(db);
+        if (stmtProfileInsert == null) {
+            stmtProfileInsert = db.compileStatement("INSERT INTO " + TABLE_PROFILE_HISTORY + " ("
+                    + COL_ACCOUNT + ", " + COL_PROF_PEER_ID + ", " + COL_PROF_NAME + ", "
+                    + COL_PROF_USERNAME + ", " + COL_PROF_ABOUT + ", " + COL_PROF_PHOTO_ID + ", "
+                    + COL_PROF_CAPTURED_AT + ") VALUES (?, ?, ?, ?, ?, ?, ?)");
+        }
+        return stmtProfileInsert;
+    }
+
+    private SQLiteStatement getShadowClearPreviewStmtLocked(SQLiteDatabase db) {
+        ensureStatementCacheForDbLocked(db);
+        if (stmtShadowClearPreview == null) {
+            stmtShadowClearPreview = db.compileStatement("UPDATE " + TABLE_SHADOW_MESSAGES
+                    + " SET " + COL_SHADOW_PREVIEW_PATH + " = NULL WHERE "
+                    + COL_ACCOUNT + "=? AND " + COL_SHADOW_DIALOG_ID + "=? AND " + COL_SHADOW_MSG_ID + "=?");
+        }
+        return stmtShadowClearPreview;
+    }
+
+    private SQLiteStatement getMediaClearPathStmtLocked(SQLiteDatabase db) {
+        ensureStatementCacheForDbLocked(db);
+        if (stmtMediaClearPath == null) {
+            stmtMediaClearPath = db.compileStatement("UPDATE " + TABLE_MEDIA
+                    + " SET " + COL_MEDIA_PATH + " = NULL WHERE " + COL_MEDIA_PATH + "=?");
+        }
+        return stmtMediaClearPath;
+    }
+
+    @Override
+    public synchronized void close() {
+        synchronized (stmtCacheLock) {
+            closeCachedStatementsLocked();
+        }
+        super.close();
+    }
+
+    private void putShadowPreviewRam(int acc, long dialogId, int messageId, String path) {
+        if (dialogId == 0L || messageId == 0 || path == null || path.isEmpty()) return;
+        int a = normAccount(acc);
+        PrimitiveIntObjMap<String> perMsg = ensureShadowPreviewFast()[a].getOrCreate(dialogId, PrimitiveIntObjMap::new);
+        if (perMsg != null) {
+            perMsg.put(messageId, path);
+            hasAnyShadowPreview = true;
+        }
+        String key = accountMsgKey(a, dialogId, messageId);
+        if (shadowPreviewCache != null) {
+            shadowPreviewCache.put(key, path);
+        }
+        if (shadowPreviewKnownMissing != null) {
+            shadowPreviewKnownMissing.remove(key);
+        }
+    }
+
+    private void removeShadowPreviewRam(int acc, long dialogId, int messageId, boolean markKnownMissing) {
+        if (dialogId == 0L || messageId == 0) return;
+        int a = normAccount(acc);
+        PrimitiveLongObjMap<PrimitiveIntObjMap<String>>[] fastArr = shadowPreviewFast;
+        if (fastArr != null) {
+            PrimitiveIntObjMap<String> perMsg = fastArr[a].get(dialogId);
+            if (perMsg != null) {
+                perMsg.remove(messageId);
+                if (perMsg.isEmpty()) {
+                    fastArr[a].removeIfValue(dialogId, perMsg);
+                }
+            }
+        }
+        String key = accountMsgKey(a, dialogId, messageId);
+        if (shadowPreviewCache != null) {
+            shadowPreviewCache.remove(key);
+        }
+        if (shadowPreviewKnownMissing != null) {
+            if (markKnownMissing) {
+                shadowPreviewKnownMissing.put(key, Boolean.TRUE);
+            } else {
+                shadowPreviewKnownMissing.remove(key);
+            }
+        }
+    }
+
+    private void ensureMediaLocalPathIndexOnce(SQLiteDatabase db) {
+        if (mediaLocalPathIndexEnsured || db == null || db.isReadOnly()) return;
+        try {
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_media_local_path ON " + TABLE_MEDIA
+                    + " (" + COL_MEDIA_PATH + ");");
+            mediaLocalPathIndexEnsured = true;
+        } catch (Throwable ignored) {}
+    }
+
+    private int ensureShadowRowCountSeeded(SQLiteDatabase db) {
+        int cur = shadowRowCount.get();
+        if (cur >= 0) return cur;
+        try (Cursor c = db.rawQuery("SELECT COUNT(*) FROM " + TABLE_SHADOW_MESSAGES, null)) {
+            if (c != null && c.moveToFirst()) {
+                int cnt = Math.max(0, c.getInt(0));
+                shadowRowCount.compareAndSet(-1, cnt);
+                return shadowRowCount.get();
+            }
+        } catch (Throwable ignored) {}
+        return 0;
+    }
+
+    private int ensureCollapsedSpamRowCountSeeded(SQLiteDatabase db) {
+        int cur = collapsedSpamRowCount.get();
+        if (cur >= 0) return cur;
+        try (Cursor c = db.rawQuery("SELECT COUNT(*) FROM " + TABLE_COLLAPSED_SPAM, null)) {
+            if (c != null && c.moveToFirst()) {
+                int cnt = Math.max(0, c.getInt(0));
+                collapsedSpamRowCount.compareAndSet(-1, cnt);
+                return collapsedSpamRowCount.get();
+            }
+        } catch (Throwable ignored) {}
+        return 0;
+    }
 
     public static ColgramDatabase getInstance(Context context) {
         ColgramDatabase cur = instance;
@@ -548,6 +1356,11 @@ public class ColgramDatabase extends SQLiteOpenHelper {
                                 continue;
                             }
                             tmpMsgs.computeIfAbsent(accountDialogKey(acc, did), k -> ConcurrentHashMap.newKeySet()).add(mid);
+                            PrimitiveIntSet fastSet = ensureDeletedMessagesFast()[acc].getOrCreate(did, PrimitiveIntSet::new);
+                            if (fastSet != null) {
+                                fastSet.add(mid);
+                                hasAnyDeletedMessages = true;
+                            }
                         }
                     } finally {
                         msgCur.close();
@@ -577,6 +1390,8 @@ public class ColgramDatabase extends SQLiteOpenHelper {
                             long did = dlgCur.getLong(1);
                             if (did != 0L) {
                                 tmpDialogs.add(accountDialogKey(acc, did));
+                                ensureDeletedDialogsFast()[acc].add(did);
+                                hasAnyDeletedDialogs = true;
                             }
                         }
                     } finally {
@@ -585,11 +1400,13 @@ public class ColgramDatabase extends SQLiteOpenHelper {
                 }
                 deletedDialogsCache.addAll(tmpDialogs);
 
-                // Preload collapsed spam pings for O(1) UI bind check
+                // Preload collapsed spam pings for O(1) UI bind check and seed exact row count.
+                int loadedSpamCount = 0;
                 try (Cursor spamCur = db.query(TABLE_COLLAPSED_SPAM,
                         new String[]{COL_ACCOUNT, COL_SPAM_DIALOG_ID, COL_SPAM_MSG_ID, COL_SPAM_REASON},
                         null, null, null, null, null)) {
                     while (spamCur != null && spamCur.moveToNext()) {
+                        loadedSpamCount++;
                         int acc = normAccount(spamCur.getInt(0));
                         long sd = spamCur.getLong(1);
                         int sm = spamCur.getInt(2);
@@ -598,12 +1415,21 @@ public class ColgramDatabase extends SQLiteOpenHelper {
                             collapsedSpamByDialog
                                     .computeIfAbsent(accountDialogKey(acc, sd), k -> new ConcurrentHashMap<>())
                                     .put(sm, sr);
+                            PrimitiveIntObjMap<String> fastSpam =
+                                    ensureCollapsedSpamFast()[acc].getOrCreate(sd, PrimitiveIntObjMap::new);
+                            if (fastSpam != null) {
+                                fastSpam.put(sm, sr);
+                                hasAnyCollapsedSpam = true;
+                            }
                         }
                     }
                 } catch (Throwable ignored) {}
+                collapsedSpamRowCount.compareAndSet(-1, loadedSpamCount);
 
-                // Preload Shadow Micro-Vault preview paths for O(1) deleted photo display
+                // Preload Shadow Micro-Vault preview paths using single directory-list HashSet checks
+                // instead of up to 15,000 individual File.isFile() stat() syscalls, and clear stale rows in 1 tx.
                 java.util.List<long[]> stalePreviews = null;
+                java.util.HashMap<String, java.util.HashSet<String>> dirListingCache = new java.util.HashMap<>(4);
                 try (Cursor shadowCur = db.query(TABLE_SHADOW_MESSAGES,
                         new String[]{COL_ACCOUNT, COL_SHADOW_DIALOG_ID, COL_SHADOW_MSG_ID, COL_SHADOW_PREVIEW_PATH},
                         COL_SHADOW_PREVIEW_PATH + " IS NOT NULL AND " + COL_SHADOW_PREVIEW_PATH + " != ''",
@@ -614,8 +1440,28 @@ public class ColgramDatabase extends SQLiteOpenHelper {
                         int xm = shadowCur.getInt(2);
                         String xp = shadowCur.getString(3);
                         if (xd != 0L && xm != 0 && xp != null && !xp.isEmpty()) {
-                            if (new java.io.File(xp).isFile()) {
-                                shadowPreviewCache.put(accountMsgKey(acc, xd, xm), xp);
+                            boolean existsOnDisk = false;
+                            int sep = Math.max(xp.lastIndexOf('/'), xp.lastIndexOf('\\'));
+                            if (sep > 0 && sep + 1 < xp.length()) {
+                                String dirPath = xp.substring(0, sep);
+                                String fileName = xp.substring(sep + 1);
+                                java.util.HashSet<String> names = dirListingCache.get(dirPath);
+                                if (names == null) {
+                                    names = new java.util.HashSet<>();
+                                    String[] listed = new java.io.File(dirPath).list();
+                                    if (listed != null) {
+                                        for (int li = 0; li < listed.length; li++) {
+                                            if (listed[li] != null) names.add(listed[li]);
+                                        }
+                                    }
+                                    dirListingCache.put(dirPath, names);
+                                }
+                                existsOnDisk = names.contains(fileName);
+                            } else {
+                                existsOnDisk = new java.io.File(xp).isFile();
+                            }
+                            if (existsOnDisk) {
+                                putShadowPreviewRam(acc, xd, xm, xp);
                             } else {
                                 if (stalePreviews == null) stalePreviews = new ArrayList<>();
                                 stalePreviews.add(new long[]{acc, xd, xm});
@@ -624,16 +1470,7 @@ public class ColgramDatabase extends SQLiteOpenHelper {
                     }
                 } catch (Throwable ignored) {}
                 if (stalePreviews != null && !stalePreviews.isEmpty()) {
-                    try {
-                        SQLiteDatabase wdb = getWritableDatabase();
-                        for (long[] triple : stalePreviews) {
-                            ContentValues cv = new ContentValues();
-                            cv.putNull(COL_SHADOW_PREVIEW_PATH);
-                            wdb.update(TABLE_SHADOW_MESSAGES, cv,
-                                    COL_ACCOUNT + "=? AND " + COL_SHADOW_DIALOG_ID + "=? AND " + COL_SHADOW_MSG_ID + "=?",
-                                    new String[]{String.valueOf(triple[0]), String.valueOf(triple[1]), String.valueOf(triple[2])});
-                        }
-                    } catch (Throwable ignored) {}
+                    clearShadowPreviewPathsBatch(stalePreviews);
                 }
 
                 pendingPurgesDuringLoad.clear();
@@ -722,6 +1559,8 @@ public class ColgramDatabase extends SQLiteOpenHelper {
 
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_media_lookup ON " + TABLE_MEDIA
                 + " (" + COL_ACCOUNT + ", " + COL_MEDIA_DIALOG_ID + ", " + COL_MEDIA_MSG_ID + ", " + COL_MEDIA_ID + ");");
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_media_local_path ON " + TABLE_MEDIA
+                + " (" + COL_MEDIA_PATH + ");");
 
         db.execSQL("CREATE TABLE IF NOT EXISTS " + TABLE_DELETED_DIALOGS + " ("
                 + COL_ACCOUNT + " INTEGER NOT NULL DEFAULT 0, "
@@ -848,6 +1687,11 @@ public class ColgramDatabase extends SQLiteOpenHelper {
         if (oldVersion < 10) {
             createV10Tables(db);
         }
+        try {
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_media_local_path ON " + TABLE_MEDIA
+                    + " (" + COL_MEDIA_PATH + ");");
+            mediaLocalPathIndexEnsured = true;
+        } catch (Throwable ignored) {}
     }
 
     @Override
@@ -1175,6 +2019,11 @@ public class ColgramDatabase extends SQLiteOpenHelper {
     public void markMessageDeletedMemoryOnly(int account, long dialogId, int messageId) {
         if (!isValidMessageIdForDialog(dialogId, messageId)) return;
         int acc = normAccount(account);
+        PrimitiveIntSet fastSet = ensureDeletedMessagesFast()[acc].getOrCreate(dialogId, PrimitiveIntSet::new);
+        if (fastSet != null) {
+            fastSet.add(messageId);
+            hasAnyDeletedMessages = true;
+        }
         deletedMessagesByDialog
                 .computeIfAbsent(accountDialogKey(acc, dialogId), k -> ConcurrentHashMap.newKeySet())
                 .add(messageId);
@@ -1307,13 +2156,19 @@ public class ColgramDatabase extends SQLiteOpenHelper {
         int acc = normAccount(account);
         String accDidKey = accountDialogKey(acc, dialogId);
         Set<Integer> dialogSet = null;
+        PrimitiveIntSet fastSet = null;
         boolean hasAny = false;
         for (Integer id : messageIds) {
             if (id == null || !isValidMessageIdForDialog(dialogId, id)) continue;
             if (dialogSet == null) {
                 dialogSet = deletedMessagesByDialog.computeIfAbsent(accDidKey, k -> ConcurrentHashMap.newKeySet());
+                fastSet = ensureDeletedMessagesFast()[acc].getOrCreate(dialogId, PrimitiveIntSet::new);
             }
             dialogSet.add(id);
+            if (fastSet != null) {
+                fastSet.add(id);
+                hasAnyDeletedMessages = true;
+            }
             hasAny = true;
         }
         return hasAny;
@@ -1373,6 +2228,16 @@ public class ColgramDatabase extends SQLiteOpenHelper {
         if (!deletedCachesLoaded && pendingPurgesDuringLoad.size() < MAX_PENDING_PURGES_LOAD) {
             pendingPurgesDuringLoad.add(accountMsgKey(acc, dialogId, messageId));
         }
+        PrimitiveLongObjMap<PrimitiveIntSet>[] fastArr = deletedMessagesFast;
+        if (fastArr != null) {
+            PrimitiveIntSet fastSet = fastArr[acc].get(dialogId);
+            if (fastSet != null) {
+                fastSet.remove(messageId);
+                if (fastSet.isEmpty()) {
+                    fastArr[acc].removeIfValue(dialogId, fastSet);
+                }
+            }
+        }
         String key = accountDialogKey(acc, dialogId);
         Set<Integer> dialogSet = deletedMessagesByDialog.get(key);
         if (dialogSet != null) {
@@ -1418,10 +2283,15 @@ public class ColgramDatabase extends SQLiteOpenHelper {
         int acc = normAccount(account);
         String accDidKey = accountDialogKey(acc, dialogId);
         Set<Integer> dialogSet = deletedMessagesByDialog != null ? deletedMessagesByDialog.get(accDidKey) : null;
+        PrimitiveLongObjMap<PrimitiveIntSet>[] fastDelArr = deletedMessagesFast;
+        PrimitiveIntSet fastDelSet = fastDelArr != null ? fastDelArr[acc].get(dialogId) : null;
         ConcurrentHashMap<Integer, String> spamMap = collapsedSpamByDialog != null ? collapsedSpamByDialog.get(accDidKey) : null;
+        PrimitiveLongObjMap<PrimitiveIntObjMap<String>>[] fastSpamArr = collapsedSpamFast;
+        PrimitiveIntObjMap<String> fastSpamMap = fastSpamArr != null ? fastSpamArr[acc].get(dialogId) : null;
         for (Integer id : messageIds) {
             if (id == null || id == 0) continue;
-            String msgKey = accountMsgKey(acc, dialogId, id);
+            int mid = id.intValue();
+            String msgKey = accountMsgKey(acc, dialogId, mid);
             if (!deletedCachesLoaded && pendingPurgesDuringLoad != null
                     && pendingPurgesDuringLoad.size() < MAX_PENDING_PURGES_LOAD) {
                 pendingPurgesDuringLoad.add(msgKey);
@@ -1429,12 +2299,16 @@ public class ColgramDatabase extends SQLiteOpenHelper {
             if (dialogSet != null) {
                 dialogSet.remove(id);
             }
+            if (fastDelSet != null) {
+                fastDelSet.remove(mid);
+            }
             if (spamMap != null) {
                 spamMap.remove(id);
             }
-            if (shadowPreviewCache != null) {
-                shadowPreviewCache.remove(msgKey);
+            if (fastSpamMap != null) {
+                fastSpamMap.remove(mid);
             }
+            removeShadowPreviewRam(acc, dialogId, mid, false);
             if (mediaRevisionProbeCache != null) {
                 synchronized (mediaRevisionProbeCache) {
                     mediaRevisionProbeCache.put(msgKey, Boolean.FALSE);
@@ -1444,8 +2318,14 @@ public class ColgramDatabase extends SQLiteOpenHelper {
         if (dialogSet != null && dialogSet.isEmpty()) {
             deletedMessagesByDialog.remove(accDidKey, dialogSet);
         }
+        if (fastDelSet != null && fastDelSet.isEmpty() && fastDelArr != null) {
+            fastDelArr[acc].removeIfValue(dialogId, fastDelSet);
+        }
         if (spamMap != null && spamMap.isEmpty()) {
             collapsedSpamByDialog.remove(accDidKey, spamMap);
+        }
+        if (fastSpamMap != null && fastSpamMap.isEmpty() && fastSpamArr != null) {
+            fastSpamArr[acc].removeIfValue(dialogId, fastSpamMap);
         }
     }
 
@@ -1512,6 +2392,8 @@ public class ColgramDatabase extends SQLiteOpenHelper {
                         + COL_ACCOUNT + "=? AND " + COL_SHADOW_DIALOG_ID + "=? AND " + COL_SHADOW_MSG_ID + "=?");
                 db.beginTransaction();
                 inTx = true;
+                int spamRemoved = 0;
+                int shadowRemoved = 0;
                 for (Integer id : messageIds) {
                     if (id == null || id == 0) continue;
                     delStmt.clearBindings();
@@ -1536,15 +2418,23 @@ public class ColgramDatabase extends SQLiteOpenHelper {
                     spamStmt.bindLong(1, acc);
                     spamStmt.bindLong(2, dialogId);
                     spamStmt.bindLong(3, id);
-                    spamStmt.executeUpdateDelete();
+                    spamRemoved += spamStmt.executeUpdateDelete();
 
                     shadowStmt.clearBindings();
                     shadowStmt.bindLong(1, acc);
                     shadowStmt.bindLong(2, dialogId);
                     shadowStmt.bindLong(3, id);
-                    shadowStmt.executeUpdateDelete();
+                    shadowRemoved += shadowStmt.executeUpdateDelete();
                 }
                 db.setTransactionSuccessful();
+                if (spamRemoved > 0) {
+                    int sRem = spamRemoved;
+                    collapsedSpamRowCount.updateAndGet(v -> v >= 0 ? Math.max(0, v - sRem) : v);
+                }
+                if (shadowRemoved > 0) {
+                    int shRem = shadowRemoved;
+                    shadowRowCount.updateAndGet(v -> v >= 0 ? Math.max(0, v - shRem) : v);
+                }
                 return Boolean.TRUE;
             } finally {
                 if (delStmt != null) try { delStmt.close(); } catch (Throwable ignored) {}
@@ -1571,9 +2461,11 @@ public class ColgramDatabase extends SQLiteOpenHelper {
     public boolean isMessageDeleted(int account, long dialogId, int messageId) {
         if (!isValidMessageIdForDialog(dialogId, messageId)) return false;
         prepareCacheForLookup();
-        // colgram-cg50-db-empty-fastpath
-        if (deletedMessagesByDialog.isEmpty()) return false;
-        Set<Integer> dialogSet = deletedMessagesByDialog.get(accountDialogKey(account, dialogId));
+        // colgram-cg50-db-empty-fastpath (zero-alloc primitive lookup on 120Hz bind/draw)
+        if (!hasAnyDeletedMessages) return false;
+        PrimitiveLongObjMap<PrimitiveIntSet>[] fastArr = deletedMessagesFast;
+        if (fastArr == null) return false;
+        PrimitiveIntSet dialogSet = fastArr[normAccount(account)].get(dialogId);
         return dialogSet != null && dialogSet.contains(messageId);
     }
 
@@ -1630,7 +2522,10 @@ public class ColgramDatabase extends SQLiteOpenHelper {
 
     public void markDialogDeletedMemoryOnly(int account, long dialogId, String title) {
         if (dialogId == 0) return;
-        deletedDialogsCache.add(accountDialogKey(normAccount(account), dialogId));
+        int acc = normAccount(account);
+        ensureDeletedDialogsFast()[acc].add(dialogId);
+        hasAnyDeletedDialogs = true;
+        deletedDialogsCache.add(accountDialogKey(acc, dialogId));
     }
 
     public void markDialogDeletedDiskOnly(int account, long dialogId, String title) {
@@ -1660,8 +2555,13 @@ public class ColgramDatabase extends SQLiteOpenHelper {
     }
 
     public void clearDialogDeletedMemoryOnly(int account, long dialogId) {
-        if (dialogId == 0 || deletedDialogsCache.isEmpty()) return;
-        deletedDialogsCache.remove(accountDialogKey(normAccount(account), dialogId));
+        if (dialogId == 0 || !hasAnyDeletedDialogs) return;
+        int acc = normAccount(account);
+        PrimitiveLongSet[] fastArr = deletedDialogsFast;
+        if (fastArr != null) {
+            fastArr[acc].remove(dialogId);
+        }
+        deletedDialogsCache.remove(accountDialogKey(acc, dialogId));
     }
 
     public void clearDialogDeletedDiskOnly(int account, long dialogId) {
@@ -1683,9 +2583,11 @@ public class ColgramDatabase extends SQLiteOpenHelper {
     public boolean isDialogDeleted(int account, long dialogId) {
         if (dialogId == 0) return false;
         prepareCacheForLookup();
-        // colgram-cg50-db-empty-fastpath
-        if (deletedDialogsCache.isEmpty()) return false;
-        return deletedDialogsCache.contains(accountDialogKey(account, dialogId));
+        // colgram-cg50-db-empty-fastpath (zero-alloc primitive lookup on 120Hz bind/draw)
+        if (!hasAnyDeletedDialogs) return false;
+        PrimitiveLongSet[] fastArr = deletedDialogsFast;
+        if (fastArr == null) return false;
+        return fastArr[normAccount(account)].contains(dialogId);
     }
 
     /**
@@ -2062,23 +2964,26 @@ public class ColgramDatabase extends SQLiteOpenHelper {
     public void clearMediaRevisionLocalPaths(java.util.Collection<String> paths) {
         if (paths == null || paths.isEmpty()) return;
         runWithDbRetry("db_clear_media_rev_paths", () -> {
-            SQLiteDatabase db = null;
+            SQLiteDatabase db = getWritableDatabase();
             boolean inTx = false;
-            try {
-                db = getWritableDatabase();
-                db.beginTransaction();
-                inTx = true;
-                ContentValues cv = new ContentValues();
-                cv.putNull(COL_MEDIA_PATH);
-                for (String p : paths) {
-                    if (p == null || p.isEmpty()) continue;
-                    db.update(TABLE_MEDIA, cv, COL_MEDIA_PATH + "=?", new String[]{p});
-                }
-                db.setTransactionSuccessful();
-                return Boolean.TRUE;
-            } finally {
-                if (db != null && inTx) {
-                    try { db.endTransaction(); } catch (Throwable ignored) {}
+            synchronized (stmtCacheLock) {
+                try {
+                    ensureMediaLocalPathIndexOnce(db);
+                    SQLiteStatement stmt = getMediaClearPathStmtLocked(db);
+                    db.beginTransaction();
+                    inTx = true;
+                    for (String p : paths) {
+                        if (p == null || p.isEmpty()) continue;
+                        stmt.clearBindings();
+                        stmt.bindString(1, p);
+                        stmt.executeUpdateDelete();
+                    }
+                    db.setTransactionSuccessful();
+                    return Boolean.TRUE;
+                } finally {
+                    if (db != null && inTx) {
+                        try { db.endTransaction(); } catch (Throwable ignored) {}
+                    }
                 }
             }
         }, Boolean.FALSE);
@@ -2126,8 +3031,9 @@ public class ColgramDatabase extends SQLiteOpenHelper {
 
     public void recordCollapsedSpamMemoryOnly(int account, long dialogId, int messageId, String reason) {
         if (dialogId == 0L || messageId == 0) return;
+        int acc = normAccount(account);
         String safeReason = (reason == null || reason.isEmpty()) ? "spam" : reason;
-        String dKey = accountDialogKey(account, dialogId);
+        String dKey = accountDialogKey(acc, dialogId);
         if (collapsedSpamByDialog.size() >= MAX_COLLAPSED_SPAM_DIALOGS_RAM && !collapsedSpamByDialog.containsKey(dKey)) {
             java.util.Iterator<String> it = collapsedSpamByDialog.keySet().iterator();
             if (it.hasNext()) {
@@ -2145,6 +3051,22 @@ public class ColgramDatabase extends SQLiteOpenHelper {
             }
         }
         inner.put(messageId, safeReason);
+
+        PrimitiveLongObjMap<PrimitiveIntObjMap<String>> accMap = ensureCollapsedSpamFast()[acc];
+        PrimitiveIntObjMap<String> fastInner = accMap.get(dialogId);
+        if (fastInner == null) {
+            if (accMap.size() >= MAX_COLLAPSED_SPAM_DIALOGS_RAM) {
+                accMap.evictFirstIfFull(MAX_COLLAPSED_SPAM_DIALOGS_RAM);
+            }
+            fastInner = accMap.getOrCreate(dialogId, PrimitiveIntObjMap::new);
+        }
+        if (fastInner != null) {
+            if (fastInner.size() >= MAX_COLLAPSED_SPAM_PER_DIALOG_RAM && !fastInner.containsKey(messageId)) {
+                fastInner.evictFirstIfFull(MAX_COLLAPSED_SPAM_PER_DIALOG_RAM);
+            }
+            fastInner.put(messageId, safeReason);
+            hasAnyCollapsedSpam = true;
+        }
     }
 
     public void recordCollapsedSpamDiskOnly(int account, long dialogId, int messageId, long senderId, String reason) {
@@ -2153,16 +3075,23 @@ public class ColgramDatabase extends SQLiteOpenHelper {
         String safeReason = (reason == null || reason.isEmpty()) ? "spam" : reason;
         runWithDbRetry("db_record_spam", () -> {
             SQLiteDatabase db = getWritableDatabase();
-            ContentValues v = new ContentValues();
-            v.put(COL_ACCOUNT, acc);
-            v.put(COL_SPAM_DIALOG_ID, dialogId);
-            v.put(COL_SPAM_MSG_ID, messageId);
-            v.put(COL_SPAM_SENDER_ID, senderId);
-            v.put(COL_SPAM_REASON, safeReason);
-            v.put(COL_SPAM_AT, System.currentTimeMillis());
-            db.insertWithOnConflict(TABLE_COLLAPSED_SPAM, null, v, SQLiteDatabase.CONFLICT_REPLACE);
-            if ((collapsedInsertTick.incrementAndGet() & 63) == 0) {
-                pruneCollapsedSpamOverflow(db);
+            synchronized (stmtCacheLock) {
+                int prevCount = ensureCollapsedSpamRowCountSeeded(db);
+                SQLiteStatement stmt = getSpamReplaceStmtLocked(db);
+                stmt.clearBindings();
+                stmt.bindLong(1, acc);
+                stmt.bindLong(2, dialogId);
+                stmt.bindLong(3, messageId);
+                stmt.bindLong(4, senderId);
+                stmt.bindString(5, safeReason);
+                stmt.bindLong(6, System.currentTimeMillis());
+                stmt.executeInsert();
+                int updatedCount = collapsedSpamRowCount.incrementAndGet();
+                if (prevCount >= MAX_COLLAPSED_SPAM_ROWS
+                        || updatedCount > MAX_COLLAPSED_SPAM_ROWS
+                        || (collapsedInsertTick.incrementAndGet() & 63) == 0) {
+                    pruneCollapsedSpamOverflow(db);
+                }
             }
             return Boolean.TRUE;
         }, Boolean.FALSE);
@@ -2170,26 +3099,73 @@ public class ColgramDatabase extends SQLiteOpenHelper {
 
     private void pruneCollapsedSpamOverflow(SQLiteDatabase db) {
         if (db == null) return;
-        List<long[]> evicted = new ArrayList<>();
+        int currentRows = ensureCollapsedSpamRowCountSeeded(db);
+        if (currentRows <= MAX_COLLAPSED_SPAM_ROWS) {
+            return;
+        }
+        int excess = currentRows - MAX_COLLAPSED_SPAM_ROWS;
+        List<Long> evictRowIds = new ArrayList<>(Math.min(excess, 256));
+        List<long[]> evicted = new ArrayList<>(Math.min(excess, 256));
+        // Evict oldest rows using indexed ASC + LIMIT excess (zero OFFSET scan!).
         try (Cursor c = db.rawQuery(
-                "SELECT " + COL_ACCOUNT + ", " + COL_SPAM_DIALOG_ID + ", " + COL_SPAM_MSG_ID + " FROM " + TABLE_COLLAPSED_SPAM
-                        + " ORDER BY " + COL_SPAM_AT + " DESC LIMIT -1 OFFSET " + MAX_COLLAPSED_SPAM_ROWS,
+                "SELECT rowid, " + COL_ACCOUNT + ", " + COL_SPAM_DIALOG_ID + ", " + COL_SPAM_MSG_ID
+                        + " FROM " + TABLE_COLLAPSED_SPAM
+                        + " ORDER BY " + COL_SPAM_AT + " ASC LIMIT " + excess,
                 null)) {
             while (c != null && c.moveToNext()) {
-                evicted.add(new long[]{c.getInt(0), c.getLong(1), c.getInt(2)});
+                evictRowIds.add(c.getLong(0));
+                evicted.add(new long[]{c.getInt(1), c.getLong(2), c.getInt(3)});
             }
         } catch (Throwable ignored) {}
-        if (evicted.isEmpty()) return;
-        db.execSQL("DELETE FROM " + TABLE_COLLAPSED_SPAM + " WHERE rowid IN ("
-                + "SELECT rowid FROM " + TABLE_COLLAPSED_SPAM
-                + " ORDER BY " + COL_SPAM_AT + " DESC LIMIT -1 OFFSET " + MAX_COLLAPSED_SPAM_ROWS + ");");
+        if (evictRowIds.isEmpty()) {
+            // Reconcile cached row count if table actually has fewer rows than estimated.
+            collapsedSpamRowCount.set(-1);
+            ensureCollapsedSpamRowCountSeeded(db);
+            return;
+        }
+        SQLiteStatement delStmt = null;
+        boolean inTx = false;
+        int deleted = 0;
+        try {
+            delStmt = db.compileStatement("DELETE FROM " + TABLE_COLLAPSED_SPAM + " WHERE rowid=?");
+            db.beginTransaction();
+            inTx = true;
+            for (int i = 0, n = evictRowIds.size(); i < n; i++) {
+                delStmt.clearBindings();
+                delStmt.bindLong(1, evictRowIds.get(i));
+                deleted += delStmt.executeUpdateDelete();
+            }
+            db.setTransactionSuccessful();
+        } catch (Throwable ignored) {
+            return;
+        } finally {
+            if (delStmt != null) try { delStmt.close(); } catch (Throwable ignored) {}
+            if (inTx) try { db.endTransaction(); } catch (Throwable ignored) {}
+        }
+        if (deleted > 0) {
+            int d = deleted;
+            collapsedSpamRowCount.updateAndGet(v -> v >= 0 ? Math.max(0, v - d) : v);
+        }
         for (long[] triple : evicted) {
-            String dKey = accountDialogKey((int) triple[0], triple[1]);
+            int acc = normAccount((int) triple[0]);
+            long did = triple[1];
+            int mid = (int) triple[2];
+            String dKey = accountDialogKey(acc, did);
             ConcurrentHashMap<Integer, String> m = collapsedSpamByDialog.get(dKey);
             if (m != null) {
-                m.remove((int) triple[2]);
+                m.remove(mid);
                 if (m.isEmpty()) {
                     collapsedSpamByDialog.remove(dKey, m);
+                }
+            }
+            PrimitiveLongObjMap<PrimitiveIntObjMap<String>>[] fastSpamArr = collapsedSpamFast;
+            if (fastSpamArr != null) {
+                PrimitiveIntObjMap<String> fm = fastSpamArr[acc].get(did);
+                if (fm != null) {
+                    fm.remove(mid);
+                    if (fm.isEmpty()) {
+                        fastSpamArr[acc].removeIfValue(did, fm);
+                    }
                 }
             }
         }
@@ -2202,9 +3178,11 @@ public class ColgramDatabase extends SQLiteOpenHelper {
     public boolean isCollapsedSpam(int account, long dialogId, int messageId) {
         if (dialogId == 0L || messageId == 0) return false;
         prepareCacheForLookup();
-        // colgram-cg50-db-empty-fastpath
-        if (collapsedSpamByDialog.isEmpty()) return false;
-        ConcurrentHashMap<Integer, String> m = collapsedSpamByDialog.get(accountDialogKey(account, dialogId));
+        // colgram-cg50-db-empty-fastpath (zero-alloc primitive lookup on 120Hz bind/draw)
+        if (!hasAnyCollapsedSpam) return false;
+        PrimitiveLongObjMap<PrimitiveIntObjMap<String>>[] fastSpamArr = collapsedSpamFast;
+        if (fastSpamArr == null) return false;
+        PrimitiveIntObjMap<String> m = fastSpamArr[normAccount(account)].get(dialogId);
         return m != null && m.containsKey(messageId);
     }
 
@@ -2215,8 +3193,10 @@ public class ColgramDatabase extends SQLiteOpenHelper {
     public String getCollapsedSpamReason(int account, long dialogId, int messageId) {
         if (dialogId == 0L || messageId == 0) return null;
         prepareCacheForLookup();
-        if (collapsedSpamByDialog.isEmpty()) return null;
-        ConcurrentHashMap<Integer, String> m = collapsedSpamByDialog.get(accountDialogKey(account, dialogId));
+        if (!hasAnyCollapsedSpam) return null;
+        PrimitiveLongObjMap<PrimitiveIntObjMap<String>>[] fastSpamArr = collapsedSpamFast;
+        if (fastSpamArr == null) return null;
+        PrimitiveIntObjMap<String> m = fastSpamArr[normAccount(account)].get(dialogId);
         return m != null ? m.get(messageId) : null;
     }
 
@@ -2227,14 +3207,26 @@ public class ColgramDatabase extends SQLiteOpenHelper {
     public void removeCollapsedSpam(int account, long dialogId, int messageId) {
         if (dialogId == 0L || messageId == 0) return;
         int acc = normAccount(account);
+        if (hasAnyCollapsedSpam && collapsedSpamFast != null) {
+            PrimitiveIntObjMap<String> fm = collapsedSpamFast[acc].get(dialogId);
+            if (fm != null) {
+                fm.remove(messageId);
+                if (fm.isEmpty()) {
+                    collapsedSpamFast[acc].removeIfValue(dialogId, fm);
+                }
+            }
+        }
         if (!collapsedSpamByDialog.isEmpty()) {
             ConcurrentHashMap<Integer, String> m = collapsedSpamByDialog.get(accountDialogKey(acc, dialogId));
             if (m != null) m.remove(messageId);
         }
         try {
-            getWritableDatabase().delete(TABLE_COLLAPSED_SPAM,
+            int removed = getWritableDatabase().delete(TABLE_COLLAPSED_SPAM,
                     COL_ACCOUNT + "=? AND " + COL_SPAM_DIALOG_ID + "=? AND " + COL_SPAM_MSG_ID + "=?",
                     new String[]{String.valueOf(acc), String.valueOf(dialogId), String.valueOf(messageId)});
+            if (removed > 0) {
+                collapsedSpamRowCount.updateAndGet(v -> v >= 0 ? Math.max(0, v - removed) : v);
+            }
         } catch (Throwable ignored) {}
     }
 
@@ -2245,12 +3237,20 @@ public class ColgramDatabase extends SQLiteOpenHelper {
     }
 
     public void clearAllCollapsedSpamMemoryOnly() {
+        hasAnyCollapsedSpam = false;
+        PrimitiveLongObjMap<PrimitiveIntObjMap<String>>[] fastSpamArr = collapsedSpamFast;
+        if (fastSpamArr != null) {
+            for (int i = 0; i < ACCOUNT_SLOTS; i++) {
+                fastSpamArr[i].clear();
+            }
+        }
         collapsedSpamByDialog.clear();
     }
 
     public void clearAllCollapsedSpamDiskOnly() {
         try {
             getWritableDatabase().delete(TABLE_COLLAPSED_SPAM, null, null);
+            collapsedSpamRowCount.set(0);
         } catch (Throwable ignored) {}
     }
 
@@ -2260,15 +3260,23 @@ public class ColgramDatabase extends SQLiteOpenHelper {
     }
 
     public void clearAllCollapsedSpamMemoryOnly(int account) {
-        String prefix = normAccount(account) + ":";
+        int acc = normAccount(account);
+        PrimitiveLongObjMap<PrimitiveIntObjMap<String>>[] fastSpamArr = collapsedSpamFast;
+        if (fastSpamArr != null) {
+            fastSpamArr[acc].clear();
+        }
+        String prefix = acc + ":";
         collapsedSpamByDialog.keySet().removeIf(k -> k != null && k.startsWith(prefix));
     }
 
     public void clearAllCollapsedSpamDiskOnly(int account) {
         int acc = normAccount(account);
         try {
-            getWritableDatabase().delete(TABLE_COLLAPSED_SPAM,
+            int removed = getWritableDatabase().delete(TABLE_COLLAPSED_SPAM,
                     COL_ACCOUNT + "=?", new String[]{String.valueOf(acc)});
+            if (removed > 0) {
+                collapsedSpamRowCount.updateAndGet(v -> v >= 0 ? Math.max(0, v - removed) : v);
+            }
         } catch (Throwable ignored) {}
     }
 
@@ -2288,136 +3296,130 @@ public class ColgramDatabase extends SQLiteOpenHelper {
                 metaJson, previewPath, dehydrated, System.currentTimeMillis())));
     }
 
-    /** Batched API-24-safe shadow vault upsert preserving existing preview_path when new previewPath is empty. */
+    /**
+     * Batched API-24-safe shadow vault upsert (CG64): tries cached {@code INSERT OR IGNORE} first
+     * (1 B-tree op for the 95% new-message case) and falls back to cached {@code UPDATE} only on
+     * conflict, preserving existing {@code preview_path} when incoming {@code previewPath} is empty.
+     */
     public void upsertShadowMessagesBatch(List<ShadowMessageRecord> records) {
         if (records == null || records.isEmpty()) return;
         for (int i = 0; i < records.size(); i++) {
             ShadowMessageRecord r = records.get(i);
             if (r != null && isValidMessageIdForDialog(r.dialogId, r.messageId)
                     && r.previewPath != null && !r.previewPath.isEmpty()) {
-                String skey = accountMsgKey(r.account, r.dialogId, r.messageId);
-                if (shadowPreviewCache != null) {
-                    shadowPreviewCache.put(skey, r.previewPath);
-                }
-                if (shadowPreviewKnownMissing != null) {
-                    shadowPreviewKnownMissing.remove(skey);
-                }
+                putShadowPreviewRam(r.account, r.dialogId, r.messageId, r.previewPath);
             }
         }
-        int written = runWithDbRetry("db_upsert_shadow_batch", () -> {
-            SQLiteDatabase db = null;
-            SQLiteStatement updWithPreview = null;
-            SQLiteStatement updKeepPreview = null;
-            SQLiteStatement insStmt = null;
-            boolean inTx = false;
-            int localWritten = 0;
-            try {
-                db = getWritableDatabase();
-                updWithPreview = db.compileStatement("UPDATE " + TABLE_SHADOW_MESSAGES + " SET "
-                        + COL_SHADOW_SENDER_ID + "=?, " + COL_SHADOW_DATE_SEC + "=?, "
-                        + COL_SHADOW_MEDIA_TYPE + "=?, " + COL_SHADOW_MEDIA_SIZE + "=?, "
-                        + COL_SHADOW_META_ZLIB + "=COALESCE(?, " + COL_SHADOW_META_ZLIB + "), "
-                        + COL_SHADOW_PREVIEW_PATH + "=?, "
-                        + COL_SHADOW_DEHYDRATED + "=?, " + COL_SHADOW_CAPTURED_AT + "=? "
-                        + "WHERE " + COL_ACCOUNT + "=? AND " + COL_SHADOW_DIALOG_ID + "=? AND " + COL_SHADOW_MSG_ID + "=?");
-                updKeepPreview = db.compileStatement("UPDATE " + TABLE_SHADOW_MESSAGES + " SET "
-                        + COL_SHADOW_SENDER_ID + "=?, " + COL_SHADOW_DATE_SEC + "=?, "
-                        + COL_SHADOW_MEDIA_TYPE + "=?, " + COL_SHADOW_MEDIA_SIZE + "=?, "
-                        + COL_SHADOW_META_ZLIB + "=COALESCE(?, " + COL_SHADOW_META_ZLIB + "), "
-                        + COL_SHADOW_DEHYDRATED + "=?, " + COL_SHADOW_CAPTURED_AT + "=? "
-                        + "WHERE " + COL_ACCOUNT + "=? AND " + COL_SHADOW_DIALOG_ID + "=? AND " + COL_SHADOW_MSG_ID + "=?");
-                insStmt = db.compileStatement("INSERT OR IGNORE INTO " + TABLE_SHADOW_MESSAGES + " ("
-                        + COL_ACCOUNT + ", " + COL_SHADOW_DIALOG_ID + ", " + COL_SHADOW_MSG_ID + ", "
-                        + COL_SHADOW_SENDER_ID + ", " + COL_SHADOW_DATE_SEC + ", "
-                        + COL_SHADOW_MEDIA_TYPE + ", " + COL_SHADOW_MEDIA_SIZE + ", "
-                        + COL_SHADOW_META_ZLIB + ", " + COL_SHADOW_PREVIEW_PATH + ", "
-                        + COL_SHADOW_DEHYDRATED + ", " + COL_SHADOW_CAPTURED_AT
-                        + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
-                db.beginTransaction();
-                inTx = true;
-                long defaultNow = System.currentTimeMillis();
-                for (int i = 0; i < records.size(); i++) {
-                    ShadowMessageRecord r = records.get(i);
-                    if (r == null || !isValidMessageIdForDialog(r.dialogId, r.messageId)) continue;
-                    int acc = normAccount(r.account);
-                    byte[] metaBytes = (r.metaJson != null && !r.metaJson.isEmpty())
-                            ? zlibCompressBytes(r.metaJson.getBytes(StandardCharsets.UTF_8))
-                            : null;
-                    boolean hasPreview = r.previewPath != null && !r.previewPath.isEmpty();
-                    long capTs = r.capturedAtMs > 0L ? r.capturedAtMs : defaultNow;
-                    int dehyd = r.dehydrated ? 1 : 0;
-                    int updatedRows;
-                    if (hasPreview) {
-                        updWithPreview.clearBindings();
-                        updWithPreview.bindLong(1, r.senderId);
-                        updWithPreview.bindLong(2, r.dateSec);
-                        updWithPreview.bindLong(3, r.mediaType);
-                        updWithPreview.bindLong(4, r.mediaSize);
-                        if (metaBytes != null && metaBytes.length > 0) updWithPreview.bindBlob(5, metaBytes);
-                        else updWithPreview.bindNull(5);
-                        updWithPreview.bindString(6, r.previewPath);
-                        updWithPreview.bindLong(7, dehyd);
-                        updWithPreview.bindLong(8, capTs);
-                        updWithPreview.bindLong(9, acc);
-                        updWithPreview.bindLong(10, r.dialogId);
-                        updWithPreview.bindLong(11, r.messageId);
-                        updatedRows = updWithPreview.executeUpdateDelete();
-                    } else {
-                        updKeepPreview.clearBindings();
-                        updKeepPreview.bindLong(1, r.senderId);
-                        updKeepPreview.bindLong(2, r.dateSec);
-                        updKeepPreview.bindLong(3, r.mediaType);
-                        updKeepPreview.bindLong(4, r.mediaSize);
-                        if (metaBytes != null && metaBytes.length > 0) updKeepPreview.bindBlob(5, metaBytes);
-                        else updKeepPreview.bindNull(5);
-                        updKeepPreview.bindLong(6, dehyd);
-                        updKeepPreview.bindLong(7, capTs);
-                        updKeepPreview.bindLong(8, acc);
-                        updKeepPreview.bindLong(9, r.dialogId);
-                        updKeepPreview.bindLong(10, r.messageId);
-                        updatedRows = updKeepPreview.executeUpdateDelete();
-                    }
-                    if (updatedRows == 0) {
-                        insStmt.clearBindings();
-                        insStmt.bindLong(1, acc);
-                        insStmt.bindLong(2, r.dialogId);
-                        insStmt.bindLong(3, r.messageId);
-                        insStmt.bindLong(4, r.senderId);
-                        insStmt.bindLong(5, r.dateSec);
-                        insStmt.bindLong(6, r.mediaType);
-                        insStmt.bindLong(7, r.mediaSize);
-                        if (metaBytes != null && metaBytes.length > 0) insStmt.bindBlob(8, metaBytes);
-                        else insStmt.bindNull(8);
-                        if (hasPreview) insStmt.bindString(9, r.previewPath);
-                        else insStmt.bindNull(9);
-                        insStmt.bindLong(10, dehyd);
-                        insStmt.bindLong(11, capTs);
-                        insStmt.executeInsert();
-                    }
-                    localWritten++;
+        int insertedNew = runWithDbRetry("db_upsert_shadow_batch", () -> {
+            SQLiteDatabase db = getWritableDatabase();
+            synchronized (stmtCacheLock) {
+                boolean inTx = false;
+                try {
+                    ensureShadowRowCountSeeded(db);
+                    db.beginTransaction();
+                    inTx = true;
+                    int added = writeShadowRecordsInTxLocked(db, records);
+                    db.setTransactionSuccessful();
+                    return added;
+                } finally {
+                    if (db != null && inTx) try { db.endTransaction(); } catch (Throwable ignored) {}
                 }
-                db.setTransactionSuccessful();
-                return localWritten;
-            } finally {
-                if (updWithPreview != null) try { updWithPreview.close(); } catch (Throwable ignored) {}
-                if (updKeepPreview != null) try { updKeepPreview.close(); } catch (Throwable ignored) {}
-                if (insStmt != null) try { insStmt.close(); } catch (Throwable ignored) {}
-                if (db != null && inTx) try { db.endTransaction(); } catch (Throwable ignored) {}
             }
         }, 0);
-        if (written > 0 && (shadowInsertTick.addAndGet(written) & 127) < written) {
-            try {
-                pruneShadowOverflow(getWritableDatabase());
-            } catch (Throwable ignored) {}
+        if (insertedNew > 0) {
+            int totalRows = shadowRowCount.addAndGet(insertedNew);
+            if (totalRows > MAX_SHADOW_MESSAGES_ROWS) {
+                try {
+                    pruneShadowOverflow(getWritableDatabase());
+                } catch (Throwable ignored) {}
+            }
         }
+    }
+
+    private int writeShadowRecordsInTxLocked(SQLiteDatabase db, List<ShadowMessageRecord> records) {
+        if (db == null || records == null || records.isEmpty()) return 0;
+        SQLiteStatement insStmt = getShadowInsertIgnoreStmtLocked(db);
+        SQLiteStatement updWithPreview = getShadowUpdateWithPreviewStmtLocked(db);
+        SQLiteStatement updKeepPreview = getShadowUpdateKeepPreviewStmtLocked(db);
+        long defaultNow = System.currentTimeMillis();
+        int insertedNew = 0;
+        for (int i = 0, n = records.size(); i < n; i++) {
+            ShadowMessageRecord r = records.get(i);
+            if (r == null || !isValidMessageIdForDialog(r.dialogId, r.messageId)) continue;
+            int acc = normAccount(r.account);
+            byte[] metaBytes = (r.metaJson != null && !r.metaJson.isEmpty())
+                    ? zlibCompressBytes(r.metaJson.getBytes(StandardCharsets.UTF_8))
+                    : null;
+            boolean hasPreview = r.previewPath != null && !r.previewPath.isEmpty();
+            long capTs = r.capturedAtMs > 0L ? r.capturedAtMs : defaultNow;
+            int dehyd = r.dehydrated ? 1 : 0;
+
+            insStmt.clearBindings();
+            insStmt.bindLong(1, acc);
+            insStmt.bindLong(2, r.dialogId);
+            insStmt.bindLong(3, r.messageId);
+            insStmt.bindLong(4, r.senderId);
+            insStmt.bindLong(5, r.dateSec);
+            insStmt.bindLong(6, r.mediaType);
+            insStmt.bindLong(7, r.mediaSize);
+            if (metaBytes != null && metaBytes.length > 0) insStmt.bindBlob(8, metaBytes);
+            else insStmt.bindNull(8);
+            if (hasPreview) insStmt.bindString(9, r.previewPath);
+            else insStmt.bindNull(9);
+            insStmt.bindLong(10, dehyd);
+            insStmt.bindLong(11, capTs);
+            long rowId = insStmt.executeInsert();
+            if (rowId != -1L) {
+                insertedNew++;
+                continue;
+            }
+            if (hasPreview) {
+                updWithPreview.clearBindings();
+                updWithPreview.bindLong(1, r.senderId);
+                updWithPreview.bindLong(2, r.dateSec);
+                updWithPreview.bindLong(3, r.mediaType);
+                updWithPreview.bindLong(4, r.mediaSize);
+                if (metaBytes != null && metaBytes.length > 0) updWithPreview.bindBlob(5, metaBytes);
+                else updWithPreview.bindNull(5);
+                updWithPreview.bindString(6, r.previewPath);
+                updWithPreview.bindLong(7, dehyd);
+                updWithPreview.bindLong(8, capTs);
+                updWithPreview.bindLong(9, acc);
+                updWithPreview.bindLong(10, r.dialogId);
+                updWithPreview.bindLong(11, r.messageId);
+                updWithPreview.executeUpdateDelete();
+            } else {
+                updKeepPreview.clearBindings();
+                updKeepPreview.bindLong(1, r.senderId);
+                updKeepPreview.bindLong(2, r.dateSec);
+                updKeepPreview.bindLong(3, r.mediaType);
+                updKeepPreview.bindLong(4, r.mediaSize);
+                if (metaBytes != null && metaBytes.length > 0) updKeepPreview.bindBlob(5, metaBytes);
+                else updKeepPreview.bindNull(5);
+                updKeepPreview.bindLong(6, dehyd);
+                updKeepPreview.bindLong(7, capTs);
+                updKeepPreview.bindLong(8, acc);
+                updKeepPreview.bindLong(9, r.dialogId);
+                updKeepPreview.bindLong(10, r.messageId);
+                updKeepPreview.executeUpdateDelete();
+            }
+        }
+        return insertedNew;
     }
 
     private void pruneShadowOverflow(SQLiteDatabase db) {
         if (db == null) return;
-        List<Long> evictRowIds = new ArrayList<>();
-        List<long[]> evictedKeys = new ArrayList<>();
+        int currentRows = ensureShadowRowCountSeeded(db);
+        if (currentRows <= MAX_SHADOW_MESSAGES_ROWS) {
+            return;
+        }
+        int excess = currentRows - MAX_SHADOW_MESSAGES_ROWS;
+        int fetchLimit = Math.min(2048, excess + 64);
+        List<Long> evictRowIds = new ArrayList<>(Math.min(excess, 256));
+        List<long[]> evictedKeys = new ArrayList<>(Math.min(excess, 256));
         List<String> evictedPaths = new ArrayList<>();
         // NEVER evict shadow rows belonging to deleted messages (TABLE_DELETED) or Anti-Delete pinned previews!
+        // Uses indexed ORDER BY captured_at ASC LIMIT fetchLimit (zero OFFSET 15000 scan!).
         try (Cursor c = db.rawQuery(
                 "SELECT s.rowid, s." + COL_ACCOUNT + ", s." + COL_SHADOW_DIALOG_ID + ", s." + COL_SHADOW_MSG_ID
                         + ", s." + COL_SHADOW_PREVIEW_PATH
@@ -2428,9 +3430,9 @@ public class ColgramDatabase extends SQLiteOpenHelper {
                         + "     AND d." + COL_DEL_DIALOG_ID + " = s." + COL_SHADOW_DIALOG_ID
                         + "     AND d." + COL_DEL_MSG_ID + " = s." + COL_SHADOW_MSG_ID
                         + " )"
-                        + " ORDER BY s." + COL_SHADOW_CAPTURED_AT + " DESC LIMIT -1 OFFSET " + MAX_SHADOW_MESSAGES_ROWS,
+                        + " ORDER BY s." + COL_SHADOW_CAPTURED_AT + " ASC LIMIT " + fetchLimit,
                 null)) {
-            while (c != null && c.moveToNext()) {
+            while (c != null && c.moveToNext() && evictRowIds.size() < excess) {
                 long rowId = c.getLong(0);
                 int acc = normAccount(c.getInt(1));
                 long did = c.getLong(2);
@@ -2452,6 +3454,7 @@ public class ColgramDatabase extends SQLiteOpenHelper {
         if (evictRowIds.isEmpty()) return;
         SQLiteStatement delStmt = null;
         boolean inTx = false;
+        int deleted = 0;
         try {
             delStmt = db.compileStatement("DELETE FROM " + TABLE_SHADOW_MESSAGES + " WHERE rowid=?");
             db.beginTransaction();
@@ -2459,7 +3462,7 @@ public class ColgramDatabase extends SQLiteOpenHelper {
             for (int i = 0; i < evictRowIds.size(); i++) {
                 delStmt.clearBindings();
                 delStmt.bindLong(1, evictRowIds.get(i));
-                delStmt.executeUpdateDelete();
+                deleted += delStmt.executeUpdateDelete();
             }
             db.setTransactionSuccessful();
         } catch (Throwable ignored) {
@@ -2468,10 +3471,12 @@ public class ColgramDatabase extends SQLiteOpenHelper {
             if (delStmt != null) try { delStmt.close(); } catch (Throwable ignored) {}
             if (inTx) try { db.endTransaction(); } catch (Throwable ignored) {}
         }
+        if (deleted > 0) {
+            int d = deleted;
+            shadowRowCount.updateAndGet(v -> v >= 0 ? Math.max(0, v - d) : v);
+        }
         for (long[] triple : evictedKeys) {
-            String k = accountMsgKey((int) triple[0], triple[1], (int) triple[2]);
-            if (shadowPreviewCache != null) shadowPreviewCache.remove(k);
-            if (shadowPreviewKnownMissing != null) shadowPreviewKnownMissing.remove(k);
+            removeShadowPreviewRam((int) triple[0], triple[1], (int) triple[2], false);
         }
         for (String p : evictedPaths) {
             deleteShadowPreviewFileSafe(p);
@@ -2498,16 +3503,61 @@ public class ColgramDatabase extends SQLiteOpenHelper {
     public void clearShadowPreviewPath(int account, long dialogId, int messageId) {
         if (!isValidMessageIdForDialog(dialogId, messageId)) return;
         int acc = normAccount(account);
-        String key = accountMsgKey(acc, dialogId, messageId);
-        if (shadowPreviewCache != null) shadowPreviewCache.remove(key);
-        if (shadowPreviewKnownMissing != null) shadowPreviewKnownMissing.put(key, Boolean.TRUE);
+        removeShadowPreviewRam(acc, dialogId, messageId, true);
         runWithDbRetry("db_clear_shadow_preview", () -> {
-            ContentValues cv = new ContentValues();
-            cv.putNull(COL_SHADOW_PREVIEW_PATH);
-            getWritableDatabase().update(TABLE_SHADOW_MESSAGES, cv,
-                    COL_ACCOUNT + "=? AND " + COL_SHADOW_DIALOG_ID + "=? AND " + COL_SHADOW_MSG_ID + "=?",
-                    new String[]{String.valueOf(acc), String.valueOf(dialogId), String.valueOf(messageId)});
+            SQLiteDatabase db = getWritableDatabase();
+            synchronized (stmtCacheLock) {
+                SQLiteStatement stmt = getShadowClearPreviewStmtLocked(db);
+                stmt.clearBindings();
+                stmt.bindLong(1, acc);
+                stmt.bindLong(2, dialogId);
+                stmt.bindLong(3, messageId);
+                stmt.executeUpdateDelete();
+            }
             return Boolean.TRUE;
+        }, Boolean.FALSE);
+    }
+
+    /** Clears {@code preview_path} for a batch of evicted shadow previews in ONE SQLite transaction. */
+    public void clearShadowPreviewPathsBatch(List<long[]> accountDialogMsgTriples) {
+        if (accountDialogMsgTriples == null || accountDialogMsgTriples.isEmpty()) return;
+        for (int i = 0, n = accountDialogMsgTriples.size(); i < n; i++) {
+            long[] t = accountDialogMsgTriples.get(i);
+            if (t == null || t.length < 3) continue;
+            int acc = normAccount((int) t[0]);
+            long did = t[1];
+            int mid = (int) t[2];
+            if (did != 0L && mid != 0) {
+                removeShadowPreviewRam(acc, did, mid, true);
+            }
+        }
+        runWithDbRetry("db_clear_shadow_preview_batch", () -> {
+            SQLiteDatabase db = getWritableDatabase();
+            synchronized (stmtCacheLock) {
+                boolean inTx = false;
+                try {
+                    SQLiteStatement stmt = getShadowClearPreviewStmtLocked(db);
+                    db.beginTransaction();
+                    inTx = true;
+                    for (int i = 0, n = accountDialogMsgTriples.size(); i < n; i++) {
+                        long[] t = accountDialogMsgTriples.get(i);
+                        if (t == null || t.length < 3) continue;
+                        int acc = normAccount((int) t[0]);
+                        long did = t[1];
+                        int mid = (int) t[2];
+                        if (did == 0L || mid == 0) continue;
+                        stmt.clearBindings();
+                        stmt.bindLong(1, acc);
+                        stmt.bindLong(2, did);
+                        stmt.bindLong(3, mid);
+                        stmt.executeUpdateDelete();
+                    }
+                    db.setTransactionSuccessful();
+                    return Boolean.TRUE;
+                } finally {
+                    if (db != null && inTx) try { db.endTransaction(); } catch (Throwable ignored) {}
+                }
+            }
         }, Boolean.FALSE);
     }
 
@@ -2537,6 +3587,15 @@ public class ColgramDatabase extends SQLiteOpenHelper {
         if (!isValidMessageIdForDialog(dialogId, messageId)) return null;
         prepareCacheForLookup();
         int acc = normAccount(account);
+        if (hasAnyShadowPreview && shadowPreviewFast != null) {
+            PrimitiveIntObjMap<String> perMsg = shadowPreviewFast[acc].get(dialogId);
+            if (perMsg != null) {
+                String fastHit = perMsg.get(messageId);
+                if (fastHit != null) {
+                    return fastHit.isEmpty() ? null : fastHit;
+                }
+            }
+        }
         String key = accountMsgKey(acc, dialogId, messageId);
         String cached = shadowPreviewCache != null ? shadowPreviewCache.get(key) : null;
         if (cached != null) {
@@ -2632,9 +3691,7 @@ public class ColgramDatabase extends SQLiteOpenHelper {
                         int mid = c.getInt(0);
                         String path = c.isNull(1) ? null : c.getString(1);
                         if (path != null && !path.isEmpty() && new java.io.File(path).isFile()) {
-                            String key = accountMsgKey(acc, dialogId, mid);
-                            if (shadowPreviewCache != null) shadowPreviewCache.put(key, path);
-                            if (shadowPreviewKnownMissing != null) shadowPreviewKnownMissing.remove(key);
+                            putShadowPreviewRam(acc, dialogId, mid, path);
                             result.put(mid, path);
                             foundInChunk.add(mid);
                         }
@@ -2714,8 +3771,7 @@ public class ColgramDatabase extends SQLiteOpenHelper {
             if (c != null && c.moveToFirst() && !c.isNull(0)) {
                 String path = c.getString(0);
                 if (path != null && !path.isEmpty() && new java.io.File(path).isFile()) {
-                    if (shadowPreviewCache != null) shadowPreviewCache.put(key, path);
-                    if (shadowPreviewKnownMissing != null) shadowPreviewKnownMissing.remove(key);
+                    putShadowPreviewRam(acc, dialogId, messageId, path);
                     return path;
                 }
             }
@@ -3038,6 +4094,335 @@ public class ColgramDatabase extends SQLiteOpenHelper {
         return out;
     }
 
+    /**
+     * Unified single-WAL-transaction flush entry point for {@link ColgramCryoWriteCoalescer} (CG64).
+     * Persists immediate anti-delete tombstones, dialog tombstones, edits, media revisions, media
+     * path backfills, collapsed spam, AND piggybacked shadow records + profile snapshots inside ONE
+     * {@code BEGIN IMMEDIATE ... COMMIT} transaction using cached {@link SQLiteStatement}s.
+     */
+    void flushCoalescedVaultBatch(
+            List<ColgramCryoWriteCoalescer.PendingDeleteMsg> delMsgs,
+            List<ColgramCryoWriteCoalescer.PendingDeleteDlg> delDlgs,
+            List<ColgramCryoWriteCoalescer.PendingEdit> edits,
+            List<ColgramCryoWriteCoalescer.PendingMediaRev> mediaRevs,
+            List<ColgramCryoWriteCoalescer.PendingMediaBackfill> mediaBackfills,
+            List<ColgramCryoWriteCoalescer.PendingSpam> spams,
+            List<ShadowMessageRecord> shadows,
+            List<ProfileSnapshot> profiles) {
+        if (closedForReplace) return;
+        if (shadows != null && !shadows.isEmpty()) {
+            for (int i = 0, n = shadows.size(); i < n; i++) {
+                ShadowMessageRecord r = shadows.get(i);
+                if (r != null && isValidMessageIdForDialog(r.dialogId, r.messageId)
+                        && r.previewPath != null && !r.previewPath.isEmpty()) {
+                    putShadowPreviewRam(r.account, r.dialogId, r.messageId, r.previewPath);
+                }
+            }
+        }
+        int[] addedCounts = new int[2]; // [0] = addedShadows, [1] = addedSpams
+        runWithDbRetry("db_cryo_coalesced_batch", () -> {
+            addedCounts[0] = 0;
+            addedCounts[1] = 0;
+            java.util.Map<String, ProfileHistoryEntry> committedProfileCache =
+                    (profiles != null && !profiles.isEmpty()) ? new java.util.HashMap<>(profiles.size()) : null;
+            SQLiteDatabase db = getWritableDatabase();
+            synchronized (stmtCacheLock) {
+                boolean inTx = false;
+                try {
+                    if (shadows != null && !shadows.isEmpty()) {
+                        ensureShadowRowCountSeeded(db);
+                    }
+                    if (spams != null && !spams.isEmpty()) {
+                        ensureCollapsedSpamRowCountSeeded(db);
+                    }
+                    db.beginTransaction();
+                    inTx = true;
+
+                    if (delMsgs != null && !delMsgs.isEmpty()) {
+                        SQLiteStatement delStmt = getDeleteMsgInsertStmtLocked(db);
+                        long defaultNow = System.currentTimeMillis();
+                        for (int i = 0, n = delMsgs.size(); i < n; i++) {
+                            ColgramCryoWriteCoalescer.PendingDeleteMsg m = delMsgs.get(i);
+                            if (m == null || !isValidMessageIdForDialog(m.dialogId, m.messageId)) continue;
+                            delStmt.clearBindings();
+                            delStmt.bindLong(1, normAccount(m.account));
+                            delStmt.bindLong(2, m.dialogId);
+                            delStmt.bindLong(3, m.messageId);
+                            delStmt.bindLong(4, m.deletedAtMs > 0L ? m.deletedAtMs : defaultNow);
+                            delStmt.executeInsert();
+                        }
+                    }
+
+                    if (delDlgs != null && !delDlgs.isEmpty()) {
+                        SQLiteStatement dlgStmt = getDeleteDlgReplaceStmtLocked(db);
+                        long defaultNow = System.currentTimeMillis();
+                        for (int i = 0, n = delDlgs.size(); i < n; i++) {
+                            ColgramCryoWriteCoalescer.PendingDeleteDlg d = delDlgs.get(i);
+                            if (d == null || d.dialogId == 0L) continue;
+                            dlgStmt.clearBindings();
+                            dlgStmt.bindLong(1, normAccount(d.account));
+                            dlgStmt.bindLong(2, d.dialogId);
+                            dlgStmt.bindLong(3, d.deletedAtMs > 0L ? d.deletedAtMs : defaultNow);
+                            dlgStmt.bindString(4, d.title == null ? "" : d.title);
+                            dlgStmt.executeInsert();
+                        }
+                    }
+
+                    if (edits != null && !edits.isEmpty()) {
+                        SQLiteStatement editStmt = getEditInsertStmtLocked(db);
+                        for (int i = 0, n = edits.size(); i < n; i++) {
+                            ColgramCryoWriteCoalescer.PendingEdit e = edits.get(i);
+                            if (e == null || e.dialogId == 0L || e.messageId == 0 || e.prevText == null) continue;
+                            int acc = normAccount(e.account);
+                            long tsMs = normalizeEpochMillis(e.editTimestampMs);
+                            String normEntities = e.prevEntitiesJson == null ? "" : e.prevEntitiesJson;
+                            boolean duplicate = false;
+                            try (Cursor last = db.query(TABLE_EDITS,
+                                    new String[]{COL_EDIT_PREV_TEXT, COL_EDIT_TIMESTAMP, COL_EDIT_ENTITIES},
+                                    COL_ACCOUNT + "=? AND " + COL_EDIT_DIALOG_ID + "=? AND " + COL_EDIT_MSG_ID + "=?",
+                                    new String[]{String.valueOf(acc), String.valueOf(e.dialogId), String.valueOf(e.messageId)},
+                                    null, null, COL_EDIT_ID + " DESC", "1")) {
+                                if (last != null && last.moveToFirst()) {
+                                    String existing = last.getString(0);
+                                    long lastTs = normalizeEpochMillis(last.getLong(1));
+                                    String existingEnt = last.isNull(2) ? "" : last.getString(2);
+                                    if (e.prevText.equals(existing) && normEntities.equals(existingEnt)) {
+                                        duplicate = true;
+                                    } else if (tsMs <= lastTs) {
+                                        tsMs = lastTs + 1L;
+                                    }
+                                }
+                            }
+                            if (duplicate) continue;
+                            editStmt.clearBindings();
+                            editStmt.bindLong(1, acc);
+                            editStmt.bindLong(2, e.dialogId);
+                            editStmt.bindLong(3, e.messageId);
+                            editStmt.bindString(4, e.prevText);
+                            editStmt.bindLong(5, tsMs);
+                            if (!normEntities.isEmpty()) editStmt.bindString(6, normEntities);
+                            else editStmt.bindNull(6);
+                            editStmt.executeInsert();
+                        }
+                    }
+
+                    if (mediaRevs != null && !mediaRevs.isEmpty()) {
+                        for (int i = 0, n = mediaRevs.size(); i < n; i++) {
+                            ColgramCryoWriteCoalescer.PendingMediaRev mr = mediaRevs.get(i);
+                            if (mr == null || mr.dialogId == 0L || mr.messageId == 0) continue;
+                            saveMediaRevisionInTx(db, normAccount(mr.account), mr.dialogId, mr.messageId,
+                                    mr.mediaType, mr.localPath, mr.fileName, mr.fileSize, mr.mimeType,
+                                    mr.remoteId, mr.capturedAtMs, mr.mediaTlB64, mr.incomingFileVerified);
+                        }
+                    }
+
+                    if (mediaBackfills != null && !mediaBackfills.isEmpty()) {
+                        for (int i = 0, n = mediaBackfills.size(); i < n; i++) {
+                            ColgramCryoWriteCoalescer.PendingMediaBackfill bf = mediaBackfills.get(i);
+                            if (bf == null || bf.dialogId == 0L || bf.messageId == 0
+                                    || bf.localPath == null || bf.localPath.isEmpty()) continue;
+                            int acc = normAccount(bf.account);
+                            ContentValues cv = new ContentValues();
+                            cv.put(COL_MEDIA_PATH, bf.localPath);
+                            if (bf.fileSize > 0L) {
+                                cv.put(COL_MEDIA_SIZE, bf.fileSize);
+                            }
+                            if (bf.remoteId != 0L) {
+                                db.update(TABLE_MEDIA, cv,
+                                        COL_ACCOUNT + "=? AND " + COL_MEDIA_DIALOG_ID + "=? AND "
+                                                + COL_MEDIA_MSG_ID + "=? AND " + COL_MEDIA_REMOTE_ID + "=?",
+                                        new String[]{String.valueOf(acc), String.valueOf(bf.dialogId),
+                                                String.valueOf(bf.messageId), String.valueOf(bf.remoteId)});
+                            } else {
+                                db.update(TABLE_MEDIA, cv,
+                                        COL_ACCOUNT + "=? AND " + COL_MEDIA_DIALOG_ID + "=? AND "
+                                                + COL_MEDIA_MSG_ID + "=? AND (" + COL_MEDIA_PATH + " IS NULL OR " + COL_MEDIA_PATH + "='')",
+                                        new String[]{String.valueOf(acc), String.valueOf(bf.dialogId), String.valueOf(bf.messageId)});
+                            }
+                        }
+                    }
+
+                    if (spams != null && !spams.isEmpty()) {
+                        SQLiteStatement spamStmt = getSpamReplaceStmtLocked(db);
+                        long defaultNow = System.currentTimeMillis();
+                        for (int i = 0, n = spams.size(); i < n; i++) {
+                            ColgramCryoWriteCoalescer.PendingSpam s = spams.get(i);
+                            if (s == null || s.dialogId == 0L || s.messageId == 0) continue;
+                            String safeReason = (s.reason == null || s.reason.isEmpty()) ? "spam" : s.reason;
+                            spamStmt.clearBindings();
+                            spamStmt.bindLong(1, normAccount(s.account));
+                            spamStmt.bindLong(2, s.dialogId);
+                            spamStmt.bindLong(3, s.messageId);
+                            spamStmt.bindLong(4, s.senderId);
+                            spamStmt.bindString(5, safeReason);
+                            spamStmt.bindLong(6, s.collapsedAtMs > 0L ? s.collapsedAtMs : defaultNow);
+                            spamStmt.executeInsert();
+                            addedCounts[1]++;
+                        }
+                    }
+
+                    if (shadows != null && !shadows.isEmpty()) {
+                        addedCounts[0] = writeShadowRecordsInTxLocked(db, shadows);
+                    }
+
+                    if (profiles != null && !profiles.isEmpty()) {
+                        SQLiteStatement profStmt = getProfileInsertStmtLocked(db);
+                        for (int i = 0, n = profiles.size(); i < n; i++) {
+                            ProfileSnapshot snap = profiles.get(i);
+                            if (snap == null || snap.peerId == 0L) continue;
+                            int acc = normAccount(snap.account);
+                            String key = accountDialogKey(acc, snap.peerId);
+                            ProfileHistoryEntry prevEntry = committedProfileCache.get(key);
+                            if (prevEntry == null && latestProfileCache != null) {
+                                prevEntry = latestProfileCache.get(key);
+                            }
+                            String prevName = "";
+                            String prevUser = "";
+                            String prevAbout = "";
+                            long prevPhoto = 0L;
+                            boolean hasPrev = prevEntry != null;
+                            if (hasPrev) {
+                                prevName = prevEntry.name;
+                                prevUser = prevEntry.username;
+                                prevAbout = prevEntry.about;
+                                prevPhoto = prevEntry.photoId;
+                            } else {
+                                try (Cursor c = db.query(TABLE_PROFILE_HISTORY,
+                                        new String[]{COL_PROF_NAME, COL_PROF_USERNAME, COL_PROF_ABOUT, COL_PROF_PHOTO_ID},
+                                        COL_ACCOUNT + "=? AND " + COL_PROF_PEER_ID + "=?",
+                                        new String[]{String.valueOf(acc), String.valueOf(snap.peerId)},
+                                        null, null, COL_PROF_ID + " DESC", "1")) {
+                                    if (c != null && c.moveToFirst()) {
+                                        hasPrev = true;
+                                        prevName = c.isNull(0) ? "" : c.getString(0);
+                                        prevUser = c.isNull(1) ? "" : c.getString(1);
+                                        prevAbout = c.isNull(2) ? "" : c.getString(2);
+                                        prevPhoto = c.getLong(3);
+                                    }
+                                }
+                            }
+                            String effName = snap.name != null ? snap.name : (hasPrev ? prevName : "");
+                            String effUser = snap.username != null ? snap.username : (hasPrev ? prevUser : "");
+                            String effAbout = snap.about != null ? snap.about : (hasPrev ? prevAbout : "");
+                            long effPhoto = snap.photoId >= 0L ? snap.photoId : (hasPrev ? prevPhoto : 0L);
+                            long tsMs = normalizeEpochMillis(snap.capturedAtMs);
+                            if (hasPrev
+                                    && effName.equals(prevName)
+                                    && effUser.equals(prevUser)
+                                    && effAbout.equals(prevAbout)
+                                    && effPhoto == prevPhoto) {
+                                committedProfileCache.put(key, new ProfileHistoryEntry(
+                                        acc, snap.peerId, prevName, prevUser, prevAbout, prevPhoto, tsMs));
+                                continue;
+                            }
+                            profStmt.clearBindings();
+                            profStmt.bindLong(1, acc);
+                            profStmt.bindLong(2, snap.peerId);
+                            profStmt.bindString(3, effName);
+                            profStmt.bindString(4, effUser);
+                            profStmt.bindString(5, effAbout);
+                            profStmt.bindLong(6, effPhoto);
+                            profStmt.bindLong(7, tsMs);
+                            profStmt.executeInsert();
+                            committedProfileCache.put(key, new ProfileHistoryEntry(
+                                    acc, snap.peerId, effName, effUser, effAbout, effPhoto, tsMs));
+                        }
+                    }
+
+                    db.setTransactionSuccessful();
+                } finally {
+                    if (db != null && inTx) try { db.endTransaction(); } catch (Throwable ignored) {}
+                }
+            }
+            if (latestProfileCache != null && committedProfileCache != null && !committedProfileCache.isEmpty()) {
+                latestProfileCache.putAll(committedProfileCache);
+            }
+            return Boolean.TRUE;
+        }, Boolean.FALSE);
+
+        if (addedCounts[0] > 0) {
+            int totalShadows = shadowRowCount.addAndGet(addedCounts[0]);
+            if (totalShadows > MAX_SHADOW_MESSAGES_ROWS) {
+                try { pruneShadowOverflow(getWritableDatabase()); } catch (Throwable ignored) {}
+            }
+        }
+        if (addedCounts[1] > 0) {
+            int totalSpam = collapsedSpamRowCount.addAndGet(addedCounts[1]);
+            if (totalSpam > MAX_COLLAPSED_SPAM_ROWS) {
+                try { pruneCollapsedSpamOverflow(getWritableDatabase()); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    private void saveMediaRevisionInTx(SQLiteDatabase db, int acc, long dialogId, int messageId, int mediaType,
+                                       String localPath, String fileName, long fileSize,
+                                       String mimeType, long remoteId, long capturedAt,
+                                       String mediaTlB64, boolean incomingFileVerified) {
+        long tsMs = normalizeEpochMillis(capturedAt);
+        String cleanTl = (mediaTlB64 != null && !mediaTlB64.isEmpty()) ? mediaTlB64 : null;
+        try (Cursor last = db.query(TABLE_MEDIA,
+                new String[]{COL_MEDIA_ID, COL_MEDIA_REMOTE_ID, COL_MEDIA_FILE_NAME,
+                        COL_MEDIA_TIMESTAMP, COL_MEDIA_PATH, COL_MEDIA_TL},
+                COL_ACCOUNT + "=? AND " + COL_MEDIA_DIALOG_ID + "=? AND " + COL_MEDIA_MSG_ID + "=?",
+                new String[]{String.valueOf(acc), String.valueOf(dialogId), String.valueOf(messageId)},
+                null, null, COL_MEDIA_ID + " DESC", "1")) {
+            if (last != null && last.moveToFirst()) {
+                long existingRowId = last.getLong(0);
+                long existingRemote = last.getLong(1);
+                String existingName = last.isNull(2) ? null : last.getString(2);
+                long lastTs = normalizeEpochMillis(last.getLong(3));
+                String existingPath = last.isNull(4) ? null : last.getString(4);
+                String existingTl = last.isNull(5) ? null : last.getString(5);
+                boolean sameRemote = (remoteId != 0 && existingRemote == remoteId)
+                        || (remoteId == 0 && existingName != null && existingName.equals(fileName));
+                if (sameRemote) {
+                    ContentValues patch = new ContentValues();
+                    boolean existingValidFile = existingPath != null && !existingPath.isEmpty();
+                    boolean existingThumbOnly = existingValidFile && existingPath.contains("_thumb_");
+                    boolean incomingValidFile = incomingFileVerified && localPath != null && !localPath.isEmpty();
+                    boolean incomingFullFile = incomingValidFile && !localPath.contains("_thumb_");
+                    if ((!existingValidFile && incomingValidFile) || (existingThumbOnly && incomingFullFile)) {
+                        patch.put(COL_MEDIA_PATH, localPath);
+                        if (fileSize > 0) {
+                            patch.put(COL_MEDIA_SIZE, fileSize);
+                        }
+                    }
+                    if ((existingTl == null || existingTl.isEmpty()) && cleanTl != null) {
+                        patch.put(COL_MEDIA_TL, cleanTl);
+                    }
+                    if (patch.size() > 0) {
+                        db.update(TABLE_MEDIA, patch, COL_MEDIA_ID + "=?",
+                                new String[]{String.valueOf(existingRowId)});
+                    }
+                    return;
+                }
+                if (tsMs <= lastTs) {
+                    tsMs = lastTs + 1L;
+                }
+            }
+        }
+        ContentValues values = new ContentValues();
+        values.put(COL_ACCOUNT, acc);
+        values.put(COL_MEDIA_DIALOG_ID, dialogId);
+        values.put(COL_MEDIA_MSG_ID, messageId);
+        values.put(COL_MEDIA_TIMESTAMP, tsMs);
+        values.put(COL_MEDIA_TYPE, mediaType);
+        values.put(COL_MEDIA_PATH, localPath);
+        values.put(COL_MEDIA_FILE_NAME, fileName);
+        values.put(COL_MEDIA_SIZE, fileSize);
+        values.put(COL_MEDIA_MIME, mimeType);
+        values.put(COL_MEDIA_REMOTE_ID, remoteId);
+        if (cleanTl != null) {
+            values.put(COL_MEDIA_TL, cleanTl);
+        }
+        db.insert(TABLE_MEDIA, null, values);
+        if (mediaRevisionProbeCache != null) {
+            synchronized (mediaRevisionProbeCache) {
+                mediaRevisionProbeCache.put(accountMsgKey(acc, dialogId, messageId), Boolean.TRUE);
+            }
+        }
+    }
+
     public int getShadowMessageCount() {
         try (Cursor c = getReadableDatabase().rawQuery("SELECT COUNT(*) FROM " + TABLE_SHADOW_MESSAGES, null)) {
             if (c != null && c.moveToFirst()) return c.getInt(0);
@@ -3045,42 +4430,65 @@ public class ColgramDatabase extends SQLiteOpenHelper {
         return 0;
     }
 
+    private static final class ZlibDeflateScratch {
+        final Deflater deflater = new Deflater(Deflater.BEST_SPEED);
+        final byte[] buf = new byte[2048];
+        final ByteArrayOutputStream bos = new ByteArrayOutputStream(512);
+    }
+
+    private static final class ZlibInflateScratch {
+        final Inflater inflater = new Inflater();
+        final byte[] buf = new byte[2048];
+        final ByteArrayOutputStream bos = new ByteArrayOutputStream(1024);
+    }
+
+    private static final ThreadLocal<ZlibDeflateScratch> ZLIB_DEFLATE_LOCAL =
+            ThreadLocal.withInitial(ZlibDeflateScratch::new);
+    private static final ThreadLocal<ZlibInflateScratch> ZLIB_INFLATE_LOCAL =
+            ThreadLocal.withInitial(ZlibInflateScratch::new);
+
     public static byte[] zlibCompressBytes(byte[] raw) {
         if (raw == null || raw.length == 0) return new byte[0];
-        Deflater deflater = new Deflater(Deflater.BEST_COMPRESSION);
-        try (ByteArrayOutputStream bos = new ByteArrayOutputStream(Math.max(64, raw.length / 2))) {
+        ZlibDeflateScratch scratch = ZLIB_DEFLATE_LOCAL.get();
+        Deflater deflater = scratch.deflater;
+        try {
+            deflater.reset();
+            scratch.bos.reset();
             deflater.setInput(raw);
             deflater.finish();
-            byte[] buf = new byte[1024];
+            byte[] buf = scratch.buf;
             while (!deflater.finished()) {
                 int n = deflater.deflate(buf);
                 if (n <= 0) break;
-                bos.write(buf, 0, n);
+                scratch.bos.write(buf, 0, n);
             }
-            return bos.toByteArray();
+            return scratch.bos.toByteArray();
         } catch (Throwable ignored) {
             return raw;
         } finally {
-            deflater.end();
+            try { deflater.reset(); } catch (Throwable ignored) {}
         }
     }
 
     public static byte[] zlibDecompressBytes(byte[] compressed) {
         if (compressed == null || compressed.length == 0) return new byte[0];
-        Inflater inflater = new Inflater();
-        try (ByteArrayOutputStream bos = new ByteArrayOutputStream(compressed.length * 2)) {
+        ZlibInflateScratch scratch = ZLIB_INFLATE_LOCAL.get();
+        Inflater inflater = scratch.inflater;
+        try {
+            inflater.reset();
+            scratch.bos.reset();
             inflater.setInput(compressed);
-            byte[] buf = new byte[1024];
+            byte[] buf = scratch.buf;
             while (!inflater.finished()) {
                 int n = inflater.inflate(buf);
                 if (n <= 0) break;
-                bos.write(buf, 0, n);
+                scratch.bos.write(buf, 0, n);
             }
-            return bos.toByteArray();
+            return scratch.bos.toByteArray();
         } catch (Throwable ignored) {
             return null;
         } finally {
-            inflater.end();
+            try { inflater.reset(); } catch (Throwable ignored) {}
         }
     }
 }

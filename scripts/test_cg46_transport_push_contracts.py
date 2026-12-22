@@ -179,8 +179,8 @@ class TestCg46TransportPushContracts(unittest.TestCase):
 
         ws = (CORE_DIR / "ColgramTelegramWsBridge.java").read_text(encoding="utf-8")
         for sym in (
-            "HOT_POOL_IDLE_TTL_MS = 35_000L;",
-            "HOT_POOL_IDLE_REFRESH_MS = 24_000L;",
+            "HOT_POOL_IDLE_TTL_MS = 54_000L;",
+            "HOT_POOL_IDLE_REFRESH_MS = 45_000L;",
             "HOT_POOL_CELLULAR_REFRESH_MS = 24_000L;",
             "CELLULAR_HOT_POOL_MAX_TOTAL = 7;",
             "coldPrewarmTargetOrder(",

@@ -548,6 +548,129 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         } catch (Throwable ignored) {}
     }""",
         "MessagesStorage.java add idle PRAGMA wal_checkpoint(TRUNCATE) hook",
+        superseded_marker="// colgram-cg64-wal-passive-truncate",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        messages_storage,
+        [
+            """    private long colgramLastWalCheckpointMs = 0L;
+
+    public void colgramCheckpointWalIfIdle() {
+        try {
+            if (database == null || walCacheFile == null || !walCacheFile.isFile()) {
+                return;
+            }
+            long now = System.currentTimeMillis();
+            if (colgramLastWalCheckpointMs > 0L && now >= colgramLastWalCheckpointMs && (now - colgramLastWalCheckpointMs) < 600_000L) {
+                return;
+            }
+            if (walCacheFile.length() < 4L * 1024L * 1024L) {
+                return;
+            }
+            colgramLastWalCheckpointMs = now;
+            database.executeFast("PRAGMA wal_checkpoint(TRUNCATE)").stepThis().dispose();
+        } catch (Throwable ignored) {}
+    }""",
+        ],
+        """    // colgram-cg64-wal-passive-truncate
+    private long colgramLastWalCheckpointMs = 0L;
+    private volatile boolean colgramWalDirtySinceCheckpoint = false;
+
+    public void colgramMarkWalDirty() {
+        colgramWalDirtySinceCheckpoint = true;
+    }
+
+    public void colgramScheduleWalCheckpointIfIdle(final boolean screenOff) {
+        if (storageQueue == null || !colgramWalDirtySinceCheckpoint) {
+            return;
+        }
+        storageQueue.postRunnable(() -> colgramCheckpointWalIfIdle(screenOff));
+    }
+
+    public void colgramCheckpointWalIfIdle() {
+        colgramCheckpointWalIfIdle(!ApplicationLoader.isScreenOn);
+    }
+
+    public void colgramCheckpointWalIfIdle(boolean screenOff) {
+        try {
+            if (database == null || walCacheFile == null || !walCacheFile.isFile()) {
+                return;
+            }
+            long now = System.currentTimeMillis();
+            if (colgramLastWalCheckpointMs > 0L && now >= colgramLastWalCheckpointMs && (now - colgramLastWalCheckpointMs) < 600_000L) {
+                return;
+            }
+            long walBytes = walCacheFile.length();
+            if (walBytes < 1024L * 1024L) {
+                return;
+            }
+            boolean shouldTruncate = screenOff && colgramWalDirtySinceCheckpoint && walBytes >= 4L * 1024L * 1024L;
+            if (!shouldTruncate && !colgramWalDirtySinceCheckpoint && walBytes < 4L * 1024L * 1024L) {
+                return;
+            }
+            colgramLastWalCheckpointMs = now;
+            colgramWalDirtySinceCheckpoint = false;
+            database.executeFast(shouldTruncate ? "PRAGMA wal_checkpoint(TRUNCATE)" : "PRAGMA wal_checkpoint(PASSIVE)").stepThis().dispose();
+        } catch (Throwable ignored) {}
+    }""",
+        "MessagesStorage.java upgrade colgramCheckpointWalIfIdle to CG64 PASSIVE / screen-off >=4MB TRUNCATE with dirty flag",
+        superseded_marker="// colgram-cg64-wal-passive-truncate",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        messages_storage,
+        [
+            """                int downloadMediaMask = 0;
+                for (int a = 0; a < messages.size(); a++) {""",
+        ],
+        """                // colgram-cg64-antidelete-download-mask
+                int downloadMediaMask = 0;
+                int colgramAntiDelDownloadMask = 0;
+                for (int a = 0; a < messages.size(); a++) {""",
+        "MessagesStorage.putMessagesInternal track colgramAntiDelDownloadMask (CG64)",
+        superseded_marker="// colgram-cg64-antidelete-download-mask",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        messages_storage,
+        [
+            """                                MessageObject messageObject = new MessageObject(currentAccount, message, false, false);
+                                downloadMediaMask |= type;""",
+        ],
+        """                                MessageObject messageObject = new MessageObject(currentAccount, message, false, false);
+                                downloadMediaMask |= type;
+                                // colgram-cg64-antidelete-row-written
+                                if (colgramMsgAntiDel) {
+                                    colgramAntiDelDownloadMask |= type;
+                                }""",
+        "MessagesStorage.putMessagesInternal record anti-delete download mask when row actually written (CG64)",
+        superseded_marker="// colgram-cg64-antidelete-row-written",
+    )
+    _patch_eol_variants(
+        eol_patch_fn,
+        messages_storage,
+        [
+            """                if (downloadMediaMask != 0) {
+                    int downloadMediaMaskFinal = downloadMediaMask;
+                    AndroidUtilities.runOnUIThread(() -> getDownloadController().newDownloadObjectsAvailable(downloadMediaMaskFinal));
+                }""",
+        ],
+        """                // colgram-cg64-putmsg-wal-dirty-and-antidelete-trigger
+                colgramWalDirtySinceCheckpoint = true;
+                if (downloadMediaMask != 0) {
+                    final int downloadMediaMaskFinal = downloadMediaMask;
+                    final int colgramAntiDelMaskFinal = colgramAntiDelDownloadMask;
+                    AndroidUtilities.runOnUIThread(() -> {
+                        if (colgramAntiDelMaskFinal != 0) {
+                            getDownloadController().colgramTriggerAntiDeleteDownloads(downloadMediaMaskFinal);
+                        } else {
+                            getDownloadController().newDownloadObjectsAvailable(downloadMediaMaskFinal);
+                        }
+                    });
+                }""",
+        "MessagesStorage.putMessagesInternal trigger colgramTriggerAntiDeleteDownloads only when anti-delete media row was written & mark WAL dirty (CG64)",
+        superseded_marker="// colgram-cg64-putmsg-wal-dirty-and-antidelete-trigger",
     )
     _patch_eol_variants(
         eol_patch_fn,

@@ -527,7 +527,6 @@ public final class ColgramStorageOptimizer {
                     out.write(buf, 0, n);
                 }
                 out.flush();
-                try { out.getFD().sync(); } catch (Throwable ignored) {}
             }
             return atomicReplaceFile(tmp, dst);
         } catch (Throwable ignored) {
@@ -537,8 +536,8 @@ public final class ColgramStorageOptimizer {
 
     /**
      * Deduplicating copy into a Colgram-managed directory (e.g. media_history or colgram_inbox).
-     * If an identical file (by SHA-256 and byte length) already exists in {@code targetDir},
-     * returns the existing file immediately without duplicating bytes on disk.
+     * Uses O(1) {@link ColgramStorageIndex#getRefsForHash(String)} / {@link ColgramStorageIndex#getCanonicalPathForHash(String)}
+     * lookup first so existing identical files in {@code targetDir} are reused without scanning the whole directory.
      */
     public static File copyOrDeduplicateToDir(File src, File targetDir, String destFileName) {
         if (src == null || !src.isFile() || src.length() <= 0L || targetDir == null) return null;
@@ -546,16 +545,46 @@ public final class ColgramStorageOptimizer {
         long srcLen = src.length();
         String sha = computeSha256(src);
         if (!sha.isEmpty()) {
-            File[] existing = sortedChildren(targetDir);
+            String dirNorm = ColgramStorageIndex.normalizePath(targetDir);
+            String dirPrefix = dirNorm.endsWith("/") ? dirNorm : (dirNorm + "/");
+            String canonical = ColgramStorageIndex.getCanonicalPathForHash(sha);
+            if (canonical != null && canonical.startsWith(dirPrefix)) {
+                File cand = new File(canonical);
+                if (cand.isFile() && cand.length() == srcLen) {
+                    ColgramStorageIndex.recordEntry(cand, srcLen, srcLen, sha, ColgramStorageIndex.STATE_DEDUP_CAS);
+                    ColgramStorageIndex.flush();
+                    return cand;
+                }
+            }
+            List<String> refs = ColgramStorageIndex.getRefsForHash(sha);
+            for (int i = 0, n = refs.size(); i < n; i++) {
+                String refPath = refs.get(i);
+                if (refPath != null && refPath.startsWith(dirPrefix)) {
+                    File cand = new File(refPath);
+                    if (cand.isFile() && cand.length() == srcLen) {
+                        ColgramStorageIndex.recordEntry(cand, srcLen, srcLen, sha, ColgramStorageIndex.STATE_DEDUP_CAS);
+                        ColgramStorageIndex.flush();
+                        return cand;
+                    }
+                }
+            }
+            // Fallback only for pre-existing unindexed files of exact same length in targetDir.
+            File[] existing = targetDir.listFiles();
             if (existing != null) {
                 for (File cand : existing) {
-                    if (cand != null && cand.isFile() && cand.length() == srcLen) {
-                        ColgramStorageIndex.Entry e = ColgramStorageIndex.getEntry(cand);
-                        String candSha = (e != null && e.matchesFileOnDisk(cand) && !e.sha256.isEmpty())
-                                ? e.sha256 : computeSha256(cand);
-                        if (!candSha.isEmpty()) {
-                            ColgramStorageIndex.recordEntry(cand, srcLen, srcLen, candSha, ColgramStorageIndex.STATE_SKIPPED_OPTIMAL);
+                    if (cand == null || !cand.isFile() || cand.length() != srcLen) continue;
+                    ColgramStorageIndex.Entry e = ColgramStorageIndex.getEntry(cand);
+                    if (e != null && e.matchesFileOnDisk(cand) && !e.sha256.isEmpty()) {
+                        if (sha.equals(e.sha256)) {
+                            ColgramStorageIndex.recordEntry(cand, srcLen, srcLen, sha, ColgramStorageIndex.STATE_DEDUP_CAS);
+                            ColgramStorageIndex.flush();
+                            return cand;
                         }
+                        continue;
+                    }
+                    String candSha = computeSha256(cand);
+                    if (!candSha.isEmpty()) {
+                        ColgramStorageIndex.recordEntry(cand, srcLen, srcLen, candSha, ColgramStorageIndex.STATE_SKIPPED_OPTIMAL);
                         if (sha.equals(candSha)) {
                             ColgramStorageIndex.recordEntry(cand, srcLen, srcLen, sha, ColgramStorageIndex.STATE_DEDUP_CAS);
                             ColgramStorageIndex.flush();
@@ -694,11 +723,15 @@ public final class ColgramStorageOptimizer {
                         String sha = dot > 0 ? bn.substring(0, dot) : bn;
                         // Only remove CAS blob when it is an unreferenced orphan or a duplicate copy
                         // (never delete if an active entry shares its underlying inode as sole data).
+                        // O(1) lookup via refsBySha256 instead of scanning all 100K index entries per blob (CG64).
                         boolean linkedToNonCas = false;
-                        for (ColgramStorageIndex.Entry e : ColgramStorageIndex.allEntries()) {
-                            if (e == null || e.isDehydrated() || e.sha256.isEmpty() || !sha.equals(e.sha256)) continue;
-                            if (e.path.startsWith(casNorm + "/")) continue;
-                            File f = new File(e.path);
+                        List<String> refPaths = ColgramStorageIndex.getRefsForHash(sha);
+                        for (int ri = 0, rn = refPaths.size(); ri < rn; ri++) {
+                            String refPath = refPaths.get(ri);
+                            if (refPath == null || refPath.startsWith(casNorm + "/")) continue;
+                            ColgramStorageIndex.Entry e = ColgramStorageIndex.getEntry(refPath);
+                            if (e != null && e.isDehydrated()) continue;
+                            File f = new File(refPath);
                             if (f.isFile() && areSameUnderlyingFile(blob, f)) {
                                 linkedToNonCas = true;
                                 break;
@@ -821,6 +854,289 @@ public final class ColgramStorageOptimizer {
             ColgramStorageIndex.flush();
         }
         return total;
+    }
+
+    /**
+     * Unified single-walk optimization pass (CG64): replaces 4×/8× redundant filesystem tree walks
+     * in {@code ColgramUnlimitedMemory.runOptimizationInternal} with ONE traversal collecting
+     * regenerable waste, size-bucketed dedup candidates, image compression candidates, and (when
+     * low-disk triggers) cold cloud offload candidates in a single pass.
+     */
+    public static SweepResult runUnifiedOptimizationSweep(Collection<File> roots,
+                                                          File casDir,
+                                                          File inboxDir,
+                                                          File externalInboxDir,
+                                                          Set<String> activePaths,
+                                                          long nowMs,
+                                                          int maxHashes,
+                                                          int preset,
+                                                          int maxFilesToCompress,
+                                                          ImageTranscoder transcoder,
+                                                          long availableBytes,
+                                                          long totalBytes,
+                                                          boolean smartCloudOffloadEnabled,
+                                                          FileProtectionChecker protectionChecker) {
+        SweepResult total = new SweepResult();
+        long triggerThreshold = Math.max(EMERGENCY_LOW_DISK_BYTES,
+                totalBytes > 0L ? (totalBytes / 20L) : EMERGENCY_LOW_DISK_BYTES);
+        boolean lowDiskActive = availableBytes > 0L && totalBytes > 0L && availableBytes < triggerThreshold;
+        int effectiveMaxHashes = lowDiskActive ? Math.max(maxHashes, 120) : maxHashes;
+        int effectiveMaxCompress = lowDiskActive ? Math.max(maxFilesToCompress, 64) : maxFilesToCompress;
+
+        Map<Long, List<File>> dedupBySize = new LinkedHashMap<>();
+        List<File> compressCandidates = new ArrayList<>();
+        List<File> coldOffloadCandidates = (lowDiskActive && smartCloudOffloadEnabled) ? new ArrayList<>() : null;
+
+        if (roots != null) {
+            for (File root : roots) {
+                if (root == null || !root.isDirectory()) continue;
+                unifiedWalkRecursive(root, 0, false, false, preset, activePaths, nowMs,
+                        effectiveMaxCompress, protectionChecker, total,
+                        dedupBySize, compressCandidates, coldOffloadCandidates);
+            }
+        }
+        // Reclaim stale inbox files (internal + external) without walking roots again.
+        if (inboxDir != null && inboxDir.isDirectory()) {
+            total.wasteReclaimedBytes += pruneInboxDirectory(inboxDir, activePaths, nowMs);
+        }
+        if (externalInboxDir != null && !externalInboxDir.equals(inboxDir) && externalInboxDir.isDirectory()) {
+            total.wasteReclaimedBytes += pruneInboxDirectory(externalInboxDir, activePaths, nowMs);
+        }
+
+        // Phase 2: Content-addressed SHA-256 deduplication on collected size buckets.
+        deduplicateCollectedBuckets(dedupBySize, casDir, activePaths, effectiveMaxHashes, total);
+
+        // Phase 3: Single-pass image compression on collected candidates.
+        if (preset != PRESET_LOSSLESS && transcoder != null && !compressCandidates.isEmpty()) {
+            compressCollectedCandidates(compressCandidates, preset, activePaths, transcoder, total);
+        }
+
+        // Phase 4: Emergency Virtual Cloud Offload ONLY if still critically below 1.0 GB free.
+        if (coldOffloadCandidates != null && !coldOffloadCandidates.isEmpty()) {
+            long currentFree = availableBytes + total.wasteReclaimedBytes
+                    + total.dedupedSavedBytes + total.compressedSavedBytes;
+            if (currentFree < CRITICAL_CLOUD_OFFLOAD_BYTES) {
+                Collections.sort(coldOffloadCandidates, (a, b) -> Long.compare(a.lastModified(), b.lastModified()));
+                for (File candidate : coldOffloadCandidates) {
+                    if (currentFree >= CRITICAL_CLOUD_OFFLOAD_BYTES) break;
+                    if (!candidate.isFile()) continue;
+                    long len = candidate.length();
+                    if (candidate.delete()) {
+                        ColgramStorageIndex.removeEntry(candidate.getAbsolutePath());
+                        currentFree += len;
+                        total.cloudOffloadedFiles++;
+                        total.cloudOffloadedBytes += len;
+                    }
+                }
+            }
+        }
+        ColgramStorageIndex.flush();
+        return total;
+    }
+
+    private static long pruneInboxDirectory(File inboxDir, Set<String> activePaths, long nowMs) {
+        long reclaimed = 0L;
+        File[] inboxFiles = sortedChildren(inboxDir);
+        if (inboxFiles == null) return 0L;
+        for (File f : inboxFiles) {
+            if (f == null || !f.isFile() || ".nomedia".equals(f.getName())) continue;
+            if (isPathActive(f, activePaths)) continue;
+            long age = nowMs > 0L && f.lastModified() > 0L ? (nowMs - f.lastModified()) : 0L;
+            if (age >= STALE_TEMP_AGE_MS) {
+                long len = f.length();
+                if (f.delete()) {
+                    reclaimed += len;
+                    ColgramStorageIndex.removeEntry(f.getAbsolutePath());
+                }
+            }
+        }
+        return reclaimed;
+    }
+
+    private static boolean isProtectedOffloadSubdir(String lowerDirName) {
+        return isExcludedDirectoryName(lowerDirName)
+                || lowerDirName.contains("media_history")
+                || lowerDirName.contains("colgram_wallpapers")
+                || lowerDirName.contains("colgram_vault")
+                || lowerDirName.contains("colgram_preserved")
+                || lowerDirName.contains("colgram_inbox")
+                || lowerDirName.contains("exports")
+                || lowerDirName.contains("plugins");
+    }
+
+    private static void unifiedWalkRecursive(File dir, int depth,
+                                             boolean insideExcludedOptDir,
+                                             boolean insideProtectedOffloadDir,
+                                             int preset, Set<String> activePaths, long nowMs,
+                                             int maxCompressCandidates,
+                                             FileProtectionChecker protectionChecker,
+                                             SweepResult result,
+                                             Map<Long, List<File>> dedupBySize,
+                                             List<File> compressCandidates,
+                                             List<File> coldOffloadCandidates) {
+        if (dir == null || !dir.isDirectory() || depth > 6) return;
+        String dn = dir.getName().toLowerCase(Locale.ROOT);
+        if ("acache".equals(dn)) {
+            result.wasteReclaimedBytes += pruneAcacheDirectory(dir, activePaths, nowMs);
+            return;
+        }
+        boolean excludedOpt = insideExcludedOptDir || (depth > 0 && isExcludedDirectoryName(dn));
+        boolean protectedOffload = insideProtectedOffloadDir || isProtectedOffloadSubdir(dn);
+
+        File[] children = sortedChildren(dir);
+        if (children == null) return;
+        for (File child : children) {
+            if (child == null) continue;
+            if (child.isDirectory()) {
+                unifiedWalkRecursive(child, depth + 1, excludedOpt, protectedOffload,
+                        preset, activePaths, nowMs, maxCompressCandidates,
+                        protectionChecker, result, dedupBySize, compressCandidates, coldOffloadCandidates);
+                continue;
+            }
+            if (!child.isFile()) continue;
+            String name = child.getName();
+            String lower = name.toLowerCase(Locale.ROOT);
+
+            // 1. Orphan/stale temporary files (.cgtmp / .cglink / .temp / .preload)
+            boolean isCgtmp = lower.endsWith(".cgtmp") || lower.endsWith(".cglink");
+            boolean isTemp = lower.endsWith(".temp") || lower.endsWith(".preload");
+            if (isCgtmp || isTemp) {
+                if (!isPathActive(child, activePaths)) {
+                    long age = (nowMs > 0L && child.lastModified() > 0L) ? (nowMs - child.lastModified()) : 0L;
+                    long maxAge = isCgtmp ? ORPHAN_TMP_AGE_MS : STALE_TEMP_AGE_MS;
+                    if (age >= maxAge) {
+                        long len = child.length();
+                        if (child.delete()) {
+                            result.wasteReclaimedBytes += len;
+                            if (lower.endsWith(".cgtmp")) {
+                                result.orphanTmpCleaned++;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+
+            if (depth <= 5 && !excludedOpt && !isExcludedFromOptimization(child, activePaths, nowMs)) {
+                long len = child.length();
+                if (len >= MIN_DEDUP_BYTES) {
+                    dedupBySize.computeIfAbsent(len, k -> new ArrayList<>()).add(child);
+                }
+                if (preset != PRESET_LOSSLESS && compressCandidates.size() < maxCompressCandidates
+                        && isImageCompressCandidate(child, preset, activePaths, nowMs)) {
+                    compressCandidates.add(child);
+                }
+            }
+
+            if (coldOffloadCandidates != null && depth <= 5 && !protectedOffload
+                    && isEligibleForCloudOffload(child, activePaths, nowMs, protectionChecker)) {
+                coldOffloadCandidates.add(child);
+            }
+        }
+    }
+
+    private static void deduplicateCollectedBuckets(Map<Long, List<File>> bySize, File casDir,
+                                                    Set<String> activePaths, int maxHashesPerSweep,
+                                                    SweepResult result) {
+        int hashesComputed = 0;
+        for (Map.Entry<Long, List<File>> entry : bySize.entrySet()) {
+            List<File> bucket = entry.getValue();
+            if (bucket == null || bucket.size() < 2) continue;
+            Collections.sort(bucket, (a, b) -> Long.compare(a.lastModified(), b.lastModified()));
+            Map<String, File> canonicalByHash = new HashMap<>();
+            for (File f : bucket) {
+                if (!f.isFile() || isPathActive(f, activePaths)) continue;
+                long len = f.length();
+                if (len < MIN_DEDUP_BYTES) continue;
+                ColgramStorageIndex.Entry existingEntry = ColgramStorageIndex.getEntry(f);
+                String sha = "";
+                if (existingEntry != null && existingEntry.matchesFileOnDisk(f) && !existingEntry.sha256.isEmpty()) {
+                    sha = existingEntry.sha256;
+                } else {
+                    if (maxHashesPerSweep > 0 && hashesComputed >= maxHashesPerSweep) {
+                        break;
+                    }
+                    sha = computeSha256(f);
+                    hashesComputed++;
+                }
+                if (sha.isEmpty()) continue;
+                File canonical = canonicalByHash.get(sha);
+                if (canonical == null) {
+                    String recordedCanonical = ColgramStorageIndex.getCanonicalPathForHash(sha);
+                    if (recordedCanonical != null && !recordedCanonical.equals(ColgramStorageIndex.normalizePath(f))) {
+                        File recFile = new File(recordedCanonical);
+                        if (recFile.isFile() && recFile.length() == len) {
+                            canonical = recFile;
+                        }
+                    }
+                }
+                if (canonical == null || canonical.getAbsolutePath().equals(f.getAbsolutePath())) {
+                    canonicalByHash.put(sha, f);
+                    ColgramStorageIndex.registerCanonicalHash(sha, f.getAbsolutePath());
+                    if (existingEntry == null) {
+                        ColgramStorageIndex.recordEntry(f, len, len, sha, ColgramStorageIndex.STATE_SKIPPED_OPTIMAL);
+                    }
+                    continue;
+                }
+                if (existingEntry != null && (existingEntry.state == ColgramStorageIndex.STATE_DEDUP_LINK
+                        || existingEntry.state == ColgramStorageIndex.STATE_DEDUP_CAS)
+                        && existingEntry.matchesFileOnDisk(f)) {
+                    continue;
+                }
+                if (areSameUnderlyingFile(canonical, f)) {
+                    ColgramStorageIndex.recordEntry(f, len, len, sha, ColgramStorageIndex.STATE_DEDUP_LINK);
+                    continue;
+                }
+                if (tryHardlinkReplace(canonical, f)) {
+                    ColgramStorageIndex.recordEntry(f, len, f.length(), sha, ColgramStorageIndex.STATE_DEDUP_LINK);
+                    result.dedupedFiles++;
+                    result.dedupedSavedBytes += len;
+                }
+            }
+        }
+        if (casDir != null) {
+            result.wasteReclaimedBytes += pruneOrphanCasBlobs(casDir);
+        }
+    }
+
+    private static void compressCollectedCandidates(List<File> candidates, int preset,
+                                                    Set<String> activePaths,
+                                                    ImageTranscoder transcoder,
+                                                    SweepResult result) {
+        for (File f : candidates) {
+            if (!f.isFile() || isPathActive(f, activePaths)) continue;
+            long origLen = f.length();
+            if (origLen <= 0L) continue;
+            long origMtime = f.lastModified();
+            File tmp = new File(f.getAbsolutePath() + ".cgtmp");
+            try {
+                boolean ok = transcoder.transcode(f, tmp, preset);
+                long newLen = (ok && tmp.isFile()) ? tmp.length() : 0L;
+                if (ok && newLen > 4096L && newLen <= (origLen * 88L) / 100L) {
+                    if (atomicReplaceFile(tmp, f)) {
+                        if (origMtime > 0L) {
+                            //noinspection ResultOfMethodCallIgnored
+                            f.setLastModified(origMtime);
+                        }
+                        long finalLen = f.length();
+                        ColgramStorageIndex.recordEntry(f, origLen, finalLen, "", ColgramStorageIndex.STATE_COMPRESSED);
+                        result.compressedFiles++;
+                        result.compressedSavedBytes += Math.max(0L, origLen - finalLen);
+                    } else {
+                        ColgramStorageIndex.recordEntry(f, origLen, origLen, "", ColgramStorageIndex.STATE_SKIPPED_OPTIMAL);
+                    }
+                } else {
+                    ColgramStorageIndex.recordEntry(f, origLen, origLen, "", ColgramStorageIndex.STATE_SKIPPED_OPTIMAL);
+                }
+            } catch (Throwable ignored) {
+                ColgramStorageIndex.recordEntry(f, origLen, origLen, "", ColgramStorageIndex.STATE_SKIPPED_OPTIMAL);
+            } finally {
+                if (tmp.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    tmp.delete();
+                }
+            }
+        }
     }
 
     private static void collectColdCloudOffloadCandidates(File dir, int depth,

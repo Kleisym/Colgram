@@ -53,6 +53,8 @@ public final class ColgramPowerGuard {
     private static volatile boolean cachedScreenInteractive = true;
     private static volatile long cachedThermalUpdatedAtMs = 0L;
     private static volatile int cachedThermalStatus = 0;
+    private static volatile float cachedThermalHeadroom10s = Float.NaN;
+    private static volatile boolean cachedLightDeviceIdle = false;
     private static volatile boolean coolLockLatched = false;
     private static final AtomicBoolean powerSaveReceiverRegistered = new AtomicBoolean(false);
     private static final AtomicBoolean deviceIdleReceiverRegistered = new AtomicBoolean(false);
@@ -60,6 +62,36 @@ public final class ColgramPowerGuard {
     private static final AtomicBoolean powerConnectionReceiverRegistered = new AtomicBoolean(false);
 
     private ColgramPowerGuard() {
+    }
+
+    /** Push callback invoked by {@link ColgramCryoPulse} whenever OS power/thermal/screen state updates. */
+    static void syncFromCryoPulse(ColgramCryoPulse.CryoSnapshot snap) {
+        if (snap == null) return;
+        long stamp = snap.updatedAtElapsedMs > 0L ? snap.updatedAtElapsedMs : 1L;
+        cachedCharging = snap.charging;
+        cachedBatteryPercent = snap.batteryPercent;
+        cachedTempTenthsC = snap.tempTenthsC;
+        cachedBatteryUpdatedAtMs = stamp;
+        cachedThermalStatus = snap.thermalStatus;
+        cachedThermalHeadroom10s = snap.thermalHeadroom10s;
+        cachedThermalUpdatedAtMs = stamp;
+        cachedPowerSaveMode = snap.powerSave;
+        cachedPowerSaveUpdatedAtMs = stamp;
+        cachedDeviceIdle = snap.deviceIdle;
+        cachedDeviceIdleUpdatedAtMs = stamp;
+        cachedLightDeviceIdle = snap.lightDeviceIdle;
+        cachedScreenInteractive = snap.screenInteractive;
+        cachedScreenInteractiveUpdatedAtMs = stamp;
+        coolLockLatched = snap.coolLock;
+    }
+
+    private static boolean isMainThreadSafe() {
+        try {
+            android.os.Looper main = android.os.Looper.getMainLooper();
+            return main != null && Thread.currentThread() == main.getThread();
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     private static IntentFilter getBatteryChangedFilter() {
@@ -80,40 +112,15 @@ public final class ColgramPowerGuard {
     }
 
     private static void registerPowerConnectionReceiverOnce(Context context) {
-        if (powerConnectionReceiverRegistered.get()) return;
-        Context app = context.getApplicationContext();
-        if (app == null || !powerConnectionReceiverRegistered.compareAndSet(false, true)) {
-            return;
-        }
-        try {
-            BroadcastReceiver receiver = new BroadcastReceiver() {
-                @Override
-                public void onReceive(Context c, Intent intent) {
-                    String action = intent != null ? intent.getAction() : null;
-                    if (Intent.ACTION_POWER_CONNECTED.equals(action)) {
-                        cachedCharging = true;
-                    } else if (Intent.ACTION_POWER_DISCONNECTED.equals(action)) {
-                        cachedCharging = false;
-                    }
-                    cachedBatteryUpdatedAtMs = 0L;
-                    ColgramOptimizer.invalidateMotionSnapshot();
-                }
-            };
-            IntentFilter filter = new IntentFilter();
-            filter.addAction(Intent.ACTION_POWER_CONNECTED);
-            filter.addAction(Intent.ACTION_POWER_DISCONNECTED);
-            if (Build.VERSION.SDK_INT >= 33) {
-                app.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED);
-            } else {
-                app.registerReceiver(receiver, filter);
-            }
-        } catch (Throwable ignored) {
-        }
+        if (context == null) return;
+        ColgramCryoPulse.ensureInitialized(context);
+        powerConnectionReceiverRegistered.set(true);
     }
 
     private static void updateCoolLockLatch(int thermalStatus, int tempTenthsC) {
         boolean prev = coolLockLatched;
-        boolean next = evaluateCoolLock(prev, thermalStatus, tempTenthsC);
+        boolean next = ColgramCryoPulse.evaluateCoolLock(
+                prev, thermalStatus, tempTenthsC, cachedCharging, cachedThermalHeadroom10s);
         if (next != prev) {
             coolLockLatched = next;
             ColgramOptimizer.invalidateMotionSnapshot();
@@ -122,6 +129,16 @@ public final class ColgramPowerGuard {
 
     private static void refreshBatterySnapshotIfNeeded(Context context) {
         if (context == null) return;
+        ColgramCryoPulse.ensureInitialized(context);
+        ColgramCryoPulse.CryoSnapshot snap = ColgramCryoPulse.snapshot();
+        if (snap.updatedAtElapsedMs > 0L) {
+            syncFromCryoPulse(snap);
+            return;
+        }
+        if (isMainThreadSafe()) {
+            // Never perform synchronous sticky-broadcast Binder IPC on the UI thread.
+            return;
+        }
         long now = elapsedMs();
         long prev = cachedBatteryUpdatedAtMs;
         long ttl = (!cachedScreenInteractive && !coolLockLatched && !cachedCharging
@@ -156,52 +173,28 @@ public final class ColgramPowerGuard {
     }
 
     private static void registerScreenStateReceiverOnce(Context context) {
-        if (screenStateReceiverRegistered.get()) return;
-        Context app = context.getApplicationContext();
-        if (app == null || !screenStateReceiverRegistered.compareAndSet(false, true)) {
-            return;
-        }
-        try {
-            BroadcastReceiver receiver = new BroadcastReceiver() {
-                @Override
-                public void onReceive(Context c, Intent intent) {
-                    String action = intent != null ? intent.getAction() : null;
-                    if (Intent.ACTION_SCREEN_ON.equals(action)) {
-                        cachedScreenInteractive = true;
-                        long now = elapsedMs();
-                        cachedScreenInteractiveUpdatedAtMs = now > 0L ? now : 1L;
-                        ColgramOptimizer.invalidateMotionSnapshot();
-                    } else if (Intent.ACTION_SCREEN_OFF.equals(action)) {
-                        cachedScreenInteractive = false;
-                        long now = elapsedMs();
-                        cachedScreenInteractiveUpdatedAtMs = now > 0L ? now : 1L;
-                        ColgramOptimizer.invalidateMotionSnapshot();
-                    } else {
-                        invalidateScreenInteractiveCache();
-                    }
-                }
-            };
-            IntentFilter filter = new IntentFilter();
-            filter.addAction(Intent.ACTION_SCREEN_ON);
-            filter.addAction(Intent.ACTION_SCREEN_OFF);
-            if (Build.VERSION.SDK_INT >= 33) {
-                app.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED);
-            } else {
-                app.registerReceiver(receiver, filter);
-            }
-        } catch (Throwable ignored) {
-        }
+        if (context == null) return;
+        ColgramCryoPulse.ensureInitialized(context);
+        screenStateReceiverRegistered.set(true);
     }
 
-    /** True when the device display is currently on / user-interactive (cached for 15s + broadcast-updated). */
+    /** True when the device display is currently on / user-interactive (push-driven via CryoPulse, 0 UI IPC). */
     public static boolean isScreenInteractive(Context context) {
         if (context == null) return true;
         long now = elapsedMs();
         long prev = cachedScreenInteractiveUpdatedAtMs;
-        if (prev > 0L && now - prev >= 0L && now - prev < SCREEN_INTERACTIVE_CACHE_MS) {
+        if (prev > 0L && now - prev >= 0L) {
+            // Once seeded by CryoPulse or prior read, trust broadcast-driven cache without polling Binder.
+            return cachedScreenInteractive;
+        }
+        if (isMainThreadSafe()) {
+            ColgramCryoPulse.ensureInitialized(context);
             return cachedScreenInteractive;
         }
         registerScreenStateReceiverOnce(context);
+        if (cachedScreenInteractiveUpdatedAtMs > 0L) {
+            return cachedScreenInteractive;
+        }
         try {
             PowerManager pm = (PowerManager) context.getSystemService(Context.POWER_SERVICE);
             boolean interactive = pm == null || (Build.VERSION.SDK_INT >= 20 ? pm.isInteractive() : pm.isScreenOn());
@@ -226,60 +219,33 @@ public final class ColgramPowerGuard {
     }
 
     private static void registerDeviceIdleReceiverOnce(Context context) {
-        if (deviceIdleReceiverRegistered.get() || Build.VERSION.SDK_INT < 23) return;
-        Context app = context.getApplicationContext();
-        if (app == null || !deviceIdleReceiverRegistered.compareAndSet(false, true)) {
-            return;
-        }
-        try {
-            BroadcastReceiver receiver = new BroadcastReceiver() {
-                @Override
-                public void onReceive(Context c, Intent intent) {
-                    invalidateDeviceIdleCache();
-                }
-            };
-            IntentFilter filter = new IntentFilter(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED);
-            if (Build.VERSION.SDK_INT >= 33) {
-                app.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED);
-            } else {
-                app.registerReceiver(receiver, filter);
-            }
-        } catch (Throwable ignored) {
-        }
+        if (context == null || Build.VERSION.SDK_INT < 23) return;
+        ColgramCryoPulse.ensureInitialized(context);
+        deviceIdleReceiverRegistered.set(true);
     }
 
     private static void registerPowerSaveReceiverOnce(Context context) {
-        if (powerSaveReceiverRegistered.get() || Build.VERSION.SDK_INT < 21) return;
-        Context app = context.getApplicationContext();
-        if (app == null || !powerSaveReceiverRegistered.compareAndSet(false, true)) {
-            return;
-        }
-        try {
-            BroadcastReceiver receiver = new BroadcastReceiver() {
-                @Override
-                public void onReceive(Context c, Intent intent) {
-                    invalidatePowerSaveCache();
-                }
-            };
-            IntentFilter filter = new IntentFilter(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED);
-            if (Build.VERSION.SDK_INT >= 33) {
-                app.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED);
-            } else {
-                app.registerReceiver(receiver, filter);
-            }
-        } catch (Throwable ignored) {
-        }
+        if (context == null || Build.VERSION.SDK_INT < 21) return;
+        ColgramCryoPulse.ensureInitialized(context);
+        powerSaveReceiverRegistered.set(true);
     }
 
-    /** True when Android's system Battery Saver mode is enabled (cached for 15s + broadcast-invalidated). */
+    /** True when Android's system Battery Saver mode is enabled (push-driven via CryoPulse, 0 UI IPC). */
     public static boolean isPowerSaveMode(Context context) {
         if (context == null || Build.VERSION.SDK_INT < 21) return false;
-        long now = elapsedMs();
         long prev = cachedPowerSaveUpdatedAtMs;
-        if (prev > 0L && now - prev >= 0L && now - prev < POWER_SAVE_CACHE_MS) {
+        if (prev > 0L) {
+            return cachedPowerSaveMode;
+        }
+        if (isMainThreadSafe()) {
+            ColgramCryoPulse.ensureInitialized(context);
             return cachedPowerSaveMode;
         }
         registerPowerSaveReceiverOnce(context);
+        if (cachedPowerSaveUpdatedAtMs > 0L) {
+            return cachedPowerSaveMode;
+        }
+        long now = elapsedMs();
         try {
             PowerManager pm = (PowerManager) context.getSystemService(Context.POWER_SERVICE);
             boolean mode = pm != null && pm.isPowerSaveMode();
@@ -291,15 +257,22 @@ public final class ColgramPowerGuard {
         }
     }
 
-    /** True when Doze / deep device idle mode is active (cached for 15s + broadcast-invalidated). */
+    /** True when Doze / deep device idle mode is active (push-driven via CryoPulse, 0 UI IPC). */
     public static boolean isDeviceIdle(Context context) {
         if (context == null || Build.VERSION.SDK_INT < 23) return false;
-        long now = elapsedMs();
         long prev = cachedDeviceIdleUpdatedAtMs;
-        if (prev > 0L && now - prev >= 0L && now - prev < DEVICE_IDLE_CACHE_MS) {
+        if (prev > 0L) {
+            return cachedDeviceIdle;
+        }
+        if (isMainThreadSafe()) {
+            ColgramCryoPulse.ensureInitialized(context);
             return cachedDeviceIdle;
         }
         registerDeviceIdleReceiverOnce(context);
+        if (cachedDeviceIdleUpdatedAtMs > 0L) {
+            return cachedDeviceIdle;
+        }
+        long now = elapsedMs();
         try {
             PowerManager pm = (PowerManager) context.getSystemService(Context.POWER_SERVICE);
             boolean idle = pm != null && pm.isDeviceIdleMode();
@@ -309,6 +282,22 @@ public final class ColgramPowerGuard {
         } catch (Throwable t) {
             return cachedDeviceIdle;
         }
+    }
+
+    /** True when API 33+ Light-Doze (pocket idle) is active. */
+    public static boolean isLightDeviceIdle(Context context) {
+        if (context != null) {
+            ColgramCryoPulse.ensureInitialized(context);
+        }
+        return cachedLightDeviceIdle;
+    }
+
+    /** Cached API 30+ predictive thermal headroom(10s) or NaN when unavailable/screen-off. */
+    public static float getThermalHeadroom10s(Context context) {
+        if (context != null) {
+            return ColgramCryoPulse.snapshot(context).thermalHeadroom10s;
+        }
+        return cachedThermalHeadroom10s;
     }
 
     /** True when the user has granted "Unrestricted / Ignore battery optimizations" to Colgram. */
@@ -395,6 +384,14 @@ public final class ColgramPowerGuard {
 
     private static int refreshThermalStatusIfNeeded(Context context) {
         if (context == null || Build.VERSION.SDK_INT < 29) {
+            return cachedThermalStatus;
+        }
+        ColgramCryoPulse.CryoSnapshot snap = ColgramCryoPulse.snapshot(context);
+        if (snap.updatedAtElapsedMs > 0L) {
+            syncFromCryoPulse(snap);
+            return cachedThermalStatus;
+        }
+        if (isMainThreadSafe()) {
             return cachedThermalStatus;
         }
         long now = elapsedMs();
@@ -489,14 +486,16 @@ public final class ColgramPowerGuard {
                 isScreenInteractive(context));
     }
 
-    /** True when background loops should throttle (Power Saver, hot thermal, Doze, or <=20% on battery). */
+    /** True when background loops should throttle (Power Saver, hot thermal, Doze, fast-charge heat >=37C, or <=20% on battery). */
     public static boolean shouldThrottle(Context context) {
         if (context == null) return false;
         if (isPowerSaveMode(context) || isThermalThrottled(context) || isDeviceIdle(context)) {
             return true;
         }
         refreshBatterySnapshotIfNeeded(context);
-        if (cachedCharging) return false;
+        if (cachedCharging) {
+            return cachedTempTenthsC >= ColgramCryoPulse.FAST_CHARGE_COOL_LOCK_TEMP_TENTHS_C;
+        }
         return cachedBatteryPercent <= THROTTLE_BELOW_PERCENT;
     }
 
@@ -535,14 +534,20 @@ public final class ColgramPowerGuard {
         cachedTempTenthsC = tempTenthsC;
         cachedBatteryUpdatedAtMs = stamp;
         cachedThermalStatus = thermalStatus;
+        cachedThermalHeadroom10s = Float.NaN;
         cachedThermalUpdatedAtMs = stamp;
         cachedPowerSaveMode = powerSave;
         cachedPowerSaveUpdatedAtMs = stamp;
         cachedDeviceIdle = deviceIdle;
         cachedDeviceIdleUpdatedAtMs = stamp;
+        cachedLightDeviceIdle = false;
         cachedScreenInteractive = screenInteractive;
         cachedScreenInteractiveUpdatedAtMs = stamp;
-        coolLockLatched = evaluateCoolLock(coolLockLatched, thermalStatus, tempTenthsC);
+        coolLockLatched = ColgramCryoPulse.evaluateCoolLock(
+                coolLockLatched, thermalStatus, tempTenthsC, charging, Float.NaN);
+        ColgramCryoPulse.publishState(
+                charging, batteryPercent, tempTenthsC, thermalStatus, Float.NaN,
+                powerSave, deviceIdle, false, screenInteractive, ColgramUiBridge.isAppInForeground());
         ColgramOptimizer.invalidateMotionSnapshot();
     }
 
@@ -556,11 +561,14 @@ public final class ColgramPowerGuard {
         cachedPowerSaveMode = false;
         cachedDeviceIdleUpdatedAtMs = 0L;
         cachedDeviceIdle = false;
+        cachedLightDeviceIdle = false;
         cachedScreenInteractiveUpdatedAtMs = 0L;
         cachedScreenInteractive = true;
         cachedThermalUpdatedAtMs = 0L;
         cachedThermalStatus = 0;
+        cachedThermalHeadroom10s = Float.NaN;
         coolLockLatched = false;
+        ColgramCryoPulse.resetForTest();
         ColgramOptimizer.invalidateMotionSnapshot();
     }
 }

@@ -124,7 +124,8 @@ class TestCg42BypassSpeedContracts(unittest.TestCase):
             "H2_PING_ACK_TIMEOUT_MS = 9_000L;",
             "H2_EDGE_CONNECT_CAP_MS = 4_000;",
             "H2_EDGE_RACE_STAGGER_MS = {0L, 150L, 300L, 450L};",
-            "ColgramNativeDesync.applySocketKeepalive(raw, 15, 5, 3, H2_CARRIER_TCP_USER_TIMEOUT_MS)",
+            "int initIdleSec = computeAdaptiveTcpKeepIdleSec(initPingMs);",
+            "ColgramNativeDesync.applySocketKeepalive(raw, initIdleSec, initIntvlSec, 3, initUserTimeoutMs)",
             "public static boolean probeLocalBridgeLivenessAsync()",
         ):
             self.assertIn(sym, masque, f"Missing CG42 MASQUE symbol: {sym}")

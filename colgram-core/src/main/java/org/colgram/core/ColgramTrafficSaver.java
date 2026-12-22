@@ -61,10 +61,12 @@ public final class ColgramTrafficSaver {
     /** Extended duplicate/rejected fetch coalescing window in MODE_ULTRA (180s = 3 min). */
     public static final long ULTRA_DUPLICATE_COALESCE_WINDOW_MS = 180_000L;
 
-    private static final long STATS_PERSIST_DEBOUNCE_MS = 5_000L;
-    private static final long STATS_PERSIST_DEBOUNCE_ECO_MS = 30_000L;
+    private static final long STATS_PERSIST_DEBOUNCE_MS = 60_000L;
+    private static final long STATS_PERSIST_DEBOUNCE_ECO_MS = 120_000L;
 
     private static final String PREFS_NAME = "colgram_traffic_saver";
+    /** Non-backed-up stats file isolating high-frequency telemetry counter churn from auto-backup fingerprints. */
+    public static final String STATS_PREFS_NAME = "colgram_traffic_saver_stats";
     private static final String KEY_MODE = "traffic_saver_mode";
     private static final String KEY_BLOCK_AUTO_VIDEO = "block_auto_video";
     private static final String KEY_BLOCK_STORIES_PREFETCH = "block_stories_prefetch";
@@ -77,6 +79,7 @@ public final class ColgramTrafficSaver {
 
     private static volatile Context appContextRef;
     private static volatile SharedPreferences prefs;
+    private static volatile SharedPreferences statsPrefs;
     private static volatile int mode = MODE_SMART;
     private static volatile boolean blockAutoVideo = true;
     private static volatile boolean blockStoriesPrefetch = true;
@@ -93,6 +96,10 @@ public final class ColgramTrafficSaver {
     private static final AtomicInteger blockedGifsCount = new AtomicInteger(0);
     private static final AtomicInteger blockedDuplicatesCount = new AtomicInteger(0);
     private static volatile long lastPersistAtMs = 0L;
+    private static volatile boolean statsDirty = false;
+    private static final Object STATS_FLUSH_LOCK = new Object();
+    private static volatile java.util.concurrent.ScheduledExecutorService statsFlushExec;
+    private static volatile java.util.concurrent.ScheduledFuture<?> pendingStatsFlush;
 
     /** Tracks recently finished/in-flight file keys in access-order LRU to prevent duplicate reconnect re-transfers. */
     public static final int MAX_RECENT_TRANSFERS = 512;
@@ -158,6 +165,10 @@ public final class ColgramTrafficSaver {
             Context app = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
             appContextRef = app;
             SharedPreferences sp = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            SharedPreferences ssp = null;
+            try {
+                ssp = app.getSharedPreferences(STATS_PREFS_NAME, Context.MODE_PRIVATE);
+            } catch (Throwable ignored) {}
             mode = clampMode(ColgramConfig.safeGetInt(sp, KEY_MODE, MODE_SMART));
             blockAutoVideo = ColgramConfig.safeGetBoolean(sp, KEY_BLOCK_AUTO_VIDEO, true);
             blockStoriesPrefetch = ColgramConfig.safeGetBoolean(sp, KEY_BLOCK_STORIES_PREFETCH, true);
@@ -165,8 +176,13 @@ public final class ColgramTrafficSaver {
             blockProfileVideos = ColgramConfig.safeGetBoolean(sp, KEY_BLOCK_PROFILE_VIDEOS, true);
             blockAdjacentPreload = ColgramConfig.safeGetBoolean(sp, KEY_BLOCK_ADJACENT_PRELOAD, true);
             preserveAntiDeleteMedia = ColgramConfig.safeGetBoolean(sp, KEY_PRESERVE_ANTI_DELETE_MEDIA, true);
-            savedBytesTotal.set(Math.max(0L, ColgramConfig.safeGetLong(sp, KEY_SAVED_BYTES_TOTAL, 0L)));
-            blockedCountTotal.set(Math.max(0L, ColgramConfig.safeGetLong(sp, KEY_BLOCKED_COUNT_TOTAL, 0L)));
+            long legacySaved = Math.max(0L, ColgramConfig.safeGetLong(sp, KEY_SAVED_BYTES_TOTAL, 0L));
+            long legacyBlocked = Math.max(0L, ColgramConfig.safeGetLong(sp, KEY_BLOCKED_COUNT_TOTAL, 0L));
+            long statsSaved = ssp != null ? Math.max(0L, ColgramConfig.safeGetLong(ssp, KEY_SAVED_BYTES_TOTAL, 0L)) : 0L;
+            long statsBlocked = ssp != null ? Math.max(0L, ColgramConfig.safeGetLong(ssp, KEY_BLOCKED_COUNT_TOTAL, 0L)) : 0L;
+            savedBytesTotal.set(Math.max(legacySaved, statsSaved));
+            blockedCountTotal.set(Math.max(legacyBlocked, statsBlocked));
+            statsPrefs = ssp != null ? ssp : sp;
             prefs = sp;
         }
     }
@@ -814,22 +830,81 @@ public final class ColgramTrafficSaver {
         persistCountersDebounced();
     }
 
+    private static java.util.concurrent.ScheduledExecutorService getStatsFlushExecutor() {
+        java.util.concurrent.ScheduledExecutorService ex = statsFlushExec;
+        if (ex == null || ex.isShutdown()) {
+            synchronized (STATS_FLUSH_LOCK) {
+                ex = statsFlushExec;
+                if (ex == null || ex.isShutdown()) {
+                    java.util.concurrent.ScheduledThreadPoolExecutor ste =
+                            new java.util.concurrent.ScheduledThreadPoolExecutor(1, r -> {
+                                Thread t = new Thread(() -> {
+                                    try {
+                                        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+                                    } catch (Throwable ignored) {}
+                                    r.run();
+                                }, "colgram-traffic-stats-flush");
+                                t.setDaemon(true);
+                                return t;
+                            });
+                    ste.setKeepAliveTime(30L, java.util.concurrent.TimeUnit.SECONDS);
+                    ste.allowCoreThreadTimeOut(true);
+                    ste.setRemoveOnCancelPolicy(true);
+                    ex = ste;
+                    statsFlushExec = ex;
+                }
+            }
+        }
+        return ex;
+    }
+
     private static void persistCountersDebounced() {
-        SharedPreferences sp = prefs;
+        SharedPreferences sp = statsPrefs != null ? statsPrefs : prefs;
         if (sp == null) return;
+        statsDirty = true;
         long now = System.currentTimeMillis();
         Context ctx = appContextRef;
         boolean ecoDefer = mode == MODE_ULTRA
                 || (ctx != null && (ColgramPowerGuard.isCoolLockActive(ctx) || ColgramPowerGuard.isWarmOrHotThermal(ctx)));
         long debounceMs = ecoDefer ? STATS_PERSIST_DEBOUNCE_ECO_MS : STATS_PERSIST_DEBOUNCE_MS;
-        if (now - lastPersistAtMs < debounceMs) return;
-        lastPersistAtMs = now;
+        long prev = lastPersistAtMs;
+        long delayMs = (prev <= 0L) ? debounceMs : Math.max(5_000L, debounceMs - Math.max(0L, now - prev));
+        synchronized (STATS_FLUSH_LOCK) {
+            if (pendingStatsFlush != null && !pendingStatsFlush.isDone()) {
+                return;
+            }
+            try {
+                pendingStatsFlush = getStatsFlushExecutor().schedule(
+                        ColgramTrafficSaver::flushStatsNow,
+                        delayMs,
+                        java.util.concurrent.TimeUnit.MILLISECONDS);
+            } catch (Throwable ignored) {
+                pendingStatsFlush = null;
+            }
+        }
+    }
+
+    /** Flushes dirty telemetry counters immediately to the dedicated non-backed-up stats prefs file. */
+    public static void flushStatsNow() {
+        SharedPreferences sp = statsPrefs != null ? statsPrefs : prefs;
+        if (sp == null || !statsDirty) return;
+        synchronized (STATS_FLUSH_LOCK) {
+            if (pendingStatsFlush != null) {
+                pendingStatsFlush.cancel(false);
+                pendingStatsFlush = null;
+            }
+            if (!statsDirty) return;
+            statsDirty = false;
+            lastPersistAtMs = System.currentTimeMillis();
+        }
         try {
             sp.edit()
                     .putLong(KEY_SAVED_BYTES_TOTAL, savedBytesTotal.get())
                     .putLong(KEY_BLOCKED_COUNT_TOTAL, blockedCountTotal.get())
                     .apply();
-        } catch (Throwable ignored) {}
+        } catch (Throwable ignored) {
+            statsDirty = true;
+        }
     }
 
     public static long getSavedBytesTotal(Context ctx) {
@@ -872,12 +947,32 @@ public final class ColgramTrafficSaver {
         synchronized (blockedDedupeKeys) {
             blockedDedupeKeys.clear();
         }
+        synchronized (STATS_FLUSH_LOCK) {
+            statsDirty = false;
+            if (pendingStatsFlush != null) {
+                pendingStatsFlush.cancel(false);
+                pendingStatsFlush = null;
+            }
+        }
+        SharedPreferences ssp = statsPrefs;
+        if (ssp != null) {
+            try {
+                ssp.edit()
+                        .putLong(KEY_SAVED_BYTES_TOTAL, 0L)
+                        .putLong(KEY_BLOCKED_COUNT_TOTAL, 0L)
+                        .apply();
+            } catch (Throwable ignored) {}
+        }
         SharedPreferences sp = prefs;
-        if (sp != null) {
-            sp.edit()
-                    .putLong(KEY_SAVED_BYTES_TOTAL, 0L)
-                    .putLong(KEY_BLOCKED_COUNT_TOTAL, 0L)
-                    .apply();
+        if (sp != null && sp != ssp) {
+            try {
+                if (sp.contains(KEY_SAVED_BYTES_TOTAL) || sp.contains(KEY_BLOCKED_COUNT_TOTAL)) {
+                    sp.edit()
+                            .remove(KEY_SAVED_BYTES_TOTAL)
+                            .remove(KEY_BLOCKED_COUNT_TOTAL)
+                            .apply();
+                }
+            } catch (Throwable ignored) {}
         }
     }
 
@@ -924,6 +1019,14 @@ public final class ColgramTrafficSaver {
     public static void resetForTest() {
         appContextRef = null;
         prefs = null;
+        statsPrefs = null;
+        synchronized (STATS_FLUSH_LOCK) {
+            if (pendingStatsFlush != null) {
+                pendingStatsFlush.cancel(false);
+                pendingStatsFlush = null;
+            }
+            statsDirty = false;
+        }
         mode = MODE_SMART;
         blockAutoVideo = true;
         blockStoriesPrefetch = true;

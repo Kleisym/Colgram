@@ -514,7 +514,8 @@ public final class ColgramCg44BypassSpeedColdTest {
                 "Base background screen-ON local watch period preserved at 60s");
         checkEq(300L, ColgramProxyManager.computeLocalWatchPeriodSec(false, false),
                 "Base background screen-OFF local watch period preserved at 300s");
-        check(ColgramProxyManager.computeLocalWatchEffectivePeriodSec(null, false, false) <= 120L,
-                "CG50: Effective screen-OFF background watch period capped <= 120s when alwaysBackground=true");
+        long effOff = ColgramProxyManager.computeLocalWatchEffectivePeriodSec(null, false, false);
+        check(effOff >= 300L && effOff <= 1_800L,
+                "CG64: Effective screen-OFF background watch period stretched to 300..1800s, got " + effOff);
     }
 }

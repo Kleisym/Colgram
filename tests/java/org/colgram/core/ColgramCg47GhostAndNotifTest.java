@@ -359,9 +359,10 @@ public final class ColgramCg47GhostAndNotifTest {
         check(!ColgramLocalReadStore.hasPendingMentionReads(ctx, 0), "clearAll wipes mention reads");
         check(wmPrefs.isEmpty(), "clearAll clears SharedPreferences");
 
-        // prefs must remain bound so writes immediately persist without another init()
+        // prefs must remain bound so writes coalesce and persist cleanly on flushNow() without another init()
         check(ColgramLocalReadStore.recordLocalRead(ctx, 0, dm, 600), "record dm=600 immediately after clearAll");
-        checkEq(600, wmPrefs.get("wm_0_" + dm), "post-clearAll write persists immediately without re-init");
+        ColgramLocalReadStore.flushNow();
+        checkEq(600, wmPrefs.get("wm_0_" + dm), "CG64: post-clearAll write persists via debounced store flushNow without re-init");
 
         // Second: pending clearAll() before init() drops stale disk data while keeping post-clear writes
         ColgramLocalReadStore.resetForTests();
@@ -373,6 +374,7 @@ public final class ColgramCg47GhostAndNotifTest {
 
         ColgramLocalReadStore.init(ctx);
         check(ColgramLocalReadStore.awaitInitForTest(3_000L), "init after pendingClearAll completes");
+        ColgramLocalReadStore.flushNow();
         check(!wmPrefs.containsKey("wm_0_" + dm), "pendingClearAll dropped stale disk entry");
         checkEq(0, ColgramLocalReadStore.getLocalReadMax(ctx, 0, dm), "pendingClearAll keeps cleared entry at 0");
         checkEq(55, wmPrefs.get("wm_0_" + ch), "post-clear pre-init write persisted");

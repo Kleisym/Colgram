@@ -387,8 +387,8 @@ public final class ColgramCg46TransportSpeedTest {
         check(!ColgramForegroundService.shouldSkipIdleBackgroundHeartbeatWork(false, false, true, true, false),
                 "Idle background heartbeat must NOT stay quiet when Main-DC/Push RX is stale");
 
-        checkEq(300_000L, ColgramForegroundService.computeBackgroundHeartbeatMs(false, false, true),
-                "Always-Background heartbeat interval must be 300,000ms");
+        checkEq(600_000L, ColgramForegroundService.computeBackgroundHeartbeatMs(false, false, true),
+                "CG64: Always-Background screen-OFF heartbeat interval must be 600,000ms (10m)");
 
         // TG_STATE_CONNECTED = 3, TG_STATE_CONNECTING = 1
         check(ColgramProxyManager.shouldRecoverStaleConnectedOnWake(3, false),

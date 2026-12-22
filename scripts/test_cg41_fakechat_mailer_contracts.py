@@ -11,7 +11,7 @@ Verifies:
    with persisted `nextIndex` cursor, `activeRunLock.wait(remainingMs)`, `notifyRunProgress()`
    decoupled from `notifyBroadcastStateChanged()`, >=250ms debounced progress-only UI refresh,
    cached target counts, persistent `getFilesDir()/colgram_mailer_media/` with unlink on change/delete,
-   Doze-resilient `AlarmManager.RTC_WAKEUP`, and identity-guarded `clearRunProgressListener`.
+   Doze-resilient `AlarmManager.ELAPSED_REALTIME_WAKEUP`, and identity-guarded `clearRunProgressListener`.
 4. FakeChat P0 #2 + P1 #3/#4/#5 + P2 #13/#14/#15 + CG40 Stealth invariants intact.
 5. LocalProfile & Plugins P2 #18 lifecycle & dynamic count hygiene.
 6. Pure-JVM runtime verification of `ColgramColemailerEngine` manual-only anti-autospam invariant.
@@ -164,7 +164,7 @@ class TestCg41FakeChatMailerContracts(unittest.TestCase):
             "public static void deleteStagedMediaIfUnreferenced(",
             "public static void clearRunProgressListener(Runnable expected)",
             "if (expected != null && runProgressListener == expected)",
-            "AlarmManager.RTC_WAKEUP",
+            "AlarmManager.ELAPSED_REALTIME_WAKEUP",
             "cancelScheduledDozeAlarm()",
         ):
             self.assertIn(token, bridge, f"ColgramNativeColemailerBridge missing {token}")
@@ -373,6 +373,18 @@ public final class Cg41ManualCampaignRuntimeProbe {
             "    public static void notifyColemailerEvent(String t, String s, boolean err) {}\n"
             "}\n"
         )
+        cryo_stub = (
+            "package org.colgram.core;\n"
+            "public final class ColgramCryoPulse {\n"
+            "    public static final class CryoSnapshot {\n"
+            "        public final boolean coolLock = false;\n"
+            "        public final boolean appForeground = true;\n"
+            "        public final boolean screenInteractive = true;\n"
+            "    }\n"
+            "    private static final CryoSnapshot SNAP = new CryoSnapshot();\n"
+            "    public static CryoSnapshot snapshot() { return SNAP; }\n"
+            "}\n"
+        )
         with tempfile.TemporaryDirectory(prefix="cg41_jvm_probe_") as td:
             td_path = pathlib.Path(td)
             probe_file = td_path / "Cg41ManualCampaignRuntimeProbe.java"
@@ -381,6 +393,8 @@ public final class Cg41ManualCampaignRuntimeProbe {
             cfg_file.write_text(config_stub, encoding="utf-8")
             notif_file = td_path / "ColgramNotificationCenter.java"
             notif_file.write_text(notif_stub, encoding="utf-8")
+            cryo_file = td_path / "ColgramCryoPulse.java"
+            cryo_file.write_text(cryo_stub, encoding="utf-8")
             classes_dir = td_path / "classes"
             classes_dir.mkdir()
             compile_res = subprocess.run(
@@ -393,6 +407,7 @@ public final class Cg41ManualCampaignRuntimeProbe {
                     *(str(p) for p in core_sources),
                     str(cfg_file),
                     str(notif_file),
+                    str(cryo_file),
                     str(probe_file),
                 ],
                 cwd=str(REPO),

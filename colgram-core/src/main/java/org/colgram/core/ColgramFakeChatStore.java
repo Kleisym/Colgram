@@ -1282,12 +1282,7 @@ public final class ColgramFakeChatStore {
         @Override
         public void onOpen(SQLiteDatabase db) {
             super.onOpen(db);
-            if (db == null || db.isReadOnly()) {
-                return;
-            }
-            ensureTablesCreated(db);
-            ensureAllColumnsPresent(db);
-            ensureIndexesCreated(db);
+            // Schema DDL / PRAGMA table_info / CREATE INDEX run strictly in onCreate/onUpgrade/onDowngrade (CG64).
         }
     }
 
@@ -2199,12 +2194,42 @@ public final class ColgramFakeChatStore {
             Cursor c = null;
             try {
                 SQLiteDatabase db = helper.getReadableDatabase();
-                c = db.rawQuery("SELECT " + THREAD_SELECT_COLS
-                                + " FROM fake_threads WHERE account = ? ORDER BY pinned_in_list DESC, updated_at DESC, id DESC",
-                        new String[]{String.valueOf(account)});
+                // Single grouped summary query replacing 2N+1 per-thread COUNT + last-message queries (CG64).
+                String sql = "SELECT "
+                        + "t.id, t.account, t.real_user_id, t.custom_name, t.custom_username, t.custom_avatar_path, "
+                        + "t.verified, t.premium, t.emoji_status_doc_id, t.status_mode, t.status_custom_text, t.draft_text, t.updated_at, "
+                        + "t.custom_bio, t.custom_phone, t.pinned_msg_id, t.muted, t.pinned_in_list, t.unread_count, t.profile_customized, "
+                        + "t.custom_birthday, t.custom_channel, t.badge_type, t.peer_type, t.real_dialog_id, t.member_count, "
+                        + "COALESCE(mc.cnt, 0), "
+                        + "lm.id, lm.thread_id, lm.is_out, lm.msg_kind, lm.text, lm.entities_json, lm.date_sec, lm.edit_date_sec, "
+                        + "lm.read_state, lm.reply_to_msg_id, lm.fwd_from_name, lm.fwd_from_user_id, lm.media_type, lm.media_path, "
+                        + "lm.thumb_path, lm.media_w, lm.media_h, lm.media_duration, lm.media_size, lm.waveform_b64, NULL, "
+                        + "lm.reactions_json, lm.service_type, lm.service_meta_json, lm.sort_order, "
+                        + "lm.sender_user_id, lm.sender_name, lm.views_count "
+                        + "FROM fake_threads t "
+                        + "LEFT JOIN (SELECT thread_id, COUNT(*) AS cnt FROM fake_messages GROUP BY thread_id) mc "
+                        + "  ON mc.thread_id = t.id "
+                        + "LEFT JOIN fake_messages lm ON lm.id = ("
+                        + "  SELECT m2.id FROM fake_messages m2 "
+                        + "  WHERE m2.thread_id = t.id "
+                        + "  ORDER BY m2.date_sec DESC, m2.sort_order DESC, m2.id DESC LIMIT 1"
+                        + ") "
+                        + "WHERE t.account = ? "
+                        + "ORDER BY t.pinned_in_list DESC, t.updated_at DESC, t.id DESC";
+                c = db.rawQuery(sql, new String[]{String.valueOf(account)});
                 while (c != null && c.moveToNext()) {
                     FakeThread t = readThreadRow(c);
-                    populateThreadSummaryLocked(db, t);
+                    t.messageCount = Math.max(0, c.getInt(26));
+                    if (!c.isNull(27)) {
+                        FakeMessage m = readMessageRowAtOffset(c, 27);
+                        t.lastMessagePreview = formatMessagePreview(m);
+                        t.lastMessageDateSec = m.dateSec;
+                        t.lastMessageOut = m.isOut;
+                    } else {
+                        t.lastMessagePreview = "";
+                        t.lastMessageDateSec = (int) (t.updatedAt / 1000L);
+                        t.lastMessageOut = false;
+                    }
                     out.add(t);
                 }
                 THREAD_COUNT_CACHE.put(account, out.size());
@@ -3462,36 +3487,40 @@ public final class ColgramFakeChatStore {
     }
 
     private static FakeMessage readMessageRow(Cursor c) {
+        return readMessageRowAtOffset(c, 0);
+    }
+
+    private static FakeMessage readMessageRowAtOffset(Cursor c, int off) {
         FakeMessage m = new FakeMessage();
-        m.id = c.getLong(0);
-        m.threadId = c.getLong(1);
-        m.isOut = c.getInt(2) != 0;
-        m.msgKind = normalizeMsgKind(c.getString(3));
-        m.text = nonNull(c.getString(4));
-        m.entitiesJson = nonNull(c.getString(5));
-        m.dateSec = c.getInt(6);
-        m.editDateSec = c.getInt(7);
-        m.readState = clampReadState(c.getInt(8));
-        m.replyToMsgId = c.getLong(9);
-        m.fwdFromName = nonNull(c.getString(10));
-        m.fwdFromUserId = c.getLong(11);
-        m.mediaType = nonNull(c.getString(12));
-        m.mediaPath = nonNull(c.getString(13));
-        m.thumbPath = nonNull(c.getString(14));
-        m.mediaW = c.getInt(15);
-        m.mediaH = c.getInt(16);
-        m.mediaDuration = c.getInt(17);
-        m.mediaSize = c.getInt(18);
-        m.waveformB64 = nonNull(c.getString(19));
-        m.tlDocBlob = c.isNull(20) ? null : c.getBlob(20);
-        m.reactionsJson = nonNull(c.getString(21));
-        m.serviceType = nonNull(c.getString(22));
-        m.serviceMetaJson = nonNull(c.getString(23));
-        m.sortOrder = c.getLong(24);
-        int mCount = c.getColumnCount();
-        if (mCount > 25) m.senderUserId = c.getLong(25);
-        if (mCount > 26) m.senderName = nonNull(c.getString(26));
-        if (mCount > 27) m.viewsCount = Math.max(0, c.getInt(27));
+        m.id = c.getLong(off);
+        m.threadId = c.getLong(off + 1);
+        m.isOut = c.getInt(off + 2) != 0;
+        m.msgKind = normalizeMsgKind(c.getString(off + 3));
+        m.text = nonNull(c.getString(off + 4));
+        m.entitiesJson = nonNull(c.getString(off + 5));
+        m.dateSec = c.getInt(off + 6);
+        m.editDateSec = c.getInt(off + 7);
+        m.readState = clampReadState(c.getInt(off + 8));
+        m.replyToMsgId = c.getLong(off + 9);
+        m.fwdFromName = nonNull(c.getString(off + 10));
+        m.fwdFromUserId = c.getLong(off + 11);
+        m.mediaType = nonNull(c.getString(off + 12));
+        m.mediaPath = nonNull(c.getString(off + 13));
+        m.thumbPath = nonNull(c.getString(off + 14));
+        m.mediaW = c.getInt(off + 15);
+        m.mediaH = c.getInt(off + 16);
+        m.mediaDuration = c.getInt(off + 17);
+        m.mediaSize = c.getInt(off + 18);
+        m.waveformB64 = nonNull(c.getString(off + 19));
+        m.tlDocBlob = c.isNull(off + 20) ? null : c.getBlob(off + 20);
+        m.reactionsJson = nonNull(c.getString(off + 21));
+        m.serviceType = nonNull(c.getString(off + 22));
+        m.serviceMetaJson = nonNull(c.getString(off + 23));
+        m.sortOrder = c.getLong(off + 24);
+        int mCount = c.getColumnCount() - off;
+        if (mCount > 25) m.senderUserId = c.getLong(off + 25);
+        if (mCount > 26) m.senderName = nonNull(c.getString(off + 26));
+        if (mCount > 27) m.viewsCount = Math.max(0, c.getInt(off + 27));
         m.hydrateDocumentMetaFromServiceMeta();
         return m;
     }

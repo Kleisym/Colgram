@@ -19,6 +19,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
@@ -159,10 +161,16 @@ public final class ColgramCloudVault {
 
     private static final Object IO_LOCK = new Object();
     public static final int MAX_PENDING_UPLOADS = 4096;
+    static final long INDEX_FLUSH_DEBOUNCE_MS = 1_500L;
     private static final ConcurrentHashMap<String, VaultItem> itemsById = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, String> idBySha256 = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, PendingUpload> pendingByPath = new ConcurrentHashMap<>();
     private static final AtomicLong reclaimedLocalBytes = new AtomicLong(0L);
+    private static final AtomicBoolean indexFlushDirty = new AtomicBoolean(false);
+    private static final AtomicBoolean pendingFlushDirty = new AtomicBoolean(false);
+    private static final AtomicBoolean reclaimedPrefsDirty = new AtomicBoolean(false);
+    private static volatile ScheduledFuture<?> scheduledFlushFuture;
+    private static final AtomicBoolean cryoFlushHookRegistered = new AtomicBoolean(false);
 
     private static volatile SharedPreferences prefs;
     private static volatile File indexFile;
@@ -189,6 +197,20 @@ public final class ColgramCloudVault {
             }
             File vaultDir = new File(app.getFilesDir(), "colgram_vault");
             initDirLocked(vaultDir);
+        }
+        ensureCryoFlushHookRegistered(app);
+    }
+
+    private static void ensureCryoFlushHookRegistered(Context app) {
+        if (app != null) {
+            ColgramCryoPulse.ensureInitialized(app);
+        }
+        if (cryoFlushHookRegistered.compareAndSet(false, true)) {
+            ColgramCryoPulse.addTierListener((prev, next) -> {
+                if (prev != null && next != null && prev.appForeground && !next.appForeground) {
+                    flushPendingAsync();
+                }
+            });
         }
     }
 
@@ -384,7 +406,7 @@ public final class ColgramCloudVault {
             }
         }
         pendingByPath.put(pending.localPath, pending);
-        flushPending();
+        scheduleOrFlushPending();
     }
 
     /** Records a pending upload directly into the persistent pending manifest (for queue persistence & tests). */
@@ -419,7 +441,7 @@ public final class ColgramCloudVault {
         if (localPath == null || localPath.isEmpty()) return false;
         PendingUpload removed = pendingByPath.remove(ColgramStorageIndex.normalizePath(localPath));
         if (removed != null) {
-            flushPending();
+            scheduleOrFlushPending();
             return true;
         }
         return false;
@@ -427,8 +449,76 @@ public final class ColgramCloudVault {
 
     public static void flushPending() {
         synchronized (IO_LOCK) {
+            pendingFlushDirty.set(false);
             if (pendingFile == null) return;
             savePendingLocked(pendingFile);
+        }
+    }
+
+    private static boolean shouldBatchFlushAsync() {
+        // On real Android with initialized SharedPreferences (production), coalesce rapid bursts into a 1.5s
+        // GZIP batch write; on headless JVM unit tests (initForDirectory with prefs == null), flush synchronously
+        // so immediate resetForTest() + reload assertions remain 100% deterministic.
+        return prefs != null;
+    }
+
+    private static void scheduleDebouncedFlush() {
+        synchronized (IO_LOCK) {
+            ScheduledFuture<?> existing = scheduledFlushFuture;
+            if (existing != null && !existing.isDone()) {
+                return;
+            }
+            scheduledFlushFuture = ColgramCryoPulse.scheduleHousekeeping(
+                    ColgramCloudVault::flushAllDirtySync, INDEX_FLUSH_DEBOUNCE_MS);
+        }
+    }
+
+    private static void scheduleOrFlushIndex() {
+        if (shouldBatchFlushAsync()) {
+            indexFlushDirty.set(true);
+            scheduleDebouncedFlush();
+        } else {
+            flush();
+        }
+    }
+
+    private static void scheduleOrFlushPending() {
+        if (shouldBatchFlushAsync()) {
+            pendingFlushDirty.set(true);
+            scheduleDebouncedFlush();
+        } else {
+            flushPending();
+        }
+    }
+
+    /** Immediately flushes any debounced index/pending GZIP & reclaimed-bytes updates off the caller thread. */
+    public static void flushPendingAsync() {
+        if (!indexFlushDirty.get() && !pendingFlushDirty.get() && !reclaimedPrefsDirty.get()) {
+            return;
+        }
+        ColgramCryoPulse.executeHousekeeping(ColgramCloudVault::flushAllDirtySync);
+    }
+
+    /** Synchronous flush of any debounced index, pending manifest, and reclaimed-bytes counter. */
+    public static void flushAllDirtySync() {
+        synchronized (IO_LOCK) {
+            ScheduledFuture<?> existing = scheduledFlushFuture;
+            if (existing != null) {
+                existing.cancel(false);
+                scheduledFlushFuture = null;
+            }
+            if (indexFlushDirty.compareAndSet(true, false) && indexFile != null) {
+                saveLocked(indexFile);
+            }
+            if (pendingFlushDirty.compareAndSet(true, false) && pendingFile != null) {
+                savePendingLocked(pendingFile);
+            }
+            if (reclaimedPrefsDirty.compareAndSet(true, false)) {
+                SharedPreferences sp = prefs;
+                if (sp != null) {
+                    sp.edit().putLong(KEY_RECLAIMED_BYTES, reclaimedLocalBytes.get()).apply();
+                }
+            }
         }
     }
 
@@ -445,7 +535,7 @@ public final class ColgramCloudVault {
         String normPath = ColgramStorageIndex.normalizePath(localPath);
         PendingUpload pending = pendingByPath.remove(normPath);
         if (pending != null) {
-            flushPending();
+            scheduleOrFlushPending();
         }
         File f = new File(localPath);
 
@@ -625,7 +715,7 @@ public final class ColgramCloudVault {
         if (!removed.sha256.isEmpty()) {
             idBySha256.remove(removed.sha256, id);
         }
-        flush();
+        scheduleOrFlushIndex();
         return true;
     }
 
@@ -651,7 +741,7 @@ public final class ColgramCloudVault {
                 changed = true;
             }
         }
-        if (changed) flush();
+        if (changed) scheduleOrFlushIndex();
         return freed;
     }
 
@@ -698,7 +788,8 @@ public final class ColgramCloudVault {
             long totalReclaimed = reclaimedLocalBytes.addAndGet(len);
             SharedPreferences sp = prefs;
             if (sp != null) {
-                sp.edit().putLong(KEY_RECLAIMED_BYTES, totalReclaimed).apply();
+                reclaimedPrefsDirty.set(true);
+                scheduleDebouncedFlush();
             }
             return true;
         }
@@ -776,13 +867,20 @@ public final class ColgramCloudVault {
         if (!item.sha256.isEmpty()) {
             idBySha256.put(item.sha256, item.id);
         }
-        flush();
+        scheduleOrFlushIndex();
     }
 
     public static void flush() {
         synchronized (IO_LOCK) {
+            indexFlushDirty.set(false);
             if (indexFile == null) return;
             saveLocked(indexFile);
+            if (reclaimedPrefsDirty.compareAndSet(true, false)) {
+                SharedPreferences sp = prefs;
+                if (sp != null) {
+                    sp.edit().putLong(KEY_RECLAIMED_BYTES, reclaimedLocalBytes.get()).apply();
+                }
+            }
         }
     }
 
@@ -951,6 +1049,18 @@ public final class ColgramCloudVault {
 
     public static void resetForTest() {
         synchronized (IO_LOCK) {
+            ScheduledFuture<?> existing = scheduledFlushFuture;
+            if (existing != null) {
+                existing.cancel(false);
+                scheduledFlushFuture = null;
+            }
+            if (indexFlushDirty.compareAndSet(true, false) && indexFile != null) {
+                saveLocked(indexFile);
+            }
+            if (pendingFlushDirty.compareAndSet(true, false) && pendingFile != null) {
+                savePendingLocked(pendingFile);
+            }
+            reclaimedPrefsDirty.set(false);
             prefs = null;
             indexFile = null;
             pendingFile = null;

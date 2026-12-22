@@ -206,6 +206,9 @@ _GATE_PATCH_SPECS = [
             '                            engineCls.getMethod("unloadIfIdleInBackground").invoke(engine);\n'
             "                        }\n"
             "                    } catch (Throwable ignored) {}\n"
+            "                    try {\n"
+            '                        Class.forName("org.colgram.core.ColgramKolitiVoice").getMethod("unloadOnBackgroundOrTrim").invoke(null);\n'
+            "                    } catch (Throwable ignored) {}\n"
             "                }\n"
             "                org.colgram.core.ColgramUnlimitedMemory.trimTransientMemoryIfNeeded(this);"
         ),
@@ -1473,23 +1476,88 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn, koliti_enabled: bool = Tr
     )
     if os.path.isfile(app_loader):
         with open(app_loader, "r", encoding="utf-8", errors="ignore") as fh:
-            if old_direct_gate in fh.read().replace("\r\n", "\n"):
-                eol_patch_fn(
-                    app_loader,
-                    old_direct_gate,
-                    (
-                        "                if (org.colgram.core.ColgramBuildFlags.KOLITI_ENABLED) {\n"
-                        "                    try {\n"
-                        '                        Class<?> engineCls = Class.forName("org.colgram.core.ColgramAiEngine");\n'
-                        '                        Object engine = engineCls.getMethod("getInstance").invoke(null);\n'
-                        "                        if (engine != null) {\n"
-                        '                            engineCls.getMethod("unloadIfIdleInBackground").invoke(engine);\n'
-                        "                        }\n"
-                        "                    } catch (Throwable ignored) {}\n"
-                        "                }"
-                    ),
-                    "ApplicationLoader onTrimMemory reflection upgrade",
-                )
+            _al_norm = fh.read().replace("\r\n", "\n")
+        if old_direct_gate in _al_norm:
+            eol_patch_fn(
+                app_loader,
+                old_direct_gate,
+                (
+                    "                if (org.colgram.core.ColgramBuildFlags.KOLITI_ENABLED) {\n"
+                    "                    try {\n"
+                    '                        Class<?> engineCls = Class.forName("org.colgram.core.ColgramAiEngine");\n'
+                    '                        Object engine = engineCls.getMethod("getInstance").invoke(null);\n'
+                    "                        if (engine != null) {\n"
+                    '                            engineCls.getMethod("unloadIfIdleInBackground").invoke(engine);\n'
+                    "                        }\n"
+                    "                    } catch (Throwable ignored) {}\n"
+                    "                    try {\n"
+                    '                        Class.forName("org.colgram.core.ColgramKolitiVoice").getMethod("unloadOnBackgroundOrTrim").invoke(null);\n'
+                    "                    } catch (Throwable ignored) {}\n"
+                    "                }"
+                ),
+                "ApplicationLoader onTrimMemory reflection upgrade",
+            )
+        _al_prev_block = (
+            "                if (org.colgram.core.ColgramBuildFlags.KOLITI_ENABLED) {\n"
+            "                    try {\n"
+            '                        Class<?> engineCls = Class.forName("org.colgram.core.ColgramAiEngine");\n'
+            '                        Object engine = engineCls.getMethod("getInstance").invoke(null);\n'
+            "                        if (engine != null) {\n"
+            '                            engineCls.getMethod("unloadIfIdleInBackground").invoke(engine);\n'
+            "                        }\n"
+            "                    } catch (Throwable ignored) {}\n"
+            "                }"
+        )
+        _al_next_block = (
+            "                if (org.colgram.core.ColgramBuildFlags.KOLITI_ENABLED) {\n"
+            "                    try {\n"
+            '                        Class<?> engineCls = Class.forName("org.colgram.core.ColgramAiEngine");\n'
+            '                        Object engine = engineCls.getMethod("getInstance").invoke(null);\n'
+            "                        if (engine != null) {\n"
+            '                            engineCls.getMethod("unloadIfIdleInBackground").invoke(engine);\n'
+            "                        }\n"
+            "                    } catch (Throwable ignored) {}\n"
+            "                    try {\n"
+            '                        Class.forName("org.colgram.core.ColgramKolitiVoice").getMethod("unloadOnBackgroundOrTrim").invoke(null);\n'
+            "                    } catch (Throwable ignored) {}\n"
+            "                }"
+        )
+        if _al_prev_block in _al_norm and "unloadOnBackgroundOrTrim" not in _al_norm:
+            eol_patch_fn(
+                app_loader,
+                _al_prev_block,
+                _al_next_block,
+                "ApplicationLoader onTrimMemory Koliti voice unload",
+            )
+        _al_ui_hidden_marker = "// colgram-cg64-trim-ui-hidden-koliti"
+        _al_ui_hidden_anchor = (
+            "            if (level >= TRIM_MEMORY_COMPLETE || level == TRIM_MEMORY_RUNNING_CRITICAL) {"
+        )
+        _al_ui_hidden_block = (
+            "            " + _al_ui_hidden_marker + "\n"
+            "            if (level >= TRIM_MEMORY_UI_HIDDEN || level == TRIM_MEMORY_BACKGROUND) {\n"
+            "                if (org.colgram.core.ColgramBuildFlags.KOLITI_ENABLED) {\n"
+            "                    try {\n"
+            '                        Class<?> engineCls = Class.forName("org.colgram.core.ColgramAiEngine");\n'
+            '                        Object engine = engineCls.getMethod("getInstance").invoke(null);\n'
+            "                        if (engine != null) {\n"
+            '                            engineCls.getMethod("unloadIfIdleInBackground").invoke(engine);\n'
+            "                        }\n"
+            "                    } catch (Throwable ignored) {}\n"
+            "                    try {\n"
+            '                        Class.forName("org.colgram.core.ColgramKolitiVoice").getMethod("unloadOnBackgroundOrTrim").invoke(null);\n'
+            "                    } catch (Throwable ignored) {}\n"
+            "                }\n"
+            "            }\n"
+            + _al_ui_hidden_anchor
+        )
+        if _al_ui_hidden_marker not in _al_norm and _al_ui_hidden_anchor in _al_norm:
+            eol_patch_fn(
+                app_loader,
+                _al_ui_hidden_anchor,
+                _al_ui_hidden_block,
+                "ApplicationLoader onTrimMemory UI_HIDDEN/BACKGROUND Koliti unload (CG64)",
+            )
     for rel_path, label, target, replacement in _GATE_PATCH_SPECS:
         full_path = os.path.join(repo_path, *rel_path.split("/"))
         eol_patch_fn(full_path, target, replacement, label)

@@ -52,8 +52,9 @@ final class ColgramLocalDnsProxy implements Closeable {
         return PREWARM_DOMAINS.clone();
     }
 
-    /** NetPulse v6.7 8-POP lowest-RTT DNS ranking constants. */
+    /** NetPulse v6.7 8-POP lowest-RTT DNS ranking constants (CG64: Wi-Fi probe capped at 3 IPs, disabled on cellular). */
     static final int MAX_POP_CANDIDATES = 8;
+    static final int WIFI_MAX_POP_PROBES = 3;
     private static final int POP_TCP_PROBE_TIMEOUT_MS = 300;
     private static final long POP_RTT_POSITIVE_TTL_MS = 300_000L;
     private static final long POP_RTT_NEGATIVE_TTL_MS = 30_000L;
@@ -783,8 +784,10 @@ final class ColgramLocalDnsProxy implements Closeable {
                                          boolean strictDataSaverActive, boolean systemWideVpnActive,
                                          boolean throttleBgWork) {
         if (throttleBgWork) return true;
-        if (cellular && strictDataSaverActive) return true;
-        return cellular && smartOrUltraSaverActive && !systemWideVpnActive;
+        // CG64 [TOP-5]: Never fire speculative TCP:443 SYN POP probes on cellular/metered networks,
+        // even under System-Wide VPN, to avoid cellular radio wake & SYN storms.
+        if (cellular) return true;
+        return false;
     }
 
     private static boolean isMeteredOrCellularNetwork(android.content.Context ctx) {
@@ -813,7 +816,9 @@ final class ColgramLocalDnsProxy implements Closeable {
                 ColgramTrafficSaver.isSmartOrUltraSaverActive(ctx),
                 ColgramTrafficSaver.isStrictDataSaverActive(ctx),
                 ColgramDpiBypass.activeSystemDpiVpn() != null,
-                ctx != null && ColgramOptimizer.shouldThrottleBackgroundWork(ctx))) {
+                ctx != null && (ColgramOptimizer.shouldThrottleBackgroundWork(ctx)
+                        || ColgramPowerGuard.isWarmOrHotThermal(ctx)
+                        || ColgramPowerGuard.isCoolLockActive(ctx)))) {
             return;
         }
         final int[] initialIps = extractWireARecordIps(initialWire);
@@ -856,7 +861,7 @@ final class ColgramLocalDnsProxy implements Closeable {
                     if (probeCandidates.length < 2 || closed.get() || startEpoch != networkEpoch.get()) {
                         return;
                     }
-                    int count = Math.min(probeCandidates.length, MAX_POP_CANDIDATES);
+                    int count = Math.min(probeCandidates.length, WIFI_MAX_POP_PROBES);
                     java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(count);
                     for (int i = 0; i < count; i++) {
                         final int candidateIp = probeCandidates[i];

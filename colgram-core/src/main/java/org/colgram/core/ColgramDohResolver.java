@@ -54,7 +54,7 @@ public final class ColgramDohResolver {
     private static final long CACHE_TTL_MS = 180_000L;
     private static final long SWR_REFRESH_AGE_MS = (CACHE_TTL_MS * 60L) / 100L;
     private static final long SWR_COOLDOWN_MS = 10_000L;
-    private static final long CRITICAL_PREFETCH_COOLDOWN_MS = 30_000L;
+    private static final long CRITICAL_PREFETCH_COOLDOWN_MS = 180_000L;
     private static final int MAX_DNS_CACHE = 2048;
     private static final String[] CRITICAL_PREFETCH_HOSTS = {
             "kws1.web.telegram.org",
@@ -72,8 +72,9 @@ public final class ColgramDohResolver {
     };
     private static final long CUT_COOLDOWN_MS = 30_000L;
     private static final int MAX_POOLED_PER_ENDPOINT = 4;
-    private static final long POOL_IDLE_TTL_MS = 15_000L;
+    private static final long POOL_IDLE_TTL_MS = 90_000L;
     private static final long POOL_MAX_AGE_MS = 180_000L;
+    private static final int TRAFFIC_TAG_DOH = 0x4347_0200;
     private static final long DOMESTIC_UDP_COOLDOWN_MS = 300_000L;
     private static volatile long domesticUdpBlockedUntil = 0L;
     private static volatile Boolean activePhysicalNetworkIpv6 = null;
@@ -820,16 +821,28 @@ public final class ColgramDohResolver {
     }
 
     static boolean shouldPrefetchCriticalHost(String key, boolean allowNonTelegramPrefetch) {
+        return shouldPrefetchCriticalHost(key, allowNonTelegramPrefetch, false);
+    }
+
+    static boolean shouldPrefetchCriticalHost(String key, boolean allowNonTelegramPrefetch,
+                                              boolean netPulseV2Enabled) {
         if (key == null || key.isEmpty()) return false;
         String k = key.toLowerCase(java.util.Locale.ROOT);
+        if (netPulseV2Enabled && k.startsWith("kws") && k.endsWith(".web.telegram.org")) {
+            return false;
+        }
         if (allowNonTelegramPrefetch) return true;
-        return k.endsWith(".telegram.org")
-                || k.endsWith(".telegram.dog")
-                || isModeACatalogPrefetchHost(k);
+        if (k.endsWith(".telegram.org") || k.endsWith(".telegram.dog")) return true;
+        return !netPulseV2Enabled && isModeACatalogPrefetchHost(k);
     }
 
     public static void prefetchCriticalHosts() {
         if (!ColgramConfig.isDohEnabled()) return;
+        android.content.Context ctx = ColgramDpiBypass.resolveAppContext();
+        if (ctx != null && (!ColgramPowerGuard.isScreenInteractive(ctx)
+                || ColgramPowerGuard.shouldThrottle(ctx))) {
+            return;
+        }
         if (shouldSkipBulkPrefetchOnBackgroundCellular(
                 ColgramUiBridge.isAppInForeground(),
                 ColgramDpiBypass.isCellularNetwork(),
@@ -841,12 +854,10 @@ public final class ColgramDohResolver {
         if (prev > 0L && now - prev < CRITICAL_PREFETCH_COOLDOWN_MS) return;
         lastCriticalPrefetchAt = now;
         final boolean allowNonTelegramPrefetch = ColgramDpiBypass.activeSystemDpiVpn() != null;
+        final boolean v2Mode = ColgramConfig.isNetPulseMobileV2Enabled();
         for (final String host : CRITICAL_PREFETCH_HOSTS) {
             String key = host.toLowerCase(java.util.Locale.ROOT);
-            if (!allowNonTelegramPrefetch
-                    && !key.endsWith(".telegram.org")
-                    && !key.endsWith(".telegram.dog")
-                    && !isModeACatalogPrefetchHost(key)) {
+            if (!shouldPrefetchCriticalHost(key, allowNonTelegramPrefetch, v2Mode)) {
                 continue;
             }
             boolean[] needsRefresh = new boolean[1];
@@ -854,7 +865,7 @@ public final class ColgramDohResolver {
             if (hit != null && hit.length > 0 && !needsRefresh[0]) continue;
             prefetch(host);
         }
-        if (!allowNonTelegramPrefetch) {
+        if (!allowNonTelegramPrefetch && !v2Mode) {
             // Warm primary catalog feed host in Mode A too so first catalog scan never hits cold DoH discovery.
             String modeAFeedHost = "raw.githubusercontent.com";
             boolean[] needsRefresh = new boolean[1];
@@ -868,6 +879,12 @@ public final class ColgramDohResolver {
     private static void triggerSwrRefreshAsync(final String key, final String hostname, final int qtype,
                                                final SocketProtector protector,
                                                final ColgramNativeDesync.FdProtector fdProtector) {
+        // CG64 [TOP-5]: Gate background SWR refreshes on screenInteractive && !shouldThrottle.
+        android.content.Context swrCtx = ColgramDpiBypass.resolveAppContext();
+        if (swrCtx != null && (!ColgramPowerGuard.isScreenInteractive(swrCtx)
+                || ColgramPowerGuard.shouldThrottle(swrCtx))) {
+            return;
+        }
         long now = System.currentTimeMillis();
         String swrKey = qtype + "|" + key;
         if (swrLastRefreshAt.size() >= MAX_DNS_CACHE) {
@@ -1890,6 +1907,7 @@ public final class ColgramDohResolver {
                 boolean selfExcluded = (activeSysVpn != null);
                 if (ColgramNativeDesync.isAvailable() && isIpLiteral(targetIp) && (protector == null || sysVpn != null)) {
                     try {
+                        ColgramDpiBypass.setThreadTrafficTagSafe(TRAFFIC_TAG_DOH);
                         ColgramNativeDesync.FdProtector fdProt = sysVpn != null ? sysVpn::protect : null;
                         return ColgramNativeDesync.connect(targetIp, port, timeoutMs, 0, 0, fdProt);
                     } catch (Throwable ignored) {
@@ -1907,7 +1925,7 @@ public final class ColgramDohResolver {
                 } else if (sysVpn != null && !sysVpn.protect(raw)) {
                     safeLogW("System DPI socket protect returned false on self-excluded app; continuing unprotected");
                 }
-                ColgramDpiBypass.connectTracked(raw, new java.net.InetSocketAddress(targetIp, port), timeoutMs);
+                ColgramDpiBypass.connectTracked(raw, new java.net.InetSocketAddress(targetIp, port), timeoutMs, TRAFFIC_TAG_DOH);
                 return raw;
             }
 
@@ -2684,7 +2702,7 @@ public final class ColgramDohResolver {
                     }
                 }
                 try {
-                    ColgramDpiBypass.connectTracked(raw, new java.net.InetSocketAddress(endpoint.ip, endpoint.port), connectTimeout);
+                    ColgramDpiBypass.connectTracked(raw, new java.net.InetSocketAddress(endpoint.ip, endpoint.port), connectTimeout, TRAFFIC_TAG_DOH);
                 } catch (Throwable connectErr) {
                     throw new TcpConnectException("TCP connect failed to " + endpoint.key(), connectErr);
                 }

@@ -231,10 +231,10 @@ public final class ColgramCg50DpiWssStabilityTest {
     private static void test2P02Pre57sApiwsHygieneKeepaliveAndScreenOffAlwaysBg() throws Exception {
         resetState();
         // Pre-57s /apiws hot-pool TTL & refresh hygiene
-        checkEq(35_000L, ColgramTelegramWsBridge.HOT_POOL_IDLE_TTL_MS,
-                "HOT_POOL_IDLE_TTL_MS must be 35_000L");
-        checkEq(24_000L, ColgramTelegramWsBridge.HOT_POOL_IDLE_REFRESH_MS,
-                "HOT_POOL_IDLE_REFRESH_MS must be 24_000L");
+        checkEq(54_000L, ColgramTelegramWsBridge.HOT_POOL_IDLE_TTL_MS,
+                "CG64: HOT_POOL_IDLE_TTL_MS must be 54_000L (< 57s /apiws cutoff)");
+        checkEq(45_000L, ColgramTelegramWsBridge.HOT_POOL_IDLE_REFRESH_MS,
+                "CG64: HOT_POOL_IDLE_REFRESH_MS must be 45_000L");
         checkEq(35_000L, ColgramTelegramWsBridge.HOT_POOL_CELLULAR_TTL_MS,
                 "HOT_POOL_CELLULAR_TTL_MS must be 35_000L");
         checkEq(24_000L, ColgramTelegramWsBridge.HOT_POOL_CELLULAR_REFRESH_MS,
@@ -264,8 +264,8 @@ public final class ColgramCg50DpiWssStabilityTest {
         int[] cellEcoMain = ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_ECO, true);
         int[] cellDozeMain = ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_DOZE, true);
         int[] wifiMain = ColgramDpiBypass.keepaliveParamsForMode(false, ColgramDpiBypass.KEEPALIVE_MODE_ACTIVE, true);
-        check(cellActiveMain[0] <= 45 && cellEcoMain[0] <= 45 && cellDozeMain[0] <= 45 && wifiMain[0] <= 45,
-                "keepaliveParamsForMode(..., mainDc=true) must return idle <= 45s in all modes");
+        check(cellActiveMain[0] <= 45 && cellEcoMain[0] <= 45 && cellDozeMain[0] == 90 && wifiMain[0] <= 45,
+                "CG64: keepaliveParamsForMode(..., mainDc=true) <= 45s ACTIVE/ECO and 90s DOZE");
         checkEq(45_000, cellActiveMain[3], "ACTIVE_KEEPALIVE_USER_TIMEOUT_MS must be 45_000ms");
         checkEq(45_000, wifiMain[3], "WIFI_KEEPALIVE_USER_TIMEOUT_MS must be 45_000ms");
         checkEq(45_000, cellEcoMain[3], "ECO_KEEPALIVE_USER_TIMEOUT_MS must be 45_000ms");

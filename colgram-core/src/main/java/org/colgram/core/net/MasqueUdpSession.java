@@ -379,29 +379,90 @@ public final class MasqueUdpSession {
      */
     public static byte[] mapTelegramIpv4ToIpv6(byte[] ipv4) {
         if (ipv4 == null || ipv4.length != 4) return null;
-        int a = ipv4[0] & 0xFF;
-        int b = ipv4[1] & 0xFF;
-        int c = ipv4[2] & 0xFF;
-        int d = ipv4[3] & 0xFF;
-        // Must check Telegram Web/Bot API IPv4 endpoints (incl. shared DC2/DC4 /apiws .220) BEFORE signedDcIdFor().
+        byte[] shared = mapTelegramIpv4ToIpv6Shared(
+                ipv4[0] & 0xFF, ipv4[1] & 0xFF, ipv4[2] & 0xFF, ipv4[3] & 0xFF);
+        return shared != null ? Arrays.copyOf(shared, 16) : null;
+    }
+
+    /**
+     * CryoRadio (CG64) zero-allocation IPv4 -&gt; immutable 16-byte Telegram DC IPv6 lookup.
+     * Callers MUST NOT mutate the returned byte array.
+     */
+    static byte[] mapTelegramIpv4ToIpv6Shared(int a, int b, int c, int d) {
+        // Must check Telegram Web/Bot API IPv4 endpoints (incl. shared DC2/DC4 /apiws .220) BEFORE DC lookup.
         if (a == 149 && b == 154 && ((c == 167 && (d == 99 || d == 220)) || (c == 166 && d == 110))) {
-            return Arrays.copyOf(TG_V6_DC4_API, 16);
+            return TG_V6_DC4_API;
         }
-        String ipStr = a + "." + b + "." + c + "." + d;
-        int signedDc = ColgramTelegramDcAddresses.signedDcIdFor(ipStr);
+        int signedDc = signedTelegramDcIdFast(a, b, c, d);
+        if (signedDc == 0) {
+            return null;
+        }
         switch (signedDc) {
-            case 1:  return Arrays.copyOf(TG_V6_DC1_MAIN, 16);
-            case -1: return Arrays.copyOf(TG_V6_DC1_MEDIA, 16);
-            case 2:  return Arrays.copyOf(TG_V6_DC2_MAIN, 16);
-            case -2: return Arrays.copyOf(TG_V6_DC2_MEDIA, 16);
-            case 3:  return Arrays.copyOf(TG_V6_DC3_MAIN, 16);
-            case -3: return Arrays.copyOf(TG_V6_DC3_MEDIA, 16);
-            case 4:  return Arrays.copyOf(TG_V6_DC4_MAIN, 16);
-            case -4: return Arrays.copyOf(TG_V6_DC4_MEDIA, 16);
-            case 5:  return Arrays.copyOf(TG_V6_DC5_MAIN, 16);
-            case -5: return Arrays.copyOf(TG_V6_DC5_MEDIA, 16);
+            case 1:  return TG_V6_DC1_MAIN;
+            case -1: return TG_V6_DC1_MEDIA;
+            case 2:  return TG_V6_DC2_MAIN;
+            case -2: return TG_V6_DC2_MEDIA;
+            case 3:  return TG_V6_DC3_MAIN;
+            case -3: return TG_V6_DC3_MEDIA;
+            case 4:  return TG_V6_DC4_MAIN;
+            case -4: return TG_V6_DC4_MEDIA;
+            case 5:  return TG_V6_DC5_MAIN;
+            case -5: return TG_V6_DC5_MEDIA;
             default: return null;
         }
+    }
+
+    /**
+     * Zero-allocation fast-path equivalent of {@link ColgramTelegramDcAddresses#signedDcIdFor(String)}
+     * for known Telegram IPv4 ranges; exact cold-start media/generic IPs matched in integer arithmetic
+     * with zero {@code String}/{@code StringBuilder} formatting.
+     */
+    private static int signedTelegramDcIdFast(int a, int b, int c, int d) {
+        if (a == 149 && b == 154) {
+            if (c == 167) {
+                if (d == 222 || d == 151) return -2;
+                if (d == 43 || d == 92) return -4;
+                if (d == 41 || d == 50 || d == 51 || d == 40) return 2;
+                if (d == 91) return 4;
+                if (d == 9 || (d >= 90 && d <= 99)) return 4;
+                return 2;
+            }
+            if (c == 175) {
+                if (d == 54) return -1;
+                if (d == 118) return -3;
+                if (d == 50 || d == 53 || d == 56 || d == 40) return 1;
+                if (d == 100 || d == 117) return 3;
+                if (d == 10 || d == 11 || (d >= 100 && d <= 119)) return 3;
+                return 1;
+            }
+            if (c == 165) {
+                if (d == 120) return -4;
+                return 4;
+            }
+            if (c == 174) return 3;
+            if (c >= 160 && c <= 166) return 4;
+            if (c >= 168 && c <= 169) return 2;
+            if (c >= 170 && c <= 171) return 5;
+            if (c >= 172 && c <= 173) return 1;
+            return 0;
+        }
+        if (a == 91 && b == 108) {
+            if (c == 56) {
+                if (d == 131 || d == 140 || d == 170) return -5;
+                return 5;
+            }
+            if (c >= 4 && c <= 11) return 4;
+            if ((c >= 12 && c <= 15) || (c >= 20 && c <= 23)) return 2;
+            if ((c >= 16 && c <= 19) || (c >= 57 && c <= 59)) return 5;
+            return 0;
+        }
+        if (a == 95 && b == 161) {
+            if (c >= 64 && c <= 79) return 2;
+            return 0;
+        }
+        if (a == 185 && b == 76 && c == 151) return 2;
+        if (a == 194 && b == 221 && c == 250) return 4;
+        return 0;
     }
 
     /**
@@ -501,10 +562,13 @@ public final class MasqueUdpSession {
         }
         InetAddress loopback = InetAddress.getByName("127.0.0.1");
         DatagramSocket udpSock = new DatagramSocket(0, loopback);
-        udpSock.setSoTimeout(1_000);
         int bndPort = udpSock.getLocalPort();
         int tunnelPort = allocUdpPort();
         long effectiveIdleMs = idleTimeoutMs > 0L ? idleTimeoutMs : DEFAULT_UDP_IDLE_MS;
+        // CryoRadio (CG64): eliminate 1Hz setSoTimeout(1_000) idle CPU polling on UDP relays;
+        // use effectiveIdleMs directly + reapIdleRelays() from MasqueH2Engine.onTimerTick().
+        int soTimeoutMs = (int) Math.min(Integer.MAX_VALUE, Math.max(1_000L, effectiveIdleMs));
+        udpSock.setSoTimeout(soTimeoutMs);
 
         InetAddress expectedAddr = null;
         int expectedPort = 0;
@@ -521,6 +585,7 @@ public final class MasqueUdpSession {
 
         UdpAssociateRelay relay = new UdpAssociateRelay(
                 udpSock,
+                controlSocket,
                 MasqueTcpFlow.NetPacketCodec.intToIpv4Bytes(tunnelIpv4HostOrder),
                 tunnelPort,
                 carrierProvider,
@@ -542,7 +607,9 @@ public final class MasqueUdpSession {
             pumpThread.setDaemon(true);
             pumpThread.start();
 
-            controlSocket.setSoTimeout(1_000);
+            // CryoRadio (CG64): block on control socket with effectiveIdleMs (not 1s polling);
+            // relay.close() or engine reap closes controlSocket / udpSock cleanly on idle expiry.
+            controlSocket.setSoTimeout(soTimeoutMs);
             byte[] drain = new byte[64];
             while (!relay.isClosed()) {
                 if (relay.isIdleExpired()) {
@@ -552,7 +619,9 @@ public final class MasqueUdpSession {
                     int n = ctrlIn.read(drain);
                     if (n < 0) break;
                 } catch (SocketTimeoutException ignored) {
-                    // Recheck idle timeout and relay state.
+                    if (relay.isIdleExpired()) {
+                        break;
+                    }
                 }
             }
         } finally {
@@ -582,6 +651,31 @@ public final class MasqueUdpSession {
 
     public static int getActiveRelayCount() {
         return UDP_RELAYS.size();
+    }
+
+    /**
+     * CryoRadio (CG64): reaps idle UDP ASSOCIATE relays from {@link MasqueH2Engine}'s single
+     * maintenance timer and returns the minimum ms until the next relay could expire (or
+     * {@link Long#MAX_VALUE} when no relays are active).
+     */
+    static long reapIdleRelaysAndNextDelayMs(long nowMs) {
+        if (UDP_RELAYS.isEmpty()) return Long.MAX_VALUE;
+        long minDelay = Long.MAX_VALUE;
+        for (Map.Entry<Integer, UdpAssociateRelay> entry : UDP_RELAYS.entrySet()) {
+            UdpAssociateRelay relay = entry.getValue();
+            if (relay == null || relay.isClosed()) {
+                UDP_RELAYS.remove(entry.getKey(), relay);
+                continue;
+            }
+            long rem = relay.remainingIdleMs(nowMs);
+            if (rem <= 0L) {
+                relay.close();
+                UDP_RELAYS.remove(entry.getKey(), relay);
+            } else if (rem < minDelay) {
+                minDelay = rem;
+            }
+        }
+        return minDelay;
     }
 
     static void clearCacheForTest() {
@@ -859,16 +953,22 @@ public final class MasqueUdpSession {
 
     private static final class UdpAssociateRelay {
         private final DatagramSocket socket;
+        private final Socket controlSocket;
         private final byte[] srcIp;
         private final int tunnelPort;
         private final CarrierProvider carrierProvider;
         private final long idleTimeoutMs;
         private final AtomicBoolean closed = new AtomicBoolean(false);
         private final AtomicLong lastActivityMs = new AtomicLong(MasqueTcpFlow.NetPacketCodec.nowMs());
+        private final byte[] txDstIpScratch = new byte[4];
+        private final Object deliverLock = new Object();
+        private byte[] deliverBuf = new byte[2_048];
+        private final DatagramPacket deliverPacket = new DatagramPacket(deliverBuf, deliverBuf.length);
         private volatile InetAddress clientAddr;
         private volatile int clientPort;
 
         UdpAssociateRelay(DatagramSocket socket,
+                          Socket controlSocket,
                           byte[] srcIp,
                           int tunnelPort,
                           CarrierProvider carrierProvider,
@@ -876,6 +976,7 @@ public final class MasqueUdpSession {
                           int clientPort,
                           long idleTimeoutMs) {
             this.socket = socket;
+            this.controlSocket = controlSocket;
             this.srcIp = srcIp;
             this.tunnelPort = tunnelPort;
             this.carrierProvider = carrierProvider;
@@ -892,6 +993,12 @@ public final class MasqueUdpSession {
             long now = MasqueTcpFlow.NetPacketCodec.nowMs();
             long last = lastActivityMs.get();
             return now >= last && (now - last) >= idleTimeoutMs;
+        }
+
+        long remainingIdleMs(long nowMs) {
+            long last = lastActivityMs.get();
+            if (nowMs < last) return idleTimeoutMs;
+            return (last + idleTimeoutMs) - nowMs;
         }
 
         void runClientPump() {
@@ -923,7 +1030,11 @@ public final class MasqueUdpSession {
                     byte[] dstIp = null;
                     if (atyp == 1) {
                         if (pos + 4 + 2 > len) continue;
-                        dstIp = new byte[]{buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]};
+                        txDstIpScratch[0] = buf[pos];
+                        txDstIpScratch[1] = buf[pos + 1];
+                        txDstIpScratch[2] = buf[pos + 2];
+                        txDstIpScratch[3] = buf[pos + 3];
+                        dstIp = txDstIpScratch;
                         pos += 4;
                     } else if (atyp == 3) {
                         if (pos + 1 > len) continue;
@@ -952,10 +1063,22 @@ public final class MasqueUdpSession {
 
                     MasqueH2Carrier c = carrierProvider != null ? carrierProvider.getCarrier() : null;
                     if (c == null || !c.isOpen()) continue;
-                    byte[] rawIp = MasqueTcpFlow.NetPacketCodec.buildIpv4UdpPacket(
-                            srcIp, dstIp, tunnelPort, dstPort, buf, pos, payLen);
-                    if (c.enqueueOwnedIpPacket(rawIp, MasqueH2Carrier.TX_PRIO_CTRL_UDP_DNS)) {
-                        lastActivityMs.set(MasqueTcpFlow.NetPacketCodec.nowMs());
+                    int totalIpLen = 28 + payLen;
+                    if (totalIpLen <= MasqueTcpFlow.TX_SLAB_BYTES) {
+                        byte[] slab = MasqueTcpFlow.rentTxSlab();
+                        MasqueTcpFlow.NetPacketCodec.buildIpv4UdpPacketInto(
+                                slab, srcIp, dstIp, tunnelPort, dstPort, buf, pos, payLen);
+                        if (c.enqueueOwnedIpPacket(slab, totalIpLen, true, MasqueH2Carrier.TX_PRIO_CTRL_UDP_DNS)) {
+                            lastActivityMs.set(MasqueTcpFlow.NetPacketCodec.nowMs());
+                        } else {
+                            MasqueTcpFlow.releaseTxSlab(slab);
+                        }
+                    } else {
+                        byte[] rawIp = MasqueTcpFlow.NetPacketCodec.buildIpv4UdpPacket(
+                                srcIp, dstIp, tunnelPort, dstPort, buf, pos, payLen);
+                        if (c.enqueueOwnedIpPacket(rawIp, MasqueH2Carrier.TX_PRIO_CTRL_UDP_DNS)) {
+                            lastActivityMs.set(MasqueTcpFlow.NetPacketCodec.nowMs());
+                        }
                     }
                 } catch (SocketTimeoutException ignored) {
                     if (isIdleExpired()) {
@@ -977,23 +1100,36 @@ public final class MasqueUdpSession {
             int targetPort = clientPort;
             if (targetAddr == null || targetPort <= 0 || payLen < 0 || payLen > MAX_UDP_PAYLOAD) return;
 
-            byte[] out = new byte[10 + payLen];
-            out[3] = 0x01; // ATYP=IPv4
-            out[4] = ipHdr[srcIpOff];
-            out[5] = ipHdr[srcIpOff + 1];
-            out[6] = ipHdr[srcIpOff + 2];
-            out[7] = ipHdr[srcIpOff + 3];
-            out[8] = (byte) (srcPort >>> 8);
-            out[9] = (byte) srcPort;
-            if (payLen > 0) {
-                System.arraycopy(payload, payOff, out, 10, payLen);
-            }
-            try {
-                socket.send(new DatagramPacket(out, out.length, targetAddr, targetPort));
-                lastActivityMs.set(MasqueTcpFlow.NetPacketCodec.nowMs());
-            } catch (IOException ignored) {
-                if (socket.isClosed()) {
-                    close();
+            int frameLen = 10 + payLen;
+            synchronized (deliverLock) {
+                if (closed.get()) return;
+                if (deliverBuf.length < frameLen) {
+                    deliverBuf = new byte[Math.min(10 + MAX_UDP_PAYLOAD, Math.max(frameLen, deliverBuf.length * 2))];
+                }
+                byte[] out = deliverBuf;
+                out[0] = 0;
+                out[1] = 0;
+                out[2] = 0;
+                out[3] = 0x01; // ATYP=IPv4
+                out[4] = ipHdr[srcIpOff];
+                out[5] = ipHdr[srcIpOff + 1];
+                out[6] = ipHdr[srcIpOff + 2];
+                out[7] = ipHdr[srcIpOff + 3];
+                out[8] = (byte) (srcPort >>> 8);
+                out[9] = (byte) srcPort;
+                if (payLen > 0) {
+                    System.arraycopy(payload, payOff, out, 10, payLen);
+                }
+                deliverPacket.setData(out, 0, frameLen);
+                deliverPacket.setAddress(targetAddr);
+                deliverPacket.setPort(targetPort);
+                try {
+                    socket.send(deliverPacket);
+                    lastActivityMs.set(MasqueTcpFlow.NetPacketCodec.nowMs());
+                } catch (IOException ignored) {
+                    if (socket.isClosed()) {
+                        close();
+                    }
                 }
             }
         }
@@ -1003,6 +1139,11 @@ public final class MasqueUdpSession {
                 try {
                     socket.close();
                 } catch (Throwable ignored) {}
+                if (controlSocket != null) {
+                    try {
+                        controlSocket.close();
+                    } catch (Throwable ignored) {}
+                }
             }
         }
     }

@@ -68,6 +68,42 @@ public final class MasqueTcpFlow {
 
     private static final ConcurrentLinkedQueue<byte[]> RX_RING_POOL = new ConcurrentLinkedQueue<>();
     private static final AtomicInteger POOLED_RX_RING_COUNT = new AtomicInteger(0);
+    static final int TX_SLAB_BYTES = 1_500;
+    static final int TX_SLAB_POOL_CAP = 128;
+    private static final ConcurrentLinkedQueue<byte[]> TX_SLAB_POOL = new ConcurrentLinkedQueue<>();
+    private static final AtomicInteger POOLED_TX_SLAB_COUNT = new AtomicInteger(0);
+
+    static byte[] rentTxSlab() {
+        byte[] buf = TX_SLAB_POOL.poll();
+        if (buf != null) {
+            POOLED_TX_SLAB_COUNT.decrementAndGet();
+            return buf;
+        }
+        return new byte[TX_SLAB_BYTES];
+    }
+
+    static void releaseTxSlab(byte[] slab) {
+        if (slab == null || slab.length != TX_SLAB_BYTES) return;
+        while (true) {
+            int cur = POOLED_TX_SLAB_COUNT.get();
+            if (cur >= TX_SLAB_POOL_CAP) return;
+            if (POOLED_TX_SLAB_COUNT.compareAndSet(cur, cur + 1)) {
+                TX_SLAB_POOL.offer(slab);
+                return;
+            }
+        }
+    }
+
+    static int getPooledTxSlabCountForTest() {
+        return Math.max(0, POOLED_TX_SLAB_COUNT.get());
+    }
+
+    static void clearTxSlabPoolForTest() {
+        while (TX_SLAB_POOL.poll() != null) {
+            POOLED_TX_SLAB_COUNT.decrementAndGet();
+        }
+        POOLED_TX_SLAB_COUNT.set(0);
+    }
 
     public interface FlowListener {
         void onFlowClosed(MasqueTcpFlow flow, String reason);
@@ -453,7 +489,7 @@ public final class MasqueTcpFlow {
                 notifyReason = closeReason;
                 rxEof = true;
                 closed = true;
-                txUnacked.clear();
+                clearTxUnackedLocked();
                 rxOoo.clear();
                 rxOooBytes = 0;
                 if (rxCount == 0) {
@@ -501,6 +537,7 @@ public final class MasqueTcpFlow {
                                 if (first.retries == 0 && now >= first.firstSentMs) {
                                     updateRttSampleLocked(now - first.firstSentMs);
                                 }
+                                releaseTxSegSlab(first);
                             } else {
                                 break;
                             }
@@ -516,13 +553,13 @@ public final class MasqueTcpFlow {
                                 if (nextLost != null) {
                                     nextLost.retries++;
                                     nextLost.lastSentMs = now;
-                                    int pLen = nextLost.payload != null ? nextLost.payload.length : 0;
+                                    int pLen = nextLost.payLen;
                                     pktOut1PrevAdvFree = lastAdvertisedFree;
                                     pktOut1PrevPending = pendingAckSegs;
                                     pktOut1PrevSince = pendingAckSinceMs;
                                     pendingAckSegs = 0;
                                     pendingAckSinceMs = 0L;
-                                    pktOut1 = buildSegmentLocked(nextLost.seq, nextLost.payload, 0, pLen,
+                                    pktOut1 = buildSegmentLocked(nextLost.seq, nextLost.buf, nextLost.payOff, pLen,
                                             nextLost.flags, false, now);
                                 }
                             }
@@ -538,13 +575,13 @@ public final class MasqueTcpFlow {
                                 recoverSeq = sndNxt;
                                 head.retries++;
                                 head.lastSentMs = now;
-                                int pLen = head.payload != null ? head.payload.length : 0;
+                                int pLen = head.payLen;
                                 pktOut1PrevAdvFree = lastAdvertisedFree;
                                 pktOut1PrevPending = pendingAckSegs;
                                 pktOut1PrevSince = pendingAckSinceMs;
                                 pendingAckSegs = 0;
                                 pendingAckSinceMs = 0L;
-                                pktOut1 = buildSegmentLocked(head.seq, head.payload, 0, pLen,
+                                pktOut1 = buildSegmentLocked(head.seq, head.buf, head.payOff, pLen,
                                         head.flags, false, now);
                             }
                         }
@@ -572,7 +609,11 @@ public final class MasqueTcpFlow {
                         pktOut2PrevSince = pendingAckSinceMs;
                         pendingAckSegs = 0;
                         pendingAckSinceMs = 0L;
-                        pktOut2 = buildSegmentLocked(sndNxt, null, 0, 0, FLAG_ACK, false, now);
+                        byte[] ackSlab = rentTxSlab();
+                        pktOut2 = buildSegmentLocked(sndNxt, null, 0, 0, FLAG_ACK, false, now, ackSlab);
+                        if (pktOut2 != ackSlab) {
+                            releaseTxSlab(ackSlab);
+                        }
                     } else {
                         needsDelayedAck = true;
                     }
@@ -592,7 +633,10 @@ public final class MasqueTcpFlow {
             }
         }
         if (pktOut2 != null && carrier != null) {
-            if (!carrier.enqueueOwnedIpPacket(pktOut2, MasqueH2Carrier.TX_PRIO_CTRL_UDP_DNS)) {
+            boolean pooled2 = (pktOut2.length == TX_SLAB_BYTES);
+            int wireLen2 = pooled2 ? wirePacketLen(pktOut2) : pktOut2.length;
+            if (!carrier.enqueueOwnedIpPacket(pktOut2, wireLen2, pooled2, MasqueH2Carrier.TX_PRIO_CTRL_UDP_DNS)) {
+                if (pooled2) releaseTxSlab(pktOut2);
                 restoreAckState(pktOut2PrevAdvFree, pktOut2PrevPending, pktOut2PrevSince);
                 needsDelayedAck = true;
             }
@@ -608,7 +652,7 @@ public final class MasqueTcpFlow {
         int prevAdvFree = 0;
         int prevPending = 0;
         long prevSince = 0L;
-        long now = NetPacketCodec.nowMs();
+        long rxNow = NetPacketCodec.nowMs();
         synchronized (lock) {
             if (closed || !synAcked || pendingAckSegs <= 0) return;
             prevAdvFree = lastAdvertisedFree;
@@ -616,10 +660,19 @@ public final class MasqueTcpFlow {
             prevSince = pendingAckSinceMs;
             pendingAckSegs = 0;
             pendingAckSinceMs = 0L;
-            ackPkt = buildSegmentLocked(sndNxt, null, 0, 0, FLAG_ACK, false, now);
+            byte[] slab = rentTxSlab();
+            ackPkt = buildSegmentLocked(sndNxt, null, 0, 0, FLAG_ACK, false, rxNow, slab);
+            if (ackPkt != slab) {
+                releaseTxSlab(slab);
+            }
         }
         if (ackPkt != null && carrier != null) {
-            if (!carrier.enqueueOwnedIpPacket(ackPkt, MasqueH2Carrier.TX_PRIO_CTRL_UDP_DNS)) {
+            boolean pooled = (ackPkt.length == TX_SLAB_BYTES);
+            int wireLen = pooled ? (((ackPkt[0] >>> 4) & 0x0F) == 6
+                    ? (40 + (((ackPkt[4] & 0xFF) << 8) | (ackPkt[5] & 0xFF)))
+                    : (((ackPkt[2] & 0xFF) << 8) | (ackPkt[3] & 0xFF))) : ackPkt.length;
+            if (!carrier.enqueueOwnedIpPacket(ackPkt, wireLen, pooled, MasqueH2Carrier.TX_PRIO_CTRL_UDP_DNS)) {
+                if (pooled) releaseTxSlab(ackPkt);
                 restoreAckState(prevAdvFree, prevPending, prevSince);
             }
         }
@@ -662,7 +715,7 @@ public final class MasqueTcpFlow {
                 removeReason = closeReason;
                 closed = true;
                 rxEof = true;
-                txUnacked.clear();
+                clearTxUnackedLocked();
                 rxOoo.clear();
                 rxOooBytes = 0;
                 ringToReturn = detachRxRingLocked();
@@ -674,7 +727,7 @@ public final class MasqueTcpFlow {
                     removeReason = closeReason;
                     closed = true;
                     rxEof = true;
-                    txUnacked.clear();
+                    clearTxUnackedLocked();
                     rxOoo.clear();
                     rxOooBytes = 0;
                     ringToReturn = detachRxRingLocked();
@@ -692,7 +745,7 @@ public final class MasqueTcpFlow {
                 removeReason = closeReason;
                 closed = true;
                 rxEof = true;
-                txUnacked.clear();
+                clearTxUnackedLocked();
                 rxOoo.clear();
                 rxOooBytes = 0;
                 ringToReturn = detachRxRingLocked();
@@ -724,7 +777,7 @@ public final class MasqueTcpFlow {
                                 removeReason = closeReason;
                                 closed = true;
                                 rxEof = true;
-                                txUnacked.clear();
+                                clearTxUnackedLocked();
                                 rxOoo.clear();
                                 rxOooBytes = 0;
                                 ringToReturn = detachRxRingLocked();
@@ -735,8 +788,8 @@ public final class MasqueTcpFlow {
                                 head.lastSentMs = nowMs;
                                 inFastRecovery = false;
                                 retriedSeg = head;
-                                int pLen = head.payload != null ? head.payload.length : 0;
-                                rtxPkt = buildSegmentLocked(head.seq, head.payload, 0, pLen,
+                                int pLen = head.payLen;
+                                rtxPkt = buildSegmentLocked(head.seq, head.buf, head.payOff, pLen,
                                         head.flags, false, nowMs);
                             }
                         }
@@ -818,7 +871,7 @@ public final class MasqueTcpFlow {
                 closeReason = "local-close";
                 closed = true;
                 rxEof = true;
-                txUnacked.clear();
+                clearTxUnackedLocked();
                 rxOoo.clear();
                 rxOooBytes = 0;
                 ringToReturn = detachRxRingLocked();
@@ -880,7 +933,7 @@ public final class MasqueTcpFlow {
                 closeReason = effectiveReason;
                 closed = true;
                 rxEof = true;
-                txUnacked.clear();
+                clearTxUnackedLocked();
                 rxOoo.clear();
                 rxOooBytes = 0;
                 ringToReturn = detachRxRingLocked();
@@ -1238,13 +1291,46 @@ public final class MasqueTcpFlow {
         }
     }
 
+    private void clearTxUnackedLocked() {
+        TxSeg s;
+        while ((s = txUnacked.pollFirst()) != null) {
+            releaseTxSegSlab(s);
+        }
+    }
+
+    private static void releaseTxSegSlab(TxSeg seg) {
+        if (seg != null && seg.pooled && seg.buf != null) {
+            releaseTxSlab(seg.buf);
+        }
+    }
+
+    private static int wirePacketLen(byte[] pkt) {
+        if (pkt == null || pkt.length < 20) return pkt == null ? 0 : pkt.length;
+        int ver = (pkt[0] >>> 4) & 0x0F;
+        if (ver == 6 && pkt.length >= 40) {
+            return 40 + (((pkt[4] & 0xFF) << 8) | (pkt[5] & 0xFF));
+        }
+        return ((pkt[2] & 0xFF) << 8) | (pkt[3] & 0xFF);
+    }
+
     private byte[] buildSegmentLocked(long seq, byte[] payload, int payOff, int payLen,
                                       int flags, boolean synPkt, long nowMs) {
+        return buildSegmentLocked(seq, payload, payOff, payLen, flags, synPkt, nowMs, null);
+    }
+
+    private byte[] buildSegmentLocked(long seq, byte[] payload, int payOff, int payLen,
+                                      int flags, boolean synPkt, long nowMs, byte[] targetBuf) {
         int tsNow = (int) Math.max(1L, nowMs);
         int optLen = synPkt ? 20 : (hasPeerTs ? 12 : 0);
         int tcpLen = TCP_HDR_LEN + optLen + payLen;
         int ipTotal = ipHdrLen + tcpLen;
-        byte[] pkt = new byte[ipTotal];
+        byte[] pkt;
+        if (targetBuf != null && targetBuf.length >= ipTotal) {
+            pkt = targetBuf;
+            Arrays.fill(pkt, 0, ipHdrLen + TCP_HDR_LEN, (byte) 0);
+        } else {
+            pkt = new byte[ipTotal];
+        }
 
         if (ipv6) {
             pkt[0] = 0x60;
@@ -1334,6 +1420,7 @@ public final class MasqueTcpFlow {
 
     private final class FlowInputStream extends InputStream {
         private final byte[] singleByte = new byte[1];
+        private final byte[][] shrinkOut = new byte[1][];
 
         @Override
         public int read() throws IOException {
@@ -1353,7 +1440,7 @@ public final class MasqueTcpFlow {
             int prevPending = 0;
             long prevSince = 0L;
             byte[] ringToReturn = null;
-            byte[][] shrinkOut = new byte[1][];
+            byte[] shrunkRing = null;
 
             synchronized (lock) {
                 while (rxCount == 0 && !rxEof && !closed) {
@@ -1363,7 +1450,9 @@ public final class MasqueTcpFlow {
                         break;
                     }
                     try {
-                        lock.wait(2_500L);
+                        // CryoRadio (CG64) event-driven idle I/O: zero periodic wakeups;
+                        // onInboundPacket / closeGraceful / abort / onCarrierClosed always notifyAll().
+                        lock.wait();
                     } catch (InterruptedException ie) {
                         Thread.currentThread().interrupt();
                         return -1;
@@ -1373,7 +1462,10 @@ public final class MasqueTcpFlow {
                     ringToReturn = detachRxRingLocked();
                     return -1;
                 }
+                shrinkOut[0] = null;
                 copied = rxRingReadLocked(dst, off, len, shrinkOut);
+                shrunkRing = shrinkOut[0];
+                shrinkOut[0] = null;
                 lastActivityMs = NetPacketCodec.nowMs();
                 if (!rxOoo.isEmpty() && !rxEof && !closed) {
                     drainRxOooLocked();
@@ -1390,21 +1482,30 @@ public final class MasqueTcpFlow {
                         prevSince = pendingAckSinceMs;
                         pendingAckSegs = 0;
                         pendingAckSinceMs = 0L;
+                        byte[] slab = rentTxSlab();
                         windowAck = buildSegmentLocked(sndNxt, null, 0, 0, FLAG_ACK, false,
-                                NetPacketCodec.nowMs());
+                                NetPacketCodec.nowMs(), slab);
+                        if (windowAck != slab) {
+                            releaseTxSlab(slab);
+                        }
                     }
                 }
             }
 
-            if (shrinkOut[0] != null) {
-                returnRxRing(shrinkOut[0]);
+            if (shrunkRing != null) {
+                returnRxRing(shrunkRing);
             }
             if (ringToReturn != null) {
                 returnRxRing(ringToReturn);
             }
             if (windowAck != null && carrier != null) {
-                if (!carrier.enqueueOwnedIpPacket(windowAck,
+                boolean pooled = (windowAck.length == TX_SLAB_BYTES);
+                int wireLen = pooled ? (((windowAck[0] >>> 4) & 0x0F) == 6
+                        ? (40 + (((windowAck[4] & 0xFF) << 8) | (windowAck[5] & 0xFF)))
+                        : (((windowAck[2] & 0xFF) << 8) | (windowAck[3] & 0xFF))) : windowAck.length;
+                if (!carrier.enqueueOwnedIpPacket(windowAck, wireLen, pooled,
                         MasqueH2Carrier.TX_PRIO_CTRL_UDP_DNS)) {
+                    if (pooled) releaseTxSlab(windowAck);
                     restoreAckState(prevAdvFree, prevPending, prevSince);
                 }
             }
@@ -1467,6 +1568,7 @@ public final class MasqueTcpFlow {
                         continue;
                     }
                     byte[] pkt;
+                    int pktLen;
                     TxSeg seg;
                     int prevAdvFree;
                     int prevPending;
@@ -1496,23 +1598,28 @@ public final class MasqueTcpFlow {
                         long now = NetPacketCodec.nowMs();
                         lastActivityMs = now;
                         chunk = Math.min(effectiveMaxSeg, end - pos);
-                        byte[] segCopy = new byte[chunk];
-                        System.arraycopy(src, pos, segCopy, 0, chunk);
                         long segSeq = sndNxt;
                         sndNxt = (segSeq + chunk) & 0xFFFFFFFFL;
                         flags = (pos + chunk >= end) ? (FLAG_PSH | FLAG_ACK) : FLAG_ACK;
-                        seg = new TxSeg(segSeq, segCopy, flags, now);
-                        txUnacked.addLast(seg);
                         prevAdvFree = lastAdvertisedFree;
                         prevPending = pendingAckSegs;
                         prevSince = pendingAckSinceMs;
                         pendingAckSegs = 0;
                         pendingAckSinceMs = 0L;
-                        pkt = buildSegmentLocked(segSeq, segCopy, 0, chunk, flags, false, now);
+                        // CryoRadio (CG64): build IP+TCP segment directly from src into a single
+                        // immutable packet buffer owned by TxSeg (zero segCopy alloc, zero 2nd copy).
+                        // Control ACKs/TUN packets reuse the bounded 1500B TX_SLAB_POOL inside
+                        // packCoalescedDataFrameLocked so pooled slabs are never concurrently aliased.
+                        int optLen = hasPeerTs ? 12 : 0;
+                        int payStart = ipHdrLen + TCP_HDR_LEN + optLen;
+                        pktLen = payStart + chunk;
+                        pkt = buildSegmentLocked(segSeq, src, pos, chunk, flags, false, now, null);
+                        seg = new TxSeg(segSeq, pkt, payStart, chunk, flags, now, false);
+                        txUnacked.addLast(seg);
                     }
 
                     int prio = dataPriority(flags);
-                    if (!carrier.enqueueOwnedIpPacket(pkt, prio)) {
+                    if (!carrier.enqueueOwnedIpPacket(pkt, pktLen, false, prio)) {
                         synchronized (lock) {
                             if (txUnacked.peekLast() == seg) {
                                 txUnacked.removeLast();
@@ -1567,22 +1674,32 @@ public final class MasqueTcpFlow {
 
     private static final class TxSeg {
         final long seq;
-        final byte[] payload;
+        final byte[] buf;
+        final int payOff;
+        final int payLen;
         final int flags;
         final long firstSentMs;
+        final boolean pooled;
         long lastSentMs;
         int retries;
 
         TxSeg(long seq, byte[] payload, int flags, long sentMs) {
+            this(seq, payload, 0, payload != null ? payload.length : 0, flags, sentMs, false);
+        }
+
+        TxSeg(long seq, byte[] buf, int payOff, int payLen, int flags, long sentMs, boolean pooled) {
             this.seq = seq;
-            this.payload = payload;
+            this.buf = buf;
+            this.payOff = payOff;
+            this.payLen = payLen;
             this.flags = flags;
             this.firstSentMs = sentMs;
             this.lastSentMs = sentMs;
+            this.pooled = pooled;
         }
 
         long endSeq() {
-            int len = payload != null ? payload.length : 0;
+            int len = payLen;
             if ((flags & (FLAG_SYN | FLAG_FIN)) != 0) len += 1;
             return (seq + len) & 0xFFFFFFFFL;
         }
@@ -1762,18 +1879,29 @@ public final class MasqueTcpFlow {
 
         static byte[] buildIpv4UdpPacket(byte[] srcIp, byte[] dstIp, int srcPort, int dstPort,
                                          byte[] payload, int payOff, int payLen) {
+            int total = IP_HDR_LEN + 8 + payLen;
+            byte[] pkt = new byte[total];
+            buildIpv4UdpPacketInto(pkt, srcIp, dstIp, srcPort, dstPort, payload, payOff, payLen);
+            return pkt;
+        }
+
+        static int buildIpv4UdpPacketInto(byte[] pkt, byte[] srcIp, byte[] dstIp, int srcPort, int dstPort,
+                                          byte[] payload, int payOff, int payLen) {
             int udpLen = 8 + payLen;
             int total = IP_HDR_LEN + udpLen;
-            byte[] pkt = new byte[total];
             int ipId = NEXT_IP_ID.getAndIncrement() & 0xFFFF;
             pkt[0] = 0x45;
+            pkt[1] = 0;
             pkt[2] = (byte) (total >>> 8);
             pkt[3] = (byte) total;
             pkt[4] = (byte) (ipId >>> 8);
             pkt[5] = (byte) ipId;
             pkt[6] = 0x40;
+            pkt[7] = 0;
             pkt[8] = 63;
             pkt[9] = 17;
+            pkt[10] = 0;
+            pkt[11] = 0;
             System.arraycopy(srcIp, 0, pkt, 12, 4);
             System.arraycopy(dstIp, 0, pkt, 16, 4);
             int ipSum = ipChecksum(pkt, 0, IP_HDR_LEN);
@@ -1786,6 +1914,8 @@ public final class MasqueTcpFlow {
             pkt[23] = (byte) dstPort;
             pkt[24] = (byte) (udpLen >>> 8);
             pkt[25] = (byte) udpLen;
+            pkt[26] = 0;
+            pkt[27] = 0;
             if (payLen > 0) {
                 System.arraycopy(payload, payOff, pkt, 28, payLen);
             }
@@ -1793,7 +1923,7 @@ public final class MasqueTcpFlow {
             if (udpSum == 0) udpSum = 0xFFFF; // RFC 768
             pkt[26] = (byte) (udpSum >>> 8);
             pkt[27] = (byte) udpSum;
-            return pkt;
+            return total;
         }
     }
 }

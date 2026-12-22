@@ -103,33 +103,213 @@ public final class ColgramSpamGuard {
         final int points;
         final String label;
         final boolean strong;
+        final String[] stems;
 
-        LexiconRule(String regex, int points, String label, boolean strong) {
+        LexiconRule(String regex, int points, String label, boolean strong, String... stems) {
             this.pattern = p(regex);
             this.points = points;
             this.label = label;
             this.strong = strong;
+            this.stems = stems;
+        }
+
+        boolean mayMatch(String lowerText) {
+            if (stems == null || stems.length == 0) return true;
+            for (String s : stems) {
+                if (lowerText.indexOf(s) >= 0) return true;
+            }
+            return false;
         }
     }
 
     private static final LexiconRule[] SPAM_LEXICON = {
-            new LexiconRule("\\bзвезд\\w*|\\bstars?\\b|\\bzvezd\\w*", 20, "stars", false),
-            new LexiconRule("\\bтон\\w{0,2}\\b|\\bton\\b|\\busdt\\b|\\bbtc\\b|\\beth\\b|крипт\\w*|\\bp2p\\b|обменник\\w*|биткоин\\w*|\\bbitcoin\\w*|\\bcrypto\\w*|\\bairdrop\\w*|\\bтокен\\w*|\\btokens?\\b", 20, "crypto", false),
-            new LexiconRule("\\bнфт\\b|\\bnft\\w*|подар(?:ок|ки|ков|ками|ке|очки)\\b|\\bфлор\\w*|\\bgifts?\\b", 20, "nft_gifts", false),
-            new LexiconRule("\\bголд\\w*|\\bgold\\b|\\bробукс\\w*|\\bгемы\\b|\\bдонат\\w*", 15, "game_currency", false),
-            new LexiconRule("аккаунт\\w*|\\bакк(?:и|а|ов)?\\b|\\bсессии\\b|\\btdata\\b|виртуальн\\w*\\s+номер\\w*|\\bпремиум\\w*|\\bpremium\\b|\\bпремк\\w*|\\bбуст(?:ы|ов)?\\b|\\busernames?\\b", 20, "tg_goods", false),
-            new LexiconRule("\\bфиз(?:\\s*номер\\w*|\\s*сим\\w*|\\s*акк\\w*|ы|ов)?\\b|\\bе?-?сим(?:ки|ок|ка)?\\b|\\besim\\b|\\bсимк\\w*|\\bсим[-\\s]*карт\\w*|\\bнерег\\w*|\\bпод\\s+рег\\w*|\\bпри[её]м\\s+смс\\b|\\bотлеж\\w*\\b", 25, "sim_numbers", false),
-            new LexiconRule("заработ\\w*(?:\\s+(?:в\\s+день|в\\s+неделю|от\\s+\\d+|онлайн|на\\s+(?:крипт\\w*|удален\\w*)))?|зарабат\\w*|криптосигнал\\w*|сигнал\\w*\\s+(?:на\\s+)?(?:фьючерс\\w*|трейд\\w*|крипт\\w*|бинар\\w*)|памп\\w*\\s+канал\\w*|вип\\s*сигнал\\w*|\\bворк\\w*|\\bдоход\\w*(?:\\s+от\\s+\\d+)?|пассивн\\w*|без\\s+вложени\\w*|подработк\\w*|удаленн\\w*\\s+(?:работ\\w*|основ\\w*|заработ\\w*)|\\bопыт\\s+не\\s+нужен\\b|\\bбез\\s+опыта\\b|\\bот\\s+18\\s+лет\\b|\\bваканси(?:я|и)\\b|\\bтребу(?:ю|е)тся\\b|набор\\s+(?:в\\s+команду|людей|сотрудник\\w*)|момент(?:альн\\w*)?\\s+оплат\\w*|выплат\\w*\\s+(?:от|до|сразу|момент\\w*|кажд\\w*)|выгодн\\w*\\s+(?:тем\\w*|услови\\w*|курс\\w*)|репутац\\w*\\s+в\\s+тим\\w*|(?<!\\w)\\+rep\\b|\\bпрофит\\w*|инвест\\w*|\\bearn\\w*|\\bprofit\\w*|\\binvest\\w*|\\bсхем[ауы]\\b|\\bарбитраж\\w*", 35, "earnings", true),
-            new LexiconRule("казино|\\bcasino\\b|\\bkazino\\b|\\bказик\\w*|гемблинг|\\bazart\\b|\\b1win\\b|\\bstake\\b|ставк[иа]\\b(?:\\s+на\\s+спорт)?|букмекер\\w*|фриспин\\w*|промокод\\w*|джекпот\\w*|рулетк\\w*|прогноз\\w*\\s+на\\s+(?:спорт|матч)|\\bслоты\\b|\\bbet\\b|\\bбеттинг\\w*", 35, "gambling", true),
-            new LexiconRule("\\bинтим\\w*|\\b18\\s*\\+|\\bэро\\b|\\bслив\\w*|\\bприват\\w*\\s+канал|\\bonlyfans\\b|\\bнюдс\\w*|\\bnudes?\\b", 35, "adult", true),
-            new LexiconRule("\\bклик(?:и|ов)\\b|\\bпросмотр(?:ы|ов)\\b\\s+(?:на|для)|\\bнакрутк\\w*|\\bподписчик(?:и|ов)\\b\\s+(?:на|в|для)", 20, "smm", false),
-            new LexiconRule("\\bвербовк\\w*|\\bдроп\\w*\\b|\\bобнал\\w*|\\bкарты?\\s+(?:физ|юр)", 30, "fraud", true),
-            new LexiconRule("выиграл\\w*|выигрыш\\w*|\\bприз\\w*|розыгрыш\\w*|халяв\\w*|\\bраздач\\w*|\\bраздаю\\b|бесплатн\\w*|\\bgiveaway\\w*|\\bбонус\\w*|получи(?:ть|те)?\\s+(?:приз|бонус|подарок|деньги)", 25, "prize", false),
-            new LexiconRule("пиар\\w*\\s+в\\s+\\d+|\\b\\d+\\s+чат(?:ах|ов|а)\\b|прода(?:м|ю)\\s+рекламу\\s+в\\s+(?:чат|канал|\\d)|взаимн\\w*\\s+пиар\\w*|\\bвп\\b|рассылк\\w*\\s+по\\s+(?:чатам|лс|базе)|\\bинвайт\\w*|\\bрепост(?:ы|ов)?\\s*:|\\bкуплю\\s+чат\\w*", 25, "ad_services", false),
-            new LexiconRule("делаю\\s+(?:ботов|бота|сайт\\w*|дизайн\\w*|аватар\\w*|монтаж\\w*|рекламу)|на\\s+заказ\\b|\\bуслуг\\w*|разработ\\w*\\s+(?:бот|сайт)\\w*", 20, "services", false),
-            new LexiconRule("\\b(?:мой|мою|наш|нашу)\\s+(?:канал\\w*|чат\\w*|бот\\w*|магазин\\w*|проект\\w*|групп\\w*)|\\bподпис(?:ывайся|ывайтесь|ись|итесь)\\b|\\bжми\\s+(?:сюда|ниже|на\\s+кнопку|по\\s+кнопке)\\b|\\bпереходи\\s+(?:сюда|по\\s+ссылке|в\\s+канал|в\\s+бот)\\b|\\bуспей\\s+(?:забрать|подписаться|войти)\\b|\\bзаход(?:и|ите)\\b|\\bвступ(?:ай|айте)\\b|\\bзалета(?:й|йте)\\b|\\bjoin\\s+(?:my|our|us)\\b|\\bsubscribe\\b", 25, "self_promo", false),
-            new LexiconRule("\\bsteam\\b|\\bстим\\w*|пополнени\\w*|\\bбаланс\\w*|\\bпродаж[уеа]\\b|\\bзаказам\\b|открыт\\s+к\\s+заказам|всегда\\s+на\\s+связи|\\bгаранти[яию]\\b|\\bгифт\\w*|\\bpsn\\b|\\bxbox\\b|\\bcs2\\b|\\bcs:?go\\b|\\bvalorant\\b|\\bвалорант\\w*|\\bпополн(?:ю|яю|ить)\\b", 25, "gaming_topup", false)
+            new LexiconRule("\\bзвезд\\w*|\\bstars?\\b|\\bzvezd\\w*", 20, "stars", false,
+                    "звезд", "star", "zvezd"),
+            new LexiconRule("\\bтон\\w{0,2}\\b|\\bton\\b|\\busdt\\b|\\bbtc\\b|\\beth\\b|крипт\\w*|\\bp2p\\b|обменник\\w*|биткоин\\w*|\\bbitcoin\\w*|\\bcrypto\\w*|\\bairdrop\\w*|\\bтокен\\w*|\\btokens?\\b", 20, "crypto", false,
+                    "тон", "ton", "usdt", "btc", "eth", "крипт", "p2p", "обменник", "биткоин", "bitcoin", "crypto", "airdrop", "токен", "token"),
+            new LexiconRule("\\bнфт\\b|\\bnft\\w*|подар(?:ок|ки|ков|ками|ке|очки)\\b|\\bфлор\\w*|\\bgifts?\\b", 20, "nft_gifts", false,
+                    "нфт", "nft", "подар", "флор", "gift"),
+            new LexiconRule("\\bголд\\w*|\\bgold\\b|\\bробукс\\w*|\\bгемы\\b|\\bдонат\\w*", 15, "game_currency", false,
+                    "голд", "gold", "робукс", "гемы", "донат"),
+            new LexiconRule("аккаунт\\w*|\\bакк(?:и|а|ов)?\\b|\\bсессии\\b|\\btdata\\b|виртуальн\\w*\\s+номер\\w*|\\bпремиум\\w*|\\bpremium\\b|\\bпремк\\w*|\\bбуст(?:ы|ов)?\\b|\\busernames?\\b", 20, "tg_goods", false,
+                    "акк", "сессии", "tdata", "виртуальн", "премиум", "premium", "премк", "буст", "username"),
+            new LexiconRule("\\bфиз(?:\\s*номер\\w*|\\s*сим\\w*|\\s*акк\\w*|ы|ов)?\\b|\\bе?-?сим(?:ки|ок|ка)?\\b|\\besim\\b|\\bсимк\\w*|\\bсим[-\\s]*карт\\w*|\\bнерег\\w*|\\bпод\\s+рег\\w*|\\bпри[её]м\\s+смс\\b|\\bотлеж\\w*\\b", 25, "sim_numbers", false,
+                    "физ", "сим", "esim", "нерег", "под ", "под\t", "под\n", "прием", "приём", "отлеж"),
+            new LexiconRule("заработ\\w*(?:\\s+(?:в\\s+день|в\\s+неделю|от\\s+\\d+|онлайн|на\\s+(?:крипт\\w*|удален\\w*)))?|зарабат\\w*|криптосигнал\\w*|сигнал\\w*\\s+(?:на\\s+)?(?:фьючерс\\w*|трейд\\w*|крипт\\w*|бинар\\w*)|памп\\w*\\s+канал\\w*|вип\\s*сигнал\\w*|\\bворк\\w*|\\bдоход\\w*(?:\\s+от\\s+\\d+)?|пассивн\\w*|без\\s+вложени\\w*|подработк\\w*|удаленн\\w*\\s+(?:работ\\w*|основ\\w*|заработ\\w*)|\\bопыт\\s+не\\s+нужен\\b|\\bбез\\s+опыта\\b|\\bот\\s+18\\s+лет\\b|\\bваканси(?:я|и)\\b|\\bтребу(?:ю|е)тся\\b|набор\\s+(?:в\\s+команду|людей|сотрудник\\w*)|момент(?:альн\\w*)?\\s+оплат\\w*|выплат\\w*\\s+(?:от|до|сразу|момент\\w*|кажд\\w*)|выгодн\\w*\\s+(?:тем\\w*|услови\\w*|курс\\w*)|репутац\\w*\\s+в\\s+тим\\w*|(?<!\\w)\\+rep\\b|\\bпрофит\\w*|инвест\\w*|\\bearn\\w*|\\bprofit\\w*|\\binvest\\w*|\\bсхем[ауы]\\b|\\bарбитраж\\w*", 35, "earnings", true,
+                    "заработ", "зарабат", "сигнал", "памп", "ворк", "доход", "пассивн", "вложени", "подработк", "удаленн", "опыт", "18", "ваканси", "требу", "набор", "момент", "выплат", "выгодн", "репутац", "+rep", "профит", "инвест", "earn", "profit", "invest", "схем", "арбитраж"),
+            new LexiconRule("казино|\\bcasino\\b|\\bkazino\\b|\\bказик\\w*|гемблинг|\\bazart\\b|\\b1win\\b|\\bstake\\b|ставк[иа]\\b(?:\\s+на\\s+спорт)?|букмекер\\w*|фриспин\\w*|промокод\\w*|джекпот\\w*|рулетк\\w*|прогноз\\w*\\s+на\\s+(?:спорт|матч)|\\bслоты\\b|\\bbet\\b|\\bбеттинг\\w*", 35, "gambling", true,
+                    "казин", "casino", "kazino", "казик", "гемблинг", "azart", "1win", "stake", "ставк", "букмекер", "фриспин", "промокод", "джекпот", "рулетк", "прогноз", "слоты", "bet", "беттинг"),
+            new LexiconRule("\\bинтим\\w*|\\b18\\s*\\+|\\bэро\\b|\\bслив\\w*|\\bприват\\w*\\s+канал|\\bonlyfans\\b|\\bнюдс\\w*|\\bnudes?\\b", 35, "adult", true,
+                    "интим", "18", "эро", "слив", "приват", "onlyfans", "нюдс", "nude"),
+            new LexiconRule("\\bклик(?:и|ов)\\b|\\bпросмотр(?:ы|ов)\\b\\s+(?:на|для)|\\bнакрутк\\w*|\\bподписчик(?:и|ов)\\b\\s+(?:на|в|для)", 20, "smm", false,
+                    "клик", "просмотр", "накрутк", "подписчик"),
+            new LexiconRule("\\bвербовк\\w*|\\bдроп\\w*\\b|\\bобнал\\w*|\\bкарты?\\s+(?:физ|юр)", 30, "fraud", true,
+                    "вербовк", "дроп", "обнал", "карт"),
+            new LexiconRule("выиграл\\w*|выигрыш\\w*|\\bприз\\w*|розыгрыш\\w*|халяв\\w*|\\bраздач\\w*|\\bраздаю\\b|бесплатн\\w*|\\bgiveaway\\w*|\\bбонус\\w*|получи(?:ть|те)?\\s+(?:приз|бонус|подарок|деньги)", 25, "prize", false,
+                    "выигр", "приз", "розыгрыш", "халяв", "раздач", "раздаю", "бесплатн", "giveaway", "бонус", "получи"),
+            new LexiconRule("пиар\\w*\\s+в\\s+\\d+|\\b\\d+\\s+чат(?:ах|ов|а)\\b|прода(?:м|ю)\\s+рекламу\\s+в\\s+(?:чат|канал|\\d)|взаимн\\w*\\s+пиар\\w*|\\bвп\\b|рассылк\\w*\\s+по\\s+(?:чатам|лс|базе)|\\bинвайт\\w*|\\bрепост(?:ы|ов)?\\s*:|\\bкуплю\\s+чат\\w*", 25, "ad_services", false,
+                    "пиар", "чат", "рекламу", "вп", "рассылк", "инвайт", "репост"),
+            new LexiconRule("делаю\\s+(?:ботов|бота|сайт\\w*|дизайн\\w*|аватар\\w*|монтаж\\w*|рекламу)|на\\s+заказ\\b|\\bуслуг\\w*|разработ\\w*\\s+(?:бот|сайт)\\w*", 20, "services", false,
+                    "делаю", "заказ", "услуг", "разработ"),
+            new LexiconRule("\\b(?:мой|мою|наш|нашу)\\s+(?:канал\\w*|чат\\w*|бот\\w*|магазин\\w*|проект\\w*|групп\\w*)|\\bподпис(?:ывайся|ывайтесь|ись|итесь)\\b|\\bжми\\s+(?:сюда|ниже|на\\s+кнопку|по\\s+кнопке)\\b|\\bпереходи\\s+(?:сюда|по\\s+ссылке|в\\s+канал|в\\s+бот)\\b|\\bуспей\\s+(?:забрать|подписаться|войти)\\b|\\bзаход(?:и|ите)\\b|\\bвступ(?:ай|айте)\\b|\\bзалета(?:й|йте)\\b|\\bjoin\\s+(?:my|our|us)\\b|\\bsubscribe\\b", 25, "self_promo", false,
+                    "мой", "мою", "наш", "подпис", "жми", "переходи", "успей", "заход", "вступ", "залета", "join", "subscribe"),
+            new LexiconRule("\\bsteam\\b|\\bстим\\w*|пополнени\\w*|\\bбаланс\\w*|\\bпродаж[уеа]\\b|\\bзаказам\\b|открыт\\s+к\\s+заказам|всегда\\s+на\\s+связи|\\bгаранти[яию]\\b|\\bгифт\\w*|\\bpsn\\b|\\bxbox\\b|\\bcs2\\b|\\bcs:?go\\b|\\bvalorant\\b|\\bвалорант\\w*|\\bпополн(?:ю|яю|ить)\\b", 25, "gaming_topup", false,
+                    "steam", "стим", "пополн", "баланс", "продаж", "заказ", "связи", "гаранти", "гифт", "psn", "xbox", "cs2", "cs", "valorant", "валорант")
     };
+
+    private static final String[] SALE_VERB_STEMS = {
+            "прода", "скуп", "куп", "покупа", "обмен", "сда", "предлага", "оказыва", "отда",
+            "дарю", "разда", "делаю", "помогу", "ищ", "требу", "нужны", "принима", "прием",
+            "приём", "возьму", "момент", "выплат", "выгодн", "открыт", "связи", "пополн",
+            "обращайтесь", "дешев", "недорого", "курсу", "рынка", "наличии", "цена", "прайс",
+            "sell", "buy", "cheap"
+    };
+    private static final String[] SELLER_ASK_STEMS = {
+            "купи", "покупай", "закаж", "заказыва", "нужн", "хочешь", "хотите"
+    };
+
+    private static final int CF_NON_BMP = 1;
+    private static final int CF_FANCY_OR_COMPAT = 1 << 1;
+    private static final int CF_AT = 1 << 2;
+    private static final int CF_SLASH = 1 << 3;
+    private static final int CF_DIGIT = 1 << 4;
+    private static final int CF_SPACED_SEP = 1 << 5;
+    private static final int CF_CYR = 1 << 6;
+    private static final int CF_LAT = 1 << 7;
+    private static final int CF_GREEK_OR_SMALLCAPS = 1 << 8;
+    private static final int CF_HASH = 1 << 9;
+    private static final int CF_COLON_EQ = 1 << 10;
+    private static final int CF_QUESTION = 1 << 11;
+    private static final int CF_NEWLINE = 1 << 12;
+    private static final int CF_GHOST = 1 << 13;
+    private static final int CF_UPPER = 1 << 14;
+    private static final int CF_YO = 1 << 15;
+    private static final int CF_SPACED_WS_CANDIDATE = 1 << 16;
+
+    private static boolean containsAnyStem(String lowerText, String[] stems) {
+        for (String s : stems) {
+            if (lowerText.indexOf(s) >= 0) return true;
+        }
+        return false;
+    }
+
+    private static boolean isGhostChar(char c) {
+        return c == '\u00ad' || c == '\u034f' || c == '\u061c'
+                || c == '\u200b' || c == '\u200c' || c == '\u200e' || c == '\u200f'
+                || (c >= '\u202a' && c <= '\u202e')
+                || (c >= '\u2060' && c <= '\u2064')
+                || (c >= '\u2066' && c <= '\u206f')
+                || c == '\ufeff' || c == '\u180e' || c == '\u3164'
+                || c == '\u115f' || c == '\u1160' || c == '\u2800' || c == '\uffa0';
+    }
+
+    private static boolean isSmallCapsOrGreekChar(char c) {
+        return (c >= '\u0370' && c <= '\u03ff')
+                || (c >= '\u1d00' && c <= '\u1d2b')
+                || c == '\u0262' || c == '\u026a' || c == '\u0274'
+                || c == '\u0280' || c == '\u028f' || c == '\u0299'
+                || c == '\u029c' || c == '\u029f';
+    }
+
+    private static boolean isSpacedSepChar(char c) {
+        return c == '.' || c == '-' || c == '_' || c == '*'
+                || c == '\u2022' || c == '|' || c == '\u00b7' || c == '~' || c == '/' || c == '\\';
+    }
+
+    /** Single O(N) zero-allocation character-classification pass guarding NFKC & regex dispatch. */
+    private static int classifyChars(String s) {
+        if (s == null || s.isEmpty()) return 0;
+        int flags = 0;
+        int n = s.length();
+        int singleCyrSpaceChain = 0;
+        for (int i = 0; i < n; i++) {
+            char c = s.charAt(i);
+            if (c < 0x80) {
+                if (c >= 'a' && c <= 'z') {
+                    flags |= CF_LAT;
+                } else if (c >= 'A' && c <= 'Z') {
+                    flags |= CF_LAT | CF_UPPER;
+                } else if (c >= '0' && c <= '9') {
+                    flags |= CF_DIGIT;
+                } else if (c == '@') {
+                    flags |= CF_AT;
+                } else if (c == '/') {
+                    flags |= CF_SLASH | CF_SPACED_SEP;
+                } else if (c == '#') {
+                    flags |= CF_HASH;
+                } else if (c == ':' || c == '=') {
+                    flags |= CF_COLON_EQ;
+                } else if (c == '?') {
+                    flags |= CF_QUESTION;
+                } else if (c == '\n' || c == '\r') {
+                    flags |= CF_NEWLINE;
+                } else if (c == '.' || c == '-' || c == '_' || c == '*' || c == '|' || c == '~' || c == '\\') {
+                    flags |= CF_SPACED_SEP;
+                }
+                if (c == ' ') {
+                    // Track "а б в г" single-Cyrillic space runs accurately without allocating.
+                    if (singleCyrSpaceChain == 1 || singleCyrSpaceChain == 3 || singleCyrSpaceChain == 5) {
+                        singleCyrSpaceChain++;
+                    } else {
+                        singleCyrSpaceChain = 0;
+                    }
+                } else {
+                    singleCyrSpaceChain = 0;
+                }
+                continue;
+            }
+            if (Character.isSurrogate(c)) {
+                flags |= CF_NON_BMP | CF_FANCY_OR_COMPAT;
+                singleCyrSpaceChain = 0;
+                continue;
+            }
+            if ((c >= 'а' && c <= 'я') || (c >= 'А' && c <= 'Я')) {
+                flags |= CF_CYR;
+                if (c <= 'Я') flags |= CF_UPPER;
+                if (singleCyrSpaceChain == 0 || singleCyrSpaceChain == 2 || singleCyrSpaceChain == 4 || singleCyrSpaceChain == 6) {
+                    singleCyrSpaceChain++;
+                    if (singleCyrSpaceChain >= 7) {
+                        flags |= CF_SPACED_WS_CANDIDATE;
+                    }
+                } else {
+                    singleCyrSpaceChain = 0;
+                }
+                continue;
+            }
+            if (c == 'ё' || c == 'Ё') {
+                flags |= CF_CYR | CF_YO;
+                if (c == 'Ё') flags |= CF_UPPER;
+                if (singleCyrSpaceChain == 0 || singleCyrSpaceChain == 2 || singleCyrSpaceChain == 4 || singleCyrSpaceChain == 6) {
+                    singleCyrSpaceChain++;
+                    if (singleCyrSpaceChain >= 7) {
+                        flags |= CF_SPACED_WS_CANDIDATE;
+                    }
+                } else {
+                    singleCyrSpaceChain = 0;
+                }
+                continue;
+            }
+            singleCyrSpaceChain = 0;
+            if (isGhostChar(c)) {
+                flags |= CF_GHOST;
+            }
+            if (isSmallCapsOrGreekChar(c)) {
+                flags |= CF_GREEK_OR_SMALLCAPS | CF_FANCY_OR_COMPAT;
+            } else if (isSpacedSepChar(c)) {
+                flags |= CF_SPACED_SEP;
+            }
+            // Any non-ASCII character outside standard BMP Cyrillic/common punctuation may decompose under NFKC
+            // (e.g. combining marks U+0300+, fullwidth U+FF01..FF5E, enclosed alphanumerics, superscripts, ligatures, etc.)
+            if (c >= 0x00A0 && !(c == '₽' || c == '€' || c == '—' || c == '–' || c == '«' || c == '»'
+                    || c == '„' || c == '“' || c == '”' || c == '’' || c == '‘' || c == '№'
+                    || c == '•' || c == '·' || c == '✅' || c == '✔' || c == '❗' || c == '❕'
+                    || c == '⭐' || c == '⚡' || c == '⚠' || c == '✉' || c == '☎' || c == '✍'
+                    || c == '➡' || c == '⬇' || c == '‼')) {
+                flags |= CF_FANCY_OR_COMPAT;
+            }
+        }
+        return flags;
+    }
 
     private static final Set<String> BUYER_BLOCKING_TOPICS = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
             "earnings", "gambling", "adult", "fraud", "prize", "self_promo",
@@ -358,44 +538,88 @@ public final class ColgramSpamGuard {
 
     /** NFKC + spaced-letter collapse + lookalike homoglyph folding while keeping URLs/@handles intact. */
     public static NormalizedResult normalizeText(String raw) {
-        Set<String> flags = new LinkedHashSet<>();
-        if (raw == null || raw.isEmpty()) return new NormalizedResult("", flags);
+        return normalizeTextWithFlags(raw, classifyChars(raw));
+    }
 
-        for (int i = 0; i < raw.length(); ) {
-            int cp = raw.codePointAt(i);
-            for (int[] range : FANCY_RANGES) {
-                if (cp >= range[0] && cp <= range[1]) {
-                    flags.add("fancy_font");
-                    break;
-                }
+    private static NormalizedResult normalizeTextWithFlags(String raw, int cf) {
+        if (raw == null || raw.isEmpty()) return new NormalizedResult("", Collections.emptySet());
+
+        // Zero-alloc fast path for plain BMP single-script non-spaced text (100% bit-identical to full path).
+        boolean plainBmp = (cf & (CF_NON_BMP | CF_FANCY_OR_COMPAT | CF_GREEK_OR_SMALLCAPS)) == 0;
+        boolean mixedOrDigitCyr = (cf & CF_CYR) != 0 && (cf & (CF_LAT | CF_DIGIT | CF_GREEK_OR_SMALLCAPS)) != 0;
+        if (plainBmp && (cf & (CF_SPACED_SEP | CF_SPACED_WS_CANDIDATE)) == 0 && !mixedOrDigitCyr) {
+            String t = raw;
+            if ((cf & CF_UPPER) != 0) {
+                t = t.toLowerCase(Locale.ROOT);
             }
-            i += Character.charCount(cp);
-        }
-        if (!flags.contains("fancy_font") && PHONETIC_SMALLCAPS_RE.matcher(raw).find()) {
-            flags.add("fancy_font");
+            if ((cf & CF_YO) != 0) {
+                t = t.replace('ё', 'е');
+            }
+            return new NormalizedResult(t, Collections.emptySet());
         }
 
-        String t = Normalizer.normalize(raw, Normalizer.Form.NFKC).toLowerCase(Locale.ROOT).replace('ё', 'е');
-        Matcher spacedM = SPACED_RE.matcher(t);
-        StringBuffer sb1 = new StringBuffer(t.length());
-        while (spacedM.find()) {
-            flags.add("spaced_letters");
-            spacedM.appendReplacement(sb1, Matcher.quoteReplacement(
-                    SPACED_STRIP_RE.matcher(spacedM.group(0)).replaceAll("")));
+        Set<String> flags = new LinkedHashSet<>();
+        if ((cf & (CF_NON_BMP | CF_FANCY_OR_COMPAT)) != 0) {
+            for (int i = 0; i < raw.length(); ) {
+                int cp = raw.codePointAt(i);
+                for (int[] range : FANCY_RANGES) {
+                    if (cp >= range[0] && cp <= range[1]) {
+                        flags.add("fancy_font");
+                        break;
+                    }
+                }
+                i += Character.charCount(cp);
+            }
+            if (!flags.contains("fancy_font") && (cf & CF_GREEK_OR_SMALLCAPS) != 0
+                    && PHONETIC_SMALLCAPS_RE.matcher(raw).find()) {
+                flags.add("fancy_font");
+            }
         }
-        spacedM.appendTail(sb1);
-        t = sb1.toString();
 
-        Matcher spacedWsM = SPACED_WS_RE.matcher(t);
-        StringBuffer sb2 = new StringBuffer(t.length());
-        while (spacedWsM.find()) {
-            flags.add("spaced_letters");
-            spacedWsM.appendReplacement(sb2, Matcher.quoteReplacement(spacedWsM.group(0).replace(" ", "")));
+        String t;
+        if (plainBmp) {
+            t = (cf & CF_UPPER) != 0 ? raw.toLowerCase(Locale.ROOT) : raw;
+            if ((cf & CF_YO) != 0) {
+                t = t.replace('ё', 'е');
+            }
+        } else {
+            t = Normalizer.normalize(raw, Normalizer.Form.NFKC).toLowerCase(Locale.ROOT).replace('ё', 'е');
         }
-        spacedWsM.appendTail(sb2);
-        t = sb2.toString();
 
-        boolean hasCyrContext = CYR_RE.matcher(t).find();
+        if (!plainBmp || (cf & CF_SPACED_SEP) != 0) {
+            Matcher spacedM = SPACED_RE.matcher(t);
+            if (spacedM.find()) {
+                StringBuffer sb1 = new StringBuffer(t.length());
+                do {
+                    flags.add("spaced_letters");
+                    spacedM.appendReplacement(sb1, Matcher.quoteReplacement(
+                            SPACED_STRIP_RE.matcher(spacedM.group(0)).replaceAll("")));
+                } while (spacedM.find());
+                spacedM.appendTail(sb1);
+                t = sb1.toString();
+            }
+        }
+
+        if (!plainBmp || (cf & CF_SPACED_WS_CANDIDATE) != 0) {
+            Matcher spacedWsM = SPACED_WS_RE.matcher(t);
+            if (spacedWsM.find()) {
+                StringBuffer sb2 = new StringBuffer(t.length());
+                do {
+                    flags.add("spaced_letters");
+                    spacedWsM.appendReplacement(sb2, Matcher.quoteReplacement(spacedWsM.group(0).replace(" ", "")));
+                } while (spacedWsM.find());
+                spacedWsM.appendTail(sb2);
+                t = sb2.toString();
+            }
+        }
+
+        boolean hasCyrContext = plainBmp ? ((cf & CF_CYR) != 0) : CYR_RE.matcher(t).find();
+        if (plainBmp && !mixedOrDigitCyr) {
+            return new NormalizedResult(t, flags);
+        }
+        if ((cf & (CF_AT | CF_SLASH)) == 0 && plainBmp) {
+            return new NormalizedResult(foldWords(t, flags, hasCyrContext), flags);
+        }
         StringBuilder out = new StringBuilder(t.length());
         int pos = 0;
         Matcher maskM = MASK_RE.matcher(t);
@@ -730,7 +954,10 @@ public final class ColgramSpamGuard {
         if (isTinyCleanFastSkip(text, meta, pingKind, isPing, hiddenOrMassEntity, hasInlineUrlButtons, hasUrlEntity)) {
             return SHORT_CLEAN_FAST_REPORT;
         }
-        NormalizedResult combined = normalizeText(meta.isEmpty() ? text : (text + "\n" + meta));
+        String combinedInput = meta.isEmpty() ? text : (text + "\n" + meta);
+        int cf = classifyChars(combinedInput);
+        NormalizedResult combined = normalizeTextWithFlags(combinedInput, cf);
+        int normCf = (cf & (CF_NON_BMP | CF_FANCY_OR_COMPAT)) == 0 ? cf : classifyChars(combined.normalized);
         List<String> factors = new ArrayList<>();
 
         if (AUTH_SAFE_RE.matcher(combined.normalized).find()) {
@@ -747,11 +974,11 @@ public final class ColgramSpamGuard {
             return new SpamReport(100, true, true, true, false, false, "sent_via_inline_bot",
                     Collections.singletonList("inline_bot"), combined.flags, combined.normalized);
         }
-        if ((isPing && STRICT_GHOST_RE.matcher(text).find()) || (isPing && hasInvisibleGhostChars(text))) {
+        if (isPing && (cf & CF_GHOST) != 0 && (STRICT_GHOST_RE.matcher(text).find() || hasInvisibleGhostChars(text))) {
             return new SpamReport(100, true, true, true, false, false, "invisible_ghost_ping",
                     Collections.singletonList("zero_width_ghost_chars"), combined.flags, combined.normalized);
         }
-        if (hiddenOrMassEntity || MASS_MENTION_TAG_RE.matcher(text).find()) {
+        if (hiddenOrMassEntity || ((cf & CF_AT) != 0 && MASS_MENTION_TAG_RE.matcher(text).find())) {
             return new SpamReport(100, true, true, true, false, false, "hidden_or_mass_entity",
                     Collections.singletonList("entity_ghost_or_mass_mention"), combined.flags, combined.normalized);
         }
@@ -768,8 +995,9 @@ public final class ColgramSpamGuard {
                     Collections.emptyList(), combined.flags, "");
         }
 
-        String prose = MASK_RE.matcher(combined.normalized).replaceAll(" ");
-        String[] rawLines = text.split("\\r?\\n");
+        boolean hasMaskCandidate = (normCf & (CF_AT | CF_SLASH)) != 0;
+        String prose = hasMaskCandidate ? MASK_RE.matcher(combined.normalized).replaceAll(" ") : combined.normalized;
+        String[] rawLines = (cf & CF_NEWLINE) != 0 ? text.split("\\r?\\n") : new String[]{text};
         List<String> lines = new ArrayList<>();
         for (String l : rawLines) {
             String trimmed = l.trim();
@@ -777,12 +1005,13 @@ public final class ColgramSpamGuard {
         }
 
         int score = 0;
-        boolean explicitAd = AD_DISCLOSURE_RE.matcher(combined.normalized).find();
+        boolean explicitAd = (normCf & (CF_HASH | CF_COLON_EQ | CF_CYR)) != 0
+                && AD_DISCLOSURE_RE.matcher(combined.normalized).find();
         if (explicitAd) {
             score += 65;
             factors.add("ad_disclosure(+65)");
         }
-        boolean adPromoPhrase = AD_PROMO_PHRASE_RE.matcher(prose).find();
+        boolean adPromoPhrase = (normCf & CF_CYR) != 0 && AD_PROMO_PHRASE_RE.matcher(prose).find();
         if (adPromoPhrase) {
             score += 35;
             factors.add("ad_promo_phrase(+35)");
@@ -796,6 +1025,7 @@ public final class ColgramSpamGuard {
         boolean multiHitTopic = false;
         Set<String> topics = new HashSet<>();
         for (LexiconRule rule : SPAM_LEXICON) {
+            if (!rule.mayMatch(prose)) continue;
             int hits = countDistinctMatches(rule.pattern, prose);
             if (hits == 0) continue;
             topics.add(rule.label);
@@ -806,38 +1036,45 @@ public final class ColgramSpamGuard {
             factors.add("topic_" + rule.label + "(+" + (rule.points + extra) + ")");
         }
 
-        boolean hasSaleVerb = SALE_VERB_RE.matcher(BUYER_PURCHASE_RE.matcher(prose).replaceAll(" ")).find();
-        boolean hasSellerAsk = SELLER_ASK_RE.matcher(prose).find();
+        boolean hasSaleVerb = containsAnyStem(prose, SALE_VERB_STEMS)
+                && SALE_VERB_RE.matcher(BUYER_PURCHASE_RE.matcher(prose).replaceAll(" ")).find();
+        boolean hasSellerAsk = containsAnyStem(prose, SELLER_ASK_STEMS)
+                && SELLER_ASK_RE.matcher(prose).find();
 
-        Set<String> own = new HashSet<>();
-        if (ownUsernames != null) {
-            for (String u : ownUsernames) {
-                if (u != null) own.add(u.toLowerCase(Locale.ROOT).replace("@", ""));
+        List<String> foreignHandles = new ArrayList<>();
+        if ((cf & CF_AT) != 0) {
+            Set<String> own = new HashSet<>();
+            if (ownUsernames != null) {
+                for (String u : ownUsernames) {
+                    if (u != null) own.add(u.toLowerCase(Locale.ROOT).replace("@", ""));
+                }
+            }
+            Matcher hm = HANDLE_RE.matcher(text);
+            while (hm.find()) {
+                String h = hm.group(1);
+                if (!own.contains(h.toLowerCase(Locale.ROOT))) foreignHandles.add(h);
             }
         }
-        List<String> foreignHandles = new ArrayList<>();
-        Matcher hm = HANDLE_RE.matcher(text);
-        while (hm.find()) {
-            String h = hm.group(1);
-            if (!own.contains(h.toLowerCase(Locale.ROOT))) foreignHandles.add(h);
-        }
 
-        boolean hasEmojiRouting = EMOJI_ROUTING_RE.matcher(combined.normalized).find();
-        boolean hasTextRouting = ROUTING_RE.matcher(combined.normalized).find() && !foreignHandles.isEmpty();
+        boolean hasEmojiRouting = (normCf & CF_AT) != 0 && EMOJI_ROUTING_RE.matcher(combined.normalized).find();
+        boolean hasTextRouting = (normCf & CF_AT) != 0 && !foreignHandles.isEmpty()
+                && ROUTING_RE.matcher(combined.normalized).find();
         boolean hasDmCta = DM_CTA_RE.matcher(prose).find();
-        boolean hasLinks = LINK_RE.matcher(combined.normalized).find();
-        boolean hasBusinessDmLink = TG_BUSINESS_DM_LINK_RE.matcher(combined.normalized).find();
+        boolean hasLinks = (normCf & CF_SLASH) != 0 && LINK_RE.matcher(combined.normalized).find();
+        boolean hasBusinessDmLink = (normCf & CF_SLASH) != 0 && TG_BUSINESS_DM_LINK_RE.matcher(combined.normalized).find();
         boolean hasPrivateLink = (hasLinks && PRIVATE_LINK_RE.matcher(combined.normalized).find()) || hasBusinessDmLink;
-        int priceCount = countMatches(PRICE_RE, prose);
+        int priceCount = (normCf & CF_DIGIT) != 0 ? countMatches(PRICE_RE, prose) : 0;
         boolean sellerHeader = SELLER_HEADER_RE.matcher(prose).find();
-        boolean contactSection = CONTACT_SECTION_RE.matcher(prose).find() && (hasLinks || !foreignHandles.isEmpty());
+        boolean contactSection = (hasLinks || !foreignHandles.isEmpty()) && CONTACT_SECTION_RE.matcher(prose).find();
 
         String[] normTextLines = combined.normalized.split("\\r?\\n", -1);
         int normLineLimit = meta.isEmpty() ? normTextLines.length : Math.min(normTextLines.length, rawLines.length);
         int catalogueRows = 0;
-        for (int i = 0; i < normLineLimit; i++) {
-            String normLine = normTextLines[i].trim();
-            if (!normLine.isEmpty() && CATALOG_PRICE_ROW_RE.matcher(normLine).find()) catalogueRows++;
+        if ((normCf & CF_DIGIT) != 0) {
+            for (int i = 0; i < normLineLimit; i++) {
+                String normLine = normTextLines[i].trim();
+                if (!normLine.isEmpty() && CATALOG_PRICE_ROW_RE.matcher(normLine).find()) catalogueRows++;
+            }
         }
         boolean catalogueOffer = catalogueRows >= 2 && (hasSaleVerb || sellerHeader || contactSection);
 
@@ -889,7 +1126,7 @@ public final class ColgramSpamGuard {
             factors.add("ad_channel_forward(+25)");
         }
 
-        if (hasRepeatedDestinationAndJoin(combined.normalized, prose)) {
+        if ((normCf & CF_SLASH) != 0 && hasRepeatedDestinationAndJoin(combined.normalized, prose)) {
             score += 90;
             factors.add("repeated_invite_ad(+90)");
         }
@@ -909,7 +1146,7 @@ public final class ColgramSpamGuard {
         if (priceCount >= 2) { score += 20; factors.add("price_list_" + priceCount + "(+20)"); }
         else if (priceCount > 0 && (topicPoints > 0 || hasSaleVerb)) { score += 10; factors.add("price(+10)"); }
 
-        int flagCount = countCountryFlags(text);
+        int flagCount = (cf & CF_NON_BMP) != 0 ? countCountryFlags(text) : 0;
         if (flagCount >= 3) { score += 35; factors.add("country_flags_" + flagCount + "(+35)"); }
 
         int banner = 0;

@@ -80,10 +80,13 @@ public final class MasqueTlsDialer {
 
     public static final int[] ALT_PORTS = {443};
 
-    private static final int TCP_KEEPALIVE_IDLE_SEC = 15;
-    private static final int TCP_KEEPALIVE_INTVL_SEC = 5;
+    // CryoRadio (CG64): initial TCP keepalive obeys TCP_KEEPIDLE >= H2_PING + 15s (FG 25s + 20s = 45s)
+    // so kernel keepalive probes never preempt adaptive H2 PING epochs.
+    private static final int TCP_KEEPALIVE_IDLE_SEC = 45;
+    private static final int TCP_KEEPALIVE_INTVL_SEC = 10;
     private static final int TCP_KEEPALIVE_CNT = 3;
     private static final int TCP_USER_TIMEOUT_MS = 18_000;
+    private static final int TRAFFIC_TAG_MASQUE_CARRIER = 0x4347_0100;
     private static final int KERNEL_SOCK_BUF_BYTES = 262_144;
     private static final int MAX_SPLIT_RECORD_BYTES = 128;
 
@@ -394,6 +397,7 @@ public final class MasqueTlsDialer {
                             ns.setKeepalive(TCP_KEEPALIVE_IDLE_SEC, TCP_KEEPALIVE_INTVL_SEC,
                                     TCP_KEEPALIVE_CNT, TCP_USER_TIMEOUT_MS);
                         } catch (Throwable ignored) {}
+                        tagCarrierSocketSafe(ns);
                         transport = ColgramNativeDesync.wrapForFirstTlsHello(
                                 ns,
                                 ColgramNativeDesync.MODE_OOB_BYTE1_ONLY,
@@ -435,6 +439,7 @@ public final class MasqueTlsDialer {
                 }
                 raw.setTcpNoDelay(true);
                 raw.setKeepAlive(true);
+                tagCarrierSocketSafe(raw);
                 try {
                     raw.setReceiveBufferSize(KERNEL_SOCK_BUF_BYTES);
                     raw.setSendBufferSize(KERNEL_SOCK_BUF_BYTES);
@@ -938,6 +943,18 @@ public final class MasqueTlsDialer {
             return s.substring(1, s.length() - 1).trim();
         }
         return s;
+    }
+
+    private static void tagCarrierSocketSafe(Socket sock) {
+        if (sock == null) return;
+        try {
+            android.net.TrafficStats.setThreadStatsTag(TRAFFIC_TAG_MASQUE_CARRIER);
+            if (!(sock instanceof ColgramNativeDesync.NativeSocket)) {
+                android.net.TrafficStats.tagSocket(sock);
+            }
+        } catch (Throwable ignored) {
+            // Pure-JVM tests and older Android stubs cleanly no-op.
+        }
     }
 
     static boolean isNativeDesyncAvailable() {

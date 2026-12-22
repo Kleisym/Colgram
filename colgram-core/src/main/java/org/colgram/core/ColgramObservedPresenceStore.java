@@ -30,7 +30,11 @@ public final class ColgramObservedPresenceStore {
     public static final int MAX_FUTURE_SKEW_SEC = 120;
     public static final int JUST_NOW_WINDOW_SEC = 90;
     public static final int RELATIVE_MINUTES_WINDOW_SEC = 3600;
+    /** Legacy constant retained for binary/test compatibility; runtime persistence uses 60s/120s adaptive coalescing with >=5s minimum burst window. */
     public static final long PERSIST_DEBOUNCE_MS = 30_000L;
+    public static final long MIN_COALESCE_WINDOW_MS = 5_000L;
+    public static final long PERSIST_INTERVAL_COOL_MS = 60_000L;
+    public static final long PERSIST_INTERVAL_ECO_MS = 120_000L;
 
     private static final Object STORE_LOCK = new Object();
     private static final ConcurrentHashMap<Long, Integer> FAST_CACHE = new ConcurrentHashMap<>();
@@ -128,9 +132,17 @@ public final class ColgramObservedPresenceStore {
             if ((pendingPersistContext != null || testPrefsOverride != null)
                     && (pendingPersistFuture == null || pendingPersistFuture.isDone())) {
                 long nowMs = System.currentTimeMillis();
+                Context evalCtx = pendingPersistContext;
+                boolean eco = evalCtx != null
+                        && (ColgramPowerGuard.isCoolLockActive(evalCtx)
+                                || ColgramPowerGuard.isWarmOrHotThermal(evalCtx)
+                                || !ColgramPowerGuard.isScreenInteractive(evalCtx));
+                long targetIntervalMs = eco ? PERSIST_INTERVAL_ECO_MS : PERSIST_INTERVAL_COOL_MS;
+                // Always wait at least MIN_COALESCE_WINDOW_MS (5s) on leading edge after long gaps
+                // so a burst of presence packets coalesces into a single disk write instead of 0ms fire!
                 long delayMs = lastPersistElapsedMs == 0L
-                        ? PERSIST_DEBOUNCE_MS
-                        : Math.max(0L, PERSIST_DEBOUNCE_MS - (nowMs - lastPersistElapsedMs));
+                        ? targetIntervalMs
+                        : Math.max(MIN_COALESCE_WINDOW_MS, targetIntervalMs - Math.max(0L, nowMs - lastPersistElapsedMs));
                 try {
                     pendingPersistFuture = PERSIST_EXECUTOR.schedule(
                             ColgramObservedPresenceStore::runBackgroundPersist,

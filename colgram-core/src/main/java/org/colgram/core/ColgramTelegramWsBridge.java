@@ -446,11 +446,12 @@ public final class ColgramTelegramWsBridge {
     private static final long CELLULAR_PREWARM_TTL_MS = 90_000L;
     private static final long CELLULAR_PREWARM_REFRESH_MS = 120_000L;
     private static final long CELLULAR_PREWARM_ACTIVITY_WINDOW_MS = 15_000L;
-    /** CG36/CG50: Dedicated hot WSS pools with pre-57s /apiws hygiene (35s TTL / 24s refresh). */
+    static final long WIFI_IDLE_PAUSE_WINDOW_MS = 30_000L;
+    /** CG36/CG50/CG64: Dedicated hot WSS pools with pre-57s /apiws hygiene (active 35s/24s, idle 54s/45s). */
     static final long HOT_POOL_TTL_MS = 35_000L;
     static final long HOT_POOL_REFRESH_MS = 24_000L;
-    static final long HOT_POOL_IDLE_TTL_MS = 35_000L;
-    static final long HOT_POOL_IDLE_REFRESH_MS = 24_000L;
+    static final long HOT_POOL_IDLE_TTL_MS = 54_000L;
+    static final long HOT_POOL_IDLE_REFRESH_MS = 45_000L;
     static final long HOT_POOL_CELLULAR_TTL_MS = 35_000L;
     static final long HOT_POOL_CELLULAR_REFRESH_MS = 24_000L;
     static final int CELLULAR_HOT_POOL_MAX_TOTAL = 7;
@@ -2027,7 +2028,11 @@ public final class ColgramTelegramWsBridge {
                     && (now - lastCellularPrewarmRefreshAtMs) < HOT_POOL_CELLULAR_REFRESH_MS) return;
         }
         boolean smartOrUltra = ColgramTrafficSaver.isSmartOrUltraSaverActive(ctx);
-        boolean wifiIdle = !cellularNetwork && !ColgramDpiBypass.hasRecentRxWithin(CELLULAR_PREWARM_ACTIVITY_WINDOW_MS);
+        // CG64 [TOP-5]: Pause proactive Wi-Fi WSS pool refresh when >30s idle without traffic.
+        boolean wifiIdle = !cellularNetwork && !ColgramDpiBypass.hasRecentRxWithin(WIFI_IDLE_PAUSE_WINDOW_MS);
+        if (wifiIdle) {
+            return;
+        }
         // Self-excluded UID pools always store wantProtected=false so System-Wide VPN never invalidates them!
         boolean refreshed = false;
         int cellularBudgetUsed = cellularNetwork ? currentHotPoolTotalCount() : 0;

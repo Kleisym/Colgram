@@ -45,8 +45,11 @@ public final class MasqueH2Carrier {
     public static final int H2_RX_CREDIT_BATCH = 262_144;           // 256 KB
     public static final long WRITE_STALL_MS = 8_000L;
     public static final long SEND_WINDOW_STALL_MS = 12_000L;
-    public static final long PING_INTERVAL_FG_MS = 18_000L;
-    public static final long PING_INTERVAL_BG_MS = 45_000L;
+    // CryoRadio (CG64) adaptive H2 PING tiers (always <= TCP_KEEPIDLE - 15s)
+    public static final long PING_INTERVAL_FG_MS = 25_000L;
+    public static final long PING_INTERVAL_BG_MS = 55_000L;
+    public static final long PING_INTERVAL_SCREEN_OFF_MS = 90_000L;
+    public static final long PING_INTERVAL_DOZE_MS = 110_000L;
     public static final long PING_TIMEOUT_MS = 8_000L;
     public static final int PING_MISS_LIMIT = 2;
     public static final long ZERO_RX_PROBE_AFTER_MS = 2_500L;
@@ -132,12 +135,21 @@ public final class MasqueH2Carrier {
     private volatile long writeInFlightSinceMs = 0L;
     private volatile long lastRxMs;
     private volatile long lastPayloadRxMs = 0L;
+    private volatile long lastTxMs;
+    private volatile long lastPingAckMs = 0L;
     private volatile long pingSentAtMs = 0L;
     private volatile long lastPingRttMs = -1L;
+    private volatile long customPingIntervalMs = 0L;
+    private volatile int appliedTcpKeepIdleSec = -1;
+    private volatile int appliedTcpKeepIntvlSec = -1;
+    private volatile int appliedTcpKeepCnt = -1;
+    private volatile int appliedTcpUserTimeoutMs = -1;
     private final AtomicInteger consecutiveMissedPings = new AtomicInteger(0);
 
     // RX-thread-owned buffers & state (single-threaded access)
     private final byte[] rxHdrScratch = new byte[9];
+    private final long[] rxVarintScratch1 = new long[2];
+    private final long[] rxVarintScratch2 = new long[2];
     private byte[] rxPayloadScratch = new byte[32_768];
     private byte[] capsuleBuf = new byte[INITIAL_CAPSULE_BUF_BYTES];
     private int capsuleOff = 0;
@@ -169,6 +181,7 @@ public final class MasqueH2Carrier {
         this.tlsMode = tlsMode != null ? tlsMode : MasqueTlsDialer.TlsMode.PLAIN;
         this.handler = handler;
         this.lastRxMs = monotonicMs();
+        this.lastTxMs = this.lastRxMs;
     }
 
     /**
@@ -297,8 +310,17 @@ public final class MasqueH2Carrier {
         if (len > 65_535) {
             return false;
         }
+        if (len <= MasqueTcpFlow.TX_SLAB_BYTES) {
+            byte[] slab = MasqueTcpFlow.rentTxSlab();
+            System.arraycopy(pkt, offset, slab, 0, len);
+            if (enqueueOwnedIpPacketInternal(slab, len, true, priority)) {
+                return true;
+            }
+            MasqueTcpFlow.releaseTxSlab(slab);
+            return false;
+        }
         byte[] copy = Arrays.copyOfRange(pkt, offset, offset + len);
-        return enqueueOwnedIpPacketInternal(copy, priority);
+        return enqueueOwnedIpPacketInternal(copy, len, false, priority);
     }
 
     /**
@@ -310,17 +332,29 @@ public final class MasqueH2Carrier {
         if (!open.get() || pkt == null || pkt.length == 0 || pkt.length > 65_535) {
             return false;
         }
-        return enqueueOwnedIpPacketInternal(pkt, priority);
+        return enqueueOwnedIpPacketInternal(pkt, pkt.length, false, priority);
     }
 
-    private boolean enqueueOwnedIpPacketInternal(byte[] ownedPkt, int priority) {
+    /**
+     * Zero-alloc enqueue of a pooled {@link MasqueTcpFlow#TX_SLAB_BYTES} packet slab whose active
+     * length is {@code len}; ownership returns to the slab pool inside {@code packCoalescedDataFrameLocked}
+     * (or on ring clear) when {@code pooled == true}.
+     */
+    boolean enqueueOwnedIpPacket(byte[] pkt, int len, boolean pooled, int priority) {
+        if (!open.get() || pkt == null || len <= 0 || len > pkt.length || len > 65_535) {
+            return false;
+        }
+        return enqueueOwnedIpPacketInternal(pkt, len, pooled, priority);
+    }
+
+    private boolean enqueueOwnedIpPacketInternal(byte[] ownedPkt, int pktLen, boolean pooled, int priority) {
         boolean deferSignal = (Thread.currentThread() == rxThread && rxInBatch);
         synchronized (txLock) {
             if (!open.get()) {
                 return false;
             }
             PacketRing ring = ringForPriority(priority);
-            if (!ring.offer(ownedPkt)) {
+            if (!ring.offer(ownedPkt, pktLen, pooled)) {
                 return false;
             }
             if (deferSignal) {
@@ -468,7 +502,60 @@ public final class MasqueH2Carrier {
         checkWatchdog(monotonicMs(), foreground, hasActiveFlows);
     }
 
+    /**
+     * CryoRadio (CG64) live keepalive retuning on the underlying carrier socket.
+     * Enforces invariant {@code tcpIdleSec >= (h2PingMs / 1000) + 15} so kernel TCP keepalives
+     * never preempt adaptive H2 PING epochs.
+     */
+    public boolean retuneKeepalive(int tcpIdleSec, int tcpIntvlSec, int tcpCnt,
+                                   int userTimeoutMs, long h2PingMs) {
+        long effectivePingMs = Math.max(PING_INTERVAL_FG_MS, h2PingMs);
+        int minIdleSec = (int) ((effectivePingMs / 1_000L) + 15L);
+        int effectiveIdleSec = Math.max(minIdleSec, tcpIdleSec);
+        int effectiveIntvlSec = Math.max(5, tcpIntvlSec);
+        int effectiveCnt = Math.max(2, tcpCnt);
+        int effectiveUserTimeoutMs = Math.max(10_000, userTimeoutMs);
+        this.customPingIntervalMs = effectivePingMs;
+        if (!open.get()) {
+            return false;
+        }
+        if (effectiveIdleSec == appliedTcpKeepIdleSec
+                && effectiveIntvlSec == appliedTcpKeepIntvlSec
+                && effectiveCnt == appliedTcpKeepCnt
+                && effectiveUserTimeoutMs == appliedTcpUserTimeoutMs) {
+            return true;
+        }
+        Socket s = this.rawSocket;
+        if (s == null || s.isClosed()) {
+            return false;
+        }
+        boolean applied = false;
+        try {
+            applied = org.colgram.core.ColgramNativeDesync.applySocketKeepalive(
+                    s, effectiveIdleSec, effectiveIntvlSec, effectiveCnt, effectiveUserTimeoutMs);
+        } catch (Throwable ignored) {}
+        if (applied) {
+            appliedTcpKeepIdleSec = effectiveIdleSec;
+            appliedTcpKeepIntvlSec = effectiveIntvlSec;
+            appliedTcpKeepCnt = effectiveCnt;
+            appliedTcpUserTimeoutMs = effectiveUserTimeoutMs;
+        }
+        return applied;
+    }
+
+    public long getConfiguredPingIntervalMs() {
+        return customPingIntervalMs;
+    }
+
+    public int getAppliedTcpKeepIdleSec() {
+        return appliedTcpKeepIdleSec;
+    }
+
     public void checkWatchdog(long nowMs, boolean foreground, boolean hasActiveFlows) {
+        checkWatchdog(nowMs, foreground, hasActiveFlows, true);
+    }
+
+    public void checkWatchdog(long nowMs, boolean foreground, boolean hasActiveFlows, boolean allowIdlePing) {
         if (!open.get()) return;
 
         long wStart = writeInFlightSinceMs;
@@ -533,17 +620,33 @@ public final class MasqueH2Carrier {
             return;
         }
 
-        long pingIntervalMs = foreground ? PING_INTERVAL_FG_MS : PING_INTERVAL_BG_MS;
-        long lastRx = lastRxMs;
-        if (lastRx > 0L && nowMs >= lastRx && (nowMs - lastRx) >= pingIntervalMs) {
+        if (!allowIdlePing) {
+            return;
+        }
+
+        long pingIntervalMs = effectivePingIntervalMs(foreground);
+        long lastActivity = Math.max(lastRxMs, lastTxMs);
+        if (lastActivity > 0L && nowMs >= lastActivity && (nowMs - lastActivity) >= pingIntervalMs) {
             sendPingAt(nowMs);
         }
     }
 
+    private long effectivePingIntervalMs(boolean foreground) {
+        long custom = customPingIntervalMs;
+        if (custom > 0L) {
+            return custom;
+        }
+        return foreground ? PING_INTERVAL_FG_MS : PING_INTERVAL_BG_MS;
+    }
+
     long nextWatchdogDelayMs(long nowMs, boolean foreground) {
+        return nextWatchdogDelayMs(nowMs, foreground, true);
+    }
+
+    long nextWatchdogDelayMs(long nowMs, boolean foreground, boolean allowIdlePing) {
         if (!open.get()) return Long.MAX_VALUE;
-        long pingIntervalMs = foreground ? PING_INTERVAL_FG_MS : PING_INTERVAL_BG_MS;
-        long minDelay = pingIntervalMs;
+        long pingIntervalMs = effectivePingIntervalMs(foreground);
+        long minDelay = allowIdlePing ? pingIntervalMs : Long.MAX_VALUE;
 
         long wStart = writeInFlightSinceMs;
         if (wStart > 0L) {
@@ -580,9 +683,13 @@ public final class MasqueH2Carrier {
             return minDelay;
         }
 
-        long lastRx = lastRxMs;
-        if (lastRx > 0L && nowMs >= lastRx) {
-            long rem = pingIntervalMs - (nowMs - lastRx);
+        if (!allowIdlePing) {
+            return minDelay;
+        }
+
+        long lastActivity = Math.max(lastRxMs, lastTxMs);
+        if (lastActivity > 0L && nowMs >= lastActivity) {
+            long rem = pingIntervalMs - (nowMs - lastActivity);
             minDelay = Math.min(minDelay, Math.max(100L, rem));
         }
         return minDelay;
@@ -597,6 +704,10 @@ public final class MasqueH2Carrier {
 
     public long getLastRxMs() {
         return lastRxMs;
+    }
+
+    public long getLastPingAckMs() {
+        return lastPingAckMs;
     }
 
     public long getLastPingRttMs() {
@@ -1034,13 +1145,16 @@ public final class MasqueH2Carrier {
                     }
                 }
 
-                writeInFlightSinceMs = monotonicMs();
+                long writeStartMs = monotonicMs();
+                writeInFlightSinceMs = writeStartMs;
                 try {
                     out.write(batchBuf, 0, batchPos);
                     out.flush();
                     txBytes.addAndGet(batchPos);
+                    long doneMs = monotonicMs();
+                    lastTxMs = doneMs;
                     if (firstTxAtMs.get() == 0L) {
-                        firstTxAtMs.compareAndSet(0L, monotonicMs());
+                        firstTxAtMs.compareAndSet(0L, doneMs);
                     }
                 } finally {
                     writeInFlightSinceMs = 0L;
@@ -1093,11 +1207,15 @@ public final class MasqueH2Carrier {
             }
             if (chosen == null) break;
 
-            int pktLen = next.length;
+            int pktLen = chosen.peekLen();
             int capLen = 1 + quicVarintSize(pktLen) + pktLen;
             if (capLen > maxAllowedFrame) {
                 // Drop inherently oversized invalid IP packet without stalling queue.
-                chosen.poll();
+                boolean pooledDrop = chosen.peekPooled();
+                byte[] dropped = chosen.poll();
+                if (pooledDrop) {
+                    MasqueTcpFlow.releaseTxSlab(dropped);
+                }
                 polledAny = true;
                 continue;
             }
@@ -1107,11 +1225,15 @@ public final class MasqueH2Carrier {
             if (wndAfter < 0L) break;
             if (isBulk && wndAfter < HIGH_PRIO_WINDOW_RESERVE) break;
 
+            boolean isPooled = chosen.peekPooled();
             chosen.poll();
             polledAny = true;
             dst[outPos++] = 0x00; // RFC 9297/9484 DATAGRAM capsule type 0x00
             outPos += encodeQuicVarint(pktLen, dst, outPos);
             System.arraycopy(next, 0, dst, outPos, pktLen);
+            if (isPooled) {
+                MasqueTcpFlow.releaseTxSlab(next);
+            }
             outPos += pktLen;
             packed += capLen;
             availWnd = wndAfter;
@@ -1135,17 +1257,17 @@ public final class MasqueH2Carrier {
 
     private boolean hasWritableDataLocked() {
         long avail = Math.min(peerConnSendWindow, peerStreamSendWindow);
-        byte[] ctrl = ctrlRing.peek();
-        if (ctrl != null) {
-            return avail >= (1L + quicVarintSize(ctrl.length) + ctrl.length);
+        if (!ctrlRing.isEmpty()) {
+            int len = ctrlRing.peekLen();
+            return avail >= (1L + quicVarintSize(len) + len);
         }
-        byte[] inter = interactiveRing.peek();
-        if (inter != null) {
-            return avail >= (1L + quicVarintSize(inter.length) + inter.length);
+        if (!interactiveRing.isEmpty()) {
+            int len = interactiveRing.peekLen();
+            return avail >= (1L + quicVarintSize(len) + len);
         }
-        byte[] bulk = bulkRing.peek();
-        if (bulk != null) {
-            long need = 1L + quicVarintSize(bulk.length) + bulk.length;
+        if (!bulkRing.isEmpty()) {
+            int len = bulkRing.peekLen();
+            long need = 1L + quicVarintSize(len) + len;
             return (avail - need) >= HIGH_PRIO_WINDOW_RESERVE;
         }
         return false;
@@ -1177,6 +1299,7 @@ public final class MasqueH2Carrier {
                         lastPingRttMs = now - sentAt;
                     }
                     pingAckCount.incrementAndGet();
+                    lastPingAckMs = now;
                     if (pingWaiters.get() > 0) {
                         synchronized (pingWaitLock) {
                             pingWaitLock.notifyAll();
@@ -1197,7 +1320,7 @@ public final class MasqueH2Carrier {
                             }
                             break;
                         }
-                        String dataErr = handleInboundDataFrame(flags, rxPayloadScratch, frameLen);
+                        String dataErr = handleInboundDataFrame(flags, rxPayloadScratch, frameLen, now);
                         if (dataErr != null) {
                             closeReason = dataErr;
                             return;
@@ -1268,7 +1391,7 @@ public final class MasqueH2Carrier {
         return len;
     }
 
-    private String handleInboundDataFrame(int flags, byte[] payload, int frameLen) throws IOException {
+    private String handleInboundDataFrame(int flags, byte[] payload, int frameLen, long nowMs) throws IOException {
         if (frameLen == 0) return null;
         rxBytes.addAndGet(frameLen);
         if (pingWaiters.get() > 0) {
@@ -1297,7 +1420,7 @@ public final class MasqueH2Carrier {
         }
         if (dataLen > 0) {
             appendCapsuleBytes(payload, dataOff, dataLen);
-            if (!drainCapsules()) {
+            if (!drainCapsules(nowMs)) {
                 return "h2-bad-capsule-len";
             }
         }
@@ -1337,7 +1460,7 @@ public final class MasqueH2Carrier {
      * ALWAYS parsing capsule type {@code 0x00} (DATAGRAM) FIRST before any legacy bare-IPv4 check.
      * Flushes batch-end ACKs and TX once after draining all complete capsules in the DATA frame.
      */
-    private boolean drainCapsules() {
+    private boolean drainCapsules(long nowMs) {
         rxInBatch = true;
         rxBatchEnqueuedTx = false;
         boolean desynced = false;
@@ -1350,10 +1473,9 @@ public final class MasqueH2Carrier {
 
                 // 1. Standard RFC 9297/9484 DATAGRAM capsule (type 0x00) strictly FIRST!
                 if (first == 0x00) {
-                    long[] lenV = readQuicVarint(buf, off + 1, off + avail);
-                    if (lenV == null) break;
-                    long capLenL = lenV[0];
-                    int hdrLen = 1 + (int) lenV[1];
+                    if (!readQuicVarint(buf, off + 1, off + avail, rxVarintScratch1)) break;
+                    long capLenL = rxVarintScratch1[0];
+                    int hdrLen = 1 + (int) rxVarintScratch1[1];
                     if (capLenL < 0L || capLenL > 65_535L) {
                         capsuleOff = 0;
                         capsuleLen = 0;
@@ -1369,7 +1491,7 @@ public final class MasqueH2Carrier {
                     capsuleLen = avail - total;
                     if (pktLen >= 20) {
                         payloadRxBytes.addAndGet(pktLen);
-                        lastPayloadRxMs = monotonicMs();
+                        lastPayloadRxMs = nowMs;
                         if (handler != null) {
                             handler.onInboundIpPacket(this, buf, pktOff, pktLen);
                         }
@@ -1385,7 +1507,7 @@ public final class MasqueH2Carrier {
                     capsuleOff = off + total;
                     capsuleLen = avail - total;
                     payloadRxBytes.addAndGet(total);
-                    lastPayloadRxMs = monotonicMs();
+                    lastPayloadRxMs = nowMs;
                     if (handler != null) {
                         handler.onInboundIpPacket(this, buf, off, total);
                     }
@@ -1393,13 +1515,12 @@ public final class MasqueH2Carrier {
                 }
 
                 // 3. General RFC 9297 QUIC varint capsule (including 2-byte types 0x40..0x7F)
-                long[] typeV = readQuicVarint(buf, off, off + avail);
-                if (typeV == null) break;
-                int typeLen = (int) typeV[1];
-                long[] lenV = readQuicVarint(buf, off + typeLen, off + avail);
-                if (lenV == null) break;
-                int hdrLen = typeLen + (int) lenV[1];
-                long capLenL = lenV[0];
+                if (!readQuicVarint(buf, off, off + avail, rxVarintScratch1)) break;
+                long capType = rxVarintScratch1[0];
+                int typeLen = (int) rxVarintScratch1[1];
+                if (!readQuicVarint(buf, off + typeLen, off + avail, rxVarintScratch2)) break;
+                int hdrLen = typeLen + (int) rxVarintScratch2[1];
+                long capLenL = rxVarintScratch2[0];
                 if (capLenL < 0L || capLenL > 65_535L) {
                     capsuleOff = 0;
                     capsuleLen = 0;
@@ -1413,9 +1534,9 @@ public final class MasqueH2Carrier {
                 int pktLen = (int) capLenL;
                 capsuleOff = off + total;
                 capsuleLen = avail - total;
-                if (typeV[0] == 0L && pktLen >= 20) {
+                if (capType == 0L && pktLen >= 20) {
                     payloadRxBytes.addAndGet(pktLen);
-                    lastPayloadRxMs = monotonicMs();
+                    lastPayloadRxMs = nowMs;
                     if (handler != null) {
                         handler.onInboundIpPacket(this, buf, pktOff, pktLen);
                     }
@@ -1576,16 +1697,18 @@ public final class MasqueH2Carrier {
         return 4;
     }
 
-    private static long[] readQuicVarint(byte[] b, int off, int end) {
-        if (off >= end) return null;
+    private static boolean readQuicVarint(byte[] b, int off, int end, long[] out) {
+        if (off >= end) return false;
         int prefix = (b[off] & 0xff) >>> 6;
         int size = 1 << prefix;
-        if (off + size > end) return null;
+        if (off + size > end) return false;
         long v = b[off] & 0x3f;
         for (int i = 1; i < size; i++) {
             v = (v << 8) | (b[off + i] & 0xffL);
         }
-        return new long[]{v, size};
+        out[0] = v;
+        out[1] = size;
+        return true;
     }
 
     private static void writeH2FrameHeader(byte[] dst, int off, int len, int type, int flags, int sid) {
@@ -1823,6 +1946,8 @@ public final class MasqueH2Carrier {
     /** Fixed-capacity power-of-two ring buffer for zero-node-allocation TX packet queuing. */
     private static final class PacketRing {
         private final byte[][] items;
+        private final int[] lengths;
+        private final boolean[] pooled;
         private final int mask;
         private int head = 0;
         private int tail = 0;
@@ -1830,6 +1955,8 @@ public final class MasqueH2Carrier {
 
         PacketRing(int powerOfTwoCapacity) {
             this.items = new byte[powerOfTwoCapacity][];
+            this.lengths = new int[powerOfTwoCapacity];
+            this.pooled = new boolean[powerOfTwoCapacity];
             this.mask = powerOfTwoCapacity - 1;
         }
 
@@ -1841,9 +1968,11 @@ public final class MasqueH2Carrier {
             return count >= items.length;
         }
 
-        boolean offer(byte[] pkt) {
+        boolean offer(byte[] pkt, int len, boolean isPooled) {
             if (count >= items.length) return false;
             items[tail] = pkt;
+            lengths[tail] = len;
+            pooled[tail] = isPooled;
             tail = (tail + 1) & mask;
             count++;
             return true;
@@ -1853,10 +1982,20 @@ public final class MasqueH2Carrier {
             return count > 0 ? items[head] : null;
         }
 
+        int peekLen() {
+            return count > 0 ? lengths[head] : 0;
+        }
+
+        boolean peekPooled() {
+            return count > 0 && pooled[head];
+        }
+
         byte[] poll() {
             if (count == 0) return null;
             byte[] pkt = items[head];
             items[head] = null;
+            lengths[head] = 0;
+            pooled[head] = false;
             head = (head + 1) & mask;
             count--;
             return pkt;
@@ -1864,9 +2003,16 @@ public final class MasqueH2Carrier {
 
         void clear() {
             while (count > 0) {
+                byte[] pkt = items[head];
+                boolean isPooled = pooled[head];
                 items[head] = null;
+                lengths[head] = 0;
+                pooled[head] = false;
                 head = (head + 1) & mask;
                 count--;
+                if (isPooled && pkt != null) {
+                    MasqueTcpFlow.releaseTxSlab(pkt);
+                }
             }
             head = 0;
             tail = 0;

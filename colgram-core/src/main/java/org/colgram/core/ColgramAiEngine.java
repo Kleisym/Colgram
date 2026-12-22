@@ -9,7 +9,9 @@ import android.os.Looper;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -178,11 +180,23 @@ public final class ColgramAiEngine {
     private static final int MAX_MEMORY_TURNS = 12;
     private static final int MAX_AGENT_STEPS = 5;
 
-    private final ExecutorService worker = Executors.newSingleThreadExecutor(r -> {
-        Thread t = new Thread(r, "colgram-ai-worker");
-        t.setPriority(Thread.NORM_PRIORITY);
-        return t;
-    });
+    private final ExecutorService worker = createWorkerExecutor();
+
+    private static ExecutorService createWorkerExecutor() {
+        ThreadPoolExecutor pool = new ThreadPoolExecutor(
+                1,
+                1,
+                30L,
+                TimeUnit.SECONDS,
+                new LinkedBlockingQueue<>(),
+                r -> {
+                    Thread t = new Thread(r, "colgram-ai-worker");
+                    t.setPriority(Thread.NORM_PRIORITY);
+                    return t;
+                });
+        pool.allowCoreThreadTimeOut(true);
+        return pool;
+    }
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final AtomicBoolean busy = new AtomicBoolean(false);
     private final AtomicBoolean cancelled = new AtomicBoolean(false);
@@ -294,6 +308,7 @@ public final class ColgramAiEngine {
      * keeping background RSS tiny (~80 MB) so OEM killers never terminate Colgram 24/7 sync.
      */
     public void unloadIfIdleInBackground() {
+        ColgramAiChatStore.flushPendingSavesAsync();
         if (modelLoaded && !busy.get()) {
             unloadModelAsync();
         } else if (!modelLoaded && !busy.get() && appCtxRef != null) {
@@ -903,7 +918,7 @@ public final class ColgramAiEngine {
         if (step == 0 && stepText.isEmpty() && useThinkingThisStep && !cancelled.get()) {
             String retryRaw = runNativeGenerationStep(
                     reqId, st.sysPrompt, stepHistory, st.currentStepPrompt, stepImgs,
-                    480, st.strictGrounded ? 0.35f : 0.62f, 0.85f, 100, false, st.showThinking,
+                    256, st.strictGrounded ? 0.35f : 0.62f, 0.85f, 100, false, st.showThinking,
                     listener, streamedVisibleThisStep);
             if (!cancelled.get() && retryRaw != null) {
                 stepText = ColgramAiContextEngine.stripThinkingTags(retryRaw, st.showThinking, false);
@@ -915,7 +930,7 @@ public final class ColgramAiEngine {
             } catch (Throwable ignored) {}
             String retryRaw = runNativeGenerationStep(
                     reqId, st.sysPrompt, null, st.currentStepPrompt, stepImgs,
-                    480, 0.68f, 0.88f, 100, false, st.showThinking,
+                    256, 0.68f, 0.88f, 100, false, st.showThinking,
                     listener, streamedVisibleThisStep);
             if (!cancelled.get() && retryRaw != null) {
                 String retried = ColgramAiContextEngine.stripThinkingTags(retryRaw, st.showThinking, false);
@@ -1171,6 +1186,8 @@ public final class ColgramAiEngine {
         final long[] lastEmit = {0L};
         final boolean[] announcedThinking = {false};
         final boolean[] announcedAnswering = {false};
+        final int[] scanState = {0, -1, 0, 0}; // [lastScanLen, thinkClosedEnd, sawOpenThink, sawAngleAfterClose]
+        final int[] toolState = {0, 0}; // [lastToolScanLen, sawDoubleBracket]
         final AtomicReference<StreamDelta> pendingDelta = new AtomicReference<>();
         final AtomicBoolean drainScheduled = new AtomicBoolean(false);
         final Runnable drainUiTask = () -> {
@@ -1200,8 +1217,28 @@ public final class ColgramAiEngine {
                     // so mainHandler never backs up and native decode never stalls!
                     if (lastEmit[0] == 0L || now - lastEmit[0] >= 50L) {
                         lastEmit[0] = now;
-                        boolean thinkingNow = (useNativeThinking || rawAccum.indexOf("<think>") >= 0)
-                                && rawAccum.indexOf("</think>") < 0;
+                        int rawLen = rawAccum.length();
+                        int scanFrom = Math.max(0, scanState[0] - 8);
+                        if (scanState[2] == 0 && rawAccum.indexOf("<think>", scanFrom) >= 0) {
+                            scanState[2] = 1;
+                        }
+                        int prevClosedEnd = scanState[1];
+                        int closePos = rawAccum.indexOf("</think>", scanFrom);
+                        while (closePos >= 0) {
+                            int closeEnd = closePos + 8;
+                            if (closeEnd > scanState[1]) {
+                                scanState[1] = closeEnd;
+                            }
+                            closePos = rawAccum.indexOf("</think>", closeEnd);
+                        }
+                        if (scanState[1] != prevClosedEnd) {
+                            scanState[3] = rawAccum.indexOf("<", scanState[1]) >= 0 ? 1 : 0;
+                        } else if (scanState[3] == 0 && rawAccum.indexOf("<", scanFrom) >= 0) {
+                            scanState[3] = 1;
+                        }
+                        scanState[0] = rawLen;
+
+                        boolean thinkingNow = (useNativeThinking || scanState[2] != 0) && scanState[1] < 0;
                         if (thinkingNow && !showThinking) {
                             if (!announcedThinking[0]) {
                                 announcedThinking[0] = true;
@@ -1213,12 +1250,55 @@ public final class ColgramAiEngine {
                             announcedAnswering[0] = true;
                             postFor(reqId, () -> listener.onStage("Koliti отвечает…"));
                         }
-                        String visible = ColgramAiAgentTools.stripStreamingToolTail(
-                                ColgramAiContextEngine.stripThinkingTags(
-                                        rawAccum.toString(), showThinking, useNativeThinking));
+
+                        String baseVisible;
+                        boolean startsWithThink = useNativeThinking;
+                        if (!startsWithThink && scanState[1] >= 0 && rawLen >= 7) {
+                            int firstNonWs = 0;
+                            while (firstNonWs < rawLen && firstNonWs < 16 && rawAccum.charAt(firstNonWs) <= ' ') {
+                                firstNonWs++;
+                            }
+                            startsWithThink = (firstNonWs + 7 <= rawLen)
+                                    && "<think>".equals(rawAccum.substring(firstNonWs, firstNonWs + 7));
+                        }
+                        if (!showThinking && !thinkingNow && scanState[3] == 0 && (scanState[1] < 0 || startsWithThink)) {
+                            int ansStart = scanState[1] >= 0 ? scanState[1] : 0;
+                            baseVisible = rawAccum.substring(ansStart).trim();
+                        } else if (!showThinking && !thinkingNow && scanState[1] >= 0 && startsWithThink) {
+                            baseVisible = ColgramAiContextEngine.stripThinkingTags(
+                                    rawAccum.substring(scanState[1]), false, false);
+                        } else {
+                            baseVisible = ColgramAiContextEngine.stripThinkingTags(
+                                    rawAccum.toString(), showThinking, useNativeThinking);
+                        }
+
+                        if (scanState[1] != prevClosedEnd || baseVisible.length() < toolState[0]) {
+                            toolState[0] = 0;
+                            toolState[1] = 0;
+                        }
+                        int toolScanFrom = Math.max(0, toolState[0] - 4);
+                        if (toolState[1] == 0 && baseVisible.indexOf("[[", Math.min(toolScanFrom, baseVisible.length())) >= 0) {
+                            toolState[1] = 1;
+                        }
+                        toolState[0] = baseVisible.length();
+
+                        String visible;
+                        if (toolState[1] != 0) {
+                            visible = ColgramAiAgentTools.stripStreamingToolTail(baseVisible);
+                        } else if (baseVisible.length() > 256) {
+                            int tailIdx = baseVisible.length() - 256;
+                            int open = baseVisible.lastIndexOf("[[");
+                            visible = (open >= tailIdx && open >= baseVisible.length() - 24 && baseVisible.indexOf("]]", open) < 0)
+                                    ? baseVisible.substring(0, open).trim()
+                                    : baseVisible;
+                        } else {
+                            visible = baseVisible;
+                        }
+
                         if (!visible.isEmpty()) {
-                            // Live loop circuit-breaker: if the visible answer repeats the exact same 24+ char phrase 3x, stop cleanly.
-                            if (!thinkingNow && hasDegenerateRepetitionLoop(visible)) {
+                            // Live loop circuit-breaker: scan only the trailing 256-char window (O(1) per tick).
+                            if (!thinkingNow && hasDegenerateRepetitionLoop(
+                                    visible.length() > 256 ? visible.substring(visible.length() - 256) : visible)) {
                                 return false;
                             }
                             if (streamedVisibleFlag != null && !thinkingNow) {

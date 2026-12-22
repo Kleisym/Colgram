@@ -888,17 +888,12 @@ static jlong native_connect_impl(JNIEnv *env, jstring jIp, jint port,
     if (setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) != 0) {
         LOGD("setsockopt(TCP_NODELAY) failed: errno=%d", errno);
     }
-    {
-        int buf_sz = 131072;
-        setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf_sz, sizeof(buf_sz));
-        setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof(buf_sz));
-    }
     if (setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one)) != 0) {
         LOGD("setsockopt(SO_KEEPALIVE) failed: errno=%d", errno);
     }
 #ifdef TCP_KEEPIDLE
     {
-        int keepidle = 45;
+        int keepidle = 120;
         setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &keepidle, sizeof(keepidle));
     }
 #endif
@@ -1171,7 +1166,8 @@ Java_org_colgram_core_ColgramNativeDesync_nativeSendDesync(JNIEnv *env, jclass c
     DesyncConn *conn = conn_acquire(handle);
     if (conn == NULL) return -2;
 
-    uint8_t *buf = (uint8_t *)malloc((size_t)len);
+    int buf_heap_fallback = 0;
+    uint8_t *buf = acquire_thread_scratch((size_t)len, &buf_heap_fallback);
     if (buf == NULL) {
         conn_release(conn);
         return -3;
@@ -1179,23 +1175,39 @@ Java_org_colgram_core_ColgramNativeDesync_nativeSendDesync(JNIEnv *env, jclass c
     (*env)->GetByteArrayRegion(env, jPayload, off, len, (jbyte *)buf);
     if ((*env)->ExceptionCheck(env)) {
         (*env)->ExceptionClear(env);
-        free(buf);
+        if (buf_heap_fallback) free(buf);
         conn_release(conn);
         return -1;
     }
 
     uint8_t *fake_buf = NULL;
     size_t fake_buf_len = 0;
+    int fake_heap_fallback = 0;
+    uint8_t *fake_tls_base = NULL;
     if (jFakePayload != NULL) {
         jsize flen = (*env)->GetArrayLength(env, jFakePayload);
         if (flen > 0) {
-            fake_buf = (uint8_t *)malloc((size_t)flen);
+            if (!buf_heap_fallback && (size_t)len + (size_t)flen <= 65536) {
+                fake_tls_base = acquire_thread_scratch((size_t)len + (size_t)flen, &fake_heap_fallback);
+                if (fake_tls_base != NULL && !fake_heap_fallback) {
+                    buf = fake_tls_base;
+                    fake_buf = fake_tls_base + (size_t)len;
+                } else {
+                    if (fake_heap_fallback) free(fake_tls_base);
+                    fake_heap_fallback = 1;
+                    fake_buf = (uint8_t *)malloc((size_t)flen);
+                }
+            } else {
+                fake_heap_fallback = 1;
+                fake_buf = (uint8_t *)malloc((size_t)flen);
+            }
             if (fake_buf != NULL) {
                 (*env)->GetByteArrayRegion(env, jFakePayload, 0, flen, (jbyte *)fake_buf);
                 if ((*env)->ExceptionCheck(env)) {
                     (*env)->ExceptionClear(env);
-                    free(fake_buf);
+                    if (fake_heap_fallback) free(fake_buf);
                     fake_buf = NULL;
+                    fake_heap_fallback = 0;
                 } else {
                     fake_buf_len = (size_t)flen;
                 }
@@ -1368,8 +1380,8 @@ Java_org_colgram_core_ColgramNativeDesync_nativeSendDesync(JNIEnv *env, jclass c
     }
 
     if (tmp_dir != NULL) (*env)->ReleaseStringUTFChars(env, jTmpDir, tmp_dir);
-    free(fake_buf);
-    free(buf);
+    if (fake_heap_fallback) free(fake_buf);
+    if (buf_heap_fallback) free(buf);
     conn_release(conn);
     return (jint)rc;
 }
@@ -1505,12 +1517,6 @@ Java_org_colgram_core_ColgramNativeDesync_nativeRead(JNIEnv *env, jclass clazz,
         }
         ssize_t n = recv(conn->fd, tmp, want, 0);
         if (n > 0) {
-#ifdef TCP_QUICKACK
-            if (n < 4096) {
-                int qack = 1;
-                setsockopt(conn->fd, IPPROTO_TCP, TCP_QUICKACK, &qack, sizeof(qack));
-            }
-#endif
             (*env)->SetByteArrayRegion(env, jBuf, off, (jsize)n, (const jbyte *)tmp);
             if ((*env)->ExceptionCheck(env)) {
                 (*env)->ExceptionClear(env);

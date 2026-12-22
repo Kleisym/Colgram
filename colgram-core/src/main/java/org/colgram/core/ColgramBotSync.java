@@ -171,7 +171,54 @@ public class ColgramBotSync {
     private static final java.util.Set<Integer> botPollerSpawned =
             java.util.Collections.newSetFromMap(new ConcurrentHashMap<Integer, Boolean>());
     private static final ConcurrentHashMap<Integer, Long> botPollerLastSpawnAt = new ConcurrentHashMap<>();
+    /** Terminal poller states (webhook / passive / 401 / 404 / 409) latched until token/mode change or manual sync. */
+    private static final ConcurrentHashMap<Integer, String> botPollerTerminalReason = new ConcurrentHashMap<>();
+    private static final Object netAvailableLock = new Object();
+    private static final java.util.concurrent.atomic.AtomicBoolean cryoNetListenerRegistered =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    private static final ConcurrentHashMap<Integer, Boolean> mtprotoBotWasDisconnected = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Integer, Boolean> mtprotoBotLastForeground = new ConcurrentHashMap<>();
     private static final long POLLER_REARM_MS = 60_000L;
+    private static final int IPV4_PROXY_IDLE_TIMEOUT_MS = 300_000;
+
+    private static void ensureCryoNetworkWakeListener(Context ctx) {
+        if (ctx != null) {
+            ColgramCryoPulse.ensureInitialized(ctx);
+        }
+        if (cryoNetListenerRegistered.compareAndSet(false, true)) {
+            ColgramCryoPulse.addNetworkListener((online, unmetered) -> {
+                if (online) {
+                    synchronized (netAvailableLock) {
+                        netAvailableLock.notifyAll();
+                    }
+                }
+            });
+            ColgramCryoPulse.addTierListener((prev, next) -> {
+                if (prev != null && next != null
+                        && (!prev.screenInteractive && next.screenInteractive)) {
+                    synchronized (netAvailableLock) {
+                        netAvailableLock.notifyAll();
+                    }
+                }
+            });
+        }
+    }
+
+    private static void parkUntilNetworkAvailable(Context appContext) throws InterruptedException {
+        ensureCryoNetworkWakeListener(appContext);
+        synchronized (netAvailableLock) {
+            while (ColgramProxyManager.isNetworkOffline() && !Thread.currentThread().isInterrupted()) {
+                netAvailableLock.wait();
+            }
+        }
+    }
+
+    private static void waitInterruptibleOrScreenWake(long delayMs) throws InterruptedException {
+        if (delayMs <= 0L) return;
+        synchronized (netAvailableLock) {
+            netAvailableLock.wait(delayMs);
+        }
+    }
     private static final ConcurrentHashMap<Integer, Integer> lastUpdateIds = new ConcurrentHashMap<>();
     private static final java.util.Map<String, Boolean> dispatchedLiveMsgKeys =
             new java.util.LinkedHashMap<String, Boolean>(256, 0.75f, true) {
@@ -320,14 +367,6 @@ public class ColgramBotSync {
                     return;
                 }
                 final boolean fg = ColgramUiBridge.isAppInForeground();
-                if ((fg || !ColgramPowerGuard.shouldThrottle(appCtx)) && isMtprotoConnected(account)) {
-                    try {
-                        postGetDifferenceOnStageQueue(account);
-                        Log.i(TAG, "MTProto bot update recovery requested for account " + account);
-                    } catch (Throwable t) {
-                        Log.w(TAG, "MTProto bot update recovery failed: " + t.getMessage());
-                    }
-                }
                 long delayMs;
                 if (fg) {
                     if (ColgramPowerGuard.isWarmOrHotThermal(appCtx)
@@ -339,6 +378,22 @@ public class ColgramBotSync {
                 } else {
                     long baseBg = ColgramPowerGuard.isScreenInteractive(appCtx) ? 90_000L : 180_000L;
                     delayMs = baseBg * Math.max(1, ColgramPowerGuard.intervalFactor(appCtx));
+                }
+                boolean connected = isMtprotoConnected(account);
+                Boolean prevDisconn = mtprotoBotWasDisconnected.put(account, !connected);
+                Boolean prevFg = mtprotoBotLastForeground.put(account, fg);
+                boolean justReconnected = Boolean.TRUE.equals(prevDisconn) && connected;
+                boolean justResumedFg = Boolean.FALSE.equals(prevFg) && fg;
+                boolean needDiff = justReconnected
+                        || justResumedFg
+                        || !ColgramDpiBypass.hasRecentMainDcOrPushRxWithin(delayMs);
+                if (needDiff && (fg || !ColgramPowerGuard.shouldThrottle(appCtx)) && connected) {
+                    try {
+                        postGetDifferenceOnStageQueue(account);
+                        Log.i(TAG, "MTProto bot update recovery requested for account " + account);
+                    } catch (Throwable t) {
+                        Log.w(TAG, "MTProto bot update recovery failed: " + t.getMessage());
+                    }
                 }
                 try {
                     if (mtprotoBotLoops.contains(account)) {
@@ -439,6 +494,7 @@ public class ColgramBotSync {
             }
             botPollerSpawned.remove(account);
             botPollerLastSpawnAt.remove(account);
+            botPollerTerminalReason.remove(account);
         }
     }
 
@@ -599,6 +655,7 @@ public class ColgramBotSync {
                 // connections would be refused before the accept loop could drain them.
                 java.net.ServerSocket ss = new java.net.ServerSocket();
                 ss.setReuseAddress(true);
+                ss.setSoTimeout(IPV4_PROXY_IDLE_TIMEOUT_MS);
                 ss.bind(new java.net.InetSocketAddress(java.net.InetAddress.getByName("127.0.0.1"), 0), 64);
                 final int port = ss.getLocalPort();
                 Thread t = new Thread(() -> {
@@ -629,35 +686,55 @@ public class ColgramBotSync {
      * guessed at - a silent wrong answer here would be worse than a visible failure.
      */
     private static void colgramIpv4ProxyLoop(java.net.ServerSocket server) {
-        while (!server.isClosed()) {
-            try {
-                final java.net.Socket client = server.accept();
-                if (!IPV4_PROXY_SLOTS.tryAcquire()) {
-                    try { client.close(); } catch (Throwable ignored) {}
-                    continue;
-                }
+        final int boundPort = server.getLocalPort();
+        try {
+            while (!server.isClosed()) {
                 try {
-                    final java.util.concurrent.atomic.AtomicInteger permitRefs =
-                            new java.util.concurrent.atomic.AtomicInteger(1);
-                    IPV4_PROXY_POOL.execute(() -> {
-                        try {
-                            colgramHandleProxyClient(client, permitRefs);
-                        } catch (Throwable ignored) {
-                        } finally {
-                            if (permitRefs.decrementAndGet() == 0) {
-                                IPV4_PROXY_SLOTS.release();
+                    final java.net.Socket client = server.accept();
+                    if (!IPV4_PROXY_SLOTS.tryAcquire()) {
+                        try { client.close(); } catch (Throwable ignored) {}
+                        continue;
+                    }
+                    try {
+                        final java.util.concurrent.atomic.AtomicInteger permitRefs =
+                                new java.util.concurrent.atomic.AtomicInteger(1);
+                        IPV4_PROXY_POOL.execute(() -> {
+                            try {
+                                colgramHandleProxyClient(client, permitRefs);
+                            } catch (Throwable ignored) {
+                            } finally {
+                                if (permitRefs.decrementAndGet() == 0) {
+                                    IPV4_PROXY_SLOTS.release();
+                                }
                             }
+                        });
+                    } catch (Throwable rejected) {
+                        IPV4_PROXY_SLOTS.release();
+                        try { client.close(); } catch (Throwable ignored) {}
+                    }
+                } catch (java.net.SocketTimeoutException idle) {
+                    // 5m idle auto-close: release listening socket & accept thread when Bot API is unused.
+                    synchronized (ColgramBotSync.class) {
+                        if (colgramIpv4ProxyPort == boundPort) {
+                            colgramIpv4ProxyPort = -1;
                         }
-                    });
-                } catch (Throwable rejected) {
-                    IPV4_PROXY_SLOTS.release();
-                    try { client.close(); } catch (Throwable ignored) {}
+                    }
+                    try { server.close(); } catch (Throwable ignored) {}
+                    Log.i(TAG, "IPv4 loopback proxy closed after 5m idle");
+                    break;
+                } catch (Throwable t) {
+                    if (server.isClosed()) break;
+                    // Never let one accept failure kill the listener.
+                    Log.w(TAG, "proxy accept: " + t.getClass().getSimpleName() + " " + t.getMessage());
                 }
-            } catch (Throwable t) {
-                if (server.isClosed()) break;
-                // Never let one accept failure kill the listener.
-                Log.w(TAG, "proxy accept: " + t.getClass().getSimpleName() + " " + t.getMessage());
             }
+        } finally {
+            synchronized (ColgramBotSync.class) {
+                if (colgramIpv4ProxyPort == boundPort) {
+                    colgramIpv4ProxyPort = -1;
+                }
+            }
+            try { if (!server.isClosed()) server.close(); } catch (Throwable ignored) {}
         }
     }
 
@@ -1318,19 +1395,16 @@ public class ColgramBotSync {
             // present, `return` before installing anything. That was the direct cause of the
             // measured failure: the emulator advertises a ULA, the early return fired, and
             // 2434 connects to `2001:67c:4e8:f004::9` timed out with the fix never installed.
-            // Defer loopback proxy warm-bind and NetworkInterface IPv6 enumeration off the Main
-            // Thread so ApplicationLoader.onCreate() stays instant on cold start & post-update.
-            Thread asyncInit = new Thread(() -> {
+            // CryoPulse [P1-4]: Keep loopback IPv4 proxy strictly lazy (started on first Bot API
+            // fallback in transportLadder and auto-closed after 5m idle) — zero socket/thread on boot.
+            ColgramCryoPulse.executeHousekeeping(() -> {
                 try {
-                    colgramIpv4ProxyPort();
                     if (colgramDeviceHasIpv6()) {
                         Log.i(TAG, "IPv6 interface present; dial-level pin installed anyway "
                                 + "(presence != routability)");
                     }
                 } catch (Throwable ignored) {}
-            }, "colgram-ipv4-policy-init");
-            asyncInit.setDaemon(true);
-            asyncInit.start();
+            });
             String opts = "-Djava.net.preferIPv4Stack=true";
             // Do not clobber options a previous run or another component already set.
             try {
@@ -1846,6 +1920,11 @@ public class ColgramBotSync {
         if (existing != null && existing.isAlive()) {
             return;
         }
+        // Terminal latch: webhook / passive / invalid-token accounts stay parked with 0 respawns
+        // until token/mode changes or the user triggers an explicit manual sync.
+        if (botPollerTerminalReason.containsKey(account)) {
+            return;
+        }
         // A previous caller is mid-spawn. isAlive() cannot see it yet - this is the race.
         if (botPollerStarting.contains(account)) {
             return;
@@ -1890,11 +1969,13 @@ public class ColgramBotSync {
                     // not entered, so dialogs are still synced via syncBotDialogs() but
                     // Colgram consumes nothing from getUpdates.
                     if (isPassiveBotMode(appContext, account)) {
+                        botPollerTerminalReason.put(account, "passive");
                         Log.i(TAG, "passive bot mode: leaving webhook/updates untouched");
                         return;
                     }
 
                     if (hasActiveWebhook(token)) {
+                        botPollerTerminalReason.put(account, "webhook");
                         Log.w(TAG, "active webhook detected on bot token; leaving webhook untouched and skipping getUpdates");
                         return;
                     }
@@ -1911,6 +1992,7 @@ public class ColgramBotSync {
                 int consecutiveErrors = 0;
                 int applyFailures = 0;
                 int emptyZeroOffsetStreak = 0;
+                ensureCryoNetworkWakeListener(appContext);
 
                 while (!Thread.currentThread().isInterrupted()) {
                     try {
@@ -1918,21 +2000,19 @@ public class ColgramBotSync {
                         if (!isMtprotoBotAccount(account)) {
                             break;
                         }
-                        // Zero-spin when network is offline: never hammer openConnection on lost link.
+                        // Zero-spin when network is offline: park on netAvailableLock (0 wakes/hr offline, instant wake on restore).
                         if (ColgramProxyManager.isNetworkOffline()) {
-                            long offlineSleepMs = 5_000L * Math.max(1, ColgramPowerGuard.intervalFactor(appContext));
-                            Thread.sleep(Math.min(offlineSleepMs, 30_000L));
+                            parkUntilNetworkAvailable(appContext);
                             continue;
                         }
 
                         token = getBotToken(appContext, account);
                         if (token == null || token.isEmpty()) {
-                            Thread.sleep(4000);
-                            continue;
+                            break;
                         }
 
                         int currentOffset = lastUpdateIds.getOrDefault(account, 0);
-                        int pollTimeoutSec = ColgramUiBridge.isAppInForeground() ? 35 : 50;
+                        int pollTimeoutSec = ColgramUiBridge.isAppInForeground() ? 35 : 60;
                         String urlStr;
                         if (currentOffset == 0) {
                             // First run.
@@ -1949,26 +2029,31 @@ public class ColgramBotSync {
                             // acknowledging anything we have not actually processed.
                             urlStr = "https://api.telegram.org/bot" + token + "/getUpdates?limit=100&timeout=0&allowed_updates=%5B%22message%22%2C%22edited_message%22%2C%22channel_post%22%2C%22edited_channel_post%22%2C%22message_reaction%22%2C%22callback_query%22%5D";
                         } else {
-                            // Adaptive long-poll: 35s interactive, 50s screen-off to cut radio wakeups.
+                            // Adaptive long-poll: 35s interactive, 60s background to cut radio wakeups.
                             urlStr = "https://api.telegram.org/bot" + token + "/getUpdates?limit=100&offset=" + currentOffset + "&timeout=" + pollTimeoutSec;
                         }
 
-                        int responseCode;
+                        int responseCode = 0;
                         String pollBody = null;
                         HttpURLConnection conn = null;
+                        boolean keepAliveReuse = false;
                         try {
                             conn = openConnection(urlStr, currentOffset == 0 ? 10000 : ((pollTimeoutSec + 8) * 1000));
                             responseCode = conn.getResponseCode();
                             if (responseCode == 200) {
                                 pollBody = readBoundedUtf8(conn.getInputStream(), 8 * 1024 * 1024);
+                                keepAliveReuse = true;
                             }
                         } finally {
-                            if (conn != null) {
+                            // Skip conn.disconnect() on HTTP 200 after draining stream so HttpURLConnection
+                            // returns the TLS socket to its keep-alive pool instead of re-handshaking every poll.
+                            if (conn != null && !keepAliveReuse) {
                                 try { conn.disconnect(); } catch (Throwable ignored) {}
                             }
                         }
 
                         if (responseCode == 401 || responseCode == 404) {
+                            botPollerTerminalReason.put(account, "http_" + responseCode);
                             Log.w(TAG, "getUpdates rejected (HTTP " + responseCode + ") for account " + account
                                     + "; stopping poller cleanly.");
                             break;
@@ -1979,6 +2064,7 @@ public class ColgramBotSync {
                             // steal the bot's traffic from its real deployment. Stop polling and
                             // leave the stream alone; the user can opt in explicitly from the
                             // bot settings if they really want Colgram to take over.
+                            botPollerTerminalReason.put(account, "http_409_webhook");
                             Log.w(TAG, "getUpdates conflict (409): another consumer owns this token. "
                                     + "Stopping poller and leaving the webhook untouched.");
                             break;
@@ -2042,7 +2128,7 @@ public class ColgramBotSync {
                                 bgSleepMs = Math.max(bgSleepMs,
                                         ColgramPowerGuard.isWarmOrHotThermal(appContext) ? 15_000L : 5_000L);
                             }
-                            Thread.sleep(bgSleepMs);
+                            waitInterruptibleOrScreenWake(bgSleepMs);
                         }
 
                     } catch (InterruptedException e) {
@@ -2096,6 +2182,9 @@ public class ColgramBotSync {
         botPollerSpawned.remove(account);
         botPollerLastSpawnAt.remove(account);
         botPollerStarting.remove(account);
+        botPollerTerminalReason.remove(account);
+        mtprotoBotWasDisconnected.remove(account);
+        mtprotoBotLastForeground.remove(account);
         if (account >= 0 && account < cachedBotTokens.length) {
             cachedBotTokens[account] = null;
         }
@@ -2161,6 +2250,9 @@ public class ColgramBotSync {
 
     public static void syncBotDialogs(final Context context, final int account, final boolean userInitiated) {
         if (context == null) return;
+        if (userInitiated) {
+            botPollerTerminalReason.remove(account);
+        }
         if (isMtprotoBotAccount(account) && !isPassiveBotMode(context, account)) {
             ensureMtprotoBotLoop(context.getApplicationContext(), account);
             if (userInitiated) refreshMtprotoBotDialogs(context.getApplicationContext(), account);

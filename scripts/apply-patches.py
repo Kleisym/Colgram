@@ -2996,7 +2996,7 @@ def inject_hooks(repo_path):
         template_dir = os.path.join(os.path.dirname(__file__), "templates")
         ui_dest_dir = os.path.join(repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui")
         os.makedirs(ui_dest_dir, exist_ok=True)
-        for name in ["ColgramUiKit.java", "ColgramMenuChrome.java", "ColgramAeroStyler.java", "ColgramGlobalOrbController.java", "ColgramAiOrbView.java", "ColgramAiChatBridge.java", "ColgramAiSheet.java", "ColgramAiActivity.java", "ColgramSettingsActivity.java", "ColgramPreLoginCloakSheet.java", "ColgramLoginPayHelper.java", "ColgramDefenderActivity.java", "ColgramCallRoutes.java", "ColgramBrowserRoutes.java", "ColgramPluginsActivity.java", "ColgramTempMailActivity.java", "ColgramVersionsActivity.java", "ColgramEditHistorySheet.java", "ColgramAntiSpamActivity.java", "ColgramFloatWindowManager.java", "ColgramFilesActivity.java", "ColgramAutoReplyActivity.java", "ColgramAccountSwitcherHelper.java", "ColgramVideoWallpaperView.java", "ColgramDesignStudioActivity.java", "ColgramGlobalSearchView.java", "ColgramQuickBarView.java", "ColgramBottomBarConfig.java", "ColgramBottomBarController.java", "ColgramNewsFeedActivity.java", "ColgramBroadcastActivity.java", "ColgramNotificationsActivity.java", "ColgramMessageSeenSheet.java", "ColgramPremiumActivity.java", "ColgramNativeTagsBridge.java", "ColgramReadReceiptsHelper.java", "ColgramPostButtonsBridge.java", "ColgramPostButtonsSheet.java", "ColgramLocalProfileHelper.java", "ColgramLocalProfileActivity.java", "ColgramFakeChatListActivity.java", "ColgramFakeChatActivity.java", "ColgramAntiReactionsHelper.java", "ColgramGuideStageView.java", "ColgramGuideSheet.java", "ColgramSpotlightOverlay.java"]:
+        for name in ["ColgramUiKit.java", "ColgramMenuChrome.java", "ColgramAeroStyler.java", "ColgramAdaptiveHz.java", "ColgramGlobalOrbController.java", "ColgramAiOrbView.java", "ColgramAiChatBridge.java", "ColgramAiSheet.java", "ColgramAiActivity.java", "ColgramSettingsActivity.java", "ColgramPreLoginCloakSheet.java", "ColgramLoginPayHelper.java", "ColgramDefenderActivity.java", "ColgramCallRoutes.java", "ColgramBrowserRoutes.java", "ColgramPluginsActivity.java", "ColgramTempMailActivity.java", "ColgramVersionsActivity.java", "ColgramEditHistorySheet.java", "ColgramAntiSpamActivity.java", "ColgramFloatWindowManager.java", "ColgramFilesActivity.java", "ColgramAutoReplyActivity.java", "ColgramAccountSwitcherHelper.java", "ColgramVideoWallpaperView.java", "ColgramDesignStudioActivity.java", "ColgramGlobalSearchView.java", "ColgramQuickBarView.java", "ColgramBottomBarConfig.java", "ColgramBottomBarController.java", "ColgramNewsFeedActivity.java", "ColgramBroadcastActivity.java", "ColgramNotificationsActivity.java", "ColgramMessageSeenSheet.java", "ColgramPremiumActivity.java", "ColgramNativeTagsBridge.java", "ColgramReadReceiptsHelper.java", "ColgramPostButtonsBridge.java", "ColgramPostButtonsSheet.java", "ColgramLocalProfileHelper.java", "ColgramLocalProfileActivity.java", "ColgramFakeChatListActivity.java", "ColgramFakeChatActivity.java", "ColgramAntiReactionsHelper.java", "ColgramGuideStageView.java", "ColgramGuideSheet.java", "ColgramSpotlightOverlay.java"]:
             src_t = os.path.join(template_dir, name)
             dst_t = os.path.join(ui_dest_dir, name)
             if os.path.exists(src_t):
@@ -8489,6 +8489,7 @@ def sync_colgram_extra_templates_and_assets(repo_path, root_dir, koliti_enabled=
         "ColgramUiKit.java",
         "ColgramMenuChrome.java",
         "ColgramAeroStyler.java",
+        "ColgramAdaptiveHz.java",
         "ColgramGlobalOrbController.java",
         "ColgramAiOrbView.java",
         "ColgramAiChatBridge.java",
@@ -23198,12 +23199,41 @@ def inject_cg50_fg_perf_patches(repo_path):
                         1,
                     )
                     break
+        if "// colgram-cg64-reuse-marked-delete-time" not in c:
+            for old_time_del in (
+                (
+                    "        if (currentMessageObject != null\n"
+                    "                && org.colgram.core.ColgramConfig.isAntiDeleteHighlightEnabled()\n"
+                    "                && org.colgram.core.ColgramHookHandler.isMessageMarkedDeleted(currentAccount, currentMessageObject.getDialogId(), currentMessageObject.getId())) {\n"
+                ),
+                (
+                    "        if (currentMessageObject != null\n"
+                    "                && org.colgram.core.ColgramConfig.isAntiDeleteHighlightEnabled()\n"
+                    "                && org.colgram.core.ColgramHookHandler.isMessageMarkedDeleted(currentMessageObject.getDialogId(), currentMessageObject.getId())) {\n"
+                ),
+            ):
+                if old_time_del in c:
+                    c = c.replace(
+                        old_time_del,
+                        (
+                            "        // colgram-cg64-reuse-marked-delete-time\n"
+                            "        if (currentMessageObject != null\n"
+                            "                && (colgramMarkedDeleteStateKnown\n"
+                            "                        && colgramMarkedDeleteDialogId == currentMessageObject.getDialogId()\n"
+                            "                        && colgramMarkedDeleteMessageId == currentMessageObject.getId()\n"
+                            "                        ? colgramMarkedDeleteVisible\n"
+                            "                        : (org.colgram.core.ColgramConfig.isAntiDeleteHighlightEnabled()\n"
+                            "                                && org.colgram.core.ColgramHookHandler.isMessageMarkedDeleted(currentAccount, currentMessageObject.getDialogId(), currentMessageObject.getId())))) {\n"
+                        ),
+                        1,
+                    )
+                    break
         return c
 
     _rewrite_cg50(
         "TMessagesProj/src/main/java/org/telegram/ui/Cells/ChatMessageCell.java",
         _patch_chat_cell_cg50,
-        "ChatMessageCell.java reuse colgramNowDeletedCheck (CG50)",
+        "ChatMessageCell.java reuse colgramNowDeletedCheck & colgramMarkedDeleteVisible in measureTime (CG50+CG64)",
     )
 
 
@@ -23635,6 +23665,16 @@ def main():
     inject_cg50_fg_perf_patches(target_repo)
     inject_cg52_webview_proxy_gate_patch(target_repo)
     inject_cg57_runtime_and_manifest_patches(target_repo)
+    from cg64_cryocore_patches import apply_cg64_cryocore_patches as inject_cg64_cryocore_patches
+    inject_cg64_cryocore_patches(target_repo, eol_patch_fn=_patch_file_eol)
+    _cg64_koliti_orb_miss = "ChatActivity orb creation Koliti gate"
+    if _cg64_koliti_orb_miss in PATCH_MISSES:
+        _ca_file = os.path.join(target_repo, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "ChatActivity.java")
+        if os.path.exists(_ca_file):
+            with open(_ca_file, "r", encoding="utf-8", errors="ignore") as _f:
+                if "COLGRAM_CG64_CRYOCORE_LAZY_LOCAL_ORB = 1" in _f.read():
+                    PATCH_MISSES[:] = [m for m in PATCH_MISSES if m != _cg64_koliti_orb_miss]
+                    print(f" [=] Already patched (CG64 lazy local orb): {_cg64_koliti_orb_miss}")
     _cg50_cmc_del_miss = "ChatMessageCell pass currentAccount to isMessageMarkedDeleted (check #2) (CG34)"
     if _cg50_cmc_del_miss in PATCH_MISSES:
         _cmc_file = os.path.join(target_repo, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "Cells", "ChatMessageCell.java")
@@ -23643,6 +23683,14 @@ def main():
                 if "// colgram-cg50-reuse-deleted-check" in _f.read():
                     PATCH_MISSES[:] = [m for m in PATCH_MISSES if m != _cg50_cmc_del_miss]
                     print(f" [=] Already patched (CG50 reuse colgramNowDeletedCheck): {_cg50_cmc_del_miss}")
+    _cg64_cmc_time_miss = "ChatMessageCell pass currentAccount to isMessageMarkedDeleted (time badge) (CG34)"
+    if _cg64_cmc_time_miss in PATCH_MISSES:
+        _cmc_file = os.path.join(target_repo, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "Cells", "ChatMessageCell.java")
+        if os.path.exists(_cmc_file):
+            with open(_cmc_file, "r", encoding="utf-8", errors="ignore") as _f:
+                if "// colgram-cg64-reuse-marked-delete-time" in _f.read():
+                    PATCH_MISSES[:] = [m for m in PATCH_MISSES if m != _cg64_cmc_time_miss]
+                    print(f" [=] Already patched (CG64 reuse colgramMarkedDeleteVisible): {_cg64_cmc_time_miss}")
     strip_settings_activity_list_animation(target_repo)
     ensure_buildvars_proguard_keep(target_repo)
     normalize_variant_manifests(target_repo)

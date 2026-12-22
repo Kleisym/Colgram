@@ -27,7 +27,9 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -46,6 +48,11 @@ public class ColgramUpdater {
     private static final String KEY_PENDING_APK_PATH = "pending_install_apk_path";
     private static final String KEY_PENDING_APK_SHA256 = "pending_install_sha256";
     private static final String KEY_PENDING_APK_TS = "pending_install_ts";
+    private static final String KEY_LAST_AUTO_CHECK_MS = "last_auto_check_ms";
+    private static final String KEY_LAST_AUTO_ERROR_MS = "last_auto_error_ms";
+    private static final String KEY_LATEST_RELEASE_ETAG = "latest_release_etag";
+    private static final String KEY_LATEST_RELEASE_REPO = "latest_release_etag_repo";
+    private static final String KEY_LATEST_RELEASE_VERSION = "latest_release_etag_ver";
     private static final String OTA_DIR_NAME = "colgram_ota";
     private static final String OTA_CHANNEL_ID = "colgram_ota_updates";
     private static final int OTA_NOTIFICATION_ID = 49107;
@@ -53,10 +60,36 @@ public class ColgramUpdater {
     private static final int BUFFER_BYTES = 65536;
     private static final int PARALLEL_STREAMS = ColgramParallelDownloader.DEFAULT_CHUNKS;
     private static final long PENDING_INSTALL_MAX_AGE_MS = 15L * 60_000L;
+    static final long AUTO_UPDATE_CHECK_INTERVAL_MS = 24L * 60L * 60L * 1000L;
+    static final long AUTO_UPDATE_ERROR_BACKOFF_MS = 2L * 60L * 60L * 1000L;
+    static final long AUTO_UPDATE_METERED_STALE_MS = 48L * 60L * 60L * 1000L;
 
-    private static final ExecutorService executor = Executors.newSingleThreadExecutor();
-    private static final ExecutorService downloadExecutor = Executors.newSingleThreadExecutor();
+    private static ExecutorService createIdleExpiringUpdaterExecutor(String name) {
+        ThreadPoolExecutor pool = new ThreadPoolExecutor(
+                1, 1, 30L, TimeUnit.SECONDS,
+                new LinkedBlockingQueue<>(),
+                r -> {
+                    Thread t = new Thread(() -> {
+                        try {
+                            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+                        } catch (Throwable ignored) {}
+                        r.run();
+                    }, name);
+                    t.setDaemon(true);
+                    return t;
+                });
+        pool.allowCoreThreadTimeOut(true);
+        return pool;
+    }
+
+    private static final ExecutorService executor = createIdleExpiringUpdaterExecutor("colgram-updater");
+    private static final ExecutorService downloadExecutor = createIdleExpiringUpdaterExecutor("colgram-ota-dl");
     private static volatile Handler mainHandler;
+    private static volatile long cachedLastAutoCheckMs = 0L;
+    private static volatile long cachedLastAutoErrorMs = 0L;
+    private static volatile String cachedLatestEtag = "";
+    private static volatile String cachedLatestEtagRepo = "";
+    private static volatile String cachedLatestEtagVersion = "";
 
     private static void postToMain(Runnable r) {
         if (r == null) return;
@@ -214,7 +247,120 @@ public class ColgramUpdater {
         return ColgramBuildFlags.KOLITI_ENABLED && ColgramUpdatePolicy.detectKolitiEdition();
     }
 
-    /** Checks updates only when auto-update is enabled in ColgramConfig. */
+    private static Context resolveAppContextQuiet() {
+        try {
+            Class<?> al = Class.forName("org.telegram.messenger.ApplicationLoader");
+            Object c = al.getField("applicationContext").get(null);
+            if (c instanceof Context) {
+                Context ctx = (Context) c;
+                return ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private static SharedPreferences getUpdaterPrefsQuiet() {
+        try {
+            Context app = resolveAppContextQuiet();
+            if (app != null) {
+                return app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    static boolean shouldRunAutoUpdateCheck(long nowMs,
+                                            long lastCheckMs,
+                                            long lastErrorMs,
+                                            boolean throttled,
+                                            boolean coolLock,
+                                            boolean unmeteredOrCharging) {
+        if (throttled || coolLock) {
+            return false;
+        }
+        if (lastErrorMs > 0L && nowMs >= lastErrorMs && (nowMs - lastErrorMs) < AUTO_UPDATE_ERROR_BACKOFF_MS) {
+            return false;
+        }
+        if (lastCheckMs > 0L && nowMs >= lastCheckMs) {
+            long ageMs = nowMs - lastCheckMs;
+            if (ageMs < AUTO_UPDATE_CHECK_INTERVAL_MS) {
+                return false;
+            }
+            if (!unmeteredOrCharging && ageMs < AUTO_UPDATE_METERED_STALE_MS) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static final class EtagReleaseFetch {
+        final int code;
+        final String body;
+        final String etag;
+
+        EtagReleaseFetch(int code, String body, String etag) {
+            this.code = code;
+            this.body = body;
+            this.etag = etag;
+        }
+    }
+
+    /** Conditional GET using ETag / If-None-Match (HTTP 304 avoids JSON download & GitHub API quota burn). */
+    private static EtagReleaseFetch fetchGithubLatestWithEtag(String urlStr, String ifNoneMatch) {
+        HttpURLConnection conn = null;
+        try {
+            conn = ColgramHttp.openBinaryStream(urlStr, 10_000, 12_000, false);
+            conn.setRequestProperty("Accept", "application/vnd.github+json");
+            if (ifNoneMatch != null && !ifNoneMatch.isEmpty()) {
+                conn.setRequestProperty("If-None-Match", ifNoneMatch);
+            }
+            int code = conn.getResponseCode();
+            String respEtag = conn.getHeaderField("ETag");
+            if (code == 304) {
+                return new EtagReleaseFetch(304, null, respEtag != null ? respEtag : ifNoneMatch);
+            }
+            if (code == 200) {
+                java.io.InputStream is = conn.getInputStream();
+                java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+                byte[] buf = new byte[8192];
+                int n;
+                int total = 0;
+                while ((n = is.read(buf)) > 0 && total < 2 * 1024 * 1024) {
+                    bos.write(buf, 0, n);
+                    total += n;
+                }
+                return new EtagReleaseFetch(200, bos.toString("UTF-8"), respEtag != null ? respEtag : "");
+            }
+            return new EtagReleaseFetch(code, null, respEtag != null ? respEtag : "");
+        } catch (Throwable ignored) {
+            return null;
+        } finally {
+            if (conn != null) {
+                try { conn.disconnect(); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    private static void saveAutoCheckTimestamp(long nowMs, boolean isError) {
+        if (isError) {
+            cachedLastAutoErrorMs = nowMs;
+        } else {
+            cachedLastAutoCheckMs = nowMs;
+            cachedLastAutoErrorMs = 0L;
+        }
+        SharedPreferences sp = getUpdaterPrefsQuiet();
+        if (sp != null) {
+            try {
+                if (isError) {
+                    sp.edit().putLong(KEY_LAST_AUTO_ERROR_MS, nowMs).apply();
+                } else {
+                    sp.edit().putLong(KEY_LAST_AUTO_CHECK_MS, nowMs).putLong(KEY_LAST_AUTO_ERROR_MS, 0L).apply();
+                }
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    /** Checks updates only when auto-update is enabled, respecting 24h cadence, 2h error backoff, thermal & unmetered/charging gates. */
     public static void checkForUpdatesIfEnabled(final String currentVersion, final UpdateCheckCallback callback) {
         if (!ColgramConfig.isAutoUpdateEnabled()) {
             if (callback != null) {
@@ -222,28 +368,119 @@ public class ColgramUpdater {
             }
             return;
         }
-        checkForUpdates(currentVersion, callback);
+        Context app = resolveAppContextQuiet();
+        boolean throttled = app != null && ColgramPowerGuard.shouldThrottle(app);
+        boolean coolLock = app != null && ColgramPowerGuard.isCoolLockActive(app);
+        ColgramCryoPulse.CryoSnapshot snap = app != null ? ColgramCryoPulse.snapshot(app) : ColgramCryoPulse.snapshot();
+        boolean unmeteredOrCharging = snap.unmeteredNetwork || snap.charging;
+        long nowMs = System.currentTimeMillis();
+        long lastCheckMs = cachedLastAutoCheckMs;
+        long lastErrorMs = cachedLastAutoErrorMs;
+        SharedPreferences sp = getUpdaterPrefsQuiet();
+        if (sp != null) {
+            if (lastCheckMs == 0L) lastCheckMs = ColgramConfig.safeGetLong(sp, KEY_LAST_AUTO_CHECK_MS, 0L);
+            if (lastErrorMs == 0L) lastErrorMs = ColgramConfig.safeGetLong(sp, KEY_LAST_AUTO_ERROR_MS, 0L);
+        }
+        if (!shouldRunAutoUpdateCheck(nowMs, lastCheckMs, lastErrorMs, throttled, coolLock, unmeteredOrCharging)) {
+            if (callback != null) {
+                postToMain(callback::onUpToDate);
+            }
+            return;
+        }
+        UpdateCheckCallback wrapped = new UpdateCheckCallback() {
+            @Override
+            public void onUpdateAvailable(String newVersion, String releaseNotes, String downloadUrl) {
+                saveAutoCheckTimestamp(System.currentTimeMillis(), false);
+                if (callback != null) callback.onUpdateAvailable(newVersion, releaseNotes, downloadUrl);
+            }
+
+            @Override
+            public void onUpToDate() {
+                saveAutoCheckTimestamp(System.currentTimeMillis(), false);
+                if (callback != null) callback.onUpToDate();
+            }
+
+            @Override
+            public void onError(String error) {
+                saveAutoCheckTimestamp(System.currentTimeMillis(), true);
+                if (callback != null) callback.onError(error);
+            }
+        };
+        checkForUpdatesInternal(currentVersion, wrapped, true);
     }
 
     /** Checks if a new Colgram release exists on GitHub, matching installed Main vs Koliti flavor strictly. */
     public static void checkForUpdates(final String currentVersion, final UpdateCheckCallback callback) {
+        checkForUpdatesInternal(currentVersion, callback, false);
+    }
+
+    private static void checkForUpdatesInternal(final String currentVersion,
+                                                final UpdateCheckCallback callback,
+                                                final boolean allowEtagShortCircuit) {
         if (callback == null) return;
         executor.execute(() -> {
             try {
                 final String repo = ColgramConfig.getUpdateRepo();
                 final boolean wantKoliti = isRunningKolitiFlavor();
+                final String safeCurrentVer = currentVersion == null ? "" : currentVersion.trim();
+                SharedPreferences sp = getUpdaterPrefsQuiet();
+                String savedEtag = cachedLatestEtag;
+                String savedRepo = cachedLatestEtagRepo;
+                String savedVer = cachedLatestEtagVersion;
+                if ((savedEtag == null || savedEtag.isEmpty()) && sp != null) {
+                    savedEtag = ColgramConfig.safeGetString(sp, KEY_LATEST_RELEASE_ETAG, "");
+                    savedRepo = ColgramConfig.safeGetString(sp, KEY_LATEST_RELEASE_REPO, "");
+                    savedVer = ColgramConfig.safeGetString(sp, KEY_LATEST_RELEASE_VERSION, "");
+                }
+                String ifNoneMatch = (allowEtagShortCircuit
+                        && savedEtag != null && !savedEtag.isEmpty()
+                        && repo.equals(savedRepo)
+                        && safeCurrentVer.equals(savedVer)
+                        && pendingUpdate == null)
+                        ? savedEtag
+                        : null;
                 JSONObject release = null;
                 int lastHttpCode = 0;
                 try {
-                    ColgramHttp.Response resp = ColgramHttp.get(
-                            "https://api.github.com/repos/" + repo + "/releases/latest");
-                    lastHttpCode = resp.code;
-                    if (resp.code == 200 && resp.body != null) {
-                        JSONObject cand = new JSONObject(resp.body);
-                        if (!cand.optBoolean("draft", false)
-                                && ColgramUpdatePolicy.isColgramAppReleaseTag(cand.optString("tag_name", ""))
-                                && hasMatchingEditionApkAsset(cand.optJSONArray("assets"), wantKoliti)) {
-                            release = cand;
+                    String latestUrl = "https://api.github.com/repos/" + repo + "/releases/latest";
+                    EtagReleaseFetch etagFetch = fetchGithubLatestWithEtag(latestUrl, ifNoneMatch);
+                    if (etagFetch != null) {
+                        lastHttpCode = etagFetch.code;
+                        if (etagFetch.code == 304) {
+                            postToMain(callback::onUpToDate);
+                            return;
+                        }
+                        if (etagFetch.code == 200 && etagFetch.body != null) {
+                            JSONObject cand = new JSONObject(etagFetch.body);
+                            if (!cand.optBoolean("draft", false)
+                                    && ColgramUpdatePolicy.isColgramAppReleaseTag(cand.optString("tag_name", ""))
+                                    && hasMatchingEditionApkAsset(cand.optJSONArray("assets"), wantKoliti)) {
+                                release = cand;
+                                if (etagFetch.etag != null && !etagFetch.etag.isEmpty()
+                                        && !isNewerTag(cand.optString("tag_name", "").trim(), safeCurrentVer)) {
+                                    cachedLatestEtag = etagFetch.etag;
+                                    cachedLatestEtagRepo = repo;
+                                    cachedLatestEtagVersion = safeCurrentVer;
+                                    if (sp != null) {
+                                        sp.edit()
+                                                .putString(KEY_LATEST_RELEASE_ETAG, etagFetch.etag)
+                                                .putString(KEY_LATEST_RELEASE_REPO, repo)
+                                                .putString(KEY_LATEST_RELEASE_VERSION, safeCurrentVer)
+                                                .apply();
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        ColgramHttp.Response resp = ColgramHttp.get(latestUrl);
+                        lastHttpCode = resp.code;
+                        if (resp.code == 200 && resp.body != null) {
+                            JSONObject cand = new JSONObject(resp.body);
+                            if (!cand.optBoolean("draft", false)
+                                    && ColgramUpdatePolicy.isColgramAppReleaseTag(cand.optString("tag_name", ""))
+                                    && hasMatchingEditionApkAsset(cand.optJSONArray("assets"), wantKoliti)) {
+                                release = cand;
+                            }
                         }
                     }
                 } catch (Throwable ignored) {}

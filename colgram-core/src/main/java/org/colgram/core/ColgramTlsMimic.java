@@ -3,6 +3,7 @@ package org.colgram.core;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Random;
+import java.util.concurrent.ThreadLocalRandom;
 
 /**
  * ColgramTlsMimic — rewrites an MTProxy FakeTLS ClientHello so it fingerprints like a browser.
@@ -91,7 +92,7 @@ public final class ColgramTlsMimic {
             byte[] random = Arrays.copyOfRange(data, randomAt, randomAt + 32);
             byte[] sessionId = Arrays.copyOfRange(data, sessionIdAt, sessionIdAt + sessionIdLen);
 
-            Random rnd = new Random();
+            Random rnd = ThreadLocalRandom.current();
             boolean firefox = rnd.nextBoolean();
             if (sni == null || sni.isEmpty()) {
                 sni = FALLBACK_SNI[rnd.nextInt(FALLBACK_SNI.length)];
@@ -231,7 +232,7 @@ public final class ColgramTlsMimic {
 
     private static byte[] keyShareExtension() {
         byte[] pubkey = new byte[32];
-        new Random().nextBytes(pubkey);
+        ThreadLocalRandom.current().nextBytes(pubkey);
         // body: client_shares_len(2) + [ group(2) + len(2) + key ]
         byte[] body = new byte[2 + 2 + 2 + 32];
         body[0] = 0x00; body[1] = 0x24;                 // 36 bytes of shares (2+2+32)

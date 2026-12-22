@@ -406,41 +406,52 @@ public final class ColgramVoiceTimbreDsp {
         int dataBytes = numSamples * 2;
         int byteRate = sampleRate * 2;
 
-        try (BufferedOutputStream bos = new BufferedOutputStream(new FileOutputStream(outFile), 16384)) {
-            bos.write(new byte[]{'R', 'I', 'F', 'F'});
-            writeIntLE(bos, 36 + dataBytes);
-            bos.write(new byte[]{'W', 'A', 'V', 'E'});
-            bos.write(new byte[]{'f', 'm', 't', ' '});
-            writeIntLE(bos, 16);
-            writeShortLE(bos, 1); // PCM
-            writeShortLE(bos, 1); // mono
-            writeIntLE(bos, sampleRate);
-            writeIntLE(bos, byteRate);
-            writeShortLE(bos, 2); // block align
-            writeShortLE(bos, 16); // bits per sample
-            bos.write(new byte[]{'d', 'a', 't', 'a'});
-            writeIntLE(bos, dataBytes);
+        try (FileOutputStream fos = new FileOutputStream(outFile)) {
+            byte[] header = new byte[44];
+            header[0] = 'R'; header[1] = 'I'; header[2] = 'F'; header[3] = 'F';
+            putIntLE(header, 4, 36 + dataBytes);
+            header[8] = 'W'; header[9] = 'A'; header[10] = 'V'; header[11] = 'E';
+            header[12] = 'f'; header[13] = 'm'; header[14] = 't'; header[15] = ' ';
+            putIntLE(header, 16, 16);
+            putShortLE(header, 20, 1); // PCM
+            putShortLE(header, 22, 1); // mono
+            putIntLE(header, 24, sampleRate);
+            putIntLE(header, 28, byteRate);
+            putShortLE(header, 32, 2); // block align
+            putShortLE(header, 34, 16); // bits per sample
+            header[36] = 'd'; header[37] = 'a'; header[38] = 't'; header[39] = 'a';
+            putIntLE(header, 40, dataBytes);
+            fos.write(header, 0, 44);
 
+            byte[] pcmBuf = new byte[4096];
+            int pos = 0;
             for (int i = 0; i < numSamples; i++) {
                 float clamped = clamp(pcm[i], -1.0f, 1.0f);
                 int s = Math.round(clamped * 32767f);
-                bos.write(s & 0xFF);
-                bos.write((s >> 8) & 0xFF);
+                if (pos + 2 > pcmBuf.length) {
+                    fos.write(pcmBuf, 0, pos);
+                    pos = 0;
+                }
+                pcmBuf[pos++] = (byte) (s & 0xFF);
+                pcmBuf[pos++] = (byte) ((s >> 8) & 0xFF);
             }
-            bos.flush();
+            if (pos > 0) {
+                fos.write(pcmBuf, 0, pos);
+            }
+            fos.flush();
         }
     }
 
-    private static void writeIntLE(BufferedOutputStream os, int v) throws IOException {
-        os.write(v & 0xFF);
-        os.write((v >> 8) & 0xFF);
-        os.write((v >> 16) & 0xFF);
-        os.write((v >> 24) & 0xFF);
+    private static void putIntLE(byte[] out, int off, int v) {
+        out[off] = (byte) (v & 0xFF);
+        out[off + 1] = (byte) ((v >> 8) & 0xFF);
+        out[off + 2] = (byte) ((v >> 16) & 0xFF);
+        out[off + 3] = (byte) ((v >> 24) & 0xFF);
     }
 
-    private static void writeShortLE(BufferedOutputStream os, int v) throws IOException {
-        os.write(v & 0xFF);
-        os.write((v >> 8) & 0xFF);
+    private static void putShortLE(byte[] out, int off, int v) {
+        out[off] = (byte) (v & 0xFF);
+        out[off + 1] = (byte) ((v >> 8) & 0xFF);
     }
 
     private static float clamp(float v, float lo, float hi) {

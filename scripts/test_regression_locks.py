@@ -236,7 +236,7 @@ class Cg12FixLocksTest(unittest.TestCase):
         sg = _read(CORE / "ColgramSpamGuard.java")
         diag = _extract_method(sg[sg.rfind("public static SpamReport diagnose("):], "public static SpamReport diagnose(")
         self.assertIn("if (viaBot && isPing)", diag)
-        self.assertIn("isPing && hasInvisibleGhostChars(text)", diag)
+        self.assertIn("isPing && (cf & CF_GHOST) != 0 && (STRICT_GHOST_RE.matcher(text).find() || hasInvisibleGhostChars(text))", diag)
 
         cfg = _read(CORE / "ColgramConfig.java")
         self.assertIn("colgram_pre_v4_unlimited_optin", cfg)
@@ -2265,7 +2265,7 @@ class Cg27FixLocksTest(unittest.TestCase):
             "nativeApplyFdKeepalive",
             "is_fd_tcp_stalled(",
             "monotonic_ms(",
-            "int keepidle = 45;",
+            "int keepidle = 120;",
             "int user_timeout = 35000;",
         ):
             self.assertIn(sym, c_src, sym)
@@ -2859,7 +2859,7 @@ class Cg30FixLocksTest(unittest.TestCase):
         c_src = _read(ROOT / "colgram-core/src/main/cpp/colgram_desync.c")
         for sym in (
             "((ti.tcpi_retransmits >= 6 && ti.tcpi_backoff >= 6) || ti.tcpi_retransmits >= 7)",
-            "int keepidle = 45;",
+            "int keepidle = 120;",
             "int keepintvl = 10;",
             "int keepcnt = 4;",
             "int user_timeout = 35000;",

@@ -29,10 +29,10 @@ public final class ColgramMasqueVpnService extends VpnService {
     private static final String STOCK_TELEGRAM_PACKAGE = "org.telegram.messenger";
     private static final String CHANNEL = "colgram_warp";
     private static final int FOREGROUND_ID = 0x4302;
-    /** Doze-aware NAT keepalive / heartbeat cadence (20s active, 25s screen-off/Doze, 35s idle screen-off 0-delta; always << 150s HEARTBEAT_TTL_MS). */
+    /** Doze-aware NAT keepalive / heartbeat cadence (20s active, 25s screen-off/Doze, 90s idle screen-off 0-delta; always << 150s HEARTBEAT_TTL_MS). */
     static final long ACTIVE_HEARTBEAT_INTERVAL_MS = 20_000L;
     static final long DOZE_HEARTBEAT_INTERVAL_MS = 25_000L;
-    static final long IDLE_DOZE_HEARTBEAT_INTERVAL_MS = 35_000L;
+    static final long IDLE_DOZE_HEARTBEAT_INTERVAL_MS = 90_000L;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private static final java.util.concurrent.atomic.AtomicLong OWNERS = new java.util.concurrent.atomic.AtomicLong();
     private final long nativeOwner = OWNERS.incrementAndGet();
@@ -71,6 +71,7 @@ public final class ColgramMasqueVpnService extends VpnService {
     private volatile int midBootstrapTopologyRestarts;
     private volatile long lastMidBootstrapTopologyRestartMs;
     private volatile long lastPhysicalHandle = -1L;
+    private volatile boolean physicalMonitorHasNetwork;
     private volatile String lastV2WorkingEdgeIp;
     private volatile org.colgram.core.net.MasqueTlsDialer.TlsMode lastV2WorkingTlsMode;
     private volatile org.colgram.core.net.MasqueH2Carrier v2Carrier;
@@ -78,6 +79,7 @@ public final class ColgramMasqueVpnService extends VpnService {
     private final Object v2TunWriteLock = new Object();
     private final java.util.concurrent.atomic.AtomicBoolean v2WatchdogInFlight =
             new java.util.concurrent.atomic.AtomicBoolean(false);
+    private final java.util.concurrent.ThreadPoolExecutor v2WatchdogExecutor = createV2WatchdogExecutor();
     private final java.util.concurrent.atomic.AtomicBoolean v2Ipv6UpgradeInFlight =
             new java.util.concurrent.atomic.AtomicBoolean(false);
     private final org.colgram.core.net.MasqueTelegramNat64 v2TelegramNat =
@@ -125,7 +127,7 @@ public final class ColgramMasqueVpnService extends VpnService {
         return ACTIVE_HEARTBEAT_INTERVAL_MS;
     }
 
-    /** Stretches idle background heartbeat to 35s (<< 150s HEARTBEAT_TTL_MS) when screen OFF and 0 packet deltas. */
+    /** Stretches idle background heartbeat to 90s (< 150s HEARTBEAT_TTL_MS) when screen OFF and 0 packet deltas. */
     static long computeHeartbeatIntervalMs(boolean screenInteractive, boolean powerThrottled,
                                            boolean zeroTrafficDelta) {
         if (!screenInteractive && zeroTrafficDelta) {
@@ -425,13 +427,34 @@ public final class ColgramMasqueVpnService extends VpnService {
         closer.start();
     }
 
+    private static java.util.concurrent.ThreadPoolExecutor createV2WatchdogExecutor() {
+        java.util.concurrent.ThreadPoolExecutor exec = new java.util.concurrent.ThreadPoolExecutor(
+                1, 1, 30L, java.util.concurrent.TimeUnit.SECONDS,
+                new java.util.concurrent.LinkedBlockingQueue<Runnable>(4),
+                new java.util.concurrent.ThreadFactory() {
+                    @Override
+                    public Thread newThread(Runnable r) {
+                        Thread t = new Thread(r, "colgram-masque-v2-wd");
+                        t.setDaemon(true);
+                        return t;
+                    }
+                });
+        exec.allowCoreThreadTimeOut(true);
+        return exec;
+    }
+
     private void offloadV2Watchdog(final org.colgram.core.net.MasqueH2Carrier target,
                                    final long wdAttempt,
                                    final boolean screenOn,
-                                   final boolean activeFlows) {
+                                   final boolean activeFlows,
+                                   final boolean dozeOrCoolLock) {
         if (target == null || !v2WatchdogInFlight.compareAndSet(false, true)) return;
-        Thread wdThread = new Thread(() -> {
+        Runnable task = () -> {
             try {
+                long[] tier = org.colgram.core.net.MasqueH2Engine.computeCryoRadioKeepaliveTier(
+                        screenOn, screenOn, dozeOrCoolLock, false);
+                target.retuneKeepalive(
+                        (int) tier[0], (int) tier[1], (int) tier[2], (int) tier[3], tier[4]);
                 target.checkWatchdogNow(screenOn, activeFlows);
             } catch (Throwable ignored) {
             } finally {
@@ -451,9 +474,12 @@ public final class ColgramMasqueVpnService extends VpnService {
                     }
                 });
             }
-        }, "colgram-masque-v2-wd");
-        wdThread.setDaemon(true);
-        wdThread.start();
+        };
+        try {
+            v2WatchdogExecutor.execute(task);
+        } catch (Throwable rejected) {
+            v2WatchdogInFlight.set(false);
+        }
     }
 
     private void handleV2TunWriteError(org.colgram.core.net.MasqueH2Carrier carrier,
@@ -494,15 +520,25 @@ public final class ColgramMasqueVpnService extends VpnService {
                 fail("VPN-интерфейс WARP закрыт системой");
                 return;
             }
-            android.net.ConnectivityManager cm =
-                    (android.net.ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
-            if (cm != null && findBestPhysicalNetwork(cm) == null) {
-                lastPhysicalHandle = -1L;
-                report(ColgramWarpState.RECONNECTING, "Нет подключения к сети · ожидание…", "offline");
-                foregroundSafe("WARP: ожидание сети…");
-                handler.removeCallbacks(this);
-                handler.postDelayed(this, OFFLINE_HEARTBEAT_INTERVAL_MS);
-                return;
+            // CG64 [TOP-3]: Avoid per-heartbeat cm.getAllNetworks() Binder scan when physicalCallback
+            // is actively tracking topology and confirms a live physical handle.
+            boolean needPhysicalPoll = (physicalCallback == null || !physicalMonitorHasNetwork || lastPhysicalHandle == -1L);
+            if (needPhysicalPoll) {
+                android.net.ConnectivityManager cm =
+                        (android.net.ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+                android.net.Network bestPhys = cm != null ? findBestPhysicalNetwork(cm) : null;
+                if (cm != null && bestPhys == null) {
+                    lastPhysicalHandle = -1L;
+                    physicalMonitorHasNetwork = false;
+                    report(ColgramWarpState.RECONNECTING, "Нет подключения к сети · ожидание…", "offline");
+                    foregroundSafe("WARP: ожидание сети…");
+                    handler.removeCallbacks(this);
+                    handler.postDelayed(this, OFFLINE_HEARTBEAT_INTERVAL_MS);
+                    return;
+                } else if (bestPhys != null) {
+                    lastPhysicalHandle = networkHandleOf(bestPhys);
+                    physicalMonitorHasNetwork = true;
+                }
             }
             if (isV2Mode()) {
                 org.colgram.core.net.MasqueH2Carrier c = v2Carrier;
@@ -542,8 +578,10 @@ public final class ColgramMasqueVpnService extends VpnService {
                             + ", carrierRxBytes=" + cStats[1] + ")");
                 }
                 final boolean screenOn = ColgramPowerGuard.isScreenInteractive(ColgramMasqueVpnService.this);
+                final boolean dozeOrCoolLock = ColgramPowerGuard.isDeviceIdle(ColgramMasqueVpnService.this)
+                        || ColgramPowerGuard.isCoolLockActive(ColgramMasqueVpnService.this);
                 final boolean activeFlows = (txDelta > 0L || rxDelta > 0L);
-                offloadV2Watchdog(c, generation, screenOn, activeFlows);
+                offloadV2Watchdog(c, generation, screenOn, activeFlows, dozeOrCoolLock);
                 long effectiveRxPkts = nativeRxDelta > 0L ? Math.max(tunRxDelta, 1L) : tunRxDelta;
                 int health = ColgramWarpState.evaluateDataPlaneHealth(
                         tunTxDelta, effectiveRxPkts, consecutiveBlackoutChecks, !c.isOpen());
@@ -1154,6 +1192,7 @@ public final class ColgramMasqueVpnService extends VpnService {
             android.net.Network physical = findBestPhysicalNetwork(cm);
             if (physical != null) {
                 lastPhysicalHandle = networkHandleOf(physical);
+                physicalMonitorHasNetwork = true;
             }
             Builder builder = new Builder().setSession("Colgram WARP").setMtu(1280)
                     .addAddress(ip, 32).addRoute("0.0.0.0", 0).addDnsServer("1.1.1.1").setBlocking(true);
@@ -2043,6 +2082,7 @@ public final class ColgramMasqueVpnService extends VpnService {
         android.net.Network physical = findBestPhysicalNetwork(cm);
         if (physical != null) {
             lastPhysicalHandle = networkHandleOf(physical);
+            physicalMonitorHasNetwork = true;
         }
         Builder builder = new Builder().setSession("Colgram WARP").setMtu(1280)
                 .addAddress(ipV4, 32).addDnsServer("1.1.1.1").setBlocking(true);
@@ -2574,6 +2614,7 @@ public final class ColgramMasqueVpnService extends VpnService {
             if (userStopped || cleanupScheduled.get()) return;
             android.net.Network best = findBestPhysicalNetwork(cm);
             if (best == null) {
+                physicalMonitorHasNetwork = false;
                 try {
                     org.colgram.core.net.MasqueTlsDialer.setActivePhysicalNetwork(null, 0L);
                 } catch (Throwable ignored) {}
@@ -2586,6 +2627,7 @@ public final class ColgramMasqueVpnService extends VpnService {
                 }
                 return;
             }
+            physicalMonitorHasNetwork = true;
             long nextHandle = networkHandleOf(best);
             long prevHandle = lastPhysicalHandle;
             if (nextHandle == prevHandle) return;
@@ -2813,6 +2855,7 @@ public final class ColgramMasqueVpnService extends VpnService {
         midBootstrapTopologyRestarts = 0;
         lastMidBootstrapTopologyRestartMs = 0L;
         lastPhysicalHandle = -1L;
+        physicalMonitorHasNetwork = false;
         try {
             org.colgram.core.net.MasqueTlsDialer.setActivePhysicalNetwork(null, 0L);
         } catch (Throwable ignored) {}
@@ -2919,6 +2962,9 @@ public final class ColgramMasqueVpnService extends VpnService {
         Log.i(TAG, "onDestroy gen=" + generation + " running=" + running);
         userStopped = true;
         stopTunnel();
+        try {
+            v2WatchdogExecutor.shutdownNow();
+        } catch (Throwable ignored) {}
         super.onDestroy();
     }
 

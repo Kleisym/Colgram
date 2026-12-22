@@ -29,7 +29,9 @@ import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -50,20 +52,27 @@ public final class ColgramLocalStt {
         void onResult(boolean ok, String text, String sourceOrReason);
     }
 
-    private static final ExecutorService STT_EXEC = Executors.newSingleThreadExecutor(r -> {
-        Thread t = new Thread(r, "colgram-local-stt");
-        t.setDaemon(true);
-        t.setPriority(Thread.NORM_PRIORITY - 1);
-        return t;
-    });
+    private static final ExecutorService STT_EXEC = createExpiringPool(1, "colgram-local-stt");
 
     /** Dedicated bounded pool for blocking PCM pipe writes so a stalled recognizer never blocks STT_EXEC. */
-    private static final ExecutorService PIPE_EXEC = Executors.newFixedThreadPool(2, r -> {
-        Thread t = new Thread(r, "colgram-stt-pipe");
-        t.setDaemon(true);
-        t.setPriority(Thread.NORM_PRIORITY - 1);
-        return t;
-    });
+    private static final ExecutorService PIPE_EXEC = createExpiringPool(2, "colgram-stt-pipe");
+
+    private static ExecutorService createExpiringPool(int threads, String name) {
+        ThreadPoolExecutor pool = new ThreadPoolExecutor(
+                threads,
+                threads,
+                30L,
+                TimeUnit.SECONDS,
+                new LinkedBlockingQueue<>(),
+                r -> {
+                    Thread t = new Thread(r, name);
+                    t.setDaemon(true);
+                    t.setPriority(Thread.NORM_PRIORITY - 1);
+                    return t;
+                });
+        pool.allowCoreThreadTimeOut(true);
+        return pool;
+    }
 
     private static final long MAX_DECODE_WALL_MS = 45_000L;
     private static final int MAX_DECODE_ITERATIONS = 32_000;
@@ -318,6 +327,8 @@ public final class ColgramLocalStt {
             codec.start();
 
             ByteArrayOutputStream rawMono = new ByteArrayOutputStream(65536);
+            byte[] chunkBuf = new byte[4096];
+            byte[] monoBuf = new byte[4096];
             MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
             boolean inputDone = false;
             boolean outputDone = false;
@@ -365,19 +376,32 @@ public final class ColgramLocalStt {
                     if (outBuf != null && info.size > 0) {
                         outBuf.position(info.offset);
                         outBuf.limit(info.offset + info.size);
-                        byte[] chunk = new byte[info.size];
-                        outBuf.get(chunk);
-                        ByteBuffer le = ByteBuffer.wrap(chunk).order(ByteOrder.LITTLE_ENDIAN);
-                        int frameCount = (chunk.length / 2) / channels;
+                        if (chunkBuf.length < info.size) {
+                            chunkBuf = new byte[info.size];
+                        }
+                        outBuf.get(chunkBuf, 0, info.size);
+                        int frameBytes = channels * 2;
+                        int frameCount = info.size / frameBytes;
+                        int monoPos = 0;
+                        int srcPos = 0;
                         for (int f = 0; f < frameCount && collectedSamples < maxMonoSamples; f++) {
                             int sum = 0;
                             for (int c = 0; c < channels; c++) {
-                                sum += le.getShort();
+                                short s = (short) ((chunkBuf[srcPos] & 0xFF) | (chunkBuf[srcPos + 1] << 8));
+                                sum += s;
+                                srcPos += 2;
                             }
                             short mono = (short) (sum / channels);
-                            rawMono.write(mono & 0xFF);
-                            rawMono.write((mono >>> 8) & 0xFF);
+                            if (monoPos + 2 > monoBuf.length) {
+                                rawMono.write(monoBuf, 0, monoPos);
+                                monoPos = 0;
+                            }
+                            monoBuf[monoPos++] = (byte) (mono & 0xFF);
+                            monoBuf[monoPos++] = (byte) ((mono >>> 8) & 0xFF);
                             collectedSamples++;
+                        }
+                        if (monoPos > 0) {
+                            rawMono.write(monoBuf, 0, monoPos);
                         }
                     }
                     codec.releaseOutputBuffer(outIdx, false);

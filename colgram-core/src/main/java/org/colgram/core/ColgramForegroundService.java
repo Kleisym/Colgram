@@ -157,8 +157,12 @@ public class ColgramForegroundService extends Service {
         }
     }
 
-    /** Lightweight passive 30-second bypass/poller check interval. */
+    /** Lightweight passive 30-second bypass/poller check interval (bots / active broadcast / reconnecting). */
     private static final long HEARTBEAT_MS = 30_000L;
+    /** Idle foreground heartbeat when no bots/broadcasts are active and transport is healthy (120s). */
+    static final long FG_IDLE_HEARTBEAT_MS = 120_000L;
+    /** CryoPulse screen-off stretched heartbeat ceiling (1500s / 25m). */
+    static final long SCREEN_OFF_CRYO_HEARTBEAT_MS = 1_500_000L;
 
     private static final Object SMART_PULSE_LOCK = new Object();
     private static volatile boolean smartPulsePrefsLoaded = false;
@@ -217,6 +221,12 @@ public class ColgramForegroundService extends Service {
     private static final long START_DEBOUNCE_MS = 4_000L;
     private static final java.util.concurrent.atomic.AtomicBoolean dozePulseInFlight =
             new java.util.concurrent.atomic.AtomicBoolean(false);
+    private static final java.util.concurrent.atomic.AtomicReference<java.util.concurrent.CountDownLatch> ACTIVE_DOZE_RECONNECT_LATCH =
+            new java.util.concurrent.atomic.AtomicReference<>();
+    private static volatile java.lang.reflect.Method cachedMasquePingAckAgeMethod;
+    private static volatile boolean masquePingAckAgeChecked = false;
+    private static volatile ColgramCryoPulse.TierListener cryoSmartPulseTierListener;
+    private static volatile ColgramCryoPulse.NetworkListener cryoSmartPulseNetworkListener;
 
     public static boolean isServiceRunning() {
         return serviceRunning;
@@ -1037,6 +1047,71 @@ public class ColgramForegroundService extends Service {
     }
 
     /**
+     * CryoPulse CG64: Trust {@code ConnectionStateConnected (3)} + healthy open carrier across quiet
+     * background intervals without requiring {@code <120s} RX, while still requiring fresh RX during
+     * {@code ConnectionStateUpdating (5)} or active silent-drop OEM recovery.
+     */
+    static boolean shouldSkipRedundantAccountKick(int connectionState, int connectedStateConst,
+                                                  boolean hasRecentMainDcOrPushRx,
+                                                  boolean transportConnected,
+                                                  int silentDropStreak) {
+        if (connectionState != connectedStateConst) {
+            return false;
+        }
+        if (silentDropStreak > 0) {
+            return hasRecentMainDcOrPushRx;
+        }
+        return transportConnected || hasRecentMainDcOrPushRx;
+    }
+
+    private static long readMasquePingAckAgeMs() {
+        try {
+            if (!masquePingAckAgeChecked) {
+                masquePingAckAgeChecked = true;
+                try {
+                    cachedMasquePingAckAgeMethod =
+                            org.colgram.core.net.MasqueH2Engine.class.getMethod("getLastPingAckAgeMs");
+                } catch (Throwable ignored) {}
+            }
+            java.lang.reflect.Method m = cachedMasquePingAckAgeMethod;
+            if (m != null) {
+                Object res = m.invoke(null);
+                if (res instanceof Long) {
+                    return (Long) res;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return -1L;
+    }
+
+    static boolean isTransportConnectedNow() {
+        try {
+            if (ColgramDpiBypass.isNetPulseV2Active()) {
+                if (org.colgram.core.net.MasqueH2Engine.isSuspendedForWarpTun()
+                        || org.colgram.core.net.MasqueH2Engine.isSuspendedForExternalVpn()) {
+                    return true;
+                }
+                return org.colgram.core.net.MasqueH2Engine.isRunning()
+                        && org.colgram.core.net.MasqueH2Engine.isConnected();
+            }
+            return ColgramDpiBypass.isBound();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    static boolean isTransportHealthyForBootJob() {
+        return isTransportRxHealthy(safeElapsedRealtime());
+    }
+
+    static void notifyDozeReconnectSatisfied() {
+        java.util.concurrent.CountDownLatch latch = ACTIVE_DOZE_RECONNECT_LATCH.get();
+        if (latch != null) {
+            latch.countDown();
+        }
+    }
+
+    /**
      * Safely initializes ApplicationLoader.postInitApplication() on the main thread after a cold
      * reboot (when CE storage is unlocked) so MTProto sync & anti-delete run before UI launch.
      */
@@ -1130,6 +1205,8 @@ public class ColgramForegroundService extends Service {
                     } catch (Throwable ignored) {}
                 }
                 boolean recentPushRx = ColgramDpiBypass.hasRecentMainDcOrPushRxWithin(PUSH_RX_FRESHNESS_WAKE_MS);
+                boolean transportConnected = isTransportConnectedNow();
+                int dropStreak = smartPulseSilentDropStreak;
                 Object cm = ColgramProxyManager.peekConnectionsManagerInstance(a);
                 boolean alreadyConnected = false;
                 if (cm != null && cachedCmGetConnectionState != null) {
@@ -1137,7 +1214,8 @@ public class ColgramForegroundService extends Service {
                         Object st = cachedCmGetConnectionState.invoke(cm);
                         if (st instanceof Integer) {
                             alreadyConnected = shouldSkipRedundantAccountKick(
-                                    (Integer) st, cachedConnectionStateConnected, recentPushRx);
+                                    (Integer) st, cachedConnectionStateConnected,
+                                    recentPushRx, transportConnected, dropStreak);
                         }
                     } catch (Throwable ignored) {}
                 }
@@ -1237,11 +1315,17 @@ public class ColgramForegroundService extends Service {
         boolean alwaysBg = ColgramConfig.isAlwaysBackgroundEnabled();
         boolean throttleBg = ColgramOptimizer.shouldThrottleBackgroundWork(this);
         boolean recentPushRx = ColgramDpiBypass.hasRecentMainDcOrPushRxWithin(PUSH_RX_FRESHNESS_WAKE_MS);
+        boolean connectedAndHealthy = isAnyAccountStrictlyConnected()
+                && isTransportConnectedNow()
+                && smartPulseSilentDropStreak == 0;
+        if (connectedAndHealthy && !broadcastActive) {
+            return;
+        }
         long minIntervalMs = screenOn ? ALWAYS_BG_KEEPALIVE_PULSE_MS : DOZE_KEEPALIVE_INTERVAL_MS;
         if (!screenOn && !broadcastActive && !hasAnyBotTokens() && throttleBg) {
             minIntervalMs = DOZE_KEEPALIVE_INTERVAL_MS * 2L;
         }
-        if ((alwaysBg && !throttleBg) || broadcastActive) {
+        if ((alwaysBg && !throttleBg && !connectedAndHealthy) || broadcastActive) {
             minIntervalMs = Math.min(minIntervalMs, ALWAYS_BG_KEEPALIVE_PULSE_MS);
         }
         if (lastHumanSyncAtMs != 0L && now - lastHumanSyncAtMs < minIntervalMs) {
@@ -1292,8 +1376,58 @@ public class ColgramForegroundService extends Service {
     static long computeBackgroundHeartbeatMs(boolean foreground, boolean screenInteractive,
                                              boolean alwaysBackgroundEnabled) {
         if (foreground) return HEARTBEAT_MS;
-        if (alwaysBackgroundEnabled) return ALWAYS_BG_KEEPALIVE_PULSE_MS;
         return screenInteractive ? BG_SCREEN_ON_HEARTBEAT_MS : SCREEN_OFF_HEARTBEAT_MS;
+    }
+
+    static long computeHeartbeatDelayMs(boolean foreground,
+                                        boolean screenInteractive,
+                                        boolean alwaysBg,
+                                        boolean hasBots,
+                                        boolean broadcastActive,
+                                        int intervalFactor,
+                                        boolean warmOrHotThermal,
+                                        boolean throttleBgWork,
+                                        boolean tgConnected,
+                                        boolean transportConnected) {
+        long baseMs;
+        if (foreground) {
+            baseMs = (!hasBots && !broadcastActive && tgConnected && transportConnected)
+                    ? FG_IDLE_HEARTBEAT_MS
+                    : HEARTBEAT_MS;
+        } else {
+            baseMs = computeBackgroundHeartbeatMs(false, screenInteractive, alwaysBg);
+        }
+        long delay = computeAdaptiveHeartbeatDelayMs(
+                baseMs,
+                intervalFactor,
+                foreground,
+                broadcastActive,
+                warmOrHotThermal,
+                throttleBgWork);
+        if (!foreground && !screenInteractive && !hasBots && !broadcastActive && tgConnected && transportConnected) {
+            delay = Math.max(SCREEN_OFF_HEARTBEAT_MS, Math.min(SCREEN_OFF_CRYO_HEARTBEAT_MS, delay));
+        }
+        if (!foreground && alwaysBg && !warmOrHotThermal && !throttleBgWork
+                && (!tgConnected || !transportConnected)) {
+            delay = Math.min(delay, ALWAYS_BG_KEEPALIVE_PULSE_MS);
+        }
+        return delay;
+    }
+
+    private long computeCurrentHeartbeatDelayMs() {
+        boolean fg = ColgramUiBridge.isAppInForeground();
+        boolean screenInteractive = ColgramPowerGuard.isScreenInteractive(ColgramForegroundService.this);
+        boolean alwaysBg = ColgramConfig.isAlwaysBackgroundEnabled();
+        boolean hasBots = hasAnyBotTokens();
+        boolean broadcastActive = ColgramColemailerEngine.isBackgroundBroadcastActive();
+        boolean warmOrHotThermal = ColgramPowerGuard.isWarmOrHotThermal(ColgramForegroundService.this);
+        boolean throttleBgWork = ColgramOptimizer.shouldThrottleBackgroundWork(ColgramForegroundService.this);
+        int factor = ColgramPowerGuard.intervalFactor(ColgramForegroundService.this);
+        boolean tgConnected = isAnyAccountStrictlyConnected() || ColgramProxyManager.isTelegramConnected();
+        boolean transportConnected = isTransportConnectedNow();
+        return computeHeartbeatDelayMs(
+                fg, screenInteractive, alwaysBg, hasBots, broadcastActive,
+                factor, warmOrHotThermal, throttleBgWork, tgConnected, transportConnected);
     }
 
     static boolean shouldSkipIdleBackgroundHeartbeatWork(boolean foreground,
@@ -1349,19 +1483,23 @@ public class ColgramForegroundService extends Service {
                     }
                     final boolean broadcastActive = ColgramColemailerEngine.isBackgroundBroadcastActive();
                     final boolean alwaysBg = ColgramConfig.isAlwaysBackgroundEnabled();
+                    final boolean hasBots = hasAnyBotTokens();
+                    final boolean tgConnected = isAnyAccountStrictlyConnected() || ColgramProxyManager.isTelegramConnected();
+                    final boolean transportConnected = isTransportConnectedNow();
                     final boolean recentPushRx = ColgramDpiBypass.hasRecentMainDcOrPushRxWithin(PUSH_RX_FRESHNESS_WAKE_MS);
-                    if (broadcastActive
+                    final boolean effectiveRxHealthy = recentPushRx
+                            || (transportConnected && smartPulseSilentDropStreak == 0 && isAnyAccountStrictlyConnected());
+                    boolean fgIdleSkip = fg && !hasBots && !broadcastActive && tgConnected && transportConnected;
+                    if (!fgIdleSkip && (broadcastActive
                             || !shouldSkipIdleBackgroundHeartbeatWork(
-                                    fg, hasAnyBotTokens(),
-                                    ColgramProxyManager.isTelegramConnected(),
-                                    ColgramDpiBypass.isBound(),
-                                    recentPushRx)) {
+                                    fg, hasBots,
+                                    tgConnected,
+                                    transportConnected,
+                                    effectiveRxHealthy))) {
                         ensurePollers();
                     }
                     if (!fg && alwaysBg) {
-                        boolean tgConnected = ColgramProxyManager.isTelegramConnected();
-                        boolean dpiBound = ColgramDpiBypass.isBound();
-                        if (!tgConnected || !dpiBound || !recentPushRx) {
+                        if (!tgConnected || !transportConnected || !effectiveRxHealthy) {
                             ColgramDpiBypass.checkIdleMainDcKeepaliveIfNeeded();
                             ensureHumanAccountBackgroundSync();
                         }
@@ -1369,30 +1507,14 @@ public class ColgramForegroundService extends Service {
                     synchronized (heartbeatLock) {
                         Handler curHandler = handler;
                         if (curHandler != null && heartbeat == this) {
-                            boolean warmOrHotThermal = ColgramPowerGuard.isWarmOrHotThermal(ColgramForegroundService.this);
-                            boolean throttleBgWork = ColgramOptimizer.shouldThrottleBackgroundWork(ColgramForegroundService.this);
-                            long baseMs = computeBackgroundHeartbeatMs(
-                                    fg,
-                                    ColgramPowerGuard.isScreenInteractive(ColgramForegroundService.this),
-                                    alwaysBg);
-                            long delay = computeAdaptiveHeartbeatDelayMs(
-                                    baseMs,
-                                    ColgramPowerGuard.intervalFactor(ColgramForegroundService.this),
-                                    fg,
-                                    broadcastActive,
-                                    warmOrHotThermal,
-                                    throttleBgWork);
-                            if (!fg && alwaysBg && !warmOrHotThermal && !throttleBgWork
-                                    && (!ColgramProxyManager.isTelegramConnected() || !ColgramDpiBypass.isBound())) {
-                                delay = Math.min(delay, ALWAYS_BG_KEEPALIVE_PULSE_MS);
-                            }
+                            long delay = computeCurrentHeartbeatDelayMs();
                             curHandler.postDelayed(this, delay);
                         }
                     }
                 }
             };
             heartbeat = task;
-            h.postDelayed(task, HEARTBEAT_MS);
+            h.postDelayed(task, computeCurrentHeartbeatDelayMs());
         }
     }
 
@@ -1448,7 +1570,10 @@ public class ColgramForegroundService extends Service {
     }
 
     public static void onAppBackgrounded() {
+        ColgramCryoPulse.setAppForeground(false);
         markSmartPulseBackgroundEntered(safeElapsedRealtime());
+        try { ColgramColemailerEngine.getInstance().flushPersistNow(); } catch (Throwable ignored) {}
+        try { ColgramCloudVault.flushPendingAsync(); } catch (Throwable ignored) {}
         ColgramForegroundService inst = activeInstance;
         if (inst == null) return;
         Handler h = inst.handler;
@@ -1979,6 +2104,40 @@ public class ColgramForegroundService extends Service {
     /** CG63: Maximum RX age (ms) for ConnectionStateUpdating (5) to still be considered actively syncing rather than wedged. */
     static final long UPDATING_HEALTHY_RX_AGE_MS = 12_000L;
 
+    /** CG63: Flow-only RX age strictly for ConnectionStateUpdating (5) wedged-sync detection (never H2 PING). */
+    private static long measureFlowOnlyRxAgeMs(long nowElapsed) {
+        try {
+            if (ColgramDpiBypass.isNetPulseV2Active()) {
+                boolean suspendedForOverlay = org.colgram.core.net.MasqueH2Engine.isSuspendedForWarpTun()
+                        || org.colgram.core.net.MasqueH2Engine.isSuspendedForExternalVpn();
+                if (suspendedForOverlay) {
+                    return isAnyAccountTelegramConnected(nowElapsed, true)
+                            ? 0L : computeObservedRxElapsedAgeMs(nowElapsed);
+                }
+                boolean engineHealthy = org.colgram.core.net.MasqueH2Engine.isRunning()
+                        && org.colgram.core.net.MasqueH2Engine.isConnected();
+                if (engineHealthy) {
+                    long flowAge = org.colgram.core.net.MasqueH2Engine.getLastFlowRxAgeMs();
+                    if (flowAge >= 0L) {
+                        return flowAge;
+                    }
+                    return computeObservedRxElapsedAgeMs(nowElapsed);
+                }
+                return -1L;
+            }
+            if (ColgramDpiBypass.hasRecentMainDcOrPushRxWithin(PUSH_RX_FRESHNESS_WAKE_MS)) {
+                return 0L;
+            }
+            if (ColgramDpiBypass.hasRecentRxWithin(SMART_PULSE_UNEXPECTED_BG_GAP_MS)) {
+                return 5L * 60L * 1000L;
+            }
+            if (ColgramDpiBypass.hasRecentRxWithin(SMART_PULSE_RX_FRESH_WINDOW_MS)) {
+                return 20L * 60L * 1000L;
+            }
+        } catch (Throwable ignored) {}
+        return computeObservedRxElapsedAgeMs(nowElapsed);
+    }
+
     private static long measureRecentRxAgeMs(long nowElapsed) {
         long curRx = sampleCurrentRxBytes();
         if (curRx > 0L) {
@@ -1999,8 +2158,20 @@ public class ColgramForegroundService extends Service {
                 boolean engineHealthy = org.colgram.core.net.MasqueH2Engine.isRunning()
                         && org.colgram.core.net.MasqueH2Engine.isConnected();
                 if (engineHealthy) {
-                    // CG63: Use actual MasqueH2Engine TCP flow RX age (NEVER return 0L blindly on H2 PING alone!).
                     long flowAge = org.colgram.core.net.MasqueH2Engine.getLastFlowRxAgeMs();
+                    if (flowAge >= 0L && flowAge < SMART_PULSE_RX_FRESH_WINDOW_MS) {
+                        return flowAge;
+                    }
+                    // CG64 quiet-night fix: when account is strictly ConnectionStateConnected (3)
+                    // (NOT ConnectionStateUpdating (5)), trust the live open MasqueH2Engine carrier
+                    // + H2 PING ACK freshness so Rule B ZERO_WAKE does not degrade into 45m wakes.
+                    if (isAnyAccountStrictlyConnected()) {
+                        long pingAckAge = readMasquePingAckAgeMs();
+                        if (pingAckAge >= 0L) {
+                            return pingAckAge;
+                        }
+                        return 0L;
+                    }
                     if (flowAge >= 0L) {
                         return flowAge;
                     }
@@ -2033,7 +2204,16 @@ public class ColgramForegroundService extends Service {
                         || !org.colgram.core.net.MasqueH2Engine.isConnected()) {
                     return false;
                 }
-                long rxAge = measureRecentRxAgeMs(nowElapsed);
+                long flowAge = org.colgram.core.net.MasqueH2Engine.getLastFlowRxAgeMs();
+                if (flowAge >= 0L && flowAge < SMART_PULSE_RX_FRESH_WINDOW_MS) {
+                    return true;
+                }
+                // CG64 quiet-night fix: for ConnectionStateConnected (3), trust connected H2 carrier + PING ACK.
+                if (isAnyAccountStrictlyConnected()) {
+                    long pingAckAge = readMasquePingAckAgeMs();
+                    return pingAckAge < 0L || pingAckAge < SMART_PULSE_RX_FRESH_WINDOW_MS;
+                }
+                long rxAge = measureFlowOnlyRxAgeMs(nowElapsed);
                 return rxAge >= 0L && rxAge < SMART_PULSE_RX_FRESH_WINDOW_MS;
             }
             if (!ColgramDpiBypass.isBound()) {
@@ -2197,105 +2377,72 @@ public class ColgramForegroundService extends Service {
         if (app == null || smartPulseObserversRegistered.get()) return;
         final Context resolved = app.getApplicationContext() != null ? app.getApplicationContext() : app;
         if (!smartPulseObserversRegistered.compareAndSet(false, true)) return;
-        boolean registeredAny = false;
-        try {
-            BroadcastReceiver rx = new BroadcastReceiver() {
-                @Override
-                public void onReceive(Context c, Intent intent) {
-                    try {
-                        String action = intent != null ? intent.getAction() : null;
-                        long now = safeElapsedRealtime();
-                        if (Intent.ACTION_SCREEN_OFF.equals(action)) {
-                            if (screenOffSinceMs == 0L || now < screenOffSinceMs) {
-                                screenOffSinceMs = now;
-                            }
-                            markSmartPulseBackgroundEntered(now);
-                        } else if (Intent.ACTION_SCREEN_ON.equals(action)) {
-                            final long bgGap = computeObservedBgGapMs(now);
-                            screenOffSinceMs = 0L;
-                            if (bgGap >= SMART_PULSE_UNEXPECTED_BG_GAP_MS) {
-                                final boolean tgConnected = isAnyAccountTelegramConnected();
-                                final boolean transportHealthy = isTransportRxHealthy(now);
-                                final boolean networkOnline = !ColgramProxyManager.isNetworkOffline();
-                                final boolean appInited = ColgramProxyManager.isTelegramApplicationInited();
-                                dispatchSmartPulseAsync(resolved, () -> handleObservedBackgroundHealth(
-                                        resolved, false, bgGap, tgConnected, transportHealthy,
-                                        networkOnline, appInited, now, "screen_on"));
-                            }
-                        }
-                    } catch (Throwable ignored) {}
-                }
-            };
-            IntentFilter filter = new IntentFilter();
-            filter.addAction(Intent.ACTION_SCREEN_ON);
-            filter.addAction(Intent.ACTION_SCREEN_OFF);
-            if (Build.VERSION.SDK_INT >= 33) {
-                resolved.registerReceiver(rx, filter, Context.RECEIVER_NOT_EXPORTED);
-            } else {
-                resolved.registerReceiver(rx, filter);
+        // CryoPulse unified push bus: reuse its single SCREEN_ON/OFF receiver and default NetworkCallback.
+        ColgramCryoPulse.ensureInitialized(resolved);
+        ColgramCryoPulse.TierListener tl = (prev, next) -> {
+            if (prev == null || next == null || prev.screenInteractive == next.screenInteractive) {
+                return;
             }
-            smartPulseScreenReceiver = rx;
-            registeredAny = true;
-        } catch (Throwable ignored) {}
-        if (Build.VERSION.SDK_INT >= 24) {
-            registeredAny |= registerNetworkObserverApi24(resolved);
-        }
-        if (!registeredAny) {
-            smartPulseObserversRegistered.set(false);
-        }
-    }
-
-    private static boolean registerNetworkObserverApi24(final Context app) {
-        if (Build.VERSION.SDK_INT < 24 || app == null) return false;
-        try {
-            ConnectivityManager cm = (ConnectivityManager) app.getSystemService(Context.CONNECTIVITY_SERVICE);
-            if (cm == null) return false;
-            ConnectivityManager.NetworkCallback cb = new ConnectivityManager.NetworkCallback() {
-                @Override
-                public void onLost(Network network) {
-                    try {
-                        lastSmartPulseNetworkLostElapsedMs = safeElapsedRealtime();
-                    } catch (Throwable ignored) {}
+            try {
+                long now = safeElapsedRealtime();
+                if (!next.screenInteractive) {
+                    if (screenOffSinceMs == 0L || now < screenOffSinceMs) {
+                        screenOffSinceMs = now;
+                    }
+                    markSmartPulseBackgroundEntered(now);
+                } else {
+                    final long bgGap = computeObservedBgGapMs(now);
+                    screenOffSinceMs = 0L;
+                    if (bgGap >= SMART_PULSE_UNEXPECTED_BG_GAP_MS) {
+                        final boolean tgConnected = isAnyAccountTelegramConnected();
+                        final boolean transportHealthy = isTransportRxHealthy(now);
+                        final boolean networkOnline = !ColgramProxyManager.isNetworkOffline();
+                        final boolean appInited = ColgramProxyManager.isTelegramApplicationInited();
+                        dispatchSmartPulseAsync(resolved, () -> handleObservedBackgroundHealth(
+                                resolved, false, bgGap, tgConnected, transportHealthy,
+                                networkOnline, appInited, now, "screen_on"));
+                    }
                 }
-
-                @Override
-                public void onAvailable(Network network) {
-                    try {
-                        long now = safeElapsedRealtime();
-                        long lostAt = lastSmartPulseNetworkLostElapsedMs;
-                        lastSmartPulseNetworkLostElapsedMs = 0L;
-                        if (lostAt > 0L) {
-                            // Returning from offline/airplane mode: never count offline socket loss as OEM kill.
-                            if (!ColgramUiBridge.isAppInForeground() || screenOffSinceMs > 0L) {
-                                smartPulseBgBaselineElapsedMs = now;
-                            }
-                            return;
-                        }
-                        if (ColgramUiBridge.isAppInForeground()) {
-                            return;
-                        }
-                        long bgGap = computeObservedBgGapMs(now);
-                        if (bgGap >= SMART_PULSE_UNEXPECTED_BG_GAP_MS) {
-                            handleObservedBackgroundHealth(
-                                    app,
-                                    false,
-                                    bgGap,
-                                    isAnyAccountTelegramConnected(),
-                                    isTransportRxHealthy(now),
-                                    true,
-                                    ColgramProxyManager.isTelegramApplicationInited(),
-                                    now,
-                                    "network_available");
-                        }
-                    } catch (Throwable ignored) {}
+            } catch (Throwable ignored) {}
+        };
+        ColgramCryoPulse.NetworkListener nl = (online, unmetered) -> {
+            try {
+                long now = safeElapsedRealtime();
+                if (!online) {
+                    lastSmartPulseNetworkLostElapsedMs = now;
+                    return;
                 }
-            };
-            cm.registerDefaultNetworkCallback(cb);
-            smartPulseNetworkCallback = cb;
-            return true;
-        } catch (Throwable ignored) {
-            return false;
-        }
+                long lostAt = lastSmartPulseNetworkLostElapsedMs;
+                lastSmartPulseNetworkLostElapsedMs = 0L;
+                if (lostAt > 0L) {
+                    // Returning from offline/airplane mode: never count offline socket loss as OEM kill.
+                    if (!ColgramUiBridge.isAppInForeground() || screenOffSinceMs > 0L) {
+                        smartPulseBgBaselineElapsedMs = now;
+                    }
+                    return;
+                }
+                if (ColgramUiBridge.isAppInForeground()) {
+                    return;
+                }
+                long bgGap = computeObservedBgGapMs(now);
+                if (bgGap >= SMART_PULSE_UNEXPECTED_BG_GAP_MS) {
+                    dispatchSmartPulseAsync(resolved, () -> handleObservedBackgroundHealth(
+                            resolved,
+                            false,
+                            bgGap,
+                            isAnyAccountTelegramConnected(),
+                            isTransportRxHealthy(now),
+                            true,
+                            ColgramProxyManager.isTelegramApplicationInited(),
+                            now,
+                            "network_available"));
+                }
+            } catch (Throwable ignored) {}
+        };
+        cryoSmartPulseTierListener = tl;
+        cryoSmartPulseNetworkListener = nl;
+        ColgramCryoPulse.addTierListener(tl);
+        ColgramCryoPulse.addNetworkListener(nl);
     }
 
     static long computeDozeKeepaliveIntervalMs(boolean hasBots) {
@@ -2537,8 +2684,33 @@ public class ColgramForegroundService extends Service {
     }
 
     // colgram-cg50-multi-account-connected-check
-    private static boolean isAnyAccountTelegramConnected() {
+    static boolean isAnyAccountTelegramConnected() {
         return isAnyAccountTelegramConnected(safeElapsedRealtime(), false);
+    }
+
+    /** True ONLY when at least one activated account is strictly in {@code ConnectionStateConnected (3)} (never Updating). */
+    private static boolean isAnyAccountStrictlyConnected() {
+        try {
+            ensureReflectionHandles();
+            if (!cachedUcGetInstanceMethodAvailable() || cachedCmGetConnectionState == null) {
+                return ColgramProxyManager.isTelegramConnected();
+            }
+            for (int a = 0; a < 5; a++) {
+                Object uc = cachedUcGetInstance.invoke(null, a);
+                if (uc == null) continue;
+                Boolean active = (Boolean) cachedUcIsActivated.invoke(uc);
+                if (active == null || !active) continue;
+                Object cm = ColgramProxyManager.peekConnectionsManagerInstance(a);
+                if (cm == null) continue;
+                Object st = cachedCmGetConnectionState.invoke(cm);
+                if (st instanceof Integer && (Integer) st == cachedConnectionStateConnected) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {
+            return ColgramProxyManager.isTelegramConnected();
+        }
+        return false;
     }
 
     /**
@@ -2574,7 +2746,7 @@ public class ColgramForegroundService extends Service {
             }
             if (sawUpdating) {
                 if (!updatingRxChecked) {
-                    long rxAge = measureRecentRxAgeMs(nowElapsed);
+                    long rxAge = measureFlowOnlyRxAgeMs(nowElapsed);
                     updatingRxFresh = rxAge >= 0L && rxAge <= UPDATING_HEALTHY_RX_AGE_MS;
                 }
                 return updatingRxFresh;
@@ -2739,16 +2911,17 @@ public class ColgramForegroundService extends Service {
                 if (finalWakeLock != null) {
                     final long maxHoldMs = reconnecting ? DOZE_WAKELOCK_MS : DOZE_PULSE_HOLD_MS;
                     if (reconnecting) {
-                        long deadline = safeElapsedRealtime() + maxHoldMs;
-                        while (safeElapsedRealtime() < deadline) {
-                            if (isAnyAccountTelegramConnected()) {
-                                break;
-                            }
+                        if (!isAnyAccountTelegramConnected()) {
+                            java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+                            ACTIVE_DOZE_RECONNECT_LATCH.set(latch);
                             try {
-                                Thread.sleep(Math.min(DOZE_PULSE_HOLD_MS, Math.max(50L, deadline - safeElapsedRealtime())));
+                                if (!isAnyAccountTelegramConnected()) {
+                                    latch.await(maxHoldMs, java.util.concurrent.TimeUnit.MILLISECONDS);
+                                }
                             } catch (InterruptedException ie) {
                                 Thread.currentThread().interrupt();
-                                break;
+                            } finally {
+                                ACTIVE_DOZE_RECONNECT_LATCH.compareAndSet(latch, null);
                             }
                         }
                     } else {
@@ -2761,17 +2934,8 @@ public class ColgramForegroundService extends Service {
                             }
                         } catch (Throwable ignored) {}
                         if (!scheduledAsyncRelease) {
-                            Thread releaser = new Thread(() -> {
-                                try {
-                                    Thread.sleep(DOZE_PULSE_HOLD_MS);
-                                } catch (InterruptedException ignored) {
-                                    Thread.currentThread().interrupt();
-                                } finally {
-                                    finishDozeKeepalivePulse(finalWakeLock, claimedPending);
-                                }
-                            }, "colgram-doze-release");
-                            releaser.setDaemon(true);
-                            releaser.start();
+                            ColgramCryoPulse.scheduleHousekeeping(
+                                    () -> finishDozeKeepalivePulse(finalWakeLock, claimedPending), DOZE_PULSE_HOLD_MS);
                             scheduledAsyncRelease = true;
                         }
                     }
@@ -2820,6 +2984,7 @@ public class ColgramForegroundService extends Service {
 
     /** Resumes lightweight foreground heartbeat and triggers instant <1s reconnect on UI return. */
     public static void onAppForegrounded() {
+        ColgramCryoPulse.setAppForeground(true);
         final long nowElapsed = safeElapsedRealtime();
         final long bgGap = computeObservedBgGapMs(nowElapsed);
         clearSmartPulseBackgroundEntered();

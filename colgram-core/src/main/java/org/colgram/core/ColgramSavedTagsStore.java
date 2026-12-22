@@ -16,7 +16,9 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Standalone SQLite store (colgram_saved_tags.db) for local Saved Messages tags.
@@ -26,7 +28,7 @@ import java.util.concurrent.Executors;
 public final class ColgramSavedTagsStore {
 
     private static final String DB_NAME = "colgram_saved_tags.db";
-    private static final int DB_VERSION = 2;
+    private static final int DB_VERSION = 3;
     private static final int MAX_UNICODE_KEY_LEN = 64;
     private static final int MAX_DOC_KEY_LEN = 40;
 
@@ -109,12 +111,28 @@ public final class ColgramSavedTagsStore {
         DEFAULT_PRESETS = Collections.unmodifiableList(list);
     }
 
-    private static final ExecutorService DB_EXEC = Executors.newSingleThreadExecutor(r -> {
-        Thread t = new Thread(r, "colgram-saved-tags-db");
-        t.setDaemon(true);
-        t.setPriority(Thread.NORM_PRIORITY - 1);
-        return t;
-    });
+    private static final ExecutorService DB_EXEC = createIdleExpiringDbExecutor();
+
+    private static ExecutorService createIdleExpiringDbExecutor() {
+        ThreadPoolExecutor exec = new ThreadPoolExecutor(
+                1,
+                1,
+                30L,
+                TimeUnit.SECONDS,
+                new LinkedBlockingQueue<>(),
+                r -> {
+                    Thread t = new Thread(() -> {
+                        try {
+                            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+                        } catch (Throwable ignored) {}
+                        r.run();
+                    }, "colgram-saved-tags-db");
+                    t.setDaemon(true);
+                    return t;
+                });
+        exec.allowCoreThreadTimeOut(true);
+        return exec;
+    }
 
     private static final ConcurrentHashMap<Integer, ConcurrentHashMap<Integer, List<TagEntry>>> CACHE =
             new ConcurrentHashMap<>();
@@ -166,6 +184,8 @@ public final class ColgramSavedTagsStore {
                     + "ON saved_tags(account, emoji, msg_id DESC)");
             db.execSQL("CREATE INDEX IF NOT EXISTS idx_saved_tags_acc_topic_emoji "
                     + "ON saved_tags(account, topic_id, emoji, msg_id DESC)");
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_saved_tags_updated_at "
+                    + "ON saved_tags(updated_at ASC)");
             db.execSQL("CREATE TABLE IF NOT EXISTS saved_tag_labels ("
                     + "account INTEGER NOT NULL,"
                     + "emoji_key TEXT NOT NULL,"

@@ -2,6 +2,7 @@ package org.colgram.core.net;
 
 import android.content.Context;
 
+import org.colgram.core.ColgramPowerGuard;
 import org.colgram.core.ColgramTelegramDcAddresses;
 
 import java.io.EOFException;
@@ -23,6 +24,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
@@ -79,10 +81,31 @@ public final class MasqueH2Engine {
     private static final long STALLED_EDGE_DEPRIORITIZE_TTL_MS = 90_000L;
     private static final int ALL_EDGES_DEGRADED_THRESHOLD = 4;
     private static final long NETWORK_SWAP_DEBOUNCE_MS = 600L;
-    private static final long BULK_CARRIER_IDLE_CLOSE_MS = 180_000L;
+    // CryoRadio (CG64): tighten idle bulk carrier teardown (30s cellular / 60s Wi-Fi vs 180s)
+    static final long BULK_CARRIER_IDLE_CLOSE_CELL_MS = 30_000L;
+    static final long BULK_CARRIER_IDLE_CLOSE_WIFI_MS = 60_000L;
+    private static final long BULK_CARRIER_IDLE_CLOSE_MS = BULK_CARRIER_IDLE_CLOSE_WIFI_MS;
     private static final long WAKE_PING_QUIET_MS = 5_000L;
     private static final long FAST_TIMER_MS = 75L;
+    private static final long WAKE_TIMER_FAST_DEBOUNCE_MS = 200L;
     private static final long ACTIVE_QUIET_TIMER_MS = 1_000L;
+    private static final int COPY_BUF_BYTES = 32_768;
+    private static final int COPY_BUF_POOL_CAP = 24;
+    private static final ConcurrentLinkedQueue<byte[]> COPY_BUF_POOL = new ConcurrentLinkedQueue<>();
+    private static final AtomicInteger POOLED_COPY_BUF_COUNT = new AtomicInteger(0);
+    // CryoRadio (CG64) adaptive keepalive tier constants (invariant: tcpIdleSec >= h2PingMs/1000 + 15)
+    static final int KEEPALIVE_FG_IDLE_SEC = 45;
+    static final int KEEPALIVE_FG_INTVL_SEC = 10;
+    static final int KEEPALIVE_FG_CNT = 3;
+    static final int KEEPALIVE_FG_USER_TIMEOUT_MS = 18_000;
+    static final int KEEPALIVE_BG_IDLE_SEC = 75;
+    static final int KEEPALIVE_BG_INTVL_SEC = 15;
+    static final int KEEPALIVE_BG_CNT = 3;
+    static final int KEEPALIVE_BG_USER_TIMEOUT_MS = 20_000;
+    static final int KEEPALIVE_OFF_IDLE_SEC = 130;
+    static final int KEEPALIVE_OFF_INTVL_SEC = 20;
+    static final int KEEPALIVE_OFF_CNT = 3;
+    static final int KEEPALIVE_OFF_USER_TIMEOUT_MS = 20_000;
     private static final long FLOW_HANDSHAKE_TIMEOUT_MS = 4_000L;
     private static final long CARRIER_WAIT_TIMEOUT_MS = 4_500L;
     private static final long UNREACHABLE_CARRIER_WAIT_MS = 400L;
@@ -247,6 +270,29 @@ public final class MasqueH2Engine {
         if (last <= 0L) return -1L;
         long now = MasqueTcpFlow.NetPacketCodec.nowMs();
         return now >= last ? (now - last) : 0L;
+    }
+
+    /**
+     * CryoRadio (CG64): milliseconds elapsed since the most recent H2 PING ACK on any open
+     * carrier ({@code slot0} or {@code slot1}), or {@code -1L} if no PING ACK has been observed
+     * on the active carrier(s). Distinct from {@link #getLastFlowRxAgeMs()} (which strictly tracks
+     * real TCP flow payload RX for CG63 {@code Updating...} detection).
+     */
+    public static long getLastPingAckAgeMs() {
+        long newest = 0L;
+        MasqueH2Carrier c0 = INSTANCE.slot0;
+        if (c0 != null && c0.isOpen()) {
+            long ack = c0.getLastPingAckMs();
+            if (ack > newest) newest = ack;
+        }
+        MasqueH2Carrier c1 = INSTANCE.slot1;
+        if (c1 != null && c1.isOpen()) {
+            long ack = c1.getLastPingAckMs();
+            if (ack > newest) newest = ack;
+        }
+        if (newest <= 0L) return -1L;
+        long now = MasqueH2Carrier.monotonicMs();
+        return now >= newest ? (now - newest) : 0L;
     }
 
     /** True iff real TCP flow payload RX occurred within {@code windowMs} (never satisfied by H2 PING). */
@@ -615,6 +661,8 @@ public final class MasqueH2Engine {
         MasqueUdpSession.closeAll();
         MasqueUdpSession.clearCacheForTest();
         MasqueTcpFlow.clearRxRingPoolForTest();
+        MasqueTcpFlow.clearTxSlabPoolForTest();
+        clearCopyBufPoolForTest();
     }
 
     private void injectCarrierInternalForTest(int slot, MasqueH2Carrier carrier) {
@@ -745,7 +793,13 @@ public final class MasqueH2Engine {
             idleC1.close("warp-tun-suspended");
         }
         if (suspended && running) {
-            scheduleTimerTick(MasqueH2Carrier.PING_INTERVAL_BG_MS);
+            // Event-driven: stop timer when suspended with no live carriers/flows.
+            if (isCarrierOpen(slot0) || isCarrierOpen(slot1) || !tcpFlows.isEmpty()
+                    || MasqueUdpSession.getActiveRelayCount() > 0) {
+                scheduleTimerTick(currentAdaptivePingIntervalMs());
+            } else {
+                cancelTimerTickLockedSafe();
+            }
         } else if (needWake) {
             handleWakePulse();
         }
@@ -811,7 +865,7 @@ public final class MasqueH2Engine {
             closeC1.close("external-vpn-suspended");
         }
         if (suspended && running) {
-            scheduleTimerTick(MasqueH2Carrier.PING_INTERVAL_BG_MS);
+            cancelTimerTickLockedSafe();
         } else if (needWake) {
             handleWakePulse();
         }
@@ -903,6 +957,7 @@ public final class MasqueH2Engine {
             deadC1.close("network-handover");
         }
         if (!isOnline) {
+            cancelTimerTickLockedSafe();
             return;
         }
 
@@ -933,24 +988,136 @@ public final class MasqueH2Engine {
             reconnectStep = 0;
             nextReconnectAtMs = 0L;
         }
+        retuneLiveCarriersKeepalive();
         handleWakePulse();
     }
 
     private void handleBackground() {
+        MasqueH2Carrier emptySlot1 = null;
         synchronized (stateLock) {
             foreground = false;
+            MasqueH2Carrier c1 = slot1;
+            if (c1 != null && c1 != slot0 && !hasFlowsOnCarrier(c1)) {
+                slot1 = null;
+                slot1HealthVerified = false;
+                emptySlot1 = c1;
+            }
         }
+        if (emptySlot1 != null) {
+            emptySlot1.close("bulk-idle");
+        }
+        retuneLiveCarriersKeepalive();
         if (running) {
             scheduleTimerTick(ACTIVE_QUIET_TIMER_MS);
         }
     }
 
     private void handleScreenStateChanged(boolean isScreenOn) {
+        MasqueH2Carrier emptySlot1 = null;
         synchronized (stateLock) {
             screenOn = isScreenOn;
+            if (!isScreenOn) {
+                MasqueH2Carrier c1 = slot1;
+                if (c1 != null && c1 != slot0 && !hasFlowsOnCarrier(c1)) {
+                    slot1 = null;
+                    slot1HealthVerified = false;
+                    emptySlot1 = c1;
+                }
+            }
         }
+        if (emptySlot1 != null) {
+            emptySlot1.close("bulk-idle");
+        }
+        retuneLiveCarriersKeepalive();
         if (isScreenOn) {
             handleWakePulse();
+        } else if (running && (isCarrierOpen(slot0) || !tcpFlows.isEmpty()
+                || MasqueUdpSession.getActiveRelayCount() > 0)) {
+            scheduleTimerTick(currentAdaptivePingIntervalMs());
+        }
+    }
+
+    /**
+     * CryoRadio (CG64) adaptive keepalive tier selector (returns {@code [tcpIdleSec, tcpIntvlSec,
+     * tcpCnt, userTimeoutMs, h2PingMs]}):
+     * <ul>
+     *   <li>FG active (screen-ON, cool, non-throttled): H2 PING 25s, TCP_KEEPIDLE 45s, USER_TIMEOUT 18s</li>
+     *   <li>BG screen-ON / FG quiet or warm/throttled: H2 PING 55s, TCP_KEEPIDLE 75s, USER_TIMEOUT 20s</li>
+     *   <li>Screen-OFF (normal): H2 PING 90s, TCP_KEEPIDLE 130s, USER_TIMEOUT 20s</li>
+     *   <li>Screen-OFF + Doze / Cool-Lock / Power Saver: H2 PING 110s, TCP_KEEPIDLE 130s, USER_TIMEOUT 20s</li>
+     * </ul>
+     * Invariant: {@code tcpIdleSec >= (h2PingMs / 1000) + 15} across all tiers.
+     */
+    public static long[] computeCryoRadioKeepaliveTier(boolean foreground, boolean screenOn,
+                                                       boolean dozeOrCoolLock, boolean fgQuiet) {
+        if (!screenOn) {
+            long pingMs = dozeOrCoolLock
+                    ? MasqueH2Carrier.PING_INTERVAL_DOZE_MS
+                    : MasqueH2Carrier.PING_INTERVAL_SCREEN_OFF_MS;
+            return new long[]{
+                    KEEPALIVE_OFF_IDLE_SEC,
+                    KEEPALIVE_OFF_INTVL_SEC,
+                    KEEPALIVE_OFF_CNT,
+                    KEEPALIVE_OFF_USER_TIMEOUT_MS,
+                    pingMs
+            };
+        }
+        if (!foreground || fgQuiet || dozeOrCoolLock) {
+            return new long[]{
+                    KEEPALIVE_BG_IDLE_SEC,
+                    KEEPALIVE_BG_INTVL_SEC,
+                    KEEPALIVE_BG_CNT,
+                    KEEPALIVE_BG_USER_TIMEOUT_MS,
+                    MasqueH2Carrier.PING_INTERVAL_BG_MS
+            };
+        }
+        return new long[]{
+                KEEPALIVE_FG_IDLE_SEC,
+                KEEPALIVE_FG_INTVL_SEC,
+                KEEPALIVE_FG_CNT,
+                KEEPALIVE_FG_USER_TIMEOUT_MS,
+                MasqueH2Carrier.PING_INTERVAL_FG_MS
+        };
+    }
+
+    private long[] currentKeepaliveTier() {
+        Context ctx = appContext;
+        boolean dozeOrCool = false;
+        if (ctx != null) {
+            try {
+                dozeOrCool = ColgramPowerGuard.isDeviceIdle(ctx)
+                        || ColgramPowerGuard.isCoolLockActive(ctx)
+                        || ColgramPowerGuard.shouldThrottle(ctx);
+            } catch (Throwable ignored) {}
+        }
+        return computeCryoRadioKeepaliveTier(foreground, screenOn, dozeOrCool, false);
+    }
+
+    private long currentAdaptivePingIntervalMs() {
+        return currentKeepaliveTier()[4];
+    }
+
+    private long currentBulkIdleCloseMs() {
+        return cellular ? BULK_CARRIER_IDLE_CLOSE_CELL_MS : BULK_CARRIER_IDLE_CLOSE_WIFI_MS;
+    }
+
+    private void applyKeepaliveTierToCarrier(MasqueH2Carrier carrier, long[] tier) {
+        if (carrier == null || !carrier.isOpen() || tier == null || tier.length < 5) return;
+        carrier.retuneKeepalive(
+                (int) tier[0], (int) tier[1], (int) tier[2], (int) tier[3], tier[4]);
+    }
+
+    /** Public trigger allowing power/thermal state buses to push keepalive retunes immediately. */
+    public static void retuneKeepaliveForCurrentState() {
+        INSTANCE.retuneLiveCarriersKeepalive();
+    }
+
+    private void retuneLiveCarriersKeepalive() {
+        long[] tier = currentKeepaliveTier();
+        applyKeepaliveTierToCarrier(slot0, tier);
+        MasqueH2Carrier c1 = slot1;
+        if (c1 != null && c1 != slot0) {
+            applyKeepaliveTierToCarrier(c1, tier);
         }
     }
 
@@ -1471,6 +1638,7 @@ public final class MasqueH2Engine {
             }
             abortDetachedDialEpoch(abortedSlot0Epoch);
             if (opened != null && !closeOpenedUnused) {
+                applyKeepaliveTierToCarrier(opened, currentKeepaliveTier());
                 safeLog((promotedSlot1ToSlot0 ? "slot=1->0 PROMOTED " : ("slot=" + slot + " OPEN "))
                         + opened.getEdgeIp() + ":" + opened.getEdgePort()
                         + " mode=" + opened.getTlsMode()
@@ -2350,6 +2518,7 @@ public final class MasqueH2Engine {
                     sendSocksReply(out, 0x04);
                     return;
                 }
+                wakeTimerFast();
                 MasqueUdpSession.startUdpAssociate(
                         client, in, out, hintAddr, hintPort, tunnelIpv4(),
                         this::pickInteractiveCarrier, MasqueUdpSession.DEFAULT_UDP_IDLE_MS);
@@ -2544,19 +2713,19 @@ public final class MasqueH2Engine {
                 return;
             }
             rxPool.execute(() -> {
+                byte[] rxBuf = rentCopyBuf32k();
                 try {
                     InputStream fIn = activeFlow.getInputStream();
-                    byte[] rxBuf = new byte[32_768];
                     while (true) {
                         int n = fIn.read(rxBuf, 0, rxBuf.length);
                         if (n < 0) break;
                         if (n > 0) {
                             out.write(rxBuf, 0, n);
-                            out.flush();
                         }
                     }
                 } catch (Throwable ignored) {
                 } finally {
+                    returnCopyBuf32k(rxBuf);
                     if (!activeFlow.isOpen()) {
                         abortSocketFast(client);
                     } else {
@@ -2569,7 +2738,7 @@ public final class MasqueH2Engine {
             });
 
             OutputStream fOut = activeFlow.getOutputStream();
-            byte[] txBuf = new byte[32_768];
+            byte[] txBuf = rentCopyBuf32k();
             try {
                 while (true) {
                     int n = in.read(txBuf);
@@ -2582,7 +2751,10 @@ public final class MasqueH2Engine {
                     }
                 }
                 activeFlow.sendFinHalfClose();
-            } catch (Throwable ignored) {}
+            } catch (Throwable ignored) {
+            } finally {
+                returnCopyBuf32k(txBuf);
+            }
             done.await(3_000L, TimeUnit.MILLISECONDS);
         } catch (Throwable ignored) {
         } finally {
@@ -2725,10 +2897,16 @@ public final class MasqueH2Engine {
             else if (fc == c1) hasSlot1Flow = true;
         }
 
+        long minUdpDelayMs = MasqueUdpSession.reapIdleRelaysAndNextDelayMs(now);
+        if (minUdpDelayMs < minFlowDelayMs) {
+            minFlowDelayMs = minUdpDelayMs;
+        }
         boolean hasUdpRelays = MasqueUdpSession.getActiveRelayCount() > 0;
         boolean hasAnyFlow = hasSlot0Flow || hasSlot1Flow || hasUdpRelays;
         boolean suspended = isSuspended();
         String suspendedReason = suspendedForExternalVpn ? "external-vpn-suspended" : "warp-tun-suspended";
+        long[] activeTier = currentKeepaliveTier();
+        long bulkIdleCloseMs = currentBulkIdleCloseMs();
 
         MasqueH2Carrier closeIdleC0 = null;
         MasqueH2Carrier closeIdleC1 = null;
@@ -2744,10 +2922,11 @@ public final class MasqueH2Engine {
                     }
                 }
             } else {
+                applyKeepaliveTierToCarrier(c0, activeTier);
                 if (!slot0HealthVerified && isCarrierSustainedHealthy(c0, now)) {
                     markCarrierHealthyIfVerified(c0);
                 }
-                c0.checkWatchdog(now, fgActive, hasSlot0Flow || hasUdpRelays);
+                c0.checkWatchdog(now, fgActive, hasSlot0Flow || hasUdpRelays, true);
             }
         }
         if (c1 != null && c1 != c0 && c1.isOpen()) {
@@ -2764,12 +2943,18 @@ public final class MasqueH2Engine {
                 if (!slot1HealthVerified && isCarrierSustainedHealthy(c1, now)) {
                     markCarrierHealthyIfVerified(c1);
                 }
-                c1.checkWatchdog(now, fgActive, hasSlot1Flow);
+                if (hasSlot1Flow) {
+                    applyKeepaliveTierToCarrier(c1, activeTier);
+                }
+                // CryoRadio (CG64): never send idle H2 PINGs on an empty slot1 bulk carrier.
+                c1.checkWatchdog(now, fgActive, hasSlot1Flow, hasSlot1Flow);
                 if (!hasSlot1Flow) {
                     synchronized (stateLock) {
-                        boolean idleExpired = slot1LastActivityMs > 0L
-                                && now >= slot1LastActivityMs
-                                && (now - slot1LastActivityMs) >= BULK_CARRIER_IDLE_CLOSE_MS;
+                        boolean shedImmediately = (!foreground || !screenOn);
+                        boolean idleExpired = shedImmediately
+                                || (slot1LastActivityMs > 0L
+                                        && now >= slot1LastActivityMs
+                                        && (now - slot1LastActivityMs) >= bulkIdleCloseMs);
                         if (idleExpired && slot1 == c1) {
                             slot1 = null;
                             slot1HealthVerified = false;
@@ -2795,17 +2980,17 @@ public final class MasqueH2Engine {
         MasqueH2Carrier live0 = slot0;
         MasqueH2Carrier live1 = slot1;
         if (live0 != null && live0.isOpen()) {
-            minCarrierDelayMs = Math.min(minCarrierDelayMs, live0.nextWatchdogDelayMs(now, fgActive));
+            minCarrierDelayMs = Math.min(minCarrierDelayMs, live0.nextWatchdogDelayMs(now, fgActive, true));
         }
         if (live1 != null && live1 != live0 && live1.isOpen()) {
-            minCarrierDelayMs = Math.min(minCarrierDelayMs, live1.nextWatchdogDelayMs(now, fgActive));
+            minCarrierDelayMs = Math.min(minCarrierDelayMs, live1.nextWatchdogDelayMs(now, fgActive, hasSlot1Flow));
         }
 
         boolean needDial = false;
         boolean promotedSlot1ToSlot0 = false;
         String promotedEdge = null;
         DetachedDialEpoch abortedSlot0Epoch = null;
-        long nextDelayMs;
+        long nextDelayMs = -1L;
         synchronized (stateLock) {
             if (!running || gen != timerGen.get()) return;
             boolean c0Open = isCarrierOpen(slot0);
@@ -2839,6 +3024,7 @@ public final class MasqueH2Engine {
                     abortedSlot0Epoch = bumpDialEpochAndDetachLocked();
                 }
             }
+            boolean c1Open = isCarrierOpen(slot1);
             if (!c0Open && online && !isSuspended() && (foreground || hasAnyFlow) && !slot0DialInFlight) {
                 boolean cooldownOk = lastCarrierFailMs == 0L
                         || (now >= lastCarrierFailMs && (now - lastCarrierFailMs) >= CARRIER_FAIL_COOLDOWN_MS);
@@ -2846,11 +3032,19 @@ public final class MasqueH2Engine {
                     needDial = true;
                 }
             }
-            if (!hasSlot1Flow && isCarrierOpen(slot1) && slot1LastActivityMs > 0L) {
-                long bulkIdleRem = Math.max(250L, (slot1LastActivityMs + BULK_CARRIER_IDLE_CLOSE_MS) - now);
+            if (!hasSlot1Flow && c1Open && slot1LastActivityMs > 0L) {
+                long bulkIdleRem = Math.max(250L, (slot1LastActivityMs + bulkIdleCloseMs) - now);
                 minCarrierDelayMs = Math.min(minCarrierDelayMs, bulkIdleRem);
             }
-            if (hasFastFlow) {
+            // CryoRadio (CG64) event-driven idle timer: stop rescheduling completely when there is
+            // nothing to monitor (offline/suspended/no-carrier/no-flows-in-BG); wakes immediately on
+            // handleForeground / handleWakePulse / handleNetworkChanged / new SOCKS client / dial finish.
+            boolean canParkTimer = !hasFastFlow && !slot0DialInFlight && !slot1DialInFlight && !needDial
+                    && (!online || isSuspended()
+                            || (!c0Open && !c1Open && !hasAnyFlow && !foreground));
+            if (canParkTimer) {
+                nextDelayMs = -1L;
+            } else if (hasFastFlow) {
                 nextDelayMs = FAST_TIMER_MS;
             } else if (slot0DialInFlight || slot1DialInFlight) {
                 nextDelayMs = ACTIVE_QUIET_TIMER_MS;
@@ -2871,9 +3065,7 @@ public final class MasqueH2Engine {
                         deadlineMs = Math.min(deadlineMs, Math.max(250L, reconnectRem));
                     }
                 }
-                long capMs = (!online || isSuspended() || (!foreground && !hasAnyFlow))
-                        ? MasqueH2Carrier.PING_INTERVAL_BG_MS
-                        : (fgActive ? MasqueH2Carrier.PING_INTERVAL_FG_MS : MasqueH2Carrier.PING_INTERVAL_BG_MS);
+                long capMs = activeTier[4];
                 nextDelayMs = Math.max(FAST_TIMER_MS, Math.min(deadlineMs, capMs));
             }
         }
@@ -2889,7 +3081,9 @@ public final class MasqueH2Engine {
         if (needDial) {
             triggerSlot0DialIfNeeded(false);
         }
-        scheduleTimerTick(nextDelayMs);
+        if (nextDelayMs > 0L) {
+            scheduleTimerTick(nextDelayMs);
+        }
         rescheduled = true;
         } catch (Throwable err) {
             safeLog("onTimerTick error: " + err.getClass().getSimpleName() + ": " + err.getMessage());
@@ -2904,10 +3098,51 @@ public final class MasqueH2Engine {
     private void wakeTimerFast() {
         long now = MasqueTcpFlow.NetPacketCodec.nowMs();
         long nextAt = this.timerNextFireAtMs;
-        if (nextAt > 0L && nextAt <= now + FAST_TIMER_MS + 10L) {
+        // CryoRadio (CG64): debounce fast-timer rescheduling so bursts of TX frames don't cancel &
+        // reallocate ScheduledFuture + lambda on every segment.
+        if (nextAt > 0L && nextAt <= now + WAKE_TIMER_FAST_DEBOUNCE_MS) {
             return;
         }
         scheduleTimerTick(FAST_TIMER_MS);
+    }
+
+    private void cancelTimerTickLockedSafe() {
+        synchronized (stateLock) {
+            timerGen.incrementAndGet();
+            if (timerFuture != null) {
+                timerFuture.cancel(false);
+                timerFuture = null;
+            }
+            timerNextFireAtMs = 0L;
+        }
+    }
+
+    private static byte[] rentCopyBuf32k() {
+        byte[] buf = COPY_BUF_POOL.poll();
+        if (buf != null) {
+            POOLED_COPY_BUF_COUNT.decrementAndGet();
+            return buf;
+        }
+        return new byte[COPY_BUF_BYTES];
+    }
+
+    private static void returnCopyBuf32k(byte[] buf) {
+        if (buf == null || buf.length != COPY_BUF_BYTES) return;
+        while (true) {
+            int cur = POOLED_COPY_BUF_COUNT.get();
+            if (cur >= COPY_BUF_POOL_CAP) return;
+            if (POOLED_COPY_BUF_COUNT.compareAndSet(cur, cur + 1)) {
+                COPY_BUF_POOL.offer(buf);
+                return;
+            }
+        }
+    }
+
+    static void clearCopyBufPoolForTest() {
+        while (COPY_BUF_POOL.poll() != null) {
+            POOLED_COPY_BUF_COUNT.decrementAndGet();
+        }
+        POOLED_COPY_BUF_COUNT.set(0);
     }
 
     private void scheduleTimerTick(long delayMs) {

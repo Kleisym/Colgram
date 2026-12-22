@@ -182,8 +182,8 @@ public final class ColgramCg33SysVpnDnsTest {
     }
 
     private static void testDohPoolAndFastFallbackWithoutMarkCut() throws Exception {
-        check(ColgramDohResolver.poolIdleTtlMsForTest() == 15_000L,
-                "POOL_IDLE_TTL_MS must be 15_000L, got " + ColgramDohResolver.poolIdleTtlMsForTest());
+        check(ColgramDohResolver.poolIdleTtlMsForTest() == 90_000L,
+                "CG64: POOL_IDLE_TTL_MS must be 90_000L, got " + ColgramDohResolver.poolIdleTtlMsForTest());
 
         ColgramDohResolver.resetForTest();
         ColgramDohResolver.Endpoint pinned = ColgramDohResolver.primaryEndpointForTest();

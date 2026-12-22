@@ -194,7 +194,8 @@ public final class ColgramCg34MsgAdblockTest {
         checkEq(1, ColgramLocalReadStore.clampServerUnreadMentionsCount(ctx, acc, groupDid, 2, 250, -1, true),
                 "hole clamp subtracts 1 locally-read mention");
 
-        // 2. Cold restart survival of individual read mention IDs
+        // 2. Cold restart survival of individual read mention IDs (CG64: 5s debounced, flushNow guarantees durability)
+        ColgramLocalReadStore.flushNow();
         ColgramLocalReadStore.resetForTests();
         check(ColgramLocalReadStore.isMentionLocallyRead(ctx, acc, groupDid, 200), "mention 200 survives restart");
         check(!ColgramLocalReadStore.isMentionLocallyRead(ctx, acc, groupDid, 100), "mention 100 still unread after restart");
@@ -212,7 +213,8 @@ public final class ColgramCg34MsgAdblockTest {
         checkEq(0, ColgramLocalReadStore.clampServerUnreadMentionsCount(ctx, acc, groupDid, 2, 250, 0, true),
                 "server count clamped to 0 when top_message <= mention watermark");
 
-        // 4. Cold restart survival of mention watermark
+        // 4. Cold restart survival of mention watermark (CG64: 5s debounced, flushNow guarantees durability)
+        ColgramLocalReadStore.flushNow();
         ColgramLocalReadStore.resetForTests();
         checkEq(250, ColgramLocalReadStore.getLocalMentionReadMax(ctx, acc, groupDid), "mention watermark survives restart");
         checkEq(0, ColgramLocalReadStore.clampServerUnreadMentionsCount(ctx, acc, groupDid, 3, 250, -1, true),

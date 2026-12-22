@@ -1563,22 +1563,38 @@ def _patch_bg_metered_traffic_diet(repo_path: str, eol_patch_fn) -> None:
         marker="public void colgramReevaluatePriorityQueues()",
     )
 
-    # 1f. LaunchActivity: re-evaluate priority queues on onPause and onResume for all active accounts
-    _eol_replace(
+    # 1f. LaunchActivity: re-evaluate priority queues on onPause and onResume for all active accounts,
+    #     and pause any activated non-current account whose appResumeCount > 0 (CG64 TOP-5).
+    _upgrade_or_patch(
         la_path,
+        (
+            (
+                "        ConnectionsManager.getInstance(currentAccount).setAppPaused(!doNotPause, false);\n"
+                "        // colgram-bg-diet-pause-queues\n"
+                "        for (int colgramAcc = 0; colgramAcc < UserConfig.MAX_ACCOUNT_COUNT; colgramAcc++) {\n"
+                "            if (UserConfig.getInstance(colgramAcc).isClientActivated()) {\n"
+                "                FileLoader.getInstance(colgramAcc).colgramReevaluatePriorityQueues();\n"
+                "            }\n"
+                "        }"
+            ),
+        ),
         "        ConnectionsManager.getInstance(currentAccount).setAppPaused(!doNotPause, false);",
         (
             "        ConnectionsManager.getInstance(currentAccount).setAppPaused(!doNotPause, false);\n"
             "        // colgram-bg-diet-pause-queues\n"
+            "        // colgram-cg64-pause-other-accounts\n"
             "        for (int colgramAcc = 0; colgramAcc < UserConfig.MAX_ACCOUNT_COUNT; colgramAcc++) {\n"
             "            if (UserConfig.getInstance(colgramAcc).isClientActivated()) {\n"
+            "                if (!doNotPause && colgramAcc != currentAccount) {\n"
+            "                    ConnectionsManager.getInstance(colgramAcc).colgramPauseIfStillResumed();\n"
+            "                }\n"
             "                FileLoader.getInstance(colgramAcc).colgramReevaluatePriorityQueues();\n"
             "            }\n"
             "        }"
         ),
-        "LaunchActivity.onPause reevaluate FileLoader priority queues",
+        "LaunchActivity.onPause pause non-current accounts with appResumeCount>0 & reevaluate FileLoader priority queues (CG28+CG64)",
         eol_patch_fn,
-        marker="// colgram-bg-diet-pause-queues",
+        marker="// colgram-cg64-pause-other-accounts",
     )
     _eol_replace(
         la_path,
@@ -1662,7 +1678,10 @@ def _patch_bg_metered_traffic_diet(repo_path: str, eol_patch_fn) -> None:
         ),
         "MessagesController.colgramTriggerHotMediaPrefetch cap FG cellular doc prefetch to 2MB",
         eol_patch_fn,
-        marker="long colgramHotCap = ApplicationLoader.getAutodownloadNetworkType() == StatsController.TYPE_WIFI",
+        marker=(
+            "long colgramHotCap = ApplicationLoader.getAutodownloadNetworkType() == StatsController.TYPE_WIFI",
+            "// colgram-cg64-hotmedia-offui-gated",
+        ),
     )
 
     # 5a. MessagesController.updateTimerProc: skip pollsToCheck / shortPollChannels / shortPollOnlines while paused

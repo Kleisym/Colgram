@@ -240,10 +240,10 @@ public final class ColgramCg50MasquePmStabilityTest {
     private static void test4P04HeartbeatTtlDozeIntervalAndWakeGraceWindow() throws Exception {
         check(ColgramWarpState.HEARTBEAT_TTL_MS >= 150_000L,
                 "HEARTBEAT_TTL_MS must be >= 150_000L");
-        check(ColgramMasqueVpnService.IDLE_DOZE_HEARTBEAT_INTERVAL_MS <= 40_000L,
-                "IDLE_DOZE_HEARTBEAT_INTERVAL_MS must be <= 40_000L");
-        check(ColgramMasqueVpnService.IDLE_DOZE_HEARTBEAT_INTERVAL_MS * 3L < ColgramWarpState.HEARTBEAT_TTL_MS,
-                "Idle Doze heartbeat must leave >3x slack before HEARTBEAT_TTL_MS expiry");
+        check(ColgramMasqueVpnService.IDLE_DOZE_HEARTBEAT_INTERVAL_MS == 90_000L,
+                "CG64: IDLE_DOZE_HEARTBEAT_INTERVAL_MS must be 90_000L (< 150s TTL)");
+        check(ColgramMasqueVpnService.IDLE_DOZE_HEARTBEAT_INTERVAL_MS + 30_000L < ColgramWarpState.HEARTBEAT_TTL_MS,
+                "CG64: Idle Doze heartbeat must leave >30s slack before HEARTBEAT_TTL_MS expiry");
 
         // Wake check must grant STALE_HEARTBEAT_PING_GRACE_MS (5s) on expired TTL while process & VPN stay live.
         try {
@@ -363,8 +363,9 @@ public final class ColgramCg50MasquePmStabilityTest {
         boolean prevAlwaysBg = ColgramConfig.isAlwaysBackgroundEnabled();
         try {
             ColgramConfig.setAlwaysBackgroundEnabled(true);
-            check(ColgramProxyManager.computeLocalWatchEffectivePeriodSec(null, false, false) <= 120L,
-                    "Screen-off watch period must stay <= 120s when alwaysBackground=true");
+            long effOff = ColgramProxyManager.computeLocalWatchEffectivePeriodSec(null, false, false);
+            check(effOff >= 300L && effOff <= 1_800L,
+                    "CG64: Screen-off watch period stretched to 300..1800s when alwaysBackground=true, got " + effOff);
         } finally {
             ColgramConfig.setAlwaysBackgroundEnabled(prevAlwaysBg);
         }

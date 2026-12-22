@@ -629,8 +629,14 @@ class VideoWallpaperFixesTest(unittest.TestCase):
             self.assertIn("ColgramOptimizer.shouldUseLowPowerUiMotion(ctx)", view_src)
         self.assertIn("private String activePlayerPath;", view_src)
         self.assertIn("VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING", view_src)
-        self.assertIn("(firstFrameRendered || player.isPlaying()) && getAlpha() < 1f", view_src)
-        self.assertIn("(firstFrameRendered || mediaPlayer.isPlaying()) && getAlpha() < 1f", view_src)
+        if live:
+            self.assertIn("private void setAwaitingFirstFrame(boolean waiting)", view_src)
+            self.assertIn("setAwaitingFirstFrame(false);", view_src)
+            self.assertIn("setAwaitingFirstFrame(true);", view_src)
+            self.assertNotIn("setAlpha(0.01f)", view_src)
+        else:
+            self.assertIn("(firstFrameRendered || player.isPlaying()) && getAlpha() < 1f", view_src)
+            self.assertIn("(firstFrameRendered || mediaPlayer.isPlaying()) && getAlpha() < 1f", view_src)
         self.assertIn("postDelayed(fallbackCheckRunnable, 120L);", view_src)
         self.assertIn("(!firstFrameRendered && !mediaPlayer.isPlaying())", view_src)
         self.assertIn("mp.setDataSource(fis.getFD())", view_src)

@@ -437,22 +437,18 @@ public final class ColgramStorageIndex {
                 resolvedDialog, resolvedMsg, resolvedPreview);
     }
 
-    /** Marks a previously dehydrated file as re-hydrated on disk. */
+    /** Marks a previously dehydrated file as re-hydrated on disk. No-op for non-dehydrated / unknown files (CG64). */
     public static void markHydrated(File file) {
         if (file == null) return;
         String norm = normalizePath(file);
         if (norm.isEmpty()) return;
         Entry prev = entriesByPath.get(norm);
-        if (prev != null && prev.state != STATE_DEHYDRATED) {
+        if (prev == null || prev.state != STATE_DEHYDRATED) {
             return;
         }
         long len = file.isFile() ? Math.max(0L, file.length()) : 0L;
-        if (prev != null) {
-            recordEntry(norm, Math.max(prev.origSize, len), len, file.lastModified(),
-                    prev.sha256, STATE_SKIPPED_OPTIMAL, prev.dialogId, prev.msgId, prev.previewPath);
-        } else if (len > 0L) {
-            recordEntry(file, len, len, "", STATE_SKIPPED_OPTIMAL);
-        }
+        recordEntry(norm, Math.max(prev.origSize, len), len, file.lastModified(),
+                prev.sha256, STATE_SKIPPED_OPTIMAL, prev.dialogId, prev.msgId, prev.previewPath);
     }
 
     public static Entry getDehydratedEntry(String path) {
@@ -532,6 +528,14 @@ public final class ColgramStorageIndex {
         if (sha256 == null || sha256.isEmpty()) return 0;
         Set<String> refs = refsBySha256.get(sha256);
         return refs == null ? 0 : refs.size();
+    }
+
+    /** Returns an O(1)-looked-up snapshot of active normalized paths referencing {@code sha256}. */
+    public static List<String> getRefsForHash(String sha256) {
+        if (sha256 == null || sha256.isEmpty()) return Collections.emptyList();
+        Set<String> refs = refsBySha256.get(sha256);
+        if (refs == null || refs.isEmpty()) return Collections.emptyList();
+        return new ArrayList<>(refs);
     }
 
     public static void removeEntry(String path) {

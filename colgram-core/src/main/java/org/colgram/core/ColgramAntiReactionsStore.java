@@ -36,6 +36,7 @@ public final class ColgramAntiReactionsStore {
 
     private static volatile SharedPreferences prefs;
     private static volatile Object prefChangeListener;
+    private static volatile boolean internalWrite = false;
 
     private static volatile boolean globalEnabled = false;
     private static volatile boolean anyMutedFolders = false;
@@ -99,6 +100,7 @@ public final class ColgramAntiReactionsStore {
         synchronized (LOCK) {
             prefs = null;
             prefChangeListener = null;
+            internalWrite = false;
             globalEnabled = false;
             anyMutedFolders = false;
             anyMutedChats = false;
@@ -112,7 +114,7 @@ public final class ColgramAntiReactionsStore {
         if (sp == null) return;
         if (prefChangeListener == null) {
             prefChangeListener = (SharedPreferences.OnSharedPreferenceChangeListener) (p, key) -> {
-                if (p == null) return;
+                if (internalWrite || p == null) return;
                 synchronized (LOCK) {
                     if (p != prefs) return;
                     try {
@@ -201,13 +203,23 @@ public final class ColgramAntiReactionsStore {
         return globalEnabled;
     }
 
+    private static void applyInternalLocked(SharedPreferences.Editor ed) {
+        if (ed == null) return;
+        internalWrite = true;
+        try {
+            ed.apply();
+        } finally {
+            internalWrite = false;
+        }
+    }
+
     public static void setGlobalEnabled(boolean enabled) {
         synchronized (LOCK) {
             if (globalEnabled == enabled) return;
             globalEnabled = enabled;
             SharedPreferences sp = prefs;
             if (sp != null) {
-                sp.edit().putBoolean(KEY_GLOBAL_ENABLED, enabled).apply();
+                applyInternalLocked(sp.edit().putBoolean(KEY_GLOBAL_ENABLED, enabled));
             }
             REVISION.incrementAndGet();
         }
@@ -219,7 +231,7 @@ public final class ColgramAntiReactionsStore {
             globalEnabled = next;
             SharedPreferences sp = prefs;
             if (sp != null) {
-                sp.edit().putBoolean(KEY_GLOBAL_ENABLED, next).apply();
+                applyInternalLocked(sp.edit().putBoolean(KEY_GLOBAL_ENABLED, next));
             }
             REVISION.incrementAndGet();
             return next;
@@ -417,7 +429,7 @@ public final class ColgramAntiReactionsStore {
             mutedChatsByAccount = Collections.emptyMap();
             SharedPreferences sp = prefs;
             if (sp != null) {
-                sp.edit().clear().apply();
+                applyInternalLocked(sp.edit().clear());
             }
             if (hadState) {
                 REVISION.incrementAndGet();
@@ -461,7 +473,7 @@ public final class ColgramAntiReactionsStore {
             ed.putString(KEY_MUTED_FOLDERS_PREFIX + accountKey, formatIntCsv(folders));
         }
         writeKnownAccountsLocked(ed);
-        ed.apply();
+        applyInternalLocked(ed);
     }
 
     private static void persistAccountChatsLocked(long accountKey, Set<Long> chats) {
@@ -474,7 +486,7 @@ public final class ColgramAntiReactionsStore {
             ed.putString(KEY_MUTED_CHATS_PREFIX + accountKey, formatLongCsv(chats));
         }
         writeKnownAccountsLocked(ed);
-        ed.apply();
+        applyInternalLocked(ed);
     }
 
     private static void writeKnownAccountsLocked(SharedPreferences.Editor ed) {

@@ -51,6 +51,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -328,24 +330,40 @@ func (s *socksUDPConn) SetWriteDeadline(t time.Time) error { return s.ctrl.SetWr
 
 var crlf = string([]byte{13, 10})
 
-// h2TraceFile is the transcript's destination, named once so every frame of one connection lands in one
-// place and can be read in order against the reference client's own log.
-var h2TraceFile string
+// h2TraceFile is the transcript's destination, opt-in strictly via COLGRAM_H2_TRACE.
+var (
+	h2TraceOnce    sync.Once
+	h2TraceEnabled atomic.Bool
+	h2TraceFile    string
+)
 
-// h2Trace opens the transcript, once per process.
-func h2Trace() *os.File {
-	if h2TraceFile == "" {
-		h2TraceFile = os.Getenv("COLGRAM_H2_TRACE")
-		if h2TraceFile == "" {
-			// On a device there is no environment to read: a c-shared library snapshots the environment when
-			// it is loaded and the app that loads it never had one to give. So the transcript is named by a
-			// file in the process's own temporary directory instead, which needs nothing but the process.
-			//
-			// It matters because the device is where the verdict has to hold and the host is where the fault
-			// can be found quickly - and the two disagree. A tunnel that carries on one and not the other is
-			// either a device fault or a network fault, and the frames say which.
-			h2TraceFile = filepath.Join(os.TempDir(), "colgram-h2-trace.txt")
+func init() {
+	n := runtime.NumCPU()
+	if n > 2 {
+		n = 2
+	} else if n < 1 {
+		n = 1
+	}
+	runtime.GOMAXPROCS(n)
+	debug.SetGCPercent(200)
+	debug.SetMemoryLimit(24 << 20)
+}
+
+func initH2Trace() {
+	h2TraceOnce.Do(func() {
+		path := os.Getenv("COLGRAM_H2_TRACE")
+		if path != "" {
+			h2TraceFile = filepath.Clean(path)
+			h2TraceEnabled.Store(true)
 		}
+	})
+}
+
+// h2Trace opens the transcript only when COLGRAM_H2_TRACE is explicitly set.
+func h2Trace() *os.File {
+	initH2Trace()
+	if !h2TraceEnabled.Load() || h2TraceFile == "" {
+		return nil
 	}
 	f, err := os.OpenFile(h2TraceFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
@@ -354,9 +372,12 @@ func h2Trace() *os.File {
 	return f
 }
 
-// h2TraceWrite appends one line to the transcript in the reference client's own format, so the two logs
-// can be read side by side rather than translated between them.
+// h2TraceWrite appends one line to the transcript when tracing is enabled.
 func h2TraceWrite(dir string, b []byte) {
+	initH2Trace()
+	if !h2TraceEnabled.Load() {
+		return
+	}
 	f := h2Trace()
 	if f == nil {
 		return
@@ -1779,7 +1800,9 @@ type h2raw struct {
 	// maxFrame is the MAX_FRAME_SIZE this client advertised in its own SETTINGS. The edge sizes the DATA
 	// frames it sends against what the client declared, and a frame this client sends larger than that
 	// declaration is a protocol error rather than a slow write, so the two are held to one number.
-	maxFrame int
+	maxFrame            int
+	pendingConnCredit   uint32
+	pendingStreamCredit uint32
 }
 
 func dialH2Raw(ctx context.Context, addr string, cert tls.Certificate) (*h2raw, error) {
@@ -1842,7 +1865,6 @@ func (c *h2raw) readFrame() (typ, flags byte, stream uint32, payload []byte, err
 	if _, err = io.ReadFull(c.br, head[:]); err != nil {
 		return
 	}
-	whole := make([]byte, 0, 9)
 	ln := int(head[0])<<16 | int(head[1])<<8 | int(head[2])
 	typ, flags = head[3], head[4]
 	stream = uint32(head[5])<<24 | uint32(head[6])<<16 | uint32(head[7])<<8 | uint32(head[8])
@@ -1850,8 +1872,13 @@ func (c *h2raw) readFrame() (typ, flags byte, stream uint32, payload []byte, err
 		payload = make([]byte, ln)
 		_, err = io.ReadFull(c.br, payload)
 	}
-	whole = append(append(whole, head[:]...), payload...)
-	h2TraceWrite("READ", whole)
+	initH2Trace()
+	if h2TraceEnabled.Load() {
+		whole := make([]byte, 9+len(payload))
+		copy(whole[:9], head[:])
+		copy(whole[9:], payload)
+		h2TraceWrite("READ", whole)
+	}
 	return
 }
 
@@ -2132,34 +2159,54 @@ func (c *h2raw) writeData(b []byte) error {
 	return err
 }
 
-// credit returns flow-control credit for bytes the client has taken off the stream.
-//
-// Both windows are raised: the stream's, which is what the capsules travel in, and the connection's,
-// because a stream cannot be credited past the connection that carries it. Only the stream needs it
-// once data is flowing, and only the connection needs it at the start - but the edge's initial connection
-// window is the smaller of the two, so both are kept open.
+const h2WindowUpdateThreshold uint32 = 1 << 20 // 25% of 4 MB INITIAL_WINDOW_SIZE
+
+// credit accumulates flow-control credit and emits both connection and stream WINDOW_UPDATE
+// frames in a single coalesced Write() once >= 1 MB has been consumed.
 func (c *h2raw) credit(n int) {
 	if n <= 0 {
 		return
 	}
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
-	var inc [4]byte
-	binary.BigEndian.PutUint32(inc[:], uint32(n))
-	// Stream 0 is the connection; anything else is the tunnel stream.
-	c.conn.Write(frameH2(0x8, 0, 0, inc[:]))
-	c.conn.Write(frameH2(0x8, 0, c.sid, inc[:]))
+	delta := uint32(n)
+	c.pendingConnCredit += delta
+	c.pendingStreamCredit += delta
+	if c.pendingConnCredit < h2WindowUpdateThreshold && c.pendingStreamCredit < h2WindowUpdateThreshold {
+		return
+	}
+	var batch [26]byte
+	writeH2FrameHeader(batch[0:9], 0x8, 0, 0, 4)
+	binary.BigEndian.PutUint32(batch[9:13], c.pendingConnCredit)
+	writeH2FrameHeader(batch[13:22], 0x8, 0, c.sid, 4)
+	binary.BigEndian.PutUint32(batch[22:26], c.pendingStreamCredit)
+	c.pendingConnCredit = 0
+	c.pendingStreamCredit = 0
+	c.conn.Write(batch[:])
+	initH2Trace()
+	if h2TraceEnabled.Load() {
+		h2TraceWrite("WRITE", batch[0:13])
+		h2TraceWrite("WRITE", batch[13:26])
+	}
+}
+
+func writeH2FrameHeader(dst []byte, typ, flags byte, stream uint32, ln int) {
+	dst[0], dst[1], dst[2] = byte(ln>>16), byte(ln>>8), byte(ln)
+	dst[3], dst[4] = typ, flags
+	dst[5], dst[6], dst[7], dst[8] = byte(stream>>24), byte(stream>>16), byte(stream>>8), byte(stream)
 }
 
 func frameH2(typ, flags byte, stream uint32, payload []byte) []byte {
-	out := make([]byte, 9, 9+len(payload))
-	ln := len(payload)
-	out[0], out[1], out[2] = byte(ln>>16), byte(ln>>8), byte(ln)
-	out[3], out[4] = typ, flags
-	out[5], out[6], out[7], out[8] = byte(stream>>24), byte(stream>>16), byte(stream>>8), byte(stream)
-	whole := append(out, payload...)
-	h2TraceWrite("WRITE", whole)
-	return whole
+	out := make([]byte, 9+len(payload))
+	writeH2FrameHeader(out[:9], typ, flags, stream, len(payload))
+	if len(payload) > 0 {
+		copy(out[9:], payload)
+	}
+	initH2Trace()
+	if h2TraceEnabled.Load() {
+		h2TraceWrite("WRITE", out)
+	}
+	return out
 }
 
 // answerPing echoes a PING. Not answering one is not fatal but the edge may stop sending, and the
@@ -2379,7 +2426,7 @@ func (cs *h2CapsuleStream) ReceiveDatagram(ctx context.Context) ([]byte, error) 
 			return nil, ctx.Err()
 		default:
 		}
-		wait := 18 * time.Second
+		wait := 90 * time.Second
 		if awaitingPing {
 			wait = 10 * time.Second
 		}
@@ -4016,8 +4063,8 @@ func dialQuic(ctx context.Context, udpConn *net.UDPConn, addr string, cert tls.C
 		EnableDatagrams:         true,
 		InitialPacketSize:       1200,
 		DisablePathMTUDiscovery: true,
-		KeepAlivePeriod:         15 * time.Second,
-		MaxIdleTimeout:          60 * time.Second,
+		KeepAlivePeriod:         60 * time.Second,
+		MaxIdleTimeout:          90 * time.Second,
 	})
 }
 

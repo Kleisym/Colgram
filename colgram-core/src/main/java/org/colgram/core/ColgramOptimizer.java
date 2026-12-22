@@ -7,8 +7,6 @@ import android.os.SystemClock;
 import android.util.Log;
 
 import java.util.Locale;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -38,15 +36,13 @@ public final class ColgramOptimizer {
     private static volatile SharedPreferences prefs;
     private static volatile int ecoMode = ECO_SMART;
     private static volatile long cachedMotionSnapshotAtMs = 0L;
+    private static volatile long cachedMotionCryoStamp = -1L;
+    private static volatile int cachedMotionEcoMode = -1;
+    private static volatile boolean cachedMotionHadCtx = false;
     private static volatile boolean cachedMotionRichAllowed = true;
     private static volatile long cachedMotionFrameIntervalMs = DECORATIVE_FPS_NORMAL_INTERVAL_MS;
     private static volatile long cachedDecorativeFrameIntervalMs = DECORATIVE_FPS_NORMAL_INTERVAL_MS;
     private static volatile boolean cachedPauseDecorativeAnimations = false;
-    private static final ScheduledExecutorService housekeeping = Executors.newSingleThreadScheduledExecutor(task -> {
-        Thread thread = new Thread(task, "colgram-housekeeping");
-        thread.setDaemon(true);
-        return thread;
-    });
 
     private ColgramOptimizer() {}
 
@@ -70,6 +66,7 @@ public final class ColgramOptimizer {
             Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
             appContext = app;
         }
+        ColgramCryoPulse.ensureInitialized(appContext);
         if (prefs != null) return;
         synchronized (ColgramOptimizer.class) {
             if (prefs != null) return;
@@ -176,28 +173,41 @@ public final class ColgramOptimizer {
         return mode == ECO_ULTRA || deviceIdle || !screenInteractive || powerSaveMode || thermalThrottled;
     }
 
-    /** Clears the 5s motion snapshot cache immediately after eco/power/Doze transitions. */
+    /** Clears the push-driven motion snapshot cache immediately after eco/power/Doze transitions. */
     public static void invalidateMotionSnapshot() {
         cachedMotionSnapshotAtMs = 0L;
+        cachedMotionCryoStamp = -1L;
     }
 
     /**
-     * Zero-Binder-IPC per-frame motion gate cached with a 5s volatile TTL.
+     * Zero-Binder-IPC per-frame motion gate backed by {@link ColgramCryoPulse}'s lock-free
+     * push-updated {@link ColgramCryoPulse.CryoSnapshot} (zero periodic 5s/15s/30s Binder polling).
      * Returns {@code true} when rich UI animations are allowed, {@code false} when power-save,
      * warm/Cool-Lock/hot thermal, Doze/device-idle, or ECO_ULTRA is active.
      */
     public static boolean snapshotMotionState(Context ctx) {
-        long now = elapsedMs();
-        long prev = cachedMotionSnapshotAtMs;
-        if (prev > 0L && now >= prev && (now - prev) < MOTION_SNAPSHOT_CACHE_MS) {
+        ColgramCryoPulse.CryoSnapshot snap = ctx != null
+                ? ColgramCryoPulse.snapshot(ctx)
+                : ColgramCryoPulse.snapshot();
+        int mode = getEcoMode(ctx);
+        long snapStamp = snap.updatedAtElapsedMs;
+        boolean hasCtx = ctx != null;
+        if (cachedMotionSnapshotAtMs > 0L
+                && cachedMotionCryoStamp == snapStamp
+                && cachedMotionEcoMode == mode
+                && cachedMotionHadCtx == hasCtx) {
             return cachedMotionRichAllowed;
         }
-        int mode = getEcoMode(ctx);
-        boolean powerSave = ctx != null && ColgramPowerGuard.isPowerSaveMode(ctx);
-        boolean thermalThrottled = ColgramPowerGuard.isThermalThrottled(ctx);
-        boolean warmOrCoolLock = ColgramPowerGuard.isWarmOrHotThermal(ctx) || ColgramPowerGuard.isCoolLockActive(ctx);
-        boolean deviceIdle = ctx != null && ColgramPowerGuard.isDeviceIdle(ctx);
-        boolean screenInteractive = ctx == null || ColgramPowerGuard.isScreenInteractive(ctx);
+        boolean powerSave = hasCtx && (snapStamp > 0L ? snap.powerSave : ColgramPowerGuard.isPowerSaveMode(ctx));
+        boolean thermalThrottled = snapStamp > 0L
+                ? (ColgramPowerGuard.classifyThermalLevel(snap.thermalStatus, snap.tempTenthsC) >= ColgramPowerGuard.THERMAL_HOT)
+                : ColgramPowerGuard.isThermalThrottled(ctx);
+        boolean warmOrCoolLock = snapStamp > 0L
+                ? (ColgramPowerGuard.classifyThermalLevel(snap.thermalStatus, snap.tempTenthsC) >= ColgramPowerGuard.THERMAL_WARM
+                        || snap.coolLock)
+                : (ColgramPowerGuard.isWarmOrHotThermal(ctx) || ColgramPowerGuard.isCoolLockActive(ctx));
+        boolean deviceIdle = hasCtx && (snapStamp > 0L ? snap.deviceIdle : ColgramPowerGuard.isDeviceIdle(ctx));
+        boolean screenInteractive = !hasCtx || (snapStamp > 0L ? snap.screenInteractive : ColgramPowerGuard.isScreenInteractive(ctx));
 
         boolean richAllowed = evaluateRichMotionAllowed(
                 mode, powerSave, thermalThrottled, warmOrCoolLock, deviceIdle);
@@ -206,10 +216,14 @@ public final class ColgramOptimizer {
         boolean pauseDecor = evaluateShouldPauseDecorativeAnimations(
                 mode, deviceIdle, screenInteractive, powerSave, thermalThrottled);
 
+        long now = elapsedMs();
         cachedMotionRichAllowed = richAllowed;
         cachedDecorativeFrameIntervalMs = decorMs;
         cachedMotionFrameIntervalMs = richAllowed ? DECORATIVE_FPS_NORMAL_INTERVAL_MS : decorMs;
         cachedPauseDecorativeAnimations = pauseDecor;
+        cachedMotionCryoStamp = snapStamp;
+        cachedMotionEcoMode = mode;
+        cachedMotionHadCtx = hasCtx;
         cachedMotionSnapshotAtMs = now > 0L ? now : 1L;
         return richAllowed;
     }
@@ -288,15 +302,19 @@ public final class ColgramOptimizer {
         }
     }
 
-    /** One bounded worker handles optional startup jobs; no disk or network work runs on the UI. */
+    /** One idle-expiring housekeeping scheduler handles optional startup jobs; no disk or network work runs on the UI. */
     public static void scheduleAfterStartup(Runnable task) {
         if (task == null) return;
         long delayMs = ColgramProxyPolicy.startupDelay(startupAt, elapsedMs());
         Context ctx = appContext;
-        if (ctx != null && (ColgramPowerGuard.isCoolLockActive(ctx) || ColgramPowerGuard.isWarmOrHotThermal(ctx))) {
+        ColgramCryoPulse.CryoSnapshot snap = ctx != null ? ColgramCryoPulse.snapshot(ctx) : ColgramCryoPulse.snapshot();
+        if (snap.coolLock
+                || snap.tier == ColgramCryoPulse.CryoTier.T2_PREDICTIVE_COOL
+                || snap.tier == ColgramCryoPulse.CryoTier.T5_CRYO_DEEP_SLEEP
+                || (ctx != null && (ColgramPowerGuard.isCoolLockActive(ctx) || ColgramPowerGuard.isWarmOrHotThermal(ctx)))) {
             delayMs += COOL_LOCK_HOUSEKEEPING_DEFER_MS;
         }
-        housekeeping.schedule(() -> {
+        ColgramCryoPulse.getHousekeepingScheduler().schedule(() -> {
             try {
                 Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND);
                 task.run();
@@ -354,6 +372,9 @@ public final class ColgramOptimizer {
         prefs = null;
         ecoMode = ECO_SMART;
         cachedMotionSnapshotAtMs = 0L;
+        cachedMotionCryoStamp = -1L;
+        cachedMotionEcoMode = -1;
+        cachedMotionHadCtx = false;
         cachedMotionRichAllowed = true;
         cachedMotionFrameIntervalMs = DECORATIVE_FPS_NORMAL_INTERVAL_MS;
         cachedDecorativeFrameIntervalMs = DECORATIVE_FPS_NORMAL_INTERVAL_MS;

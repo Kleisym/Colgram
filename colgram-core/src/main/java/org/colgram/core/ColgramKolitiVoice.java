@@ -40,7 +40,9 @@ import java.util.Locale;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
@@ -69,12 +71,30 @@ public final class ColgramKolitiVoice {
     public static final String MEDIA_TAG_GREET_EN = "koliti_raw:greet_en";
     public static final String MEDIA_PREFIX_AUDIO_FILE = "koliti_audio:";
 
-    private static final ExecutorService IO_EXEC = Executors.newSingleThreadExecutor(r -> {
-        Thread t = new Thread(r, "koliti-voice-io");
-        t.setDaemon(true);
-        t.setPriority(Thread.NORM_PRIORITY - 1);
-        return t;
-    });
+    private static final long PROGRESS_TICK_MS = 120L;
+    private static final long DISMISS_GRACE_DEFAULT_MS = 25_000L;
+    private static final long ANDROID_TTS_IDLE_MS = 25_000L;
+    private static final long SHERPA_TTS_IDLE_MS = 60_000L;
+    private static final long SHERPA_ASR_IDLE_MS = 60_000L;
+
+    private static final ExecutorService IO_EXEC = createExpiringSingle("koliti-voice-io", Thread.NORM_PRIORITY - 1);
+
+    private static ExecutorService createExpiringSingle(String name, int priority) {
+        ThreadPoolExecutor pool = new ThreadPoolExecutor(
+                1,
+                1,
+                30L,
+                TimeUnit.SECONDS,
+                new LinkedBlockingQueue<>(),
+                r -> {
+                    Thread t = new Thread(r, name);
+                    t.setDaemon(true);
+                    t.setPriority(priority);
+                    return t;
+                });
+        pool.allowCoreThreadTimeOut(true);
+        return pool;
+    }
 
     private static final Pattern SING_RU = Pattern.compile(
             "(?iu)(?:^|[\\s,.!?:;\"'«»()\\-])(?:спой(?:те)?|спеть|напой(?:те)?|пропой(?:те)?|пой)(?:[\\s,.!?:;\"'«»()\\-]+(?:мне|нам|пожалуйста|плиз|пж|какую[-\\s]*нибудь|свою|ту|классную|весёлую|веселую|прикольную|крутую|одну)?)*(?:[\\s,.!?:;\"'«»()\\-]+(?:песн[юяией]|песенк[уиа]|трек|что[-\\s]*нибудь|что[-\\s]*то))?(?:$|[\\s,.!?:;\"'«»()\\-])"
@@ -119,6 +139,8 @@ public final class ColgramKolitiVoice {
     private static String pendingTtsText;
     private static String pendingTtsLang;
     private static Context pendingTtsCtx;
+    private static Runnable androidTtsIdleTask;
+    private static Runnable dismissGraceUnloadTask;
 
     private static final AtomicInteger SPEAK_GEN_SEQ = new AtomicInteger(0);
     private static final Object SHERPA_LOCK = new Object();
@@ -128,11 +150,7 @@ public final class ColgramKolitiVoice {
     private static final Object ASR_LOCK = new Object();
     private static Object sherpaAsrInstance;
     private static Runnable asrIdleUnloadTask;
-    private static final ExecutorService ASR_EXEC = Executors.newSingleThreadExecutor(r -> {
-        Thread t = new Thread(r, "koliti-asr-io");
-        t.setDaemon(true);
-        return t;
-    });
+    private static final ExecutorService ASR_EXEC = createExpiringSingle("koliti-asr-io", Thread.NORM_PRIORITY);
     private static volatile String cachedRefSig = "";
     private static volatile ColgramVoiceTimbreDsp.VoiceProfile cachedRefProfile;
 
@@ -587,7 +605,11 @@ public final class ColgramKolitiVoice {
                 try { mp.release(); } catch (Throwable ignored) {}
                 throw t;
             }
-            startTickerLocked();
+            if (listener != null) {
+                startTickerLocked();
+            } else {
+                stopTickerLocked();
+            }
         }
         if (listener != null) {
             handler().post(() -> listener.onStateChanged(key, true, 0, duration));
@@ -606,17 +628,22 @@ public final class ColgramKolitiVoice {
                     mp = activePlayer;
                     cb = activeListener;
                     k = activeKey;
+                    if (mp == null || cb == null || !safeIsPlaying(mp)) {
+                        progressTicker = null;
+                        return;
+                    }
                 }
-                if (mp == null || !safeIsPlaying(mp)) return;
                 int pos = safeCurrentPosition(mp);
                 int dur = safeDuration(mp);
-                if (cb != null) {
-                    cb.onStateChanged(k, true, pos, dur);
+                cb.onStateChanged(k, true, pos, dur);
+                synchronized (PLAYER_LOCK) {
+                    if (progressTicker == this && activePlayer == mp && activeListener != null) {
+                        handler().postDelayed(this, PROGRESS_TICK_MS);
+                    }
                 }
-                handler().postDelayed(this, 60L);
             }
         };
-        handler().postDelayed(progressTicker, 60L);
+        handler().postDelayed(progressTicker, PROGRESS_TICK_MS);
     }
 
     private static void stopTickerLocked() {
@@ -707,13 +734,96 @@ public final class ColgramKolitiVoice {
         }
     }
 
+    public static void shutdownAndroidTts() {
+        synchronized (TTS_LOCK) {
+            pendingTtsText = null;
+            pendingTtsLang = null;
+            pendingTtsCtx = null;
+            ttsReady = false;
+            if (ttsEngine != null) {
+                try { ttsEngine.stop(); } catch (Throwable ignored) {}
+                try { ttsEngine.shutdown(); } catch (Throwable ignored) {}
+                ttsEngine = null;
+            }
+        }
+    }
+
+    private static void scheduleAndroidTtsIdleShutdown() {
+        handler().post(() -> {
+            if (androidTtsIdleTask != null) {
+                handler().removeCallbacks(androidTtsIdleTask);
+            }
+            androidTtsIdleTask = () -> {
+                if (!ttsPlaybackActive) {
+                    shutdownAndroidTts();
+                }
+            };
+            handler().postDelayed(androidTtsIdleTask, ANDROID_TTS_IDLE_MS);
+        });
+    }
+
+    private static void cancelAndroidTtsIdleShutdown() {
+        handler().post(() -> {
+            if (androidTtsIdleTask != null) {
+                handler().removeCallbacks(androidTtsIdleTask);
+                androidTtsIdleTask = null;
+            }
+        });
+    }
+
+    /** Releases Sherpa TTS, Sherpa ASR, and Android TextToSpeech immediately on UI_HIDDEN / BACKGROUND trim. */
+    public static void unloadOnBackgroundOrTrim() {
+        cancelDismissGraceUnload();
+        synchronized (PLAYER_LOCK) {
+            if (activeListener == null) {
+                stopTickerLocked();
+            }
+        }
+        if (!ttsPlaybackActive) {
+            shutdownAndroidTts();
+            unloadNeuralTtsAsync();
+        }
+        if (!isRecording()) {
+            unloadOfflineAsrAsync();
+        }
+    }
+
+    public static void scheduleDismissGraceUnload(long delayMs) {
+        final long clamped = Math.max(20_000L, Math.min(30_000L, delayMs > 0L ? delayMs : DISMISS_GRACE_DEFAULT_MS));
+        handler().post(() -> {
+            if (dismissGraceUnloadTask != null) {
+                handler().removeCallbacks(dismissGraceUnloadTask);
+            }
+            dismissGraceUnloadTask = () -> {
+                dismissGraceUnloadTask = null;
+                if (!ttsPlaybackActive) {
+                    shutdownAndroidTts();
+                    unloadNeuralTtsAsync();
+                }
+                if (!isRecording()) {
+                    unloadOfflineAsrAsync();
+                }
+            };
+            handler().postDelayed(dismissGraceUnloadTask, clamped);
+        });
+    }
+
+    public static void cancelDismissGraceUnload() {
+        handler().post(() -> {
+            if (dismissGraceUnloadTask != null) {
+                handler().removeCallbacks(dismissGraceUnloadTask);
+                dismissGraceUnloadTask = null;
+            }
+        });
+    }
+
     private static void scheduleSherpaIdleUnload() {
         handler().post(() -> {
             if (sherpaIdleUnloadTask != null) {
                 handler().removeCallbacks(sherpaIdleUnloadTask);
             }
             sherpaIdleUnloadTask = ColgramKolitiVoice::unloadNeuralTtsAsync;
-            handler().postDelayed(sherpaIdleUnloadTask, 180_000L);
+            handler().postDelayed(sherpaIdleUnloadTask, SHERPA_TTS_IDLE_MS);
         });
     }
 
@@ -1390,6 +1500,8 @@ public final class ColgramKolitiVoice {
 
     private static boolean speakViaAndroidTts(Context app, String text, String langCode) {
         stopPlayback();
+        cancelAndroidTtsIdleShutdown();
+        cancelDismissGraceUnload();
         synchronized (TTS_LOCK) {
             if (ttsEngine == null) {
                 pendingTtsText = text;
@@ -1456,9 +1568,11 @@ public final class ColgramKolitiVoice {
                 @Override public void onStart(String utteranceId) {}
                 @Override public void onDone(String utteranceId) {
                     notifySpeakingState(false, "");
+                    scheduleAndroidTtsIdleShutdown();
                 }
                 @Override public void onError(String utteranceId) {
                     notifySpeakingState(false, "");
+                    scheduleAndroidTtsIdleShutdown();
                 }
             });
         }
@@ -1722,7 +1836,7 @@ public final class ColgramKolitiVoice {
                 handler().removeCallbacks(asrIdleUnloadTask);
             }
             asrIdleUnloadTask = ColgramKolitiVoice::unloadOfflineAsrAsync;
-            handler().postDelayed(asrIdleUnloadTask, 90_000L);
+            handler().postDelayed(asrIdleUnloadTask, SHERPA_ASR_IDLE_MS);
         });
     }
 

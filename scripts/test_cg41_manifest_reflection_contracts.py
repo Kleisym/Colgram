@@ -281,7 +281,7 @@ class Cg41ManifestReflectionContractsTest(unittest.TestCase):
         self.assertIn("ON_MESSAGE_DEF_PATTERN", pm)
         self.assertIn("synchronized (RELOAD_LOCK)", pm)
         self.assertIn("p.isEnabled && p.hasOnMessageHook", pm)
-        reload_idx = pm.index("public static void reloadPlugins()")
+        reload_idx = pm.index("List<PluginInfo> nextPlugins = new ArrayList<>();")
         reload_body = pm[reload_idx : reload_idx + 2600]
         self.assertLess(
             reload_body.index("scanDir(internalPluginsDir"),

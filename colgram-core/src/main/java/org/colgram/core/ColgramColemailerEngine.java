@@ -466,10 +466,12 @@ public final class ColgramColemailerEngine {
     public static final int MAX_QUIET_SNAPSHOTS = 512;
     public static final int MAX_ROTATION_CURSORS = 2048;
     public static final int MAX_CAMPAIGN_CHAT_TRACKING = 4096;
-    private static final long PERSIST_DEBOUNCE_MS = 250L;
+    private static final long PERSIST_DEBOUNCE_MS = 5_000L;
+    private static final long PERSIST_DEBOUNCE_COOL_BG_MS = 15_000L;
 
     // Lazy idle-expiring single background thread for debounced state serialization (0 threads when idle).
     private static volatile ScheduledThreadPoolExecutor persistExecutor;
+    private static volatile java.util.concurrent.ScheduledFuture<?> pendingPersistFuture;
     private final AtomicBoolean persistPending = new AtomicBoolean(false);
 
     // Lock-free hot-path caches (zero SharedPreferences I/O or lock contention per incoming message)
@@ -946,6 +948,12 @@ public final class ColgramColemailerEngine {
     /** Mirrors the bridge's live manual run state (running && !paused) for colgram-core without reflection. */
     public static void setLiveRunActive(boolean active) {
         LIVE_RUN_ACTIVE.set(active);
+        if (!active) {
+            ColgramColemailerEngine inst = instance;
+            if (inst != null) {
+                inst.flushPersistNow();
+            }
+        }
     }
 
     public static boolean isLiveRunActive() {
@@ -1117,6 +1125,9 @@ public final class ColgramColemailerEngine {
         }
         recomputeActiveCampaignCountLocked();
         persistIfBound();
+        if (!enabled) {
+            flushPersistNow();
+        }
         return true;
     }
 
@@ -1159,6 +1170,7 @@ public final class ColgramColemailerEngine {
         if (!paused.isEmpty()) {
             recomputeActiveCampaignCountLocked();
             persistIfBound();
+            flushPersistNow();
         }
         return paused;
     }
@@ -1212,6 +1224,7 @@ public final class ColgramColemailerEngine {
         if (!paused.isEmpty()) {
             recomputeActiveCampaignCountLocked();
             persistIfBound();
+            flushPersistNow();
         }
         return paused;
     }
@@ -3272,21 +3285,51 @@ public final class ColgramColemailerEngine {
         }
     }
 
+    private static long effectivePersistDebounceMs() {
+        try {
+            ColgramCryoPulse.CryoSnapshot snap = ColgramCryoPulse.snapshot();
+            if (snap != null && (snap.coolLock || !snap.appForeground || !snap.screenInteractive)) {
+                return PERSIST_DEBOUNCE_COOL_BG_MS;
+            }
+        } catch (Throwable ignored) {}
+        return PERSIST_DEBOUNCE_MS;
+    }
+
+    /** Immediately flushes any pending debounced state serialization (call on background/stop/pause). */
+    public void flushPersistNow() {
+        if (!persistent) return;
+        java.util.concurrent.ScheduledFuture<?> fut = pendingPersistFuture;
+        if (fut != null) {
+            fut.cancel(false);
+            pendingPersistFuture = null;
+        }
+        if (persistPending.compareAndSet(true, false)) {
+            try {
+                ColgramConfig.setColemailerState(serializeState());
+            } catch (Throwable ignored) {}
+        }
+    }
+
     private void persistIfBound() {
         if (!persistent) return;
         if (!persistPending.compareAndSet(false, true)) return;
+        long delayMs = effectivePersistDebounceMs();
         try {
-            getPersistExecutor().schedule(() -> {
-                persistPending.set(false);
+            pendingPersistFuture = getPersistExecutor().schedule(() -> {
+                pendingPersistFuture = null;
+                if (persistPending.compareAndSet(true, false)) {
+                    try {
+                        ColgramConfig.setColemailerState(serializeState());
+                    } catch (Throwable ignored) {}
+                }
+            }, delayMs, TimeUnit.MILLISECONDS);
+        } catch (Throwable ignored) {
+            pendingPersistFuture = null;
+            if (persistPending.compareAndSet(true, false)) {
                 try {
                     ColgramConfig.setColemailerState(serializeState());
-                } catch (Throwable ignored) {}
-            }, PERSIST_DEBOUNCE_MS, TimeUnit.MILLISECONDS);
-        } catch (Throwable ignored) {
-            persistPending.set(false);
-            try {
-                ColgramConfig.setColemailerState(serializeState());
-            } catch (Throwable ignored2) {}
+                } catch (Throwable ignored2) {}
+            }
         }
     }
 

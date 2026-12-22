@@ -268,19 +268,19 @@ class TestCg42TgnetAndChatloadContracts(unittest.TestCase):
             self.assertIn("// colgram-cg42-setapppaused-safe-push", paused_fn)
             self.assertNotIn("native_setPushConnectionEnabled(", paused_fn)
             self.assertIn("colgramEnsurePushConnectionEnabled(true);", paused_fn)
-            self.assertIn(
-                "if (!colgramKeepGenericAlive) {\n"
-                "                if (lastPauseTime == 0) {\n"
-                "                    lastPauseTime = System.currentTimeMillis();\n"
-                "                }\n"
-                "                native_pauseNetwork(currentAccount);\n"
-                "            }",
-                paused_fn,
+            self.assertIn("// colgram-cg64-push-armed-adaptive-pause", paused_fn)
+            self.assertIn("colgramScreenOffPause", paused_fn)
+            self.assertIn("native_pauseNetwork(currentAccount);", paused_fn)
+            self.assertIn("colgramGracePauseRunnable", paused_fn)
+            self.assertGreaterEqual(
+                paused_fn.count("lastPauseTime = System.currentTimeMillis();"),
+                1,
+                "lastPauseTime must be stamped before native_pauseNetwork",
             )
             self.assertEqual(
                 paused_fn.count("lastPauseTime = System.currentTimeMillis();"),
-                1,
-                "lastPauseTime must ONLY be stamped inside if (!colgramKeepGenericAlive)",
+                paused_fn.count("native_pauseNetwork(currentAccount);"),
+                "Every native_pauseNetwork branch in setAppPaused must stamp lastPauseTime",
             )
 
             init_fn = _extract_method(cm, "public void init(")

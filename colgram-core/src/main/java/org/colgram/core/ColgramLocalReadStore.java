@@ -26,6 +26,7 @@ public final class ColgramLocalReadStore {
     private static final String KEY_MENTION_WM_PREFIX = "mwm_";
     private static final String KEY_MENTION_IDS_PREFIX = "mids_";
     public static final int MAX_READ_MENTION_IDS_PER_DIALOG = 1024;
+    public static final long PERSIST_DEBOUNCE_MS = 5_000L;
     private static final Object LOCK = new Object();
 
     private static final ConcurrentHashMap<Integer, ConcurrentHashMap<Long, Integer>> WATERMARKS =
@@ -39,12 +40,119 @@ public final class ColgramLocalReadStore {
     private static final LinkedHashMap<String, Object> PENDING_PREF_OPS = new LinkedHashMap<>();
     private static final Set<String> PENDING_DROP_DISK_KEYS = new HashSet<>();
     private static boolean pendingClearAll = false;
+    private static final LinkedHashMap<String, Object> DIRTY_PREF_OPS = new LinkedHashMap<>();
+    private static boolean dirtyClearAll = false;
+    private static volatile boolean hasAnyPending = false;
+    private static volatile java.util.concurrent.ScheduledExecutorService flushExecutor;
+    private static volatile java.util.concurrent.ScheduledFuture<?> pendingFlushFuture;
 
     private static volatile SharedPreferences prefs;
     private static volatile boolean initialized = false;
     private static volatile boolean warmStarted = false;
     private static volatile java.util.concurrent.CountDownLatch warmReadyLatch =
             new java.util.concurrent.CountDownLatch(0);
+
+    private static java.util.concurrent.ScheduledExecutorService getFlushExecutor() {
+        java.util.concurrent.ScheduledExecutorService ex = flushExecutor;
+        if (ex == null || ex.isShutdown()) {
+            synchronized (LOCK) {
+                ex = flushExecutor;
+                if (ex == null || ex.isShutdown()) {
+                    java.util.concurrent.ScheduledThreadPoolExecutor ste =
+                            new java.util.concurrent.ScheduledThreadPoolExecutor(1, r -> {
+                                Thread t = new Thread(() -> {
+                                    try {
+                                        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+                                    } catch (Throwable ignored) {}
+                                    r.run();
+                                }, "colgram-localread-flush");
+                                t.setDaemon(true);
+                                return t;
+                            });
+                    ste.setKeepAliveTime(30L, java.util.concurrent.TimeUnit.SECONDS);
+                    ste.allowCoreThreadTimeOut(true);
+                    ste.setRemoveOnCancelPolicy(true);
+                    ex = ste;
+                    flushExecutor = ex;
+                }
+            }
+        }
+        return ex;
+    }
+
+    private static void recomputeHasAnyPendingLocked() {
+        hasAnyPending = !WATERMARKS.isEmpty()
+                || !MENTION_WATERMARKS.isEmpty()
+                || !READ_MENTION_IDS.isEmpty();
+    }
+
+    private static void scheduleDebouncedFlushLocked() {
+        if (prefs == null) return;
+        if (pendingFlushFuture != null && !pendingFlushFuture.isDone()) {
+            return;
+        }
+        try {
+            pendingFlushFuture = getFlushExecutor().schedule(
+                    ColgramLocalReadStore::flushNow,
+                    PERSIST_DEBOUNCE_MS,
+                    java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (Throwable ignored) {
+            pendingFlushFuture = null;
+        }
+    }
+
+    /** Immediately flushes all coalesced watermark / mention-read mutations to SharedPreferences. */
+    public static void flushNow() {
+        final SharedPreferences sp;
+        final boolean doClear;
+        final LinkedHashMap<String, Object> ops;
+        synchronized (LOCK) {
+            if (pendingFlushFuture != null) {
+                pendingFlushFuture.cancel(false);
+                pendingFlushFuture = null;
+            }
+            sp = prefs;
+            if (sp == null || (!dirtyClearAll && DIRTY_PREF_OPS.isEmpty())) {
+                return;
+            }
+            doClear = dirtyClearAll;
+            dirtyClearAll = false;
+            ops = new LinkedHashMap<>(DIRTY_PREF_OPS);
+            DIRTY_PREF_OPS.clear();
+        }
+        try {
+            SharedPreferences.Editor ed = sp.edit();
+            if (doClear) {
+                ed.clear();
+            }
+            for (Map.Entry<String, Object> entry : ops.entrySet()) {
+                String key = entry.getKey();
+                Object val = entry.getValue();
+                if (key == null) continue;
+                if (val == PENDING_REMOVE) {
+                    ed.remove(key);
+                } else if (val instanceof Integer) {
+                    ed.putInt(key, ((Integer) val).intValue());
+                } else if (val instanceof String) {
+                    ed.putString(key, (String) val);
+                }
+            }
+            ed.apply();
+        } catch (Throwable ignored) {}
+    }
+
+    private static void stagePrefOpLocked(String key, Object val) {
+        if (key == null) return;
+        if (prefs != null) {
+            DIRTY_PREF_OPS.put(key, val);
+            scheduleDebouncedFlushLocked();
+        } else {
+            if (val == PENDING_REMOVE) {
+                PENDING_DROP_DISK_KEYS.add(key);
+            }
+            PENDING_PREF_OPS.put(key, val);
+        }
+    }
 
     private ColgramLocalReadStore() {}
 
@@ -178,6 +286,7 @@ public final class ColgramLocalReadStore {
                 }
             } catch (Throwable ignored) {
             } finally {
+                recomputeHasAnyPendingLocked();
                 initialized = true;
             }
         }
@@ -363,15 +472,9 @@ public final class ColgramLocalReadStore {
             if (!updated) {
                 return false;
             }
+            hasAnyPending = true;
             String key = prefKey(account, dialogId);
-            SharedPreferences sp = prefs;
-            if (sp != null) {
-                try {
-                    sp.edit().putInt(key, maxId).apply();
-                } catch (Throwable ignored) {}
-            } else {
-                PENDING_PREF_OPS.put(key, maxId);
-            }
+            stagePrefOpLocked(key, maxId);
             return true;
         }
     }
@@ -412,8 +515,14 @@ public final class ColgramLocalReadStore {
     }
 
     public static boolean hasPendingWatermarks(Context ctx, int account) {
+        if (!hasAnyPending && (ctx == null || initialized)) {
+            return false;
+        }
         if (ctx != null && !initialized) {
             ensureInit(ctx);
+        }
+        if (!hasAnyPending) {
+            return false;
         }
         ConcurrentHashMap<Long, Integer> map = WATERMARKS.get(account);
         return map != null && !map.isEmpty();
@@ -436,17 +545,10 @@ public final class ColgramLocalReadStore {
             map.remove(dialogId);
             if (map.isEmpty()) {
                 WATERMARKS.remove(account, map);
+                recomputeHasAnyPendingLocked();
             }
             String key = prefKey(account, dialogId);
-            SharedPreferences sp = prefs;
-            if (sp != null) {
-                try {
-                    sp.edit().remove(key).apply();
-                } catch (Throwable ignored) {}
-            } else {
-                PENDING_DROP_DISK_KEYS.add(key);
-                PENDING_PREF_OPS.put(key, PENDING_REMOVE);
-            }
+            stagePrefOpLocked(key, PENDING_REMOVE);
             return true;
         }
     }
@@ -462,18 +564,11 @@ public final class ColgramLocalReadStore {
                 map.remove(dialogId);
                 if (map.isEmpty()) {
                     WATERMARKS.remove(account, map);
+                    recomputeHasAnyPendingLocked();
                 }
             }
             String key = prefKey(account, dialogId);
-            SharedPreferences sp = prefs;
-            if (sp != null) {
-                try {
-                    sp.edit().remove(key).apply();
-                } catch (Throwable ignored) {}
-            } else {
-                PENDING_DROP_DISK_KEYS.add(key);
-                PENDING_PREF_OPS.put(key, PENDING_REMOVE);
-            }
+            stagePrefOpLocked(key, PENDING_REMOVE);
         }
     }
 
@@ -500,16 +595,10 @@ public final class ColgramLocalReadStore {
             while (set.size() > MAX_READ_MENTION_IDS_PER_DIALOG) {
                 set.pollFirst();
             }
+            hasAnyPending = true;
             String key = mentionIdsPrefKey(account, dialogId);
             String csv = serializeMentionIdsLocked(set);
-            SharedPreferences sp = prefs;
-            if (sp != null) {
-                try {
-                    sp.edit().putString(key, csv).apply();
-                } catch (Throwable ignored) {}
-            } else {
-                PENDING_PREF_OPS.put(key, csv);
-            }
+            stagePrefOpLocked(key, csv);
             return true;
         }
     }
@@ -549,36 +638,18 @@ public final class ColgramLocalReadStore {
             if (!updated && !prunedIds) {
                 return false;
             }
+            hasAnyPending = true;
             String wmKey = mentionWmPrefKey(account, dialogId);
             String idsKey = mentionIdsPrefKey(account, dialogId);
             String remainingCsv = (remaining == null || remaining.isEmpty()) ? "" : serializeMentionIdsLocked(remaining);
-            SharedPreferences sp = prefs;
-            if (sp != null) {
-                try {
-                    SharedPreferences.Editor ed = sp.edit();
-                    if (updated) {
-                        ed.putInt(wmKey, upToMessageId);
-                    }
-                    if (prunedIds) {
-                        if (remainingCsv.isEmpty()) {
-                            ed.remove(idsKey);
-                        } else {
-                            ed.putString(idsKey, remainingCsv);
-                        }
-                    }
-                    ed.apply();
-                } catch (Throwable ignored) {}
-            } else {
-                if (updated) {
-                    PENDING_PREF_OPS.put(wmKey, upToMessageId);
-                }
-                if (prunedIds) {
-                    if (remainingCsv.isEmpty()) {
-                        PENDING_DROP_DISK_KEYS.add(idsKey);
-                        PENDING_PREF_OPS.put(idsKey, PENDING_REMOVE);
-                    } else {
-                        PENDING_PREF_OPS.put(idsKey, remainingCsv);
-                    }
+            if (updated) {
+                stagePrefOpLocked(wmKey, upToMessageId);
+            }
+            if (prunedIds) {
+                if (remainingCsv.isEmpty()) {
+                    stagePrefOpLocked(idsKey, PENDING_REMOVE);
+                } else {
+                    stagePrefOpLocked(idsKey, remainingCsv);
                 }
             }
             return true;
@@ -747,25 +818,14 @@ public final class ColgramLocalReadStore {
             if (!hadWm && !hadIds) {
                 return false;
             }
+            recomputeHasAnyPendingLocked();
             String wmKey = mentionWmPrefKey(account, dialogId);
             String idsKey = mentionIdsPrefKey(account, dialogId);
-            SharedPreferences sp = prefs;
-            if (sp != null) {
-                try {
-                    SharedPreferences.Editor ed = sp.edit();
-                    if (hadWm) ed.remove(wmKey);
-                    if (hadIds) ed.remove(idsKey);
-                    ed.apply();
-                } catch (Throwable ignored) {}
-            } else {
-                if (hadWm) {
-                    PENDING_DROP_DISK_KEYS.add(wmKey);
-                    PENDING_PREF_OPS.put(wmKey, PENDING_REMOVE);
-                }
-                if (hadIds) {
-                    PENDING_DROP_DISK_KEYS.add(idsKey);
-                    PENDING_PREF_OPS.put(idsKey, PENDING_REMOVE);
-                }
+            if (hadWm) {
+                stagePrefOpLocked(wmKey, PENDING_REMOVE);
+            }
+            if (hadIds) {
+                stagePrefOpLocked(idsKey, PENDING_REMOVE);
             }
             return true;
         }
@@ -776,8 +836,14 @@ public final class ColgramLocalReadStore {
     }
 
     public static boolean hasPendingMentionReads(Context ctx, int account) {
+        if (!hasAnyPending && (ctx == null || initialized)) {
+            return false;
+        }
         if (ctx != null && !initialized) {
             ensureInit(ctx);
+        }
+        if (!hasAnyPending) {
+            return false;
         }
         synchronized (LOCK) {
             ConcurrentHashMap<Long, Integer> wmMap = MENTION_WATERMARKS.get(account);
@@ -840,6 +906,13 @@ public final class ColgramLocalReadStore {
             READ_MENTION_IDS.clear();
             PENDING_PREF_OPS.clear();
             PENDING_DROP_DISK_KEYS.clear();
+            DIRTY_PREF_OPS.clear();
+            dirtyClearAll = false;
+            hasAnyPending = false;
+            if (pendingFlushFuture != null) {
+                pendingFlushFuture.cancel(false);
+                pendingFlushFuture = null;
+            }
             SharedPreferences sp = prefs;
             if (sp != null) {
                 pendingClearAll = false;
@@ -854,12 +927,19 @@ public final class ColgramLocalReadStore {
 
     public static void resetForTests() {
         synchronized (LOCK) {
+            if (pendingFlushFuture != null) {
+                pendingFlushFuture.cancel(false);
+                pendingFlushFuture = null;
+            }
             WATERMARKS.clear();
             MENTION_WATERMARKS.clear();
             READ_MENTION_IDS.clear();
             PENDING_PREF_OPS.clear();
             PENDING_DROP_DISK_KEYS.clear();
+            DIRTY_PREF_OPS.clear();
             pendingClearAll = false;
+            dirtyClearAll = false;
+            hasAnyPending = false;
             prefs = null;
             initialized = false;
             warmStarted = false;

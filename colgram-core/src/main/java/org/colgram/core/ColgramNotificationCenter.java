@@ -509,6 +509,11 @@ public final class ColgramNotificationCenter {
             boolean isSelfAction,
             String title,
             String rawBody) {
+        // CryoPulse [P2-9]: Check master & category prefs BEFORE any Binder IPCs or Calendar allocation.
+        if (!ColgramNotificationPrefs.isMasterEnabled()
+                || !ColgramNotificationPrefs.isCategoryEnabled(category)) {
+            return;
+        }
         Context ctx = appContext;
         if (ctx == null) {
             return;

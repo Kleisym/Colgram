@@ -137,11 +137,16 @@ private static volatile String udpRelay;
     private static volatile String lastFailure;
     private static volatile String startupStage;
     private static volatile Map<String, String> lastTrace = Collections.emptyMap();
-    private static final long LIVE_HEALTH_PROBE_INTERVAL_MS = 1_500L;
+    private static final long LIVE_HEALTH_PROBE_INTERVAL_MS = 15_000L;
     private static final long VPN_ESTABLISH_GRACE_MS = 2_500L;
     static final long STALE_HEARTBEAT_PING_GRACE_MS = 5_000L;
     private static volatile long staleHeartbeatPingSentAtMs;
     private static volatile long lastHealthProbeAtMs;
+    private static final Object VPN_CB_LOCK = new Object();
+    private static volatile boolean vpnCallbackRegistered = false;
+    private static volatile android.net.ConnectivityManager.NetworkCallback vpnNetCallback = null;
+    private static final java.util.Set<android.net.Network> CACHED_VPN_NETWORKS =
+            Collections.newSetFromMap(new ConcurrentHashMap<android.net.Network, Boolean>());
     private static final Object STOP_DISPATCH_LOCK = new Object();
     private static final java.util.concurrent.atomic.AtomicBoolean vpnServiceStartDispatched =
             new java.util.concurrent.atomic.AtomicBoolean(false);
@@ -174,6 +179,9 @@ private static volatile String udpRelay;
         testNowOverrideMs = -1L;
         lastHealthProbeAtMs = 0L;
         staleHeartbeatPingSentAtMs = 0L;
+        vpnCallbackRegistered = false;
+        vpnNetCallback = null;
+        CACHED_VPN_NETWORKS.clear();
         vpnServiceStartDispatched.set(false);
         lastStopDispatchedAtMs = 0L;
         zombieCleanupInFlight.set(false);
@@ -222,9 +230,46 @@ private static volatile String udpRelay;
         return true;
     }
 
+    private static boolean checkProcPidAlive(int expectedPid) {
+        try {
+            java.io.File procSelf = new java.io.File("/proc/self");
+            if (!procSelf.exists()) {
+                return false; // Not Linux/Android /proc; caller should fall back to ActivityManager
+            }
+            java.io.File procDir = new java.io.File("/proc/" + expectedPid);
+            if (!procDir.exists()) {
+                return false;
+            }
+            java.io.File cmdlineFile = new java.io.File(procDir, "cmdline");
+            try (java.io.FileInputStream fis = new java.io.FileInputStream(cmdlineFile)) {
+                byte[] buf = new byte[128];
+                int n = fis.read(buf);
+                if (n > 0) {
+                    String cmd = new String(buf, 0, n, StandardCharsets.US_ASCII);
+                    return cmd.contains(":colgram_masque");
+                }
+            } catch (Throwable ignored) {
+                // If /proc/<pid> exists for same-UID process but cmdline isn't readable, accept dir presence.
+                return true;
+            }
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     static boolean isMasqueProcessAlive(Context ctx, int expectedPid) {
         if (probeTestOverrideActive) return probeTestProcessAlive;
         if (ctx == null) return true;
+        // CG64 [TOP-3]: Fast /proc/<pid> check avoids ActivityManager.getRunningAppProcesses() Binder IPC
+        // on steady-state live-health probes when expectedPid is known.
+        if (expectedPid > 0) {
+            try {
+                if (new java.io.File("/proc/self").exists()) {
+                    return checkProcPidAlive(expectedPid);
+                }
+            } catch (Throwable ignored) {}
+        }
         try {
             android.app.ActivityManager am =
                     (android.app.ActivityManager) ctx.getSystemService(Context.ACTIVITY_SERVICE);
@@ -259,6 +304,47 @@ private static volatile String udpRelay;
         }
     }
 
+    @SuppressWarnings("deprecation")
+    private static void ensureVpnCallbackRegistered(android.net.ConnectivityManager cm) {
+        if (vpnCallbackRegistered || cm == null || android.os.Build.VERSION.SDK_INT < 21) return;
+        synchronized (VPN_CB_LOCK) {
+            if (vpnCallbackRegistered) return;
+            try {
+                android.net.NetworkRequest req = new android.net.NetworkRequest.Builder()
+                        .addTransportType(android.net.NetworkCapabilities.TRANSPORT_VPN)
+                        .removeCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                        .build();
+                android.net.ConnectivityManager.NetworkCallback cb =
+                        new android.net.ConnectivityManager.NetworkCallback() {
+                            @Override
+                            public void onAvailable(android.net.Network network) {
+                                if (network != null) CACHED_VPN_NETWORKS.add(network);
+                            }
+
+                            @Override
+                            public void onLost(android.net.Network network) {
+                                if (network != null) CACHED_VPN_NETWORKS.remove(network);
+                            }
+                        };
+                cm.registerNetworkCallback(req, cb);
+                vpnNetCallback = cb;
+                vpnCallbackRegistered = true;
+                // Prime once on initial registration so immediate checks see already-up VPNs.
+                try {
+                    android.net.Network active = cm.getActiveNetwork();
+                    if (active != null) {
+                        android.net.NetworkCapabilities ac = cm.getNetworkCapabilities(active);
+                        if (ac != null && ac.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) {
+                            CACHED_VPN_NETWORKS.add(active);
+                        }
+                    }
+                } catch (Throwable ignored) {}
+            } catch (Throwable ignored) {
+                vpnCallbackRegistered = false;
+            }
+        }
+    }
+
     static boolean isAndroidVpnInterfaceLive(Context ctx, long nowMs, long firstUpAtMs) {
         if (probeTestOverrideActive) return probeTestVpnActive;
         if (ctx == null) return true;
@@ -270,6 +356,21 @@ private static volatile String udpRelay;
             android.net.ConnectivityManager cm =
                     (android.net.ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
             if (cm == null) return true;
+            ensureVpnCallbackRegistered(cm);
+            if (vpnCallbackRegistered) {
+                if (!CACHED_VPN_NETWORKS.isEmpty()) {
+                    return true;
+                }
+                android.net.Network active = cm.getActiveNetwork();
+                if (active != null) {
+                    android.net.NetworkCapabilities caps = cm.getNetworkCapabilities(active);
+                    if (caps != null && caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) {
+                        CACHED_VPN_NETWORKS.add(active);
+                        return true;
+                    }
+                }
+                return false;
+            }
             android.net.Network active = cm.getActiveNetwork();
             if (active != null) {
                 android.net.NetworkCapabilities caps = cm.getNetworkCapabilities(active);
@@ -450,6 +551,9 @@ private static volatile String udpRelay;
         lastFailure = reason;
         lastHealthProbeAtMs = 0L;
         staleHeartbeatPingSentAtMs = 0L;
+        vpnCallbackRegistered = false;
+        vpnNetCallback = null;
+        CACHED_VPN_NETWORKS.clear();
         if (!zombieCleanupInFlight.compareAndSet(false, true)) return;
         try {
             if (target != null) {
@@ -655,6 +759,9 @@ private static volatile String udpRelay;
         lastFailure = null;
         lastHealthProbeAtMs = 0L;
         staleHeartbeatPingSentAtMs = 0L;
+        vpnCallbackRegistered = false;
+        vpnNetCallback = null;
+        CACHED_VPN_NETWORKS.clear();
         startupStage = "Запуск сервиса";
         final CountDownLatch done = new CountDownLatch(1);
         android.os.ResultReceiver callback = new android.os.ResultReceiver(null) {
@@ -834,6 +941,9 @@ private static volatile String udpRelay;
         up = false;
         lastHealthProbeAtMs = 0L;
         staleHeartbeatPingSentAtMs = 0L;
+        vpnCallbackRegistered = false;
+        vpnNetCallback = null;
+        CACHED_VPN_NETWORKS.clear();
         Context ctx = serviceContext;
         if (ctx != null) {
             dispatchVpnServiceStopOnce(ctx, true);
@@ -4028,6 +4138,7 @@ private static volatile String udpRelay;
             private volatile long pingSentAtMs = 0L;
             private volatile long pingAckTimeoutOverrideMs = 0L;
             private volatile long lastPingRttMs = -1L;
+            private volatile int appliedTcpKeepIdleSec = -1;
             private final AtomicInteger consecutiveSlowPings = new AtomicInteger(0);
             private final AtomicInteger consecutiveMissedPingAcks = new AtomicInteger(0);
             private volatile long peerInitialStreamWindow = H2_DEFAULT_WINDOW_BYTES;
@@ -4346,11 +4457,17 @@ private static volatile String udpRelay;
                         raw.setSendBufferSize(262_144);
                     } catch (Throwable ignored) {}
                     protectIfSystemDpi(raw);
+                    ColgramDpiBypass.setThreadTrafficTagSafe(0x4347_0100);
                     raw.connect(new InetSocketAddress(edgeIp, port), timeoutMs);
-                    // CG42: Apply kernel TCP_USER_TIMEOUT (18s) + TCP keepalive (15/5/3) on the
-                    // raw H2 carrier socket so brief LTE RF fades survive cleanly while dead peers still reap.
+                    ColgramDpiBypass.tagSocketSafe(raw, 0x4347_0100);
+                    // CG64 [TOP-1]: Align kernel TCP keepalive with adaptive H2 PING tier
+                    // (invariant: tcpIdleSec >= h2PingSec + 15, >= 45s) instead of hardcoded 15/5/3.
+                    long initPingMs = owner != null ? owner.effectiveH2PingIntervalMs() : H2_PING_INTERVAL_MS;
+                    int initIdleSec = computeAdaptiveTcpKeepIdleSec(initPingMs);
+                    int initIntvlSec = initIdleSec >= 100 ? 20 : (initIdleSec >= 70 ? 15 : 10);
+                    int initUserTimeoutMs = initIdleSec >= 70 ? 20_000 : H2_CARRIER_TCP_USER_TIMEOUT_MS;
                     try {
-                        ColgramNativeDesync.applySocketKeepalive(raw, 15, 5, 3, H2_CARRIER_TCP_USER_TIMEOUT_MS);
+                        ColgramNativeDesync.applySocketKeepalive(raw, initIdleSec, initIntvlSec, 3, initUserTimeoutMs);
                     } catch (Throwable ignored) {}
                     raw.setSoTimeout(timeoutMs);
                     Socket split = new HelloRecordSplitSocket(raw, EDGE_SNI);
@@ -4370,6 +4487,7 @@ private static volatile String udpRelay;
                     os.flush();
 
                     H2Carrier carrier = new H2Carrier(owner, raw, ssl, dis, os);
+                    carrier.appliedTcpKeepIdleSec = initIdleSec;
                     carrier.awaitSettingsAndConnect(timeoutMs);
                     // CG39 RC2: Clean blocking reads (setSoTimeout(0)) avoid mid-frame SocketTimeoutException
                     // desync; liveness is enforced by the 15s H2 PING / 6s ACK + 6s TX-write stall watchdog.
@@ -4841,12 +4959,31 @@ private static volatile String udpRelay;
                 }
                 long lastRx = lastRxFrameAtMs;
                 long pingIntervalMs = effectiveH2PingIntervalMs();
+                retuneKeepaliveForPingInterval(pingIntervalMs);
                 if (now >= lastRx && (now - lastRx) >= pingIntervalMs) {
                     pingAckTimeoutOverrideMs = 0L;
                     pingSentAtMs = now;
                     enqueueControlFrame(0x6, 0x0, 0, PING_PAYLOAD);
                 }
                 return false;
+            }
+
+            static int computeAdaptiveTcpKeepIdleSec(long pingIntervalMs) {
+                long pingSec = Math.max(15L, pingIntervalMs / 1_000L);
+                return (int) Math.max(45L, pingSec + 15L);
+            }
+
+            private void retuneKeepaliveForPingInterval(long pingIntervalMs) {
+                Socket raw = rawSock;
+                if (raw == null || raw.isClosed()) return;
+                int desiredIdle = computeAdaptiveTcpKeepIdleSec(pingIntervalMs);
+                if (appliedTcpKeepIdleSec == desiredIdle) return;
+                int intvl = desiredIdle >= 100 ? 20 : (desiredIdle >= 70 ? 15 : 10);
+                int userTimeout = desiredIdle >= 70 ? 20_000 : H2_CARRIER_TCP_USER_TIMEOUT_MS;
+                try {
+                    ColgramNativeDesync.applySocketKeepalive(raw, desiredIdle, intvl, 3, userTimeout);
+                    appliedTcpKeepIdleSec = desiredIdle;
+                } catch (Throwable ignored) {}
             }
 
             long effectiveH2PingIntervalMs() {

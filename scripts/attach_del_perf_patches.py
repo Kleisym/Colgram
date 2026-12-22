@@ -1012,6 +1012,228 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         "        }",
         "MediaController.java 256KB buffer, StatFs check, and failed temp cleanup",
     )
+    # 3b. MediaController.java (CG64 TOP-2): adaptive progress ticker (17ms FG / 1000ms screen-off/paused)
+    #     and 10s .apply() saved position writes + immediate flush on pause/cleanup/track end.
+    if os.path.isfile(media_ctrl):
+        with open(media_ctrl, "r", encoding="utf-8", errors="ignore") as _f:
+            _mc_norm = _f.read().replace("\r\n", "\n")
+    else:
+        _mc_norm = None
+    if _mc_norm is not None and "// colgram-cg64-adaptive-progress-timer" not in _mc_norm:
+        eol_patch_fn(
+            media_ctrl,
+            "    private void startProgressTimer(final MessageObject currentPlayingMessageObject) {\n"
+            "        synchronized (progressTimerSync) {\n"
+            "            if (progressTimer != null) {\n"
+            "                try {\n"
+            "                    progressTimer.cancel();\n"
+            "                    progressTimer = null;\n"
+            "                } catch (Exception e) {\n"
+            "                    FileLog.e(e);\n"
+            "                }\n"
+            "            }\n"
+            "            final String fileName = currentPlayingMessageObject.getFileName();\n"
+            "            progressTimer = new Timer();\n"
+            "            progressTimer.schedule(new TimerTask() {\n"
+            "                @Override\n"
+            "                public void run() {\n"
+            "                    synchronized (sync) {\n"
+            "                        AndroidUtilities.runOnUIThread(() -> {\n"
+            "                            if ((audioPlayer != null || videoPlayer != null) && !isPaused) {\n"
+            "                                try {\n"
+            "                                    long duration;\n"
+            "                                    long progress;\n"
+            "                                    float value;\n"
+            "                                    float bufferedValue;\n"
+            "                                    if (videoPlayer != null) {\n"
+            "                                        duration = videoPlayer.getDuration();\n"
+            "                                        progress = videoPlayer.getCurrentPosition();\n"
+            "                                        if (progress < 0 || duration <= 0) {\n"
+            "                                            return;\n"
+            "                                        }\n"
+            "                                        bufferedValue = videoPlayer.getBufferedPosition() / (float) duration;\n"
+            "                                        value = progress / (float) duration;\n"
+            "                                        if (value >= 1) {\n"
+            "                                            return;\n"
+            "                                        }\n"
+            "                                    } else {\n"
+            "                                        duration = audioPlayer.getDuration();\n"
+            "                                        progress = audioPlayer.getCurrentPosition();\n"
+            "                                        value = duration >= 0 ? (progress / (float) duration) : 0.0f;\n"
+            "                                        bufferedValue = audioPlayer.getBufferedPosition() / (float) duration;\n"
+            "                                        if (duration == C.TIME_UNSET || progress < 0 || seekToProgressPending != 0) {\n"
+            "                                            return;\n"
+            "                                        }\n"
+            "                                    }\n"
+            "                                    lastProgress = progress;\n"
+            "                                    currentPlayingMessageObject.audioPlayerDuration = (int) (duration / 1000);\n"
+            "                                    currentPlayingMessageObject.audioProgress = value;\n"
+            "                                    currentPlayingMessageObject.audioProgressSec = (int) (lastProgress / 1000);\n"
+            "                                    currentPlayingMessageObject.bufferedProgress = bufferedValue;\n"
+            "                                    if (value >= 0 && shouldSavePositionForCurrentAudio != null && SystemClock.elapsedRealtime() - lastSaveTime >= 1000) {\n"
+            "                                        final String saveFor = shouldSavePositionForCurrentAudio;\n"
+            "                                        lastSaveTime = SystemClock.elapsedRealtime();\n"
+            "                                        Utilities.globalQueue.postRunnable(() -> {\n"
+            "                                            SharedPreferences.Editor editor = ApplicationLoader.applicationContext.getSharedPreferences(\"media_saved_pos\", Activity.MODE_PRIVATE).edit();\n"
+            "                                            editor.putFloat(saveFor, value).commit();\n"
+            "                                        });\n"
+            "                                    }\n"
+            "                                    NotificationCenter.getInstance(currentPlayingMessageObject.currentAccount).postNotificationName(NotificationCenter.messagePlayingProgressDidChanged, currentPlayingMessageObject.getId(), value);\n"
+            "                                } catch (Exception e) {\n"
+            "                                    FileLog.e(e);\n"
+            "                                }\n"
+            "                            }\n"
+            "                        });\n"
+            "                    }\n"
+            "                }\n"
+            "            }, 0, 17);\n"
+            "        }\n"
+            "    }\n"
+            "\n"
+            "    private void stopProgressTimer() {\n"
+            "        synchronized (progressTimerSync) {\n"
+            "            if (progressTimer != null) {\n"
+            "                try {\n"
+            "                    progressTimer.cancel();\n"
+            "                    progressTimer = null;\n"
+            "                } catch (Exception e) {\n"
+            "                    FileLog.e(e);\n"
+            "                }\n"
+            "            }\n"
+            "        }\n"
+            "    }",
+            "    // colgram-cg64-adaptive-progress-timer\n"
+            "    private volatile Runnable colgramProgressTickRunnable = null;\n"
+            "    private volatile MessageObject colgramProgressTarget = null;\n"
+            "\n"
+            "    private void colgramFlushSavedAudioPosition(final float value) {\n"
+            "        final String saveFor = shouldSavePositionForCurrentAudio;\n"
+            "        if (saveFor == null || value < 0f || ApplicationLoader.applicationContext == null) {\n"
+            "            return;\n"
+            "        }\n"
+            "        lastSaveTime = SystemClock.elapsedRealtime();\n"
+            "        Utilities.globalQueue.postRunnable(() -> {\n"
+            "            try {\n"
+            "                SharedPreferences.Editor editor = ApplicationLoader.applicationContext.getSharedPreferences(\"media_saved_pos\", Activity.MODE_PRIVATE).edit();\n"
+            "                editor.putFloat(saveFor, value).apply();\n"
+            "            } catch (Throwable ignored) {}\n"
+            "        });\n"
+            "    }\n"
+            "\n"
+            "    public void colgramSyncProgressOnResume() {\n"
+            "        final MessageObject target = colgramProgressTarget;\n"
+            "        final Runnable tick = colgramProgressTickRunnable;\n"
+            "        if (target == null || tick == null) {\n"
+            "            return;\n"
+            "        }\n"
+            "        AndroidUtilities.runOnUIThread(() -> {\n"
+            "            if (colgramProgressTickRunnable == tick && !isPaused && (audioPlayer != null || videoPlayer != null)) {\n"
+            "                AndroidUtilities.cancelRunOnUIThread(tick);\n"
+            "                tick.run();\n"
+            "            }\n"
+            "        });\n"
+            "    }\n"
+            "\n"
+            "    private void startProgressTimer(final MessageObject currentPlayingMessageObject) {\n"
+            "        synchronized (progressTimerSync) {\n"
+            "            if (progressTimer != null) {\n"
+            "                try {\n"
+            "                    progressTimer.cancel();\n"
+            "                    progressTimer = null;\n"
+            "                } catch (Exception e) {\n"
+            "                    FileLog.e(e);\n"
+            "                }\n"
+            "            }\n"
+            "            if (colgramProgressTickRunnable != null) {\n"
+            "                AndroidUtilities.cancelRunOnUIThread(colgramProgressTickRunnable);\n"
+            "                colgramProgressTickRunnable = null;\n"
+            "            }\n"
+            "            colgramProgressTarget = currentPlayingMessageObject;\n"
+            "            final Runnable[] selfRef = new Runnable[1];\n"
+            "            selfRef[0] = () -> {\n"
+            "                if (colgramProgressTickRunnable != selfRef[0]) {\n"
+            "                    return;\n"
+            "                }\n"
+            "                boolean uiHidden = !ApplicationLoader.isScreenOn || ApplicationLoader.mainInterfacePaused;\n"
+            "                if ((audioPlayer != null || videoPlayer != null) && !isPaused) {\n"
+            "                    try {\n"
+            "                        long duration;\n"
+            "                        long progress;\n"
+            "                        float value;\n"
+            "                        float bufferedValue;\n"
+            "                        boolean validSample = true;\n"
+            "                        if (videoPlayer != null) {\n"
+            "                            duration = videoPlayer.getDuration();\n"
+            "                            progress = videoPlayer.getCurrentPosition();\n"
+            "                            if (progress < 0 || duration <= 0) {\n"
+            "                                validSample = false;\n"
+            "                                bufferedValue = 0f;\n"
+            "                                value = 0f;\n"
+            "                            } else {\n"
+            "                                bufferedValue = videoPlayer.getBufferedPosition() / (float) duration;\n"
+            "                                value = progress / (float) duration;\n"
+            "                                if (value >= 1) {\n"
+            "                                    validSample = false;\n"
+            "                                }\n"
+            "                            }\n"
+            "                        } else {\n"
+            "                            duration = audioPlayer.getDuration();\n"
+            "                            progress = audioPlayer.getCurrentPosition();\n"
+            "                            value = duration >= 0 ? (progress / (float) duration) : 0.0f;\n"
+            "                            bufferedValue = duration > 0 ? (audioPlayer.getBufferedPosition() / (float) duration) : 0.0f;\n"
+            "                            if (duration == C.TIME_UNSET || progress < 0 || seekToProgressPending != 0) {\n"
+            "                                validSample = false;\n"
+            "                            }\n"
+            "                        }\n"
+            "                        if (validSample) {\n"
+            "                            lastProgress = progress;\n"
+            "                            currentPlayingMessageObject.audioPlayerDuration = (int) (duration / 1000);\n"
+            "                            currentPlayingMessageObject.audioProgress = value;\n"
+            "                            currentPlayingMessageObject.audioProgressSec = (int) (lastProgress / 1000);\n"
+            "                            currentPlayingMessageObject.bufferedProgress = bufferedValue;\n"
+            "                            if (value >= 0 && shouldSavePositionForCurrentAudio != null && SystemClock.elapsedRealtime() - lastSaveTime >= 10_000L) {\n"
+            "                                colgramFlushSavedAudioPosition(value);\n"
+            "                            }\n"
+            "                            if (!uiHidden) {\n"
+            "                                NotificationCenter.getInstance(currentPlayingMessageObject.currentAccount).postNotificationName(NotificationCenter.messagePlayingProgressDidChanged, currentPlayingMessageObject.getId(), value);\n"
+            "                            }\n"
+            "                        }\n"
+            "                    } catch (Exception e) {\n"
+            "                        FileLog.e(e);\n"
+            "                    }\n"
+            "                }\n"
+            "                if (colgramProgressTickRunnable == selfRef[0] && (audioPlayer != null || videoPlayer != null) && !isPaused) {\n"
+            "                    long nextDelayMs = uiHidden ? 1000L : 17L;\n"
+            "                    AndroidUtilities.runOnUIThread(selfRef[0], nextDelayMs);\n"
+            "                }\n"
+            "            };\n"
+            "            colgramProgressTickRunnable = selfRef[0];\n"
+            "            AndroidUtilities.runOnUIThread(selfRef[0]);\n"
+            "        }\n"
+            "    }\n"
+            "\n"
+            "    private void stopProgressTimer() {\n"
+            "        synchronized (progressTimerSync) {\n"
+            "            if (colgramProgressTarget != null && shouldSavePositionForCurrentAudio != null) {\n"
+            "                colgramFlushSavedAudioPosition(colgramProgressTarget.audioProgress);\n"
+            "            }\n"
+            "            if (colgramProgressTickRunnable != null) {\n"
+            "                AndroidUtilities.cancelRunOnUIThread(colgramProgressTickRunnable);\n"
+            "                colgramProgressTickRunnable = null;\n"
+            "            }\n"
+            "            colgramProgressTarget = null;\n"
+            "            if (progressTimer != null) {\n"
+            "                try {\n"
+            "                    progressTimer.cancel();\n"
+            "                    progressTimer = null;\n"
+            "                } catch (Exception e) {\n"
+            "                    FileLog.e(e);\n"
+            "                }\n"
+            "            }\n"
+            "        }\n"
+            "    }",
+            "MediaController.java adaptive progress timer (17ms FG / 1000ms BG-screen-off) and 10s .apply() saved pos with flush on pause/stop (CG64)",
+        )
 
     # =========================================================================
     # 4. AndroidUtilities.java: handle raw: and msf: / non-numeric Downloads URIs
@@ -3829,9 +4051,13 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         )
 
     anim_file = _join(repo_path, "TMessagesProj/src/main/java/org/telegram/ui/Components/AnimatedFileDrawable.java")
-    eol_patch_fn(
-        anim_file,
-        "    private static final ScheduledThreadPoolExecutor executor = new ScheduledThreadPoolExecutor(8, new ThreadPoolExecutor.DiscardPolicy());",
+    if os.path.isfile(anim_file):
+        with open(anim_file, "r", encoding="utf-8", errors="ignore") as _f:
+            _afd_norm = _f.read().replace("\r\n", "\n")
+    else:
+        _afd_norm = None
+    _afd_exec_raw = "    private static final ScheduledThreadPoolExecutor executor = new ScheduledThreadPoolExecutor(8, new ThreadPoolExecutor.DiscardPolicy());"
+    _afd_exec_bg = (
         "    private static final ScheduledThreadPoolExecutor executor = new ScheduledThreadPoolExecutor(8, r -> {\n"
         "        Thread t = new Thread(() -> {\n"
         "            try {\n"
@@ -3841,9 +4067,133 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         "        }, \"AnimatedFileDrawable\");\n"
         "        t.setDaemon(true);\n"
         "        return t;\n"
-        "    }, new ThreadPoolExecutor.DiscardPolicy());",
-        "AnimatedFileDrawable.java THREAD_PRIORITY_BACKGROUND on decode executor",
+        "    }, new ThreadPoolExecutor.DiscardPolicy());"
     )
+    _afd_exec_cg64 = (
+        "    // colgram-cg64-afd-idle-pool\n"
+        "    private static ScheduledThreadPoolExecutor colgramCreateAfdExecutor() {\n"
+        "        int cores = Math.min(4, Math.max(2, Runtime.getRuntime().availableProcessors() / 2));\n"
+        "        ScheduledThreadPoolExecutor exec = new ScheduledThreadPoolExecutor(cores, r -> {\n"
+        "            Thread t = new Thread(() -> {\n"
+        "                try {\n"
+        "                    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);\n"
+        "                } catch (Throwable ignored) {}\n"
+        "                r.run();\n"
+        "            }, \"AnimatedFileDrawable\");\n"
+        "            t.setDaemon(true);\n"
+        "            return t;\n"
+        "        }, new ThreadPoolExecutor.DiscardPolicy());\n"
+        "        exec.setKeepAliveTime(30L, java.util.concurrent.TimeUnit.SECONDS);\n"
+        "        exec.allowCoreThreadTimeOut(true);\n"
+        "        return exec;\n"
+        "    }\n"
+        "    private static final ScheduledThreadPoolExecutor executor = colgramCreateAfdExecutor();"
+    )
+    if _afd_norm is not None and "// colgram-cg64-afd-idle-pool" not in _afd_norm:
+        eol_patch_fn(
+            anim_file,
+            _afd_exec_bg if _afd_exec_bg in _afd_norm else _afd_exec_raw,
+            _afd_exec_cg64,
+            "AnimatedFileDrawable.java idle-expiring background decode executor (CG64)",
+        )
+    if _afd_norm is not None and "// colgram-cg64-afd-decodequeue-bg" not in _afd_norm:
+        eol_patch_fn(
+            anim_file,
+            '                decodeQueue = new DispatchQueue("decodeQueue" + this);',
+            '                // colgram-cg64-afd-decodequeue-bg\n'
+            '                decodeQueue = new DispatchQueue("decodeQueue" + this, true, android.os.Process.THREAD_PRIORITY_BACKGROUND);',
+            "AnimatedFileDrawable.java THREAD_PRIORITY_BACKGROUND on per-instance decodeQueue (CG64)",
+        )
+    if _afd_norm is not None and "// colgram-cg64-afd-schedule-gate" not in _afd_norm:
+        eol_patch_fn(
+            anim_file,
+            "    private void scheduleNextGetFrame(boolean wait, boolean cancel) {\n"
+            "        final boolean ignoreScheduleNext = loadFrameTask != null && !cancel\n"
+            "            || (!PRERENDER_FRAME || nextRenderingBuffer2 != null && !(!scheduledForSeek && pendingSeekToUI >= 0)) && nextRenderingBuffer != null\n"
+            "            || renderingBuffer != null && isStaticVideoDetected\n"
+            "            || !canLoadFrames()\n"
+            "            || destroyWhenDone\n"
+            "            || !isRunning && (!decodeSingleFrame || singleFrameDecoded)\n"
+            "            || parents.isEmpty()\n"
+            "            || generatingCache;",
+            "    // colgram-cg64-afd-schedule-gate\n"
+            "    private long colgramLastAfdSwapMs;\n"
+            "\n"
+            "    private boolean colgramIsHardPausedNow() {\n"
+            "        android.content.Context ctx = org.telegram.messenger.ApplicationLoader.applicationContext;\n"
+            "        return org.telegram.messenger.ApplicationLoader.mainInterfacePaused\n"
+            "                || !org.telegram.messenger.ApplicationLoader.isScreenOn\n"
+            "                || (ctx != null && org.colgram.core.ColgramPowerGuard.isDeviceIdle(ctx));\n"
+            "    }\n"
+            "\n"
+            "    private boolean colgramEffectivePrerender() {\n"
+            "        if (!PRERENDER_FRAME || isWebmSticker) {\n"
+            "            return false;\n"
+            "        }\n"
+            "        android.content.Context ctx = org.telegram.messenger.ApplicationLoader.applicationContext;\n"
+            "        return ctx == null || !org.colgram.core.ColgramPowerGuard.isWarmOrHotThermal(ctx);\n"
+            "    }\n"
+            "\n"
+            "    private long colgramDecorativeAfdIntervalMs() {\n"
+            "        if (isWebmSticker) {\n"
+            "            return 0L;\n"
+            "        }\n"
+            "        android.content.Context ctx = org.telegram.messenger.ApplicationLoader.applicationContext;\n"
+            "        if (ctx == null || !org.colgram.core.ColgramPowerGuard.isWarmOrHotThermal(ctx)) {\n"
+            "            return 0L;\n"
+            "        }\n"
+            "        return org.colgram.core.ColgramOptimizer.getRecommendedDecorativeFpsIntervalMs(ctx);\n"
+            "    }\n"
+            "\n"
+            "    private void scheduleNextGetFrame(boolean wait, boolean cancel) {\n"
+            "        if (renderingBuffer != null && colgramIsHardPausedNow()) {\n"
+            "            return;\n"
+            "        }\n"
+            "        final boolean colgramPrerender = colgramEffectivePrerender();\n"
+            "        final boolean ignoreScheduleNext = loadFrameTask != null && !cancel\n"
+            "            || (!colgramPrerender || nextRenderingBuffer2 != null && !(!scheduledForSeek && pendingSeekToUI >= 0)) && nextRenderingBuffer != null\n"
+            "            || renderingBuffer != null && isStaticVideoDetected\n"
+            "            || !canLoadFrames()\n"
+            "            || destroyWhenDone\n"
+            "            || !isRunning && (!decodeSingleFrame || singleFrameDecoded)\n"
+            "            || parents.isEmpty()\n"
+            "            || generatingCache;",
+            "AnimatedFileDrawable.java CG64 hard pause + CG62-safe warm PRERENDER_FRAME gate",
+        )
+    if _afd_norm is not None and "// colgram-cg64-afd-choreographer-gate" not in _afd_norm:
+        eol_patch_fn(
+            anim_file,
+            "    private void onChoreographerFrame(long frameTimeNanos) {\n"
+            "        checkChoreographerAfterFrameCall();\n"
+            "        if (isChoreographerRegistered) {\n"
+            "            swapBuffersAllowedByChoreographer = true;\n"
+            "            invalidateInternal();\n"
+            "        }\n"
+            "    }",
+            "    private void onChoreographerFrame(long frameTimeNanos) {\n"
+            "        // colgram-cg64-afd-choreographer-gate\n"
+            "        if (colgramIsHardPausedNow()) {\n"
+            "            isPaused = true;\n"
+            "            checkChoreographerInternal();\n"
+            "            return;\n"
+            "        }\n"
+            "        checkChoreographerAfterFrameCall();\n"
+            "        if (isChoreographerRegistered) {\n"
+            "            long colgramMinMs = colgramDecorativeAfdIntervalMs();\n"
+            "            if (colgramMinMs > 0L) {\n"
+            "                long colgramNowMs = android.os.SystemClock.uptimeMillis();\n"
+            "                if (colgramLastAfdSwapMs > 0L && colgramNowMs >= colgramLastAfdSwapMs\n"
+            "                        && (colgramNowMs - colgramLastAfdSwapMs) < colgramMinMs) {\n"
+            "                    return;\n"
+            "                }\n"
+            "                colgramLastAfdSwapMs = colgramNowMs;\n"
+            "            }\n"
+            "            swapBuffersAllowedByChoreographer = true;\n"
+            "            invalidateInternal();\n"
+            "        }\n"
+            "    }",
+            "AnimatedFileDrawable.java CG64 hard pause and CG62-safe warm decorative pacing in onChoreographerFrame",
+        )
 
     image_loader = _join(repo_path, "TMessagesProj/src/main/java/org/telegram/messenger/ImageLoader.java")
     eol_patch_fn(
@@ -3979,3 +4329,54 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         "        int cacheSize = DEBUG_MODE ? 1 : Math.min(maxSize, memoryClass / 7) * 1024 * 1024;",
         "ImageLoader.java high-RAM bitmap cache headroom",
     )
+    # 24b. LruCache.java + ImageLoader.java (CG64 TOP-7): expose trimToSize(int) and colgramSoftTrimMemory(int percent)
+    lru_cache = _join(repo_path, "TMessagesProj/src/main/java/org/telegram/messenger/LruCache.java")
+    if os.path.isfile(lru_cache):
+        with open(lru_cache, "r", encoding="utf-8", errors="ignore") as _f:
+            _lru_norm = _f.read().replace("\r\n", "\n")
+        if "public final void trimToSize(int maxSize)" not in _lru_norm:
+            eol_patch_fn(
+                lru_cache,
+                "    public final void evictAll() {\n"
+                "        trimToSize(-1, null); // -1 will evict 0-sized elements\n"
+                "    }",
+                "    public final void evictAll() {\n"
+                "        trimToSize(-1, null); // -1 will evict 0-sized elements\n"
+                "    }\n\n"
+                "    // colgram-cg64-lru-trim-to-size\n"
+                "    public final void trimToSize(int maxSize) {\n"
+                "        trimToSize(maxSize, null);\n"
+                "    }",
+                "LruCache.java expose public trimToSize(int) for CG64 soft memory trimming",
+            )
+    if os.path.isfile(image_loader):
+        with open(image_loader, "r", encoding="utf-8", errors="ignore") as _f:
+            _il_norm = _f.read().replace("\r\n", "\n")
+        if "public void colgramSoftTrimMemory(int keepPercent)" not in _il_norm:
+            eol_patch_fn(
+                image_loader,
+                "    public void clearMemory() {\n"
+                "        smallImagesMemCache.evictAll();\n"
+                "        memCache.evictAll();\n"
+                "        lottieMemCache.evictAll();",
+                "    // colgram-cg64-soft-trim-caches\n"
+                "    public void colgramSoftTrimMemory(int keepPercent) {\n"
+                "        int pct = Math.max(0, Math.min(100, keepPercent));\n"
+                "        try {\n"
+                "            if (smallImagesMemCache != null) {\n"
+                "                smallImagesMemCache.trimToSize((int) (((long) smallImagesMemCache.maxSize() * pct) / 100L));\n"
+                "            }\n"
+                "            if (memCache != null) {\n"
+                "                memCache.trimToSize((int) (((long) memCache.maxSize() * pct) / 100L));\n"
+                "            }\n"
+                "            if (lottieMemCache != null) {\n"
+                "                lottieMemCache.trimToSize((int) (((long) lottieMemCache.maxSize() * pct) / 100L));\n"
+                "            }\n"
+                "        } catch (Throwable ignored) {}\n"
+                "    }\n\n"
+                "    public void clearMemory() {\n"
+                "        smallImagesMemCache.evictAll();\n"
+                "        memCache.evictAll();\n"
+                "        lottieMemCache.evictAll();",
+                "ImageLoader.java add colgramSoftTrimMemory(keepPercent) for CG64 UI_HIDDEN/BACKGROUND trimming",
+            )

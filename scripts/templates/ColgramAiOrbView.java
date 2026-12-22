@@ -7,7 +7,6 @@ import android.graphics.BitmapFactory;
 import android.graphics.BitmapShader;
 import android.graphics.Canvas;
 import android.graphics.LinearGradient;
-import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.graphics.RadialGradient;
 import android.graphics.RectF;
@@ -53,9 +52,6 @@ public final class ColgramAiOrbView extends View {
     private final Paint sheenPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint pulsePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
 
-    private final Matrix rotMatrix = new Matrix();
-    private final Matrix avatarMatrix = new Matrix();
-    private final Matrix shadowMatrix = new Matrix();
     private final RectF arcRect = new RectF();
     private final RectF sheenRect = new RectF();
     private final float[] wakeDx = new float[5];
@@ -477,11 +473,13 @@ public final class ColgramAiOrbView extends View {
             }
         }
 
-        // 1. Ambient drop shadow + halo glow (cached shader scaled gently with breath)
+        // 1. Ambient drop shadow + halo glow (cached shader scaled gently via canvas transform, zero setLocalMatrix)
         if (cachedShadowShader != null) {
-            shadowMatrix.setScale(breath, breath, cx, cy + dp(1.5f));
-            cachedShadowShader.setLocalMatrix(shadowMatrix);
-            canvas.drawCircle(cx, cy + dp(1.5f), r * 1.44f, shadowPaint);
+            float shadowCy = cy + dp(1.5f);
+            canvas.save();
+            canvas.scale(breath, breath, cx, shadowCy);
+            canvas.drawCircle(cx, shadowCy, baseR * 1.44f, shadowPaint);
+            canvas.restore();
         }
 
         // 2. Expanding radar pulse ring when active (fits cleanly inside 56dp canvas!)
@@ -491,15 +489,17 @@ public final class ColgramAiOrbView extends View {
             canvas.drawCircle(cx, cy, r * (1.06f + 0.34f * p), pulsePaint);
         }
 
-        // 3. Signature Koliti Avatar clipped perfectly inside circular glass lens
-        if (avatarShader != null && avatarBitmap != null && avatarBitmap.getWidth() > 0) {
-            float scale = (r * 2.02f) / Math.min(avatarBitmap.getWidth(), avatarBitmap.getHeight());
-            avatarMatrix.reset();
-            avatarMatrix.setScale(scale, scale);
-            avatarMatrix.postTranslate(cx - avatarBitmap.getWidth() * scale * 0.5f,
-                    cy - avatarBitmap.getHeight() * scale * 0.5f);
-            avatarShader.setLocalMatrix(avatarMatrix);
-            canvas.drawCircle(cx, cy, r, avatarPaint);
+        // 3. Signature Koliti Avatar clipped perfectly inside circular glass lens (canvas transform, zero setLocalMatrix)
+        if (avatarShader != null && avatarBitmap != null && avatarBitmap.getWidth() > 0 && avatarBitmap.getHeight() > 0) {
+            int bw = avatarBitmap.getWidth();
+            int bh = avatarBitmap.getHeight();
+            float scale = (r * 2.02f) / Math.min(bw, bh);
+            canvas.save();
+            canvas.translate(cx, cy);
+            canvas.scale(scale, scale);
+            canvas.translate(-bw * 0.5f, -bh * 0.5f);
+            canvas.drawCircle(bw * 0.5f, bh * 0.5f, r / scale, avatarPaint);
+            canvas.restore();
         } else {
             avatarPaint.setShader(null);
             avatarPaint.setColor(0xFF4C0A15);
@@ -510,11 +510,12 @@ public final class ColgramAiOrbView extends View {
         sheenRect.set(cx - r * 0.62f, cy - r * 0.88f, cx + r * 0.62f, cy - r * 0.18f);
         canvas.drawOval(sheenRect, sheenPaint);
 
-        // 5. Rotating metallic rim (cached SweepGradient + Matrix rotation) + dynamic status arc
+        // 5. Rotating metallic rim (cached SweepGradient rotated via canvas, zero setLocalMatrix) + dynamic status arc
         if (cachedRimShader != null) {
-            rotMatrix.setRotate(phase * 360f, cx, cy);
-            cachedRimShader.setLocalMatrix(rotMatrix);
+            canvas.save();
+            canvas.rotate(phase * 360f, cx, cy);
             canvas.drawCircle(cx, cy, r, rimPaint);
+            canvas.restore();
         }
 
         float arcPad = r + dp(2.0f);

@@ -78,6 +78,9 @@ int g_n_threads_batch = 4;
 CpuTopology g_topology;
 bool g_has_vision = false;
 std::string g_mmproj_path;
+std::chrono::steady_clock::time_point g_last_vision_use{};
+bool g_vision_used_once = false;
+constexpr int64_t kVisionIdleReleaseSec = 60;
 enum llama_flash_attn_type g_flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
 
 llama_tokens g_cached_tokens;
@@ -440,11 +443,28 @@ std::string jstring_to_std(JNIEnv * env, jstring jstr) {
     return out;
 }
 
-void unload_locked() {
-    if (g_mtmd) {
+void release_mtmd_locked(const char * reason) {
+    if (g_mtmd != nullptr) {
+        LOGI("Releasing Vision mmproj (%s)", reason ? reason : "idle");
         mtmd_free(g_mtmd);
         g_mtmd = nullptr;
     }
+    g_vision_used_once = false;
+}
+
+void maybe_release_idle_mtmd_locked() {
+    if (g_mtmd == nullptr || !g_vision_used_once) {
+        return;
+    }
+    const auto idleSec = std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::steady_clock::now() - g_last_vision_use).count();
+    if (idleSec >= kVisionIdleReleaseSec) {
+        release_mtmd_locked("60s without vision turn");
+    }
+}
+
+void unload_locked() {
+    release_mtmd_locked("unload");
     g_tmpls.reset();
     if (g_ctx) {
         llama_detach_threadpool(g_ctx);
@@ -506,6 +526,10 @@ bool ensure_mtmd_loaded_locked() {
         return false;
     }
     g_has_vision = mtmd_support_vision(g_mtmd);
+    if (g_has_vision) {
+        g_last_vision_use = std::chrono::steady_clock::now();
+        g_vision_used_once = true;
+    }
     LOGI("Vision mmproj ready=%d", g_has_vision ? 1 : 0);
     return g_has_vision;
 }
@@ -748,7 +772,8 @@ static jint finish_model_init_locked(
     {
         struct ggml_threadpool_params tpp_dec = ggml_threadpool_params_default(decodeThreads);
         tpp_dec.prio = GGML_SCHED_PRIO_HIGH;
-        tpp_dec.poll = 50;
+        // Avoid aggressive spin-wait burn on pinned big cores during decode.
+        tpp_dec.poll = 5;
         tpp_dec.paused = true;
         if (g_topology.pin_decode_big) {
             std::memset(tpp_dec.cpumask, 0, sizeof(tpp_dec.cpumask));
@@ -765,7 +790,7 @@ static jint finish_model_init_locked(
         if (batchThreads != decodeThreads) {
             struct ggml_threadpool_params tpp_bat = ggml_threadpool_params_default(batchThreads);
             tpp_bat.prio = GGML_SCHED_PRIO_NORMAL;
-            tpp_bat.poll = 50;
+            tpp_bat.poll = 0;
             tpp_bat.paused = true;
             tpp_bat.strict_cpu = false;
             g_tp_batch = ggml_threadpool_new(&tpp_bat);
@@ -1147,6 +1172,8 @@ static jint generate_internal(
     const bool hadVision = !rawBitmaps.empty();
 
     if (hadVision) {
+        g_last_vision_use = std::chrono::steady_clock::now();
+        g_vision_used_once = true;
         g_cached_tokens.clear();
         g_turn_snapshot.clear();
         llama_memory_clear(mem, true);
@@ -1193,6 +1220,7 @@ static jint generate_internal(
         }
         evaluatedDeltaTokens = static_cast<size_t>(std::max<llama_pos>(0, n_past));
     } else {
+        maybe_release_idle_mtmd_locked();
         mediaGuard.clear();
         llama_tokens promptTokens = common_tokenize(g_ctx, formattedPrompt, true, true);
         const int maxPromptTokens = std::max(128, g_n_ctx - std::min(static_cast<int>(maxTokens), g_n_ctx / 2) - 16);

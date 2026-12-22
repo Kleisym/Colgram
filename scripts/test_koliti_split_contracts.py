@@ -277,7 +277,7 @@ class KolitiSplitContractsTest(unittest.TestCase):
             self.assertIn(m, wall)
 
         aero = (SCRIPTS / "templates/ColgramAeroStyler.java").read_text(encoding="utf-8")
-        for m in ("ensureDialogRowCache", "cachedRowRev", "if (strokeCol != 0)"):
+        for m in ("ensureDialogRowCache", "cachedRowRev", "if ((strokeCol >>> 24) != 0)"):
             self.assertIn(m, aero)
 
         chrome = (SCRIPTS / "templates/ColgramMenuChrome.java").read_text(encoding="utf-8")

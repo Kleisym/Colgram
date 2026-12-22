@@ -884,6 +884,70 @@ public class ColgramFloatWindowManager {
         }
     }
 
+    // colgram-cg64-float-webview-pause
+    private static volatile boolean hostPaused = false;
+
+    private static android.webkit.WebView findWebViewRecursive(View view) {
+        if (view instanceof android.webkit.WebView) {
+            return (android.webkit.WebView) view;
+        }
+        if (view instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) view;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                android.webkit.WebView found = findWebViewRecursive(vg.getChildAt(i));
+                if (found != null) {
+                    return found;
+                }
+            }
+        }
+        return null;
+    }
+
+    public static boolean hasVisibleUnpausedWebView() {
+        if (hostPaused || windows.isEmpty()) {
+            return false;
+        }
+        for (int i = 0; i < windows.size(); i++) {
+            FloatWindow w = windows.get(i);
+            if (w != null && w.attached && !w.collapsed && findWebViewRecursive(w.content) != null) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public static void setHostPaused(boolean paused) {
+        hostPaused = paused;
+        if (windows.isEmpty()) {
+            return;
+        }
+        android.webkit.WebView timerAnchor = null;
+        for (int i = 0; i < windows.size(); i++) {
+            FloatWindow w = windows.get(i);
+            if (w == null || !w.attached) {
+                continue;
+            }
+            android.webkit.WebView wv = findWebViewRecursive(w.content);
+            if (wv == null) {
+                continue;
+            }
+            if (timerAnchor == null) {
+                timerAnchor = wv;
+            }
+            try {
+                if (paused) {
+                    wv.onPause();
+                } else if (!w.collapsed) {
+                    org.telegram.ui.bots.BotWebViewSheet.colgramResumeAllWebTimers(wv);
+                    wv.onResume();
+                }
+            } catch (Throwable ignored) {}
+        }
+        if (paused && timerAnchor != null && org.telegram.ui.bots.BotWebViewSheet.activeSheets.isEmpty()) {
+            org.telegram.ui.bots.BotWebViewSheet.colgramPauseAllWebTimersIfIdle(timerAnchor);
+        }
+    }
+
     public static void closeAll() {
         ArrayList<FloatWindow> snapshot = new ArrayList<>(windows);
         windows.clear();

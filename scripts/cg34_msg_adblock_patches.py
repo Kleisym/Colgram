@@ -813,6 +813,7 @@ def _patch_messages_storage(repo_path: str, eol_patch_fn=None) -> None:
     )
 
     # 2. Clamp server stillUnread in markMessagesAsReadInternal against ColgramLocalReadStore under Ghost Read
+    _ms_has_lru = "// colgram-cg64-unread-clamp-lru" in _read_norm(path)[0]
     _patch_eol_variants(
         path,
         [
@@ -834,17 +835,22 @@ def _patch_messages_storage(repo_path: str, eol_patch_fn=None) -> None:
             "                                && org.colgram.core.ColgramConfig.isGhostReadEnabled()) {\n"
             "                            int colgramLocalWm = org.colgram.core.ColgramLocalReadStore.getLocalReadMax(ApplicationLoader.applicationContext, currentAccount, key);\n"
             "                            if (colgramLocalWm > messageId) {\n"
-            "                                SQLiteCursor colgramSuc = null;\n"
-            "                                try {\n"
-            "                                    colgramSuc = database.queryFinalized(\"SELECT COUNT(mid) FROM messages_v2 WHERE uid = ? AND mid > ? AND read_state IN(0,2) AND out = 0\", key, colgramLocalWm);\n"
-            "                                    if (colgramSuc.next()) {\n"
-            "                                        stillUnread = Math.min(stillUnread, colgramSuc.intValue(0));\n"
-            "                                    }\n"
-            "                                } finally {\n"
-            "                                    if (colgramSuc != null) {\n"
-            "                                        colgramSuc.dispose();\n"
-            "                                    }\n"
-            "                                }\n"
+            + (
+                "                                // colgram-cg64-still-unread-lru\n"
+                "                                stillUnread = Math.min(stillUnread, colgramQueryUnreadAfterLocalMaxCached(key, colgramLocalWm, messageId));\n"
+                if _ms_has_lru else
+                "                                SQLiteCursor colgramSuc = null;\n"
+                "                                try {\n"
+                "                                    colgramSuc = database.queryFinalized(\"SELECT COUNT(mid) FROM messages_v2 WHERE uid = ? AND mid > ? AND read_state IN(0,2) AND out = 0\", key, colgramLocalWm);\n"
+                "                                    if (colgramSuc.next()) {\n"
+                "                                        stillUnread = Math.min(stillUnread, colgramSuc.intValue(0));\n"
+                "                                    }\n"
+                "                                } finally {\n"
+                "                                    if (colgramSuc != null) {\n"
+                "                                        colgramSuc.dispose();\n"
+                "                                    }\n"
+                "                                }\n"
+            ) +
             "                                messageId = colgramLocalWm;\n"
             "                            }\n"
             "                        }\n"
@@ -860,6 +866,38 @@ def _patch_messages_storage(repo_path: str, eol_patch_fn=None) -> None:
         eol_patch_fn=eol_patch_fn,
         marker="// colgram-cg34-clamp-still-unread",
     )
+    if _ms_has_lru:
+        _patch_eol_variants(
+            path,
+            [
+                (
+                    "                            if (colgramLocalWm > messageId) {\n"
+                    "                                SQLiteCursor colgramSuc = null;\n"
+                    "                                try {\n"
+                    "                                    colgramSuc = database.queryFinalized(\"SELECT COUNT(mid) FROM messages_v2 WHERE uid = ? AND mid > ? AND read_state IN(0,2) AND out = 0\", key, colgramLocalWm);\n"
+                    "                                    if (colgramSuc.next()) {\n"
+                    "                                        stillUnread = Math.min(stillUnread, colgramSuc.intValue(0));\n"
+                    "                                    }\n"
+                    "                                } finally {\n"
+                    "                                    if (colgramSuc != null) {\n"
+                    "                                        colgramSuc.dispose();\n"
+                    "                                    }\n"
+                    "                                }\n"
+                    "                                messageId = colgramLocalWm;\n"
+                    "                            }"
+                ),
+            ],
+            (
+                "                            if (colgramLocalWm > messageId) {\n"
+                "                                // colgram-cg64-still-unread-lru\n"
+                "                                stillUnread = Math.min(stillUnread, colgramQueryUnreadAfterLocalMaxCached(key, colgramLocalWm, messageId));\n"
+                "                                messageId = colgramLocalWm;\n"
+                "                            }"
+            ),
+            "MessagesStorage.updateDialogsWithReadMessagesInternal use clampedUnread LRU cache (CG64)",
+            eol_patch_fn=eol_patch_fn,
+            marker="// colgram-cg64-still-unread-lru",
+        )
 
     # 3. Guard negative temporary local_id in processPendingRead (`last_mid > 0`)
     _patch_eol_variants(
@@ -1353,24 +1391,25 @@ def _patch_chat_message_cell(repo_path: str, eol_patch_fn=None) -> None:
             marker="isMessageMarkedDeleted(currentAccount, deleteDialogId, deleteMessageId)",
         )
 
-    _patch_eol_variants(
-        path,
-        [
+    if "// colgram-cg64-reuse-marked-delete-time" not in _cmc_norm:
+        _patch_eol_variants(
+            path,
+            [
+                (
+                    "        if (currentMessageObject != null\n"
+                    "                && org.colgram.core.ColgramConfig.isAntiDeleteHighlightEnabled()\n"
+                    "                && org.colgram.core.ColgramHookHandler.isMessageMarkedDeleted(currentMessageObject.getDialogId(), currentMessageObject.getId())) {"
+                ),
+            ],
             (
                 "        if (currentMessageObject != null\n"
                 "                && org.colgram.core.ColgramConfig.isAntiDeleteHighlightEnabled()\n"
-                "                && org.colgram.core.ColgramHookHandler.isMessageMarkedDeleted(currentMessageObject.getDialogId(), currentMessageObject.getId())) {"
+                "                && org.colgram.core.ColgramHookHandler.isMessageMarkedDeleted(currentAccount, currentMessageObject.getDialogId(), currentMessageObject.getId())) {"
             ),
-        ],
-        (
-            "        if (currentMessageObject != null\n"
-            "                && org.colgram.core.ColgramConfig.isAntiDeleteHighlightEnabled()\n"
-            "                && org.colgram.core.ColgramHookHandler.isMessageMarkedDeleted(currentAccount, currentMessageObject.getDialogId(), currentMessageObject.getId())) {"
-        ),
-        "ChatMessageCell pass currentAccount to isMessageMarkedDeleted (time badge) (CG34)",
-        eol_patch_fn=eol_patch_fn,
-        marker="isMessageMarkedDeleted(currentAccount, currentMessageObject.getDialogId(), currentMessageObject.getId())",
-    )
+            "ChatMessageCell pass currentAccount to isMessageMarkedDeleted (time badge) (CG34)",
+            eol_patch_fn=eol_patch_fn,
+            marker="isMessageMarkedDeleted(currentAccount, currentMessageObject.getDialogId(), currentMessageObject.getId())",
+        )
 
 
 def _patch_chat_activity(repo_path: str, eol_patch_fn=None) -> None:

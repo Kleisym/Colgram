@@ -55,6 +55,8 @@ public final class MasqueTelegramNat64 {
     private final HashMap<ReverseKey, NatEntry> reverseMap = new HashMap<>(64);
     private final boolean[] usedMappedPorts = new boolean[NAT_PORT_SPAN];
     private final ReverseKey inboundProbe = new ReverseKey();
+    private final ForwardKey outboundProbeV4 = new ForwardKey(false);
+    private final ForwardKey outboundProbeV6 = new ForwardKey(true);
     private final AtomicInteger nextIpId = new AtomicInteger(1);
 
     private volatile byte[] tunnelIpv6;
@@ -268,30 +270,16 @@ public final class MasqueTelegramNat64 {
             return null;
         }
 
-        byte[] origDstV4 = new byte[]{
-                pkt[off + 16], pkt[off + 17], pkt[off + 18], pkt[off + 19]
-        };
-        byte[] mappedV6 = MasqueUdpSession.mapTelegramIpv4ToIpv6(origDstV4);
-        if (mappedV6 == null || mappedV6.length != 16) {
-            return null;
-        }
-
         int origSrcPort = readUint16(pkt, tcpOff);
         int origDstPort = readUint16(pkt, tcpOff + 2);
         if (origSrcPort == 0 || origDstPort == 0) {
             return null;
         }
-        int mappedDstPort = normalizeTelegramDstPort(mappedV6, origDstPort);
         int tcpFlags = pkt[tcpOff + 13] & 0xFF;
         boolean isSyn = (tcpFlags & TCP_FLAG_SYN) != 0;
         boolean isPureSyn = (tcpFlags & (TCP_FLAG_SYN | TCP_FLAG_ACK)) == TCP_FLAG_SYN;
         boolean isFinOrRst = (tcpFlags & (TCP_FLAG_FIN | TCP_FLAG_RST)) != 0;
         boolean isRst = (tcpFlags & TCP_FLAG_RST) != 0;
-
-        byte[] origSrcV4 = new byte[]{
-                pkt[off + 12], pkt[off + 13], pkt[off + 14], pkt[off + 15]
-        };
-        ForwardKey fwdKey = new ForwardKey(false, origSrcV4, origSrcPort, origDstV4, origDstPort);
 
         final int outSrcPort;
         final int outDstPort;
@@ -299,41 +287,64 @@ public final class MasqueTelegramNat64 {
         final byte[] outSrcV6;
         synchronized (lock) {
             long nowMs = clockMs.getAsLong();
-            NatEntry entry = forwardMap.get(fwdKey);
-            if (entry != null && isPureSyn
-                    && (entry.closing
-                            || !Arrays.equals(entry.mappedDstV6, mappedV6)
-                            || entry.mappedDstPort != mappedDstPort
-                            || !Arrays.equals(entry.localTunnelV6, tV6))) {
-                removeEntryLocked(entry);
-                entry = null;
-            }
-            if (entry == null) {
-                if (isRst) {
-                    return null;
-                }
-                ensureCapacityLocked(nowMs);
-                int allocatedPort = allocMappedPortLocked();
-                ReverseKey revKey = new ReverseKey(allocatedPort, mappedV6, mappedDstPort);
-                entry = new NatEntry(
-                        false,
-                        fwdKey,
-                        revKey,
-                        origSrcV4,
-                        origDstV4,
-                        origSrcPort,
-                        origDstPort,
-                        tV6,
-                        mappedV6,
-                        allocatedPort,
-                        mappedDstPort,
-                        nowMs,
-                        isFinOrRst);
-                insertEntryLocked(entry);
-            } else {
+            // CryoRadio (CG64): probe forwardMap FIRST with reusable key (0 allocs on steady-state packets).
+            outboundProbeV4.set(pkt, off + 12, origSrcPort, pkt, off + 16, origDstPort);
+            NatEntry entry = forwardMap.get(outboundProbeV4);
+            if (entry != null && !isPureSyn) {
                 entry.lastSeenMs = nowMs;
                 if (isFinOrRst) {
                     entry.closing = true;
+                }
+            } else {
+                byte[] mappedV6 = MasqueUdpSession.mapTelegramIpv4ToIpv6Shared(
+                        pkt[off + 16] & 0xFF, pkt[off + 17] & 0xFF,
+                        pkt[off + 18] & 0xFF, pkt[off + 19] & 0xFF);
+                if (mappedV6 == null || mappedV6.length != 16) {
+                    return null;
+                }
+                int mappedDstPort = normalizeTelegramDstPort(mappedV6, origDstPort);
+                if (entry != null
+                        && (entry.closing
+                                || !Arrays.equals(entry.mappedDstV6, mappedV6)
+                                || entry.mappedDstPort != mappedDstPort
+                                || !Arrays.equals(entry.localTunnelV6, tV6))) {
+                    removeEntryLocked(entry);
+                    entry = null;
+                }
+                if (entry == null) {
+                    if (isRst) {
+                        return null;
+                    }
+                    ensureCapacityLocked(nowMs);
+                    int allocatedPort = allocMappedPortLocked();
+                    byte[] origSrcV4 = new byte[]{
+                            pkt[off + 12], pkt[off + 13], pkt[off + 14], pkt[off + 15]
+                    };
+                    byte[] origDstV4 = new byte[]{
+                            pkt[off + 16], pkt[off + 17], pkt[off + 18], pkt[off + 19]
+                    };
+                    ForwardKey fwdKey = new ForwardKey(false, origSrcV4, origSrcPort, origDstV4, origDstPort);
+                    ReverseKey revKey = new ReverseKey(allocatedPort, mappedV6, mappedDstPort);
+                    entry = new NatEntry(
+                            false,
+                            fwdKey,
+                            revKey,
+                            origSrcV4,
+                            origDstV4,
+                            origSrcPort,
+                            origDstPort,
+                            tV6,
+                            mappedV6,
+                            allocatedPort,
+                            mappedDstPort,
+                            nowMs,
+                            isFinOrRst);
+                    insertEntryLocked(entry);
+                } else {
+                    entry.lastSeenMs = nowMs;
+                    if (isFinOrRst) {
+                        entry.closing = true;
+                    }
                 }
             }
             outSrcPort = entry.mappedSrcPort;
@@ -398,14 +409,11 @@ public final class MasqueTelegramNat64 {
         boolean isFinOrRst = (tcpFlags & (TCP_FLAG_FIN | TCP_FLAG_RST)) != 0;
         boolean isRst = (tcpFlags & TCP_FLAG_RST) != 0;
 
-        byte[] origSrcV6 = Arrays.copyOfRange(pkt, off + 8, off + 24);
-        byte[] origDstV6 = Arrays.copyOfRange(pkt, off + 24, off + 40);
-        ForwardKey fwdKey = new ForwardKey(true, origSrcV6, origSrcPort, origDstV6, origDstPort);
-
         final int outSrcPort;
         synchronized (lock) {
             long nowMs = clockMs.getAsLong();
-            NatEntry entry = forwardMap.get(fwdKey);
+            outboundProbeV6.set(pkt, off + 8, origSrcPort, pkt, off + 24, origDstPort);
+            NatEntry entry = forwardMap.get(outboundProbeV6);
             if (entry != null && isPureSyn && entry.closing) {
                 removeEntryLocked(entry);
                 entry = null;
@@ -416,6 +424,9 @@ public final class MasqueTelegramNat64 {
                 }
                 ensureCapacityLocked(nowMs);
                 int allocatedPort = allocMappedPortLocked();
+                byte[] origSrcV6 = Arrays.copyOfRange(pkt, off + 8, off + 24);
+                byte[] origDstV6 = Arrays.copyOfRange(pkt, off + 24, off + 40);
+                ForwardKey fwdKey = new ForwardKey(true, origSrcV6, origSrcPort, origDstV6, origDstPort);
                 ReverseKey revKey = new ReverseKey(allocatedPort, origDstV6, PORT_HTTPS);
                 entry = new NatEntry(
                         true,
@@ -774,10 +785,17 @@ public final class MasqueTelegramNat64 {
     private static final class ForwardKey {
         final boolean ipv6;
         final byte[] srcIp;
-        final int srcPort;
+        int srcPort;
         final byte[] dstIp;
-        final int dstPort;
-        final int hash;
+        int dstPort;
+        int hash;
+
+        ForwardKey(boolean ipv6) {
+            this.ipv6 = ipv6;
+            int addrLen = ipv6 ? 16 : 4;
+            this.srcIp = new byte[addrLen];
+            this.dstIp = new byte[addrLen];
+        }
 
         ForwardKey(boolean ipv6, byte[] srcIp, int srcPort, byte[] dstIp, int dstPort) {
             this.ipv6 = ipv6;
@@ -785,12 +803,24 @@ public final class MasqueTelegramNat64 {
             this.srcPort = srcPort;
             this.dstIp = dstIp;
             this.dstPort = dstPort;
+            this.hash = computeHash(ipv6, srcIp, srcPort, dstIp, dstPort);
+        }
+
+        void set(byte[] srcBuf, int srcOff, int srcPort, byte[] dstBuf, int dstOff, int dstPort) {
+            System.arraycopy(srcBuf, srcOff, this.srcIp, 0, this.srcIp.length);
+            System.arraycopy(dstBuf, dstOff, this.dstIp, 0, this.dstIp.length);
+            this.srcPort = srcPort;
+            this.dstPort = dstPort;
+            this.hash = computeHash(ipv6, this.srcIp, srcPort, this.dstIp, dstPort);
+        }
+
+        private static int computeHash(boolean ipv6, byte[] srcIp, int srcPort, byte[] dstIp, int dstPort) {
             int h = ipv6 ? 1 : 0;
             h = 31 * h + Arrays.hashCode(srcIp);
             h = 31 * h + srcPort;
             h = 31 * h + Arrays.hashCode(dstIp);
             h = 31 * h + dstPort;
-            this.hash = h;
+            return h;
         }
 
         @Override
@@ -803,7 +833,8 @@ public final class MasqueTelegramNat64 {
             if (this == obj) return true;
             if (!(obj instanceof ForwardKey)) return false;
             ForwardKey o = (ForwardKey) obj;
-            return ipv6 == o.ipv6
+            return hash == o.hash
+                    && ipv6 == o.ipv6
                     && srcPort == o.srcPort
                     && dstPort == o.dstPort
                     && Arrays.equals(srcIp, o.srcIp)

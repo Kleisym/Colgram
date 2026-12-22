@@ -1,0 +1,1103 @@
+# -*- coding: utf-8 -*-
+"""CG64 CryoDisplay & Koliti Orb Init patch module.
+
+Strictly 2-pass idempotent and EOL-preserving. Preserves 100% visual quality,
+120Hz fluidity on touch/scroll/fling/transitions, and CG62 live DM stickers &
+Telegram Premium emoji on cool/warm/charging devices.
+
+Patches:
+1. [TOP-1] Choreographer60FpsContent.java: demand-driven VSYNC scheduling
+   (stops immediately when all callback groups/lists are empty or screen is
+   non-interactive/paused; notifies ColgramAdaptiveHz on persistent ticks).
+   EditTextBoldCursor.java: keep Android's native 500ms Editor$Blink timer
+   on API 29+ instead of forcing Choreographer60FpsContent at 2fps.
+2. [TOP-2] AndroidUtilities.java: delegate setPreferredMaxRefreshRate() to
+   ColgramAdaptiveHz.requestMaxRate() so windows boost to max Hz on touch/scroll
+   and drop gracefully on quiescent idle (safe fallback below API 30).
+   LaunchActivity.java: wire ColgramAdaptiveHz touch/resume/pause/config/destroy
+   hooks and ColgramVideoWallpaperView occlusion notification hooks.
+3. [TOP-3] DownscaleScrollableNoiseSuppressor.java: eliminate duplicate
+   renderNodeDownsampled[0] record and skip zero-delta onScrolled updates.
+   BlurredBackgroundDrawableRenderNode.java: stop invalidating display lists on
+   setAlpha(), fix c.save() -> c.restore() leak, and cache shadowColor before
+   calling paintShadow.setShadowLayer().
+   ColgramNewsFeedActivity.java: gate frosted/glass source recording to visible
+   consumers (skip recording unused surfaces).
+4. [TOP-5] RLottieDrawable.java (CG62-safe): set THREAD_PRIORITY_BACKGROUND on
+   lottieCacheGenerateQueue, lower PAUSE_AFTER_TICKS 10 -> 3, and pause only
+   when occluded by PhotoViewer / StoryViewer / fullscreen sheet (never throttle
+   visible DM stickers or TG Premium emoji on cool/warm/charging devices).
+   AnimatedEmojiDrawable.java: guard SwapAnimatedEmojiDrawable particle callback
+   subscription against paused/occluded/invisible parent state.
+5. [TOP-6] DialogCell.java: tighten saveLayerAlpha bounds on gradient-ellipsized
+   chat titles from full-row to exact title bounds.
+6. [TOP-7] ChatActivity.java: gate skeleton MotionBackgroundDrawable spin with
+   ColgramOptimizer.snapshotMotionState() and cap updateAnimation() cadence to
+   ~30fps during slow load.
+7. [#1977 #15] ChatActivity.java: instantiate local ColgramAiOrbView only when
+   useLocalOrb == true (no redundant bitmap decode/BitmapShader when global orb
+   is active).
+"""
+from __future__ import annotations
+
+import os
+from typing import Callable, Optional, Sequence, Tuple
+
+MARKER_PREFIX = "COLGRAM_CG64_CRYOCORE"
+
+
+def _read_norm(path: str) -> Tuple[str, str]:
+    with open(path, "r", encoding="utf-8", errors="ignore", newline="") as fh:
+        raw = fh.read()
+    eol = "\r\n" if "\r\n" in raw else "\n"
+    return raw.replace("\r\n", "\n"), eol
+
+
+def _write_if_changed(path: str, old_norm: str, new_norm: str, eol: str) -> bool:
+    if new_norm == old_norm:
+        return False
+    out = new_norm.replace("\n", eol)
+    with open(path, "w", encoding="utf-8", newline="") as fh:
+        fh.write(out)
+    return True
+
+
+def _patch_once(
+    path: str,
+    anchors: Sequence[str],
+    replacement: str,
+    label: str,
+    marker: str = "",
+    eol_patch_fn: Optional[Callable[[str, str, str, str], bool]] = None,
+) -> bool:
+    if not os.path.isfile(path):
+        return False
+    norm, eol = _read_norm(path)
+    new_norm = replacement.replace("\r\n", "\n")
+    marker_norm = marker.replace("\r\n", "\n") if marker else ""
+    if (marker_norm and marker_norm in norm) or (new_norm and new_norm in norm):
+        return False
+    for anchor in anchors:
+        old_norm = anchor.replace("\r\n", "\n")
+        if old_norm in norm:
+            if eol_patch_fn is not None:
+                return bool(eol_patch_fn(path, old_norm, new_norm, label))
+            return _write_if_changed(path, norm, norm.replace(old_norm, new_norm, 1), eol)
+    raise RuntimeError(f"cg64_cryocore_patches: missing anchor for {label} in {path}")
+
+
+def _patch_choreographer(repo_path: str, eol_patch_fn=None) -> bool:
+    path = os.path.join(
+        repo_path,
+        "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "utils",
+        "Choreographer60FpsContent.java",
+    )
+    if not os.path.isfile(path):
+        return False
+    changed = False
+
+    changed |= _patch_once(
+        path,
+        [
+            "    /** Counts dispatched 60fps frames; used for legacy 30fps drawable support. */\n"
+            "    private int mCounter;",
+        ],
+        "    // COLGRAM_CG64_CRYOCORE_CHOREO_DEMAND = 1\n"
+        "    /** Counts dispatched 60fps frames; used for legacy 30fps drawable support. */\n"
+        "    private int mCounter;\n"
+        "    private boolean mFrameCallbackPosted;\n"
+        "    private boolean mHostPaused;\n"
+        "    private long mLastScreenCheckMs;\n"
+        "    private boolean mCachedScreenInteractive = true;\n"
+        "\n"
+        "    public void setHostPaused(boolean paused) {\n"
+        "        checkMainThread();\n"
+        "        if (mHostPaused == paused) {\n"
+        "            return;\n"
+        "        }\n"
+        "        mHostPaused = paused;\n"
+        "        if (paused) {\n"
+        "            stopCallbackIfPosted();\n"
+        "        } else {\n"
+        "            ensureScheduled();\n"
+        "        }\n"
+        "    }\n"
+        "\n"
+        "    private boolean isScreenInteractiveCached() {\n"
+        "        long now = android.os.SystemClock.uptimeMillis();\n"
+        "        if (now - mLastScreenCheckMs >= 1000L || mLastScreenCheckMs == 0L) {\n"
+        "            mLastScreenCheckMs = now;\n"
+        "            android.content.Context ctx = org.telegram.messenger.ApplicationLoader.applicationContext;\n"
+        "            mCachedScreenInteractive = ctx == null || org.colgram.core.ColgramPowerGuard.isScreenInteractive(ctx);\n"
+        "        }\n"
+        "        return mCachedScreenInteractive;\n"
+        "    }\n"
+        "\n"
+        "    private boolean hasPendingWork() {\n"
+        "        if (!mOneShot.isEmpty() || !mViewsToInvalidate.isEmpty()\n"
+        "                || !mDrawablesToInvalidate.isEmpty() || !mDrawablesToInvalidate30fps.isEmpty()) {\n"
+        "            return true;\n"
+        "        }\n"
+        "        for (int i = 0; i < mGroups.size(); i++) {\n"
+        "            CallbackGroup group = mGroups.valueAt(i);\n"
+        "            if (!group.callbacks.isEmpty() || !group.runnableCallbacks.isEmpty()\n"
+        "                    || (group.runnableCallbacksOnce != null && !group.runnableCallbacksOnce.isEmpty())) {\n"
+        "                return true;\n"
+        "            }\n"
+        "        }\n"
+        "        return false;\n"
+        "    }\n"
+        "\n"
+        "    private boolean hasPersistentGroupWork() {\n"
+        "        for (int i = 0; i < mGroups.size(); i++) {\n"
+        "            CallbackGroup group = mGroups.valueAt(i);\n"
+        "            if (!group.callbacks.isEmpty() || !group.runnableCallbacks.isEmpty()) {\n"
+        "                return true;\n"
+        "            }\n"
+        "        }\n"
+        "        return false;\n"
+        "    }\n"
+        "\n"
+        "    private void stopCallbackIfPosted() {\n"
+        "        if (mFrameCallbackPosted) {\n"
+        "            mChoreographer.removeFrameCallback(this);\n"
+        "            mFrameCallbackPosted = false;\n"
+        "            mLastVsyncNs = 0L;\n"
+        "            mAccumulatedNs = 0L;\n"
+        "        }\n"
+        "    }\n"
+        "\n"
+        "    private void ensureScheduled() {\n"
+        "        if (mHostPaused || org.telegram.messenger.ApplicationLoader.mainInterfacePaused || !isScreenInteractiveCached()) {\n"
+        "            stopCallbackIfPosted();\n"
+        "            return;\n"
+        "        }\n"
+        "        if (!mFrameCallbackPosted && hasPendingWork()) {\n"
+        "            mFrameCallbackPosted = true;\n"
+        "            mLastVsyncNs = 0L;\n"
+        "            mChoreographer.postFrameCallback(this);\n"
+        "        }\n"
+        "    }",
+        "Choreographer60FpsContent demand-driven fields & helpers (CG64)",
+        marker="COLGRAM_CG64_CRYOCORE_CHOREO_DEMAND = 1",
+        eol_patch_fn=eol_patch_fn,
+    )
+
+    changed |= _patch_once(
+        path,
+        [
+            "    public void post(FrameCallback callback) {\n"
+            "        checkMainThread();\n"
+            "        mOneShot.add(callback);\n"
+            "    }\n"
+            "\n"
+            "    public void postInvalidateDrawable(Drawable drawable) {\n"
+            "        checkMainThread();\n"
+            "        mDrawablesToInvalidate.add(drawable);\n"
+            "    }\n"
+            "\n"
+            "    public void postInvalidateDrawable30fps(Drawable drawable) {\n"
+            "        checkMainThread();\n"
+            "        mDrawablesToInvalidate30fps.add(drawable);\n"
+            "    }\n"
+            "\n"
+            "    public void postInvalidateView(View view) {\n"
+            "        checkMainThread();\n"
+            "        mViewsToInvalidate.add(view);\n"
+            "    }",
+        ],
+        "    public void post(FrameCallback callback) {\n"
+        "        checkMainThread();\n"
+        "        mOneShot.add(callback);\n"
+        "        ensureScheduled();\n"
+        "    }\n"
+        "\n"
+        "    public void postInvalidateDrawable(Drawable drawable) {\n"
+        "        checkMainThread();\n"
+        "        mDrawablesToInvalidate.add(drawable);\n"
+        "        ensureScheduled();\n"
+        "    }\n"
+        "\n"
+        "    public void postInvalidateDrawable30fps(Drawable drawable) {\n"
+        "        checkMainThread();\n"
+        "        mDrawablesToInvalidate30fps.add(drawable);\n"
+        "        ensureScheduled();\n"
+        "    }\n"
+        "\n"
+        "    public void postInvalidateView(View view) {\n"
+        "        checkMainThread();\n"
+        "        mViewsToInvalidate.add(view);\n"
+        "        ensureScheduled();\n"
+        "    }",
+        "Choreographer60FpsContent schedule on post/invalidate (CG64)",
+        eol_patch_fn=eol_patch_fn,
+    )
+
+    changed |= _patch_once(
+        path,
+        [
+            "        group.runnableCallbacksOnce.add(callback);\n"
+            "    }\n"
+            "\n"
+            "\n"
+            "    /**\n"
+            "     * Subscribes a persistent Runnable callback at the given fps.",
+        ],
+        "        group.runnableCallbacksOnce.add(callback);\n"
+        "        ensureScheduled();\n"
+        "    }\n"
+        "\n"
+        "\n"
+        "    /**\n"
+        "     * Subscribes a persistent Runnable callback at the given fps.",
+        "Choreographer60FpsContent schedule on addFrameCallbackOnce (CG64)",
+        eol_patch_fn=eol_patch_fn,
+    )
+
+    changed |= _patch_once(
+        path,
+        [
+            "        getOrCreateGroup(fps).runnableCallbacks.add(callback);\n"
+            "    }\n"
+            "\n"
+            "    /**\n"
+            "     * Subscribes a persistent callback at the given fps.",
+        ],
+        "        getOrCreateGroup(fps).runnableCallbacks.add(callback);\n"
+        "        ensureScheduled();\n"
+        "    }\n"
+        "\n"
+        "    /**\n"
+        "     * Subscribes a persistent callback at the given fps.",
+        "Choreographer60FpsContent schedule on addFrameCallback(Runnable) (CG64)",
+        eol_patch_fn=eol_patch_fn,
+    )
+
+    changed |= _patch_once(
+        path,
+        [
+            "        getOrCreateGroup(fps).callbacks.add(callback);\n"
+            "    }",
+        ],
+        "        getOrCreateGroup(fps).callbacks.add(callback);\n"
+        "        ensureScheduled();\n"
+        "    }",
+        "Choreographer60FpsContent schedule on addFrameCallback(FrameCallback) (CG64)",
+        eol_patch_fn=eol_patch_fn,
+    )
+
+    changed |= _patch_once(
+        path,
+        [
+            "    private Choreographer60FpsContent() {\n"
+            "        mChoreographer.postFrameCallback(this);\n"
+            "    }\n"
+            "\n"
+            "    @Override\n"
+            "    public void doFrame(long frameTimeNanos) {\n"
+            "        if (mLastVsyncNs == 0) {\n"
+            "            mLastVsyncNs = frameTimeNanos;\n"
+            "        } else {\n"
+            "            mAccumulatedNs += frameTimeNanos - mLastVsyncNs;\n"
+            "            mLastVsyncNs    = frameTimeNanos;\n"
+            "\n"
+            "            if (mAccumulatedNs >= FRAME_INTERVAL_NS) {\n"
+            "                mAccumulatedNs %= FRAME_INTERVAL_NS;\n"
+            "                dispatchFrame(frameTimeNanos);\n"
+            "            }\n"
+            "        }\n"
+            "\n"
+            "        mChoreographer.postFrameCallback(this);\n"
+            "    }",
+        ],
+        "    private Choreographer60FpsContent() {\n"
+        "        // Demand-driven: do NOT arm VSYNC until work is registered.\n"
+        "    }\n"
+        "\n"
+        "    @Override\n"
+        "    public void doFrame(long frameTimeNanos) {\n"
+        "        mFrameCallbackPosted = false;\n"
+        "        if (mHostPaused || org.telegram.messenger.ApplicationLoader.mainInterfacePaused || !isScreenInteractiveCached()) {\n"
+        "            mLastVsyncNs = 0L;\n"
+        "            mAccumulatedNs = 0L;\n"
+        "            return;\n"
+        "        }\n"
+        "        if (!hasPendingWork()) {\n"
+        "            mLastVsyncNs = 0L;\n"
+        "            mAccumulatedNs = 0L;\n"
+        "            return;\n"
+        "        }\n"
+        "        if (mLastVsyncNs == 0) {\n"
+        "            mLastVsyncNs = frameTimeNanos;\n"
+        "        } else {\n"
+        "            mAccumulatedNs += frameTimeNanos - mLastVsyncNs;\n"
+        "            mLastVsyncNs    = frameTimeNanos;\n"
+        "\n"
+        "            if (mAccumulatedNs >= FRAME_INTERVAL_NS) {\n"
+        "                mAccumulatedNs %= FRAME_INTERVAL_NS;\n"
+        "                dispatchFrame(frameTimeNanos);\n"
+        "            }\n"
+        "        }\n"
+        "\n"
+        "        if (!mHostPaused && !org.telegram.messenger.ApplicationLoader.mainInterfacePaused\n"
+        "                && isScreenInteractiveCached() && hasPendingWork()) {\n"
+        "            if (hasPersistentGroupWork()) {\n"
+        "                org.telegram.ui.ColgramAdaptiveHz.notifyLiveAnimationTick();\n"
+        "            }\n"
+        "            if (!mFrameCallbackPosted) {\n"
+        "                mFrameCallbackPosted = true;\n"
+        "                mChoreographer.postFrameCallback(this);\n"
+        "            }\n"
+        "        } else {\n"
+        "            mLastVsyncNs = 0L;\n"
+        "            mAccumulatedNs = 0L;\n"
+        "        }\n"
+        "    }",
+        "Choreographer60FpsContent demand-driven ctor and doFrame (CG64)",
+        eol_patch_fn=eol_patch_fn,
+    )
+
+    changed |= _patch_once(
+        path,
+        [
+            "        for (int i = 0; i < mGroups.size(); i++) {\n"
+            "            CallbackGroup group = mGroups.valueAt(i);\n"
+            "            if (group.runnableCallbacks.remove(callback)) {\n"
+            "                return;\n"
+            "            }\n"
+            "        }",
+        ],
+        "        for (int i = 0; i < mGroups.size(); i++) {\n"
+        "            CallbackGroup group = mGroups.valueAt(i);\n"
+        "            if (group.runnableCallbacks.remove(callback)) {\n"
+        "                if (!hasPendingWork()) stopCallbackIfPosted();\n"
+        "                return;\n"
+        "            }\n"
+        "        }",
+        "Choreographer60FpsContent disarm on removeFrameCallback(Runnable) (CG64)",
+        eol_patch_fn=eol_patch_fn,
+    )
+
+    changed |= _patch_once(
+        path,
+        [
+            "        for (int i = 0; i < mGroups.size(); i++) {\n"
+            "            CallbackGroup group = mGroups.valueAt(i);\n"
+            "            if (group.runnableCallbacksOnce != null && group.runnableCallbacksOnce.remove(callback)) {\n"
+            "                return;\n"
+            "            }\n"
+            "        }",
+        ],
+        "        for (int i = 0; i < mGroups.size(); i++) {\n"
+        "            CallbackGroup group = mGroups.valueAt(i);\n"
+        "            if (group.runnableCallbacksOnce != null && group.runnableCallbacksOnce.remove(callback)) {\n"
+        "                if (!hasPendingWork()) stopCallbackIfPosted();\n"
+        "                return;\n"
+        "            }\n"
+        "        }",
+        "Choreographer60FpsContent disarm on removeFrameCallbackOnce (CG64)",
+        eol_patch_fn=eol_patch_fn,
+    )
+
+    changed |= _patch_once(
+        path,
+        [
+            "        for (int i = 0; i < mGroups.size(); i++) {\n"
+            "            CallbackGroup group = mGroups.valueAt(i);\n"
+            "            if (group.callbacks.remove(callback)) {\n"
+            "                return;\n"
+            "            }\n"
+            "        }",
+        ],
+        "        for (int i = 0; i < mGroups.size(); i++) {\n"
+        "            CallbackGroup group = mGroups.valueAt(i);\n"
+        "            if (group.callbacks.remove(callback)) {\n"
+        "                if (!hasPendingWork()) stopCallbackIfPosted();\n"
+        "                return;\n"
+        "            }\n"
+        "        }",
+        "Choreographer60FpsContent disarm on removeFrameCallback(FrameCallback) (CG64)",
+        eol_patch_fn=eol_patch_fn,
+    )
+
+    return changed
+
+
+def _patch_edit_text_blink(repo_path: str, eol_patch_fn=None) -> bool:
+    path = os.path.join(
+        repo_path,
+        "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "Components",
+        "EditTextBoldCursor.java",
+    )
+    if not os.path.isfile(path):
+        return False
+    return _patch_once(
+        path,
+        [
+            "    @Override\n"
+            "    public boolean postDelayed(Runnable action, long delayMillis) {\n"
+            "        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q\n"
+            "                && action != null && delayMillis == 500\n"
+            "                && BLINK_CLASS.equals(action.getClass().getName())\n"
+            "                && Looper.myLooper() == Looper.getMainLooper()) {\n"
+            "            Choreographer60FpsContent.getInstance().addFrameCallbackOnce(action, 2);\n"
+            "            return true;\n"
+            "        }\n"
+            "        return super.postDelayed(action, delayMillis);\n"
+            "    }\n"
+            "\n"
+            "    @Override\n"
+            "    public boolean removeCallbacks(Runnable action) {\n"
+            "        if (Looper.myLooper() == Looper.getMainLooper()) {\n"
+            "            Choreographer60FpsContent.getInstance().removeFrameCallbackOnce(action);\n"
+            "        }\n"
+            "        return super.removeCallbacks(action);\n"
+            "    }",
+        ],
+        "    // COLGRAM_CG64_CRYOCORE_NATIVE_BLINK = 1\n"
+        "    @Override\n"
+        "    public boolean postDelayed(Runnable action, long delayMillis) {\n"
+        "        return super.postDelayed(action, delayMillis);\n"
+        "    }\n"
+        "\n"
+        "    @Override\n"
+        "    public boolean removeCallbacks(Runnable action) {\n"
+        "        return super.removeCallbacks(action);\n"
+        "    }",
+        "EditTextBoldCursor keep native 500ms Editor$Blink (CG64)",
+        marker="COLGRAM_CG64_CRYOCORE_NATIVE_BLINK = 1",
+        eol_patch_fn=eol_patch_fn,
+    )
+
+
+def _patch_adaptive_hz_hooks(repo_path: str, eol_patch_fn=None) -> bool:
+    changed = False
+    au_path = os.path.join(
+        repo_path,
+        "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger",
+        "AndroidUtilities.java",
+    )
+    if os.path.isfile(au_path):
+        changed |= _patch_once(
+            au_path,
+            [
+                "    public static void setPreferredMaxRefreshRate(Window window) {\n"
+                "        setPreferredMaxRefreshRate(window, screenMaxRefreshRate);\n"
+                "    }",
+            ],
+            "    // COLGRAM_CG64_CRYOCORE_ADAPTIVE_HZ = 1\n"
+            "    public static void setPreferredMaxRefreshRate(Window window) {\n"
+            "        org.telegram.ui.ColgramAdaptiveHz.requestMaxRate(window);\n"
+            "    }",
+            "AndroidUtilities.setPreferredMaxRefreshRate delegate to ColgramAdaptiveHz (CG64)",
+            marker="COLGRAM_CG64_CRYOCORE_ADAPTIVE_HZ = 1",
+            eol_patch_fn=eol_patch_fn,
+        )
+
+    la_path = os.path.join(
+        repo_path,
+        "TMessagesProj", "src", "main", "java", "org", "telegram", "ui",
+        "LaunchActivity.java",
+    )
+    if os.path.isfile(la_path):
+        changed |= _patch_once(
+            la_path,
+            [
+                "    @Override\n"
+                "    public void onUserInteraction() {\n"
+                "        super.onUserInteraction();\n"
+                "        voipLaunchedInBackground = false;\n"
+                "    }",
+            ],
+            "    // COLGRAM_CG64_CRYOCORE_LA_TOUCH = 1\n"
+            "    @Override\n"
+            "    public boolean dispatchTouchEvent(MotionEvent ev) {\n"
+            "        ColgramAdaptiveHz.onTouchEvent(getWindow(), ev);\n"
+            "        return super.dispatchTouchEvent(ev);\n"
+            "    }\n"
+            "\n"
+            "    @Override\n"
+            "    public void onUserInteraction() {\n"
+            "        super.onUserInteraction();\n"
+            "        voipLaunchedInBackground = false;\n"
+            "    }",
+            "LaunchActivity.dispatchTouchEvent hook ColgramAdaptiveHz (CG64)",
+            marker="COLGRAM_CG64_CRYOCORE_LA_TOUCH = 1",
+            eol_patch_fn=eol_patch_fn,
+        )
+
+        changed |= _patch_once(
+            la_path,
+            [
+                "        if (ColgramGlobalOrbController.getInstance() != null) {\n"
+                "            ColgramGlobalOrbController.getInstance().setHostPaused(true);\n"
+                "        }",
+            ],
+            "        if (ColgramGlobalOrbController.getInstance() != null) {\n"
+            "            ColgramGlobalOrbController.getInstance().setHostPaused(true);\n"
+            "        }\n"
+            "        // COLGRAM_CG64_CRYOCORE_LA_PAUSE = 1\n"
+            "        ColgramAdaptiveHz.onHostPaused(getWindow());\n"
+            "        org.telegram.messenger.utils.Choreographer60FpsContent.getInstance().setHostPaused(true);",
+            "LaunchActivity.onPause pause ColgramAdaptiveHz & Choreographer60FpsContent (CG64)",
+            marker="COLGRAM_CG64_CRYOCORE_LA_PAUSE = 1",
+            eol_patch_fn=eol_patch_fn,
+        )
+
+        changed |= _patch_once(
+            la_path,
+            [
+                "        if (ColgramGlobalOrbController.getInstance() != null) {\n"
+                "            ColgramGlobalOrbController.getInstance().setHostPaused(false);\n"
+                "        }",
+            ],
+            "        if (ColgramGlobalOrbController.getInstance() != null) {\n"
+            "            ColgramGlobalOrbController.getInstance().setHostPaused(false);\n"
+            "        }\n"
+            "        // COLGRAM_CG64_CRYOCORE_LA_RESUME = 1\n"
+            "        ColgramAdaptiveHz.onHostResumed(getWindow());\n"
+            "        org.telegram.messenger.utils.Choreographer60FpsContent.getInstance().setHostPaused(false);",
+            "LaunchActivity.onResume resume ColgramAdaptiveHz & Choreographer60FpsContent (CG64)",
+            marker="COLGRAM_CG64_CRYOCORE_LA_RESUME = 1",
+            eol_patch_fn=eol_patch_fn,
+        )
+
+        changed |= _patch_once(
+            la_path,
+            [
+                "    public void onConfigurationChanged(Configuration newConfig) {\n"
+                "        AndroidUtilities.checkDisplaySize(this, newConfig);\n"
+                "        AndroidUtilities.setPreferredMaxRefreshRate(getWindow());",
+            ],
+            "    public void onConfigurationChanged(Configuration newConfig) {\n"
+            "        AndroidUtilities.checkDisplaySize(this, newConfig);\n"
+            "        // COLGRAM_CG64_CRYOCORE_LA_CONFIG = 1\n"
+            "        ColgramAdaptiveHz.onConfigurationChanged(getWindow());",
+            "LaunchActivity.onConfigurationChanged notify ColgramAdaptiveHz (CG64)",
+            marker="COLGRAM_CG64_CRYOCORE_LA_CONFIG = 1",
+            eol_patch_fn=eol_patch_fn,
+        )
+
+        changed |= _patch_once(
+            la_path,
+            [
+                "        super.onDestroy();\n"
+                "        onFinish();",
+            ],
+            "        super.onDestroy();\n"
+            "        // COLGRAM_CG64_CRYOCORE_LA_DESTROY = 1\n"
+            "        ColgramAdaptiveHz.clearWindow(getWindow());\n"
+            "        onFinish();",
+            "LaunchActivity.onDestroy clear ColgramAdaptiveHz window (CG64)",
+            marker="COLGRAM_CG64_CRYOCORE_LA_DESTROY = 1",
+            eol_patch_fn=eol_patch_fn,
+        )
+
+    return changed
+
+
+def _patch_blur3_and_liquid_glass(repo_path: str, eol_patch_fn=None) -> bool:
+    changed = False
+
+    ds_path = os.path.join(
+        repo_path,
+        "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "Components", "blur3",
+        "DownscaleScrollableNoiseSuppressor.java",
+    )
+    if os.path.isfile(ds_path):
+        changed |= _patch_once(
+            ds_path,
+            [
+                "            renderNodeDownsampled[0].setPosition(0, 0, downsampledWidth, downsampledHeight);\n"
+                "            canvas = renderNodeDownsampled[0].beginRecording(downsampledWidth, downsampledHeight);\n"
+                "            canvas.scale(scaleX, scaleY);\n"
+                "            canvas.drawRenderNode(renderNodeOriginalWithOffset);\n"
+                "            renderNodeDownsampled[0].endRecording();\n"
+                "\n"
+                "            for (int a = 0; a < renderNodeDownsampled.length; a++) {",
+            ],
+            "            // COLGRAM_CG64_CRYOCORE_BLUR3_DEDUP = 1\n"
+            "            for (int a = 0; a < renderNodeDownsampled.length; a++) {",
+            "DownscaleScrollableNoiseSuppressor remove duplicate a==0 record (CG64)",
+            marker="COLGRAM_CG64_CRYOCORE_BLUR3_DEDUP = 1",
+            eol_patch_fn=eol_patch_fn,
+        )
+
+        changed |= _patch_once(
+            ds_path,
+            [
+                "    public void onScrolled(float dx, float dy) {\n"
+                "        for (int a = 0; a < rectRenderNodesCount; a++) {\n"
+                "            final SourcePart sourcePart = rectRenderNodes.get(a);\n"
+                "            sourcePart.renderNodesForBlur.onScrolled(dx, dy);\n"
+                "            if (sourcePart.renderNodesForGlass != null) {\n"
+                "                sourcePart.renderNodesForGlass.onScrolled(dx, dy);\n"
+                "            }\n"
+                "        }\n"
+                "    }",
+            ],
+            "    // COLGRAM_CG64_CRYOCORE_BLUR3_SCROLL_DELTA = 1\n"
+            "    public void onScrolled(float dx, float dy) {\n"
+            "        if (dx == 0f && dy == 0f) {\n"
+            "            return;\n"
+            "        }\n"
+            "        for (int a = 0; a < rectRenderNodesCount; a++) {\n"
+            "            final SourcePart sourcePart = rectRenderNodes.get(a);\n"
+            "            sourcePart.renderNodesForBlur.onScrolled(dx, dy);\n"
+            "            if (sourcePart.renderNodesForGlass != null) {\n"
+            "                sourcePart.renderNodesForGlass.onScrolled(dx, dy);\n"
+            "            }\n"
+            "        }\n"
+            "    }",
+            "DownscaleScrollableNoiseSuppressor skip zero-delta scroll updates (CG64)",
+            marker="COLGRAM_CG64_CRYOCORE_BLUR3_SCROLL_DELTA = 1",
+            eol_patch_fn=eol_patch_fn,
+        )
+
+    brn_path = os.path.join(
+        repo_path,
+        "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "Components", "blur3",
+        "drawable", "BlurredBackgroundDrawableRenderNode.java",
+    )
+    if os.path.isfile(brn_path):
+        changed |= _patch_once(
+            brn_path,
+            [
+                "    private boolean renderNodeInvalidated;",
+            ],
+            "    // COLGRAM_CG64_CRYOCORE_BRN_SHADOW_CACHE = 1\n"
+            "    private boolean renderNodeInvalidated;\n"
+            "    private int lastShadowLayerColor;\n"
+            "    private float lastShadowLayerRadius = -1f;\n"
+            "    private float lastShadowLayerDx;\n"
+            "    private float lastShadowLayerDy;",
+            "BlurredBackgroundDrawableRenderNode shadow cache fields (CG64)",
+            marker="COLGRAM_CG64_CRYOCORE_BRN_SHADOW_CACHE = 1",
+            eol_patch_fn=eol_patch_fn,
+        )
+
+        changed |= _patch_once(
+            brn_path,
+            [
+                "        source.draw(c, sL, sT, sR, sB);\n"
+                "        c.save();\n"
+                "        renderNodeFill.endRecording();",
+            ],
+            "        // COLGRAM_CG64_CRYOCORE_BRN_RESTORE = 1\n"
+            "        source.draw(c, sL, sT, sR, sB);\n"
+            "        c.restore();\n"
+            "        renderNodeFill.endRecording();",
+            "BlurredBackgroundDrawableRenderNode fix c.save() -> c.restore() (CG64)",
+            marker="COLGRAM_CG64_CRYOCORE_BRN_RESTORE = 1",
+            eol_patch_fn=eol_patch_fn,
+        )
+
+        changed |= _patch_once(
+            brn_path,
+            [
+                "        paintShadow.setShadowLayer(shadowLayerRadius, shadowLayerDx, shadowLayerDy, shadowColor);\n"
+                "        paintStrokeTop.setColor(strokeColorTop);",
+            ],
+            "        lastShadowLayerColor = shadowColor;\n"
+            "        lastShadowLayerRadius = shadowLayerRadius;\n"
+            "        lastShadowLayerDx = shadowLayerDx;\n"
+            "        lastShadowLayerDy = shadowLayerDy;\n"
+            "        paintShadow.setShadowLayer(shadowLayerRadius, shadowLayerDx, shadowLayerDy, shadowColor);\n"
+            "        paintStrokeTop.setColor(strokeColorTop);",
+            "BlurredBackgroundDrawableRenderNode seed shadow cache in updateColors (CG64)",
+            eol_patch_fn=eol_patch_fn,
+        )
+
+        changed |= _patch_once(
+            brn_path,
+            [
+                "        if (Color.alpha(color) != 0) {\n"
+                "            paintShadow.setShadowLayer(shadowLayerRadius, shadowLayerDx, shadowLayerDy, color);\n"
+                "            boundProps.drawShadows(canvas, paintShadow, inAppKeyboardOptimization);\n"
+                "        }",
+            ],
+            "        if (Color.alpha(color) != 0) {\n"
+            "            if (lastShadowLayerColor != color\n"
+            "                    || lastShadowLayerRadius != shadowLayerRadius\n"
+            "                    || lastShadowLayerDx != shadowLayerDx\n"
+            "                    || lastShadowLayerDy != shadowLayerDy) {\n"
+            "                lastShadowLayerColor = color;\n"
+            "                lastShadowLayerRadius = shadowLayerRadius;\n"
+            "                lastShadowLayerDx = shadowLayerDx;\n"
+            "                lastShadowLayerDy = shadowLayerDy;\n"
+            "                paintShadow.setShadowLayer(shadowLayerRadius, shadowLayerDx, shadowLayerDy, color);\n"
+            "            }\n"
+            "            boundProps.drawShadows(canvas, paintShadow, inAppKeyboardOptimization);\n"
+            "        }",
+            "BlurredBackgroundDrawableRenderNode cache shadow layer params in draw (CG64)",
+            eol_patch_fn=eol_patch_fn,
+        )
+
+        changed |= _patch_once(
+            brn_path,
+            [
+                "    @Override\n"
+                "    public void setAlpha(int alpha) {\n"
+                "        final int oldAlpha = getAlpha();\n"
+                "\n"
+                "        super.setAlpha(alpha);\n"
+                "        renderNode.setAlpha(alpha / 255f);\n"
+                "        renderNodeInvalidated = true;\n"
+                "\n"
+                "        if (oldAlpha == 0 && alpha > 0) {\n"
+                "            source.dispatchOnDrawablesRelativePositionChange();\n"
+                "        }\n"
+                "    }",
+            ],
+            "    // COLGRAM_CG64_CRYOCORE_BRN_ALPHA = 1\n"
+            "    @Override\n"
+            "    public void setAlpha(int alpha) {\n"
+            "        final int oldAlpha = getAlpha();\n"
+            "        if (oldAlpha == alpha) {\n"
+            "            return;\n"
+            "        }\n"
+            "\n"
+            "        super.setAlpha(alpha);\n"
+            "        renderNode.setAlpha(alpha / 255f);\n"
+            "\n"
+            "        if (oldAlpha == 0 && alpha > 0) {\n"
+            "            source.dispatchOnDrawablesRelativePositionChange();\n"
+            "        }\n"
+            "    }",
+            "BlurredBackgroundDrawableRenderNode avoid display-list invalidation on setAlpha (CG64)",
+            marker="COLGRAM_CG64_CRYOCORE_BRN_ALPHA = 1",
+            eol_patch_fn=eol_patch_fn,
+        )
+
+    nf_path = os.path.join(
+        repo_path,
+        "TMessagesProj", "src", "main", "java", "org", "telegram", "ui",
+        "ColgramNewsFeedActivity.java",
+    )
+    if os.path.isfile(nf_path):
+        changed |= _patch_once(
+            nf_path,
+            [
+                "                                if (iBlur3SourceGlassFrosted != null && !iBlur3SourceGlassFrosted.inRecording()) {\n"
+                "                                    final Canvas c = iBlur3SourceGlassFrosted.beginRecording(width, height);\n"
+                "                                    c.drawColor(bgColor);\n"
+                "                                    scrollableViewNoiseSuppressor.draw(c, DownscaleScrollableNoiseSuppressor.DRAW_FROSTED_GLASS);\n"
+                "                                    iBlur3SourceGlassFrosted.endRecording();\n"
+                "                                }\n"
+                "                                if (iBlur3SourceGlass != null && !iBlur3SourceGlass.inRecording()) {\n"
+                "                                    final Canvas c = iBlur3SourceGlass.beginRecording(width, height);\n"
+                "                                    c.drawColor(bgColor);\n"
+                "                                    scrollableViewNoiseSuppressor.draw(c, DownscaleScrollableNoiseSuppressor.DRAW_GLASS);\n"
+                "                                    iBlur3SourceGlass.endRecording();\n"
+                "                                }",
+            ],
+            "                                // COLGRAM_CG64_CRYOCORE_NEWS_BLUR_GATE = 1\n"
+            "                                final boolean frostedVisible = premiumHeaderContainer != null\n"
+            "                                        && premiumHeaderContainer.getVisibility() == View.VISIBLE\n"
+            "                                        && headerFadeDrawable != null;\n"
+            "                                if (frostedVisible && iBlur3SourceGlassFrosted != null && !iBlur3SourceGlassFrosted.inRecording()) {\n"
+            "                                    final Canvas c = iBlur3SourceGlassFrosted.beginRecording(width, height);\n"
+            "                                    c.drawColor(bgColor);\n"
+            "                                    scrollableViewNoiseSuppressor.draw(c, DownscaleScrollableNoiseSuppressor.DRAW_FROSTED_GLASS);\n"
+            "                                    iBlur3SourceGlassFrosted.endRecording();\n"
+            "                                }\n"
+            "                                final boolean glassVisible = (backGlassBtn != null && backGlassBtn.getVisibility() == View.VISIBLE)\n"
+            "                                        || (slidersGlassBtn != null && slidersGlassBtn.getVisibility() == View.VISIBLE)\n"
+            "                                        || (segmentedCapsule != null && segmentedCapsule.getVisibility() == View.VISIBLE)\n"
+            "                                        || (expandGlassBtn != null && expandGlassBtn.getVisibility() == View.VISIBLE);\n"
+            "                                if (glassVisible && iBlur3SourceGlass != null && !iBlur3SourceGlass.inRecording()) {\n"
+            "                                    final Canvas c = iBlur3SourceGlass.beginRecording(width, height);\n"
+            "                                    c.drawColor(bgColor);\n"
+            "                                    scrollableViewNoiseSuppressor.draw(c, DownscaleScrollableNoiseSuppressor.DRAW_GLASS);\n"
+            "                                    iBlur3SourceGlass.endRecording();\n"
+            "                                }",
+            "ColgramNewsFeedActivity gate frosted/glass blur records to visible consumers (CG64)",
+            marker="COLGRAM_CG64_CRYOCORE_NEWS_BLUR_GATE = 1",
+            eol_patch_fn=eol_patch_fn,
+        )
+
+    return changed
+
+
+def _patch_rlottie_and_emoji(repo_path: str, eol_patch_fn=None) -> bool:
+    changed = False
+
+    rl_path = os.path.join(
+        repo_path,
+        "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "Components",
+        "RLottieDrawable.java",
+    )
+    if os.path.isfile(rl_path):
+        changed |= _patch_once(
+            rl_path,
+            [
+                "    public static void createCacheGenQueue() {\n"
+                "        lottieCacheGenerateQueue = new DispatchQueue(\"cache generator queue\");\n"
+                "    }",
+            ],
+            "    // COLGRAM_CG64_CRYOCORE_RLOTTIE_BG_PRIO = 1\n"
+            "    public static void createCacheGenQueue() {\n"
+            "        lottieCacheGenerateQueue = new DispatchQueue(\"cache generator queue\", true, android.os.Process.THREAD_PRIORITY_BACKGROUND);\n"
+            "    }",
+            "RLottieDrawable lottieCacheGenerateQueue THREAD_PRIORITY_BACKGROUND (CG64)",
+            marker="COLGRAM_CG64_CRYOCORE_RLOTTIE_BG_PRIO = 1",
+            eol_patch_fn=eol_patch_fn,
+        )
+
+        changed |= _patch_once(
+            rl_path,
+            [
+                "    private static final int PAUSE_AFTER_TICKS = 10;",
+            ],
+            "    // COLGRAM_CG64_CRYOCORE_RLOTTIE_TICKS = 1\n"
+            "    private static final int PAUSE_AFTER_TICKS = 3;",
+            "RLottieDrawable lower PAUSE_AFTER_TICKS 10 -> 3 (CG64)",
+            marker="COLGRAM_CG64_CRYOCORE_RLOTTIE_TICKS = 1",
+            eol_patch_fn=eol_patch_fn,
+        )
+
+        changed |= _patch_once(
+            rl_path,
+            [
+                "    private boolean colgramShouldPauseDecorativeNow() {\n"
+                "        if (!colgramIsDecorativeLoop() || renderingBitmap == null) {\n"
+                "            return false;\n"
+                "        }\n"
+                "        // colgram-cg62-rlottie-interactive-keepalive\n"
+                "        android.content.Context ctx = org.telegram.messenger.ApplicationLoader.applicationContext;\n"
+                "        if (ctx == null) {\n"
+                "            return false;\n"
+                "        }\n"
+                "        return org.colgram.core.ColgramOptimizer.getEcoMode(ctx) == org.colgram.core.ColgramOptimizer.ECO_ULTRA\n"
+                "                || org.colgram.core.ColgramPowerGuard.isDeviceIdle(ctx)\n"
+                "                || !org.colgram.core.ColgramPowerGuard.isScreenInteractive(ctx)\n"
+                "                || org.colgram.core.ColgramPowerGuard.isPowerSaveMode(ctx);\n"
+                "    }",
+            ],
+            "    // COLGRAM_CG64_CRYOCORE_RLOTTIE_OCCLUDE = 1\n"
+            "    private boolean colgramIsOccludedByFullscreenOverlay() {\n"
+            "        try {\n"
+            "            if (org.telegram.ui.PhotoViewer.hasInstance() && org.telegram.ui.PhotoViewer.getInstance().isVisible()) {\n"
+            "                return true;\n"
+            "            }\n"
+            "            for (int i = org.telegram.ui.Stories.StoryViewer.globalInstances.size() - 1; i >= 0; i--) {\n"
+            "                org.telegram.ui.Stories.StoryViewer sv = org.telegram.ui.Stories.StoryViewer.globalInstances.get(i);\n"
+            "                if (sv != null && sv.isShown()) {\n"
+            "                    return true;\n"
+            "                }\n"
+            "            }\n"
+            "        } catch (Throwable ignored) {}\n"
+            "        return false;\n"
+            "    }\n"
+            "\n"
+            "    private boolean colgramShouldPauseDecorativeNow() {\n"
+            "        if (!colgramIsDecorativeLoop() || renderingBitmap == null) {\n"
+            "            return false;\n"
+            "        }\n"
+            "        // colgram-cg62-rlottie-interactive-keepalive\n"
+            "        if (org.telegram.messenger.ApplicationLoader.mainInterfacePaused || colgramIsOccludedByFullscreenOverlay()) {\n"
+            "            return true;\n"
+            "        }\n"
+            "        android.content.Context ctx = org.telegram.messenger.ApplicationLoader.applicationContext;\n"
+            "        if (ctx == null) {\n"
+            "            return false;\n"
+            "        }\n"
+            "        return org.colgram.core.ColgramOptimizer.getEcoMode(ctx) == org.colgram.core.ColgramOptimizer.ECO_ULTRA\n"
+            "                || org.colgram.core.ColgramPowerGuard.isDeviceIdle(ctx)\n"
+            "                || !org.colgram.core.ColgramPowerGuard.isScreenInteractive(ctx)\n"
+            "                || org.colgram.core.ColgramPowerGuard.isPowerSaveMode(ctx);\n"
+            "    }",
+            "RLottieDrawable pause when paused or occluded by fullscreen overlay (CG64 CG62-safe)",
+            marker="COLGRAM_CG64_CRYOCORE_RLOTTIE_OCCLUDE = 1",
+            eol_patch_fn=eol_patch_fn,
+        )
+
+    ae_path = os.path.join(
+        repo_path,
+        "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "Components",
+        "AnimatedEmojiDrawable.java",
+    )
+    if os.path.isfile(ae_path):
+        changed |= _patch_once(
+            ae_path,
+            [
+                "            if (particlesAlpha > 0) {\n"
+                "                particles.setBounds(bounds);\n"
+                "                particles.process();\n"
+                "                particles.draw(canvas, Theme.multAlpha(lastColor == null ? 0xFFFFFFFF : lastColor, particlesAlpha));\n"
+                "                Choreographer60FpsContent.getInstance().addFrameCallback(invalidateRunnable, 15);\n"
+                "            } else {\n"
+                "                Choreographer60FpsContent.getInstance().removeFrameCallback(invalidateRunnable);\n"
+                "            }",
+            ],
+            "            // COLGRAM_CG64_CRYOCORE_EMOJI_PARTICLE_GATE = 1\n"
+            "            if (particlesAlpha > 0 && particles != null) {\n"
+            "                particles.setBounds(bounds);\n"
+            "                particles.process();\n"
+            "                particles.draw(canvas, Theme.multAlpha(lastColor == null ? 0xFFFFFFFF : lastColor, particlesAlpha));\n"
+            "                boolean colgramCanTick = attached\n"
+            "                        && !org.telegram.messenger.ApplicationLoader.mainInterfacePaused\n"
+            "                        && (parentView == null || (parentView.isAttachedToWindow() && parentView.getVisibility() == View.VISIBLE && parentView.isShown()));\n"
+            "                if (colgramCanTick) {\n"
+            "                    Choreographer60FpsContent.getInstance().addFrameCallback(invalidateRunnable, 15);\n"
+            "                } else {\n"
+            "                    Choreographer60FpsContent.getInstance().removeFrameCallback(invalidateRunnable);\n"
+            "                }\n"
+            "            } else {\n"
+            "                Choreographer60FpsContent.getInstance().removeFrameCallback(invalidateRunnable);\n"
+            "            }",
+            "AnimatedEmojiDrawable gate SwapAnimatedEmojiDrawable particle callback (CG64 CG62-safe)",
+            marker="COLGRAM_CG64_CRYOCORE_EMOJI_PARTICLE_GATE = 1",
+            eol_patch_fn=eol_patch_fn,
+        )
+
+    return changed
+
+
+def _patch_dialog_cell_savelayer(repo_path: str, eol_patch_fn=None) -> bool:
+    path = os.path.join(
+        repo_path,
+        "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "Cells",
+        "DialogCell.java",
+    )
+    if not os.path.isfile(path):
+        return False
+    return _patch_once(
+        path,
+        [
+            "                    canvas.saveLayerAlpha(0, 0, getMeasuredWidth(), getMeasuredHeight(), 255, Canvas.ALL_SAVE_FLAG);\n"
+            "                    canvas.clipRect(nameLeft, 0, nameLeft + nameWidth, getMeasuredHeight());",
+        ],
+        "                    // COLGRAM_CG64_CRYOCORE_DIALOG_SAVELAYER = 1\n"
+        "                    int colgramNameH = Math.max(dp(24), nameLayout.getHeight() + dp(4));\n"
+        "                    int colgramSaveTop = Math.max(0, nameTop - dp(2));\n"
+        "                    int colgramSaveBottom = Math.min(getMeasuredHeight(), nameTop + colgramNameH);\n"
+        "                    int colgramSaveLeft = Math.max(0, nameLeft);\n"
+        "                    int colgramSaveRight = Math.min(getMeasuredWidth(), nameLeft + nameWidth);\n"
+        "                    canvas.saveLayerAlpha(colgramSaveLeft, colgramSaveTop, colgramSaveRight, colgramSaveBottom, 255, Canvas.ALL_SAVE_FLAG);\n"
+        "                    canvas.clipRect(colgramSaveLeft, colgramSaveTop, colgramSaveRight, colgramSaveBottom);",
+        "DialogCell tighten saveLayerAlpha bounds on truncated chat titles (CG64)",
+        marker="COLGRAM_CG64_CRYOCORE_DIALOG_SAVELAYER = 1",
+        eol_patch_fn=eol_patch_fn,
+    )
+
+
+def _patch_chat_activity(repo_path: str, eol_patch_fn=None) -> bool:
+    path = os.path.join(
+        repo_path,
+        "TMessagesProj", "src", "main", "java", "org", "telegram", "ui",
+        "ChatActivity.java",
+    )
+    if not os.path.isfile(path):
+        return False
+    changed = False
+
+    # [TOP-7] Gate skeleton MotionBackgroundDrawable indeterminate spin & cap refresh at ~30fps
+    changed |= _patch_once(
+        path,
+        [
+            "            if (wallpaper instanceof MotionBackgroundDrawable) {\n"
+            "                MotionBackgroundDrawable motion = (MotionBackgroundDrawable) wallpaper;\n"
+            "                if (((MotionBackgroundDrawable) wallpaper).isIndeterminateAnimation() != rotate) {\n"
+            "                    if (!rotate) {\n"
+            "                        motion.generateNextGradient();\n"
+            "                    }\n"
+            "                    motion.setIndeterminateAnimation(rotate);\n"
+            "                    motion.setIndeterminateSpeedScale(rotate ? 1.5f : 1f);\n"
+            "                    motion.updateAnimation();\n"
+            "                } else if (rotate) {\n"
+            "                    motion.updateAnimation();\n"
+            "                }\n"
+            "            }",
+        ],
+        "            // COLGRAM_CG64_CRYOCORE_SKELETON_MOTION = 1\n"
+        "            if (wallpaper instanceof MotionBackgroundDrawable) {\n"
+        "                MotionBackgroundDrawable motion = (MotionBackgroundDrawable) wallpaper;\n"
+        "                boolean colgramAllowSkeletonMotion = rotate\n"
+        "                        && !org.telegram.messenger.ApplicationLoader.mainInterfacePaused\n"
+        "                        && org.colgram.core.ColgramOptimizer.snapshotMotionState(getContext());\n"
+        "                if (motion.isIndeterminateAnimation() != colgramAllowSkeletonMotion) {\n"
+        "                    if (!colgramAllowSkeletonMotion && motion.isIndeterminateAnimation()) {\n"
+        "                        motion.generateNextGradient();\n"
+        "                    }\n"
+        "                    motion.setIndeterminateAnimation(colgramAllowSkeletonMotion);\n"
+        "                    motion.setIndeterminateSpeedScale(colgramAllowSkeletonMotion ? 1.0f : 1f);\n"
+        "                    motion.updateAnimation();\n"
+        "                } else if (colgramAllowSkeletonMotion) {\n"
+        "                    long colgramNowMs = android.os.SystemClock.uptimeMillis();\n"
+        "                    if (colgramNowMs - colgramLastSkeletonAnimMs >= 33L) {\n"
+        "                        colgramLastSkeletonAnimMs = colgramNowMs;\n"
+        "                        motion.updateAnimation();\n"
+        "                    }\n"
+        "                }\n"
+        "            }",
+        "ChatActivity gate skeleton MotionBackgroundDrawable spin at <=30fps (CG64)",
+        marker="COLGRAM_CG64_CRYOCORE_SKELETON_MOTION = 1",
+        eol_patch_fn=eol_patch_fn,
+    )
+
+    changed |= _patch_once(
+        path,
+        [
+            "    private ColgramAiOrbView colgramAiOrb;",
+        ],
+        "    private ColgramAiOrbView colgramAiOrb;\n"
+        "    private long colgramLastSkeletonAnimMs;",
+        "ChatActivity add colgramLastSkeletonAnimMs field (CG64)",
+        marker="private long colgramLastSkeletonAnimMs;",
+        eol_patch_fn=eol_patch_fn,
+    )
+
+    # [#1977 #15] Instantiate local ColgramAiOrbView ONLY when useLocalOrb == true
+    changed |= _patch_once(
+        path,
+        [
+            "        if (org.colgram.core.ColgramBuildFlags.KOLITI_ENABLED) {\n"
+            "            colgramAiOrb = new ColgramAiOrbView(context);\n"
+            "            boolean useLocalOrb = ColgramGlobalOrbController.getInstance() == null;\n"
+            "            colgramAiOrb.setVisibility(useLocalOrb && org.colgram.core.ColgramAiConfig.isOrbEnabled(context) && !inPreviewMode && !isInsideContainer ? View.VISIBLE : View.GONE);\n"
+            "            colgramAiOrb.setOnOrbClickListener(() -> ColgramAiSheet.show(ChatActivity.this, ChatActivity.this, colgramAiOrb));\n"
+            "            contentView.addView(colgramAiOrb, LayoutHelper.createFrame(54, 54, Gravity.LEFT | Gravity.BOTTOM, 10, 0, 0, 0));\n"
+            "        }",
+        ],
+        "        // COLGRAM_CG64_CRYOCORE_LAZY_LOCAL_ORB = 1\n"
+        "        if (org.colgram.core.ColgramBuildFlags.KOLITI_ENABLED) {\n"
+        "            boolean useLocalOrb = ColgramGlobalOrbController.getInstance() == null;\n"
+        "            if (useLocalOrb) {\n"
+        "                colgramAiOrb = new ColgramAiOrbView(context);\n"
+        "                colgramAiOrb.setVisibility(org.colgram.core.ColgramAiConfig.isOrbEnabled(context) && !inPreviewMode && !isInsideContainer ? View.VISIBLE : View.GONE);\n"
+        "                colgramAiOrb.setOnOrbClickListener(() -> ColgramAiSheet.show(ChatActivity.this, ChatActivity.this, colgramAiOrb));\n"
+        "                contentView.addView(colgramAiOrb, LayoutHelper.createFrame(54, 54, Gravity.LEFT | Gravity.BOTTOM, 10, 0, 0, 0));\n"
+        "            } else {\n"
+        "                colgramAiOrb = null;\n"
+        "            }\n"
+        "        }",
+        "ChatActivity instantiate local ColgramAiOrbView only when useLocalOrb (CG64)",
+        marker="COLGRAM_CG64_CRYOCORE_LAZY_LOCAL_ORB = 1",
+        eol_patch_fn=eol_patch_fn,
+    )
+
+    return changed
+
+
+def apply_cg64_cryocore_patches(repo_path: str, eol_patch_fn=None) -> bool:
+    """Apply all CG64 CryoDisplay & Koliti orb init patches idempotently."""
+    changed = False
+    changed |= _patch_choreographer(repo_path, eol_patch_fn=eol_patch_fn)
+    changed |= _patch_edit_text_blink(repo_path, eol_patch_fn=eol_patch_fn)
+    changed |= _patch_adaptive_hz_hooks(repo_path, eol_patch_fn=eol_patch_fn)
+    changed |= _patch_blur3_and_liquid_glass(repo_path, eol_patch_fn=eol_patch_fn)
+    changed |= _patch_rlottie_and_emoji(repo_path, eol_patch_fn=eol_patch_fn)
+    changed |= _patch_dialog_cell_savelayer(repo_path, eol_patch_fn=eol_patch_fn)
+    changed |= _patch_chat_activity(repo_path, eol_patch_fn=eol_patch_fn)
+    return changed
+
+
+if __name__ == "__main__":
+    import sys
+
+    target = sys.argv[1] if len(sys.argv) > 1 else os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "Telegram-Src"
+    )
+    did_change = apply_cg64_cryocore_patches(target)
+    print(f"[+] cg64_cryocore_patches applied (changed={did_change})")

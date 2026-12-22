@@ -6155,7 +6155,9 @@ def _patch_connections_manager(repo_path: str, eol_patch_fn=None) -> bool:
             "                        colgramEnsurePushConnectionEnabled(true);\n"
             "                    } catch (Throwable ignored) {}\n"
             "                }\n"
-            "                native_resumeNetwork(currentAccount, false);\n"
+            "                // colgram-cg64-screenon-partial-wake\n"
+            "                boolean colgramWakePartial = !colgramBroadcastWake && !colgramWakeHasBots;\n"
+            "                native_resumeNetwork(currentAccount, colgramWakePartial);\n"
             "                checkConnection();\n"
             "            } else if (org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled() || isPushConnectionEnabled()) {\n"
             "                try {\n"
@@ -6176,25 +6178,40 @@ def _patch_connections_manager(repo_path: str, eol_patch_fn=None) -> bool:
             "                    || (colgramPauseCtx != null && !android.text.TextUtils.isEmpty(org.colgram.core.ColgramBotSync.getBotToken(colgramPauseCtx, currentAccount)));\n"
             "            // colgram-cg47-pause-generic-in-bg (superseded by cg50)\n"
             "            // colgram-cg50-alwaysbg-keep-generic-alive\n"
-            "            boolean colgramAlwaysBgKeep = org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled()\n"
-            "                    && (colgramPauseCtx == null\n"
-            "                        || !org.colgram.core.ColgramOptimizer.shouldThrottleBackgroundNetwork(colgramPauseCtx));\n"
-            "            boolean colgramKeepGenericAlive = org.colgram.core.ColgramOptimizer.shouldKeepBackgroundNetwork(\n"
-            "                            colgramPauseCtx, colgramHasBots, colgramBroadcastActive)\n"
-            "                    || colgramAlwaysBgKeep\n"
-            "                    || (!byScreenState && ApplicationLoader.isScreenOn\n"
-            "                        && (colgramPauseCtx == null\n"
-            "                            || !org.colgram.core.ColgramOptimizer.shouldThrottleBackgroundNetwork(colgramPauseCtx)));\n"
-            "            if (!colgramKeepGenericAlive) {\n"
+            "            // colgram-cg64-push-armed-adaptive-pause\n"
+            "            boolean colgramScreenOffPause = byScreenState && value || !ApplicationLoader.isScreenOn;\n"
+            "            boolean colgramMustKeepGeneric = colgramBroadcastActive\n"
+            "                    || (colgramHasBots\n"
+            "                        && org.colgram.core.ColgramOptimizer.shouldKeepBackgroundNetwork(\n"
+            "                                colgramPauseCtx, true, false));\n"
+            "            boolean colgramKeepGenericAlive = colgramMustKeepGeneric\n"
+            "                    || (!colgramScreenOffPause && !byScreenState && ApplicationLoader.isScreenOn\n"
+            "                        && org.colgram.core.ColgramOptimizer.shouldKeepBackgroundNetwork(\n"
+            "                                colgramPauseCtx, colgramHasBots, colgramBroadcastActive));\n"
+            "            if (colgramScreenOffPause && !colgramMustKeepGeneric) {\n"
+            "                org.telegram.messenger.AndroidUtilities.cancelRunOnUIThread(colgramGracePauseRunnable);\n"
             "                if (lastPauseTime == 0) {\n"
             "                    lastPauseTime = System.currentTimeMillis();\n"
             "                }\n"
             "                native_pauseNetwork(currentAccount);\n"
+            "            } else if (!colgramKeepGenericAlive) {\n"
+            "                org.telegram.messenger.AndroidUtilities.cancelRunOnUIThread(colgramGracePauseRunnable);\n"
+            "                if (lastPauseTime == 0) {\n"
+            "                    lastPauseTime = System.currentTimeMillis();\n"
+            "                }\n"
+            "                native_pauseNetwork(currentAccount);\n"
+            "            } else if (!colgramMustKeepGeneric) {\n"
+            "                // Screen-ON in another app: keep Generic briefly (50s grace) to avoid CG50 quick-switch drop,\n"
+            "                // then pause Generic while keeping ConnectionTypePush armed for <1s instant pushes.\n"
+            "                org.telegram.messenger.AndroidUtilities.cancelRunOnUIThread(colgramGracePauseRunnable);\n"
+            "                org.telegram.messenger.AndroidUtilities.runOnUIThread(colgramGracePauseRunnable, 50_000L);\n"
             "            } else if (lastPauseTime != 0) {\n"
+            "                org.telegram.messenger.AndroidUtilities.cancelRunOnUIThread(colgramGracePauseRunnable);\n"
             "                lastPauseTime = 0;\n"
             "                native_resumeNetwork(currentAccount, false);\n"
             "            }\n"
             "        } else {\n"
+            "            org.telegram.messenger.AndroidUtilities.cancelRunOnUIThread(colgramGracePauseRunnable);\n"
             "            if (appPaused) {\n"
             "                return;\n"
             "            }\n"
@@ -7028,32 +7045,54 @@ def _patch_cg46_connections_manager(repo_path: str, eol_patch_fn=None) -> bool:
             "                        mc.getDifference();\n"
             "                        if (!ApplicationLoader.mainInterfacePaused) {\n"
             "                            mc.colgramKickActiveShortPollChannels();\n"
-            "                        } else if (org.colgram.core.ColgramConfig.isAntiDeleteEnabled()\n"
-            "                                && org.colgram.core.ColgramTrafficSaver.isPreserveAntiDeleteMedia(ApplicationLoader.applicationContext)) {\n"
-            "                            org.telegram.messenger.AndroidUtilities.runOnUIThread(() -> {\n"
-            "                                org.telegram.messenger.DownloadController.getInstance(currentAccount).colgramTriggerAntiDeleteDownloads(\n"
-            "                                        org.telegram.messenger.DownloadController.AUTODOWNLOAD_TYPE_PHOTO\n"
-            "                                                | org.telegram.messenger.DownloadController.AUTODOWNLOAD_TYPE_AUDIO\n"
-            "                                                | org.telegram.messenger.DownloadController.AUTODOWNLOAD_TYPE_VIDEO);\n"
-            "                            });\n"
             "                        }\n"
             "                    }\n"
             "                });\n"
             "            }"
         ),
-        "ConnectionsManager instant first push wake (0ms), 1s back-to-back throttle, and background Anti-Delete download nudge (CG47)",
+        "ConnectionsManager instant first push wake (0ms), 1s back-to-back throttle (CG47+CG64; anti-delete downloads triggered on real DB writes)",
         eol_patch_fn=eol_patch_fn,
         marker="// colgram-cg47-push-wake-1s",
     )
     changed |= _patch_eol_variants(
         path,
         [
-            "DownloadController.getInstance(currentAccount).newDownloadObjectsAvailable(",
+            (
+                "                        if (!ApplicationLoader.mainInterfacePaused) {\n"
+                "                            mc.colgramKickActiveShortPollChannels();\n"
+                "                        } else if (org.colgram.core.ColgramConfig.isAntiDeleteEnabled()\n"
+                "                                && org.colgram.core.ColgramTrafficSaver.isPreserveAntiDeleteMedia(ApplicationLoader.applicationContext)) {\n"
+                "                            org.telegram.messenger.AndroidUtilities.runOnUIThread(() -> {\n"
+                "                                org.telegram.messenger.DownloadController.getInstance(currentAccount).colgramTriggerAntiDeleteDownloads(\n"
+                "                                        org.telegram.messenger.DownloadController.AUTODOWNLOAD_TYPE_PHOTO\n"
+                "                                                | org.telegram.messenger.DownloadController.AUTODOWNLOAD_TYPE_AUDIO\n"
+                "                                                | org.telegram.messenger.DownloadController.AUTODOWNLOAD_TYPE_VIDEO);\n"
+                "                            });\n"
+                "                        }"
+            ),
+            (
+                "                        if (!ApplicationLoader.mainInterfacePaused) {\n"
+                "                            mc.colgramKickActiveShortPollChannels();\n"
+                "                        } else if (org.colgram.core.ColgramConfig.isAntiDeleteEnabled()\n"
+                "                                && org.colgram.core.ColgramTrafficSaver.isPreserveAntiDeleteMedia(ApplicationLoader.applicationContext)) {\n"
+                "                            org.telegram.messenger.AndroidUtilities.runOnUIThread(() -> {\n"
+                "                                org.telegram.messenger.DownloadController.getInstance(currentAccount).newDownloadObjectsAvailable(\n"
+                "                                        org.telegram.messenger.DownloadController.AUTODOWNLOAD_TYPE_PHOTO\n"
+                "                                                | org.telegram.messenger.DownloadController.AUTODOWNLOAD_TYPE_AUDIO\n"
+                "                                                | org.telegram.messenger.DownloadController.AUTODOWNLOAD_TYPE_VIDEO);\n"
+                "                            });\n"
+                "                        }"
+            ),
         ],
-        "DownloadController.getInstance(currentAccount).colgramTriggerAntiDeleteDownloads(",
-        "ConnectionsManager call public colgramTriggerAntiDeleteDownloads helper (CG47)",
+        (
+            "                        // colgram-cg64-no-speculative-push-antidelete-scan\n"
+            "                        if (!ApplicationLoader.mainInterfacePaused) {\n"
+            "                            mc.colgramKickActiveShortPollChannels();\n"
+            "                        }"
+        ),
+        "ConnectionsManager.onInternalPushReceived remove speculative 3x SQLite anti-delete download scan (moved to MessagesStorage.putMessagesInternal) (CG64)",
         eol_patch_fn=eol_patch_fn,
-        marker="DownloadController.getInstance(currentAccount).colgramTriggerAntiDeleteDownloads(",
+        marker="// colgram-cg64-no-speculative-push-antidelete-scan",
     )
     changed |= _patch_eol_variants(
         path,
@@ -7234,6 +7273,30 @@ def _patch_cg46_connections_manager(repo_path: str, eol_patch_fn=None) -> bool:
         path,
         [
             (
+                "            // colgram-cg47-pause-generic-in-bg (superseded by cg50)\n"
+                "            // colgram-cg50-alwaysbg-keep-generic-alive\n"
+                "            boolean colgramAlwaysBgKeep = org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled()\n"
+                "                    && (colgramPauseCtx == null\n"
+                "                        || !org.colgram.core.ColgramOptimizer.shouldThrottleBackgroundNetwork(colgramPauseCtx));\n"
+                "            boolean colgramKeepGenericAlive = org.colgram.core.ColgramOptimizer.shouldKeepBackgroundNetwork(\n"
+                "                            colgramPauseCtx, colgramHasBots, colgramBroadcastActive)\n"
+                "                    || colgramAlwaysBgKeep\n"
+                "                    || (!byScreenState && ApplicationLoader.isScreenOn\n"
+                "                        && (colgramPauseCtx == null\n"
+                "                            || !org.colgram.core.ColgramOptimizer.shouldThrottleBackgroundNetwork(colgramPauseCtx)));\n"
+                "            if (!colgramKeepGenericAlive) {\n"
+                "                if (lastPauseTime == 0) {\n"
+                "                    lastPauseTime = System.currentTimeMillis();\n"
+                "                }\n"
+                "                native_pauseNetwork(currentAccount);\n"
+                "            } else if (lastPauseTime != 0) {\n"
+                "                lastPauseTime = 0;\n"
+                "                native_resumeNetwork(currentAccount, false);\n"
+                "            }\n"
+                "        } else {\n"
+                "            if (appPaused) {"
+            ),
+            (
                 "            // colgram-cg47-pause-generic-in-bg\n"
                 "            boolean colgramKeepGenericAlive = colgramBroadcastActive\n"
                 "                    || (colgramHasBots\n"
@@ -7244,34 +7307,125 @@ def _patch_cg46_connections_manager(repo_path: str, eol_patch_fn=None) -> bool:
                 "                    lastPauseTime = System.currentTimeMillis();\n"
                 "                }\n"
                 "                native_pauseNetwork(currentAccount);\n"
-                "            }"
+                "            }\n"
+                "        } else {\n"
+                "            if (appPaused) {"
             ),
         ],
         (
             "            // colgram-cg47-pause-generic-in-bg (superseded by cg50)\n"
             "            // colgram-cg50-alwaysbg-keep-generic-alive\n"
-            "            boolean colgramAlwaysBgKeep = org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled()\n"
-            "                    && (colgramPauseCtx == null\n"
-            "                        || !org.colgram.core.ColgramOptimizer.shouldThrottleBackgroundNetwork(colgramPauseCtx));\n"
-            "            boolean colgramKeepGenericAlive = org.colgram.core.ColgramOptimizer.shouldKeepBackgroundNetwork(\n"
-            "                            colgramPauseCtx, colgramHasBots, colgramBroadcastActive)\n"
-            "                    || colgramAlwaysBgKeep\n"
-            "                    || (!byScreenState && ApplicationLoader.isScreenOn\n"
-            "                        && (colgramPauseCtx == null\n"
-            "                            || !org.colgram.core.ColgramOptimizer.shouldThrottleBackgroundNetwork(colgramPauseCtx)));\n"
-            "            if (!colgramKeepGenericAlive) {\n"
+            "            // colgram-cg64-push-armed-adaptive-pause\n"
+            "            boolean colgramScreenOffPause = byScreenState && value || !ApplicationLoader.isScreenOn;\n"
+            "            boolean colgramMustKeepGeneric = colgramBroadcastActive\n"
+            "                    || (colgramHasBots\n"
+            "                        && org.colgram.core.ColgramOptimizer.shouldKeepBackgroundNetwork(\n"
+            "                                colgramPauseCtx, true, false));\n"
+            "            boolean colgramKeepGenericAlive = colgramMustKeepGeneric\n"
+            "                    || (!colgramScreenOffPause && !byScreenState && ApplicationLoader.isScreenOn\n"
+            "                        && org.colgram.core.ColgramOptimizer.shouldKeepBackgroundNetwork(\n"
+            "                                colgramPauseCtx, colgramHasBots, colgramBroadcastActive));\n"
+            "            if (colgramScreenOffPause && !colgramMustKeepGeneric) {\n"
+            "                org.telegram.messenger.AndroidUtilities.cancelRunOnUIThread(colgramGracePauseRunnable);\n"
             "                if (lastPauseTime == 0) {\n"
             "                    lastPauseTime = System.currentTimeMillis();\n"
             "                }\n"
             "                native_pauseNetwork(currentAccount);\n"
+            "            } else if (!colgramKeepGenericAlive) {\n"
+            "                org.telegram.messenger.AndroidUtilities.cancelRunOnUIThread(colgramGracePauseRunnable);\n"
+            "                if (lastPauseTime == 0) {\n"
+            "                    lastPauseTime = System.currentTimeMillis();\n"
+            "                }\n"
+            "                native_pauseNetwork(currentAccount);\n"
+            "            } else if (!colgramMustKeepGeneric) {\n"
+            "                org.telegram.messenger.AndroidUtilities.cancelRunOnUIThread(colgramGracePauseRunnable);\n"
+            "                org.telegram.messenger.AndroidUtilities.runOnUIThread(colgramGracePauseRunnable, 50_000L);\n"
             "            } else if (lastPauseTime != 0) {\n"
+            "                org.telegram.messenger.AndroidUtilities.cancelRunOnUIThread(colgramGracePauseRunnable);\n"
             "                lastPauseTime = 0;\n"
             "                native_resumeNetwork(currentAccount, false);\n"
-            "            }"
+            "            }\n"
+            "        } else {\n"
+            "            org.telegram.messenger.AndroidUtilities.cancelRunOnUIThread(colgramGracePauseRunnable);\n"
+            "            if (appPaused) {"
         ),
-        "ConnectionsManager upgrade CG47 pause-generic-in-bg to CG50 always-background + screen-on transient keepalive",
+        "ConnectionsManager upgrade setAppPaused to CG64 Push-Armed Adaptive Pause (screen-off immediate Push-only pause, screen-ON 50s grace)",
         eol_patch_fn=eol_patch_fn,
-        marker="// colgram-cg50-alwaysbg-keep-generic-alive",
+        marker="// colgram-cg64-push-armed-adaptive-pause",
+    )
+    changed |= _patch_eol_variants(
+        path,
+        [
+            (
+                "            if (colgramAlwaysBgWake) {\n"
+                "                if (org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled() || isPushConnectionEnabled()) {\n"
+                "                    try {\n"
+                "                        colgramEnsurePushConnectionEnabled(true);\n"
+                "                    } catch (Throwable ignored) {}\n"
+                "                }\n"
+                "                native_resumeNetwork(currentAccount, false);\n"
+                "                checkConnection();\n"
+                "            } else if (org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled() || isPushConnectionEnabled()) {"
+            ),
+        ],
+        (
+            "            if (colgramAlwaysBgWake) {\n"
+            "                if (org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled() || isPushConnectionEnabled()) {\n"
+            "                    try {\n"
+            "                        colgramEnsurePushConnectionEnabled(true);\n"
+            "                    } catch (Throwable ignored) {}\n"
+            "                }\n"
+            "                // colgram-cg64-screenon-partial-wake\n"
+            "                boolean colgramWakePartial = !colgramBroadcastWake && !colgramWakeHasBots;\n"
+            "                native_resumeNetwork(currentAccount, colgramWakePartial);\n"
+            "                checkConnection();\n"
+            "            } else if (org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled() || isPushConnectionEnabled()) {"
+        ),
+        "ConnectionsManager setAppPaused screen-ON background wake uses partial=true when no bot/broadcast active (CG64)",
+        eol_patch_fn=eol_patch_fn,
+        marker="// colgram-cg64-screenon-partial-wake",
+    )
+    changed |= _patch_eol_variants(
+        path,
+        [
+            "    private int appResumeCount;",
+        ],
+        (
+            "    private int appResumeCount;\n"
+            "    // colgram-cg64-grace-pause-helper\n"
+            "    private final Runnable colgramGracePauseRunnable = () -> {\n"
+            "        if (appResumeCount != 0 || !appPaused) {\n"
+            "            return;\n"
+            "        }\n"
+            "        android.content.Context colgramCtx = ApplicationLoader.applicationContext;\n"
+            "        boolean colgramBroadcastActive = org.colgram.core.ColgramColemailerEngine.isBackgroundBroadcastActive();\n"
+            "        boolean colgramHasBots = (getUserConfig().getCurrentUser() != null && getUserConfig().getCurrentUser().bot)\n"
+            "                || (colgramCtx != null && !android.text.TextUtils.isEmpty(org.colgram.core.ColgramBotSync.getBotToken(colgramCtx, currentAccount)));\n"
+            "        if (colgramBroadcastActive || (colgramHasBots && org.colgram.core.ColgramOptimizer.shouldKeepBackgroundNetwork(colgramCtx, true, false))) {\n"
+            "            return;\n"
+            "        }\n"
+            "        if (org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled() || isPushConnectionEnabled()) {\n"
+            "            try {\n"
+            "                colgramEnsurePushConnectionEnabled(true);\n"
+            "            } catch (Throwable ignored) {}\n"
+            "        }\n"
+            "        if (lastPauseTime == 0) {\n"
+            "            lastPauseTime = System.currentTimeMillis();\n"
+            "        }\n"
+            "        native_pauseNetwork(currentAccount);\n"
+            "    };\n"
+            "\n"
+            "    public boolean colgramPauseIfStillResumed() {\n"
+            "        if (appResumeCount > 0) {\n"
+            "            setAppPaused(true, false);\n"
+            "            return true;\n"
+            "        }\n"
+            "        return false;\n"
+            "    }"
+        ),
+        "ConnectionsManager add CG64 screen-ON 50s grace pause runnable and colgramPauseIfStillResumed helper",
+        eol_patch_fn=eol_patch_fn,
+        marker="// colgram-cg64-grace-pause-helper",
     )
     changed |= _patch_eol_variants(
         path,
@@ -7283,12 +7437,40 @@ def _patch_cg46_connections_manager(repo_path: str, eol_patch_fn=None) -> bool:
             "        colgramEnsureMainDcHealthCallback();\n"
             "        native_resumeNetwork(currentAccount, true);\n"
             "    }",
+            (
+                "    private volatile long colgramLastFullResumeMs = 0L;\n\n"
+                "    public void resumeNetworkMaybe() {\n"
+                "        colgramEnsureMainDcHealthCallback();\n"
+                "        // colgram-cg50-resume-full-when-alwaysbg\n"
+                "        android.content.Context colgramCtx = ApplicationLoader.applicationContext;\n"
+                "        boolean colgramAlwaysBg = org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled()\n"
+                "                && (colgramCtx == null\n"
+                "                    || !org.colgram.core.ColgramOptimizer.shouldThrottleBackgroundNetwork(colgramCtx));\n"
+                "        boolean colgramFullResume = false;\n"
+                "        if (colgramAlwaysBg) {\n"
+                "            long colgramNowMs = android.os.SystemClock.elapsedRealtime();\n"
+                "            long colgramPrevMs = colgramLastFullResumeMs;\n"
+                "            if (lastPauseTime != 0 || colgramPrevMs <= 0L || colgramNowMs < colgramPrevMs || (colgramNowMs - colgramPrevMs) >= 10_000L) {\n"
+                "                colgramLastFullResumeMs = colgramNowMs;\n"
+                "                lastPauseTime = 0;\n"
+                "                colgramFullResume = true;\n"
+                "            }\n"
+                "        }\n"
+                "        native_resumeNetwork(currentAccount, !colgramFullResume);\n"
+                "    }"
+            ),
         ],
         (
             "    private volatile long colgramLastFullResumeMs = 0L;\n\n"
             "    public void resumeNetworkMaybe() {\n"
             "        colgramEnsureMainDcHealthCallback();\n"
             "        // colgram-cg50-resume-full-when-alwaysbg\n"
+            "        // colgram-cg64-partial-resume-in-bg\n"
+            "        boolean colgramBroadcastActive = org.colgram.core.ColgramColemailerEngine.isBackgroundBroadcastActive();\n"
+            "        if (ApplicationLoader.mainInterfacePaused && !colgramBroadcastActive) {\n"
+            "            native_resumeNetwork(currentAccount, true);\n"
+            "            return;\n"
+            "        }\n"
             "        android.content.Context colgramCtx = ApplicationLoader.applicationContext;\n"
             "        boolean colgramAlwaysBg = org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled()\n"
             "                && (colgramCtx == null\n"
@@ -7306,9 +7488,37 @@ def _patch_cg46_connections_manager(repo_path: str, eol_patch_fn=None) -> bool:
             "        native_resumeNetwork(currentAccount, !colgramFullResume);\n"
             "    }"
         ),
-        "ConnectionsManager ensure Main-DC health callback & full resumeNetwork(false) under always-bg (CG46+CG50)",
+        "ConnectionsManager resumeNetworkMaybe use partial=true when mainInterfacePaused && !colgramBroadcastActive (CG46+CG50+CG64)",
         eol_patch_fn=eol_patch_fn,
-        marker="// colgram-cg50-resume-full-when-alwaysbg",
+        marker="// colgram-cg64-partial-resume-in-bg",
+    )
+    # Also ensure colgramProbeSingleAccountHealth idle keepalive does not permanently clear lastPauseTime when paused in background
+    changed |= _patch_eol_variants(
+        path,
+        [
+            (
+                "                        // Triggers native TL_ping_delay_disconnect on ConnectionTypeGeneric\n"
+                "                        // (colgram-cg43-wake-ping-main-dc) without getDifference() spam or\n"
+                "                        // leaking a Java TL_ping in runningRequests (TL_pong is consumed natively).\n"
+                "                        cm.lastPauseTime = 0;\n"
+                "                        native_resumeNetwork(targetAcc, false);"
+            ),
+        ],
+        (
+            "                        // Triggers native TL_ping_delay_disconnect on ConnectionTypeGeneric\n"
+            "                        // (colgram-cg43-wake-ping-main-dc) without getDifference() spam or\n"
+            "                        // leaking a Java TL_ping in runningRequests (TL_pong is consumed natively).\n"
+            "                        // colgram-cg64-idle-keepalive-partial-bg\n"
+            "                        boolean colgramPartialIdle = ApplicationLoader.mainInterfacePaused\n"
+            "                                && !org.colgram.core.ColgramColemailerEngine.isBackgroundBroadcastActive();\n"
+            "                        if (!colgramPartialIdle) {\n"
+            "                            cm.lastPauseTime = 0;\n"
+            "                        }\n"
+            "                        native_resumeNetwork(targetAcc, colgramPartialIdle);"
+        ),
+        "ConnectionsManager keep idleKeepalive ping partial while mainInterfacePaused (CG64)",
+        eol_patch_fn=eol_patch_fn,
+        marker="// colgram-cg64-idle-keepalive-partial-bg",
     )
     return changed
 

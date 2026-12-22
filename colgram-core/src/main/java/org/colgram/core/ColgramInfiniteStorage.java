@@ -25,6 +25,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.zip.Deflater;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
 
@@ -47,7 +48,8 @@ public final class ColgramInfiniteStorage {
     public static final long AUTO_PIN_MAX_AGE_MS = 7L * 24L * 3600_000L;
     public static final long AUTO_PIN_MAX_BUDGET_BYTES = 256L * 1024L * 1024L;
     public static final long AUTO_PIN_LOW_DISK_FLOOR_BYTES = 512L * 1024L * 1024L;
-    public static final long PIN_FLUSH_DEBOUNCE_MS = 5_000L;
+    public static final long PIN_FLUSH_DEBOUNCE_MS = 30_000L;
+    public static final long LOW_DISK_CACHE_TTL_MS = 30_000L;
 
     private static final String PINS_FILE_NAME = "colgram_antidelete_pins_v1.tsv.gz";
 
@@ -92,6 +94,7 @@ public final class ColgramInfiniteStorage {
 
     private static final Object PIN_LOCK = new Object();
     private static final ConcurrentHashMap<String, AntiDeletePin> pinnedByPath = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Long, Set<String>> pinnedPathsByDialogBucket = new ConcurrentHashMap<>();
     private static final AtomicBoolean pinsDirty = new AtomicBoolean(false);
     private static final AtomicBoolean pinFlushScheduled = new AtomicBoolean(false);
     private static volatile ScheduledFuture<?> pendingPinFlushFuture;
@@ -99,6 +102,55 @@ public final class ColgramInfiniteStorage {
     private static volatile File pinsFile;
     private static volatile boolean pinsLoaded = false;
     private static volatile long testAvailableDiskBytesOverride = -1L;
+    private static volatile boolean cachedLowDiskBreached = false;
+    private static volatile long cachedLowDiskCheckedAtMs = 0L;
+
+    /** Canonical dialog bucket key so Bot-API (-100...), negative channelId, and +channelId share one bucket. */
+    private static long canonicalDialogBucketKey(long dialogId) {
+        if (dialogId == 0L) return 0L;
+        if (ColgramHookHandler.isEncryptedDialogId(dialogId)) {
+            return dialogId;
+        }
+        long norm = normalizeChannelDialogId(dialogId);
+        if (norm == Long.MIN_VALUE) return norm;
+        return Math.abs(norm);
+    }
+
+    private static void indexPinPath(AntiDeletePin pin) {
+        if (pin == null || pin.dialogId == 0L || pin.normalizedPath == null || pin.normalizedPath.isEmpty()) return;
+        long bucket = canonicalDialogBucketKey(pin.dialogId);
+        pinnedPathsByDialogBucket
+                .computeIfAbsent(bucket, k -> ConcurrentHashMap.newKeySet())
+                .add(pin.normalizedPath);
+    }
+
+    private static void unindexPinPath(AntiDeletePin pin) {
+        if (pin == null || pin.dialogId == 0L || pin.normalizedPath == null || pin.normalizedPath.isEmpty()) return;
+        long bucket = canonicalDialogBucketKey(pin.dialogId);
+        Set<String> set = pinnedPathsByDialogBucket.get(bucket);
+        if (set != null) {
+            set.remove(pin.normalizedPath);
+            if (set.isEmpty()) {
+                pinnedPathsByDialogBucket.remove(bucket, set);
+            }
+        }
+    }
+
+    private static void putPinWithIndex(String norm, AntiDeletePin next) {
+        AntiDeletePin prev = pinnedByPath.put(norm, next);
+        if (prev != null && canonicalDialogBucketKey(prev.dialogId) != canonicalDialogBucketKey(next.dialogId)) {
+            unindexPinPath(prev);
+        }
+        indexPinPath(next);
+    }
+
+    private static boolean removePinWithIndex(String norm, AntiDeletePin expected) {
+        boolean removed = pinnedByPath.remove(norm, expected);
+        if (removed) {
+            unindexPinPath(expected);
+        }
+        return removed;
+    }
 
     private static int normAccount(int account) {
         return account >= 0 && account < 16 ? account : 0;
@@ -111,26 +163,38 @@ public final class ColgramInfiniteStorage {
     /** Pure-JVM test helper to simulate available disk space for the StatFs safety floor. */
     public static void setAvailableDiskBytesForTest(long availableBytes) {
         testAvailableDiskBytesOverride = availableBytes;
+        cachedLowDiskCheckedAtMs = 0L;
     }
 
-    /** Returns true when available flash space has dropped below {@link #AUTO_PIN_LOW_DISK_FLOOR_BYTES}. */
+    /** Returns true when available flash space has dropped below {@link #AUTO_PIN_LOW_DISK_FLOOR_BYTES} (30s TTL cache). */
     public static boolean isLowDiskFloorBreached() {
         long override = testAvailableDiskBytesOverride;
         if (override >= 0L) {
             return override < AUTO_PIN_LOW_DISK_FLOOR_BYTES;
         }
+        long now = System.currentTimeMillis();
+        long checkedAt = cachedLowDiskCheckedAtMs;
+        if (checkedAt > 0L && now >= checkedAt && (now - checkedAt) < LOW_DISK_CACHE_TTL_MS) {
+            return cachedLowDiskBreached;
+        }
         File pf = pinsFile;
         File probe = (pf != null && pf.getParentFile() != null) ? pf.getParentFile() : pf;
         if (probe == null || !probe.exists()) {
+            cachedLowDiskBreached = false;
+            cachedLowDiskCheckedAtMs = now;
             return false;
         }
+        boolean breached = false;
         try {
             android.os.StatFs stat = new android.os.StatFs(probe.getAbsolutePath());
             long avail = stat.getAvailableBytes();
-            return avail > 0L && avail < AUTO_PIN_LOW_DISK_FLOOR_BYTES;
+            breached = avail > 0L && avail < AUTO_PIN_LOW_DISK_FLOOR_BYTES;
         } catch (Throwable ignored) {
-            return false;
+            breached = false;
         }
+        cachedLowDiskBreached = breached;
+        cachedLowDiskCheckedAtMs = now;
+        return breached;
     }
 
     private static ScheduledExecutorService getPinFlushExecutor() {
@@ -182,6 +246,8 @@ public final class ColgramInfiniteStorage {
             }
             pinsFile = target;
             pinnedByPath.clear();
+            pinnedPathsByDialogBucket.clear();
+            cachedLowDiskCheckedAtMs = 0L;
             loadPinsLocked(target);
             pinsLoaded = true;
         }
@@ -278,7 +344,7 @@ public final class ColgramInfiniteStorage {
         long finalDid = dialogId != 0L ? dialogId : (existing != null ? existing.dialogId : 0L);
         int finalMid = messageId != 0 ? messageId : (existing != null ? existing.messageId : 0);
         long finalSize = knownSizeBytes > 0L ? knownSizeBytes : (existing != null ? existing.sizeBytes : 0L);
-        pinnedByPath.put(norm, new AntiDeletePin(
+        putPinWithIndex(norm, new AntiDeletePin(
                 finalAcc, norm, finalDid, finalMid, System.currentTimeMillis(), finalPermanent, finalSize));
         schedulePinFlush();
     }
@@ -310,9 +376,9 @@ public final class ColgramInfiniteStorage {
             }
             long finalDid = dialogId != 0L ? dialogId : existing.dialogId;
             int finalMid = messageId != 0 ? messageId : existing.messageId;
-            pinnedByPath.put(norm, new AntiDeletePin(finalAcc, norm, finalDid, finalMid, existing.pinnedAtMs, true, size));
+            putPinWithIndex(norm, new AntiDeletePin(finalAcc, norm, finalDid, finalMid, existing.pinnedAtMs, true, size));
         } else {
-            pinnedByPath.put(norm, new AntiDeletePin(finalAcc, norm, dialogId, messageId, System.currentTimeMillis(), true, size));
+            putPinWithIndex(norm, new AntiDeletePin(finalAcc, norm, dialogId, messageId, System.currentTimeMillis(), true, size));
         }
         schedulePinFlush();
     }
@@ -330,8 +396,11 @@ public final class ColgramInfiniteStorage {
         if (dialogId == 0L || messageId == 0
                 || (messageId < 0 && !ColgramHookHandler.isEncryptedDialogId(dialogId))
                 || pinnedByPath.isEmpty()) return 0;
+        Set<String> bucketPaths = pinnedPathsByDialogBucket.get(canonicalDialogBucketKey(dialogId));
+        if (bucketPaths == null || bucketPaths.isEmpty()) return 0;
         int promoted = 0;
-        for (AntiDeletePin pin : pinnedByPath.values()) {
+        for (String path : bucketPaths) {
+            AntiDeletePin pin = pinnedByPath.get(path);
             if (pin == null || pin.permanent) continue;
             if (!sameAccount(pin.account, account) || !sameDialogId(pin.dialogId, dialogId) || pin.messageId != messageId) continue;
             long sz = pin.sizeBytes > 0L ? pin.sizeBytes : safeFileLength(new File(pin.normalizedPath));
@@ -347,7 +416,7 @@ public final class ColgramInfiniteStorage {
 
     /**
      * Batch-upgrades existing non-permanent auto-pins matching {@code dialogId} and any id in
-     * {@code messageIds} in a single scan over the pin table.
+     * {@code messageIds} in O(dialog pins) via the secondary dialog index.
      */
     public static int promotePinnedMessagesToPermanent(Context ctx, long dialogId, Collection<Integer> messageIds) {
         return promotePinnedMessagesToPermanent(ctx, -1, dialogId, messageIds);
@@ -356,9 +425,12 @@ public final class ColgramInfiniteStorage {
     public static int promotePinnedMessagesToPermanent(Context ctx, int account, long dialogId, Collection<Integer> messageIds) {
         if (ctx != null) initPins(ctx);
         if (dialogId == 0L || messageIds == null || messageIds.isEmpty() || pinnedByPath.isEmpty()) return 0;
+        Set<String> bucketPaths = pinnedPathsByDialogBucket.get(canonicalDialogBucketKey(dialogId));
+        if (bucketPaths == null || bucketPaths.isEmpty()) return 0;
         Set<Integer> filterIds = (messageIds instanceof Set) ? (Set<Integer>) messageIds : new HashSet<>(messageIds);
         int promoted = 0;
-        for (AntiDeletePin pin : pinnedByPath.values()) {
+        for (String path : bucketPaths) {
+            AntiDeletePin pin = pinnedByPath.get(path);
             if (pin == null || pin.permanent) continue;
             if (!sameAccount(pin.account, account) || !sameDialogId(pin.dialogId, dialogId) || !filterIds.contains(pin.messageId)) continue;
             long sz = pin.sizeBytes > 0L ? pin.sizeBytes : safeFileLength(new File(pin.normalizedPath));
@@ -380,8 +452,11 @@ public final class ColgramInfiniteStorage {
     public static int promotePinnedDialogToPermanent(Context ctx, int account, long dialogId) {
         if (ctx != null) initPins(ctx);
         if (dialogId == 0L || pinnedByPath.isEmpty()) return 0;
+        Set<String> bucketPaths = pinnedPathsByDialogBucket.get(canonicalDialogBucketKey(dialogId));
+        if (bucketPaths == null || bucketPaths.isEmpty()) return 0;
         int promoted = 0;
-        for (AntiDeletePin pin : pinnedByPath.values()) {
+        for (String path : bucketPaths) {
+            AntiDeletePin pin = pinnedByPath.get(path);
             if (pin == null || pin.permanent) continue;
             if (!sameAccount(pin.account, account) || !sameDialogId(pin.dialogId, dialogId)) continue;
             long sz = pin.sizeBytes > 0L ? pin.sizeBytes : safeFileLength(new File(pin.normalizedPath));
@@ -441,7 +516,7 @@ public final class ColgramInfiniteStorage {
         for (AntiDeletePin pin : pinnedByPath.values()) {
             if (pin == null || pin.permanent) continue;
             if (nowMs > 0L && pin.pinnedAtMs > 0L && (nowMs - pin.pinnedAtMs) > AUTO_PIN_MAX_AGE_MS) {
-                if (pinnedByPath.remove(pin.normalizedPath, pin)) {
+                if (removePinWithIndex(pin.normalizedPath, pin)) {
                     removed++;
                 }
                 continue;
@@ -463,7 +538,7 @@ public final class ColgramInfiniteStorage {
             });
             for (AntiDeletePin pin : autoPins) {
                 if (totalAutoBytes <= AUTO_PIN_MAX_BUDGET_BYTES) break;
-                if (pinnedByPath.remove(pin.normalizedPath, pin)) {
+                if (removePinWithIndex(pin.normalizedPath, pin)) {
                     totalAutoBytes = Math.max(0L, totalAutoBytes - pin.sizeBytes);
                     removed++;
                 }
@@ -506,7 +581,10 @@ public final class ColgramInfiniteStorage {
         if (ctx != null) initPins(ctx);
         List<String> out = new ArrayList<>();
         if (dialogId == 0L) return out;
-        for (AntiDeletePin pin : pinnedByPath.values()) {
+        Set<String> bucketPaths = pinnedPathsByDialogBucket.get(canonicalDialogBucketKey(dialogId));
+        if (bucketPaths == null || bucketPaths.isEmpty()) return out;
+        for (String path : bucketPaths) {
+            AntiDeletePin pin = pinnedByPath.get(path);
             if (pin != null && sameAccount(pin.account, account) && sameDialogId(pin.dialogId, dialogId)) {
                 out.add(pin.normalizedPath);
             }
@@ -542,10 +620,13 @@ public final class ColgramInfiniteStorage {
     public static int unpinAntiDeleteMessages(Context ctx, int account, long dialogId, Collection<Integer> messageIds) {
         if (ctx != null) initPins(ctx);
         if (dialogId == 0L) return 0;
+        Set<String> bucketPaths = pinnedPathsByDialogBucket.get(canonicalDialogBucketKey(dialogId));
+        if (bucketPaths == null || bucketPaths.isEmpty()) return 0;
         Set<Integer> filterIds = (messageIds != null && !messageIds.isEmpty())
                 ? new HashSet<>(messageIds) : null;
         List<AntiDeletePin> toRemove = new ArrayList<>();
-        for (AntiDeletePin pin : pinnedByPath.values()) {
+        for (String path : bucketPaths) {
+            AntiDeletePin pin = pinnedByPath.get(path);
             if (pin == null || !sameAccount(pin.account, account) || !sameDialogId(pin.dialogId, dialogId)) continue;
             if (filterIds != null && !filterIds.contains(pin.messageId)) continue;
             toRemove.add(pin);
@@ -555,7 +636,7 @@ public final class ColgramInfiniteStorage {
         }
         List<String> clearedMediaPaths = new ArrayList<>();
         for (AntiDeletePin pin : toRemove) {
-            pinnedByPath.remove(pin.normalizedPath, pin);
+            removePinWithIndex(pin.normalizedPath, pin);
             File f = new File(pin.normalizedPath);
             String lower = pin.normalizedPath.toLowerCase(Locale.ROOT);
             boolean dedicatedArchiveCopy = lower.contains("/media_history/")
@@ -722,6 +803,12 @@ public final class ColgramInfiniteStorage {
         }
     }
 
+    /** Flushes pending pin changes only when dirty (for background/backup durability drains). */
+    public static void flushPinsIfDirty() {
+        if (!pinsDirty.get()) return;
+        flushPinsNow();
+    }
+
     public static void flushPinsNow() {
         pruneExpiredAutoPins(System.currentTimeMillis());
         synchronized (PIN_LOCK) {
@@ -735,7 +822,11 @@ public final class ColgramInfiniteStorage {
                     parent.mkdirs();
                 }
                 try (BufferedWriter bw = new BufferedWriter(
-                        new OutputStreamWriter(new GZIPOutputStream(new FileOutputStream(tmp)), StandardCharsets.UTF_8))) {
+                        new OutputStreamWriter(new GZIPOutputStream(new FileOutputStream(tmp)) {
+                            {
+                                def.setLevel(Deflater.BEST_SPEED);
+                            }
+                        }, StandardCharsets.UTF_8))) {
                     bw.write("#colgram_antidelete_pins_v1\n");
                     for (Map.Entry<String, AntiDeletePin> e : pinnedByPath.entrySet()) {
                         AntiDeletePin pin = e.getValue();
@@ -788,7 +879,7 @@ public final class ColgramInfiniteStorage {
                     boolean perm = p.length >= 5 && "1".equals(p[4].trim());
                     long sz = p.length >= 6 ? Math.max(0L, Long.parseLong(p[5].trim())) : 0L;
                     int acc = p.length >= 7 ? normAccount(Integer.parseInt(p[6].trim())) : 0;
-                    pinnedByPath.put(path, new AntiDeletePin(acc, path, did, mid, ts, perm, sz));
+                    putPinWithIndex(path, new AntiDeletePin(acc, path, did, mid, ts, perm, sz));
                 } catch (NumberFormatException ignored) {
                     // Skip malformed pin line without discarding remaining valid pins.
                 }
@@ -807,9 +898,12 @@ public final class ColgramInfiniteStorage {
         pinsDirty.set(false);
         synchronized (PIN_LOCK) {
             pinnedByPath.clear();
+            pinnedPathsByDialogBucket.clear();
             pinsFile = null;
             pinsLoaded = false;
             testAvailableDiskBytesOverride = -1L;
+            cachedLowDiskBreached = false;
+            cachedLowDiskCheckedAtMs = 0L;
         }
     }
 }

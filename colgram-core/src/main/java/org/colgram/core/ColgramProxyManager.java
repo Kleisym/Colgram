@@ -1444,17 +1444,103 @@ public class ColgramProxyManager {
         return "starting".equals(st) || "running".equals(st) || "stopping".equals(st);
     }
 
+    private static final java.util.concurrent.ConcurrentHashMap<Network, android.net.NetworkCapabilities> CACHED_PHYSICAL_CAPS =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final java.util.concurrent.ConcurrentHashMap<Network, android.net.LinkProperties> CACHED_PHYSICAL_LP =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final AtomicBoolean physicalCacheCallbackRegistered = new AtomicBoolean(false);
+    private static volatile ConnectivityManager.NetworkCallback physicalCacheCallback = null;
+
+    private static boolean linkPropertiesHasGlobalIpv6(android.net.LinkProperties lp) {
+        if (lp == null) return false;
+        try {
+            java.util.List<android.net.LinkAddress> addrs = lp.getLinkAddresses();
+            if (addrs == null) return false;
+            for (android.net.LinkAddress la : addrs) {
+                if (la == null) continue;
+                java.net.InetAddress addr = la.getAddress();
+                if (!(addr instanceof java.net.Inet6Address)) continue;
+                if (addr.isLoopbackAddress() || addr.isLinkLocalAddress()
+                        || addr.isSiteLocalAddress() || addr.isAnyLocalAddress()
+                        || addr.isMulticastAddress()) {
+                    continue;
+                }
+                byte[] raw = addr.getAddress();
+                if (raw != null && raw.length == 16 && ((raw[0] & 0xFE) != 0xFC)) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    private static void publishCachedPhysicalIpv6ToDoh() {
+        if (CACHED_PHYSICAL_LP.isEmpty()) {
+            ColgramDohResolver.setActivePhysicalNetworkIpv6(null);
+            return;
+        }
+        boolean hasGlobalV6 = false;
+        for (android.net.LinkProperties lp : CACHED_PHYSICAL_LP.values()) {
+            if (linkPropertiesHasGlobalIpv6(lp)) {
+                hasGlobalV6 = true;
+                break;
+            }
+        }
+        ColgramDohResolver.setActivePhysicalNetworkIpv6(Boolean.valueOf(hasGlobalV6));
+    }
+
+    private static boolean hasUsableCachedLinkProperties(Network network, ConnectivityManager manager) {
+        android.net.LinkProperties lp = network != null ? CACHED_PHYSICAL_LP.get(network) : null;
+        if (lp != null) {
+            try {
+                String iface = lp.getInterfaceName();
+                if (iface == null || iface.trim().isEmpty()) return false;
+                java.util.List<android.net.LinkAddress> addrs = lp.getLinkAddresses();
+                java.util.List<android.net.RouteInfo> routes = lp.getRoutes();
+                return (addrs != null && !addrs.isEmpty()) || (routes != null && !routes.isEmpty());
+            } catch (Throwable ignored) {}
+        }
+        return hasUsableLinkProperties(manager, network);
+    }
+
     @SuppressWarnings("deprecation")
     private static Network findPhysicalNetworkForV2(ConnectivityManager manager) {
         if (manager == null || android.os.Build.VERSION.SDK_INT < 23) return null;
         try {
             Network active = manager.getActiveNetwork();
             if (active != null) {
-                android.net.NetworkCapabilities ac = manager.getNetworkCapabilities(active);
+                android.net.NetworkCapabilities ac = CACHED_PHYSICAL_CAPS.get(active);
+                if (ac == null) ac = manager.getNetworkCapabilities(active);
                 if (ac != null && !ac.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)
                         && ac.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
                     return active;
                 }
+            }
+            if (physicalCacheCallbackRegistered.get() && !CACHED_PHYSICAL_CAPS.isEmpty()) {
+                Network bestValidated = null;
+                Network fallbackWifi = null;
+                Network fallbackAny = null;
+                for (java.util.Map.Entry<Network, android.net.NetworkCapabilities> e : CACHED_PHYSICAL_CAPS.entrySet()) {
+                    Network n = e.getKey();
+                    android.net.NetworkCapabilities c = e.getValue();
+                    if (n == null || c == null || c.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)
+                            || !c.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                        continue;
+                    }
+                    boolean wifi = c.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI);
+                    boolean validated = c.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+                    if (validated) {
+                        if (wifi) return n;
+                        if (bestValidated == null) bestValidated = n;
+                    } else if (wifi) {
+                        if (fallbackWifi == null) fallbackWifi = n;
+                    } else if (fallbackAny == null) {
+                        fallbackAny = n;
+                    }
+                }
+                if (bestValidated != null) return bestValidated;
+                if (fallbackWifi != null) return fallbackWifi;
+                if (fallbackAny != null) return fallbackAny;
             }
             Network[] all = manager.getAllNetworks();
             if (all == null) return null;
@@ -2504,6 +2590,66 @@ public class ColgramProxyManager {
                 }
             };
             manager.registerDefaultNetworkCallback(callback);
+            if (physicalCacheCallbackRegistered.compareAndSet(false, true)) {
+                try {
+                    android.net.NetworkRequest physReq = new android.net.NetworkRequest.Builder()
+                            .addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                            .addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                            .build();
+                    ConnectivityManager.NetworkCallback physCb = new ConnectivityManager.NetworkCallback() {
+                        @Override
+                        public void onAvailable(Network net) {
+                            if (net == null) return;
+                            try {
+                                android.net.NetworkCapabilities c = manager.getNetworkCapabilities(net);
+                                if (c != null && !c.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)
+                                        && c.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                                    CACHED_PHYSICAL_CAPS.put(net, c);
+                                }
+                                android.net.LinkProperties lp = manager.getLinkProperties(net);
+                                if (lp != null) {
+                                    CACHED_PHYSICAL_LP.put(net, lp);
+                                    publishCachedPhysicalIpv6ToDoh();
+                                }
+                            } catch (Throwable ignored) {}
+                        }
+
+                        @Override
+                        public void onCapabilitiesChanged(Network net, android.net.NetworkCapabilities caps) {
+                            if (net == null) return;
+                            if (caps != null && !caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)
+                                    && caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                                CACHED_PHYSICAL_CAPS.put(net, caps);
+                            } else {
+                                CACHED_PHYSICAL_CAPS.remove(net);
+                            }
+                        }
+
+                        @Override
+                        public void onLinkPropertiesChanged(Network net, android.net.LinkProperties lp) {
+                            if (net == null) return;
+                            if (lp != null) {
+                                CACHED_PHYSICAL_LP.put(net, lp);
+                            } else {
+                                CACHED_PHYSICAL_LP.remove(net);
+                            }
+                            publishCachedPhysicalIpv6ToDoh();
+                        }
+
+                        @Override
+                        public void onLost(Network net) {
+                            if (net == null) return;
+                            CACHED_PHYSICAL_CAPS.remove(net);
+                            CACHED_PHYSICAL_LP.remove(net);
+                            publishCachedPhysicalIpv6ToDoh();
+                        }
+                    };
+                    manager.registerNetworkCallback(physReq, physCb);
+                    physicalCacheCallback = physCb;
+                } catch (Throwable ignored) {
+                    physicalCacheCallbackRegistered.set(false);
+                }
+            }
             return callback;
         }
     }
@@ -2612,13 +2758,45 @@ public class ColgramProxyManager {
         try {
             Network active = manager.getActiveNetwork();
             if (active != null) {
-                android.net.NetworkCapabilities ac = manager.getNetworkCapabilities(active);
+                android.net.NetworkCapabilities ac = CACHED_PHYSICAL_CAPS.get(active);
+                if (ac == null) ac = manager.getNetworkCapabilities(active);
                 if (ac != null && !ac.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)
                         && ac.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
                         && (ac.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)
                             || ac.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED))) {
                     return ac;
                 }
+            }
+            if (physicalCacheCallbackRegistered.get() && !CACHED_PHYSICAL_CAPS.isEmpty()) {
+                android.net.NetworkCapabilities unvalidatedWifiWithLink = null;
+                android.net.NetworkCapabilities bestAnyValidated = null;
+                android.net.NetworkCapabilities fallbackWifi = null;
+                android.net.NetworkCapabilities fallbackAny = null;
+                for (java.util.Map.Entry<Network, android.net.NetworkCapabilities> e : CACHED_PHYSICAL_CAPS.entrySet()) {
+                    Network n = e.getKey();
+                    android.net.NetworkCapabilities c = e.getValue();
+                    if (n == null || c == null || c.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)
+                            || !c.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                        continue;
+                    }
+                    boolean wifi = c.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI);
+                    boolean validated = c.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+                    if (validated) {
+                        if (wifi) return c;
+                        if (bestAnyValidated == null) bestAnyValidated = c;
+                    } else if (wifi) {
+                        if (unvalidatedWifiWithLink == null && hasUsableCachedLinkProperties(n, manager)) {
+                            unvalidatedWifiWithLink = c;
+                        }
+                        if (fallbackWifi == null) fallbackWifi = c;
+                    } else {
+                        if (fallbackAny == null) fallbackAny = c;
+                    }
+                }
+                if (unvalidatedWifiWithLink != null) return unvalidatedWifiWithLink;
+                if (bestAnyValidated != null) return bestAnyValidated;
+                if (fallbackWifi != null) return fallbackWifi;
+                if (fallbackAny != null) return fallbackAny;
             }
             Network[] all = manager.getAllNetworks();
             if (all == null) return null;
@@ -3007,11 +3185,32 @@ public class ColgramProxyManager {
         try {
             Network active = cm.getActiveNetwork();
             if (active != null) {
-                android.net.NetworkCapabilities ac = cm.getNetworkCapabilities(active);
+                android.net.NetworkCapabilities ac = CACHED_PHYSICAL_CAPS.get(active);
+                if (ac == null) ac = cm.getNetworkCapabilities(active);
                 if (ac != null && !ac.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)
                         && ac.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
                     return active;
                 }
+            }
+            if (physicalCacheCallbackRegistered.get() && !CACHED_PHYSICAL_CAPS.isEmpty()) {
+                Network bestValidated = null;
+                Network fallback = null;
+                for (java.util.Map.Entry<Network, android.net.NetworkCapabilities> e : CACHED_PHYSICAL_CAPS.entrySet()) {
+                    Network n = e.getKey();
+                    android.net.NetworkCapabilities c = e.getValue();
+                    if (n == null || c == null || c.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)
+                            || !c.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                        continue;
+                    }
+                    if (c.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                        if (c.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)) return n;
+                        if (bestValidated == null) bestValidated = n;
+                    } else if (fallback == null) {
+                        fallback = n;
+                    }
+                }
+                if (bestValidated != null) return bestValidated;
+                if (fallback != null) return fallback;
             }
             Network[] all = cm.getAllNetworks();
             if (all == null) return null;
@@ -3129,6 +3328,11 @@ public class ColgramProxyManager {
         lastActiveNetworkHandle = -1L;
         lastNetworkValidated = false;
         lastWatchdogForceReconnectElapsedMs = 0L;
+        CACHED_PHYSICAL_CAPS.clear();
+        CACHED_PHYSICAL_LP.clear();
+        physicalCacheCallbackRegistered.set(false);
+        physicalCacheCallback = null;
+        ColgramDohResolver.setActivePhysicalNetworkIpv6(null);
     }
 
     private static final ExecutorService STARTUP_DEFERRED = newBgPool(1, "colgram-proxy-deferred");
@@ -3237,7 +3441,7 @@ public class ColgramProxyManager {
             return baseSec;
         }
         if (!screenInteractive && ColgramConfig.isAlwaysBackgroundEnabled()) {
-            return Math.min(120L, baseSec * factor);
+            return Math.min(1_800L, Math.max(300L, baseSec * factor));
         }
         if (!screenInteractive && factor == 5) {
             return Math.min(1_800L, baseSec * 3L);
@@ -3269,10 +3473,15 @@ public class ColgramProxyManager {
             localRouteWatchTask = scheduler.scheduleWithFixedDelay(() -> {
                 // Event-driven 127.0.0.1:9876 bypass stays alive 24/7 (even in background);
                 // offload blocking I/O onto executor so scheduler threads never stall.
+                if (isNetPulseV2()) {
+                    return;
+                }
                 final boolean inFg = ColgramUiBridge.isAppInForeground();
                 final boolean throttled = ColgramPowerGuard.shouldThrottle(appContext)
                         || (appContext != null && ColgramOptimizer.shouldThrottleBackgroundNetwork(appContext));
-                if (!inFg && ColgramDpiBypass.isBound() && throttled && isAnyAccountTelegramConnected()) {
+                final boolean screenInteractiveNow = appContext == null || ColgramPowerGuard.isScreenInteractive(appContext);
+                if (!inFg && ColgramDpiBypass.isBound() && isAnyAccountTelegramConnected()
+                        && (throttled || !screenInteractiveNow)) {
                     return;
                 }
                 executor.execute(() -> {
@@ -3519,14 +3728,15 @@ public class ColgramProxyManager {
             synchronized (periodicTasksLock) {
                 if (v2OverlayWatchdogActive && isNetPulseV2() && ColgramUiBridge.isForegroundOrLaunching()) {
                     int st = tgnetConnectionState();
-                    boolean activeOverlayOrRecovering = ColgramConfig.isWarpEnabled()
-                            || ColgramWarpTunnel.isUp()
-                            || localBaseDetachedForOverlay
-                            || NetworkCallbackBridge.lastThirdPartyVpnActive
-                            || org.colgram.core.net.MasqueH2Engine.isSuspendedForWarpTun()
-                            || org.colgram.core.net.MasqueH2Engine.isSuspendedForExternalVpn()
+                    boolean warpRecovering = ColgramConfig.isWarpEnabled() && !ColgramWarpTunnel.isUp();
+                    boolean overlayDetachedMismatch = localBaseDetachedForOverlay
+                            && !ColgramWarpTunnel.isUp()
+                            && !NetworkCallbackBridge.lastThirdPartyVpnActive
+                            && !org.colgram.core.net.MasqueH2Engine.isSuspendedForWarpTun()
+                            && !org.colgram.core.net.MasqueH2Engine.isSuspendedForExternalVpn();
+                    boolean activeOverlayOrRecovering = warpRecovering
+                            || overlayDetachedMismatch
                             || st != TG_STATE_CONNECTED
-                            || isExternalRemoteProxyActive()
                             || org.colgram.core.net.MasqueH2Engine.isAllEdgesDegraded();
                     long delaySec = activeOverlayOrRecovering
                             ? WATCHDOG_ACTIVE_PERIOD_SEC

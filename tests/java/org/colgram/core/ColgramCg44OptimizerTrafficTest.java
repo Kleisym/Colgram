@@ -264,22 +264,24 @@ public final class ColgramCg44OptimizerTrafficTest {
         }
         check(ColgramLocalDnsProxy.shouldSkipPopRttProbe(true, true, false, false, false),
                 "Cellular SmartSaver without system-wide VPN must skip TCP SYN POP probes");
-        check(!ColgramLocalDnsProxy.shouldSkipPopRttProbe(true, true, false, true, false),
-                "Cellular SmartSaver WITH active system-wide VPN may run POP probes");
+        check(ColgramLocalDnsProxy.shouldSkipPopRttProbe(true, true, false, true, false),
+                "CG64: Cellular skips speculative TCP SYN POP probes even with system-wide VPN");
+        check(!ColgramLocalDnsProxy.shouldSkipPopRttProbe(false, false, false, false, false),
+                "CG64: Cool unmetered Wi-Fi still permits bounded POP probes");
         check(ColgramLocalDnsProxy.shouldSkipPopRttProbe(true, true, true, true, false),
                 "Cellular UltraSaver skips POP probes even with system-wide VPN");
         check(ColgramLocalDnsProxy.shouldSkipPopRttProbe(false, true, false, true, true),
                 "Throttled background work skips POP probes");
 
-        // 3. MASQUE VPN service 35s (<< 150s TTL) idle screen-off heartbeat (CG50)
+        // 3. MASQUE VPN service 90s (< 150s TTL) idle screen-off heartbeat (CG64)
         checkEq(20_000L, ColgramMasqueVpnService.computeHeartbeatIntervalMs(true, false, true),
                 "Screen-on active heartbeat remains 20s");
         checkEq(25_000L, ColgramMasqueVpnService.computeHeartbeatIntervalMs(false, false, false),
                 "Screen-off with traffic delta remains 25s");
         long idleDozeMs = ColgramMasqueVpnService.computeHeartbeatIntervalMs(false, false, true);
-        checkEq(35_000L, idleDozeMs, "CG50: Screen-off with 0 delta set to 35s");
+        checkEq(90_000L, idleDozeMs, "CG64: Screen-off with 0 delta stretched to 90s");
         check(idleDozeMs < ColgramWarpState.HEARTBEAT_TTL_MS,
-                "35s idle heartbeat must remain strictly < 150s HEARTBEAT_TTL_MS");
+                "90s idle heartbeat must remain strictly < 150s HEARTBEAT_TTL_MS");
 
         // 4. ForegroundService adaptive heartbeat stretching without breaking active broadcasts
         check(ColgramForegroundService.computeAdaptiveHeartbeatDelayMs(

@@ -35,7 +35,7 @@ public final class ColgramParallelDownloader {
     public static final long PROGRESS_THROTTLE_MS = 150L;
     public static final int DEFAULT_CHUNK_RETRIES = 4;
     public static final int DEFAULT_SINGLE_RETRIES = 5;
-    private static final long STATE_SAVE_INTERVAL_MS = 1000L;
+    private static final long STATE_SAVE_INTERVAL_MS = 5000L;
 
     public interface ProgressCallback {
         void onProgress(int percent, long downloadedBytes, long totalBytes, long bytesPerSec, int streams, String routeLabel);
@@ -499,43 +499,72 @@ public final class ColgramParallelDownloader {
 
                 long expectedSlice = reqEnd - reqStart + 1L;
                 long sliceReceived = 0L;
+                long flushedDone = done;
+                boolean stateDirty = false;
                 try (InputStream in = conn.getInputStream();
                      RandomAccessFile raf = new RandomAccessFile(partFile, "rw")) {
                     raf.seek(reqStart);
-                    int n;
-                    while (sliceReceived < expectedSlice) {
-                        if (token.isCancelled() || abortToken.isCancelled() || rangeRejected.get() || firstFatal.get() != null) {
-                            return;
-                        }
-                        int toRead = (int) Math.min(buf.length, expectedSlice - sliceReceived);
-                        n = in.read(buf, 0, toRead);
-                        if (n == -1) {
-                            break;
-                        }
-                        raf.write(buf, 0, n);
-                        sliceReceived += n;
-                        done += n;
-                        synchronized (stateLock) {
-                            chunkOffsets[idx] = done;
-                        }
-                        long aggDone = totalDownloaded.addAndGet(n);
-                        speedTracker.maybeReport(aggDone, totalBytes, numChunks, routeLabel, false, progressCallback);
-                        long now = System.currentTimeMillis();
-                        long prevSave = lastStateSaveMs.get();
-                        if ((now - prevSave) >= STATE_SAVE_INTERVAL_MS
-                                && lastStateSaveMs.compareAndSet(prevSave, now)) {
-                            synchronized (stateLock) {
-                                saveChunkStateSafe(stateFile, originalUrl, totalBytes, chunkOffsets);
+                    int buffered = 0;
+                    try {
+                        while (sliceReceived < expectedSlice) {
+                            if (token.isCancelled() || abortToken.isCancelled() || rangeRejected.get() || firstFatal.get() != null) {
+                                return;
                             }
+                            int maxRead = (int) Math.min(buf.length - buffered, expectedSlice - sliceReceived);
+                            int n = in.read(buf, buffered, maxRead);
+                            if (n == -1) {
+                                break;
+                            }
+                            buffered += n;
+                            sliceReceived += n;
+                            done += n;
+                            if (buffered >= buf.length) {
+                                raf.write(buf, 0, buffered);
+                                buffered = 0;
+                                flushedDone = done;
+                                stateDirty = true;
+                                synchronized (stateLock) {
+                                    chunkOffsets[idx] = flushedDone;
+                                }
+                            }
+                            long aggDone = totalDownloaded.addAndGet(n);
+                            speedTracker.maybeReport(aggDone, totalBytes, numChunks, routeLabel, false, progressCallback);
+                            long now = System.currentTimeMillis();
+                            long prevSave = lastStateSaveMs.get();
+                            if (stateDirty && (now - prevSave) >= STATE_SAVE_INTERVAL_MS
+                                    && lastStateSaveMs.compareAndSet(prevSave, now)) {
+                                synchronized (stateLock) {
+                                    saveChunkStateSafe(stateFile, originalUrl, totalBytes, chunkOffsets);
+                                    stateDirty = false;
+                                }
+                            }
+                        }
+                    } finally {
+                        if (buffered > 0) {
+                            raf.write(buf, 0, buffered);
+                            buffered = 0;
+                            flushedDone = done;
+                            stateDirty = true;
+                        }
+                        synchronized (stateLock) {
+                            chunkOffsets[idx] = flushedDone;
                         }
                     }
                 }
+                done = flushedDone;
                 if (done >= targetLen) {
                     synchronized (stateLock) {
                         chunkOffsets[idx] = done;
                         saveChunkStateSafe(stateFile, originalUrl, totalBytes, chunkOffsets);
                     }
+                    stateDirty = false;
                     return;
+                }
+                if (stateDirty) {
+                    synchronized (stateLock) {
+                        chunkOffsets[idx] = done;
+                        saveChunkStateSafe(stateFile, originalUrl, totalBytes, chunkOffsets);
+                    }
                 }
                 lastErr = new IOException("Поток чанка #" + idx + " оборвался (" + done + "/" + targetLen + ")");
             } catch (IOException err) {
@@ -549,8 +578,9 @@ public final class ColgramParallelDownloader {
                     } catch (Throwable ignored) {}
                 }
                 synchronized (stateLock) {
-                    chunkOffsets[idx] = done;
-                    saveChunkStateSafe(stateFile, originalUrl, totalBytes, chunkOffsets);
+                    if (chunkOffsets[idx] < targetLen) {
+                        saveChunkStateSafe(stateFile, originalUrl, totalBytes, chunkOffsets);
+                    }
                 }
             }
 
@@ -728,15 +758,17 @@ public final class ColgramParallelDownloader {
                 p.store(fos, null);
                 fos.flush();
             }
-            if (stateFile.exists()) {
-                //noinspection ResultOfMethodCallIgnored
-                stateFile.delete();
-            }
             if (!tmp.renameTo(stateFile)) {
-                try (FileOutputStream fos = new FileOutputStream(stateFile)) {
-                    p.store(fos, null);
+                if (stateFile.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    stateFile.delete();
                 }
-                deleteQuietly(tmp);
+                if (!tmp.renameTo(stateFile)) {
+                    try (FileOutputStream fos = new FileOutputStream(stateFile)) {
+                        p.store(fos, null);
+                    }
+                    deleteQuietly(tmp);
+                }
             }
         } catch (Throwable ignored) {}
     }
