@@ -470,10 +470,10 @@ public final class ColgramCg33SysVpnDnsTest {
         int dnsEnd = pbSrc.indexOf("private static JSONObject dns(", tunFn);
         String tunBody = pbSrc.substring(tunFn, dnsEnd > tunFn ? dnsEnd : Math.min(pbSrc.length(), tunFn + 4000));
         check(tunBody.contains(".put(\"stack\", \"gvisor\")")
-                        && tunBody.contains(".put(\"mtu\", 1280)")
+                        && tunBody.contains(".put(\"mtu\", enableIpv6 ? 1280 : 1400)")
                         && !tunBody.contains(".put(\"mtu\", 9000)")
                         && tunBody.contains("if (enableIpv6)"),
-                "Subscription tunInbound must set stack=gvisor, mtu=1280, and conditional IPv6");
+                "Subscription tunInbound must set stack=gvisor, mtu=(enableIpv6 ? 1280 : 1400), and conditional IPv6");
 
         int dnsFn = pbSrc.indexOf("private static JSONObject dns(boolean enableIpv6)");
         check(dnsFn > 0, "dns(boolean enableIpv6) method present");

@@ -632,14 +632,9 @@ public final class ColgramWarp {
             putOrRemove(editor, KEY_RELAY_PUBLIC_KEY, publicKey);
             putOrRemove(editor, KEY_RELAY_PRESHARED_KEY, presharedKey);
         }
-        // commit(), not apply(). apply() returns before the write has landed, and everything this
-        // method enables reads the values back immediately: the profile builder calls relayPublicKey()
-        // to pin the peer. With apply() the read can beat the write, the profile goes out carrying
-        // Cloudflare's peer key while naming the relay's address, and the relay rejects the
-        // handshake - which is indistinguishable, from the outside, from a relay that is simply
-        // broken. Measured on the device, as a profile that named the relay and then failed the
-        // assertion that it carries the relay's key.
-        editor.commit();
+        // apply() updates the in-memory SharedPreferences map synchronously for same-process readers
+        // (relayPublicKey(), etc.) while flushing disk writes asynchronously without fsync stalls.
+        editor.apply();
         // The port list is cached; a relay has to take effect on the next start.
         portCache = null;
         return true;

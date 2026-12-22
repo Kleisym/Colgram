@@ -46,6 +46,7 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
     private static volatile String controlState = "stopped";
     private static volatile ControlSnapshot controlSnapshot = new ControlSnapshot(0L, null, "stopped");
     private static volatile String lastErrorCode;
+    private static volatile boolean revoked;
     private static AppProfile pendingAppProfile;
 
     private static final class ControlSnapshot {
@@ -227,21 +228,36 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
             if (!"stopped".equals(snap.state) && !"failed".equals(snap.state)) {
                 throw new IllegalStateException("Another Colgram VPN profile is active");
             }
-            return requestStart(context, profileId, new AppProfile(json, attach, close));
+            return requestStart(context, profileId, new AppProfile(json, attach, close), true);
         }
     }
 
     public static void start(Context context, String profilePath) {
         if (profilePath == null || profilePath.isEmpty()) throw new IllegalArgumentException("Missing VPN profile");
         synchronized (LIFECYCLE_LOCK) {
-            requestStart(context, profilePath, null);
+            requestStart(context, profilePath, null, true);
         }
     }
 
-    private static long requestStart(Context context, String profilePath, AppProfile profile) {
+    private static void startFromAlwaysOn(Context context, String profilePath) {
+        if (profilePath == null || profilePath.isEmpty()) return;
+        synchronized (LIFECYCLE_LOCK) {
+            requestStart(context, profilePath, null, false);
+        }
+    }
+
+    private static long requestStart(Context context, String profilePath, AppProfile profile,
+                                     boolean explicitUserStart) {
         AppProfile stalePending;
         long startedGen;
         synchronized (ColgramVpnService.class) {
+            if (!explicitUserStart && revoked) {
+                if (profile != null) profile.close();
+                return -1L;
+            }
+            if (explicitUserStart) {
+                revoked = false;
+            }
             stalePending = pendingAppProfile;
             pendingAppProfile = profile;
             startedGen = ++controlGeneration;
@@ -596,39 +612,39 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
         } catch (Throwable ignored) {}
     }
 
-    private boolean isVpnPreparedSafe() {
-        try {
-            return VpnService.prepare(this) == null;
-        } catch (Throwable ignored) {
+    private boolean hasOwnLiveNonRevokedTun() {
+        return !revoked && ownsControl() && hasLiveTunInternal();
+    }
+
+    private boolean isExternalVpnCaps(android.net.NetworkCapabilities caps, int myUid) {
+        if (caps == null || !caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) {
             return false;
         }
+        if (Build.VERSION.SDK_INT >= 30) {
+            int ownerUid = caps.getOwnerUid();
+            if (ownerUid > 0) {
+                return ownerUid != myUid;
+            }
+        }
+        return !hasOwnLiveNonRevokedTun();
     }
 
     private boolean hasActiveExternalVpn() {
-        if (Build.VERSION.SDK_INT < 30) {
-            return false;
-        }
         try {
             android.net.ConnectivityManager cm =
                     (android.net.ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
             if (cm == null) return false;
             int myUid = android.os.Process.myUid();
             android.net.Network active = cm.getActiveNetwork();
-            if (active != null) {
-                android.net.NetworkCapabilities caps = cm.getNetworkCapabilities(active);
-                if (caps != null && caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) {
-                    int ownerUid = caps.getOwnerUid();
-                    if (ownerUid > 0 && ownerUid != myUid) return true;
-                }
+            if (active != null && isExternalVpnCaps(cm.getNetworkCapabilities(active), myUid)) {
+                return true;
             }
             android.net.Network[] all = cm.getAllNetworks();
             if (all != null) {
                 for (android.net.Network net : all) {
                     if (net == null) continue;
-                    android.net.NetworkCapabilities caps = cm.getNetworkCapabilities(net);
-                    if (caps != null && caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) {
-                        int ownerUid = caps.getOwnerUid();
-                        if (ownerUid > 0 && ownerUid != myUid) return true;
+                    if (isExternalVpnCaps(cm.getNetworkCapabilities(net), myUid)) {
+                        return true;
                     }
                 }
             }
@@ -693,7 +709,7 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
             stopSelf(startId);
             return;
         }
-        if (!isVpnPreparedSafe() || hasActiveExternalVpn()) {
+        if (revoked || hasActiveExternalVpn()) {
             Log.i(TAG, "Always-On VPN launch skipped: consent revoked or external VPN active");
             markLastProfileInactive(this, true);
             persistSystemDpiEnabledViaCore(this, false);
@@ -717,6 +733,14 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
         if ("colgram-system-dpi".equals(target)) {
             final Context app = getApplicationContext();
             vpnExecutor.execute(() -> {
+                if (revoked || hasActiveExternalVpn()) {
+                    Log.i(TAG, "Always-On System-DPI restore skipped: consent revoked or external VPN active");
+                    markLastProfileInactive(app, true);
+                    persistSystemDpiEnabledViaCore(app, false);
+                    stopForegroundSafe();
+                    stopSelf(startId);
+                    return;
+                }
                 try {
                     // Clear any stale activeSystemDpiListener before re-creating the System-DPI TUN.
                     clearActiveSystemDpiVpnViaCore();
@@ -732,7 +756,7 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
             return;
         }
         try {
-            start(getApplicationContext(), target);
+            startFromAlwaysOn(getApplicationContext(), target);
         } catch (Throwable err) {
             Log.w(TAG, "Always-On profile restore failed: " + sanitizeThrowableSummary(err));
             stopForeground(true);
@@ -742,8 +766,13 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
 
     private void startProfile(int startId) {
         try {
+            if (revoked || !ownsControl()) {
+                releaseResources();
+                if (startId >= 0) stopSelf(startId);
+                return;
+            }
             bringUp();
-            if (!ownsControl()) {
+            if (revoked || !ownsControl()) {
                 releaseResources();
                 if (startId >= 0) stopSelf(startId);
                 return;
@@ -856,6 +885,21 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
             if (localBaseUplink != null) localBaseUplink.close();
             localBaseUplink = (AutoCloseable) base.getConstructor(android.net.VpnService.class).newInstance(this);
             config = (String) base.getMethod("route", String.class).invoke(localBaseUplink, config);
+        }
+        if (revoked || !ownsControl() || hasActiveExternalVpn()) {
+            Log.i(TAG, "aborting bringUp(): VPN consent revoked or external VPN active");
+            boolean callOnly = "colgram-call-socks".equals(profilePath)
+                    || "colgram-call-dpi".equals(profilePath);
+            if (!callOnly) {
+                markLastProfileInactive(this, true);
+            }
+            if ("colgram-system-dpi".equals(profilePath) || revoked) {
+                persistSystemDpiEnabledViaCore(this, false);
+            }
+            synchronized (ColgramVpnService.class) {
+                lastErrorCode = "VPN_REVOKED_OR_EXTERNAL";
+            }
+            throw new IllegalStateException("VPN_REVOKED_OR_EXTERNAL");
         }
         server.startOrReloadService(config, new io.nekohasekai.libbox.OverrideOptions());
     }
@@ -1048,7 +1092,9 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
             // unblocks any libbox goroutine stuck reading the TUN before closeService() runs.
             if (platform != null) {
                 try { platform.setPhysicalNetworkListener(null); } catch (Throwable ignored) {}
+                try { platform.setConfigurator(null); } catch (Throwable ignored) {}
                 try { platform.closeTun(); } catch (Throwable ignored) {}
+                try { platform.closeDefaultInterfaceMonitor(null); } catch (Throwable ignored) {}
                 platform = null;
             }
             if (localBaseUplink != null) {
@@ -1153,6 +1199,7 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
 
     @Override
     public void onRevoke() {
+        revoked = true;
         // Clear activeSystemDpiVpn synchronously BEFORE queuing async teardown so outbound dials
         // never skip/misdetect system VPN state during the revoke->stop window.
         try {
@@ -1210,42 +1257,50 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
         }
     }
 
-    private void cancelPendingPhysicalLossLocked() {
+    private boolean cancelPendingPhysicalLossLocked() {
         if (pendingPhysicalLossTask != null) {
             main.removeCallbacks(pendingPhysicalLossTask);
             pendingPhysicalLossTask = null;
+            return true;
         }
+        return false;
     }
 
     private void handlePhysicalNetworkChanged(android.net.Network physical, boolean metered) {
-        updateUnderlyingNetwork(physical);
+        boolean hasNetwork = physical != null;
         if (!tunEstablished || !ownsControl()) {
-            if (physical != null) {
+            if (hasNetwork) {
                 physicalNetworkObserved = true;
                 lastPhysicalNetworkHandle = networkHandleOf(physical);
                 lastPhysicalCellular = isPhysicalNetworkCellular(physical);
             }
             return;
         }
-        boolean hasNetwork = physical != null;
+        boolean cancelledPendingLoss = false;
         if (hasNetwork) {
             synchronized (resourceLock) {
-                cancelPendingPhysicalLossLocked();
+                cancelledPendingLoss = cancelPendingPhysicalLossLocked();
             }
+        }
+        long handle = hasNetwork ? networkHandleOf(physical) : -1L;
+        boolean cellular = hasNetwork && isPhysicalNetworkCellular(physical);
+        if (physicalNetworkObserved
+                && !cancelledPendingLoss
+                && handle == lastPhysicalNetworkHandle
+                && (!hasNetwork || cellular == lastPhysicalCellular)) {
+            return;
+        }
+        updateUnderlyingNetwork(physical);
+        if (hasNetwork) {
             Boolean physV6 = probePhysicalIpv6ViaActiveNetwork(null, physical);
             if (physV6 != null) {
                 syncPhysicalIpv6ToDohResolver(physV6);
             }
         }
-        long handle = hasNetwork ? networkHandleOf(physical) : -1L;
-        boolean cellular = hasNetwork && isPhysicalNetworkCellular(physical);
         if (!physicalNetworkObserved) {
             physicalNetworkObserved = true;
             lastPhysicalNetworkHandle = handle;
             lastPhysicalCellular = cellular;
-            return;
-        }
-        if (handle == lastPhysicalNetworkHandle && (!hasNetwork || cellular == lastPhysicalCellular)) {
             return;
         }
         if (!hasNetwork) {
@@ -1370,7 +1425,8 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
     private void syncSystemDpiIpv6State() {
         try {
             vpnExecutor.execute(() -> {
-                if (server == null || !ownsControl() || !"colgram-system-dpi".equals(profilePath)) return;
+                if (server == null || revoked || !ownsControl() || !"colgram-system-dpi".equals(profilePath)
+                        || hasActiveExternalVpn()) return;
                 try {
                     Boolean activeV6 = probePhysicalIpv6ViaActiveNetwork(null, null);
                     if (activeV6 == null) {
@@ -1417,8 +1473,11 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
             pendingIpv6SyncTask = null;
             pendingIpv6Target = null;
         }
-        if (server == null || !ownsControl() || generation != expectedGen
-                || !"colgram-system-dpi".equals(profilePath)) {
+        final CommandServer activeServer = server;
+        if (activeServer == null || revoked || !ownsControl() || generation != expectedGen
+                || !"running".equals(controlSnapshot.state)
+                || !"colgram-system-dpi".equals(profilePath)
+                || !hasLiveTunInternal() || hasActiveExternalVpn()) {
             return;
         }
         try {
@@ -1437,9 +1496,15 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
                     .getMethod("currentSystemDpiConfig", boolean.class)
                     .invoke(null, stableIpv6);
             if (updatedConfig != null && !updatedConfig.isEmpty()) {
+                if (server != activeServer || revoked || !ownsControl() || generation != expectedGen
+                        || !"running".equals(controlSnapshot.state)
+                        || !"colgram-system-dpi".equals(profilePath)
+                        || !hasLiveTunInternal() || hasActiveExternalVpn()) {
+                    return;
+                }
                 tunEstablished = false;
-                server.startOrReloadService(updatedConfig, new io.nekohasekai.libbox.OverrideOptions());
-                if (!ownsControl() || generation != expectedGen) {
+                activeServer.startOrReloadService(updatedConfig, new io.nekohasekai.libbox.OverrideOptions());
+                if (revoked || !ownsControl() || generation != expectedGen) {
                     return;
                 }
                 if (!hasLiveTunInternal()) {
@@ -1456,18 +1521,33 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
             // or recover cleanly onto IPv4-only config before giving up!
             Log.w(TAG, "system-dpi IPv6 reload failed (keeping/recovering IPv4 tunnel): "
                     + sanitizeThrowableSummary(t));
-            if (ownsControl() && generation == expectedGen) {
+            if (!revoked && ownsControl() && generation == expectedGen) {
+                String recordedErr;
+                synchronized (ColgramVpnService.class) {
+                    recordedErr = lastErrorCode;
+                }
+                if ("VPN_REVOKED_OR_EXTERNAL".equals(recordedErr) || hasActiveExternalVpn()) {
+                    Log.i(TAG, "system-dpi IPv6 reload aborted: consent revoked or external VPN active");
+                    synchronized (ColgramVpnService.class) {
+                        lastErrorCode = "VPN_REVOKED_OR_EXTERNAL";
+                    }
+                    stop(ColgramVpnService.this);
+                    return;
+                }
                 if (hasLiveTunInternal()) {
                     return;
                 }
-                if (expectedIpv6 && server != null) {
+                final CommandServer fallbackServer = server;
+                if (expectedIpv6 && fallbackServer != null && !revoked && !hasActiveExternalVpn()) {
                     try {
                         String v4Fallback = (String) Class.forName("org.colgram.core.ColgramDpiBypass")
                                 .getMethod("currentSystemDpiConfig", boolean.class)
                                 .invoke(null, false);
-                        if (v4Fallback != null && !v4Fallback.isEmpty()) {
-                            server.startOrReloadService(v4Fallback, new io.nekohasekai.libbox.OverrideOptions());
-                            if (ownsControl() && generation == expectedGen && hasLiveTunInternal()) {
+                        if (v4Fallback != null && !v4Fallback.isEmpty()
+                                && !revoked && ownsControl() && generation == expectedGen
+                                && !hasActiveExternalVpn()) {
+                            fallbackServer.startOrReloadService(v4Fallback, new io.nekohasekai.libbox.OverrideOptions());
+                            if (!revoked && ownsControl() && generation == expectedGen && hasLiveTunInternal()) {
                                 tunHasIpv6 = false;
                                 Class.forName("org.colgram.core.ColgramDpiBypass")
                                         .getMethod("updateSystemDpiIpv6", boolean.class)
@@ -1690,7 +1770,7 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
 
     @Override
     public ParcelFileDescriptor open(TunOptions options) {
-        if (options == null || !ownsControl()) return null;
+        if (options == null || revoked || !ownsControl()) return null;
         invalidateSystemVpnCachesViaCore();
         final boolean systemDpi = "colgram-system-dpi".equals(profilePath);
         final boolean appOnly = appProfile != null && !systemDpi;
@@ -1894,15 +1974,15 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
                     applyPackage(builder, name, true);
                 }
             }
-            boolean prepared = isVpnPreparedSafe();
-            if (!prepared || hasActiveExternalVpn()) {
+            boolean isRevoked = revoked;
+            if (isRevoked || hasActiveExternalVpn()) {
                 Log.i(TAG, "aborting establish(): VPN consent revoked or external VPN active");
                 boolean callOnly = "colgram-call-socks".equals(profilePath)
                         || "colgram-call-dpi".equals(profilePath);
                 if (!callOnly) {
                     markLastProfileInactive(this, true);
                 }
-                if ("colgram-system-dpi".equals(profilePath) || !prepared) {
+                if ("colgram-system-dpi".equals(profilePath) || isRevoked) {
                     persistSystemDpiEnabledViaCore(this, false);
                 }
                 synchronized (ColgramVpnService.class) {
@@ -1917,7 +1997,7 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
                 }
                 Log.e(TAG, "establish() returned no descriptor");
             } else {
-                if (!ownsControl()) {
+                if (revoked || !ownsControl()) {
                     descriptor.close();
                     return null;
                 }
@@ -2104,6 +2184,9 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
 
     @Override
     public boolean protectOutboundSocket(int fd) {
+        if (fd < 0 || revoked || !ownsControl() || !hasLiveTunInternal()) {
+            return false;
+        }
         return protect(fd);
     }
 
@@ -2161,7 +2244,7 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
         public void serviceReload() {
             vpnExecutor.execute(() -> {
                 if (server == null || !ownsControl()) return;
-                if (!isVpnPreparedSafe() || hasActiveExternalVpn()) {
+                if (revoked || hasActiveExternalVpn()) {
                     Log.i(TAG, "serviceReload aborted: consent revoked or external VPN active");
                     synchronized (ColgramVpnService.class) {
                         lastErrorCode = "VPN_REVOKED_OR_EXTERNAL";

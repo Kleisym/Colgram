@@ -131,9 +131,11 @@ class TestCg41BypassStabilityContracts(unittest.TestCase):
         self.assertIn("ColgramWarpTunnel.isUp()", warp_ov)
         self.assertNotIn("return ColgramWarpTunnel.isConnected() || ColgramWarpTunnel.isReconnecting()", warp_ov)
 
-        # P1 #12: hasSystemVpn excludes ColgramWarpTunnel.isUp(); onOverlayTransportChanged does not wipe lastThirdPartyVpnActive
+        # P1 #12: hasSystemVpn delegates unknown-owner exclusion to hasOwnLiveNonRevokedTun() (which checks ColgramWarpTunnel.isUp())
         sys_vpn = _extract_method(pm, "private static boolean hasSystemVpn(Context context)")
-        self.assertIn("ColgramWarpTunnel.isUp()", sys_vpn)
+        own_live = _extract_method(pm, "private static boolean hasOwnLiveNonRevokedTun(Context ctx)")
+        self.assertIn("hasOwnLiveNonRevokedTun(context)", sys_vpn)
+        self.assertIn("ColgramWarpTunnel.isUp()", own_live)
         ov_chg = _extract_method(pm, "public static void onOverlayTransportChanged(Context context, long routeEpoch)")
         self.assertNotIn("lastThirdPartyVpnActive = false", ov_chg)
         self.assertIn("tgCmSetNetAvail.invoke(null, account, true,", ov_chg)

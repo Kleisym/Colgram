@@ -15,6 +15,7 @@ import java.util.concurrent.Semaphore;
 
 /** Byte-preserving local shaping in front of the exact selected proxy, not another relay. */
 public final class ColgramLocalTcpFront implements AutoCloseable {
+    @SuppressWarnings("unused")
     private static final int SOCKET_BUFFER_BYTES = 262144;
     static final int HIGH_SPEED_SOCKET_BUFFER_BYTES = 524288;
     private static final int STREAM_COPY_BUFFER_BYTES = 64 * 1024;
@@ -235,19 +236,23 @@ public final class ColgramLocalTcpFront implements AutoCloseable {
         try {
             int count, shaped = 0;
             while ((count = in.read(buffer)) != -1) {
-                // Shape SOCKS5 CONNECT requests (10-byte IPv4 / 22-byte IPv6 / domain) into
-                // 2-byte TSPU-evading TCP segments so carrier DPI never sees `05 01 00 01 149.154.*`
-                // or `kws*.web.telegram.org` in a single TCP segment.
+                // Shape SOCKS5 CONNECT requests (10-byte IPv4 / 22-byte IPv6 / domain) with a
+                // minimal split so carrier DPI never sees `05 01 00 01 149.154.*` or
+                // `kws*.web.telegram.org` in one TCP segment, without a 2-byte sleep(6ms) storm.
                 boolean socksConnect = count >= 8 && count <= 262
                         && buffer[0] == 5 && buffer[1] == 1 && buffer[2] == 0
                         && (buffer[3] == 1 || buffer[3] == 3 || buffer[3] == 4);
                 if (shape && socksConnect && shaped < 4) {
-                    for (int off = 0; off < count; ) {
-                        int step = Math.min(2, count - off);
-                        out.write(buffer, off, step);
+                    int cut = (buffer[3] == 3 && count > 7) ? Math.min(count - 2, 5 + ((count - 7) / 2)) : 2;
+                    if (cut > 0 && cut < count) {
+                        out.write(buffer, 0, cut);
                         out.flush();
-                        off += step;
-                        if (off < count) sleepQuiet(6);
+                        sleepQuiet(1);
+                        out.write(buffer, cut, count - cut);
+                        out.flush();
+                    } else {
+                        out.write(buffer, 0, count);
+                        out.flush();
                     }
                     shaped++;
                     continue;
@@ -274,7 +279,9 @@ public final class ColgramLocalTcpFront implements AutoCloseable {
                     out.write(buffer, 0, cut); out.flush();
                     sleepQuiet(2);
                     out.write(buffer, cut, count - cut); shaped++;
-                } else out.write(buffer, 0, count);
+                } else {
+                    out.write(buffer, 0, count);
+                }
                 flushIfDrained(in, out);
             }
             out.flush();
@@ -287,16 +294,13 @@ public final class ColgramLocalTcpFront implements AutoCloseable {
         if (socket == null) return;
         try { socket.setTcpNoDelay(true); } catch (Throwable ignored) {}
         try { socket.setKeepAlive(true); } catch (Throwable ignored) {}
-        try { socket.setReceiveBufferSize(SOCKET_BUFFER_BYTES); } catch (Throwable ignored) {}
-        try { socket.setSendBufferSize(SOCKET_BUFFER_BYTES); } catch (Throwable ignored) {}
         try { socket.setReceiveBufferSize(HIGH_SPEED_SOCKET_BUFFER_BYTES); } catch (Throwable ignored) {}
         try { socket.setSendBufferSize(HIGH_SPEED_SOCKET_BUFFER_BYTES); } catch (Throwable ignored) {}
     }
 
     private static void flushIfDrained(InputStream in, OutputStream out) throws IOException {
-        if (in.available() <= 0) {
-            out.flush();
-        }
+        // CG64.4: Avoid per-read in.available() (ioctl FIONREAD) syscall; SocketOutputStream.flush() is a no-op.
+        out.flush();
     }
 
     private static void sleepQuiet(long ms) throws IOException {

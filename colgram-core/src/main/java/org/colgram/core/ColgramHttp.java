@@ -61,12 +61,30 @@ public final class ColgramHttp {
         }
     }
 
+    private static boolean isLocalBypassSuspendedForExternalVpn() {
+        try {
+            if (isExternalAnonymizingVpnActive() || ColgramDpiBypass.isOverlayVpnActive()) {
+                return true;
+            }
+            android.content.Context ctx = ColgramProxyManager.getAppContext();
+            return ctx != null && ColgramProxyManager.hasExternalSystemVpn(ctx);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     private static boolean preferProxyFirst() {
         String relayUrl = ColgramConfig.getRelayUrl();
+        boolean externalVpn = isLocalBypassSuspendedForExternalVpn();
+        boolean hasExplicitRemoteRoute = false;
+        if (ColgramProxyManager.hasActiveRouteForUi()) {
+            ColgramProxyManager.ProxyItem active = ColgramProxyManager.getCurrentActiveProxy();
+            hasExplicitRemoteRoute = !externalVpn || (active != null && !active.isLocalDpi());
+        }
         return ColgramConfig.isStrictProxySecurityEnabled()
                 || ColgramConfig.isMaxAnonymityEnabled()
-                || ColgramDpiBypass.isBound()
-                || ColgramProxyManager.hasActiveRouteForUi()
+                || (!externalVpn && ColgramDpiBypass.isBound())
+                || hasExplicitRemoteRoute
                 || (relayUrl != null && !relayUrl.trim().isEmpty());
     }
 
@@ -99,8 +117,7 @@ public final class ColgramHttp {
                 }
             } catch (Throwable ignored) {}
             try {
-                if (ColgramDpiBypass.activeSystemDpiVpn() == null
-                        && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
                     android.net.ConnectivityManager cm =
                             (android.net.ConnectivityManager) ctx.getSystemService(
                                     android.content.Context.CONNECTIVITY_SERVICE);
@@ -109,7 +126,28 @@ public final class ColgramHttp {
                         if (activeNet != null) {
                             android.net.NetworkCapabilities caps = cm.getNetworkCapabilities(activeNet);
                             if (caps != null && caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) {
-                                return true;
+                                int ownerClass = 0;
+                                if (android.os.Build.VERSION.SDK_INT >= 30) {
+                                    try {
+                                        int ownerUid = caps.getOwnerUid();
+                                        if (ownerUid > 0) {
+                                            ownerClass = ownerUid == android.os.Process.myUid() ? 1 : -1;
+                                        }
+                                    } catch (Throwable ignored) {}
+                                }
+                                if (ownerClass < 0) {
+                                    return true;
+                                }
+                                if (ownerClass == 0) {
+                                    String sysSt = ColgramCallSocksTunnel.systemDpiStatus(ctx);
+                                    boolean ownLive = ColgramDpiBypass.activeSystemDpiVpn() != null
+                                            || "starting".equals(sysSt)
+                                            || "running".equals(sysSt)
+                                            || "stopping".equals(sysSt);
+                                    if (!ownLive) {
+                                        return true;
+                                    }
+                                }
                             }
                         }
                     }
@@ -184,6 +222,7 @@ public final class ColgramHttp {
         List<String> attempts = new ArrayList<>();
         boolean botTokenUrl = ColgramSessionHygiene.isBotApiTokenUrl(urlStr);
         if (!ColgramConfig.isMaxAnonymityEnabled()
+                && !isLocalBypassSuspendedForExternalVpn()
                 && ColgramConfig.isDpiBypassEnabled()
                 && !ColgramDpiBypass.wasExplicitlyStopped()
                 && !ColgramDpiBypass.isBound()) {
@@ -267,6 +306,7 @@ public final class ColgramHttp {
     public static Response getFast(String urlStr) throws IOException {
         List<String> attempts = new ArrayList<>();
         if (!ColgramConfig.isMaxAnonymityEnabled()
+                && !isLocalBypassSuspendedForExternalVpn()
                 && ColgramConfig.isDpiBypassEnabled()
                 && !ColgramDpiBypass.wasExplicitlyStopped()
                 && !ColgramDpiBypass.isBound()) {
@@ -552,7 +592,9 @@ public final class ColgramHttp {
      * user-configured SOCKS5 proxy. Scraped public proxies are NEVER returned for Bot API tokens.
      */
     public static synchronized Proxy pickSafeBotApiProxy() {
-        if (!ColgramConfig.isMaxAnonymityEnabled() && ColgramDpiBypass.isBound()) {
+        if (!ColgramConfig.isMaxAnonymityEnabled()
+                && !isLocalBypassSuspendedForExternalVpn()
+                && ColgramDpiBypass.isBound()) {
             int port = ColgramDpiBypass.activePort();
             if (port > 0) {
                 return new Proxy(Proxy.Type.SOCKS, new InetSocketAddress("127.0.0.1", port));
@@ -589,7 +631,9 @@ public final class ColgramHttp {
     private static List<ColgramProxyManager.ProxyItem> relayCandidatesForUrl(String urlStr) {
         if (ColgramSessionHygiene.isBotApiTokenUrl(urlStr)) {
             List<ColgramProxyManager.ProxyItem> safe = new ArrayList<>();
-            if (!ColgramConfig.isMaxAnonymityEnabled() && ColgramDpiBypass.isBound()) {
+            if (!ColgramConfig.isMaxAnonymityEnabled()
+                    && !isLocalBypassSuspendedForExternalVpn()
+                    && ColgramDpiBypass.isBound()) {
                 safe.add(new ColgramProxyManager.ProxyItem("127.0.0.1", ColgramDpiBypass.activePort(), "", 0));
             }
             ColgramProxyManager.ProxyItem active = ColgramProxyManager.getCurrentActiveProxy();
@@ -604,7 +648,9 @@ public final class ColgramHttp {
     private static List<ColgramProxyManager.ProxyItem> relayCandidates() {
         List<ColgramProxyManager.ProxyItem> out = new ArrayList<>();
         ColgramProxyManager.ProxyItem active = ColgramProxyManager.getCurrentActiveProxy();
-        if (!ColgramConfig.isMaxAnonymityEnabled() && ColgramDpiBypass.isBound()) {
+        if (!ColgramConfig.isMaxAnonymityEnabled()
+                && !isLocalBypassSuspendedForExternalVpn()
+                && ColgramDpiBypass.isBound()) {
             out.add(new ColgramProxyManager.ProxyItem("127.0.0.1", ColgramDpiBypass.activePort(), "", 0));
         }
         if (isThirdPartySocks(active)) out.add(active);
@@ -686,7 +732,9 @@ public final class ColgramHttp {
                 throw new IOException("Прямая загрузка заблокирована режимом максимальной анонимности (требуется внешний SOCKS5 или VPN)");
             }
         } else if (!directOnly) {
-            if (ColgramConfig.isDpiBypassEnabled()
+            boolean externalVpn = isLocalBypassSuspendedForExternalVpn();
+            if (!externalVpn
+                    && ColgramConfig.isDpiBypassEnabled()
                     && !ColgramDpiBypass.wasExplicitlyStopped()
                     && !ColgramDpiBypass.isBound()) {
                 try {
@@ -694,17 +742,28 @@ public final class ColgramHttp {
                 } catch (Throwable ignored) {}
             }
             ColgramProxyManager.ProxyItem relay = ColgramProxyManager.getCurrentActiveProxy();
-            if (relay != null && relay.type == 0) {
+            if (relay != null && relay.type == 0 && !(externalVpn && relay.isLocalDpi())) {
                 socksHost = relay.address;
                 socksPort = relay.port;
             }
-            if (socksHost == null && ColgramDpiBypass.isBound()) {
+            if (socksHost == null && !externalVpn && ColgramDpiBypass.isBound()) {
                 socksHost = "127.0.0.1";
                 socksPort = ColgramDpiBypass.activePort();
             }
         }
-        HttpURLConnection conn = openConfiguredConnection(
-                urlStr, socksHost, socksPort, connectTimeoutMs, readTimeoutMs);
+        HttpURLConnection conn;
+        try {
+            conn = openConfiguredConnection(
+                    urlStr, socksHost, socksPort, connectTimeoutMs, readTimeoutMs);
+        } catch (IOException socksErr) {
+            if (socksHost != null && ColgramDohResolver.isLoopbackHost(socksHost)
+                    && (!maxAnon || isExternalAnonymizingVpnActive())) {
+                conn = openConfiguredConnection(
+                        urlStr, null, 0, connectTimeoutMs, readTimeoutMs);
+            } else {
+                throw socksErr;
+            }
+        }
         conn.setConnectTimeout(connectTimeoutMs);
         conn.setReadTimeout(readTimeoutMs);
         conn.setInstanceFollowRedirects(false);
@@ -741,11 +800,27 @@ public final class ColgramHttp {
             boolean directOnly
     ) throws IOException {
         String currentUrl = urlStr;
+        boolean allowDirectFallback = !directOnly
+                && (!ColgramConfig.isMaxAnonymityEnabled() || isExternalAnonymizingVpnActive());
+        boolean useDirect = directOnly;
         for (int hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
-            HttpURLConnection conn = openBinaryStream(currentUrl, connectTimeoutMs, readTimeoutMs, directOnly);
+            HttpURLConnection conn = openBinaryStream(currentUrl, connectTimeoutMs, readTimeoutMs, useDirect);
             conn.setRequestProperty("Range", "bytes=0-0");
+            int code;
             try {
-                int code = conn.getResponseCode();
+                code = conn.getResponseCode();
+            } catch (IOException ioErr) {
+                conn.disconnect();
+                if (!useDirect && allowDirectFallback) {
+                    useDirect = true;
+                    conn = openBinaryStream(currentUrl, connectTimeoutMs, readTimeoutMs, true);
+                    conn.setRequestProperty("Range", "bytes=0-0");
+                    code = conn.getResponseCode();
+                } else {
+                    throw ioErr;
+                }
+            }
+            try {
                 if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
                     String loc = conn.getHeaderField("Location");
                     if (loc == null || loc.isEmpty()) {
@@ -845,12 +920,30 @@ public final class ColgramHttp {
             String rangeHeader
     ) throws IOException {
         String currentUrl = urlStr;
+        boolean allowDirectFallback = !directOnly
+                && (!ColgramConfig.isMaxAnonymityEnabled() || isExternalAnonymizingVpnActive());
+        boolean useDirect = directOnly;
         for (int hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
-            HttpURLConnection conn = openBinaryStream(currentUrl, connectTimeoutMs, readTimeoutMs, directOnly);
+            HttpURLConnection conn = openBinaryStream(currentUrl, connectTimeoutMs, readTimeoutMs, useDirect);
             if (rangeHeader != null && !rangeHeader.isEmpty()) {
                 conn.setRequestProperty("Range", rangeHeader);
             }
-            int code = conn.getResponseCode();
+            int code;
+            try {
+                code = conn.getResponseCode();
+            } catch (IOException ioErr) {
+                conn.disconnect();
+                if (!useDirect && allowDirectFallback) {
+                    useDirect = true;
+                    conn = openBinaryStream(currentUrl, connectTimeoutMs, readTimeoutMs, true);
+                    if (rangeHeader != null && !rangeHeader.isEmpty()) {
+                        conn.setRequestProperty("Range", rangeHeader);
+                    }
+                    code = conn.getResponseCode();
+                } else {
+                    throw ioErr;
+                }
+            }
             if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
                 String loc = conn.getHeaderField("Location");
                 conn.disconnect();

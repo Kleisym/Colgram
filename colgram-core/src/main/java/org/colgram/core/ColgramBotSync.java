@@ -2012,7 +2012,9 @@ public class ColgramBotSync {
                         }
 
                         int currentOffset = lastUpdateIds.getOrDefault(account, 0);
-                        int pollTimeoutSec = ColgramUiBridge.isAppInForeground() ? 35 : 60;
+                        int pollTimeoutSec = ColgramUiBridge.isAppInForeground()
+                                ? 35
+                                : (ColgramPowerGuard.isScreenInteractive(appContext) ? 60 : 120);
                         String urlStr;
                         if (currentOffset == 0) {
                             // First run.
@@ -2029,7 +2031,7 @@ public class ColgramBotSync {
                             // acknowledging anything we have not actually processed.
                             urlStr = "https://api.telegram.org/bot" + token + "/getUpdates?limit=100&timeout=0&allowed_updates=%5B%22message%22%2C%22edited_message%22%2C%22channel_post%22%2C%22edited_channel_post%22%2C%22message_reaction%22%2C%22callback_query%22%5D";
                         } else {
-                            // Adaptive long-poll: 35s interactive, 60s background to cut radio wakeups.
+                            // Adaptive long-poll: 35s interactive, 60s BG screen-on, 120s screen-off to cut radio wakeups.
                             urlStr = "https://api.telegram.org/bot" + token + "/getUpdates?limit=100&offset=" + currentOffset + "&timeout=" + pollTimeoutSec;
                         }
 
@@ -2113,9 +2115,9 @@ public class ColgramBotSync {
                         int powerFactor = Math.max(1, ColgramPowerGuard.intervalFactor(appContext));
                         if (currentOffset == 0 && !gotUpdates) {
                             // Prevent timeout=0 from spinning 3 HTTP requests/sec forever on an idle bot!
-                            emptyZeroOffsetStreak = Math.min(4, emptyZeroOffsetStreak + 1);
-                            long idleWaitMs = Math.min(20_000L, (1_500L << emptyZeroOffsetStreak) * powerFactor);
-                            Thread.sleep(idleWaitMs);
+                            emptyZeroOffsetStreak = Math.min(6, emptyZeroOffsetStreak + 1);
+                            long idleWaitMs = Math.min(60_000L, (1_500L << emptyZeroOffsetStreak) * powerFactor);
+                            waitInterruptibleOrScreenWake(idleWaitMs);
                         } else if (ColgramUiBridge.isAppInForeground()) {
                             int fgSleepFactor = (ColgramPowerGuard.isWarmOrHotThermal(appContext)
                                     || ColgramOptimizer.shouldThrottleBackgroundWork(appContext))

@@ -138,7 +138,7 @@ class Cg44OptimizerTrafficContractsTest(unittest.TestCase):
             "PersistentKeepalive = 25",
             "computeAdaptiveKeepaliveSec(",
             "computeCounterPollIntervalMs(",
-            "WG_HEALTH_POLL_IDLE_WARM_MS = 45_000L;",
+            "WG_HEALTH_POLL_IDLE_WARM_MS = 180_000L;",
         ):
             self.assertIn(sym, wt, f"ColgramWarpTunnel missing {sym}")
 

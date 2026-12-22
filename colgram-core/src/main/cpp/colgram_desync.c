@@ -334,14 +334,14 @@ static int wait_pollout_slices(DesyncConn *conn, int total_ms) {
 /*
  * Wait until the Linux TCP stack has actually pushed at least one unacked segment onto the
  * NIC / LTE baseband (tcpi_unacked >= min_unacked), polling with progressive backoff
- * (500us -> 1ms -> 2ms, max 10 polls) to avoid syscall/CPU burn, then allow a tight
- * DMA/radio flush window (2500us cellular / 500us Wi-Fi).
+ * (1ms -> 2ms -> 4ms, max 5 polls cellular / 3 polls Wi-Fi) to cut TCP_INFO syscall/wakeup
+ * churn, then allow a tight DMA/radio flush window (2500us cellular / 500us Wi-Fi).
  */
 static void wait_tx_pushed(DesyncConn *conn, uint32_t min_unacked, int cellular) {
-    static const useconds_t poll_delays_us[10] = {
-        500u, 500u, 1000u, 1000u, 1000u, 2000u, 2000u, 2000u, 2000u, 2000u
+    static const useconds_t poll_delays_us[5] = {
+        1000u, 2000u, 4000u, 4000u, 4000u
     };
-    int max_polls = cellular ? 10 : 6;
+    int max_polls = cellular ? 5 : 3;
     for (int i = 0; i < max_polls; i++) {
         if (atomic_load_explicit(&conn->closed, memory_order_acquire)) return;
         struct tcp_info ti;

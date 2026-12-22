@@ -87,6 +87,13 @@ def _patch_proxy_list_warp_ui(repo_path: str, eol_patch_fn=None) -> bool:
             (
                 "    private long warpRouteEpoch = -1L;\n"
                 "    private long colgramLastWarpTapMs;\n"
+                "    private boolean colgramWarpExternalConfirmed;\n"
+                "    private volatile boolean colgramWarpAllowExternalReplace;\n"
+                "    private String warpUiFailure;"
+            ),
+            (
+                "    private long warpRouteEpoch = -1L;\n"
+                "    private long colgramLastWarpTapMs;\n"
                 "    private String warpUiFailure;"
             ),
             (
@@ -97,6 +104,8 @@ def _patch_proxy_list_warp_ui(repo_path: str, eol_patch_fn=None) -> bool:
         (
             "    private long warpRouteEpoch = -1L;\n"
             "    private long colgramLastWarpTapMs;\n"
+            "    private boolean colgramWarpExternalConfirmed;\n"
+            "    private volatile boolean colgramWarpAllowExternalReplace;\n"
             "    private String warpUiFailure;\n"
             "    // COLGRAM_CG41_WARP_VERIFY_HELPER = 1\n"
             "    private final java.util.concurrent.atomic.AtomicBoolean colgramWarpVerifyInFlight =\n"
@@ -1666,6 +1675,71 @@ def _patch_proxy_list_warp_ui(repo_path: str, eol_patch_fn=None) -> bool:
             marker="// colgram-cg54-sysdpi-nonblocking-poll",
             eol_patch_fn=eol_patch_fn,
         )
+        # CG64.4: Widen colgramSystemDpiPollRunnable 75ms (40 tries) -> 300ms (10 tries, same 3s cap)
+        changed |= _patch_variants(
+            path,
+            [
+                (
+                    "                        if (++attempts[0] >= 40) {\n"
+                    "                            colgramSystemDpiPollRunnable = null;\n"
+                    "                            colgramSystemDpiPending = false;\n"
+                    "                            String last = org.colgram.core.ColgramCallSocksTunnel.systemDpiLastError(app);\n"
+                    "                            if (last != null && !last.isEmpty() && getContext() != null) {\n"
+                    "                                ColgramUiKit.showNotice(ProxyListActivity.this, org.telegram.messenger.R.drawable.msg_info, \"Локальный обход: \" + last, true);\n"
+                    "                            }\n"
+                    "                            refreshWarpState();\n"
+                    "                            return;\n"
+                    "                        }\n"
+                    "                        colgramRouteHandler.postDelayed(this, 75L);\n"
+                    "                    }\n"
+                    "                };\n"
+                    "                colgramRouteHandler.postDelayed(colgramSystemDpiPollRunnable, 75L);"
+                ),
+            ],
+            (
+                "                        // colgram-cg644-sysdpi-poll-300ms\n"
+                "                        if (++attempts[0] >= 10) {\n"
+                "                            colgramSystemDpiPollRunnable = null;\n"
+                "                            colgramSystemDpiPending = false;\n"
+                "                            String last = org.colgram.core.ColgramCallSocksTunnel.systemDpiLastError(app);\n"
+                "                            if (last != null && !last.isEmpty() && getContext() != null) {\n"
+                "                                ColgramUiKit.showNotice(ProxyListActivity.this, org.telegram.messenger.R.drawable.msg_info, \"Локальный обход: \" + last, true);\n"
+                "                            }\n"
+                "                            refreshWarpState();\n"
+                "                            return;\n"
+                "                        }\n"
+                "                        colgramRouteHandler.postDelayed(this, 300L);\n"
+                "                    }\n"
+                "                };\n"
+                "                colgramRouteHandler.postDelayed(colgramSystemDpiPollRunnable, 300L);"
+            ),
+            "ProxyListActivity widen colgramSystemDpiPollRunnable 75ms->300ms (10 tries, 3s cap) (CG64.4)",
+            marker="// colgram-cg644-sysdpi-poll-300ms",
+            eol_patch_fn=eol_patch_fn,
+        )
+    # CG64.4: widen colgramRouteRefresh fallback poll 1s/2s -> 2s/5s.
+    changed |= _patch_variants(
+        path,
+        [
+            (
+                "            boolean colgramIdleRoute = !proxyPending && !colgramSystemDpiPending && !warpStartPending;\n"
+                "            colgramRouteHandler.postDelayed(this, colgramIdleRoute ? 2000L : 1000L);"
+            ),
+            (
+                "            colgramLastProxyPending = proxyPending;\n"
+                "            colgramLastWarpDesired = warpDesired;\n"
+                "            colgramRouteHandler.postDelayed(this, 1000L);"
+            ),
+        ],
+        (
+            "            // colgram-cg644-route-poll-5s\n"
+            "            boolean colgramIdleRoute = !proxyPending && !colgramSystemDpiPending && !warpStartPending;\n"
+            "            colgramRouteHandler.postDelayed(this, colgramIdleRoute ? 5000L : 2000L);"
+        ),
+        "ProxyListActivity widen colgramRouteRefresh fallback poll 1s/2s->2s/5s (CG64.4)",
+        marker="// colgram-cg644-route-poll-5s",
+        eol_patch_fn=eol_patch_fn,
+    )
     changed |= _patch_variants(
         path,
         [
@@ -2346,24 +2420,123 @@ def _patch_proxy_list_warp_ui(repo_path: str, eol_patch_fn=None) -> bool:
                     "                startSystemDpiNow(app);\n"
                     "            }"
                 ),
+                (
+                    "            if (prepare != null) {\n"
+                    "                // COLGRAM_CG36_SYSDPI_CONSENT_START = 1\n"
+                    "                colgramWaitingSystemDpiConsent = false;\n"
+                    "                long consentEpoch = org.colgram.core.ColgramRouteEpoch.next();\n"
+                    "                colgramSystemDpiPending = true;\n"
+                    "                startActivityForResult(prepare, REQ_SYSTEM_DPI_CONSENT);\n"
+                    "                colgramSystemDpiConsentEpoch = consentEpoch;\n"
+                    "                colgramWaitingSystemDpiConsent = true;\n"
+                    "                refreshWarpState();\n"
+                    "            } else {\n"
+                    "                colgramWaitingSystemDpiConsent = false;\n"
+                    "                startSystemDpiNow(app);\n"
+                    "            }"
+                ),
             ],
             (
                 "            if (prepare != null) {\n"
                 "                // COLGRAM_CG36_SYSDPI_CONSENT_START = 1\n"
-                "                colgramWaitingSystemDpiConsent = false;\n"
+                "                // COLGRAM_CG64_SYSDPI_CONSENT_ORDER = 1\n"
                 "                long consentEpoch = org.colgram.core.ColgramRouteEpoch.next();\n"
-                "                colgramSystemDpiPending = true;\n"
-                "                startActivityForResult(prepare, REQ_SYSTEM_DPI_CONSENT);\n"
                 "                colgramSystemDpiConsentEpoch = consentEpoch;\n"
                 "                colgramWaitingSystemDpiConsent = true;\n"
+                "                colgramSystemDpiPending = true;\n"
+                "                try {\n"
+                "                    startActivityForResult(prepare, REQ_SYSTEM_DPI_CONSENT);\n"
+                "                } catch (Throwable launchErr) {\n"
+                "                    colgramWaitingSystemDpiConsent = false;\n"
+                "                    throw launchErr;\n"
+                "                }\n"
                 "                refreshWarpState();\n"
                 "            } else {\n"
                 "                colgramWaitingSystemDpiConsent = false;\n"
                 "                startSystemDpiNow(app);\n"
                 "            }"
             ),
-            "ProxyListActivity track waitingSystemDpiConsent and route epoch before consent",
-            marker="// COLGRAM_CG36_SYSDPI_CONSENT_START = 1",
+            "ProxyListActivity set waitingSystemDpiConsent and consent epoch before startActivityForResult",
+            marker="// COLGRAM_CG64_SYSDPI_CONSENT_ORDER = 1",
+            eol_patch_fn=eol_patch_fn,
+        )
+        norm_now, _ = _read_norm(path)
+        if "colgramSystemDpiExternalConfirmed" not in norm_now:
+            changed |= _patch_variants(
+                path,
+                [
+                    (
+                        "    private boolean colgramWaitingSystemDpiConsent;\n"
+                        "    private long colgramSystemDpiConsentEpoch;\n"
+                    ),
+                ],
+                (
+                    "    private boolean colgramWaitingSystemDpiConsent;\n"
+                    "    private long colgramSystemDpiConsentEpoch;\n"
+                    "    private boolean colgramSystemDpiExternalConfirmed;\n"
+                ),
+                "ProxyListActivity add colgramSystemDpiExternalConfirmed field (CG64.3)",
+                marker="private boolean colgramSystemDpiExternalConfirmed;",
+                eol_patch_fn=eol_patch_fn,
+            )
+        changed |= _patch_variants(
+            path,
+            [
+                (
+                    "        if (org.colgram.core.ColgramConfig.isWarpEnabled() || warpOperationsGate.isPending()) {\n"
+                    "            cancelWarpFromProxyScreen();\n"
+                    "        }\n"
+                    "        colgramSubscription.stopForAlternativeRoute(app);\n"
+                    "        try {\n"
+                    "            android.content.Intent prepare = android.net.VpnService.prepare(getParentActivity());"
+                ),
+                (
+                    "        if (org.colgram.core.ColgramConfig.isWarpEnabled() || warpOperationsGate.isPending()) {\n"
+                    "            cancelWarpFromProxyScreen();\n"
+                    "        }\n"
+                    "        colgramSubscription.stopForAlternativeRoute(app);\n"
+                    "        colgramWaitingSystemDpiConsent = false;\n"
+                    "        try {\n"
+                    "            android.content.Intent prepare = android.net.VpnService.prepare(getParentActivity());"
+                ),
+            ],
+            (
+                "        // COLGRAM_CG64_SYSDPI_EXT_VPN_CONFIRM = 1\n"
+                "        if (!colgramSystemDpiExternalConfirmed\n"
+                "                && org.colgram.core.ColgramProxyManager.hasExternalSystemVpn(app)) {\n"
+                "            ColgramUiKit.showConfirmSheet(\n"
+                "                    getParentActivity(),\n"
+                "                    getResourceProvider(),\n"
+                "                    org.telegram.messenger.R.drawable.msg_info,\n"
+                "                    ColgramSubscriptionControls.label(\"Внешний VPN активен\", \"External VPN active\"),\n"
+                "                    ColgramSubscriptionControls.label(\n"
+                "                            \"Включение системного локального обхода займёт слот Android VPN и отключит текущий внешний VPN. Продолжить?\",\n"
+                "                            \"Enabling system local bypass takes the Android VPN slot and disconnects the current external VPN. Continue?\"),\n"
+                "                    ColgramSubscriptionControls.label(\"Заменить\", \"Replace\"),\n"
+                "                    false,\n"
+                "                    () -> {\n"
+                "                        colgramSystemDpiExternalConfirmed = true;\n"
+                "                        try {\n"
+                "                            toggleSystemDpiFromProxyScreen();\n"
+                "                        } finally {\n"
+                "                            colgramSystemDpiExternalConfirmed = false;\n"
+                "                        }\n"
+                "                    },\n"
+                "                    ColgramSubscriptionControls.label(\"Отмена\", \"Cancel\"),\n"
+                "                    null\n"
+                "            );\n"
+                "            return;\n"
+                "        }\n"
+                "        if (org.colgram.core.ColgramConfig.isWarpEnabled() || warpOperationsGate.isPending()) {\n"
+                "            cancelWarpFromProxyScreen();\n"
+                "        }\n"
+                "        colgramSubscription.stopForAlternativeRoute(app);\n"
+                "        colgramWaitingSystemDpiConsent = false;\n"
+                "        try {\n"
+                "            android.content.Intent prepare = android.net.VpnService.prepare(getParentActivity());"
+            ),
+            "ProxyListActivity confirm before replacing external VPN for system DPI (CG64.3)",
+            marker="// COLGRAM_CG64_SYSDPI_EXT_VPN_CONFIRM = 1",
             eol_patch_fn=eol_patch_fn,
         )
         changed |= _patch_variants(
@@ -2402,6 +2575,168 @@ def _patch_proxy_list_warp_ui(repo_path: str, eol_patch_fn=None) -> bool:
             ),
             "ProxyListActivity guard REQ_SYSTEM_DPI_CONSENT result with waiting flag and route epoch",
             marker="// COLGRAM_CG36_SYSDPI_CONSENT_RESULT = 1",
+            eol_patch_fn=eol_patch_fn,
+        )
+
+    # CG64.3: guard VpnService.prepare in WARP explicit tap behind external VPN confirmation
+    norm_now, _ = _read_norm(path)
+    if "colgramWarpExternalConfirmed" not in norm_now:
+        changed |= _patch_variants(
+            path,
+            [
+                (
+                    "    private long colgramLastWarpTapMs;\n"
+                    "    private String warpUiFailure;"
+                ),
+            ],
+            (
+                "    private long colgramLastWarpTapMs;\n"
+                "    private boolean colgramWarpExternalConfirmed;\n"
+                "    private volatile boolean colgramWarpAllowExternalReplace;\n"
+                "    private String warpUiFailure;"
+            ),
+            "ProxyListActivity add WARP external VPN confirmation fields (CG64.3)",
+            marker="private boolean colgramWarpExternalConfirmed;",
+            eol_patch_fn=eol_patch_fn,
+        )
+    norm_now, _ = _read_norm(path)
+    if "// COLGRAM_CG64_WARP_EXT_VPN_CONFIRM = 1" not in norm_now:
+        changed |= _patch_variants(
+            path,
+            [
+                (
+                    "        if (!org.colgram.core.ColgramWarpTunnel.isBackendAvailable()) {\n"
+                    "            ColgramUiKit.showNotice(this, org.telegram.messenger.R.drawable.msg_info, \"WARP-бэкенд отсутствует в этой сборке\", true);\n"
+                    "            return;\n"
+                    "        }\n"
+                    "        colgramSubscription.abandonConsent();"
+                ),
+            ],
+            (
+                "        if (!org.colgram.core.ColgramWarpTunnel.isBackendAvailable()) {\n"
+                "            ColgramUiKit.showNotice(this, org.telegram.messenger.R.drawable.msg_info, \"WARP-бэкенд отсутствует в этой сборке\", true);\n"
+                "            return;\n"
+                "        }\n"
+                "        // COLGRAM_CG64_WARP_EXT_VPN_CONFIRM = 1\n"
+                "        if (!colgramWarpExternalConfirmed\n"
+                "                && org.colgram.core.ColgramProxyManager.hasExternalSystemVpn(context)) {\n"
+                "            ColgramUiKit.showConfirmSheet(\n"
+                "                    getParentActivity(),\n"
+                "                    getResourceProvider(),\n"
+                "                    org.telegram.messenger.R.drawable.msg_info,\n"
+                "                    ColgramSubscriptionControls.label(\"Внешний VPN активен\", \"External VPN active\"),\n"
+                "                    ColgramSubscriptionControls.label(\n"
+                "                            \"Включение Cloudflare WARP займёт слот Android VPN и отключит текущий внешний VPN. Продолжить?\",\n"
+                "                            \"Enabling Cloudflare WARP takes the Android VPN slot and disconnects the current external VPN. Continue?\"),\n"
+                "                    ColgramSubscriptionControls.label(\"Заменить\", \"Replace\"),\n"
+                "                    false,\n"
+                "                    () -> {\n"
+                "                        colgramWarpExternalConfirmed = true;\n"
+                "                        try {\n"
+                "                            startWarpFromProxyScreen();\n"
+                "                        } finally {\n"
+                "                            colgramWarpExternalConfirmed = false;\n"
+                "                        }\n"
+                "                    },\n"
+                "                    ColgramSubscriptionControls.label(\"Отмена\", \"Cancel\"),\n"
+                "                    null\n"
+                "            );\n"
+                "            return;\n"
+                "        }\n"
+                "        colgramWarpAllowExternalReplace = colgramWarpExternalConfirmed;\n"
+                "        colgramSubscription.abandonConsent();"
+            ),
+            "ProxyListActivity confirm before replacing external VPN for WARP (CG64.3)",
+            marker="// COLGRAM_CG64_WARP_EXT_VPN_CONFIRM = 1",
+            eol_patch_fn=eol_patch_fn,
+        )
+    norm_now, _ = _read_norm(path)
+    if "colgramWarpAllowExternalReplace = false;" not in norm_now:
+        changed |= _patch_variants(
+            path,
+            [
+                (
+                    "        waitingWarpConsent = -1L;\n"
+                    "        warpStartPending = false;\n"
+                    "        warpUiFailure = null;"
+                ),
+            ],
+            (
+                "        waitingWarpConsent = -1L;\n"
+                "        colgramWarpAllowExternalReplace = false;\n"
+                "        warpStartPending = false;\n"
+                "        warpUiFailure = null;"
+            ),
+            "ProxyListActivity clear colgramWarpAllowExternalReplace on cancel (CG64.3)",
+            marker="colgramWarpAllowExternalReplace = false;",
+            eol_patch_fn=eol_patch_fn,
+        )
+    norm_now, _ = _read_norm(path)
+    if "if (!colgramWarpAllowExternalReplace" not in norm_now:
+        changed |= _patch_variants(
+            path,
+            [
+                (
+                    "        if (getParentActivity() == null) {\n"
+                    "            cancelWarpFromProxyScreen();\n"
+                    "            return;\n"
+                    "        }\n"
+                    "        try {\n"
+                    "            android.content.Intent prepare = android.net.VpnService.prepare(getParentActivity());"
+                ),
+            ],
+            (
+                "        if (getParentActivity() == null) {\n"
+                "            cancelWarpFromProxyScreen();\n"
+                "            return;\n"
+                "        }\n"
+                "        // COLGRAM_CG64_WARP_PREPARE_GUARD = 1\n"
+                "        if (!colgramWarpAllowExternalReplace\n"
+                "                && getContext() != null\n"
+                "                && org.colgram.core.ColgramProxyManager.hasExternalSystemVpn(getContext())) {\n"
+                "            cancelWarpFromProxyScreen();\n"
+                "            ColgramUiKit.showNotice(this, org.telegram.messenger.R.drawable.msg_info,\n"
+                "                    ColgramSubscriptionControls.label(\n"
+                "                            \"Активен внешний VPN — запуск WARP отменён\",\n"
+                "                            \"External VPN active — WARP start cancelled\"),\n"
+                "                    false);\n"
+                "            return;\n"
+                "        }\n"
+                "        try {\n"
+                "            android.content.Intent prepare = android.net.VpnService.prepare(getParentActivity());"
+            ),
+            "ProxyListActivity guard VpnService.prepare against external VPN (CG64.3)",
+            marker="// COLGRAM_CG64_WARP_PREPARE_GUARD = 1",
+            eol_patch_fn=eol_patch_fn,
+        )
+    norm_now, _ = _read_norm(path)
+    if "if (currentToken) {\n                    warpStartPending = false;\n                    colgramWarpAllowExternalReplace = false;\n                }" not in norm_now:
+        changed |= _patch_variants(
+            path,
+            [
+                (
+                    "            if (!currentToken || !org.colgram.core.ColgramRouteEpoch.isCurrent(warpRouteEpoch)) {\n"
+                    "                if (currentToken) warpStartPending = false;\n"
+                    "                refreshWarpState();\n"
+                    "                return;\n"
+                    "            }\n"
+                    "            warpStartPending = false;"
+                ),
+            ],
+            (
+                "            if (!currentToken || !org.colgram.core.ColgramRouteEpoch.isCurrent(warpRouteEpoch)) {\n"
+                "                if (currentToken) {\n"
+                "                    warpStartPending = false;\n"
+                "                    colgramWarpAllowExternalReplace = false;\n"
+                "                }\n"
+                "                refreshWarpState();\n"
+                "                return;\n"
+                "            }\n"
+                "            warpStartPending = false;\n"
+                "            colgramWarpAllowExternalReplace = false;"
+            ),
+            "ProxyListActivity clear colgramWarpAllowExternalReplace on complete (CG64.3)",
+            marker="colgramWarpAllowExternalReplace = false;\n                }\n                refreshWarpState();",
             eol_patch_fn=eol_patch_fn,
         )
 

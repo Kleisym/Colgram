@@ -245,8 +245,17 @@ public final class ColgramAiAgentTools {
                 return new DirectCommandResult(true, verb + " встроенный DPI-обходник.", "");
             }
             if (containsAny(l, "warp", "варп")) {
-                ColgramConfig.setWarpEnabled(state);
-                return new DirectCommandResult(true, verb + " Cloudflare WARP.", "OPEN_PROXY");
+                if (!state) {
+                    ColgramConfig.setWarpEnabled(false);
+                    if (ctx != null) {
+                        try { ColgramWarpTunnel.stop(ctx); } catch (Throwable ignored) {}
+                    }
+                    return new DirectCommandResult(true, verb + " Cloudflare WARP.", "OPEN_PROXY");
+                }
+                return new DirectCommandResult(
+                        true,
+                        "Для включения Cloudflare WARP откройте настройки VPN и подтвердите системный запрос Android.",
+                        "OPEN_PROXY");
             }
             if (containsAny(l, "автоответчик", "autoreply")) {
                 ColgramConfig.setAutoReplyEnabled(state);
@@ -1114,7 +1123,15 @@ public final class ColgramAiAgentTools {
                 ColgramConfig.setDpiBypassEnabled(on);
                 return true;
             case "warp":
-                ColgramConfig.setWarpEnabled(on);
+                if (on) {
+                    // Enabling WARP requires explicit user tap + Android VPN consent UI;
+                    // never silently set warp_enabled=true from an AI tool call.
+                    return false;
+                }
+                ColgramConfig.setWarpEnabled(false);
+                if (ctx != null) {
+                    try { ColgramWarpTunnel.stop(ctx); } catch (Throwable ignored) {}
+                }
                 return true;
             case "antispam":
                 ColgramConfig.setSpamGuardEnabled(on);

@@ -39,7 +39,7 @@ public class ColgramBootJobService extends JobService {
     static final long STORAGE_OPTIMIZE_INTERVAL_MS = 6L * 60L * 60L * 1000L;
     static final long DEFENDER_HEAL_INTERVAL_MS = 24L * 60L * 60L * 1000L;
     static final long NO_EXEMPT_FALLBACK_INTERVAL_MS = 60L * 60L * 1000L;
-    static final long NO_EXEMPT_FALLBACK_HEALTHY_INTERVAL_MS = 90L * 60L * 1000L;
+    static final long NO_EXEMPT_FALLBACK_HEALTHY_INTERVAL_MS = 6L * 60L * 60L * 1000L;
     static final long RECOVERY_MIN_DELAY_MS = 1_000L;
     static final long RECOVERY_MAX_DELAY_MS = 60L * 60L * 1000L;
     static final long RECOVERY_DEADLINE_SLACK_MS = 60_000L;
@@ -130,7 +130,7 @@ public class ColgramBootJobService extends JobService {
                                               boolean hasBots,
                                               boolean broadcastActive,
                                               boolean transportHealthy) {
-        if (!autoProxy && !strictL3 && !hasBots && !broadcastActive && transportHealthy) {
+        if (transportHealthy && !strictL3 && !hasBots && !broadcastActive) {
             return PROXY_REFRESH_HEALTHY_INTERVAL_MS;
         }
         return PROXY_REFRESH_INTERVAL_MS;
@@ -375,14 +375,25 @@ public class ColgramBootJobService extends JobService {
                 return;
             }
             boolean transportHealthy = ColgramForegroundService.isTransportHealthyForBootJob();
+            if (transportHealthy && ColgramDpiBypass.isNetPulseV2Active()
+                    && !autoProxy && !strictL3 && !hasBots && !broadcastActive) {
+                js.cancel(PROXY_REFRESH_JOB_ID);
+                return;
+            }
             long intervalMs = computeProxyRefreshIntervalMs(
                     autoProxy, strictL3, hasBots, broadcastActive, transportHealthy);
-            int requiredNet = (allowMetered || broadcastActive) ? JobInfo.NETWORK_TYPE_ANY : JobInfo.NETWORK_TYPE_UNMETERED;
+            boolean healthyIdle = transportHealthy && !strictL3 && !hasBots && !broadcastActive;
+            int requiredNet = (!healthyIdle && (allowMetered || broadcastActive))
+                    ? JobInfo.NETWORK_TYPE_ANY
+                    : JobInfo.NETWORK_TYPE_UNMETERED;
+            boolean requireBatteryNotLow = healthyIdle || !allowMetered;
             if (android.os.Build.VERSION.SDK_INT >= 24) {
                 JobInfo existing = js.getPendingJob(PROXY_REFRESH_JOB_ID);
                 if (existing != null
                         && existing.getIntervalMillis() == intervalMs
-                        && existing.getNetworkType() == requiredNet) {
+                        && existing.getNetworkType() == requiredNet
+                        && (android.os.Build.VERSION.SDK_INT < 26
+                                || existing.isRequireBatteryNotLow() == requireBatteryNotLow)) {
                     return;
                 }
             }
@@ -391,7 +402,7 @@ public class ColgramBootJobService extends JobService {
                     .setPeriodic(intervalMs)
                     .setRequiredNetworkType(requiredNet)
                     .setPersisted(true);
-            if (android.os.Build.VERSION.SDK_INT >= 26 && !allowMetered) {
+            if (android.os.Build.VERSION.SDK_INT >= 26 && requireBatteryNotLow) {
                 builder.setRequiresBatteryNotLow(true);
             }
             int result = js.schedule(builder.build());

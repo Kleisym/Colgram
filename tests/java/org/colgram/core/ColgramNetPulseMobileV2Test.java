@@ -807,7 +807,7 @@ public final class ColgramNetPulseMobileV2Test {
         for (Field f : new Field[]{runningF, onlineF, fgF, slot0F, stepF, failMsF, nextMsF, lastEdgeF, lastModeF, fastTimerF}) {
             f.setAccessible(true);
         }
-        checkEq(75L, fastTimerF.getLong(null), "FAST_TIMER_MS must be coalesced to 75ms");
+        checkEq(250L, fastTimerF.getLong(null), "FAST_TIMER_MS must be coalesced to 250ms");
 
         // Verify SNI-required edges never get NO_SNI, and preferNativeOob puts NATIVE_OOB_SPLIT ahead of NO_SNI.
         Method orderedEdgeM = MasqueH2Engine.class.getDeclaredMethod(

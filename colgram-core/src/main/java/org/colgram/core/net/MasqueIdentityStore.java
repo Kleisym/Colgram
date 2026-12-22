@@ -271,7 +271,8 @@ public final class MasqueIdentityStore {
             if (effectiveDeadlineNs <= nowNs) {
                 throw new IOException("phase=enrol-post WARP MASQUE enrolment deadline already expired");
             }
-            Identity fresh = enrolFresh(effectiveDeadlineNs, protect, cancelled, activeSockets);
+            Identity fresh = enrolFresh(effectiveDeadlineNs, protect, cancelled, activeSockets,
+                    allowParallelApiWave(ctx));
             cachedIdentity = fresh;
             MasqueTlsDialer.clearSslContextCache();
             persistIdentity(ctx, fresh);
@@ -322,7 +323,8 @@ public final class MasqueIdentityStore {
                 throw new IOException("phase=enrol-post WARP MASQUE enrolment deadline already expired");
             }
             try {
-                Identity fresh = enrolFresh(effectiveDeadlineNs, protect, cancelled, activeSockets);
+                Identity fresh = enrolFresh(effectiveDeadlineNs, protect, cancelled, activeSockets,
+                        allowParallelApiWave(ctx));
                 if (existing == null || fresh.hasTunnelIpv6()) {
                     cachedIdentity = fresh;
                     MasqueTlsDialer.clearSslContextCache();
@@ -434,10 +436,26 @@ public final class MasqueIdentityStore {
         return (cancelled != null && cancelled.get()) || Thread.currentThread().isInterrupted();
     }
 
+    private static boolean allowParallelApiWave(Context ctx) {
+        if (!MasqueH2Engine.isForegroundScreenOn()) {
+            return false;
+        }
+        if (ctx != null) {
+            try {
+                if (org.colgram.core.ColgramPowerGuard.isDeviceIdle(ctx)
+                        || !org.colgram.core.ColgramPowerGuard.isScreenInteractive(ctx)) {
+                    return false;
+                }
+            } catch (Throwable ignored) {}
+        }
+        return true;
+    }
+
     private static Identity enrolFresh(long deadlineNs,
                                        ProtectSocket protect,
                                        AtomicBoolean cancelled,
-                                       Set<Socket> activeSockets) throws IOException {
+                                       Set<Socket> activeSockets,
+                                       boolean allowParallelWave) throws IOException {
         if (isCancelled(cancelled)) {
             throw new IOException("phase=cancelled WARP MASQUE enrolment cancelled");
         }
@@ -469,7 +487,7 @@ public final class MasqueIdentityStore {
 
         String regResp = callCloudflareApi(
                 "enrol-post", "POST", "/v0a4471/reg", null, regBody,
-                deadlineNs, protect, cancelled, activeSockets);
+                deadlineNs, protect, cancelled, activeSockets, allowParallelWave);
         if (isCancelled(cancelled)) {
             throw new IOException("phase=cancelled WARP MASQUE enrolment cancelled after POST");
         }
@@ -492,7 +510,7 @@ public final class MasqueIdentityStore {
                 + "}";
         String patchResp = callCloudflareApi(
                 "enrol-patch", "PATCH", "/v0a4471/reg/" + accountId, token, patchBody,
-                deadlineNs, protect, cancelled, activeSockets);
+                deadlineNs, protect, cancelled, activeSockets, allowParallelWave);
 
         String v4Str = extractInterfaceIpv4(patchResp);
         Integer parsedIp = parseIpv4HostOrder(v4Str);
@@ -611,12 +629,14 @@ public final class MasqueIdentityStore {
                                             final long deadlineNs,
                                             final ProtectSocket protect,
                                             final AtomicBoolean cancelled,
-                                            final Set<Socket> activeSockets) throws IOException {
+                                            final Set<Socket> activeSockets,
+                                            final boolean allowParallelWave) throws IOException {
         final List<String> ips = buildApiIpOrder();
         final byte[] bodyBytes = jsonBody.getBytes(StandardCharsets.UTF_8);
         final AtomicReference<IOException> lastErrRef = new AtomicReference<>(null);
+        final int maxLanesPerWave = allowParallelWave ? API_RACE_WAVE_SIZE : 1;
 
-        for (int waveStart = 0; waveStart < ips.size(); waveStart += API_RACE_WAVE_SIZE) {
+        for (int waveStart = 0; waveStart < ips.size(); waveStart += maxLanesPerWave) {
             if (isCancelled(cancelled)) {
                 throw new IOException("phase=" + phase + " Cloudflare API cancelled");
             }
@@ -626,9 +646,10 @@ public final class MasqueIdentityStore {
                 throw (prev != null) ? prev
                         : new IOException("phase=" + phase + " Cloudflare API deadline exceeded");
             }
-            final int waveEnd = Math.min(ips.size(), waveStart + API_RACE_WAVE_SIZE);
+            final int waveEnd = Math.min(ips.size(), waveStart + maxLanesPerWave);
             final int laneCount = waveEnd - waveStart;
             final AtomicBoolean waveCancelled = new AtomicBoolean(false);
+            final CountDownLatch waveCancelLatch = new CountDownLatch(1);
             final AtomicReference<String> winnerResp = new AtomicReference<>(null);
             final Set<Socket> waveSockets = Collections.newSetFromMap(new ConcurrentHashMap<Socket, Boolean>());
             final CountDownLatch waveDone = new CountDownLatch(laneCount);
@@ -646,7 +667,9 @@ public final class MasqueIdentityStore {
                                 return;
                             }
                             try {
-                                Thread.sleep(staggerMs);
+                                if (waveCancelLatch.await(staggerMs, TimeUnit.MILLISECONDS)) {
+                                    return;
+                                }
                             } catch (InterruptedException ie) {
                                 Thread.currentThread().interrupt();
                                 return;
@@ -673,6 +696,7 @@ public final class MasqueIdentityStore {
                                         waveSockets, activeSockets, tcpConnected);
                                 if (winnerResp.compareAndSet(null, resp)) {
                                     waveCancelled.set(true);
+                                    waveCancelLatch.countDown();
                                     lastWorkingCfApiIp = ip;
                                     lastWorkingCfApiMode = mode;
                                     closeSocketsQuietly(waveSockets);
@@ -725,18 +749,17 @@ public final class MasqueIdentityStore {
             }
 
             try {
-                while (winnerResp.get() == null && !isCancelled(cancelled)) {
+                if (winnerResp.get() == null && !isCancelled(cancelled)) {
                     long remWaitMs = remainingMs(deadlineNs);
-                    if (remWaitMs <= 0L) break;
-                    long sliceMs = Math.min(remWaitMs, 150L);
-                    if (waveDone.await(sliceMs, TimeUnit.MILLISECONDS)) {
-                        break;
+                    if (remWaitMs > 0L) {
+                        waveDone.await(remWaitMs, TimeUnit.MILLISECONDS);
                     }
                 }
             } catch (InterruptedException ie) {
                 Thread.currentThread().interrupt();
             } finally {
                 waveCancelled.set(true);
+                waveCancelLatch.countDown();
                 for (Thread laneThread : lanes) {
                     if (laneThread != null) {
                         try { laneThread.interrupt(); } catch (Throwable ignored) {}

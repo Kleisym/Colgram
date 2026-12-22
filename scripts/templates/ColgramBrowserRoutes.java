@@ -98,10 +98,31 @@ public final class ColgramBrowserRoutes {
         }
     }
 
+    private static boolean isExternalSystemVpnActive() {
+        try {
+            if (ColgramDpiBypass.isOverlayVpnActive()) {
+                return true;
+            }
+            android.content.Context ctx = org.telegram.messenger.ApplicationLoader.applicationContext;
+            if (ctx != null && ColgramProxyManager.hasExternalSystemVpn(ctx)) {
+                return true;
+            }
+            return org.colgram.core.ColgramHttp.isExternalAnonymizingVpnActive();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     public static Decision evaluate(boolean startDpiIfNeeded) {
         Mode selected = mode();
         int dpiPort = 0;
         if (selected == Mode.LOCAL_DPI) {
+            if (isExternalSystemVpnActive()) {
+                String hint = (ColgramWarpTunnel.isConnected() || isSubscriptionRunning())
+                        ? "Активен VPN — локальный обход на паузе"
+                        : "Внешний VPN активен — локальный обход на паузе";
+                return new Decision(Mode.CURRENT, null, 0, true, false, hint);
+            }
             if (startDpiIfNeeded && !ColgramDpiBypass.isBound()) {
                 try {
                     ColgramDpiBypass.startImmediately();
@@ -253,7 +274,7 @@ public final class ColgramBrowserRoutes {
             gate.ready = false;
             gate.failed = false;
         }
-        boolean needsAsyncBind = (selected == Mode.LOCAL_DPI && !ColgramDpiBypass.isBound())
+        boolean needsAsyncBind = (selected == Mode.LOCAL_DPI && !isExternalSystemVpnActive() && !ColgramDpiBypass.isBound())
                 || selected == Mode.SOCKS5;
         if (needsAsyncBind) {
             try {
@@ -310,8 +331,12 @@ public final class ColgramBrowserRoutes {
         if (webView == null) return;
         boolean strict = ColgramConfig.isStrictProxySecurityEnabled();
         boolean maxAnon = ColgramConfig.isMaxAnonymityEnabled();
-        boolean routeAllowed = ColgramBrowserRoutePolicy.isRouteAllowed(decision, strict, maxAnon);
-        boolean viaSystemTunnel = ColgramBrowserRoutePolicy.usesSystemTunnel(decision);
+        boolean externalSystemVpn = isExternalSystemVpnActive();
+        boolean routeAllowed = ColgramBrowserRoutePolicy.isRouteAllowed(decision, strict, maxAnon)
+                || (decision.mode == Mode.CURRENT && externalSystemVpn
+                        && (!maxAnon || org.colgram.core.ColgramHttp.isExternalAnonymizingVpnActive()));
+        boolean viaSystemTunnel = ColgramBrowserRoutePolicy.usesSystemTunnel(decision)
+                || (decision.mode == Mode.CURRENT && externalSystemVpn);
         boolean mustFailClosed = !routeAllowed || (needsProxyRule && strictOrAnon && !viaSystemTunnel && TextUtils.isEmpty(decision.proxyRule));
         boolean asyncCallbackScheduled = false;
         try {
@@ -680,6 +705,11 @@ public final class ColgramBrowserRoutes {
     private static String statusSuffix(Mode mode) {
         switch (mode) {
             case LOCAL_DPI:
+                if (isExternalSystemVpnActive()) {
+                    return (ColgramWarpTunnel.isConnected() || isSubscriptionRunning())
+                            ? "на паузе · активен VPN"
+                            : "на паузе · внешний VPN";
+                }
                 return ColgramDpiBypass.isBound() ? "активен" : "запустится авто";
             case WARP:
                 return ColgramWarpTunnel.isConnected() ? "подключён" : "не подключён";

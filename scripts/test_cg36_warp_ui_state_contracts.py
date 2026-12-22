@@ -109,7 +109,8 @@ class Cg36WarpUiStateContractsTest(unittest.TestCase):
         for sym in (
             "static long[] parseNativeCapsuleCounters(",
             "private boolean isTunAlive()",
-            "VpnService.prepare(ColgramMasqueVpnService.this) != null",
+            "hasAuthoritativeExternalVpn()",
+            "isRevokedMarkerSet()",
             "android.net.Network bestPhys = cm != null ? findBestPhysicalNetwork(cm) : null;",
             "if (cm != null && bestPhys == null)",
             "ColgramWarpState.evaluateDataPlaneHealth(",
@@ -121,6 +122,7 @@ class Cg36WarpUiStateContractsTest(unittest.TestCase):
             self.assertIn(sym, svc_src, f"Missing ColgramMasqueVpnService liveness fix: {sym}")
         # Old silent drop bug on dialing during reconnect must be gone!
         self.assertNotIn('if ("dialing".equals(stage) && !"enrolling".equals(startupStage)) return;', svc_src)
+        self.assertNotIn("VpnService.prepare(", svc_src)
 
         masque_tun = _read(CORE / "ColgramWarpMasqueTunnel.java")
         for sym in (
@@ -130,10 +132,12 @@ class Cg36WarpUiStateContractsTest(unittest.TestCase):
             "public static boolean isReconnecting()",
             "handleZombieUpCleared(",
             "NetworkCapabilities.TRANSPORT_VPN",
-            "android.net.VpnService.prepare(ctx)",
+            "hasAuthoritativeExternalVpn(ctx)",
+            "hasRevokedMarker(",
             "code == ColgramWarpState.RECONNECTING",
         ):
             self.assertIn(sym, masque_tun, f"Missing ColgramWarpMasqueTunnel liveness check: {sym}")
+        self.assertNotIn("VpnService.prepare(", masque_tun)
 
         warp_tun = _read(CORE / "ColgramWarpTunnel.java")
         for sym in (

@@ -137,30 +137,30 @@ public final class ColgramCg61RegressionTest {
         checkEq(37L * MIN + 30_000L, botThermal.intervalMs, "Bots thermal interval=37.5m (1.5x of 25m)");
         check(botThermal.thermalStretched, "Bots thermalStretched=true");
 
-        // Rule B: healthy steady-state alwaysBg -> ZERO_WAKE non-waking ELAPSED_REALTIME 45m -> 60m -> 90m
+        // Rule B: healthy steady-state alwaysBg -> ZERO_WAKE non-waking ELAPSED_REALTIME 60m -> 90m -> 120m
         ColgramForegroundService.SmartPulsePlan zw0 = ColgramForegroundService.computeSmartPulsePlan(
                 true, false, false, true, -1L, 0, 0, false, false);
         checkEqStr(ColgramForegroundService.SMART_PULSE_MODE_ZERO_WAKE, zw0.mode, "ZERO_WAKE healthy=0");
         checkEq(AlarmManager.ELAPSED_REALTIME, zw0.alarmType, "ZERO_WAKE non-waking ELAPSED_REALTIME");
         check(!zw0.wakeup && !zw0.allowWhileIdle && !zw0.thermalStretched, "ZERO_WAKE never wakes Doze");
-        checkEq(45L * MIN, zw0.intervalMs, "ZERO_WAKE healthy=0 -> 45m");
-        checkEq(45L * MIN / 4L, zw0.windowMs, "ZERO_WAKE idle window = min(15m, interval/4)");
+        checkEq(60L * MIN, zw0.intervalMs, "ZERO_WAKE healthy=0 -> 60m");
+        checkEq(15L * MIN, zw0.windowMs, "ZERO_WAKE idle window = min(15m, interval/4)");
         checkEqStr("healthy_zero_wake", zw0.reason, "ZERO_WAKE reason for batteryExempt");
 
         ColgramForegroundService.SmartPulsePlan zw1 = ColgramForegroundService.computeSmartPulsePlan(
                 true, false, false, false, 10L * MIN, 0, 1, false, false);
         checkEqStr(ColgramForegroundService.SMART_PULSE_MODE_ZERO_WAKE, zw1.mode, "ZERO_WAKE via fresh RX <35m");
-        checkEq(60L * MIN, zw1.intervalMs, "ZERO_WAKE healthy=1 -> 60m");
+        checkEq(90L * MIN, zw1.intervalMs, "ZERO_WAKE healthy=1 -> 90m");
         checkEq(15L * MIN, zw1.windowMs, "ZERO_WAKE idle window capped at 15m");
 
         ColgramForegroundService.SmartPulsePlan zw2 = ColgramForegroundService.computeSmartPulsePlan(
                 true, false, false, true, 5L * MIN, 0, 2, false, false);
-        checkEq(90L * MIN, zw2.intervalMs, "ZERO_WAKE healthy=2 -> 90m");
-        checkEq(15L * MIN, zw2.windowMs, "ZERO_WAKE 90m idle window capped at 15m");
+        checkEq(120L * MIN, zw2.intervalMs, "ZERO_WAKE healthy=2 -> 120m");
+        checkEq(15L * MIN, zw2.windowMs, "ZERO_WAKE 120m idle window capped at 15m");
 
         ColgramForegroundService.SmartPulsePlan zwHigh = ColgramForegroundService.computeSmartPulsePlan(
                 true, false, false, true, 5L * MIN, 0, 50, false, false);
-        checkEq(90L * MIN, zwHigh.intervalMs, "ZERO_WAKE cool backoff caps at 90m");
+        checkEq(120L * MIN, zwHigh.intervalMs, "ZERO_WAKE cool backoff caps at 120m");
 
         // Interactive screen-on with unexempt + stale RX still uses ZERO_WAKE with 5m window
         ColgramForegroundService.SmartPulsePlan zwInteractive = ColgramForegroundService.computeSmartPulsePlan(
@@ -169,62 +169,62 @@ public final class ColgramCg61RegressionTest {
         checkEq(5L * MIN, zwInteractive.windowMs, "Interactive ZERO_WAKE window capped at 5m");
         checkEqStr("interactive_zero_wake", zwInteractive.reason, "Interactive ZERO_WAKE reason");
 
-        // Rule E: Cool-Lock/thermal 1.5x stretch on ZERO_WAKE (45->67.5m, 60->90m, 90->120m cap)
+        // Rule E: Cool-Lock/thermal 1.5x stretch on ZERO_WAKE (60->90m, 90->135m, 120->180m cap)
         ColgramForegroundService.SmartPulsePlan zw0Thermal = ColgramForegroundService.computeSmartPulsePlan(
                 true, false, false, true, 0L, 0, 0, true, false);
-        checkEq(67L * MIN + 30_000L, zw0Thermal.intervalMs, "ZERO_WAKE 45m thermal stretch -> 67.5m");
+        checkEq(90L * MIN, zw0Thermal.intervalMs, "ZERO_WAKE 60m thermal stretch -> 90m");
         check(zw0Thermal.thermalStretched && !zw0Thermal.wakeup, "ZERO_WAKE thermal stays non-waking");
 
         ColgramForegroundService.SmartPulsePlan zw2Thermal = ColgramForegroundService.computeSmartPulsePlan(
                 true, false, false, true, 0L, 0, 2, true, false);
-        checkEq(120L * MIN, zw2Thermal.intervalMs, "ZERO_WAKE 90m thermal stretch caps at 120m");
+        checkEq(180L * MIN, zw2Thermal.intervalMs, "ZERO_WAKE 120m thermal stretch caps at 180m");
         check(zw2Thermal.thermalStretched, "ZERO_WAKE thermalStretched=true");
 
-        // Rule C: unexempt + stale RX (>=35m) + screen-off -> ADAPTIVE_WAKE 45m
+        // Rule C: unexempt + stale RX (>=35m) + screen-off + streak=0 -> ZERO_WAKE non-waking ELAPSED_REALTIME 120m
         ColgramForegroundService.SmartPulsePlan awStale = ColgramForegroundService.computeSmartPulsePlan(
                 true, false, false, false, 35L * MIN, 0, 0, false, false);
-        checkEqStr(ColgramForegroundService.SMART_PULSE_MODE_ADAPTIVE_WAKE, awStale.mode, "Unexempt stale RX -> ADAPTIVE_WAKE");
-        checkEq(AlarmManager.ELAPSED_REALTIME_WAKEUP, awStale.alarmType, "ADAPTIVE_WAKE alarmType wakeup");
-        check(awStale.wakeup && awStale.allowWhileIdle, "ADAPTIVE_WAKE allows while-idle");
-        checkEq(45L * MIN, awStale.intervalMs, "Unexempt stale RX interval=45m");
+        checkEqStr(ColgramForegroundService.SMART_PULSE_MODE_ZERO_WAKE, awStale.mode, "Unexempt stale RX -> ZERO_WAKE");
+        checkEq(AlarmManager.ELAPSED_REALTIME, awStale.alarmType, "Unexempt stale RX alarmType non-waking");
+        check(!awStale.wakeup && !awStale.allowWhileIdle, "Unexempt stale RX stays non-waking");
+        checkEq(120L * MIN, awStale.intervalMs, "Unexempt stale RX interval=120m");
         checkEqStr("unexempt_stale_rx", awStale.reason, "Unexempt stale RX reason");
 
-        // Rule C: drop-streak escalation 1->45m, 2->30m, 3+->20m even when batteryExempt + fresh RX + screenOn
+        // Rule C: drop-streak escalation 1->120m, 2->90m, 3+->60m even when batteryExempt + fresh RX + screenOn
         ColgramForegroundService.SmartPulsePlan aw1 = ColgramForegroundService.computeSmartPulsePlan(
                 true, false, false, true, 1L * MIN, 1, 0, false, true);
         checkEqStr(ColgramForegroundService.SMART_PULSE_MODE_ADAPTIVE_WAKE, aw1.mode, "streak=1 -> ADAPTIVE_WAKE");
-        checkEq(45L * MIN, aw1.intervalMs, "streak=1 -> 45m");
+        checkEq(120L * MIN, aw1.intervalMs, "streak=1 -> 120m");
         checkEqStr("oem_self_heal_low", aw1.reason, "streak=1 reason");
 
         ColgramForegroundService.SmartPulsePlan aw2 = ColgramForegroundService.computeSmartPulsePlan(
                 true, false, false, true, 1L * MIN, 2, 0, false, true);
-        checkEq(30L * MIN, aw2.intervalMs, "streak=2 -> 30m");
+        checkEq(90L * MIN, aw2.intervalMs, "streak=2 -> 90m");
         checkEqStr("oem_self_heal_mid", aw2.reason, "streak=2 reason");
 
         ColgramForegroundService.SmartPulsePlan aw3 = ColgramForegroundService.computeSmartPulsePlan(
                 true, false, false, true, 1L * MIN, 3, 0, false, true);
-        checkEq(20L * MIN, aw3.intervalMs, "streak=3 -> 20m");
+        checkEq(60L * MIN, aw3.intervalMs, "streak=3 -> 60m");
         checkEqStr("oem_self_heal_high", aw3.reason, "streak=3 reason");
 
         ColgramForegroundService.SmartPulsePlan aw9 = ColgramForegroundService.computeSmartPulsePlan(
                 true, false, false, true, 1L * MIN, 9, 0, false, false);
-        checkEq(20L * MIN, aw9.intervalMs, "streak>5 clamped to 20m");
+        checkEq(60L * MIN, aw9.intervalMs, "streak>5 clamped to 60m");
         checkEq(ColgramForegroundService.SMART_PULSE_MAX_DROP_STREAK, aw9.silentDropStreak, "streak clamped to max 5");
 
-        // Rule E on ADAPTIVE_WAKE: 20m->30m, 30m->45m, 45m->45m (waking cap 45m)
-        checkEq(30L * MIN, ColgramForegroundService.stretchIntervalForThermal(20L * MIN, true), "20m waking -> 30m");
-        checkEq(45L * MIN, ColgramForegroundService.stretchIntervalForThermal(30L * MIN, true), "30m waking -> 45m");
-        checkEq(45L * MIN, ColgramForegroundService.stretchIntervalForThermal(45L * MIN, true), "45m waking caps at 45m");
-        checkEq(120L * MIN, ColgramForegroundService.stretchIntervalForThermal(90L * MIN, false), "90m non-waking caps at 120m");
+        // Rule E on ADAPTIVE_WAKE: 60m->90m, 90m->120m, 120m->120m (waking cap 120m)
+        checkEq(90L * MIN, ColgramForegroundService.stretchIntervalForThermal(60L * MIN, true), "60m waking -> 90m");
+        checkEq(120L * MIN, ColgramForegroundService.stretchIntervalForThermal(90L * MIN, true), "90m waking -> 120m");
+        checkEq(120L * MIN, ColgramForegroundService.stretchIntervalForThermal(120L * MIN, true), "120m waking caps at 120m");
+        checkEq(180L * MIN, ColgramForegroundService.stretchIntervalForThermal(120L * MIN, false), "120m non-waking caps at 180m");
 
         ColgramForegroundService.SmartPulsePlan aw3Thermal = ColgramForegroundService.computeSmartPulsePlan(
                 true, false, false, true, 0L, 3, 0, true, false);
-        checkEq(30L * MIN, aw3Thermal.intervalMs, "ADAPTIVE_WAKE streak=3 thermal stretches 20m->30m");
+        checkEq(90L * MIN, aw3Thermal.intervalMs, "ADAPTIVE_WAKE streak=3 thermal stretches 60m->90m");
         check(aw3Thermal.thermalStretched && aw3Thermal.wakeup, "ADAPTIVE_WAKE thermal stays waking");
 
         ColgramForegroundService.SmartPulsePlan aw1Thermal = ColgramForegroundService.computeSmartPulsePlan(
                 true, false, false, true, 0L, 1, 0, true, false);
-        checkEq(45L * MIN, aw1Thermal.intervalMs, "ADAPTIVE_WAKE streak=1 thermal stays capped at 45m");
+        checkEq(120L * MIN, aw1Thermal.intervalMs, "ADAPTIVE_WAKE streak=1 thermal stays capped at 120m");
     }
 
     private static void testSmartPulseDropLearningHealAndRebootClassifier() {
@@ -257,13 +257,13 @@ public final class ColgramCg61RegressionTest {
         int[] s6 = ColgramForegroundService.transitionSmartPulseOnHealthyWake(s5[0], s5[1]);
         check(s6[0] == 0 && s6[1] == 2, "2nd healthy wake at streak=0 advances ZERO_WAKE backoff -> (0, 2)");
 
-        // Plan reflects healed state: ZERO_WAKE at 45m -> 60m -> 90m
+        // Plan reflects healed state: ZERO_WAKE at 60m -> 90m -> 120m
         checkEqStr(ColgramForegroundService.SMART_PULSE_MODE_ZERO_WAKE,
                 ColgramForegroundService.computeSmartPulsePlan(true, false, false, true, 0L, s4[0], s4[1], false, false).mode,
                 "Healed streak=0 returns to ZERO_WAKE");
-        checkEq(90L * MIN,
+        checkEq(120L * MIN,
                 ColgramForegroundService.computeSmartPulsePlan(true, false, false, true, 0L, s6[0], s6[1], false, false).intervalMs,
-                "Healed (0,2) reaches 90m ZERO_WAKE");
+                "Healed (0,2) reaches 120m ZERO_WAKE");
 
         // Reboot vs same-boot OEM kill classifier
         long baseWall = 1_750_000_000_000L;
@@ -397,7 +397,7 @@ public final class ColgramCg61RegressionTest {
                 true, false, false, true, 0L, 0, 2, false, false);
         ColgramForegroundService.seedSmartPulseStateForTest(0, 2, 14L, 29L, zwPlan);
         String summary = ColgramForegroundService.getSmartPulseSummary();
-        checkEqStr("smartPulse=ZERO_WAKE interval=90m silentDropStreak=0 healthyWakes=2 skippedHealthy=14 avoidedWakeups=29",
+        checkEqStr("smartPulse=ZERO_WAKE interval=120m silentDropStreak=0 healthyWakes=2 skippedHealthy=14 avoidedWakeups=29",
                 summary, "getSmartPulseSummary exact format");
         String offFormatted = ColgramForegroundService.formatSmartPulseSummary(null, 0L, -1, -2, -3L, -4L);
         checkEqStr("smartPulse=OFF interval=0m silentDropStreak=0 healthyWakes=0 skippedHealthy=0 avoidedWakeups=0",

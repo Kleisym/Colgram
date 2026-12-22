@@ -431,8 +431,8 @@ public final class ColgramProfileBuilder {
 
     /**
      * Whole-device Local DPI Bypass TUN profile with optional local multi-provider DoH DNS proxy
-     * port (`localDnsPort > 0`), eliminating single-provider DNS blackouts on mobile carriers and
-     * using MTU 1280 to avoid cellular LTE/464XLAT PMTU blackholes.
+     * port (`localDnsPort > 0`), eliminating single-provider DNS blackouts on mobile carriers,
+     * using MTU 1400 on IPv4-only / Wi-Fi networks and 1280 when IPv6 is enabled (LTE/464XLAT safety).
      */
     public static String forSystemDpiSocks(String host, int port, String username, String password,
                                            int localDnsPort) {
@@ -853,16 +853,18 @@ public final class ColgramProfileBuilder {
             for (String cidr : systemDpiRouteExcludeCidrs(enableIpv6)) {
                 routeExcludeAddrs.put(cidr);
             }
-            // MTU 1280 satisfies IPv6 minimum MTU AND avoids Russian 4G/LTE/464XLAT PMTU blackholes.
+            // Keep MTU 1280 when IPv6 is enabled (satisfies RFC 8200 minimum MTU and 464XLAT/LTE PMTU safety);
+            // raise to 1400 on IPv4-only / Wi-Fi profiles to cut TUN packet overhead.
             // stack="gvisor" terminates TCP & UDP 100% in userspace inside the TUN fd so excluding
             // org.colgram.messenger via addDisallowedApplication() never blackholes kernel TCP SYN-ACKs.
+            int tunMtu = enableIpv6 ? 1280 : 1400;
             JSONObject sysTun = new JSONObject()
                     .put("type", "tun")
                     .put("tag", "tun-in")
                     .put("interface_name", "colgram0")
                     .put("stack", "gvisor")
                     .put("address", tunAddrs)
-                    .put("mtu", 1280)
+                    .put("mtu", tunMtu)
                     .put("auto_route", true)
                     .put("route_address", routeAddrs)
                     .put("route_exclude_address", routeExcludeAddrs)
@@ -950,7 +952,7 @@ public final class ColgramProfileBuilder {
                 // are legacy and the merged one is the address list. The schema test in
                 // ColgramTunInboundDeviceTest is what settles this rather than the error message.
                 .put("address", address)
-                .put("mtu", 1280)
+                .put("mtu", enableIpv6 ? 1280 : 1400)
                 // The whole point: every route the device has goes into the tunnel.
                 .put("auto_route", true)
                 // AND the default routes, named explicitly. auto_route on its own is not enough,

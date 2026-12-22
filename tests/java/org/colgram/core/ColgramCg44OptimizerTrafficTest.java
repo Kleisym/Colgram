@@ -236,17 +236,17 @@ public final class ColgramCg44OptimizerTrafficTest {
                 "Interactive cool WireGuard keeps 25s keepalive");
         checkEq(25, ColgramWarpTunnel.computeAdaptiveKeepaliveSec(false, true, true),
                 "Active call/transfer keeps 25s keepalive even with screen off");
-        checkEq(75, ColgramWarpTunnel.computeAdaptiveKeepaliveSec(true, true, false),
-                "Warm/throttled screen-on stretches keepalive to 75s");
+        checkEq(180, ColgramWarpTunnel.computeAdaptiveKeepaliveSec(true, true, false),
+                "Warm/throttled screen-on stretches keepalive to 180s");
         checkEq(0, ColgramWarpTunnel.computeAdaptiveKeepaliveSec(false, false, false),
                 "Screen-off pocket idle disables keepalive (0)");
 
         checkEq(15_000L, ColgramWarpTunnel.computeCounterPollIntervalMs(true, false, false, false),
                 "Interactive cool counter poll stays 15s");
-        checkEq(45_000L, ColgramWarpTunnel.computeCounterPollIntervalMs(false, false, false, false),
-                "Screen-off idle counter poll stretches to 45s");
-        checkEq(45_000L, ColgramWarpTunnel.computeCounterPollIntervalMs(true, false, true, false),
-                "Warm idle counter poll stretches to 45s");
+        checkEq(180_000L, ColgramWarpTunnel.computeCounterPollIntervalMs(false, false, false, false),
+                "Screen-off idle counter poll stretches to 180s");
+        checkEq(180_000L, ColgramWarpTunnel.computeCounterPollIntervalMs(true, false, true, false),
+                "Warm idle counter poll stretches to 180s");
         checkEq(15_000L, ColgramWarpTunnel.computeCounterPollIntervalMs(false, true, true, true),
                 "Recent traffic keeps counter poll responsive at 15s");
 

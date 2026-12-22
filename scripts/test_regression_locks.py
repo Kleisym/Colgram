@@ -1058,7 +1058,8 @@ class Cg18FixLocksTest(unittest.TestCase):
         stall = _extract_method(pm, "private static void refreshBypassAfterLocalStall()")
         self.assertIn("reapStaleSessions(25_000L, 120_000L);", stall)
         ncb = pm.split("private static final class NetworkCallbackBridge", 1)[1].split("private static boolean isOwnSystemDpiVpn", 1)[0]
-        self.assertNotIn("NET_CAPABILITY_NOT_METERED", ncb)
+        self.assertIn("boolean meteredHotspot = isMeteredWifiHotspot(caps);", ncb)
+        self.assertNotIn("!caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_METERED)", ncb)
         self.assertIn("lastCapTransportMask", ncb)
         own_vpn = _extract_method(pm, "private static boolean isOwnSystemDpiVpn(")
         self.assertIn("systemDpiStatus(", own_vpn)
@@ -2881,8 +2882,8 @@ class Cg30FixLocksTest(unittest.TestCase):
             "CATALOG_BYPASS_PASSIVE_CAP = 6;",
             "CATALOG_BYPASS_MANUAL_CAP = 12;",
             "ACTIVE_KEEPALIVE_IDLE_SEC = 24;",
-            "ECO_KEEPALIVE_IDLE_SEC = 90;",
-            "DOZE_KEEPALIVE_IDLE_SEC = 120;",
+            "ECO_KEEPALIVE_IDLE_SEC = 180;",
+            "DOZE_KEEPALIVE_IDLE_SEC = 300;",
             "resolveHandoffHeaderDc(",
             "selectRawMtprotoReplayLanes(",
         ):

@@ -152,26 +152,21 @@ public class ColgramHookHandler {
             android.util.Log.w("ColgramHookHandler", "Spool drain schedule failed", t);
         }
         try {
-            // WARP that was left on: re-establish it on every start ONLY if consent is still
-            // prepared, no revoke marker was persisted by :colgram_masque, and no external VPN
-            // currently holds the Android VPN slot.
+            // WARP that was left on: re-establish it on every start ONLY if no revoke marker was
+            // persisted by :colgram_masque and no external VPN currently holds the Android VPN slot.
+            // Passive detection only: never call prepareVpn() automatically because AOSP immediately
+            // revokes any active third-party VPN when prior VPN consent is sticky.
             if (ColgramConfig.isWarpEnabled()) {
                 boolean revokedMarker = ColgramWarpMasqueTunnel.hasRevokedMarker(appContext);
-                boolean vpnRevoked;
-                try {
-                    vpnRevoked = android.net.VpnService.prepare(appContext) != null;
-                } catch (Throwable ignored) {
-                    vpnRevoked = true;
-                }
                 boolean externalVpn = ColgramWarpMasqueTunnel.hasAuthoritativeExternalVpn(appContext)
-                        || ColgramProxyManager.hasExternalSystemVpn(appContext);
-                if (revokedMarker || vpnRevoked || externalVpn) {
+                        || ColgramProxyManager.hasExternalSystemVpn(appContext)
+                        || hasAnyActiveForeignVpn(appContext);
+                if (revokedMarker || externalVpn) {
                     ColgramWarpTunnel.yieldToExternalVpn(
                             appContext,
                             externalVpn ? "Активен другой Android VPN" : "Разрешение Android VPN отозвано");
                     android.util.Log.i("ColgramHookHandler",
                             "WARP restore skipped (revokedMarker=" + revokedMarker
-                                    + ", vpnRevoked=" + vpnRevoked
                                     + ", externalVpn=" + externalVpn + ")");
                 } else {
                     final long restoreEpoch = ColgramRouteEpoch.snapshot();
@@ -182,15 +177,10 @@ public class ColgramHookHandler {
                             } catch (Throwable ignored) {}
                             if (!ColgramRouteEpoch.isCurrent(restoreEpoch) || !ColgramConfig.isWarpEnabled()) return;
                             boolean revokedMarkerNow = ColgramWarpMasqueTunnel.hasRevokedMarker(appContext);
-                            boolean revokeNow;
-                            try {
-                                revokeNow = android.net.VpnService.prepare(appContext) != null;
-                            } catch (Throwable ignored) {
-                                revokeNow = true;
-                            }
                             boolean externalNow = ColgramWarpMasqueTunnel.hasAuthoritativeExternalVpn(appContext)
-                                    || ColgramProxyManager.hasExternalSystemVpn(appContext);
-                            if (revokedMarkerNow || revokeNow || externalNow) {
+                                    || ColgramProxyManager.hasExternalSystemVpn(appContext)
+                                    || hasAnyActiveForeignVpn(appContext);
+                            if (revokedMarkerNow || externalNow) {
                                 ColgramWarpTunnel.yieldToExternalVpn(
                                         appContext,
                                         externalNow ? "Активен другой Android VPN" : "Разрешение Android VPN отозвано");
@@ -225,6 +215,53 @@ public class ColgramHookHandler {
         } catch (Throwable t) {
             android.util.Log.w("ColgramHookHandler", "WARP restore launch failed", t);
         }
+    }
+
+    /**
+     * Passive fail-closed check for any active foreign Android VPN on cold start.
+     * Treats redacted ownerUid &lt;= 0 (API &lt; 30 or Process.INVALID_UID) as foreign unless Colgram
+     * holds a live non-revoked own TUN/session.
+     */
+    private static boolean hasAnyActiveForeignVpn(Context ctx) {
+        if (ctx == null) return false;
+        try {
+            android.net.ConnectivityManager cm =
+                    (android.net.ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return false;
+            boolean ownLive = ColgramDpiBypass.activeSystemDpiVpn() != null
+                    || (!ColgramWarpMasqueTunnel.hasRevokedMarker(ctx)
+                            && (ColgramWarpTunnel.isUp() || ColgramWarpMasqueTunnel.isStateUpRaw()));
+            int myUid = android.os.Process.myUid();
+            android.net.Network active = cm.getActiveNetwork();
+            if (active != null && isForeignVpnCaps(cm.getNetworkCapabilities(active), myUid, ownLive)) {
+                return true;
+            }
+            android.net.Network[] all = cm.getAllNetworks();
+            if (all != null) {
+                for (android.net.Network net : all) {
+                    if (net == null) continue;
+                    if (isForeignVpnCaps(cm.getNetworkCapabilities(net), myUid, ownLive)) {
+                        return true;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    private static boolean isForeignVpnCaps(android.net.NetworkCapabilities caps, int myUid, boolean ownLive) {
+        if (caps == null || !caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) {
+            return false;
+        }
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            try {
+                int ownerUid = caps.getOwnerUid();
+                if (ownerUid > 0) {
+                    return ownerUid != myUid;
+                }
+            } catch (Throwable ignored) {}
+        }
+        return !ownLive;
     }
 
     /** True when built-in DPI bypass may be auto-restarted (not actively carried by WARP and not explicitly stopped). */

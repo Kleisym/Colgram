@@ -65,7 +65,7 @@ class Cg45NetworkStabilityContractsTest(unittest.TestCase):
             "ACTIVE_KEEPALIVE_INTVL_SEC = 6;",
             "ACTIVE_KEEPALIVE_CNT = 3;",
             "ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 45_000;",
-            "ECO_KEEPALIVE_IDLE_SEC = 90;",
+            "ECO_KEEPALIVE_IDLE_SEC = 180;",
             "ECO_KEEPALIVE_INTVL_SEC = 15;",
             "ECO_KEEPALIVE_CNT = 3;",
             "ECO_KEEPALIVE_USER_TIMEOUT_MS = 45_000;",

@@ -195,10 +195,11 @@ class Cg20ProxyVpnContractsTest(unittest.TestCase):
         self.assertIn("ColgramDpiBypass.clearStaleL3WhitelistIfRecovered();", stall)
         if_part = stall.split("if (ColgramDpiBypass.isStrictL3WhitelistDetected()) {", 1)[1].split("} else {", 1)[0]
         self.assertNotIn("resetL3WhitelistCache()", if_part)
-        # L6: no NET_CAPABILITY_NOT_METERED inside NetworkCallbackBridge .. EOF (isOwnSystemDpiVpn precedes it)
+        # L6: hotspot check stays delegated to isMeteredWifiHotspot(caps); NOT_METERED only feeds mask dedup
         self.assertIn("isMeteredWifiHotspot(", pm)
         ncb_tail = pm.split("private static final class NetworkCallbackBridge", 1)[1]
-        self.assertNotIn("NET_CAPABILITY_NOT_METERED", ncb_tail)
+        self.assertIn("boolean meteredHotspot = isMeteredWifiHotspot(caps);", ncb_tail)
+        self.assertNotIn("!caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_METERED)", ncb_tail)
         self.assertIn("lastThirdPartyVpnActive", ncb_tail)
         # L7: onLost checks
         self.assertIn("ColgramDpiBypass.closeAllActiveSessions();", pm)

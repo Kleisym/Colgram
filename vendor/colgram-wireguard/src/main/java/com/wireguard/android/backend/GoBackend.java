@@ -54,6 +54,7 @@ public final class GoBackend implements Backend {
 
     private static final String TAG = "WireGuard/GoBackend";
     @Nullable private static AlwaysOnCallback alwaysOnCallback;
+    private static volatile boolean revoked;
     private static GhettoCompletableFuture<VpnService> vpnService = new GhettoCompletableFuture<>();
     private final Context context;
     @Nullable private Config currentConfig;
@@ -78,6 +79,11 @@ public final class GoBackend implements Backend {
      */
     public static void setAlwaysOnCallback(final AlwaysOnCallback cb) {
         alwaysOnCallback = cb;
+    }
+
+    /** Clears the local revoke flag after explicit user re-consent. */
+    public static void clearRevoked() {
+        revoked = false;
     }
 
     @Nullable private static native String wgGetConfig(int handle);
@@ -241,9 +247,9 @@ public final class GoBackend implements Backend {
             if (config == null)
                 throw new BackendException(Reason.TUNNEL_MISSING_CONFIG);
 
-            if (!isVpnPreparedSafe(context))
+            if (revoked)
                 throw new BackendException(Reason.VPN_NOT_AUTHORIZED);
-            if (hasActiveExternalVpn(context))
+            if (hasActiveExternalVpn(context, hasOwnLiveNonRevokedTunnel()))
                 throw new BackendException(Reason.TUN_CREATION_ERROR);
 
             final VpnService service;
@@ -338,18 +344,25 @@ public final class GoBackend implements Backend {
                 service.setUnderlyingNetworks(null);
 
             builder.setBlocking(true);
-            if (!isVpnPreparedSafe(service))
+            if (revoked)
                 throw new BackendException(Reason.VPN_NOT_AUTHORIZED);
-            if (hasActiveExternalVpn(service))
+            if (hasActiveExternalVpn(service, hasOwnLiveNonRevokedTunnel()))
                 throw new BackendException(Reason.TUN_CREATION_ERROR);
             try (final ParcelFileDescriptor tun = builder.establish()) {
                 if (tun == null)
                     throw new BackendException(Reason.TUN_CREATION_ERROR);
+                if (revoked)
+                    throw new BackendException(Reason.VPN_NOT_AUTHORIZED);
                 Log.d(TAG, "Go backend " + wgVersion());
                 currentTunnelHandle = wgTurnOn(tunnel.getName(), tun.detachFd(), goConfig);
             }
             if (currentTunnelHandle < 0)
                 throw new BackendException(Reason.GO_ACTIVATION_ERROR_CODE, currentTunnelHandle);
+            if (revoked) {
+                wgTurnOff(currentTunnelHandle);
+                currentTunnelHandle = -1;
+                throw new BackendException(Reason.VPN_NOT_AUTHORIZED);
+            }
 
             currentTunnel = tunnel;
             currentConfig = config;
@@ -411,38 +424,42 @@ public final class GoBackend implements Backend {
         }
     }
 
-    private static boolean isVpnPreparedSafe(@Nullable final Context ctx) {
-        if (ctx == null) return false;
-        try {
-            return android.net.VpnService.prepare(ctx) == null;
-        } catch (final Throwable ignored) {
-            return false;
-        }
+    private boolean hasOwnLiveNonRevokedTunnel() {
+        return !revoked && currentTunnel != null && currentTunnelHandle != -1;
     }
 
-    private static boolean hasActiveExternalVpn(@Nullable final Context ctx) {
-        if (ctx == null || Build.VERSION.SDK_INT < 30) return false;
+    private static boolean isExternalVpnCaps(@Nullable final android.net.NetworkCapabilities caps,
+                                             final int myUid,
+                                             final boolean hasOwnLiveTunnel) {
+        if (caps == null || !caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) {
+            return false;
+        }
+        if (Build.VERSION.SDK_INT >= 30) {
+            final int ownerUid = caps.getOwnerUid();
+            if (ownerUid > 0) {
+                return ownerUid != myUid;
+            }
+        }
+        return !hasOwnLiveTunnel;
+    }
+
+    private static boolean hasActiveExternalVpn(@Nullable final Context ctx, final boolean hasOwnLiveTunnel) {
+        if (ctx == null) return false;
         try {
             final android.net.ConnectivityManager cm =
                     (android.net.ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
             if (cm == null) return false;
             final int myUid = android.os.Process.myUid();
             final android.net.Network active = cm.getActiveNetwork();
-            if (active != null) {
-                final android.net.NetworkCapabilities caps = cm.getNetworkCapabilities(active);
-                if (caps != null && caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) {
-                    final int ownerUid = caps.getOwnerUid();
-                    if (ownerUid > 0 && ownerUid != myUid) return true;
-                }
+            if (active != null && isExternalVpnCaps(cm.getNetworkCapabilities(active), myUid, hasOwnLiveTunnel)) {
+                return true;
             }
             final android.net.Network[] all = cm.getAllNetworks();
             if (all != null) {
                 for (final android.net.Network net : all) {
                     if (net == null) continue;
-                    final android.net.NetworkCapabilities caps = cm.getNetworkCapabilities(net);
-                    if (caps != null && caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) {
-                        final int ownerUid = caps.getOwnerUid();
-                        if (ownerUid > 0 && ownerUid != myUid) return true;
+                    if (isExternalVpnCaps(cm.getNetworkCapabilities(net), myUid, hasOwnLiveTunnel)) {
+                        return true;
                     }
                 }
             }
@@ -483,11 +500,16 @@ public final class GoBackend implements Backend {
             super.onDestroy();
         }
 
+        private boolean hasOwnLiveNonRevokedTunnel() {
+            final GoBackend currentOwner = owner;
+            return currentOwner != null && currentOwner.hasOwnLiveNonRevokedTunnel();
+        }
+
         @Override
         public int onStartCommand(@Nullable final Intent intent, final int flags, final int startId) {
             vpnService.complete(this);
             if (intent == null || intent.getComponent() == null || !intent.getComponent().getPackageName().equals(getPackageName())) {
-                if (isVpnPreparedSafe(this) && !hasActiveExternalVpn(this)) {
+                if (!revoked && !hasActiveExternalVpn(this, hasOwnLiveNonRevokedTunnel())) {
                     Log.d(TAG, "Service started by Always-on VPN feature");
                     if (alwaysOnCallback != null)
                         alwaysOnCallback.alwaysOnTriggered();
@@ -504,6 +526,7 @@ public final class GoBackend implements Backend {
 
         @Override
         public void onRevoke() {
+            revoked = true;
             try {
                 final Context app = getApplicationContext();
                 Class.forName("org.colgram.core.ColgramWarpTunnel")

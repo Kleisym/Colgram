@@ -349,16 +349,16 @@ public final class ColgramCg49ProxyHangFixTest {
         checkEq(36, ColgramTelegramWsBridge.tcpRacePoolMaxThreadsForTest(), "TCP_RACE_POOL must be 36");
         checkEq(6, ColgramTelegramWsBridge.prewarmMediaPoolMaxThreadsForTest(), "PREWARM_MEDIA_POOL must be 6");
 
-        checkEq(90, ColgramDpiBypass.ECO_KEEPALIVE_IDLE_SEC, "Secondary DC ECO keepalive stays 90s");
-        checkEq(120, ColgramDpiBypass.DOZE_KEEPALIVE_IDLE_SEC, "Secondary DC Doze keepalive stays 120s");
-        checkEq(90, ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_ECO, false)[0],
-                "Secondary DC keeps 90s ECO keepalive");
-        checkEq(120, ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_DOZE, false)[0],
-                "Secondary DC keeps 120s Doze keepalive");
-        check(ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_ECO, true)[0] <= 45,
-                "Main-DC ECO keepalive idle must be <= 45s");
-        check(ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_DOZE, true)[0] == 90,
-                "CG64: Main-DC Doze keepalive idle stretched to 90s");
+        checkEq(180, ColgramDpiBypass.ECO_KEEPALIVE_IDLE_SEC, "Secondary DC ECO keepalive is 180s");
+        checkEq(300, ColgramDpiBypass.DOZE_KEEPALIVE_IDLE_SEC, "Secondary DC Doze keepalive is 300s");
+        checkEq(180, ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_ECO, false)[0],
+                "Secondary DC keeps 180s ECO keepalive");
+        checkEq(300, ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_DOZE, false)[0],
+                "Secondary DC keeps 300s Doze keepalive");
+        check(ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_ECO, true)[0] <= 180,
+                "CG64.4: Main-DC ECO keepalive idle must be <= 180s");
+        check(ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_DOZE, true)[0] == 300,
+                "CG64.4: Main-DC Doze keepalive idle stretched to 300s");
         checkEq(24, ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_ACTIVE, true)[0],
                 "Main-DC ACTIVE keepalive stays 24s");
 

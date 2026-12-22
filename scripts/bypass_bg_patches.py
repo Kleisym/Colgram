@@ -7108,6 +7108,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             boolean colgramIdleRoute = !proxyPending && !colgramSystemDpiPending && !warpStartPending;
             colgramRouteHandler.postDelayed(this, colgramIdleRoute ? 2000L : 1000L);""",
         "ProxyListActivity.java slow colgramRouteRefresh polling when route state is idle",
+        superseded_marker=("// colgram-cg644-route-poll-5s", "colgramIdleRoute ? 5000L : 2000L"),
     )
     _patch_eol_variants(
         eol_patch_fn,
@@ -10865,8 +10866,8 @@ def apply_post_cg35(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         superseded_marker="// colgram-cg64-async-edit-snapshot",
     )
 
-    # 8. JobIntentService.java: drop redundant NETWORK_TYPE_ANY alongside overrideDeadline(0)
-    #    to eliminate Android JobInfo 0ms time-window warning spam on KeepAliveJob#1000 (CG59).
+    # 8. JobIntentService.java: coalesce KeepAliveJob#1000 with a 60s overrideDeadline window
+    #    (eliminates 0ms Doze-bypass storm & JobInfo 0ms warning spam on KeepAliveJob#1000; CG59+CG64.4).
     job_intent_service = os.path.join(
         repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "support", "JobIntentService.java"
     )
@@ -10875,13 +10876,157 @@ def apply_post_cg35(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         job_intent_service,
         [
             """            JobInfo.Builder b = new JobInfo.Builder(jobId, mComponentName);
+            // colgram-cg59-keepalive-no-0ms-constraint-warn
+            mJobInfo = b.setOverrideDeadline(0).build();""",
+            """            JobInfo.Builder b = new JobInfo.Builder(jobId, mComponentName);
             mJobInfo = b.setOverrideDeadline(0).setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY).build();""",
         ],
         """            JobInfo.Builder b = new JobInfo.Builder(jobId, mComponentName);
             // colgram-cg59-keepalive-no-0ms-constraint-warn
-            mJobInfo = b.setOverrideDeadline(0).build();""",
-        "JobIntentService.java drop redundant NETWORK_TYPE_ANY with overrideDeadline(0) (CG59)",
-        superseded_marker="// colgram-cg59-keepalive-no-0ms-constraint-warn",
+            // colgram-cg644-keepalive-coalesce-window
+            mJobInfo = b.setOverrideDeadline(jobId == 1000 ? 60_000L : 0L).build();""",
+        "JobIntentService.java coalesce KeepAliveJob#1000 with 60s overrideDeadline without NETWORK_TYPE_ANY (CG59+CG64.4)",
+        superseded_marker="// colgram-cg644-keepalive-coalesce-window",
+    )
+
+    # 8b. KeepAliveJob.java: skip enqueue when ColgramForegroundService is already alive,
+    #     coalesce back-to-back enqueues >=15s under sync lock, and clear startingJob on error (CG64.4).
+    keep_alive_job = os.path.join(
+        repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "KeepAliveJob.java"
+    )
+    _safe_patch_eol_variants(
+        eol_patch_fn,
+        keep_alive_job,
+        [
+            """    private static volatile boolean startingJob;
+    private static final Object sync = new Object();
+
+    public static void startJob() {
+        Utilities.globalQueue.postRunnable(() -> {
+            if (startingJob || countDownLatch != null) {
+                return;
+            }
+            try {
+                if (BuildVars.LOGS_ENABLED) {
+                    FileLog.d("starting keep-alive job");
+                }
+                synchronized (sync) {
+                    startingJob = true;
+                }
+                enqueueWork(ApplicationLoader.applicationContext, KeepAliveJob.class, 1000, new Intent());
+            } catch (Exception ignore) {
+
+            }
+        });
+    }""",
+        ],
+        """    private static volatile boolean startingJob;
+    private static volatile long colgramLastEnqueueElapsedMs;
+    private static final Object sync = new Object();
+
+    public static void startJob() {
+        // colgram-cg644-keepalive-guard-coalesce
+        if (org.colgram.core.ColgramForegroundService.isServiceRunning()) {
+            return;
+        }
+        Utilities.globalQueue.postRunnable(() -> {
+            if (org.colgram.core.ColgramForegroundService.isServiceRunning()) {
+                return;
+            }
+            try {
+                long colgramNowMs = android.os.SystemClock.elapsedRealtime();
+                synchronized (sync) {
+                    if (startingJob || countDownLatch != null) {
+                        return;
+                    }
+                    if (colgramLastEnqueueElapsedMs > 0L
+                            && colgramNowMs >= colgramLastEnqueueElapsedMs
+                            && (colgramNowMs - colgramLastEnqueueElapsedMs) < 15_000L) {
+                        return;
+                    }
+                    startingJob = true;
+                    colgramLastEnqueueElapsedMs = colgramNowMs;
+                }
+                if (BuildVars.LOGS_ENABLED) {
+                    FileLog.d("starting keep-alive job");
+                }
+                enqueueWork(ApplicationLoader.applicationContext, KeepAliveJob.class, 1000, new Intent());
+            } catch (Exception ignore) {
+                synchronized (sync) {
+                    startingJob = false;
+                }
+            }
+        });
+    }""",
+        "KeepAliveJob.java skip when ColgramForegroundService running and coalesce >=15s (CG64.4)",
+        superseded_marker="// colgram-cg644-keepalive-guard-coalesce",
+    )
+
+    # 8c. MusicPlayerService.java: eliminate 9h+ zombie FGS by stopping foreground + self on onStop()
+    #     and returning START_NOT_STICKY on null messageObject and fallback return (CG64.4).
+    music_service = os.path.join(
+        repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "MusicPlayerService.java"
+    )
+    _safe_patch_eol_variants(
+        eol_patch_fn,
+        music_service,
+        [
+            """                @Override
+                public void onStop() {
+                    //stopSelf();
+                }""",
+        ],
+        """                @Override
+                public void onStop() {
+                    // colgram-cg644-music-onstop-cleanup
+                    stopForeground(true);
+                    foregroundServiceIsStarted = false;
+                    stopSelf();
+                }""",
+        "MusicPlayerService.java stop foreground and self in MediaSession.onStop() (CG64.4)",
+        superseded_marker="// colgram-cg644-music-onstop-cleanup",
+    )
+    _safe_patch_eol_variants(
+        eol_patch_fn,
+        music_service,
+        [
+            """            MessageObject messageObject = MediaController.getInstance().getPlayingMessageObject();
+            if (messageObject == null) {
+                AndroidUtilities.runOnUIThread(this::stopSelf);
+                return START_STICKY;
+            }""",
+        ],
+        """            MessageObject messageObject = MediaController.getInstance().getPlayingMessageObject();
+            if (messageObject == null) {
+                // colgram-cg644-music-start-not-sticky-null
+                stopForeground(true);
+                foregroundServiceIsStarted = false;
+                AndroidUtilities.runOnUIThread(this::stopSelf);
+                return START_NOT_STICKY;
+            }""",
+        "MusicPlayerService.java stop foreground and return START_NOT_STICKY when messageObject is null (CG64.4)",
+        superseded_marker="// colgram-cg644-music-start-not-sticky-null",
+    )
+    _safe_patch_eol_variants(
+        eol_patch_fn,
+        music_service,
+        [
+            """            createNotification(messageObject, false);
+        } catch (Exception e) {
+            e.printStackTrace();
+        }
+        return START_STICKY;
+    }""",
+        ],
+        """            createNotification(messageObject, false);
+        } catch (Exception e) {
+            e.printStackTrace();
+        }
+        // colgram-cg644-music-start-not-sticky-fallback
+        return START_NOT_STICKY;
+    }""",
+        "MusicPlayerService.java return START_NOT_STICKY fallback to prevent zombie restarts (CG64.4)",
+        superseded_marker="// colgram-cg644-music-start-not-sticky-fallback",
     )
 
     # 9. ChatActivity.java: Cool-Lock adaptive scroll-blur interval & decorative pause (CG61).

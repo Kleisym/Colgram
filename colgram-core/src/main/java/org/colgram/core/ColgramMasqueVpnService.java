@@ -34,6 +34,7 @@ public final class ColgramMasqueVpnService extends VpnService {
     static final long DOZE_HEARTBEAT_INTERVAL_MS = 25_000L;
     static final long IDLE_DOZE_HEARTBEAT_INTERVAL_MS = 90_000L;
     private final Handler handler = new Handler(Looper.getMainLooper());
+    private static volatile ColgramMasqueVpnService activeServiceInstance;
     private static final java.util.concurrent.atomic.AtomicLong OWNERS = new java.util.concurrent.atomic.AtomicLong();
     private final long nativeOwner = OWNERS.incrementAndGet();
     private final java.util.concurrent.atomic.AtomicBoolean cleanupScheduled = new java.util.concurrent.atomic.AtomicBoolean();
@@ -509,17 +510,12 @@ public final class ColgramMasqueVpnService extends VpnService {
     private final Runnable heartbeat = new Runnable() {
         @Override public void run() {
             if (!running || userStopped || cleanupScheduled.get()) return;
-            try {
-                if (VpnService.prepare(ColgramMasqueVpnService.this) != null) {
-                    stopRevoked("Разрешение Android VPN отозвано");
-                    return;
-                }
-            } catch (Throwable ignored) {
-                stopRevoked("Разрешение Android VPN отозвано");
-                return;
-            }
             if (hasAuthoritativeExternalVpn()) {
                 stopForExternalVpn("Активен другой Android VPN");
+                return;
+            }
+            if (isRevokedMarkerSet()) {
+                stopRevoked("Разрешение Android VPN отозвано");
                 return;
             }
             if (!isTunAlive()) {
@@ -722,11 +718,15 @@ public final class ColgramMasqueVpnService extends VpnService {
     }
 
     private boolean isVpnPreparedSafe() {
-        try {
-            return VpnService.prepare(this) == null;
-        } catch (Throwable ignored) {
+        return !userStopped && !isRevokedMarkerSet();
+    }
+
+    private boolean isBlockedByRevoke(boolean allowStaleMarkerBeforeEstablish) {
+        if (userStopped) return true;
+        if (allowStaleMarkerBeforeEstablish && !sessionEverReachedUp) {
             return false;
         }
+        return isRevokedMarkerSet();
     }
 
     public static Intent start(Context context, String bind, String edge, String socks,
@@ -750,23 +750,35 @@ public final class ColgramMasqueVpnService extends VpnService {
     }
 
     public static Intent start(Context context, String bind, String edge, String socks, ResultReceiver receiver) {
-        Intent consent;
-        try {
-            consent = VpnService.prepare(context);
-        } catch (Throwable prepErr) {
-            String msg = "Проверка разрешения Android VPN: " + prepErr.getMessage();
-            Log.w(TAG, "VpnService.prepare failed: " + prepErr.getClass().getSimpleName()
-                    + ": " + prepErr.getMessage());
+        if (context == null) {
+            throw new IllegalStateException("Нет контекста приложения");
+        }
+        final boolean explicitUser = Boolean.TRUE.equals(START_EXPLICIT_USER.get());
+        // Passive external-VPN & revoke checks ONLY: never invoke prepareVpn() automatically here
+        // because AOSP immediately revokes any active third-party VPN when prior consent is sticky.
+        // UI consent is obtained on explicit user tap; missing consent fails closed when establish() returns null.
+        if (ColgramWarpMasqueTunnel.hasAuthoritativeExternalVpn(context)) {
+            String msg = "Активен другой Android VPN";
             if (receiver != null) {
                 try {
                     Bundle data = new Bundle();
                     data.putString("error", msg);
-                    receiver.send(ColgramWarpState.FAILED, data);
+                    receiver.send(ColgramWarpState.STOPPED, data);
                 } catch (Throwable ignored) {}
             }
-            throw new IllegalStateException(msg, prepErr);
+            throw new IllegalStateException(msg);
         }
-        if (consent != null) return consent;
+        if (!explicitUser && ColgramWarpMasqueTunnel.hasRevokedMarker(context)) {
+            String msg = "Разрешение Android VPN отозвано";
+            if (receiver != null) {
+                try {
+                    Bundle data = new Bundle();
+                    data.putString("error", msg);
+                    receiver.send(ColgramWarpState.STOPPED, data);
+                } catch (Throwable ignored) {}
+            }
+            throw new IllegalStateException(msg);
+        }
         Intent intent = new Intent(context, ColgramMasqueVpnService.class).setAction(ACTION_START);
         intent.putExtra("bind", bind).putExtra("edge", edge).putExtra("socks", socks);
         try {
@@ -830,6 +842,7 @@ public final class ColgramMasqueVpnService extends VpnService {
 
     @Override public void onCreate() {
         super.onCreate();
+        activeServiceInstance = this;
         try { ColgramConfig.init(getApplicationContext()); } catch (Throwable ignored) {}
         cleanupScheduled.set(false);
         userStopped = false;
@@ -963,19 +976,15 @@ public final class ColgramMasqueVpnService extends VpnService {
             return START_NOT_STICKY;
         }
         if (alwaysOnRestore) {
-            boolean prepared = isVpnPreparedSafe();
             boolean extVpn = hasAuthoritativeExternalVpn();
             boolean revoked = isRevokedMarkerSet();
             boolean warpDesired = true;
             try {
                 warpDesired = ColgramConfig.isWarpDesiredCrossProcess(this);
             } catch (Throwable ignored) {}
-            if (!prepared || extVpn || revoked || !warpDesired) {
-                Log.i(TAG, "Always-On WARP restore skipped: prepared=" + prepared
-                        + " extVpn=" + extVpn + " revoked=" + revoked + " warpDesired=" + warpDesired);
-                if (!prepared || revoked) {
-                    ColgramWarpMasqueTunnel.setRevokedMarker(this, true);
-                }
+            if (extVpn || revoked || !warpDesired) {
+                Log.i(TAG, "Always-On WARP restore skipped: extVpn=" + extVpn
+                        + " revoked=" + revoked + " warpDesired=" + warpDesired);
                 persistAlwaysOnState(false, null, null, null);
                 if (!foregroundPromoted && !everPromotedInCycle && !cleanupScheduled.get()) {
                     if (intent != null) {
@@ -1020,7 +1029,7 @@ public final class ColgramMasqueVpnService extends VpnService {
         final boolean explicitUserStart = !alwaysOnRestore && intent != null
                 && intent.getBooleanExtra(EXTRA_EXPLICIT_USER_START, false);
         if (!hadPriorCleanup && running && isTunAlive() && isNativeSessionHealthy()
-                && isVpnPreparedSafe() && !hasAuthoritativeExternalVpn()) {
+                && !hasAuthoritativeExternalVpn() && isVpnPreparedSafe()) {
             if (explicitUserStart && !userStopped) {
                 ColgramWarpMasqueTunnel.setRevokedMarker(this, false);
             }
@@ -1028,12 +1037,12 @@ public final class ColgramMasqueVpnService extends VpnService {
             handler.post(heartbeat);
             return START_NOT_STICKY;
         }
-        if (!isVpnPreparedSafe()) {
-            stopRevoked("Разрешение Android VPN отозвано");
-            return START_NOT_STICKY;
-        }
         if (hasAuthoritativeExternalVpn()) {
             stopForExternalVpn("Активен другой Android VPN");
+            return START_NOT_STICKY;
+        }
+        if (!explicitUserStart && isRevokedMarkerSet()) {
+            stopRevoked("Разрешение Android VPN отозвано");
             return START_NOT_STICKY;
         }
         lastPhysicalHandle = -1L;
@@ -1146,14 +1155,14 @@ public final class ColgramMasqueVpnService extends VpnService {
 
     private synchronized void scheduleReconnect(String reason, long delayMs) {
         if (userStopped || cleanupScheduled.get()) return;
-        if (!isVpnPreparedSafe()) {
-            stopRevoked("Разрешение Android VPN отозвано");
-            return;
-        }
         if (shouldAbortForExternalVpnOrRevoke(
                 true, hasAuthoritativeExternalVpn(),
                 android.os.Build.VERSION.SDK_INT >= 30, false)) {
             stopForExternalVpn("Активен другой Android VPN");
+            return;
+        }
+        if (isBlockedByRevoke(lastStartExplicit)) {
+            stopRevoked("Разрешение Android VPN отозвано");
             return;
         }
         running = false;
@@ -1164,14 +1173,14 @@ public final class ColgramMasqueVpnService extends VpnService {
             handler.removeCallbacks(pendingNetworkReconnect);
         }
         Runnable task = () -> {
-            if (!isVpnPreparedSafe()) {
-                stopRevoked("Разрешение Android VPN отозвано");
-                return;
-            }
             if (shouldAbortForExternalVpnOrRevoke(
                     true, hasAuthoritativeExternalVpn(),
                     android.os.Build.VERSION.SDK_INT >= 30, false)) {
                 stopForExternalVpn("Активен другой Android VPN");
+                return;
+            }
+            if (isBlockedByRevoke(lastStartExplicit)) {
+                stopRevoked("Разрешение Android VPN отозвано");
                 return;
             }
             org.colgram.core.net.MasqueH2Carrier oldV2;
@@ -1236,14 +1245,14 @@ public final class ColgramMasqueVpnService extends VpnService {
     private void bootstrap(long attempt, String bind, String edge, String socks,
                            boolean closePrevious, int retryAttempt) {
         try {
-            if (!isVpnPreparedSafe()) {
-                stopRevoked("Разрешение Android VPN отозвано");
-                return;
-            }
             if (shouldAbortForExternalVpnOrRevoke(
                     true, hasAuthoritativeExternalVpn(),
                     android.os.Build.VERSION.SDK_INT >= 30, false)) {
                 stopForExternalVpn("Активен другой Android VPN");
+                return;
+            }
+            if (isBlockedByRevoke(lastStartExplicit)) {
+                stopRevoked("Разрешение Android VPN отозвано");
                 return;
             }
             if (isV2Mode()) {
@@ -1323,27 +1332,27 @@ public final class ColgramMasqueVpnService extends VpnService {
             }
             // No IPv6 address/allowFamily: Android blocks IPv6 for this IPv4-only
             // transport rather than leaking it over the physical network.
-            if (!isVpnPreparedSafe()) {
-                stopRevoked("Разрешение Android VPN отозвано");
-                return;
-            }
             if (shouldAbortForExternalVpnOrRevoke(
                     true, hasAuthoritativeExternalVpn(),
                     android.os.Build.VERSION.SDK_INT >= 30, false)) {
                 stopForExternalVpn("Активен другой Android VPN");
                 return;
             }
+            if (isBlockedByRevoke(lastStartExplicit)) {
+                stopRevoked("Разрешение Android VPN отозвано");
+                return;
+            }
             ParcelFileDescriptor descriptor = builder.establish();
             if (descriptor == null) {
-                if (!isVpnPreparedSafe()) {
-                    stopRevoked("Разрешение Android VPN отозвано");
+                if (hasAuthoritativeExternalVpn()) {
+                    stopForExternalVpn("Активен другой Android VPN");
                 } else {
-                    stopForExternalVpn("Android не создал интерфейс VPN");
+                    stopRevoked("Разрешение Android VPN отозвано");
                 }
                 return;
             }
             final boolean allowClearRevoked = lastStartExplicit
-                    && isVpnPreparedSafe() && !hasAuthoritativeExternalVpn();
+                    && !userStopped && !hasAuthoritativeExternalVpn();
             synchronized (this) {
                 if (userStopped || !current(attempt)) { descriptor.close(); return; }
                 tun = descriptor;
@@ -1996,6 +2005,10 @@ public final class ColgramMasqueVpnService extends VpnService {
                 (android.net.ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
         android.net.Network physicalPre = findBestPhysicalNetwork(cmPre);
         boolean thirdPartyVpnPre = (tun == null) && hasActiveExternalVpn(cmPre);
+        if (thirdPartyVpnPre) {
+            stopForExternalVpn("Активен другой Android VPN");
+            return;
+        }
         if (physicalPre != null) {
             if (lastPhysicalHandle == -1L) {
                 lastPhysicalHandle = networkHandleOf(physicalPre);
@@ -2287,11 +2300,6 @@ public final class ColgramMasqueVpnService extends VpnService {
                 builder.setUnderlyingNetworks(new android.net.Network[]{physical});
             } catch (Throwable ignored) {}
         }
-        if (!isVpnPreparedSafe()) {
-            opened.close("v2-vpn-revoked");
-            stopRevoked("Разрешение Android VPN отозвано");
-            return;
-        }
         if (shouldAbortForExternalVpnOrRevoke(
                 true, hasAuthoritativeExternalVpn(),
                 android.os.Build.VERSION.SDK_INT >= 30, false)) {
@@ -2299,13 +2307,18 @@ public final class ColgramMasqueVpnService extends VpnService {
             stopForExternalVpn("Активен другой Android VPN");
             return;
         }
+        if (isBlockedByRevoke(lastStartExplicit)) {
+            opened.close("v2-vpn-revoked");
+            stopRevoked("Разрешение Android VPN отозвано");
+            return;
+        }
         ParcelFileDescriptor descriptor = builder.establish();
         if (descriptor == null) {
             opened.close("v2-tun-null");
-            if (!isVpnPreparedSafe()) {
-                stopRevoked("Разрешение Android VPN отозвано");
+            if (hasAuthoritativeExternalVpn()) {
+                stopForExternalVpn("Активен другой Android VPN");
             } else {
-                stopForExternalVpn("Android не создал интерфейс VPN");
+                stopRevoked("Разрешение Android VPN отозвано");
             }
             return;
         }
@@ -2320,12 +2333,12 @@ public final class ColgramMasqueVpnService extends VpnService {
             Log.w(TAG, "bootstrapV2 post-establish protect=false and edge route not excluded; closing carrier to prevent tun0 loop");
             try { descriptor.close(); } catch (Throwable ignored) {}
             opened.close("v2-post-protect-failed");
-            if (!isVpnPreparedSafe()) {
-                stopRevoked("Разрешение Android VPN отозвано");
-                return;
-            }
             if (hasAuthoritativeExternalVpn()) {
                 stopForExternalVpn("Активен другой Android VPN");
+                return;
+            }
+            if (isBlockedByRevoke(lastStartExplicit)) {
+                stopRevoked("Разрешение Android VPN отозвано");
                 return;
             }
             throw new IllegalStateException("Не удалось защитить сокет WARP от петли VPN");
@@ -2343,12 +2356,12 @@ public final class ColgramMasqueVpnService extends VpnService {
             lastV2WorkingTlsMode = null;
             try { descriptor.close(); } catch (Throwable ignored) {}
             opened.close("v2-post-tun-ping-failed");
-            if (!isVpnPreparedSafe()) {
-                stopRevoked("Разрешение Android VPN отозвано");
-                return;
-            }
             if (hasAuthoritativeExternalVpn()) {
                 stopForExternalVpn("Активен другой Android VPN");
+                return;
+            }
+            if (isBlockedByRevoke(lastStartExplicit)) {
+                stopRevoked("Разрешение Android VPN отозвано");
                 return;
             }
             throw new java.io.IOException("phase=probe post-TUN PING failed (possible routing loop)");
@@ -2363,7 +2376,7 @@ public final class ColgramMasqueVpnService extends VpnService {
         }
         FileOutputStream tunOut = new FileOutputStream(descriptor.getFileDescriptor());
         final boolean allowClearRevoked = lastStartExplicit
-                && isVpnPreparedSafe() && !hasAuthoritativeExternalVpn();
+                && !userStopped && !hasAuthoritativeExternalVpn();
         synchronized (this) {
             if (userStopped || !current(attempt) || dialCancelled.get()) {
                 try { tunOut.close(); } catch (Throwable ignored) {}
@@ -2725,12 +2738,12 @@ public final class ColgramMasqueVpnService extends VpnService {
     }
 
     private void fail(String error) {
-        if (!isVpnPreparedSafe() || ColgramWarpTunnel.isRevokeReasonOnly(error)) {
-            stopRevoked(error == null ? "Разрешение Android VPN отозвано" : error);
-            return;
-        }
         if (hasAuthoritativeExternalVpn() || ColgramWarpTunnel.isExternalVpnReasonOnly(error)) {
             stopForExternalVpn(error == null ? "Активен другой Android VPN" : error);
+            return;
+        }
+        if (ColgramWarpTunnel.isRevokeReasonOnly(error) || isBlockedByRevoke(lastStartExplicit)) {
+            stopRevoked(error == null ? "Разрешение Android VPN отозвано" : error);
             return;
         }
         Log.e(TAG, error);
@@ -2929,19 +2942,35 @@ public final class ColgramMasqueVpnService extends VpnService {
         return network.hashCode();
     }
 
+    private boolean hasLiveNonRevokedTun() {
+        return !userStopped && !cleanupScheduled.get() && isTunAlive()
+                && !ColgramWarpMasqueTunnel.hasRevokedMarker(this);
+    }
+
+    private static boolean hasAnyOwnLiveNonRevokedTun() {
+        ColgramMasqueVpnService inst = activeServiceInstance;
+        return inst != null && inst.hasLiveNonRevokedTun();
+    }
+
     private static boolean isOwnUidVpnCaps(android.net.NetworkCapabilities caps) {
-        if (caps == null || android.os.Build.VERSION.SDK_INT < 30) return false;
-        try {
-            int ownerUid = caps.getOwnerUid();
-            // Treat unknown/sentinel ownerUid <= 0 as non-foreign so unknown UIDs never trigger false self-aborts.
-            return ownerUid <= 0 || ownerUid == android.os.Process.myUid();
-        } catch (Throwable ignored) {
-            return true;
+        if (caps == null || !caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) {
+            return false;
         }
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            try {
+                int ownerUid = caps.getOwnerUid();
+                if (ownerUid > 0) {
+                    return ownerUid == android.os.Process.myUid();
+                }
+            } catch (Throwable ignored) {}
+        }
+        // Fail-closed when ownerUid <= 0 (API < 30 or Android redacted Process.INVALID_UID = -1):
+        // treat as own ONLY when this service holds a live, non-revoked TUN descriptor.
+        return hasAnyOwnLiveNonRevokedTun();
     }
 
     private static boolean hasActiveExternalVpn(android.net.ConnectivityManager cm) {
-        if (cm == null || android.os.Build.VERSION.SDK_INT < 30) return false;
+        if (cm == null) return false;
         try {
             android.net.Network active = cm.getActiveNetwork();
             if (active != null) {
@@ -3081,6 +3110,9 @@ public final class ColgramMasqueVpnService extends VpnService {
         // Only this isolated process owns the native library. Teardown never loads
         // a Go runtime into Telegram's UI and never blocks Android's lifecycle thread.
         if (ColgramMasqueNative.isLoadedInThisProcess()) {
+            try {
+                ColgramMasqueNative.setVpnService(null);
+            } catch (Throwable ignored) {}
             Thread cleanup = new Thread(() -> ColgramMasqueNative.closeSessionOwned(nativeOwner), "colgram-masque-close");
             cleanup.setDaemon(true); cleanup.start();
         }
@@ -3161,6 +3193,9 @@ public final class ColgramMasqueVpnService extends VpnService {
     @Override public void onDestroy() {
         Log.i(TAG, "onDestroy gen=" + generation + " running=" + running);
         userStopped = true;
+        if (activeServiceInstance == this) {
+            activeServiceInstance = null;
+        }
         stopTunnel();
         try {
             v2WatchdogExecutor.shutdownNow();

@@ -255,7 +255,7 @@ public class ColgramDpiBypass {
                 if (remNs <= 0L) {
                     return false;
                 }
-                long waitMs = Math.max(1L, Math.min(250L, java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(remNs)));
+                long waitMs = Math.max(1L, java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(remNs));
                 try {
                     CATALOG_SLOT_LOCK.wait(waitMs);
                 } catch (InterruptedException ie) {
@@ -681,7 +681,7 @@ public class ColgramDpiBypass {
                     long rem = deadline - safeElapsedRealtime();
                     if (rem <= 0L) break;
                     try {
-                        L3_RELAY_READY_LOCK.wait(Math.min(rem, 200L));
+                        L3_RELAY_READY_LOCK.wait(rem);
                     } catch (InterruptedException ie) {
                         Thread.currentThread().interrupt();
                         return false;
@@ -718,7 +718,7 @@ public class ColgramDpiBypass {
                 long rem = deadline - safeElapsedRealtime();
                 if (rem <= 0L) break;
                 try {
-                    L3_RELAY_READY_LOCK.wait(Math.min(rem, 250L));
+                    L3_RELAY_READY_LOCK.wait(rem);
                 } catch (InterruptedException ie) {
                     Thread.currentThread().interrupt();
                     return;
@@ -1076,12 +1076,12 @@ public class ColgramDpiBypass {
     /** CG47/CG50: One-shot deadline-driven silent-write watchdog (0Hz idle, zero per-TX TCP_INFO syscalls). */
     static final long SILENT_WRITE_WATCHDOG_PERIOD_MS = 1_000L;
     static final long SILENT_WRITE_MIN_RESCHEDULE_MS = 100L;
-    static final long SILENT_WRITE_KERNEL_POLL_MS = 5_000L;
+    static final long SILENT_WRITE_KERNEL_POLL_MS = 15_000L;
     static final long SILENT_WRITE_MIN_TX_BYTES = 48L;
-    /** CG50 P0-2: Pre-57s /apiws keepalive in FG (42s) & alwaysBackground screen-off (45s); 120s eco, 300s Doze. */
+    /** CG50/CG64: Pre-57s /apiws keepalive in FG (42s); screen-off 180s, Doze 300s (no 45s BG wake). */
     static final long IDLE_MAIN_DC_KEEPALIVE_THRESHOLD_MS = 42_000L;
-    static final long IDLE_MAIN_DC_SCREEN_OFF_THRESHOLD_MS = 45_000L;
-    static final long IDLE_MAIN_DC_SCREEN_OFF_ECO_THRESHOLD_MS = 120_000L;
+    static final long IDLE_MAIN_DC_SCREEN_OFF_THRESHOLD_MS = 180_000L;
+    static final long IDLE_MAIN_DC_SCREEN_OFF_ECO_THRESHOLD_MS = 180_000L;
     static final long IDLE_MAIN_DC_DOZE_THRESHOLD_MS = 300_000L;
     static final long MAIN_DC_KEEPALIVE_CALLBACK_COOLDOWN_MS = 10_000L;
     static final long MAIN_DC_KEEPALIVE_CALLBACK_MAX_COOLDOWN_MS = 60_000L;
@@ -1755,11 +1755,8 @@ public class ColgramDpiBypass {
         if (ctx != null && (ColgramPowerGuard.isDeviceIdle(ctx) || ColgramPowerGuard.shouldThrottle(ctx))) {
             return false;
         }
-        // CG50: Honor alwaysBackground even when screen is off so the 45s pre-57s /apiws
-        // TL_ping keepalive callback actually fires instead of silently dropping at ~57s!
-        if (ColgramConfig.isAlwaysBackgroundEnabled()) {
-            return true;
-        }
+        // CG64: Do not wake Java/tgnet in screen-off BG even with alwaysBackground enabled;
+        // OS SO_KEEPALIVE (180s/300s) + server TL_updatesTooLong still wake immediately.
         return isScreenInteractiveForKeepalive();
     }
 
@@ -6325,24 +6322,24 @@ public class ColgramDpiBypass {
     static final int ACTIVE_KEEPALIVE_INTVL_SEC = 6;
     static final int ACTIVE_KEEPALIVE_CNT = 3;
     static final int ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 45_000;
-    static final int ECO_KEEPALIVE_IDLE_SEC = 90;
+    static final int ECO_KEEPALIVE_IDLE_SEC = 180;
     static final int ECO_KEEPALIVE_INTVL_SEC = 15;
     static final int ECO_KEEPALIVE_CNT = 3;
     static final int ECO_KEEPALIVE_USER_TIMEOUT_MS = 45_000;
-    static final int DOZE_KEEPALIVE_IDLE_SEC = 120;
+    static final int DOZE_KEEPALIVE_IDLE_SEC = 300;
     static final int DOZE_KEEPALIVE_INTVL_SEC = 20;
     static final int DOZE_KEEPALIVE_CNT = 3;
     static final int DOZE_KEEPALIVE_USER_TIMEOUT_MS = 45_000;
-    static final int MAIN_DC_MAX_KEEPALIVE_IDLE_SEC = 45;
-    static final int MAIN_DC_DOZE_MAX_KEEPALIVE_IDLE_SEC = 90;
+    static final int MAIN_DC_MAX_KEEPALIVE_IDLE_SEC = 180;
+    static final int MAIN_DC_DOZE_MAX_KEEPALIVE_IDLE_SEC = 300;
     static final int WIFI_KEEPALIVE_IDLE_SEC = 28;
     static final int WIFI_KEEPALIVE_INTVL_SEC = 5;
     static final int WIFI_KEEPALIVE_CNT = 4;
     static final int WIFI_KEEPALIVE_USER_TIMEOUT_MS = 45_000;
-    static final int WIFI_ECO_KEEPALIVE_IDLE_SEC = 90;
+    static final int WIFI_ECO_KEEPALIVE_IDLE_SEC = 180;
     static final int WIFI_ECO_KEEPALIVE_INTVL_SEC = 15;
     static final int WIFI_ECO_KEEPALIVE_CNT = 3;
-    static final int WIFI_DOZE_KEEPALIVE_IDLE_SEC = 120;
+    static final int WIFI_DOZE_KEEPALIVE_IDLE_SEC = 300;
     static final int WIFI_DOZE_KEEPALIVE_INTVL_SEC = 20;
     static final int WIFI_DOZE_KEEPALIVE_CNT = 3;
 
@@ -6622,20 +6619,11 @@ public class ColgramDpiBypass {
         // default network (NetworkCapabilities.TRANSPORT_VPN), excluding our own whole-device
         // local DPI VPN across starting/running/stopping states. NEVER scan NetworkInterface for tun*/ppp*/wg*.
         if (ColgramWarpTunnel.isConnected()) return true;
-        if (activeSystemDpiVpn != null) return false;
         long now = safeElapsedRealtime();
         long prevCheck = lastTunCheckAt;
         if (prevCheck > 0L && now >= prevCheck && (now - prevCheck) < 1000L) return cachedTunUp;
         android.content.Context ctx = resolveAppContext();
         long stampedNow = now > 0L ? now : 1L;
-        if (ctx != null) {
-            String sysSt = ColgramCallSocksTunnel.systemDpiStatus(ctx);
-            if ("starting".equals(sysSt) || "running".equals(sysSt) || "stopping".equals(sysSt)) {
-                cachedTunUp = false;
-                lastTunCheckAt = stampedNow;
-                return false;
-            }
-        }
         boolean hasTransportVpn = false;
         if (ctx != null) {
             try {
@@ -6645,8 +6633,31 @@ public class ColgramDpiBypass {
                     android.net.Network activeNet = cm.getActiveNetwork();
                     android.net.NetworkCapabilities caps = activeNet != null
                             ? cm.getNetworkCapabilities(activeNet) : null;
-                    hasTransportVpn = caps != null
-                            && caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN);
+                    if (caps != null && caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) {
+                        int ownerClass = 0;
+                        if (android.os.Build.VERSION.SDK_INT >= 30) {
+                            try {
+                                int ownerUid = caps.getOwnerUid();
+                                if (ownerUid > 0) {
+                                    ownerClass = ownerUid == android.os.Process.myUid() ? 1 : -1;
+                                }
+                            } catch (Throwable ignored) {}
+                        }
+                        if (ownerClass > 0) {
+                            hasTransportVpn = false;
+                        } else if (ownerClass < 0) {
+                            hasTransportVpn = true;
+                        } else {
+                            // ownerUid <= 0 (redacted on API 30+ or unavailable on API < 30):
+                            // treat as external unless Colgram's own live non-revoked VPN/service is active.
+                            String sysSt = ColgramCallSocksTunnel.systemDpiStatus(ctx);
+                            boolean ownLive = activeSystemDpiVpn != null
+                                    || "starting".equals(sysSt)
+                                    || "running".equals(sysSt)
+                                    || "stopping".equals(sysSt);
+                            hasTransportVpn = !ownLive;
+                        }
+                    }
                 }
             } catch (Throwable ignored) {
                 hasTransportVpn = false;
@@ -7489,31 +7500,43 @@ public class ColgramDpiBypass {
         if (targetHost == null || targetHost.isEmpty() || targetPort < 1 || targetPort > 65535) return false;
         ColgramSocks5Codec.writeHttpConnectSegmented(out, targetHost, targetPort, username, password);
 
-        String status = readHttpLineBounded(in);
+        byte[] buf = new byte[512];
+        int[] posLen = new int[2];
+        String status = readHttpLineBounded(in, buf, posLen);
         if (status == null) return false;
         int sp = status.indexOf(' ');
         if (sp < 0 || sp + 4 > status.length()) return false;
         if (status.charAt(sp + 1) != '2') return false;
         for (int i = 0; i < 100; i++) {
-            String line = readHttpLineBounded(in);
+            String line = readHttpLineBounded(in, buf, posLen);
             if (line == null) return false;
             if (line.isEmpty()) return true;
         }
         return false;
     }
 
-    private static String readHttpLineBounded(InputStream in) throws java.io.IOException {
+    private static String readHttpLineBounded(InputStream in, byte[] buf, int[] posLen) throws java.io.IOException {
         StringBuilder sb = new StringBuilder(64);
-        int c;
-        while ((c = in.read()) != -1) {
-            if (c == '\n') {
-                int len = sb.length();
-                if (len > 0 && sb.charAt(len - 1) == '\r') sb.setLength(len - 1);
-                return sb.toString();
+        while (true) {
+            if (posLen[0] >= posLen[1]) {
+                int n = in.read(buf, 0, buf.length);
+                if (n == -1) return null;
+                posLen[0] = 0;
+                posLen[1] = n;
             }
-            if (sb.length() < 4096) sb.append((char) c);
+            int end = posLen[1];
+            for (int i = posLen[0]; i < end; i++) {
+                int c = buf[i] & 0xff;
+                if (c == '\n') {
+                    posLen[0] = i + 1;
+                    int len = sb.length();
+                    if (len > 0 && sb.charAt(len - 1) == '\r') sb.setLength(len - 1);
+                    return sb.toString();
+                }
+                if (sb.length() < 4096) sb.append((char) c);
+            }
+            posLen[0] = end;
         }
-        return null;
     }
 
     /**
@@ -10340,19 +10363,7 @@ public class ColgramDpiBypass {
     }
 
     static boolean probeClientClosedQuick(Socket client, InputStream cin) {
-        if (client == null || client.isClosed() || !client.isConnected() || client.isInputShutdown()) {
-            return true;
-        }
-        // CG41 #15: Never call cin.read() here — reading from an open Socket InputStream silently
-        // eats 1 live MTProto/TLS byte and corrupts the encrypted stream.
-        try {
-            if (cin != null) {
-                cin.available();
-            }
-            return false;
-        } catch (Throwable closedOrReset) {
-            return true;
-        }
+        return client == null || client.isClosed() || !client.isConnected() || client.isInputShutdown();
     }
 
     private static void pipeOverWebSocket(final Socket client, final ColgramTelegramWsBridge.WsSession session,
@@ -13363,9 +13374,7 @@ public class ColgramDpiBypass {
         if (!(out instanceof java.io.BufferedOutputStream)) {
             return;
         }
-        if (in.available() <= 0) {
-            out.flush();
-        }
+        out.flush();
     }
 
     private static void closeQuietly(java.io.Closeable c) {

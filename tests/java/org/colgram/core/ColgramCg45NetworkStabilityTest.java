@@ -240,20 +240,20 @@ public final class ColgramCg45NetworkStabilityTest {
     private static void test2U2RuLteCgnatKeepalivesAndWatchdogResponsiveness() {
         resetState();
 
-        // 1. Battery-safe cellular keepalive constants (24s FG active, 90s screen-off eco, 120s Doze)
+        // 1. Battery-safe cellular keepalive constants (24s FG active, 180s screen-off eco, 300s Doze)
         check(ColgramDpiBypass.ACTIVE_KEEPALIVE_IDLE_SEC <= 24
                         && ColgramDpiBypass.ACTIVE_KEEPALIVE_IDLE_SEC > 0,
                 "ACTIVE_KEEPALIVE_IDLE_SEC must be <= 24s, got " + ColgramDpiBypass.ACTIVE_KEEPALIVE_IDLE_SEC);
-        checkEq(90, ColgramDpiBypass.ECO_KEEPALIVE_IDLE_SEC,
-                "ECO_KEEPALIVE_IDLE_SEC must be 90s to stop 27s radio wakeups");
+        checkEq(180, ColgramDpiBypass.ECO_KEEPALIVE_IDLE_SEC,
+                "ECO_KEEPALIVE_IDLE_SEC must be 180s to stop radio wakeups");
 
         int[] cellActive = ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_ACTIVE);
         int[] cellEco = ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_ECO);
         int[] cellDoze = ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_DOZE);
-        check(cellActive[0] < 28 && cellEco[0] == 90,
-                "Cellular ACTIVE < 28s and ECO == 90s: active="
+        check(cellActive[0] < 28 && cellEco[0] == 180,
+                "Cellular ACTIVE < 28s and ECO == 180s: active="
                         + cellActive[0] + " eco=" + cellEco[0]);
-        checkEq(120, cellDoze[0], "Deep OS Doze cellular keepalive remains 120s");
+        checkEq(300, cellDoze[0], "Deep OS Doze cellular keepalive is 300s");
 
         // 2. ProxyManager watchdog never stalls Main-DC recovery for 20s
         checkEq(8L, ColgramProxyManager.WATCHDOG_ACTIVE_PERIOD_SEC, "Active watchdog period is 8s");

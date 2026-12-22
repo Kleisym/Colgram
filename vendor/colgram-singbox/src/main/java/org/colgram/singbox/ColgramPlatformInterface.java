@@ -56,12 +56,24 @@ public final class ColgramPlatformInterface implements PlatformInterface {
     private static final class TrackedNetwork {
         final Network network;
         NetworkCapabilities caps;
+        int capsSig;
         LinkProperties linkProperties;
 
         TrackedNetwork(Network network, NetworkCapabilities caps, LinkProperties linkProperties) {
             this.network = network;
             this.caps = caps;
+            this.capsSig = capsSignature(caps);
             this.linkProperties = linkProperties;
+        }
+    }
+
+    private static final class CachedIfIndex {
+        final String ifaceName;
+        final int ifIndex;
+
+        CachedIfIndex(String ifaceName, int ifIndex) {
+            this.ifaceName = ifaceName;
+            this.ifIndex = ifIndex;
         }
     }
 
@@ -80,6 +92,7 @@ public final class ColgramPlatformInterface implements PlatformInterface {
     private final Context context;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final Map<Network, TrackedNetwork> trackedNetworks = new LinkedHashMap<>();
+    private final Map<Network, CachedIfIndex> ifIndexCache = new LinkedHashMap<>();
     private volatile Map<String, InterfaceMeta> latestInterfaceMeta = java.util.Collections.emptyMap();
     private volatile ParcelFileDescriptor tun;
     private volatile ColgramTunConfigurator configurator;
@@ -379,8 +392,18 @@ public final class ColgramPlatformInterface implements PlatformInterface {
                             if (entry == null) {
                                 trackedNetworks.put(network, new TrackedNetwork(network, caps, lp));
                             } else {
-                                if (caps != null) entry.caps = caps;
-                                if (lp != null) entry.linkProperties = lp;
+                                boolean changed = false;
+                                if (caps != null) {
+                                    int nextSig = capsSignature(caps);
+                                    if (entry.caps == null || nextSig != entry.capsSig) changed = true;
+                                    entry.caps = caps;
+                                    entry.capsSig = nextSig;
+                                }
+                                if (lp != null) {
+                                    if (!sameRelevantLinkProperties(entry.linkProperties, lp)) changed = true;
+                                    entry.linkProperties = lp;
+                                }
+                                if (!changed) return;
                             }
                             publishPhysicalNetwork(manager, listener);
                         }
@@ -395,6 +418,7 @@ public final class ColgramPlatformInterface implements PlatformInterface {
                         synchronized (ColgramPlatformInterface.this) {
                             if (networkCallback != this || network == null) return;
                             trackedNetworks.remove(network);
+                            ifIndexCache.remove(network);
                             publishPhysicalNetwork(manager, listener);
                         }
                     } catch (Throwable t) {
@@ -413,9 +437,20 @@ public final class ColgramPlatformInterface implements PlatformInterface {
                                 try { caps = manager.getNetworkCapabilities(network); } catch (Throwable ignored) {}
                                 trackedNetworks.put(network, new TrackedNetwork(network, caps, properties));
                             } else {
+                                boolean lpChanged = !sameRelevantLinkProperties(entry.linkProperties, properties);
                                 entry.linkProperties = properties;
-                                if (entry.caps == null) {
-                                    try { entry.caps = manager.getNetworkCapabilities(network); } catch (Throwable ignored) {}
+                                boolean capsWasNull = entry.caps == null;
+                                if (capsWasNull) {
+                                    try {
+                                        NetworkCapabilities fetched = manager.getNetworkCapabilities(network);
+                                        if (fetched != null) {
+                                            entry.caps = fetched;
+                                            entry.capsSig = capsSignature(fetched);
+                                        }
+                                    } catch (Throwable ignored) {}
+                                }
+                                if (!lpChanged && !(capsWasNull && entry.caps != null)) {
+                                    return;
                                 }
                             }
                             publishPhysicalNetwork(manager, listener);
@@ -436,9 +471,18 @@ public final class ColgramPlatformInterface implements PlatformInterface {
                                 try { lp = manager.getLinkProperties(network); } catch (Throwable ignored) {}
                                 trackedNetworks.put(network, new TrackedNetwork(network, caps, lp));
                             } else {
+                                boolean prevHadCaps = entry.caps != null;
+                                int prevSig = entry.capsSig;
+                                int nextSig = capsSignature(caps);
                                 entry.caps = caps;
-                                if (entry.linkProperties == null) {
+                                entry.capsSig = nextSig;
+                                boolean lpWasNull = entry.linkProperties == null;
+                                if (lpWasNull) {
                                     try { entry.linkProperties = manager.getLinkProperties(network); } catch (Throwable ignored) {}
+                                }
+                                if (prevHadCaps && prevSig == nextSig
+                                        && (!lpWasNull || entry.linkProperties == null)) {
+                                    return;
                                 }
                             }
                             publishPhysicalNetwork(manager, listener);
@@ -472,16 +516,19 @@ public final class ColgramPlatformInterface implements PlatformInterface {
             pendingLostRunnable = null;
         }
         trackedNetworks.clear();
+        ifIndexCache.clear();
         latestInterfaceMeta = java.util.Collections.emptyMap();
         currentPhysicalNetwork = null;
         currentPhysicalMetered = false;
         publishPhysicalIpv6ToDohResolver(null);
         if (networkCallback == null) return;
-        ConnectivityManager manager = context.getSystemService(ConnectivityManager.class);
-        try {
-            if (manager != null) manager.unregisterNetworkCallback(networkCallback);
-        } catch (Throwable ignored) { }
+        final ConnectivityManager.NetworkCallback cb = networkCallback;
         networkCallback = null;
+        if (context == null) return;
+        try {
+            ConnectivityManager manager = context.getSystemService(ConnectivityManager.class);
+            if (manager != null) manager.unregisterNetworkCallback(cb);
+        } catch (Throwable ignored) { }
     }
 
     private void emitDefaultInterfaceIfChanged(InterfaceUpdateListener listener,
@@ -529,23 +576,45 @@ public final class ColgramPlatformInterface implements PlatformInterface {
             for (TrackedNetwork candidate : trackedNetworks.values()) {
                 if (candidate.network == null) continue;
                 try {
-                    NetworkCapabilities caps = candidate.caps != null
-                            ? candidate.caps : manager.getNetworkCapabilities(candidate.network);
-                    LinkProperties lp = candidate.linkProperties != null
-                            ? candidate.linkProperties : manager.getLinkProperties(candidate.network);
+                    NetworkCapabilities caps = candidate.caps;
+                    if (caps == null) {
+                        caps = manager.getNetworkCapabilities(candidate.network);
+                        if (caps != null) {
+                            candidate.caps = caps;
+                            candidate.capsSig = capsSignature(caps);
+                        }
+                    }
+                    LinkProperties lp = candidate.linkProperties;
+                    if (lp == null) {
+                        lp = manager.getLinkProperties(candidate.network);
+                        if (lp != null) {
+                            candidate.linkProperties = lp;
+                        }
+                    }
                     if (caps == null || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
                             || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
                         continue;
                     }
                     String name = lp == null ? null : lp.getInterfaceName();
                     if (name == null || name.isEmpty()) continue;
-                    java.net.NetworkInterface device;
-                    try {
-                        device = java.net.NetworkInterface.getByName(name);
-                    } catch (java.net.SocketException ignored) {
-                        continue;
+                    int ifIndex = -1;
+                    CachedIfIndex cached = ifIndexCache.get(candidate.network);
+                    if (cached != null && name.equals(cached.ifaceName) && cached.ifIndex > 0) {
+                        ifIndex = cached.ifIndex;
+                    } else {
+                        java.net.NetworkInterface device;
+                        try {
+                            device = java.net.NetworkInterface.getByName(name);
+                        } catch (java.net.SocketException ignored) {
+                            continue;
+                        }
+                        if (device == null || device.getIndex() <= 0) {
+                            ifIndexCache.remove(candidate.network);
+                            continue;
+                        }
+                        ifIndex = device.getIndex();
+                        ifIndexCache.put(candidate.network, new CachedIfIndex(name, ifIndex));
                     }
-                    if (device == null || device.getIndex() <= 0) continue;
 
                     int transportType = transportTypeForCaps(caps);
                     boolean metered = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED);
@@ -569,7 +638,7 @@ public final class ColgramPlatformInterface implements PlatformInterface {
                         best = candidate;
                         bestLinkProperties = lp;
                         bestName = name;
-                        bestIfIndex = device.getIndex();
+                        bestIfIndex = ifIndex;
                         bestMetered = metered;
                     }
                 } catch (Throwable ignored) {}
@@ -667,6 +736,61 @@ public final class ColgramPlatformInterface implements PlatformInterface {
         if (raw == null || raw.length != 16) return false;
         // Global unicast 2000::/3 (excludes ULA fc00::/7, link-local fe80::/10, loopback, reserved).
         return (raw[0] & 0xE0) == 0x20;
+    }
+
+    private static int capsSignature(NetworkCapabilities caps) {
+        if (caps == null) return 0;
+        int sig = 1;
+        if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) sig |= 1 << 1;
+        if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) sig |= 1 << 2;
+        if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)) sig |= 1 << 3;
+        if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)) sig |= 1 << 4;
+        if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) sig |= 1 << 5;
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) sig |= 1 << 6;
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) sig |= 1 << 7;
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) sig |= 1 << 8;
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) sig |= 1 << 9;
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_BLUETOOTH)) sig |= 1 << 10;
+        return sig;
+    }
+
+    private static int routeSignature(LinkProperties lp) {
+        if (lp == null) return 0;
+        java.util.List<android.net.RouteInfo> routes = lp.getRoutes();
+        if (routes == null || routes.isEmpty()) return 0;
+        int mask = 1;
+        for (android.net.RouteInfo route : routes) {
+            if (route == null) continue;
+            android.net.IpPrefix dst = route.getDestination();
+            java.net.InetAddress dstAddr = dst != null ? dst.getAddress() : null;
+            if (route.isDefaultRoute() || (dst != null && dst.getPrefixLength() == 0)) {
+                if (dstAddr instanceof java.net.Inet6Address) mask |= 1 << 2;
+                else if (dstAddr instanceof java.net.Inet4Address) mask |= 1 << 1;
+                else mask |= (1 << 1) | (1 << 2);
+            }
+        }
+        return mask;
+    }
+
+    private static boolean sameRelevantLinkProperties(LinkProperties a, LinkProperties b) {
+        if (a == b) return true;
+        if (a == null || b == null) return false;
+        if (!java.util.Objects.equals(a.getInterfaceName(), b.getInterfaceName())) return false;
+        if (routeSignature(a) != routeSignature(b)) return false;
+        java.util.List<android.net.LinkAddress> addrsA = a.getLinkAddresses();
+        java.util.List<android.net.LinkAddress> addrsB = b.getLinkAddresses();
+        int sizeA = addrsA == null ? 0 : addrsA.size();
+        int sizeB = addrsB == null ? 0 : addrsB.size();
+        if (sizeA != sizeB) return false;
+        for (int i = 0; i < sizeA; i++) {
+            android.net.LinkAddress laA = addrsA.get(i);
+            android.net.LinkAddress laB = addrsB.get(i);
+            if (laA == laB) continue;
+            if (laA == null || laB == null) return false;
+            if (laA.getPrefixLength() != laB.getPrefixLength()) return false;
+            if (!java.util.Objects.equals(laA.getAddress(), laB.getAddress())) return false;
+        }
+        return true;
     }
 
     private static int transportTypeForCaps(NetworkCapabilities caps) {

@@ -9,6 +9,7 @@ import unittest
 REPO = pathlib.Path(__file__).resolve().parents[1]
 CORE = REPO / "colgram-core" / "src" / "main" / "java" / "org" / "colgram" / "core"
 SINGBOX = REPO / "vendor" / "colgram-singbox" / "src" / "main" / "java" / "org" / "colgram" / "singbox"
+WIREGUARD = REPO / "vendor" / "colgram-wireguard" / "src" / "main" / "java" / "com" / "wireguard" / "android" / "backend"
 TEMPLATES = REPO / "scripts" / "templates"
 JAVA_TESTS = REPO / "tests" / "java" / "org" / "colgram" / "core"
 
@@ -176,6 +177,27 @@ class TestCg46BootConflictContracts(unittest.TestCase):
             "int networkAdvCount = 16;",
         ):
             self.assertIn(sym, settings, f"ColgramSettingsActivity missing {sym}")
+
+    def test_05_cg643_no_passive_vpn_prepare_or_appops(self) -> None:
+        runtime_files = (
+            CORE / "ColgramProxyManager.java",
+            CORE / "ColgramHookHandler.java",
+            CORE / "ColgramWarpTunnel.java",
+            CORE / "ColgramWarpMasqueTunnel.java",
+            CORE / "ColgramMasqueVpnService.java",
+            CORE / "ColgramCallSocksTunnel.java",
+            CORE / "ColgramAiAgentTools.java",
+            SINGBOX / "ColgramVpnService.java",
+            SINGBOX / "ColgramPlatformInterface.java",
+            WIREGUARD / "GoBackend.java",
+        )
+        for path in runtime_files:
+            self.assertTrue(path.is_file(), f"Missing runtime file: {path}")
+            src = _read_norm(path)
+            self.assertNotIn("VpnService.prepare(", src, f"Forbidden passive VpnService.prepare( in {path.name}")
+            if "unsafeCheckOpNoThrow" in src:
+                self.assertNotIn("activate_vpn", src.lower(), f"Forbidden unsafeCheckOpNoThrow activate_vpn in {path.name}")
+            self.assertNotIn("activate_vpn", src.lower(), f"Forbidden activate_vpn AppOps probe in {path.name}")
 
 
 if __name__ == "__main__":

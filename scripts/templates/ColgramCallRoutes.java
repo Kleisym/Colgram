@@ -189,11 +189,50 @@ public final class ColgramCallRoutes {
         }
     }
 
+    private static boolean hasExternalVpn(Context context) {
+        if (context == null) return false;
+        try {
+            ConnectivityManager manager = context.getSystemService(ConnectivityManager.class);
+            Network network = manager == null ? null : manager.getActiveNetwork();
+            NetworkCapabilities caps = network == null ? null : manager.getNetworkCapabilities(network);
+            if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                if (android.os.Build.VERSION.SDK_INT >= 30) {
+                    try {
+                        int ownerUid = caps.getOwnerUid();
+                        if (ownerUid == android.os.Process.myUid()) {
+                            return false;
+                        }
+                        if (ownerUid > 0) {
+                            return true;
+                        }
+                    } catch (Throwable ignored) {}
+                }
+                boolean ownLive = org.colgram.core.ColgramDpiBypass.activeSystemDpiVpn() != null
+                        || ColgramWarpTunnel.isUp()
+                        || "running".equals(ColgramVpnService.status(ColgramSubscriptionStore.profileLocation(context)))
+                        || "running".equals(ColgramCallSocksTunnel.status(context, false))
+                        || "running".equals(ColgramCallSocksTunnel.status(context, true));
+                return !ownLive;
+            }
+        } catch (Throwable ignored) {}
+        try {
+            return ColgramProxyManager.hasExternalSystemVpn(context);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     public static ColgramCallRoutePolicy.Decision verdict(Context context, Mode mode) {
-        return ColgramCallRoutePolicy.evaluate(mode, hasVpn(context), ColgramWarpTunnel.isConnected(),
-                "running".equals(ColgramVpnService.status(ColgramSubscriptionStore.profileLocation(context))),
-                "running".equals(ColgramCallSocksTunnel.status(context, false)),
-                "running".equals(ColgramCallSocksTunnel.status(context, true)));
+        boolean vpn = hasVpn(context);
+        boolean warp = ColgramWarpTunnel.isConnected();
+        boolean sub = "running".equals(ColgramVpnService.status(ColgramSubscriptionStore.profileLocation(context)));
+        boolean socks = "running".equals(ColgramCallSocksTunnel.status(context, false));
+        boolean dpi = "running".equals(ColgramCallSocksTunnel.status(context, true));
+        if (mode == Mode.LOCAL_DPI && !warp && !sub && !socks && !dpi
+                && (vpn || hasExternalVpn(context))) {
+            return ColgramCallRoutePolicy.evaluate(Mode.CURRENT, true, false, false, false, false);
+        }
+        return ColgramCallRoutePolicy.evaluate(mode, vpn, warp, sub, socks, dpi);
     }
 
     /** Track explicit routes after start, not just while constructing the media engine. */
@@ -277,9 +316,11 @@ public final class ColgramCallRoutes {
             ready.run(selected, 0);
             return;
         }
-        if (selected == Mode.CURRENT || hasVpn(activity)) {
+        if (selected == Mode.CURRENT || hasExternalVpn(activity) || hasVpn(activity)) {
             onFailure.run();
-            showError(activity, current.failure);
+            showError(activity, current.failure.isEmpty()
+                    ? "Активен другой Android VPN. Отключите его или выберите «Активный Android VPN»."
+                    : current.failure);
             return;
         }
         final ProxySettings socks = selected == Mode.SOCKS5 ? selectedSocks() : null;
@@ -343,7 +384,7 @@ public final class ColgramCallRoutes {
                         throw new IllegalStateException("Не удалось переключить локальный обход для звонка.");
                     }
                 }
-                if (hasVpn(work.app)) throw new IllegalStateException("Активен другой Android VPN.");
+                if (hasExternalVpn(work.app) || hasVpn(work.app)) throw new IllegalStateException("Активен другой Android VPN.");
                 switch (work.mode) {
                     case WARP:
                         ColgramConfig.setWarpEnabled(true);
@@ -448,6 +489,7 @@ public final class ColgramCallRoutes {
             if (work.wasSystemDpiRunning && ColgramRouteEpoch.isCurrent(work.epoch)) {
                 if (ColgramCallSocksTunnel.awaitStopped(work.app, 3_500L)
                         && ColgramRouteEpoch.isCurrent(work.epoch)
+                        && !hasExternalVpn(work.app)
                         && !hasVpn(work.app)) {
                     try {
                         ColgramCallSocksTunnel.startSystemDpi(work.app);

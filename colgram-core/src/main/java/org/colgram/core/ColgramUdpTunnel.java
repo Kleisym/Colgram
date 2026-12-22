@@ -60,8 +60,12 @@ public final class ColgramUdpTunnel {
 
     /** A QUIC packet plus a SOCKS5 UDP header, all inside one frame. */
     private static final int DATAGRAM_MAX = 2048;
+    /** Pooled datagram/frame buffer size (12B length+SOCKS5 header + DATAGRAM_MAX + slack). */
+    private static final int UDP_FRAME_BUF_SIZE = DATAGRAM_MAX + 32;
     /** Read budget on the upstream socket. Idling out a healthy flow would cut a live tunnel. */
     private static final int UPSTREAM_IDLE_MS = 30000;
+    /** Hard idle deadline so abandoned UDP sessions exit instead of looping forever every 30s. */
+    private static final long UPSTREAM_MAX_IDLE_MS = 120_000L;
     /** Give a write this long before the control connection is declared unusable. */
     private static final int WRITE_TIMEOUT_MS = 10000;
 
@@ -71,6 +75,10 @@ public final class ColgramUdpTunnel {
     private static final java.util.concurrent.ConcurrentLinkedQueue<byte[]> COPY_BUF_POOL =
             new java.util.concurrent.ConcurrentLinkedQueue<>();
     private static final java.util.concurrent.atomic.AtomicInteger COPY_BUF_COUNT =
+            new java.util.concurrent.atomic.AtomicInteger(0);
+    private static final java.util.concurrent.ConcurrentLinkedQueue<byte[]> UDP_BUF_POOL =
+            new java.util.concurrent.ConcurrentLinkedQueue<>();
+    private static final java.util.concurrent.atomic.AtomicInteger UDP_BUF_COUNT =
             new java.util.concurrent.atomic.AtomicInteger(0);
     private static final java.util.concurrent.ExecutorService TUNNEL_POOL = createTunnelPool();
 
@@ -103,6 +111,24 @@ public final class ColgramUdpTunnel {
             COPY_BUF_POOL.offer(b);
         } else {
             COPY_BUF_COUNT.decrementAndGet();
+        }
+    }
+
+    private static byte[] borrowUdpBuf() {
+        byte[] b = UDP_BUF_POOL.poll();
+        if (b != null) {
+            UDP_BUF_COUNT.decrementAndGet();
+            return b;
+        }
+        return new byte[UDP_FRAME_BUF_SIZE];
+    }
+
+    private static void recycleUdpBuf(byte[] b) {
+        if (b == null || b.length != UDP_FRAME_BUF_SIZE) return;
+        if (UDP_BUF_COUNT.incrementAndGet() <= 24) {
+            UDP_BUF_POOL.offer(b);
+        } else {
+            UDP_BUF_COUNT.decrementAndGet();
         }
     }
 
@@ -280,8 +306,10 @@ public final class ColgramUdpTunnel {
                 if (sysVpn != null && !sysVpn.protect(upstream)) {
                     throw new IOException("VPN UDP protection failed");
                 }
-                upstream.setSoTimeout(UPSTREAM_IDLE_MS);
             }
+            // Apply bounded receive timeout once on open for both direct and relayed UDP sockets
+            // (overrides SocksUdpRelay's 1ms probe timeout to prevent 1kHz busy-spin).
+            upstream.setSoTimeout(UPSTREAM_IDLE_MS);
 
             // The reply names loopback and this session's upstream port. The client then keeps using
             // the control connection - the port matters because the SOCKS5 header of every relayed
@@ -293,17 +321,24 @@ public final class ColgramUdpTunnel {
             Log.i(TAG, "associate on 127.0.0.1:" + port + ", upstream bound to "
                     + upstream.getLocalAddress().getHostAddress());
 
+            // Clear the handshake read timeout before starting bidirectional UDP relay so idle or
+            // RX-only sessions are governed by UPSTREAM_MAX_IDLE_MS instead of dying after 10s
+            // without client TX.
+            client.setSoTimeout(0);
+
             // A final handle for the reader. upstream is assigned in this method and cleared in
             // its finally block, so it is not effectively final and a lambda may not capture it.
             final DatagramSocket socket = upstream;
             final SocksUdpRelay activeRelay = relay;
+            final java.util.concurrent.atomic.AtomicLong lastActivityNs =
+                    new java.util.concurrent.atomic.AtomicLong(System.nanoTime());
             try {
-                TUNNEL_POOL.execute(() -> pumpBack(socket, out, client, activeRelay));
+                TUNNEL_POOL.execute(() -> pumpBack(socket, out, client, activeRelay, lastActivityNs));
             } catch (Throwable rejected) {
                 return;
             }
 
-            pumpFront(socket, in, activeRelay);
+            pumpFront(socket, in, activeRelay, lastActivityNs);
         } catch (Throwable t) {
             Log.w(TAG, "session ended: " + t.getClass().getSimpleName());
         } finally {
@@ -469,67 +504,97 @@ public final class ColgramUdpTunnel {
 
     /** Read the client's datagrams off the control connection and send each to the edge. */
     private static void pumpFront(DatagramSocket upstream, InputStream in,
-                                 SocksUdpRelay relay) throws IOException {
+                                  SocksUdpRelay relay,
+                                  java.util.concurrent.atomic.AtomicLong lastActivityNs) throws IOException {
         byte[] head = new byte[2];
-        byte[] body = new byte[DATAGRAM_MAX + 16];
+        byte[] body = borrowUdpBuf();
+        byte[] raw4 = new byte[4];
+        byte[] raw16 = new byte[16];
+        DatagramPacket sendPkt = (relay == null) ? new DatagramPacket(body, 0, 0) : null;
         boolean sentLogged = false;
-        while (true) {
-            readFully(in, head, 2);
-            int size = ((head[0] & 0xFF) << 8) | (head[1] & 0xFF);
-            if (size <= 0 || size > body.length) return;
-            readFully(in, body, size);
+        try {
+            while (true) {
+                readFully(in, head, 2);
+                int size = ((head[0] & 0xFF) << 8) | (head[1] & 0xFF);
+                if (size <= 0 || size > DATAGRAM_MAX + 16) return;
+                readFully(in, body, size);
 
-            // Strip the SOCKS5 UDP header. Four bytes come before the address - RSV(2), FRAG(1),
-            // ATYP(1) - and getting that wrong shifts the payload, which the edge discards in
-            // silence.
-            if (size < 4 || (body[2] & 0xFF) != 0) continue;
-            int atyp = body[3] & 0xFF;
-            int addrLen;
-            if (atyp == 0x01) addrLen = 4;
-            else if (atyp == 0x04) addrLen = 16;
-            else continue;
-            int offset = 4 + addrLen + 2;
-            if (size < offset) continue;
+                // Strip the SOCKS5 UDP header. Four bytes come before the address - RSV(2), FRAG(1),
+                // ATYP(1) - and getting that wrong shifts the payload, which the edge discards in
+                // silence.
+                if (size < 4 || (body[2] & 0xFF) != 0) continue;
+                int atyp = body[3] & 0xFF;
+                int addrLen;
+                byte[] raw;
+                if (atyp == 0x01) {
+                    addrLen = 4;
+                    raw = raw4;
+                } else if (atyp == 0x04) {
+                    addrLen = 16;
+                    raw = raw16;
+                } else {
+                    continue;
+                }
+                int offset = 4 + addrLen + 2;
+                if (size < offset) continue;
 
-            // Copied out rather than passed with an offset: InetAddress.getByAddress(byte[], int, int)
-            // is not in the Android API this module compiles against, only
-            // getByAddress(byte[]) and the host-taking form are.
-            byte[] raw = new byte[addrLen];
-            System.arraycopy(body, 4, raw, 0, addrLen);
-            InetAddress to = InetAddress.getByAddress(raw);
-            int port = ((body[offset - 2] & 0xFF) << 8) | (body[offset - 1] & 0xFF);
-            int payload = size - offset;
-            if (payload <= 0 || port <= 0) continue;
-            if (!sentLogged) {
-                // One line per session saying where the first datagram actually went. A front that
-                // binds an unusable socket produces every other symptom of a filtered path - the
-                // session associates, the counters move, and nothing ever comes back - so the
-                // socket's own address has to appear once where a reader can act on it.
-                sentLogged = true;
-                Log.i(TAG, "first datagram: " + payload + " bytes to " + to + ":" + port
-                        + " from " + upstream.getLocalAddress());
+                // Copied out rather than passed with an offset: InetAddress.getByAddress(byte[], int, int)
+                // is not in the Android API this module compiles against, only
+                // getByAddress(byte[]) and the host-taking form are.
+                System.arraycopy(body, 4, raw, 0, addrLen);
+                InetAddress to = InetAddress.getByAddress(raw);
+                int port = ((body[offset - 2] & 0xFF) << 8) | (body[offset - 1] & 0xFF);
+                int payload = size - offset;
+                if (payload <= 0 || port <= 0) continue;
+                lastActivityNs.set(System.nanoTime());
+                if (!sentLogged) {
+                    // One line per session saying where the first datagram actually went. A front that
+                    // binds an unusable socket produces every other symptom of a filtered path - the
+                    // session associates, the counters move, and nothing ever comes back - so the
+                    // socket's own address has to appear once where a reader can act on it.
+                    sentLogged = true;
+                    Log.i(TAG, "first datagram: " + payload + " bytes to " + to + ":" + port
+                            + " from " + upstream.getLocalAddress());
+                }
+                // Through the proxy when one is open, and straight out of the device otherwise. The
+                // destination travels in the SOCKS header either way, because the proxy is the one that
+                // has to decide where a datagram goes and a direct socket already knows.
+                if (relay != null) {
+                    relay.sendTo(body, offset, payload, to, port);
+                } else {
+                    sendPkt.setData(body, offset, payload);
+                    sendPkt.setAddress(to);
+                    sendPkt.setPort(port);
+                    upstream.send(sendPkt);
+                }
             }
-            // Through the proxy when one is open, and straight out of the device otherwise. The
-            // destination travels in the SOCKS header either way, because the proxy is the one that
-            // has to decide where a datagram goes and a direct socket already knows.
-            if (relay != null) {
-                relay.sendTo(body, offset, payload, to, port);
-            } else {
-                upstream.send(new DatagramPacket(body, offset, payload, to, port));
-            }
+        } finally {
+            recycleUdpBuf(body);
         }
     }
 
     /** Read the edge's replies and hand each back, framed the way the client sends them. */
     private static void pumpBack(DatagramSocket upstream, OutputStream out, Socket client,
-                                 SocksUdpRelay relay) {
-        byte[] buffer = new byte[DATAGRAM_MAX];
+                                 SocksUdpRelay relay,
+                                 java.util.concurrent.atomic.AtomicLong lastActivityNs) {
+        byte[] buffer = borrowUdpBuf();
+        byte[] frameBuf = borrowUdpBuf();
+        final DatagramPacket reply = new DatagramPacket(buffer, DATAGRAM_MAX);
+        final InetAddress localAddr = client.getLocalAddress();
+        final byte[] localAddrBytes = (localAddr != null) ? localAddr.getAddress() : null;
+        final long maxIdleNs = java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(UPSTREAM_MAX_IDLE_MS);
         try {
             while (!client.isClosed()) {
-                DatagramPacket reply = new DatagramPacket(buffer, buffer.length);
+                reply.setData(buffer, 0, DATAGRAM_MAX);
                 try {
                     upstream.receive(reply);
+                    lastActivityNs.set(System.nanoTime());
                 } catch (SocketTimeoutException idle) {
+                    if (client.isClosed() || client.isInputShutdown() || client.isOutputShutdown()
+                            || (System.nanoTime() - lastActivityNs.get()) >= maxIdleNs) {
+                        try { client.close(); } catch (Throwable ignored) {}
+                        return;
+                    }
                     continue;
                 } catch (Throwable gone) {
                     return;
@@ -553,20 +618,23 @@ public final class ColgramUdpTunnel {
                     if (reply.getLength() <= skip) continue;
                 }
 
-                byte[] frame = encodeUdpBackFrame(
-                        reply.getData(), reply.getOffset(), reply.getLength(), skip, client.getLocalAddress());
-                if (frame == null) continue;
+                int frameLen = encodeUdpBackFrameInto(
+                        reply.getData(), reply.getOffset(), reply.getLength(), skip, localAddrBytes, frameBuf);
+                if (frameLen <= 0) continue;
 
                 // Guarded: the front thread and this one both write, and an interleaved write would
                 // corrupt the client's framing in a way that reads as a network fault.
+                // Note: client.setSoTimeout(0) is cleared after handshake so RX-only sessions stay open.
                 synchronized (out) {
-                    client.setSoTimeout(WRITE_TIMEOUT_MS);
-                    out.write(frame);
+                    out.write(frameBuf, 0, frameLen);
                     out.flush();
                 }
             }
         } catch (Throwable gone) {
             // The client went away or the socket closed; either way this reader's job is over.
+        } finally {
+            recycleUdpBuf(buffer);
+            recycleUdpBuf(frameBuf);
         }
     }
 
@@ -577,32 +645,56 @@ public final class ColgramUdpTunnel {
      */
     static byte[] encodeUdpBackFrame(byte[] replyData, int replyOffset, int replyLen,
                                      int skip, InetAddress localAddr) {
-        int body = replyLen - skip;
-        if (body < 0 || replyData == null || replyOffset + skip + body > replyData.length) {
+        if (replyData == null || replyOffset < 0 || skip < 0 || replyLen < skip) {
             return null;
+        }
+        int body = replyLen - skip;
+        if (replyOffset > replyData.length || skip > replyData.length - replyOffset
+                || body > replyData.length - replyOffset - skip) {
+            return null;
+        }
+        byte[] frame = new byte[12 + body];
+        byte[] addr = localAddr != null ? localAddr.getAddress() : null;
+        int written = encodeUdpBackFrameInto(replyData, replyOffset, replyLen, skip, addr, frame);
+        return written > 0 ? frame : null;
+    }
+
+    static int encodeUdpBackFrameInto(byte[] replyData, int replyOffset, int replyLen,
+                                      int skip, byte[] localAddrBytes, byte[] dst) {
+        if (replyData == null || dst == null || replyOffset < 0 || skip < 0 || replyLen < skip) {
+            return -1;
+        }
+        int body = replyLen - skip;
+        if (replyOffset > replyData.length || skip > replyData.length - replyOffset
+                || body > replyData.length - replyOffset - skip) {
+            return -1;
         }
         final int socksHeader = 10; // RSV(2) FRAG(1) ATYP=IPv4(1) ADDR(4) PORT(2)
         final int frameBodyLen = socksHeader + body;
         final int payloadOff = 2 + socksHeader; // 12
-        byte[] frame = new byte[payloadOff + body];
-        frame[0] = (byte) (frameBodyLen >>> 8);
-        frame[1] = (byte) frameBodyLen;
-        frame[2] = 0;
-        frame[3] = 0;
-        frame[4] = 0;
-        frame[5] = 1;
-        if (localAddr != null) {
-            byte[] addr = localAddr.getAddress();
-            if (addr != null) {
-                System.arraycopy(addr, 0, frame, 6, Math.min(addr.length, 4));
-            }
+        final int totalLen = payloadOff + body;
+        if (totalLen > dst.length) {
+            return -1;
         }
-        frame[10] = 0;
-        frame[11] = 0;
+        dst[0] = (byte) (frameBodyLen >>> 8);
+        dst[1] = (byte) frameBodyLen;
+        dst[2] = 0;
+        dst[3] = 0;
+        dst[4] = 0;
+        dst[5] = 1;
+        dst[6] = 0;
+        dst[7] = 0;
+        dst[8] = 0;
+        dst[9] = 0;
+        if (localAddrBytes != null && localAddrBytes.length > 0) {
+            System.arraycopy(localAddrBytes, 0, dst, 6, Math.min(localAddrBytes.length, 4));
+        }
+        dst[10] = 0;
+        dst[11] = 0;
         if (body > 0) {
-            System.arraycopy(replyData, replyOffset + skip, frame, payloadOff, body);
+            System.arraycopy(replyData, replyOffset + skip, dst, payloadOff, body);
         }
-        return frame;
+        return totalLen;
     }
 
     /** Read exactly len bytes, or fail. A partial read must never be mistaken for data. */

@@ -220,9 +220,9 @@ public final class ColgramCg46TransportSpeedTest {
                 ColgramDpiBypass.computeCellularKeepaliveMode(false, false, false, true, true),
                 "Always-Bg / live Main-DC honors DOZE_KEEPALIVE (120s) during Doze");
         int[] ecoParams = ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_ECO);
-        check(ecoParams[0] == 90 && ecoParams[3] == 45_000,
-                "CG50: Cellular ECO keepalive idle (" + ecoParams[0] + "s) and userTimeout ("
-                        + ecoParams[3] + "ms) must be 90s / 45s");
+        check(ecoParams[0] == 180 && ecoParams[3] == 45_000,
+                "CG64.4: Cellular ECO keepalive idle (" + ecoParams[0] + "s) and userTimeout ("
+                        + ecoParams[3] + "ms) must be 180s / 45s");
     }
 
     private static void test2AmbiguousPeekFastAndZeroMediaBurstRst() {

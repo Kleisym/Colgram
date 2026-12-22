@@ -91,9 +91,9 @@ public final class ColgramWarpTunnel {
     static final long AUTO_RECOVER_COOLDOWN_MS = 30_000L;
 
     static final int ACTIVE_KEEPALIVE_SEC = 25;
-    static final int BACKGROUND_IDLE_KEEPALIVE_SEC = 75;
+    static final int BACKGROUND_IDLE_KEEPALIVE_SEC = 180;
     static final long WG_HEALTH_POLL_ACTIVE_MS = 15_000L;
-    static final long WG_HEALTH_POLL_IDLE_WARM_MS = 45_000L;
+    static final long WG_HEALTH_POLL_IDLE_WARM_MS = 180_000L;
     private static volatile long lastWireguardTrafficAtMs = 0L;
 
     private ColgramWarpTunnel() {}
@@ -161,9 +161,9 @@ public final class ColgramWarpTunnel {
     private static boolean isVpnPermissionRevokedSafe(Context ctx) {
         if (ctx == null) return false;
         try {
-            return android.net.VpnService.prepare(ctx) != null;
+            return ColgramWarpMasqueTunnel.hasRevokedMarker(ctx);
         } catch (Throwable ignored) {
-            return true;
+            return false;
         }
     }
 
@@ -194,6 +194,11 @@ public final class ColgramWarpTunnel {
         final String effectiveReason = (reason == null || reason.trim().isEmpty())
                 ? "Активен другой Android VPN"
                 : reason.trim();
+        if (ctx != null && isRevokeReasonOnly(effectiveReason)) {
+            try {
+                ColgramWarpMasqueTunnel.setRevokedMarker(ctx, true);
+            } catch (Throwable ignored) {}
+        }
         boolean hadState = up || connected || masqueSession || autoRecoverWanted
                 || ColgramWarpMasqueTunnel.isStartingOrReconnecting()
                 || ColgramWarpMasqueTunnel.isStateUpRaw();
@@ -282,10 +287,22 @@ public final class ColgramWarpTunnel {
         if (wireguardSessionStarted && ctx != null) {
             stopWireguardSession(ctx);
         }
-        boolean revoked = isVpnPermissionRevokedSafe(ctx)
-                || ColgramWarpMasqueTunnel.hasRevokedMarker(ctx);
+        boolean revoked = isVpnPermissionRevokedSafe(ctx);
+        boolean externalVpn = hasExternalVpnSafe(ctx) || hasExternalSystemVpnSafe(ctx);
         autoRecoverWanted = shouldAllowAutoRecover(
-                enableAutoRecover, reason, hasExternalVpnSafe(ctx), revoked);
+                enableAutoRecover, reason, externalVpn, revoked);
+        boolean skipLocalBaseForExternalOrRevoke = isRevokeOrExternalVpnReason(reason) || externalVpn;
+        if (skipLocalBaseForExternalOrRevoke) {
+            try {
+                ColgramProxyManager.clearOwnWarpVpnStopping();
+            } catch (Throwable ignored) {}
+            if (ctx != null) {
+                try {
+                    ColgramProxyManager.notifyProxySettingsChanged();
+                } catch (Throwable ignored) {}
+            }
+            return;
+        }
         try {
             if (!ColgramDpiBypass.wasExplicitlyStopped() && !ColgramDpiBypass.isBound()) {
                 ColgramDpiBypass.startImmediately();
@@ -358,8 +375,7 @@ public final class ColgramWarpTunnel {
             return;
         }
         final Context app = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
-        if (ColgramWarpMasqueTunnel.hasRevokedMarker(app)
-                || isVpnPermissionRevokedSafe(app)
+        if (isVpnPermissionRevokedSafe(app)
                 || hasExternalVpnSafe(app)
                 || hasExternalSystemVpnSafe(app)) {
             autoRecoverWanted = false;
@@ -371,8 +387,7 @@ public final class ColgramWarpTunnel {
         Thread t = new Thread(() -> {
             try {
                 if (!ColgramRouteEpoch.isCurrent(epoch) || !autoRecoverWanted || isUp()) return;
-                if (ColgramWarpMasqueTunnel.hasRevokedMarker(app)
-                        || isVpnPermissionRevokedSafe(app)
+                if (isVpnPermissionRevokedSafe(app)
                         || hasExternalVpnSafe(app)
                         || hasExternalSystemVpnSafe(app)) {
                     autoRecoverWanted = false;
@@ -587,7 +602,7 @@ public final class ColgramWarpTunnel {
     /**
      * Adaptive WireGuard keepalive interval (seconds):
      * - 25s when screen is interactive & cool or when an active call/transfer is running
-     * - 75s when screen is on under background/thermal throttling with no active call/transfer
+     * - 180s when screen is on under background/thermal throttling with no active call/transfer
      * - 0 (disabled) when screen is off with no active call/transfer so pocketed devices sleep cold
      */
     static int computeAdaptiveKeepaliveSec(boolean screenInteractive,
@@ -605,7 +620,7 @@ public final class ColgramWarpTunnel {
         return ACTIVE_KEEPALIVE_SEC;
     }
 
-    /** Adaptive WireGuard counter poll interval: stretches 15s -> 45s when idle/screen-off/warm. */
+    /** Adaptive WireGuard counter poll interval: stretches 15s -> 180s when idle/screen-off/warm. */
     static long computeCounterPollIntervalMs(boolean screenInteractive,
                                              boolean throttleBackgroundWork,
                                              boolean warmOrHotThermal,
@@ -783,7 +798,7 @@ public final class ColgramWarpTunnel {
     /**
      * Bring the WARP tunnel up.
      *
-     * The caller MUST have completed {@code VpnService.prepare(activity)} first — Android
+     * The caller MUST have completed the Android {@code VpnService} consent flow first — Android
      * shows the consent dialog there, and the backend refuses to start otherwise.
      *
      * @throws IllegalStateException when the user declined the VPN dialog
@@ -799,8 +814,7 @@ public final class ColgramWarpTunnel {
 
     public static void bringUp(Context ctx, long routeEpoch, boolean explicitUserStart) throws Exception {
         if (!ColgramRouteEpoch.isCurrent(routeEpoch)) throw new InterruptedException("Запуск WARP отменён");
-        if (isVpnPermissionRevokedSafe(ctx)
-                || (!explicitUserStart && ColgramWarpMasqueTunnel.hasRevokedMarker(ctx))) {
+        if (!explicitUserStart && isVpnPermissionRevokedSafe(ctx)) {
             autoRecoverWanted = false;
             throw new IllegalStateException("Разрешение Android VPN отозвано");
         }
@@ -828,10 +842,20 @@ public final class ColgramWarpTunnel {
             return;
         }
         masqueSession = false;
+        if (explicitUserStart) {
+            clearWireguardRevokedBestEffort();
+        }
         bringUpWireGuard(ctx);
-        if (up && explicitUserStart && !isVpnPermissionRevokedSafe(ctx) && !hasExternalVpnSafe(ctx)) {
+        if (up && explicitUserStart && !hasExternalVpnSafe(ctx)) {
             ColgramWarpMasqueTunnel.setRevokedMarker(ctx, false);
         }
+    }
+
+    private static void clearWireguardRevokedBestEffort() {
+        try {
+            Class<?> goCls = Class.forName("com.wireguard.android.backend.GoBackend");
+            goCls.getMethod("clearRevoked").invoke(null);
+        } catch (Throwable ignored) {}
     }
 
     /** Returns true when this process runs on 32-bit ARM ({@code armeabi-v7a} / {@code armeabi}). */
@@ -1139,6 +1163,11 @@ public final class ColgramWarpTunnel {
         return masqueSession ? ColgramWarpMasqueTunnel.isUp() : up;
     }
 
+    /** Raw non-recursive WireGuard session-up flag (avoids recursion with MASQUE live checks). */
+    static boolean isWireguardUpRaw() {
+        return !masqueSession && up;
+    }
+
     public static boolean isStartingOrUp() {
         return isUp() || ColgramWarpMasqueTunnel.isStartingOrUp();
     }
@@ -1213,7 +1242,10 @@ public final class ColgramWarpTunnel {
             int portRounds = 0;
             try {
                 while (up && System.currentTimeMillis() < patienceUntil) {
-                    Thread.sleep(STALE_AFTER_SECS * 1000L);
+                    boolean initScreenOffIdle = ctx != null
+                            && !ColgramPowerGuard.isScreenInteractive(ctx)
+                            && !ColgramUiBridge.isAppInForeground();
+                    Thread.sleep(initScreenOffIdle ? Math.max(STALE_AFTER_SECS * 1000L, 60_000L) : STALE_AFTER_SECS * 1000L);
                     if (!up) break;
                     // The endpoint to judge is the one the profile actually names. With a relay
                     // configured that is the relay, and Cloudflare's host is not in the path at all:
@@ -1257,8 +1289,9 @@ public final class ColgramWarpTunnel {
                             boolean screenOn = ctx == null || ColgramPowerGuard.isScreenInteractive(ctx);
                             boolean throttleBg = ctx != null && ColgramOptimizer.shouldThrottleBackgroundWork(ctx);
                             boolean warmOrHot = ctx != null && ColgramPowerGuard.isWarmOrHotThermal(ctx);
+                            boolean activeTraffic = recentTraffic || hasActiveCallOrRecentTransfer(ctx);
                             long pollSleepMs = computeCounterPollIntervalMs(
-                                    screenOn, throttleBg, warmOrHot, recentTraffic || hasActiveCallOrRecentTransfer(ctx));
+                                    screenOn, throttleBg, warmOrHot, activeTraffic);
                             Thread.sleep(pollSleepMs);
                             if (!up || masqueSession) break;
                             if (ctx != null && isVpnPermissionRevokedSafe(ctx)) {
@@ -1268,6 +1301,9 @@ public final class ColgramWarpTunnel {
                             if (ctx != null && hasExternalVpnSafe(ctx)) {
                                 disableStalledTunnel(ctx, "Активен другой Android VPN");
                                 return;
+                            }
+                            if (!screenOn && !activeTraffic) {
+                                continue;
                             }
                             long prevRx = lastSessionRx;
                             long prevTx = lastSessionTx;

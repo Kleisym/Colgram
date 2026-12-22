@@ -240,32 +240,32 @@ public final class ColgramCg50DpiWssStabilityTest {
         checkEq(24_000L, ColgramTelegramWsBridge.HOT_POOL_CELLULAR_REFRESH_MS,
                 "HOT_POOL_CELLULAR_REFRESH_MS must be 24_000L");
 
-        // Screen-off idle Main-DC threshold = 45s when alwaysBackground=true, 120s when false
-        checkEq(45_000L, ColgramDpiBypass.IDLE_MAIN_DC_SCREEN_OFF_THRESHOLD_MS,
-                "IDLE_MAIN_DC_SCREEN_OFF_THRESHOLD_MS must be 45_000L");
-        checkEq(45_000L, ColgramDpiBypass.effectiveIdleMainDcThresholdMs(false, false, true),
-                "Screen-off threshold with alwaysBackground=true must be 45s");
-        checkEq(120_000L, ColgramDpiBypass.effectiveIdleMainDcThresholdMs(false, false, false),
-                "Screen-off threshold with alwaysBackground=false stays 120s");
+        // CG64.4: Screen-off idle Main-DC threshold = 180s for both alwaysBackground=true and false
+        checkEq(180_000L, ColgramDpiBypass.IDLE_MAIN_DC_SCREEN_OFF_THRESHOLD_MS,
+                "IDLE_MAIN_DC_SCREEN_OFF_THRESHOLD_MS must be 180_000L");
+        checkEq(180_000L, ColgramDpiBypass.effectiveIdleMainDcThresholdMs(false, false, true),
+                "Screen-off threshold with alwaysBackground=true must be 180s");
+        checkEq(180_000L, ColgramDpiBypass.effectiveIdleMainDcThresholdMs(false, false, false),
+                "Screen-off threshold with alwaysBackground=false must be 180s");
 
-        // CG50 #1679 MISSED SCREEN-OFF TRAP: isInteractiveOrAlwaysBackgroundActive() must return true
-        // when screen is off AND alwaysBackground=true!
+        // CG64.4: isInteractiveOrAlwaysBackgroundActive() returns false when screen is off
+        // even with alwaysBackground=true (OS SO_KEEPALIVE + TL_updatesTooLong handle wake).
         ColgramConfig.setAlwaysBackgroundEnabled(true);
         ColgramDpiBypass.setScreenInteractiveForKeepalive(false);
-        check(ColgramDpiBypass.isInteractiveOrAlwaysBackgroundActive(),
-                "isInteractiveOrAlwaysBackgroundActive() MUST return true when screen-off + alwaysBackground=true");
+        check(!ColgramDpiBypass.isInteractiveOrAlwaysBackgroundActive(),
+                "CG64.4: isInteractiveOrAlwaysBackgroundActive() MUST return false when screen-off + alwaysBackground=true");
         ColgramConfig.setAlwaysBackgroundEnabled(false);
         check(!ColgramDpiBypass.isInteractiveOrAlwaysBackgroundActive(),
                 "isInteractiveOrAlwaysBackgroundActive() MUST return false when screen-off + alwaysBackground=false");
         ColgramDpiBypass.setScreenInteractiveForKeepalive(true);
 
-        // Keepalive params: Main-DC <= 45s across all modes & USER_TIMEOUT == 45_000ms for brief LTE fades
+        // Keepalive params: Main-DC <= 180s ACTIVE/ECO, 300s DOZE & USER_TIMEOUT == 45_000ms for brief LTE fades
         int[] cellActiveMain = ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_ACTIVE, true);
         int[] cellEcoMain = ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_ECO, true);
         int[] cellDozeMain = ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_DOZE, true);
         int[] wifiMain = ColgramDpiBypass.keepaliveParamsForMode(false, ColgramDpiBypass.KEEPALIVE_MODE_ACTIVE, true);
-        check(cellActiveMain[0] <= 45 && cellEcoMain[0] <= 45 && cellDozeMain[0] == 90 && wifiMain[0] <= 45,
-                "CG64: keepaliveParamsForMode(..., mainDc=true) <= 45s ACTIVE/ECO and 90s DOZE");
+        check(cellActiveMain[0] <= 45 && cellEcoMain[0] <= 180 && cellDozeMain[0] == 300 && wifiMain[0] <= 45,
+                "CG64.4: keepaliveParamsForMode(..., mainDc=true) <= 45s ACTIVE, <= 180s ECO, and 300s DOZE");
         checkEq(45_000, cellActiveMain[3], "ACTIVE_KEEPALIVE_USER_TIMEOUT_MS must be 45_000ms");
         checkEq(45_000, wifiMain[3], "WIFI_KEEPALIVE_USER_TIMEOUT_MS must be 45_000ms");
         checkEq(45_000, cellEcoMain[3], "ECO_KEEPALIVE_USER_TIMEOUT_MS must be 45_000ms");

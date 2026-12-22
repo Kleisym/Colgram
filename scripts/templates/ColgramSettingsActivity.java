@@ -216,6 +216,9 @@ public class ColgramSettingsActivity extends BaseFragment {
     private long warpRouteEpoch = -1L;
     private long lastWarpTapElapsedMs;
     private boolean waitingSystemDpiConsent;
+    private boolean warpExternalVpnConfirmed;
+    private volatile boolean allowExternalVpnReplaceForWarp;
+    private boolean systemDpiExternalVpnConfirmed;
     private boolean systemDpiPending;
     private boolean screenVisible;
     private boolean destroyed;
@@ -2618,6 +2621,29 @@ public class ColgramSettingsActivity extends BaseFragment {
             ColgramUiKit.showNotice(context, R.drawable.msg_info, "WARP-бэкенд отсутствует в этой сборке", true);
             return;
         }
+        if (!warpExternalVpnConfirmed && isAndroidVpnActive()) {
+            ColgramUiKit.showConfirmSheet(
+                    getParentActivity(),
+                    resourceProvider,
+                    R.drawable.msg_info,
+                    "Внешний VPN активен",
+                    "Включение Cloudflare WARP займёт слот Android VPN и отключит текущий внешний VPN. Продолжить?",
+                    "Заменить",
+                    false,
+                    () -> {
+                        warpExternalVpnConfirmed = true;
+                        try {
+                            openCloudflareWarp();
+                        } finally {
+                            warpExternalVpnConfirmed = false;
+                        }
+                    },
+                    LocaleController.getString(R.string.Cancel),
+                    null
+            );
+            return;
+        }
+        allowExternalVpnReplaceForWarp = warpExternalVpnConfirmed;
         final long token = warpOperationsGate.begin();
         warpRouteEpoch = ColgramRouteEpoch.next();
         ColgramProxyManager.cancelProxySelection();
@@ -2627,9 +2653,6 @@ public class ColgramSettingsActivity extends BaseFragment {
         // This is the desired route, not proof of a connection. It also suppresses late proxy results.
         ColgramConfig.setWarpEnabled(true);
         org.colgram.core.ColgramWarpTunnel.clearFailure();
-        if (isAndroidVpnActive()) {
-            ColgramUiKit.showNotice(context, R.drawable.msg_info, "Заменяет внешний VPN…", false);
-        }
         refreshSettings();
         warpOperations.execute(() -> {
             if (!warpRequested(token)) {
@@ -2660,6 +2683,7 @@ public class ColgramSettingsActivity extends BaseFragment {
         ColgramRouteEpoch.next();
         warpOperationsGate.cancel();
         waitingWarpConsent = -1L;
+        allowExternalVpnReplaceForWarp = false;
         ColgramConfig.setWarpEnabled(false);
         org.colgram.core.ColgramWarpTunnel.cancelPendingStart();
         final Context application = context.getApplicationContext();
@@ -2679,9 +2703,11 @@ public class ColgramSettingsActivity extends BaseFragment {
             boolean currentToken = warpOperationsGate.isCurrent(token);
             warpOperationsGate.finish(token);
             if (!currentToken || !ColgramRouteEpoch.isCurrent(warpRouteEpoch)) {
+                if (currentToken) allowExternalVpnReplaceForWarp = false;
                 refreshSettings();
                 return;
             }
+            allowExternalVpnReplaceForWarp = false;
             if (error != null || !org.colgram.core.ColgramWarpTunnel.isUp()) {
                 org.colgram.core.ColgramWarpTunnel.engageBypassFailover(context, error, false);
                 String failoverMsg = org.colgram.core.ColgramWarpTunnel.failoverStatus();
@@ -2711,6 +2737,14 @@ public class ColgramSettingsActivity extends BaseFragment {
             Context context = getContext();
             if (context != null) cancelWarp(context);
             else warpOperationsGate.cancel();
+            return;
+        }
+        if (!allowExternalVpnReplaceForWarp && isAndroidVpnActive()) {
+            Context context = getContext();
+            if (context != null) cancelWarp(context);
+            else warpOperationsGate.cancel();
+            ColgramUiKit.showNotice(this, R.drawable.msg_info,
+                    "Активен внешний VPN — запуск WARP отменён", false);
             return;
         }
         try {
@@ -2884,6 +2918,28 @@ public class ColgramSettingsActivity extends BaseFragment {
             refreshSettings();
             return;
         }
+        if (!systemDpiExternalVpnConfirmed && isAndroidVpnActive()) {
+            ColgramUiKit.showConfirmSheet(
+                    act,
+                    resourceProvider,
+                    R.drawable.msg_info,
+                    "Внешний VPN активен",
+                    "Включение системного локального обхода займёт слот Android VPN и отключит текущий внешний VPN. Продолжить?",
+                    "Заменить",
+                    false,
+                    () -> {
+                        systemDpiExternalVpnConfirmed = true;
+                        try {
+                            toggleSystemDpiFromSettings();
+                        } finally {
+                            systemDpiExternalVpnConfirmed = false;
+                        }
+                    },
+                    LocaleController.getString(R.string.Cancel),
+                    null
+            );
+            return;
+        }
         if (ColgramConfig.isWarpEnabled() || warpOperationsGate.isPending()) {
             cancelWarp(app);
         }
@@ -2970,22 +3026,20 @@ public class ColgramSettingsActivity extends BaseFragment {
         }
         if (android.os.Build.VERSION.SDK_INT >= 30) {
             try {
-                if (caps.getOwnerUid() == android.os.Process.myUid()) {
+                int ownerUid = caps.getOwnerUid();
+                if (ownerUid == android.os.Process.myUid()) {
                     return false;
                 }
-                if (caps.getOwnerUid() > 0) {
+                if (ownerUid > 0) {
                     return true;
                 }
             } catch (Throwable ignored) {}
         }
-        boolean sysActiveOrStopping = netStateSnapActive ? netStateSnapSysActiveOrStopping
-                : org.colgram.core.ColgramCallSocksTunnel.isSystemDpiActiveOrStopping(context);
-        String sysStatus = netStateSnapActive ? netStateSnapSysStatus
-                : org.colgram.core.ColgramCallSocksTunnel.systemDpiStatus(context);
+        // ownerUid <= 0 (redacted on API 30+ or unavailable on API < 30):
+        // treat as external unless Colgram's own VPN is actually live.
         if (ColgramDpiBypass.activeSystemDpiVpn() != null
-                || sysActiveOrStopping
-                || "stopping".equals(sysStatus)
-                || org.colgram.core.ColgramWarpTunnel.isUp()) {
+                || org.colgram.core.ColgramWarpTunnel.isUp()
+                || "running".equals(subscriptionTunnelStatus(context))) {
             return false;
         }
         return true;

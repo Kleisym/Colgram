@@ -8,6 +8,8 @@
     private long waitingWarpConsent = -1L;
     private long warpRouteEpoch = -1L;
     private long colgramLastWarpTapMs;
+    private boolean colgramWarpExternalConfirmed;
+    private volatile boolean colgramWarpAllowExternalReplace;
     private String warpUiFailure;
     private int callsRow = -1;
     private int callsDetailRow = -1;
@@ -242,6 +244,33 @@
             ColgramUiKit.showNotice(this, org.telegram.messenger.R.drawable.msg_info, "WARP-бэкенд отсутствует в этой сборке", true);
             return;
         }
+        // COLGRAM_CG64_WARP_EXT_VPN_CONFIRM = 1
+        if (!colgramWarpExternalConfirmed
+                && org.colgram.core.ColgramProxyManager.hasExternalSystemVpn(context)) {
+            ColgramUiKit.showConfirmSheet(
+                    getParentActivity(),
+                    getResourceProvider(),
+                    org.telegram.messenger.R.drawable.msg_info,
+                    ColgramSubscriptionControls.label("Внешний VPN активен", "External VPN active"),
+                    ColgramSubscriptionControls.label(
+                            "Включение Cloudflare WARP займёт слот Android VPN и отключит текущий внешний VPN. Продолжить?",
+                            "Enabling Cloudflare WARP takes the Android VPN slot and disconnects the current external VPN. Continue?"),
+                    ColgramSubscriptionControls.label("Заменить", "Replace"),
+                    false,
+                    () -> {
+                        colgramWarpExternalConfirmed = true;
+                        try {
+                            startWarpFromProxyScreen();
+                        } finally {
+                            colgramWarpExternalConfirmed = false;
+                        }
+                    },
+                    ColgramSubscriptionControls.label("Отмена", "Cancel"),
+                    null
+            );
+            return;
+        }
+        colgramWarpAllowExternalReplace = colgramWarpExternalConfirmed;
         colgramSubscription.abandonConsent();
         org.colgram.core.ColgramProxyManager.cancelProxySelection();
         if (org.colgram.core.ColgramWarpTunnel.isUp() || org.colgram.core.ColgramWarpTunnel.isReconnecting()) {
@@ -291,6 +320,7 @@
         final long stopEpoch = org.colgram.core.ColgramRouteEpoch.next();
         warpOperationsGate.cancel();
         waitingWarpConsent = -1L;
+        colgramWarpAllowExternalReplace = false;
         warpStartPending = false;
         warpUiFailure = null;
         org.colgram.core.ColgramConfig.setWarpEnabled(false);
@@ -324,6 +354,17 @@
         }
         if (getParentActivity() == null) {
             cancelWarpFromProxyScreen();
+            return;
+        }
+        if (!colgramWarpAllowExternalReplace
+                && getContext() != null
+                && org.colgram.core.ColgramProxyManager.hasExternalSystemVpn(getContext())) {
+            cancelWarpFromProxyScreen();
+            ColgramUiKit.showNotice(this, org.telegram.messenger.R.drawable.msg_info,
+                    ColgramSubscriptionControls.label(
+                            "Активен внешний VPN — запуск WARP отменён",
+                            "External VPN active — WARP start cancelled"),
+                    false);
             return;
         }
         try {
@@ -377,11 +418,15 @@
             boolean currentToken = warpOperationsGate.isCurrent(token);
             warpOperationsGate.finish(token);
             if (!currentToken || !org.colgram.core.ColgramRouteEpoch.isCurrent(warpRouteEpoch)) {
-                if (currentToken) warpStartPending = false;
+                if (currentToken) {
+                    warpStartPending = false;
+                    colgramWarpAllowExternalReplace = false;
+                }
                 refreshWarpState();
                 return;
             }
             warpStartPending = false;
+            colgramWarpAllowExternalReplace = false;
             if (error != null || !org.colgram.core.ColgramWarpTunnel.isUp()) {
                 org.colgram.core.ColgramWarpTunnel.engageBypassFailover(context, error, false);
                 warpUiFailure = org.colgram.core.ColgramWarpTunnel.failoverStatus();

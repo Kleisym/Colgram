@@ -671,11 +671,12 @@ public final class ColgramCg58RegressionTest {
         String apiBlock = sliceBetween(idSrc,
                 "private static String callCloudflareApi(",
                 "private static String callCloudflareApiSingleAttempt(");
-        check(apiBlock.contains("waveStart += API_RACE_WAVE_SIZE")
+        check(apiBlock.contains("maxLanesPerWave = allowParallelWave ? API_RACE_WAVE_SIZE : 1")
+                        && apiBlock.contains("waveStart += maxLanesPerWave")
                         && apiBlock.contains("CountDownLatch waveDone")
                         && apiBlock.contains("new Thread[laneCount]")
                         && apiBlock.contains("masque-enrol-"),
-                "callCloudflareApi must race Cloudflare API IPs in parallel waves");
+                "callCloudflareApi must race Cloudflare API IPs in parallel waves (and step by maxLanesPerWave in BG)");
     }
 
     private static void testNativeDesyncCarrierAndSoExports() throws Exception {

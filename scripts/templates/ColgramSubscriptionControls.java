@@ -320,21 +320,72 @@ final class ColgramSubscriptionControls {
         prepareSelectedRoute(context, true);
     }
 
+    private boolean hasExternalVpn(Context context) {
+        if (context == null) return false;
+        try {
+            android.net.ConnectivityManager cm =
+                    (android.net.ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
+            android.net.Network active = cm == null ? null : cm.getActiveNetwork();
+            android.net.NetworkCapabilities caps = active == null ? null : cm.getNetworkCapabilities(active);
+            if (caps != null && caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) {
+                if (Build.VERSION.SDK_INT >= 30) {
+                    try {
+                        int ownerUid = caps.getOwnerUid();
+                        if (ownerUid == android.os.Process.myUid()) {
+                            return false;
+                        }
+                        if (ownerUid > 0) {
+                            return true;
+                        }
+                    } catch (Throwable ignored) {}
+                }
+                boolean ownLive = ColgramDpiBypass.activeSystemDpiVpn() != null
+                        || ColgramWarpTunnel.isUp()
+                        || "running".equals(serviceStatus(context));
+                return !ownLive;
+            }
+        } catch (Throwable ignored) {}
+        try {
+            return ColgramProxyManager.hasExternalSystemVpn(context);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     private void prepareSelectedRoute(Context context, boolean allowPrompt) {
         Activity activity = screen.getParentActivity();
         if (activity == null) return;
-        try {
-            Intent consent = VpnService.prepare(activity);
-            if (consent == null) startSubscriptionTunnel(context);
-            else if (allowPrompt) {
-                awaitingConsent = ColgramRouteEpoch.snapshot();
-                screen.startActivityForResult(consent, requestCode);
-                refresh.run();
-            } else report(label("Разрешение Android VPN не подтверждено", "Android VPN permission not confirmed"));
-        } catch (Throwable denied) {
-            awaitingConsent = -1L;
-            report(label("Android не выдал разрешение на VPN", "Android VPN permission unavailable"));
+        Runnable launchPrepare = () -> {
+            try {
+                Intent consent = VpnService.prepare(activity);
+                if (consent == null) startSubscriptionTunnel(context);
+                else if (allowPrompt) {
+                    awaitingConsent = ColgramRouteEpoch.snapshot();
+                    screen.startActivityForResult(consent, requestCode);
+                    refresh.run();
+                } else report(label("Разрешение Android VPN не подтверждено", "Android VPN permission not confirmed"));
+            } catch (Throwable denied) {
+                awaitingConsent = -1L;
+                report(label("Android не выдал разрешение на VPN", "Android VPN permission unavailable"));
+            }
+        };
+        if (allowPrompt && hasExternalVpn(context)) {
+            ColgramUiKit.showConfirmSheet(
+                    activity,
+                    screen.getResourceProvider(),
+                    org.telegram.messenger.R.drawable.msg_info,
+                    label("Внешний VPN активен", "External VPN active"),
+                    label("Подключение VPN из подписки займёт слот Android VPN и отключит текущий внешний VPN. Продолжить?",
+                            "Connecting the subscription VPN takes the Android VPN slot and disconnects the current external VPN. Continue?"),
+                    label("Заменить", "Replace"),
+                    false,
+                    launchPrepare,
+                    label("Отмена", "Cancel"),
+                    null
+            );
+            return;
         }
+        launchPrepare.run();
     }
 
     boolean onActivityResult(int code, int result) {

@@ -56,7 +56,9 @@ class Cg22UnifiedContractsTest(unittest.TestCase):
             "boolean loopback = isLoopbackHost(host);",
             "if (!loopback && sysVpn != null && !sysVpn.protect(socket)) {",
             "if (targetAddr == null && sysVpn == null && !ColgramConfig.isStrictProxySecurityEnabled()) {",
-            '"stopping".equals(ColgramCallSocksTunnel.systemDpiStatus(context))',
+            "classifyVpnOwnerUid(capabilities)",
+            "hasOwnLiveNonRevokedTun(context)",
+            "ColgramWarpMasqueTunnel.hasRevokedMarker(ctx)",
         ):
             self.assertIn(sym, pm, f"ColgramProxyManager.java missing CG22 Pillar 2 token: {sym}")
 
@@ -100,7 +102,7 @@ class Cg22UnifiedContractsTest(unittest.TestCase):
             "private void toggleSystemDpiFromSettings()",
             "ColgramDpiBypass.unifiedUserStatus(",
             "!org.colgram.core.ColgramPowerGuard.isBatteryExemptionGranted(ctx)",
-            "isSystemDpiActiveOrStopping(context)",
+            "ColgramDpiBypass.activeSystemDpiVpn() != null",
         ):
             self.assertIn(sym, settings, f"ColgramSettingsActivity.java missing CG22 token: {sym}")
 

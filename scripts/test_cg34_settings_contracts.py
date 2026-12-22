@@ -101,7 +101,7 @@ class TestCg34SettingsContracts(unittest.TestCase):
             "ColgramCallSocksTunnel.isSystemDpiActiveOrStopping(ctx)",
             "ColgramCallSocksTunnel.isSystemDpiActiveOrStopping(app)",
             "ColgramCallSocksTunnel.isSystemDpiActiveOrStopping(heroCtx)",
-            "ColgramCallSocksTunnel.isSystemDpiActiveOrStopping(context)",
+            "ColgramDpiBypass.activeSystemDpiVpn() != null",
             "ColgramCallSocksTunnel.forceStopSystemDpi(app);",
             '"stopping".equals(st)',
         ):

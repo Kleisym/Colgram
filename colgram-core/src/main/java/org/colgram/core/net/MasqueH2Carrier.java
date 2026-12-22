@@ -12,6 +12,7 @@ import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.Arrays;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -42,14 +43,14 @@ import javax.net.ssl.SSLSocket;
 public final class MasqueH2Carrier {
 
     public static final int H2_INITIAL_WINDOW = 8_388_608;          // 8 MB
-    public static final int H2_RX_CREDIT_BATCH = 262_144;           // 256 KB
+    public static final int H2_RX_CREDIT_BATCH = 2_097_152;         // 2 MB (8x fewer WINDOW_UPDATE wakeups)
     public static final long WRITE_STALL_MS = 8_000L;
     public static final long SEND_WINDOW_STALL_MS = 12_000L;
-    // CryoRadio (CG64) adaptive H2 PING tiers (always <= TCP_KEEPIDLE - 15s)
+    // CryoRadio (CG64/CG64.4) adaptive H2 PING tiers (always <= TCP_KEEPIDLE - 15s)
     public static final long PING_INTERVAL_FG_MS = 25_000L;
     public static final long PING_INTERVAL_BG_MS = 55_000L;
-    public static final long PING_INTERVAL_SCREEN_OFF_MS = 90_000L;
-    public static final long PING_INTERVAL_DOZE_MS = 110_000L;
+    public static final long PING_INTERVAL_SCREEN_OFF_MS = 240_000L;
+    public static final long PING_INTERVAL_DOZE_MS = 480_000L;
     public static final long PING_TIMEOUT_MS = 8_000L;
     public static final int PING_MISS_LIMIT = 2;
     public static final long ZERO_RX_PROBE_AFTER_MS = 2_500L;
@@ -75,6 +76,33 @@ public final class MasqueH2Carrier {
     private static final int INTERACTIVE_RING_CAP = 1024;
     private static final int BULK_RING_CAP = 512;
     private static final int TX_BATCH_BUF_BYTES = 32_768;
+    private static final long TX_CREDIT_ONLY_COALESCE_MS = 4L;
+    private static final long TX_BULK_COALESCE_MS = 2L;
+    private static final int BUF_32K_POOL_CAP = 8;
+    private static final ConcurrentLinkedQueue<byte[]> BUF_32K_POOL = new ConcurrentLinkedQueue<>();
+    private static final AtomicInteger BUF_32K_POOL_COUNT = new AtomicInteger(0);
+    private static final byte[] H2_SETTINGS_ACK_FRAME = buildSingleH2Frame(0x4, 0x01, 0, null, 0, 0);
+
+    private static byte[] rentBuf32k() {
+        byte[] b = BUF_32K_POOL.poll();
+        if (b != null) {
+            BUF_32K_POOL_COUNT.decrementAndGet();
+            return b;
+        }
+        return new byte[TX_BATCH_BUF_BYTES];
+    }
+
+    private static void releaseBuf32k(byte[] b) {
+        if (b == null || b.length != TX_BATCH_BUF_BYTES) return;
+        while (true) {
+            int cur = BUF_32K_POOL_COUNT.get();
+            if (cur >= BUF_32K_POOL_CAP) return;
+            if (BUF_32K_POOL_COUNT.compareAndSet(cur, cur + 1)) {
+                BUF_32K_POOL.offer(b);
+                return;
+            }
+        }
+    }
 
     private static final byte PING_MAGIC_0 = 0x4E; // 'N'
     private static final byte PING_MAGIC_1 = 0x50; // 'P'
@@ -144,14 +172,18 @@ public final class MasqueH2Carrier {
     private volatile int appliedTcpKeepIntvlSec = -1;
     private volatile int appliedTcpKeepCnt = -1;
     private volatile int appliedTcpUserTimeoutMs = -1;
+    private volatile int lastAttemptedTcpKeepIdleSec = -1;
+    private volatile int lastAttemptedTcpKeepIntvlSec = -1;
+    private volatile int lastAttemptedTcpKeepCnt = -1;
+    private volatile int lastAttemptedTcpUserTimeoutMs = -1;
     private final AtomicInteger consecutiveMissedPings = new AtomicInteger(0);
 
     // RX-thread-owned buffers & state (single-threaded access)
     private final byte[] rxHdrScratch = new byte[9];
     private final long[] rxVarintScratch1 = new long[2];
     private final long[] rxVarintScratch2 = new long[2];
-    private byte[] rxPayloadScratch = new byte[32_768];
-    private byte[] capsuleBuf = new byte[INITIAL_CAPSULE_BUF_BYTES];
+    private byte[] rxPayloadScratch = rentBuf32k();
+    private byte[] capsuleBuf = rentBuf32k();
     private int capsuleOff = 0;
     private int capsuleLen = 0;
     private int pendingRxCredit = 0;
@@ -525,6 +557,12 @@ public final class MasqueH2Carrier {
                 && effectiveUserTimeoutMs == appliedTcpUserTimeoutMs) {
             return true;
         }
+        if (effectiveIdleSec == lastAttemptedTcpKeepIdleSec
+                && effectiveIntvlSec == lastAttemptedTcpKeepIntvlSec
+                && effectiveCnt == lastAttemptedTcpKeepCnt
+                && effectiveUserTimeoutMs == lastAttemptedTcpUserTimeoutMs) {
+            return false;
+        }
         Socket s = this.rawSocket;
         if (s == null || s.isClosed()) {
             return false;
@@ -535,6 +573,10 @@ public final class MasqueH2Carrier {
                     s, effectiveIdleSec, effectiveIntvlSec, effectiveCnt, effectiveUserTimeoutMs);
         } catch (Throwable ignored) {}
         if (applied) {
+            lastAttemptedTcpKeepIdleSec = effectiveIdleSec;
+            lastAttemptedTcpKeepIntvlSec = effectiveIntvlSec;
+            lastAttemptedTcpKeepCnt = effectiveCnt;
+            lastAttemptedTcpUserTimeoutMs = effectiveUserTimeoutMs;
             appliedTcpKeepIdleSec = effectiveIdleSec;
             appliedTcpKeepIntvlSec = effectiveIntvlSec;
             appliedTcpKeepCnt = effectiveCnt;
@@ -874,9 +916,19 @@ public final class MasqueH2Carrier {
 
     private void sendPingAt(long tsMs) {
         if (!open.get()) return;
-        byte[] payload = encodePingPayload(tsMs);
+        long t = Math.max(0L, tsMs);
+        byte[] frame = new byte[17];
+        writeH2FrameHeader(frame, 0, 8, 0x6, 0x0, 0);
+        frame[9] = PING_MAGIC_0;
+        frame[10] = PING_MAGIC_1;
+        frame[11] = (byte) ((t >>> 40) & 0xffL);
+        frame[12] = (byte) ((t >>> 32) & 0xffL);
+        frame[13] = (byte) ((t >>> 24) & 0xffL);
+        frame[14] = (byte) ((t >>> 16) & 0xffL);
+        frame[15] = (byte) ((t >>> 8) & 0xffL);
+        frame[16] = (byte) (t & 0xffL);
         pingSentAtMs = tsMs;
-        enqueueH2ControlFrame(0x6, 0x0, 0, payload, 0, 8);
+        enqueuePrebuiltH2ControlFrame(frame);
     }
 
     private void signalTx() {
@@ -889,9 +941,8 @@ public final class MasqueH2Carrier {
         }
     }
 
-    private void enqueueH2ControlFrame(int type, int flags, int sid, byte[] payload, int off, int len) {
-        if (!open.get()) return;
-        byte[] frame = buildSingleH2Frame(type, flags, sid, payload, off, len);
+    private void enqueuePrebuiltH2ControlFrame(byte[] frame) {
+        if (!open.get() || frame == null) return;
         synchronized (txLock) {
             if (!open.get()) return;
             if (h2CtrlQueue.size() < H2_CTRL_QUEUE_CAP) {
@@ -905,10 +956,20 @@ public final class MasqueH2Carrier {
         }
     }
 
-    private void enqueueWindowUpdate(int delta) {
+    private void enqueueH2ControlFrame(int type, int flags, int sid, byte[] payload, int off, int len) {
+        if (!open.get()) return;
+        byte[] frame = (type == 0x4 && flags == 0x01 && sid == 0 && len == 0)
+                ? H2_SETTINGS_ACK_FRAME
+                : buildSingleH2Frame(type, flags, sid, payload, off, len);
+        enqueuePrebuiltH2ControlFrame(frame);
+    }
+
+    private void enqueueWindowUpdate(int delta, boolean deferSignal) {
         if (delta <= 0 || !open.get()) return;
         pendingTxWindowUpdateDelta.addAndGet(delta);
-        signalTx();
+        if (!deferSignal) {
+            signalTx();
+        }
     }
 
     private void enqueueConnOnlyWindowUpdate(int delta) {
@@ -1074,32 +1135,51 @@ public final class MasqueH2Carrier {
 
     private void txLoop() {
         String closeReason = "tx-loop-exit";
-        byte[] batchBuf = new byte[TX_BATCH_BUF_BYTES];
+        byte[] batchBuf = rentBuf32k();
         try {
             while (open.get()) {
                 int batchPos = 0;
-
-                // Tier 0a: Coalesced Stream 0 + Stream 1 WINDOW_UPDATE credit (26 bytes)
-                int wuDelta = pendingTxWindowUpdateDelta.getAndSet(0);
-                if (wuDelta > 0) {
-                    writeH2FrameHeader(batchBuf, batchPos, 4, 0x8, 0x0, 0);
-                    putUint32Be(batchBuf, batchPos + 9, wuDelta & 0x7fffffff);
-                    batchPos += 13;
-                    writeH2FrameHeader(batchBuf, batchPos, 4, 0x8, 0x0, 1);
-                    putUint32Be(batchBuf, batchPos + 9, wuDelta & 0x7fffffff);
-                    batchPos += 13;
-                }
-
-                // Tier 0b: Connection-only WINDOW_UPDATE for non-stream-1 DATA frames (13 bytes)
-                int connOnlyDelta = pendingTxConnOnlyWindowUpdateDelta.getAndSet(0);
-                if (connOnlyDelta > 0) {
-                    writeH2FrameHeader(batchBuf, batchPos, 4, 0x8, 0x0, 0);
-                    putUint32Be(batchBuf, batchPos + 9, connOnlyDelta & 0x7fffffff);
-                    batchPos += 13;
-                }
+                boolean hasUrgentTx = false;
+                boolean moreQueuedAfterPack = false;
 
                 synchronized (txLock) {
                     if (!open.get()) break;
+
+                    // Credit-only micro-coalesce: if ONLY WINDOW_UPDATE credit (< 4 MB) is pending
+                    // with no control/interactive/bulk data, wait up to 4ms so trailing TCP ACKs
+                    // or outbound capsules piggyback into the exact same TLS record & radio packet.
+                    int peekWu = pendingTxWindowUpdateDelta.get();
+                    int peekConnWu = pendingTxConnOnlyWindowUpdateDelta.get();
+                    if ((peekWu > 0 || peekConnWu > 0)
+                            && peekWu < (H2_INITIAL_WINDOW >>> 1)
+                            && h2CtrlQueue.isEmpty()
+                            && !hasWritableDataLocked()) {
+                        try {
+                            txLock.wait(TX_CREDIT_ONLY_COALESCE_MS);
+                        } catch (InterruptedException ie) {
+                            if (!open.get()) break;
+                        }
+                        if (!open.get()) break;
+                    }
+
+                    // Tier 0a: Coalesced Stream 0 + Stream 1 WINDOW_UPDATE credit (26 bytes)
+                    int wuDelta = pendingTxWindowUpdateDelta.getAndSet(0);
+                    if (wuDelta > 0) {
+                        writeH2FrameHeader(batchBuf, batchPos, 4, 0x8, 0x0, 0);
+                        putUint32Be(batchBuf, batchPos + 9, wuDelta & 0x7fffffff);
+                        batchPos += 13;
+                        writeH2FrameHeader(batchBuf, batchPos, 4, 0x8, 0x0, 1);
+                        putUint32Be(batchBuf, batchPos + 9, wuDelta & 0x7fffffff);
+                        batchPos += 13;
+                    }
+
+                    // Tier 0b: Connection-only WINDOW_UPDATE for non-stream-1 DATA frames (13 bytes)
+                    int connOnlyDelta = pendingTxConnOnlyWindowUpdateDelta.getAndSet(0);
+                    if (connOnlyDelta > 0) {
+                        writeH2FrameHeader(batchBuf, batchPos, 4, 0x8, 0x0, 0);
+                        putUint32Be(batchBuf, batchPos + 9, connOnlyDelta & 0x7fffffff);
+                        batchPos += 13;
+                    }
 
                     // Tier 0c: Queued H2 control frames (SETTINGS ACK, PING, PING ACK)
                     while (!h2CtrlQueue.isEmpty()) {
@@ -1110,11 +1190,45 @@ public final class MasqueH2Carrier {
                         if (ctrl.length <= batchBuf.length - batchPos) {
                             System.arraycopy(ctrl, 0, batchBuf, batchPos, ctrl.length);
                             batchPos += ctrl.length;
+                            hasUrgentTx = true;
                         }
                     }
 
                     // Tiers 1 -> 2 -> 3: Coalesce RFC 9484 DATAGRAM capsules into Stream 1 DATA frame(s)
+                    boolean packedUrgent = (!ctrlRing.isEmpty() || !interactiveRing.isEmpty());
+                    if (packedUrgent) {
+                        hasUrgentTx = true;
+                    }
+                    // Bulk-only partial-frame micro-coalesce (2ms): lets consecutive bulk segments
+                    // pack into one full H2 DATA frame/TLS record while keeping interactive/ctrl 0ms.
+                    if (!hasUrgentTx && batchPos == 0 && !bulkRing.isEmpty() && hasWritableDataLocked()
+                            && bulkRing.count < 8) {
+                        try {
+                            txLock.wait(TX_BULK_COALESCE_MS);
+                        } catch (InterruptedException ie) {
+                            if (!open.get()) break;
+                        }
+                        if (!open.get()) break;
+                        if (!h2CtrlQueue.isEmpty() || !ctrlRing.isEmpty() || !interactiveRing.isEmpty()) {
+                            hasUrgentTx = true;
+                        }
+                        while (!h2CtrlQueue.isEmpty()) {
+                            byte[] ctrl = h2CtrlQueue.peek();
+                            if (ctrl == null) break;
+                            if (batchPos > 0 && batchPos + ctrl.length > batchBuf.length) break;
+                            h2CtrlQueue.poll();
+                            if (ctrl.length <= batchBuf.length - batchPos) {
+                                System.arraycopy(ctrl, 0, batchBuf, batchPos, ctrl.length);
+                                batchPos += ctrl.length;
+                                hasUrgentTx = true;
+                            }
+                        }
+                    }
+
                     while (batchBuf.length - batchPos >= 32) {
+                        if (!ctrlRing.isEmpty() || !interactiveRing.isEmpty()) {
+                            hasUrgentTx = true;
+                        }
                         int added = packCoalescedDataFrameLocked(batchBuf, batchPos);
                         if (added <= 0) break;
                         batchPos += added;
@@ -1125,6 +1239,7 @@ public final class MasqueH2Carrier {
                             h2CtrlQueue.poll();
                             System.arraycopy(ctrl, 0, batchBuf, batchPos, ctrl.length);
                             batchPos += ctrl.length;
+                            hasUrgentTx = true;
                         }
                     }
 
@@ -1143,13 +1258,19 @@ public final class MasqueH2Carrier {
                         }
                         continue;
                     }
+                    moreQueuedAfterPack = !h2CtrlQueue.isEmpty()
+                            || pendingTxWindowUpdateDelta.get() > 0
+                            || pendingTxConnOnlyWindowUpdateDelta.get() > 0
+                            || hasWritableDataLocked();
                 }
 
                 long writeStartMs = monotonicMs();
                 writeInFlightSinceMs = writeStartMs;
                 try {
                     out.write(batchBuf, 0, batchPos);
-                    out.flush();
+                    if (hasUrgentTx || !moreQueuedAfterPack) {
+                        out.flush();
+                    }
                     txBytes.addAndGet(batchPos);
                     long doneMs = monotonicMs();
                     lastTxMs = doneMs;
@@ -1164,6 +1285,7 @@ public final class MasqueH2Carrier {
             closeReason = "tx-error-" + ex.getClass().getSimpleName();
         } finally {
             writeInFlightSinceMs = 0L;
+            releaseBuf32k(batchBuf);
             close(closeReason);
         }
     }
@@ -1367,6 +1489,10 @@ public final class MasqueH2Carrier {
         } catch (Throwable ex) {
             closeReason = "rx-error-" + ex.getClass().getSimpleName();
         } finally {
+            releaseBuf32k(rxPayloadScratch);
+            rxPayloadScratch = null;
+            releaseBuf32k(capsuleBuf);
+            capsuleBuf = null;
             close(closeReason);
         }
     }
@@ -1400,14 +1526,6 @@ public final class MasqueH2Carrier {
             }
         }
 
-        // RFC 7540 Section 6.9.1: flow-control window accounts for full DATA frame payload incl. padding
-        pendingRxCredit += frameLen;
-        if (pendingRxCredit >= H2_RX_CREDIT_BATCH) {
-            int credit = pendingRxCredit;
-            pendingRxCredit = 0;
-            enqueueWindowUpdate(credit);
-        }
-
         int dataOff = 0;
         int dataLen = frameLen;
         if ((flags & 0x08) != 0) { // PADDED
@@ -1418,9 +1536,21 @@ public final class MasqueH2Carrier {
                 return "h2-bad-padding";
             }
         }
+
+        // RFC 7540 Section 6.9.1: flow-control window accounts for full DATA frame payload incl. padding.
+        // Defer TX wakeup until drainCapsules() batch-end so WINDOW_UPDATE piggybacks on TCP ACKs.
+        boolean queuedCredit = false;
+        pendingRxCredit += frameLen;
+        if (pendingRxCredit >= H2_RX_CREDIT_BATCH) {
+            int credit = pendingRxCredit;
+            pendingRxCredit = 0;
+            enqueueWindowUpdate(credit, dataLen > 0);
+            queuedCredit = (dataLen > 0);
+        }
+
         if (dataLen > 0) {
             appendCapsuleBytes(payload, dataOff, dataLen);
-            if (!drainCapsules(nowMs)) {
+            if (!drainCapsules(nowMs, queuedCredit)) {
                 return "h2-bad-capsule-len";
             }
         }
@@ -1460,9 +1590,9 @@ public final class MasqueH2Carrier {
      * ALWAYS parsing capsule type {@code 0x00} (DATAGRAM) FIRST before any legacy bare-IPv4 check.
      * Flushes batch-end ACKs and TX once after draining all complete capsules in the DATA frame.
      */
-    private boolean drainCapsules(long nowMs) {
+    private boolean drainCapsules(long nowMs, boolean hasPendingCreditWake) {
         rxInBatch = true;
-        rxBatchEnqueuedTx = false;
+        rxBatchEnqueuedTx = hasPendingCreditWake;
         boolean desynced = false;
         try {
             while (capsuleLen >= 2) {
@@ -1545,8 +1675,8 @@ public final class MasqueH2Carrier {
 
             if (capsuleLen == 0) {
                 capsuleOff = 0;
-                if (capsuleBuf.length > 131_072) {
-                    capsuleBuf = new byte[INITIAL_CAPSULE_BUF_BYTES];
+                if (capsuleBuf.length > 262_144) {
+                    capsuleBuf = rentBuf32k();
                 }
             } else if (capsuleOff > 0 && capsuleOff >= (capsuleBuf.length >>> 1)) {
                 System.arraycopy(capsuleBuf, capsuleOff, capsuleBuf, 0, capsuleLen);

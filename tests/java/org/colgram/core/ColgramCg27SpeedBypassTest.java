@@ -205,12 +205,12 @@ public final class ColgramCg27SpeedBypassTest {
                 "Cellular ACTIVE keepalive must be (24, 6, 3, 45_000), got " + Arrays.toString(cellActive));
 
         int[] cellEco = ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_ECO);
-        check(Arrays.equals(cellEco, new int[]{90, 15, 3, 45_000}),
-                "Cellular ECO keepalive must be battery-safe (90, 15, 3, 45_000)");
+        check(Arrays.equals(cellEco, new int[]{180, 15, 3, 45_000}),
+                "Cellular ECO keepalive must be battery-safe (180, 15, 3, 45_000)");
 
         int[] cellDoze = ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_DOZE);
-        check(Arrays.equals(cellDoze, new int[]{120, 20, 3, 45_000}),
-                "Cellular DOZE keepalive must remain battery-friendly (120, 20, 3, 45_000)");
+        check(Arrays.equals(cellDoze, new int[]{300, 20, 3, 45_000}),
+                "Cellular DOZE keepalive must remain battery-friendly (300, 20, 3, 45_000)");
     }
 
     @SuppressWarnings("unchecked")

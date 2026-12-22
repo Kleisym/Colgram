@@ -275,15 +275,19 @@ public final class ColgramCg59RegressionTest {
                         && settingsSrc.contains(": ownWarpUp ? \"активен встроенный WARP\""),
                 "directConnectionRow must display built-in WARP status when own WARP is UP");
 
-        // 3) isAndroidVpnActive() excludes own WARP and API 30+ ownerUid == myUid().
+        // 3) isAndroidVpnActive() excludes own WARP and API 30+ ownerUid == myUid(), failing closed on ownerUid <= 0.
         String vpnActiveBlock = sliceBetween(settingsSrc,
                 "private boolean isAndroidVpnActive()",
                 "private void showWarpRelayDialog()");
         check(vpnActiveBlock.contains("org.colgram.core.ColgramWarpTunnel.isUp()"),
                 "isAndroidVpnActive must exclude ColgramWarpTunnel.isUp()");
         check(vpnActiveBlock.contains("android.os.Build.VERSION.SDK_INT >= 30")
-                        && vpnActiveBlock.contains("caps.getOwnerUid() == android.os.Process.myUid()"),
-                "isAndroidVpnActive must exclude own UID via API 30+ getOwnerUid()");
+                        && vpnActiveBlock.contains("int ownerUid = caps.getOwnerUid();")
+                        && vpnActiveBlock.contains("if (ownerUid == android.os.Process.myUid())")
+                        && vpnActiveBlock.contains("if (ownerUid > 0)")
+                        && vpnActiveBlock.contains("ColgramDpiBypass.activeSystemDpiVpn() != null")
+                        && vpnActiveBlock.contains("return true;"),
+                "isAndroidVpnActive must exclude own UID via API 30+ getOwnerUid() and fail closed when ownerUid <= 0");
 
         // 4) startWarpTunnel skips disableProxy on local DPI route.
         String startWarpBlock = sliceBetween(settingsSrc,

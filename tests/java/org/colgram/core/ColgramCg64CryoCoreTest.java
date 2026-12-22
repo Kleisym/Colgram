@@ -151,8 +151,8 @@ public final class ColgramCg64CryoCoreTest {
         }
         checkEq(25_000L, MasqueH2Engine.computeCryoRadioKeepaliveTier(true, true, false, false)[4], "FG H2 PING 25s");
         checkEq(55_000L, MasqueH2Engine.computeCryoRadioKeepaliveTier(false, true, false, false)[4], "BG H2 PING 55s");
-        checkEq(90_000L, MasqueH2Engine.computeCryoRadioKeepaliveTier(false, false, false, false)[4], "Screen-OFF H2 PING 90s");
-        checkEq(110_000L, MasqueH2Engine.computeCryoRadioKeepaliveTier(false, false, true, false)[4], "Doze H2 PING 110s");
+        checkEq(240_000L, MasqueH2Engine.computeCryoRadioKeepaliveTier(false, false, false, false)[4], "Screen-OFF H2 PING 240s");
+        checkEq(480_000L, MasqueH2Engine.computeCryoRadioKeepaliveTier(false, false, true, false)[4], "Doze H2 PING 480s");
 
         // getLastPingAckAgeMs returns -1L safely when no carrier is active
         check(MasqueH2Engine.getLastPingAckAgeMs() == -1L || MasqueH2Engine.getLastPingAckAgeMs() >= 0L,
@@ -200,9 +200,9 @@ public final class ColgramCg64CryoCoreTest {
         checkEq(45_000L, ColgramTelegramWsBridge.HOT_POOL_IDLE_REFRESH_MS, "WsBridge idle refresh 45s");
         checkEq(90_000L, ColgramMasqueVpnService.IDLE_DOZE_HEARTBEAT_INTERVAL_MS, "VPN idle Doze heartbeat 90s");
         check(Arrays.equals(ColgramDpiBypass.keepaliveParamsForMode(false, ColgramDpiBypass.KEEPALIVE_MODE_ECO),
-                new int[]{90, 15, 3, 45_000}), "Wi-Fi ECO keepalive 90s");
+                new int[]{180, 15, 3, 45_000}), "Wi-Fi ECO keepalive 180s");
         check(Arrays.equals(ColgramDpiBypass.keepaliveParamsForMode(false, ColgramDpiBypass.KEEPALIVE_MODE_DOZE),
-                new int[]{120, 20, 3, 45_000}), "Wi-Fi DOZE keepalive 120s");
+                new int[]{300, 20, 3, 45_000}), "Wi-Fi DOZE keepalive 300s");
     }
 
     private static void testCryoVaultHkdfCoalescerMarkHydratedAndLocalReadDebounce() throws Exception {

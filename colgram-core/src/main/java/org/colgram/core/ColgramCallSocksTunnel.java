@@ -297,15 +297,16 @@ public final class ColgramCallSocksTunnel {
                 }
             } catch (ReflectiveOperationException | LinkageError ignored) {}
             boolean warpBusy = ColgramWarpTunnel.isUp();
-            boolean vpnTransportUp = hasActiveVpnTransport(app);
+            boolean vpnTransportUp = !serviceBusy && !warpBusy && hasActiveVpnTransport(app);
             if (!serviceBusy && !warpBusy && !vpnTransportUp) {
                 return true;
             }
-            if (System.currentTimeMillis() >= deadline) {
+            long remainingMs = deadline - System.currentTimeMillis();
+            if (remainingMs <= 0L) {
                 return false;
             }
             try {
-                Thread.sleep(75L);
+                Thread.sleep(Math.min(150L, remainingMs));
             } catch (InterruptedException ie) {
                 Thread.currentThread().interrupt();
                 return false;
@@ -378,31 +379,55 @@ public final class ColgramCallSocksTunnel {
         }
     }
 
+    private static boolean isExternalVpnCaps(NetworkCapabilities caps, boolean ownSystemDpi) {
+        if (caps == null || !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+            return false;
+        }
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            try {
+                int ownerUid = caps.getOwnerUid();
+                if (ownerUid > 0) {
+                    return ownerUid != android.os.Process.myUid();
+                }
+            } catch (Throwable ignored) {}
+        }
+        // Fail-closed when ownerUid <= 0 (API < 30 or Android redacted Process.INVALID_UID = -1)
+        // unless Colgram's own System-DPI VPN is active/stopping.
+        return !ownSystemDpi;
+    }
+
+    private static boolean hasActiveExternalVpn(ConnectivityManager manager, boolean ownSystemDpi) {
+        if (manager == null) return false;
+        Network active = manager.getActiveNetwork();
+        if (active != null && isExternalVpnCaps(manager.getNetworkCapabilities(active), ownSystemDpi)) {
+            return true;
+        }
+        Network[] all = manager.getAllNetworks();
+        if (all != null) {
+            for (Network net : all) {
+                if (net == null) continue;
+                if (isExternalVpnCaps(manager.getNetworkCapabilities(net), ownSystemDpi)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     private static Context requireAvailable(Context context) throws IOException {
         if (context == null) throw new IOException("Нет контекста приложения");
         Context app = context.getApplicationContext();
         if (app == null) app = context;
+        boolean ownSystemDpi = isSystemDpiActiveOrStopping(app);
         try {
-            if (VpnService.prepare(app) != null) throw new IOException("Нужно разрешение Android на VPN");
+            ConnectivityManager manager = app.getSystemService(ConnectivityManager.class);
+            if (hasActiveExternalVpn(manager, ownSystemDpi)) {
+                throw new IOException("Уже работает другой Android VPN");
+            }
         } catch (IOException e) {
             throw e;
-        } catch (Throwable t) {
-            throw new IOException("Не удалось проверить разрешение Android на VPN", t);
-        }
-        boolean ownSystemDpi = isSystemDpiActiveOrStopping(app);
-        if (!ownSystemDpi) {
-            try {
-                ConnectivityManager manager = app.getSystemService(ConnectivityManager.class);
-                Network network = manager == null ? null : manager.getActiveNetwork();
-                NetworkCapabilities caps = network == null ? null : manager.getNetworkCapabilities(network);
-                if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
-                    throw new IOException("Уже работает другой Android VPN");
-                }
-            } catch (IOException e) {
-                throw e;
-            } catch (Throwable ignored) {
-                // Android 11-15 OEM ConnectivityManager SecurityException must not crash the process.
-            }
+        } catch (Throwable ignored) {
+            // Android 11-15 OEM ConnectivityManager SecurityException must not crash the process.
         }
         return app;
     }

@@ -37,6 +37,18 @@ Patches:
 7. [#1977 #15] ChatActivity.java: instantiate local ColgramAiOrbView only when
    useLocalOrb == true (no redundant bitmap decode/BitmapShader when global orb
    is active).
+8. [CG64.5] ActionBar clipping & shield truthfulness fixes:
+   - DialogsActivity.java: refresh currentConnectionState in updateProxyButton()
+     and require ConnectionStateConnected (plus real V2 carrier/VPN/external
+     proxy when NetPulse V2 is active) for checked shield state.
+   - ActionBarAnimatedSubtitleOverlayContainer.java: single-line + END ellipsis.
+   - ActionBar.java: restore textLeft += additionalTextLeft in onMeasure(),
+     suppress TitleSetupProxy for Colgram internal loopback bypass, and shrink
+     ConnectingToProxyWithDots title to 15dp on narrow widths (<160dp).
+   - DialogStoriesCell.java: constrain titleView and subtitleOverlayContainer
+     widths cleanly before right menu icons / clipRect, fix setRightPadding,
+     scale narrow ConnectingToProxyWithDots title to 15dp, and suppress
+     TitleSetupProxy for Colgram internal loopback bypass.
 """
 from __future__ import annotations
 
@@ -1080,8 +1092,323 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn=None) -> bool:
     return changed
 
 
+def _patch_dialogs_proxy_button(repo_path: str, eol_patch_fn=None) -> bool:
+    path = os.path.join(
+        repo_path,
+        "TMessagesProj", "src", "main", "java", "org", "telegram", "ui",
+        "DialogsActivity.java",
+    )
+    if not os.path.isfile(path):
+        return False
+    return _patch_once(
+        path,
+        [
+            "        final SharedPreferences preferences = ApplicationLoader.applicationContext.getSharedPreferences(\"mainconfig\", Activity.MODE_PRIVATE);\n"
+            "        boolean proxyEnabled = preferences.getBoolean(\"proxy_enabled\", false)\n"
+            "                || org.colgram.core.ColgramProxyManager.hasActiveRouteForUi();\n"
+            "        final boolean connected = currentConnectionState == ConnectionsManager.ConnectionStateConnected || currentConnectionState == ConnectionsManager.ConnectionStateUpdating;\n"
+            "        proxyMenuSubItem.setSubtext(getString(proxyEnabled ? (connected ? R.string.MenuProxyConnected : R.string.MenuProxyConnecting) : R.string.MenuProxyDisabled));",
+        ],
+        "        // COLGRAM_CG64_CRYOCORE_PROXY_SHIELD_TRUTH = 1\n"
+        "        currentConnectionState = getConnectionsManager().getConnectionState();\n"
+        "        final SharedPreferences preferences = ApplicationLoader.applicationContext.getSharedPreferences(\"mainconfig\", Activity.MODE_PRIVATE);\n"
+        "        boolean proxyEnabled = preferences.getBoolean(\"proxy_enabled\", false)\n"
+        "                || org.colgram.core.ColgramProxyManager.hasActiveRouteForUi();\n"
+        "        final boolean connected = currentConnectionState == ConnectionsManager.ConnectionStateConnected\n"
+        "                && (!org.colgram.core.ColgramDpiBypass.isNetPulseV2Active()\n"
+        "                        || org.colgram.core.ColgramProxyManager.hasExternalSystemVpn(ApplicationLoader.applicationContext)\n"
+        "                        || org.colgram.core.ColgramProxyManager.isExternalRemoteProxyActive()\n"
+        "                        || org.colgram.core.net.MasqueH2Engine.isConnected());\n"
+        "        proxyMenuSubItem.setSubtext(getString(proxyEnabled ? (connected ? R.string.MenuProxyConnected : R.string.MenuProxyConnecting) : R.string.MenuProxyDisabled));",
+        "DialogsActivity.updateProxyButton refresh state and truthful shield (CG64.5)",
+        marker="COLGRAM_CG64_CRYOCORE_PROXY_SHIELD_TRUTH = 1",
+        eol_patch_fn=eol_patch_fn,
+    )
+
+
+def _patch_subtitle_overlay_ellipsize(repo_path: str, eol_patch_fn=None) -> bool:
+    path = os.path.join(
+        repo_path,
+        "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "ActionBar",
+        "ActionBarAnimatedSubtitleOverlayContainer.java",
+    )
+    if not os.path.isfile(path):
+        return False
+    return _patch_once(
+        path,
+        [
+            "        overlayTextView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14);\n"
+            "        overlayTextView.setAlpha(0);\n"
+            "        overlayTextView.setText(text);",
+        ],
+        "        overlayTextView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14);\n"
+        "        // COLGRAM_CG64_CRYOCORE_SUBTITLE_ELLIPSIZE = 1\n"
+        "        overlayTextView.setSingleLine(true);\n"
+        "        overlayTextView.setMaxLines(1);\n"
+        "        overlayTextView.setEllipsize(android.text.TextUtils.TruncateAt.END);\n"
+        "        overlayTextView.setAlpha(0);\n"
+        "        overlayTextView.setText(text);",
+        "ActionBarAnimatedSubtitleOverlayContainer single-line END ellipsize (CG64.5)",
+        marker="COLGRAM_CG64_CRYOCORE_SUBTITLE_ELLIPSIZE = 1",
+        eol_patch_fn=eol_patch_fn,
+    )
+
+
+def _patch_actionbar_header(repo_path: str, eol_patch_fn=None) -> bool:
+    path = os.path.join(
+        repo_path,
+        "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "ActionBar",
+        "ActionBar.java",
+    )
+    if not os.path.isfile(path):
+        return False
+    changed = False
+
+    changed |= _patch_once(
+        path,
+        [
+            "        // textLeft += additionalTextLeft;",
+        ],
+        "        // COLGRAM_CG64_CRYOCORE_AB_TEXTLEFT = 1\n"
+        "        textLeft += additionalTextLeft;",
+        "ActionBar.onMeasure include additionalTextLeft to match onLayout (CG64.5)",
+        marker="COLGRAM_CG64_CRYOCORE_AB_TEXTLEFT = 1",
+        eol_patch_fn=eol_patch_fn,
+    )
+
+    changed |= _patch_once(
+        path,
+        [
+            "                if (titleTextView[i] != null && titleTextView[i].getVisibility() != GONE) {\n"
+            "                    titleTextView[i].measure(MeasureSpec.makeMeasureSpec(availableWidth, MeasureSpec.AT_MOST), MeasureSpec.makeMeasureSpec(dp(24) + titleTextView[i].getPaddingTop() + titleTextView[i].getPaddingBottom(), MeasureSpec.AT_MOST));",
+        ],
+        "                // COLGRAM_CG64_CRYOCORE_AB_PROXY_SIZE = 1\n"
+        "                if (titleOverlayShown\n"
+        "                        && overlayTitleToSet[1] instanceof Integer\n"
+        "                        && (Integer) overlayTitleToSet[1] == R.string.ConnectingToProxyWithDots\n"
+        "                        && availableWidth < dp(160)\n"
+        "                        && titleTextView[i] != null\n"
+        "                        && titleTextView[i].getVisibility() != GONE) {\n"
+        "                    titleTextView[i].setTextSize(15);\n"
+        "                }\n"
+        "                if (titleTextView[i] != null && titleTextView[i].getVisibility() != GONE) {\n"
+        "                    titleTextView[i].measure(MeasureSpec.makeMeasureSpec(availableWidth, MeasureSpec.AT_MOST), MeasureSpec.makeMeasureSpec(dp(24) + titleTextView[i].getPaddingTop() + titleTextView[i].getPaddingBottom(), MeasureSpec.AT_MOST));",
+        "ActionBar shrink ConnectingToProxyWithDots title on narrow screens (CG64.5)",
+        marker="COLGRAM_CG64_CRYOCORE_AB_PROXY_SIZE = 1",
+        eol_patch_fn=eol_patch_fn,
+    )
+
+    changed |= _patch_once(
+        path,
+        [
+            "    boolean overlayTitleAnimationInProgress;\n"
+            "\n"
+            "    public void setTitleOverlayText(String title, int titleId, Runnable action) {",
+        ],
+        "    // COLGRAM_CG64_CRYOCORE_AB_SUPPRESS_HELPER = 1\n"
+        "    public static boolean colgramShouldSuppressProxySetupSubtitle() {\n"
+        "        if (org.colgram.core.ColgramProxyManager.isExternalRemoteProxyActive()) {\n"
+        "            return false;\n"
+        "        }\n"
+        "        if (org.colgram.core.ColgramProxyManager.isV2LocalLoopbackRouteActive()) {\n"
+        "            return true;\n"
+        "        }\n"
+        "        if (SharedConfig.currentProxy != null && SharedConfig.currentProxy.settings != null) {\n"
+        "            final String addr = SharedConfig.currentProxy.settings.getAddress().trim();\n"
+        "            return addr.startsWith(\"127.\")\n"
+        "                    || \"::1\".equals(addr)\n"
+        "                    || \"0:0:0:0:0:0:0:1\".equalsIgnoreCase(addr)\n"
+        "                    || \"localhost\".equalsIgnoreCase(addr);\n"
+        "        }\n"
+        "        return false;\n"
+        "    }\n"
+        "\n"
+        "    boolean overlayTitleAnimationInProgress;\n"
+        "\n"
+        "    public void setTitleOverlayText(String title, int titleId, Runnable action) {",
+        "ActionBar add colgramShouldSuppressProxySetupSubtitle helper (CG64.5)",
+        marker="COLGRAM_CG64_CRYOCORE_AB_SUPPRESS_HELPER = 1",
+        eol_patch_fn=eol_patch_fn,
+    )
+
+    changed |= _patch_once(
+        path,
+        [
+            "        if (additionalSubTitleOverlayContainer != null) {\n"
+            "            final CharSequence textToSet;\n"
+            "            if (titleId == R.string.ConnectingToProxyWithDots) {\n"
+            "                textToSet = AndroidUtilities.replaceArrows(getString(R.string.TitleSetupProxy), true, dp(8f / 3f), dp(2));\n"
+            "            } else {\n"
+            "                textToSet = null;\n"
+            "            }\n"
+            "            additionalSubTitleOverlayContainer.setText(textToSet, true);\n"
+            "        }",
+        ],
+        "        if (additionalSubTitleOverlayContainer != null) {\n"
+        "            // COLGRAM_CG64_CRYOCORE_AB_SUPPRESS_SETUP = 1\n"
+        "            final CharSequence textToSet;\n"
+        "            if (titleId == R.string.ConnectingToProxyWithDots && !colgramShouldSuppressProxySetupSubtitle()) {\n"
+        "                textToSet = AndroidUtilities.replaceArrows(getString(R.string.TitleSetupProxy), true, dp(8f / 3f), dp(2));\n"
+        "            } else {\n"
+        "                textToSet = null;\n"
+        "            }\n"
+        "            additionalSubTitleOverlayContainer.setText(textToSet, true);\n"
+        "        }",
+        "ActionBar suppress TitleSetupProxy on internal loopback bypass (CG64.5)",
+        marker="COLGRAM_CG64_CRYOCORE_AB_SUPPRESS_SETUP = 1",
+        eol_patch_fn=eol_patch_fn,
+    )
+
+    return changed
+
+
+def _patch_dialog_stories_cell_overlay(repo_path: str, eol_patch_fn=None) -> bool:
+    path = os.path.join(
+        repo_path,
+        "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "Stories",
+        "DialogStoriesCell.java",
+    )
+    if not os.path.isfile(path):
+        return False
+    changed = False
+
+    changed |= _patch_once(
+        path,
+        [
+            "    private int clipTop;",
+        ],
+        "    private int clipTop;\n"
+        "    // COLGRAM_CG64_CRYOCORE_DSC_OVERLAY_FIELDS = 1\n"
+        "    private int colgramLastSubtitleMaxW = -1;\n"
+        "    private int colgramLastTitleMaxW = -1;",
+        "DialogStoriesCell overlay width cache fields (CG64.5)",
+        marker="COLGRAM_CG64_CRYOCORE_DSC_OVERLAY_FIELDS = 1",
+        eol_patch_fn=eol_patch_fn,
+    )
+
+    changed |= _patch_once(
+        path,
+        [
+            "            titleView.setTranslationX(lastViewRight);\n"
+            "            titleView.getDrawable().setRightPadding(lastViewRight - dp(12) + actionBar.menu.getVisibleItemsMeasuredWidthWithAlpha() * progress);\n"
+            "\n"
+            "            telegramLogoView.setTranslationX(titleView.getTranslationX() + dp(1));\n"
+            "            telegramLogoView.setTranslationY(bottomY + dp(14 + FAKE_TOP_PADDING + 4.333f) + translationOffset /*titleView.getTranslationY() + dpf2(37.33f)*/);\n"
+            "\n"
+            "            emojiStatusView.setTranslationX(titleView.getTranslationX() - dpf2(3.33f) + telegramLogoView.getMeasuredWidth());\n"
+            "            emojiStatusView.setTranslationY(bottomY + dp(14 - 11 + FAKE_TOP_PADDING + 4.333f) + translationOffset);\n"
+            "\n"
+            "            subtitleOverlayContainer.setTranslationX(titleView.getTranslationX());\n"
+            "            subtitleOverlayContainer.setTranslationY(bottomY + dp(15 + FAKE_TOP_PADDING + 4.333f + 8));",
+        ],
+        "            titleView.setTranslationX(lastViewRight);\n"
+        "            // COLGRAM_CG64_CRYOCORE_DSC_OVERLAY_BOUNDS = 1\n"
+        "            final float colgramClipRight = Math.max(0f, clipRightPadding);\n"
+        "            final float colgramAvailW = Math.max(0f, getWidth() - colgramClipRight - lastViewRight - dp(8));\n"
+        "            final int colgramTitleMaxW = (int) colgramAvailW;\n"
+        "            if (hasOverlayText && colgramTitleMaxW > 0\n"
+        "                    && (titleView.getMeasuredWidth() > colgramTitleMaxW\n"
+        "                            || colgramLastTitleMaxW < 0\n"
+        "                            || Math.abs(colgramTitleMaxW - colgramLastTitleMaxW) >= dp(2))) {\n"
+        "                colgramLastTitleMaxW = colgramTitleMaxW;\n"
+        "                final int colgramTitleTextSizeDp = (overlayTextId == R.string.ConnectingToProxyWithDots && colgramTitleMaxW < dp(160))\n"
+        "                        ? 15\n"
+        "                        : (!AndroidUtilities.isTablet() && getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE ? 18 : 20);\n"
+        "                titleView.setTextSize(dp(colgramTitleTextSizeDp));\n"
+        "                titleView.setMaxWidth(colgramTitleMaxW);\n"
+        "                final int colgramTitleH = titleView.getMeasuredHeight() > 0 ? titleView.getMeasuredHeight() : dp(40);\n"
+        "                titleView.measure(\n"
+        "                        MeasureSpec.makeMeasureSpec(colgramTitleMaxW, MeasureSpec.EXACTLY),\n"
+        "                        MeasureSpec.makeMeasureSpec(colgramTitleH, MeasureSpec.EXACTLY));\n"
+        "                titleView.layout(0, 0, titleView.getMeasuredWidth(), titleView.getMeasuredHeight());\n"
+        "            } else if (!hasOverlayText && colgramLastTitleMaxW != -1) {\n"
+        "                colgramLastTitleMaxW = -1;\n"
+        "                titleView.setTextSize(dp(!AndroidUtilities.isTablet() && getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE ? 18 : 20));\n"
+        "                titleView.setMaxWidth(0);\n"
+        "                final int colgramTitleH = titleView.getMeasuredHeight() > 0 ? titleView.getMeasuredHeight() : dp(40);\n"
+        "                titleView.measure(\n"
+        "                        MeasureSpec.makeMeasureSpec(getWidth(), MeasureSpec.EXACTLY),\n"
+        "                        MeasureSpec.makeMeasureSpec(colgramTitleH, MeasureSpec.EXACTLY));\n"
+        "                titleView.layout(0, 0, titleView.getMeasuredWidth(), titleView.getMeasuredHeight());\n"
+        "            }\n"
+        "            titleView.getDrawable().setRightPadding(Math.max(0f, lastViewRight + colgramClipRight + dp(4)));\n"
+        "\n"
+        "            telegramLogoView.setTranslationX(titleView.getTranslationX() + dp(1));\n"
+        "            telegramLogoView.setTranslationY(bottomY + dp(14 + FAKE_TOP_PADDING + 4.333f) + translationOffset /*titleView.getTranslationY() + dpf2(37.33f)*/);\n"
+        "\n"
+        "            emojiStatusView.setTranslationX(titleView.getTranslationX() - dpf2(3.33f) + telegramLogoView.getMeasuredWidth());\n"
+        "            emojiStatusView.setTranslationY(bottomY + dp(14 - 11 + FAKE_TOP_PADDING + 4.333f) + translationOffset);\n"
+        "\n"
+        "            subtitleOverlayContainer.setTranslationX(titleView.getTranslationX());\n"
+        "            subtitleOverlayContainer.setTranslationY(bottomY + dp(15 + FAKE_TOP_PADDING + 4.333f + 8));\n"
+        "            final int colgramSubtitleMaxW = (int) colgramAvailW;\n"
+        "            if (subtitleOverlayContainer.getTotalVisibility() > 0f && colgramSubtitleMaxW > 0\n"
+        "                    && (subtitleOverlayContainer.getMeasuredWidth() > colgramSubtitleMaxW\n"
+        "                            || colgramLastSubtitleMaxW < 0\n"
+        "                            || Math.abs(colgramSubtitleMaxW - colgramLastSubtitleMaxW) >= dp(2))) {\n"
+        "                colgramLastSubtitleMaxW = colgramSubtitleMaxW;\n"
+        "                subtitleOverlayContainer.measure(\n"
+        "                        MeasureSpec.makeMeasureSpec(colgramSubtitleMaxW, MeasureSpec.AT_MOST),\n"
+        "                        MeasureSpec.makeMeasureSpec(dp(24), MeasureSpec.AT_MOST));\n"
+        "                subtitleOverlayContainer.layout(0, 0,\n"
+        "                        subtitleOverlayContainer.getMeasuredWidth(),\n"
+        "                        subtitleOverlayContainer.getMeasuredHeight());\n"
+        "            }",
+        "DialogStoriesCell constrain overlay title/subtitle before right icons (CG64.5)",
+        marker="COLGRAM_CG64_CRYOCORE_DSC_OVERLAY_BOUNDS = 1",
+        eol_patch_fn=eol_patch_fn,
+    )
+
+    changed |= _patch_once(
+        path,
+        [
+            "    protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {\n"
+            "        titleView.setTextSize(dp(!AndroidUtilities.isTablet() && getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE ? 18 : 20));\n"
+            "        currentCellWidth = dp(ITEM_WIDTH);",
+        ],
+        "    protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {\n"
+        "        // COLGRAM_CG64_CRYOCORE_DSC_OVERLAY_REMEASURE = 1\n"
+        "        colgramLastSubtitleMaxW = -1;\n"
+        "        colgramLastTitleMaxW = -1;\n"
+        "        titleView.setTextSize(dp(!AndroidUtilities.isTablet() && getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE ? 18 : 20));\n"
+        "        currentCellWidth = dp(ITEM_WIDTH);",
+        "DialogStoriesCell invalidate cached overlay widths on measure (CG64.5)",
+        marker="COLGRAM_CG64_CRYOCORE_DSC_OVERLAY_REMEASURE = 1",
+        eol_patch_fn=eol_patch_fn,
+    )
+
+    changed |= _patch_once(
+        path,
+        [
+            "        final CharSequence subtitleToSet;\n"
+            "        if (textId == R.string.ConnectingToProxyWithDots) {\n"
+            "            subtitleToSet = AndroidUtilities.replaceArrows(getString(R.string.TitleSetupProxy), true, dp(8f / 3f), dp(2));\n"
+            "        } else {\n"
+            "            subtitleToSet = null;\n"
+            "        }\n"
+            "        subtitleOverlayContainer.setText(subtitleToSet, true);",
+        ],
+        "        // COLGRAM_CG64_CRYOCORE_DSC_OVERLAY_TITLE = 1\n"
+        "        final CharSequence subtitleToSet;\n"
+        "        if (textId == R.string.ConnectingToProxyWithDots\n"
+        "                && !org.telegram.ui.ActionBar.ActionBar.colgramShouldSuppressProxySetupSubtitle()) {\n"
+        "            subtitleToSet = AndroidUtilities.replaceArrows(getString(R.string.TitleSetupProxy), true, dp(8f / 3f), dp(2));\n"
+        "        } else {\n"
+        "            subtitleToSet = null;\n"
+        "        }\n"
+        "        colgramLastSubtitleMaxW = -1;\n"
+        "        colgramLastTitleMaxW = -1;\n"
+        "        subtitleOverlayContainer.setText(subtitleToSet, true);",
+        "DialogStoriesCell suppress TitleSetupProxy on loopback and reset width cache (CG64.5)",
+        marker="COLGRAM_CG64_CRYOCORE_DSC_OVERLAY_TITLE = 1",
+        eol_patch_fn=eol_patch_fn,
+    )
+
+    return changed
+
+
 def apply_cg64_cryocore_patches(repo_path: str, eol_patch_fn=None) -> bool:
-    """Apply all CG64 CryoDisplay & Koliti orb init patches idempotently."""
+    """Apply all CG64 CryoDisplay, Koliti orb init, and CG64.5 ActionBar/shield patches idempotently."""
     changed = False
     changed |= _patch_choreographer(repo_path, eol_patch_fn=eol_patch_fn)
     changed |= _patch_edit_text_blink(repo_path, eol_patch_fn=eol_patch_fn)
@@ -1090,6 +1417,10 @@ def apply_cg64_cryocore_patches(repo_path: str, eol_patch_fn=None) -> bool:
     changed |= _patch_rlottie_and_emoji(repo_path, eol_patch_fn=eol_patch_fn)
     changed |= _patch_dialog_cell_savelayer(repo_path, eol_patch_fn=eol_patch_fn)
     changed |= _patch_chat_activity(repo_path, eol_patch_fn=eol_patch_fn)
+    changed |= _patch_dialogs_proxy_button(repo_path, eol_patch_fn=eol_patch_fn)
+    changed |= _patch_subtitle_overlay_ellipsize(repo_path, eol_patch_fn=eol_patch_fn)
+    changed |= _patch_actionbar_header(repo_path, eol_patch_fn=eol_patch_fn)
+    changed |= _patch_dialog_stories_cell_overlay(repo_path, eol_patch_fn=eol_patch_fn)
     return changed
 
 
