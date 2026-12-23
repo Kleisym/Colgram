@@ -193,8 +193,12 @@ class Cg43ChatTgnetContractsTest(unittest.TestCase):
             mc = _read_norm(work / REL_FILES["mc"])
             upd_fn = _extract_method(mc, "public void updateTimerProc()")
             self.assertIn("// colgram-cg43-fast-unwedge-getdiff-12s", upd_fn)
-            self.assertIn("colgramDiffElapsedMs >= 12_000L && colgramDiffElapsedMs < 35_000L", upd_fn)
-            self.assertIn("!org.colgram.core.ColgramDpiBypass.hasRecentMainDcRxWithin(8_000L)", upd_fn)
+            if "// colgram-cg647-v2-getdiff-25s-retry" in upd_fn:
+                self.assertIn("colgramDiffElapsedMs >= 25_000L && colgramDiffElapsedMs < 35_000L", upd_fn)
+                self.assertIn("!org.colgram.core.ColgramDpiBypass.hasRecentMainDcRxWithin(15_000L)", upd_fn)
+            else:
+                self.assertIn("colgramDiffElapsedMs >= 12_000L && colgramDiffElapsedMs < 35_000L", upd_fn)
+                self.assertIn("!org.colgram.core.ColgramDpiBypass.hasRecentMainDcRxWithin(8_000L)", upd_fn)
             self.assertIn("(colgramDiffElapsedMs >= 35_000L || colgramDiffFastSilentStall)", upd_fn)
             self.assertIn("recovered stalled getDifference (>35s in Updating)", upd_fn)
             self.assertIn("// colgram-cg41-no-5m-diff-stall-blackout", upd_fn)

@@ -116,7 +116,7 @@ class TestCg46TransportPushContracts(unittest.TestCase):
             "KEY_H2_BULK_PRIV_B64",
             "private volatile MasqueIdentity bulkIdentity;",
             "private volatile H2Carrier bulkCarrier;",
-            "H2_INTERACTIVE_CARRIER_MAX_PING_INTERVAL_MS = 25_000L;",
+            "H2_INTERACTIVE_CARRIER_MAX_PING_INTERVAL_MS = 45_000L;",
             "void recycleInteractiveCarrier(String reason)",
             "void recycleBulkCarrier(String reason)",
             "private H2Carrier ensureBulkCarrier(long timeoutMs)",

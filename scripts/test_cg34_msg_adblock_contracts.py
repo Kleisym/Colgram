@@ -656,6 +656,103 @@ class Cg34MsgAdblockContractsTest(unittest.TestCase):
                 use_crlf = b"\r\n" in raw
                 orig_crlf[rel] = use_crlf
                 norm = raw.decode("utf-8", errors="ignore").replace("\r\n", "\n")
+                if rel == TARGET_RELS[0]:
+                    norm = norm.replace(
+                        "            // COLGRAM_CG65_ANTIPING_SHIELD_INIT = 1\n"
+                        "            org.colgram.core.ColgramShieldConfig.init(colgramInitCtx);\n",
+                        "",
+                        1,
+                    )
+                if rel == TARGET_RELS[5] and "COLGRAM_CG65_ANTIPING_CHAT_JUMP_V2 = 1" in norm:
+                    norm = norm.replace(
+                        "            // COLGRAM_CG65_ANTIPING_CHAT_JUMP_V2 = 1\n"
+                        "            final int colgramReqOffset = colgramSpamMentionCursor >= 0 ? colgramSpamMentionCursor : Math.max(0, newMentionsCount - 1);\n"
+                        "            req.add_offset = colgramReqOffset;\n",
+                        "            req.add_offset = newMentionsCount - 1;\n",
+                        1,
+                    ).replace(
+                        "                    colgramSpamMentionSkipCount = 0;\n"
+                        "                    colgramSpamMentionCursor = -1;\n"
+                        "                    if (res != null) {\n",
+                        "                    if (res != null) {\n",
+                        1,
+                    ).replace(
+                        "                    TLRPC.Message colgramMentMsg = res.messages.get(0);\n"
+                        "                    int id = colgramMentMsg.id;\n"
+                        "                    if (org.telegram.messenger.ColgramNativeColemailerBridge.interceptIncomingSpamPing(currentAccount, colgramMentMsg)) {\n"
+                        "                        messagesStorage.markMentionMessageAsRead(dialog_id, id, dialog_id);\n"
+                        "                        if (newMentionsCount > 0) {\n"
+                        "                            newMentionsCount--;\n"
+                        "                        }\n"
+                        "                        int colgramNextOffset = Math.max(0, colgramReqOffset - 1);\n"
+                        "                        if (res.count > 0 && res.count - 1 < colgramNextOffset) {\n"
+                        "                            colgramNextOffset = res.count - 1;\n"
+                        "                        }\n"
+                        "                        if (colgramReqOffset > 0 && newMentionsCount > 0 && colgramSpamMentionSkipCount < 10) {\n"
+                        "                            colgramSpamMentionSkipCount++;\n"
+                        "                            colgramSpamMentionCursor = colgramNextOffset;\n"
+                        "                            sideControlsButtonsLayout.setButtonCount(ChatActivitySideControlsButtonsLayout.BUTTON_MENTION, newMentionsCount, true);\n"
+                        "                            loadLastUnreadMention();\n"
+                        "                        } else {\n"
+                        "                            colgramSpamMentionSkipCount = 0;\n"
+                        "                            colgramSpamMentionCursor = -1;\n"
+                        "                            if (newMentionsCount <= 0) {\n"
+                        "                                hasAllMentionsLocal = true;\n"
+                        "                                showMentionDownButton(false, true);\n"
+                        "                            } else {\n"
+                        "                                sideControlsButtonsLayout.setButtonCount(ChatActivitySideControlsButtonsLayout.BUTTON_MENTION, newMentionsCount, true);\n"
+                        "                            }\n"
+                        "                        }\n"
+                        "                        return;\n"
+                        "                    }\n"
+                        "                    colgramSpamMentionSkipCount = 0;\n"
+                        "                    colgramSpamMentionCursor = -1;\n"
+                        "                    MessageObject object = messagesDict[0].get(id);\n",
+                        "                    int id = res.messages.get(0).id;\n"
+                        "                    MessageObject object = messagesDict[0].get(id);\n",
+                        1,
+                    ).replace(
+                        "            int oldestId = Integer.MAX_VALUE;\n"
+                        "            int colgramSkippedInPage = 0;\n"
+                        "            for (int i = res.messages.size() - 1; i >= 0; i--) {\n"
+                        "                TLRPC.Message m = res.messages.get(i);\n"
+                        "                if (m == null || m.id <= 0) continue;\n"
+                        "                if (m.id < oldestId) oldestId = m.id;\n"
+                        "                if (targetId == 0 && !org.colgram.core.ColgramLocalReadStore.isMentionLocallyRead(\n"
+                        "                        ApplicationLoader.applicationContext, currentAccount, dialog_id, m.id)) {\n"
+                        "                    // COLGRAM_CG65_ANTIPING_GHOST_PROBE = 1\n"
+                        "                    // COLGRAM_CG65_ANTIPING_GHOST_PROBE_V2 = 1\n"
+                        "                    if (org.telegram.messenger.ColgramNativeColemailerBridge.interceptIncomingSpamPing(currentAccount, m)) {\n"
+                        "                        org.colgram.core.ColgramLocalReadStore.recordLocalMentionRead(\n"
+                        "                                ApplicationLoader.applicationContext, currentAccount, dialog_id, m.id);\n"
+                        "                        messagesStorage.markMentionMessageAsRead(dialog_id, m.id, dialog_id);\n"
+                        "                        colgramSkippedInPage++;\n"
+                        "                        continue;\n"
+                        "                    }\n"
+                        "                    targetId = m.id;\n"
+                        "                }\n"
+                        "            }\n"
+                        "            if (colgramSkippedInPage > 0 && newMentionsCount > 0) {\n"
+                        "                newMentionsCount = Math.max(0, newMentionsCount - colgramSkippedInPage);\n"
+                        "                if (newMentionsCount > 0) {\n"
+                        "                    sideControlsButtonsLayout.setButtonCount(ChatActivitySideControlsButtonsLayout.BUTTON_MENTION, newMentionsCount, true);\n"
+                        "                } else if (targetId == 0) {\n"
+                        "                    hasAllMentionsLocal = true;\n"
+                        "                    showMentionDownButton(false, true);\n"
+                        "                }\n"
+                        "            }\n",
+                        "            int oldestId = Integer.MAX_VALUE;\n"
+                        "            for (int i = res.messages.size() - 1; i >= 0; i--) {\n"
+                        "                TLRPC.Message m = res.messages.get(i);\n"
+                        "                if (m == null || m.id <= 0) continue;\n"
+                        "                if (m.id < oldestId) oldestId = m.id;\n"
+                        "                if (targetId == 0 && !org.colgram.core.ColgramLocalReadStore.isMentionLocallyRead(\n"
+                        "                        ApplicationLoader.applicationContext, currentAccount, dialog_id, m.id)) {\n"
+                        "                    targetId = m.id;\n"
+                        "                }\n"
+                        "            }\n",
+                        1,
+                    )
                 if rel == TARGET_RELS[5] and cg35_chat_field_ext in norm:
                     norm = norm.replace(cg35_chat_field_ext, "", 1)
                 if rel == TARGET_RELS[5] and cg37_chat_field_ext in norm:

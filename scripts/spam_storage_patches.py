@@ -695,20 +695,22 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
     messages_controller = os.path.join(
         repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "MessagesController.java"
     )
-    _patch_eol_variants(
-        eol_patch_fn,
-        messages_controller,
-        [
-            """                            getMessagesStorage().overwriteChannel(channelId, (TLRPC.TL_updates_channelDifferenceTooLong) res, newDialogType, () -> AndroidUtilities.runOnUIThread(() -> {
+    _mc_cur_txt = open(messages_controller, "r", encoding="utf-8", errors="ignore").read() if os.path.isfile(messages_controller) else ""
+    if "COLGRAM_CG65_ANTIPING_TOOLONG_DLG = 1" not in _mc_cur_txt:
+        _patch_eol_variants(
+            eol_patch_fn,
+            messages_controller,
+            [
+                """                            getMessagesStorage().overwriteChannel(channelId, (TLRPC.TL_updates_channelDifferenceTooLong) res, newDialogType, () -> AndroidUtilities.runOnUIThread(() -> {
                                 NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.onReceivedChannelDifference, channelId);
                             }));"""
-        ],
-        """                            getMessagesStorage().overwriteChannel(channelId, (TLRPC.TL_updates_channelDifferenceTooLong) res, newDialogType, () -> AndroidUtilities.runOnUIThread(() -> {
+            ],
+            """                            getMessagesStorage().overwriteChannel(channelId, (TLRPC.TL_updates_channelDifferenceTooLong) res, newDialogType, () -> AndroidUtilities.runOnUIThread(() -> {
                                 NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.onReceivedChannelDifference, channelId);
                                 ColgramNativeColemailerBridge.reconcileChannelMentionsAfterTooLong(currentAccount, channelId, dialogs_dict.get(-channelId));
                             }));""",
-        "MessagesController.java reconcile blocked spam mentions after channelDifferenceTooLong",
-    )
+            "MessagesController.java reconcile blocked spam mentions after channelDifferenceTooLong",
+        )
     _patch_eol_variants(
         eol_patch_fn,
         messages_controller,

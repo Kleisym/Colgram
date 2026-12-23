@@ -348,7 +348,10 @@ class TrackBContractsTest(unittest.TestCase):
                 or "storageQueue.postRunnable(() -> {\n                if (mode == ChatActivity.MODE_DEFAULT) {\n                    colgramPreFilterSpamMentions(messages);\n                    colgramDispatchPlugins(messages);\n                }" in put8
                 or (
                     "final boolean colgramIncoming = mode == ChatActivity.MODE_DEFAULT && colgramHasIncomingMessage(messages);" in put8
-                    and "storageQueue.postRunnable(() -> {\n                if (colgramIncoming) {\n                    colgramPreFilterSpamMentions(messages);\n                    colgramDispatchPlugins(messages);\n                }" in put8
+                    and (
+                        "storageQueue.postRunnable(() -> {\n                if (colgramIncoming) {\n                    colgramPreFilterSpamMentions(messages);\n                    colgramDispatchPlugins(messages);\n                }" in put8
+                        or "storageQueue.postRunnable(() -> {\n                if (colgramIncoming) {\n                    java.util.Set<TLRPC.Message> colgramPreMentioned = colgramSnapshotMentionedIds(messages);\n                    colgramPreFilterSpamMentions(messages);\n                    colgramDispatchPlugins(messages, colgramPreMentioned);\n                }" in put8
+                    )
                 )
             )
 

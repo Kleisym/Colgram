@@ -2370,31 +2370,33 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
 
     patch_file_fn(msgs_storage, patch_msgs_storage_tx_and_filter, "colgram-tx-outside-loop", "MessagesStorage.java loop tx fix, media_v4 keepClauseDel, and unsent filter")
 
-    eol_patch_fn(
-        msgs_storage,
-        "    private void colgramDispatchPlugins(ArrayList<TLRPC.Message> messages) {\n"
-        "        try {\n"
-        "            if (messages == null || messages.isEmpty()) {\n"
-        "                return;\n"
-        "            }",
-        "    private void colgramDispatchPlugins(ArrayList<TLRPC.Message> messages) {\n"
-        "        try {\n"
-        "            if (messages == null || messages.isEmpty()) {\n"
-        "                return;\n"
-        "            }\n"
-        "            boolean colgramHasPositive = false;\n"
-        "            for (int ci = 0, cn = messages.size(); ci < cn; ci++) {\n"
-        "                TLRPC.Message cm = messages.get(ci);\n"
-        "                if (cm != null && cm.id > 0) {\n"
-        "                    colgramHasPositive = true;\n"
-        "                    break;\n"
-        "                }\n"
-        "            }\n"
-        "            if (!colgramHasPositive) {\n"
-        "                return;\n"
-        "            }",
-        "MessagesStorage.java fast-skip mid<=0 in colgramDispatchPlugins",
-    )
+    _ms_cur_txt = open(msgs_storage, "r", encoding="utf-8", errors="ignore").read() if os.path.isfile(msgs_storage) else ""
+    if "COLGRAM_CG65_ANTIPING_DISPATCH_PREMENTION = 1" not in _ms_cur_txt:
+        eol_patch_fn(
+            msgs_storage,
+            "    private void colgramDispatchPlugins(ArrayList<TLRPC.Message> messages) {\n"
+            "        try {\n"
+            "            if (messages == null || messages.isEmpty()) {\n"
+            "                return;\n"
+            "            }",
+            "    private void colgramDispatchPlugins(ArrayList<TLRPC.Message> messages) {\n"
+            "        try {\n"
+            "            if (messages == null || messages.isEmpty()) {\n"
+            "                return;\n"
+            "            }\n"
+            "            boolean colgramHasPositive = false;\n"
+            "            for (int ci = 0, cn = messages.size(); ci < cn; ci++) {\n"
+            "                TLRPC.Message cm = messages.get(ci);\n"
+            "                if (cm != null && cm.id > 0) {\n"
+            "                    colgramHasPositive = true;\n"
+            "                    break;\n"
+            "                }\n"
+            "            }\n"
+            "            if (!colgramHasPositive) {\n"
+            "                return;\n"
+            "            }",
+            "MessagesStorage.java fast-skip mid<=0 in colgramDispatchPlugins",
+        )
 
     def patch_msgs_storage_put_messages_off_ui(content: str) -> str:
         eol = "\r\n" if "\r\n" in content else "\n"

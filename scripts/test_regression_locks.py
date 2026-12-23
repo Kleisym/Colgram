@@ -236,7 +236,7 @@ class Cg12FixLocksTest(unittest.TestCase):
         sg = _read(CORE / "ColgramSpamGuard.java")
         diag = _extract_method(sg[sg.rfind("public static SpamReport diagnose("):], "public static SpamReport diagnose(")
         self.assertIn("if (viaBot && isPing)", diag)
-        self.assertIn("isPing && (cf & CF_GHOST) != 0 && (STRICT_GHOST_RE.matcher(text).find() || hasInvisibleGhostChars(text))", diag)
+        self.assertIn("isPing && (cf & CF_GHOST) != 0 && hasStrictOrSuspiciousGhostChars(text)", diag)
 
         cfg = _read(CORE / "ColgramConfig.java")
         self.assertIn("colgram_pre_v4_unlimited_optin", cfg)
@@ -2333,7 +2333,7 @@ class Cg27FixLocksTest(unittest.TestCase):
 
         br = _read(TEMPLATES / "ColgramNativeColemailerBridge.java")
         self.assertIn("shouldCollapseAsSpamPing(", br)
-        self.assertIn('url.toLowerCase(Locale.ROOT).contains("tg://user?id=")', br)
+        self.assertIn("ColgramSpamGuard.isUserMentionUrl(url)", br)
 
         cfg = _read(CORE / "ColgramConfig.java")
         self.assertIn("colemailerCommandsEnabled = true;", cfg)
@@ -2730,7 +2730,7 @@ class Cg29FixLocksTest(unittest.TestCase):
 
         dpi = _read(CORE / "ColgramDpiBypass.java")
         for sym in (
-            "ACTIVE_KEEPALIVE_IDLE_SEC = 24;",
+            "ACTIVE_KEEPALIVE_IDLE_SEC = 55;",
             "ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 45_000;",
             "WIFI_KEEPALIVE_USER_TIMEOUT_MS = 45_000;",
             "LIVE_MAIN_DC_RX_FRESHNESS_MS = 45_000L;",
@@ -2881,9 +2881,9 @@ class Cg30FixLocksTest(unittest.TestCase):
             "MAX_SYSTEM_WIDE_WORKER_THREADS = 128;",
             "CATALOG_BYPASS_PASSIVE_CAP = 6;",
             "CATALOG_BYPASS_MANUAL_CAP = 12;",
-            "ACTIVE_KEEPALIVE_IDLE_SEC = 24;",
-            "ECO_KEEPALIVE_IDLE_SEC = 180;",
-            "DOZE_KEEPALIVE_IDLE_SEC = 300;",
+            "ACTIVE_KEEPALIVE_IDLE_SEC = 55;",
+            "ECO_KEEPALIVE_IDLE_SEC = 90;",
+            "DOZE_KEEPALIVE_IDLE_SEC = 150;",
             "resolveHandoffHeaderDc(",
             "selectRawMtprotoReplayLanes(",
         ):
