@@ -1328,7 +1328,7 @@ class Cg19FixLocksTest(unittest.TestCase):
         self.assertGreaterEqual(wf.count("needs: host-verify"), 2)
         self.assertIn("needs: [build-main, build-koliti]", wf)
         self.assertIn("compression-level: 0", wf)
-        self.assertNotIn("github.event_name == 'push'", wf)
+        self.assertNotIn("github.event_name == 'schedule'", wf)
 
         su_path = SCRIPTS / "sync_utils.py"
         self.assertTrue(su_path.is_file())
