@@ -310,7 +310,7 @@ class CiWorkflowAndLocalScriptsTest(unittest.TestCase):
 
         self.assertRegex(yml_text, r"(?m)^concurrency:\s*$")
         self.assertIn("!startsWith(github.ref, 'refs/tags/v') && github.event_name != 'workflow_dispatch'", yml_text)
-        self.assertNotIn("github.event_name == 'push'", yml_text)
+        self.assertNotIn("github.event_name == 'schedule'", yml_text)
 
         # host-verify cold-cache Maven seed + strictly Telegram-Src-free gates + android-34 guard
         hv_body = jobs["host-verify"]
@@ -391,7 +391,7 @@ class CiWorkflowAndLocalScriptsTest(unittest.TestCase):
             "2147483648",
             "Colgram-${{ env.UPSTREAM_TAG }}.apk",
             "Colgram-${{ env.UPSTREAM_TAG }}-Koliti.apk",
-            "if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'",
+            "if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')",
             "telegram_version:",
             "APP_VERSION_NAME=",
             "verify-privacy.py",
