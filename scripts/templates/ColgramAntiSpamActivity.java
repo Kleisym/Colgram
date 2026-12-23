@@ -217,7 +217,7 @@ public class ColgramAntiSpamActivity extends BaseFragment {
         int blockedUsersCount = 0;
         try {
             blockedUsersCount = org.colgram.core.ColgramDatabase.getInstance(context.getApplicationContext())
-                    .getBlockedNotifyUsers().size();
+                    .getBlockedNotifyUsers(currentAccount).size();
         } catch (Throwable ignored) {}
         rows.add(new RowItem(TYPE_SETTING, ACT_BLOCKED_NOTIFY_USERS, "Заглушённые пользователи",
                 String.valueOf(blockedUsersCount), false, null));
@@ -288,24 +288,28 @@ public class ColgramAntiSpamActivity extends BaseFragment {
             case CHK_SPAM_GUARD: {
                 boolean next = !ColgramConfig.isSpamGuardEnabled();
                 ColgramConfig.setSpamGuardEnabled(next);
+                ColgramNativeColemailerBridge.invalidateAntiPingCaches();
                 updateCheckRow(ctx, view, position, next, true);
                 break;
             }
             case CHK_STRANGER_BIG_GROUPS: {
                 boolean next = !ColgramShieldConfig.isAntiPingStrangersBigGroupsEnabled();
                 ColgramShieldConfig.setAntiPingStrangersBigGroupsEnabled(next);
+                ColgramNativeColemailerBridge.invalidateAntiPingCaches();
                 updateCheckRow(ctx, view, position, next, false);
                 break;
             }
             case CHK_COLLAPSE_SPAM_PINGS: {
                 boolean next = !ColgramShieldConfig.isCollapseSpamPingsEnabled();
                 ColgramShieldConfig.setCollapseSpamPingsEnabled(next);
+                ColgramNativeColemailerBridge.invalidateAntiPingCaches();
                 updateCheckRow(ctx, view, position, next, false);
                 break;
             }
             case CHK_AUTO_CLEAR_SERVER_MENTIONS: {
                 boolean next = !ColgramShieldConfig.isAntiPingAutoClearServerMentionsEnabled();
                 ColgramShieldConfig.setAntiPingAutoClearServerMentionsEnabled(next);
+                ColgramNativeColemailerBridge.invalidateAntiPingCaches();
                 updateCheckRow(ctx, view, position, next, false);
                 break;
             }
@@ -472,7 +476,9 @@ public class ColgramAntiSpamActivity extends BaseFragment {
                 "Проверить",
                 sample -> {
                     ColgramSpamGuard.SpamReport r = ColgramSpamGuard.diagnose(
-                            sample, "", ColgramSpamGuard.PING_USERNAME, true, false, false, false, true, Collections.emptyList());
+                            sample, "", ColgramSpamGuard.PING_USERNAME, true, false, false, false,
+                            true, Collections.emptyList(), false, false, 0, false, false,
+                            Collections.emptyList());
                     String msg = "Скор: " + r.score + " / " + ColgramSpamGuard.SPAM_THRESHOLD
                             + (r.isSpam ? " [СПАМ]" : (r.isLead ? " [ЛИД — сохранён]" : " [ЧИСТО]"))
                             + "\nАвтопрочтение: " + (r.shouldAutoRead ? "да" : "нет")
@@ -616,7 +622,7 @@ public class ColgramAntiSpamActivity extends BaseFragment {
                     }
                     ColgramColemailerEngine.MuteRule r = rules.get(which);
                     engine.removeMuteRule(r.senderId, r.scopeChatId, r.wholeChat);
-                    if (!r.wholeChat && r.senderId != 0) ColgramHookHandler.setNotificationsBlocked(r.senderId, false);
+                    if (!r.wholeChat && r.senderId != 0) ColgramHookHandler.setNotificationsBlocked(currentAccount, r.senderId, false);
                     refreshList(ctx);
                 }
         );
@@ -626,7 +632,7 @@ public class ColgramAntiSpamActivity extends BaseFragment {
         Activity act = getParentActivity();
         if (act == null) return;
         org.colgram.core.ColgramDatabase db = org.colgram.core.ColgramDatabase.getInstance(ctx.getApplicationContext());
-        List<Long> blocked = db.getBlockedNotifyUsers();
+        List<Long> blocked = db.getBlockedNotifyUsers(currentAccount);
         if (blocked == null || blocked.isEmpty()) {
             ColgramUiKit.showNotice(this, R.drawable.msg_mute, "Список заглушённых пользователей пуст", false);
             return;
@@ -661,12 +667,12 @@ public class ColgramAntiSpamActivity extends BaseFragment {
                 which -> {
                     if (which == blocked.size()) {
                         for (Long uid : blocked) {
-                            if (uid != null) ColgramHookHandler.setNotificationsBlocked(uid, false);
+                            if (uid != null) ColgramHookHandler.setNotificationsBlocked(currentAccount, uid, false);
                         }
                         ColgramUiKit.showNotice(this, R.drawable.msg_unmute, "Все пользователи разглушены", false);
                     } else if (which >= 0 && which < blocked.size()) {
                         long uid = blocked.get(which);
-                        ColgramHookHandler.setNotificationsBlocked(uid, false);
+                        ColgramHookHandler.setNotificationsBlocked(currentAccount, uid, false);
                         ColgramUiKit.showNotice(this, R.drawable.msg_unmute, "Заглушение снято: " + uid, false);
                     }
                     refreshList(ctx);
@@ -704,7 +710,7 @@ public class ColgramAntiSpamActivity extends BaseFragment {
                         String mode = ColgramColemailerEngine.normalizeMuteMode(modeEdit.getText().toString());
                         boolean whole = id < 0;
                         ColgramColemailerEngine.getInstance().setMuteRule(whole ? 0L : id, whole ? id : 0L, whole, mode);
-                        if (!whole) ColgramHookHandler.setNotificationsBlocked(id, true);
+                        if (!whole) ColgramHookHandler.setNotificationsBlocked(currentAccount, id, true);
                         refreshList(ctx);
                         return true;
                     } catch (NumberFormatException ignored) {

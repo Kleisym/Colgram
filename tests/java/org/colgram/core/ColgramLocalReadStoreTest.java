@@ -46,6 +46,15 @@ public final class ColgramLocalReadStoreTest {
         assertEquals(0, ColgramLocalReadStore.getLocalReadMax(0, dmDialog), "clearDialog removes watermark");
         assertEquals(9100, ColgramLocalReadStore.getLocalReadMax(0, channelDialog), "other dialog untouched");
 
+        // 5. Stale topMessageId regression: mid > topMessageId must NOT be skipped when top_message lags
+        ColgramLocalReadStore.resetForTests();
+        final long staleGroup = -100777888999L;
+        assertTrue(ColgramLocalReadStore.recordLocalMentionRead(null, 0, staleGroup, 505), "record mention 505");
+        assertTrue(ColgramLocalReadStore.recordLocalMentionRead(null, 0, staleGroup, 506), "record mention 506");
+        assertEquals(0,
+                ColgramLocalReadStore.clampServerUnreadMentionsCount(null, 0, staleGroup, 2, 500, -1, true),
+                "stale topMessageId=500 must NOT skip suppressed mention IDs 505/506");
+
         ColgramLocalReadStore.resetForTests();
         assertEquals(0, ColgramLocalReadStore.getLocalReadMax(0, channelDialog), "resetForTests clears all");
         System.out.println("ColgramLocalReadStoreTest: ALL PASSED");

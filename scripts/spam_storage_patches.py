@@ -475,7 +475,8 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                                 && m.message != null && m.message.length() >= 4;
                         if (!colgramNeedAdScan) {
                             boolean colgramMaybePing = m.reply_to != null;
-                            if (!colgramMaybePing && m.message != null && m.message.indexOf('@') >= 0) {
+                            if (!colgramMaybePing && m.message != null
+                                    && (m.message.indexOf('@') >= 0 || m.message.indexOf('\\uff20') >= 0)) {
                                 colgramMaybePing = true;
                             }
                             if (!colgramMaybePing && m.entities != null) {

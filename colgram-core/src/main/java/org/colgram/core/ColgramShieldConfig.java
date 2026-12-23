@@ -51,6 +51,13 @@ public final class ColgramShieldConfig {
     private static volatile boolean collapseSpamPingsEnabled = DEFAULT_COLLAPSE_SPAM_PINGS;
     private static volatile boolean antiPingAutoClearServerMentionsEnabled = DEFAULT_ANTI_PING_AUTO_CLEAR_SERVER_MENTIONS;
     private static volatile boolean dataSaverModeEnabled = false;
+    private static final java.util.concurrent.atomic.AtomicLong antiPingConfigVersion =
+            new java.util.concurrent.atomic.AtomicLong(1L);
+
+    /** Monotonic version bumped whenever Anti-Ping toggles reload or change (for verdict cache invalidation). */
+    public static long getAntiPingConfigVersion() {
+        return antiPingConfigVersion.get();
+    }
 
     private ColgramShieldConfig() {
     }
@@ -128,6 +135,7 @@ public final class ColgramShieldConfig {
         collapseSpamPingsEnabled = ColgramConfig.safeGetBoolean(p, KEY_COLLAPSE_SPAM_PINGS, DEFAULT_COLLAPSE_SPAM_PINGS);
         antiPingAutoClearServerMentionsEnabled = ColgramConfig.safeGetBoolean(p, KEY_AUTOCLEAR_SERVER_MENTIONS, DEFAULT_ANTI_PING_AUTO_CLEAR_SERVER_MENTIONS);
         dataSaverModeEnabled = ColgramConfig.safeGetBoolean(p, KEY_DATA_SAVER_MODE, false);
+        antiPingConfigVersion.incrementAndGet();
     }
 
     private static void updateKey(SharedPreferences p, String key) {
@@ -155,12 +163,15 @@ public final class ColgramShieldConfig {
                 break;
             case KEY_ANTIPING_STRANGERS_BIG_GROUPS:
                 antiPingStrangersBigGroupsEnabled = ColgramConfig.safeGetBoolean(p, KEY_ANTIPING_STRANGERS_BIG_GROUPS, DEFAULT_ANTI_PING_STRANGERS_BIG_GROUPS);
+                antiPingConfigVersion.incrementAndGet();
                 break;
             case KEY_COLLAPSE_SPAM_PINGS:
                 collapseSpamPingsEnabled = ColgramConfig.safeGetBoolean(p, KEY_COLLAPSE_SPAM_PINGS, DEFAULT_COLLAPSE_SPAM_PINGS);
+                antiPingConfigVersion.incrementAndGet();
                 break;
             case KEY_AUTOCLEAR_SERVER_MENTIONS:
                 antiPingAutoClearServerMentionsEnabled = ColgramConfig.safeGetBoolean(p, KEY_AUTOCLEAR_SERVER_MENTIONS, DEFAULT_ANTI_PING_AUTO_CLEAR_SERVER_MENTIONS);
+                antiPingConfigVersion.incrementAndGet();
                 break;
             case KEY_DATA_SAVER_MODE:
                 dataSaverModeEnabled = ColgramConfig.safeGetBoolean(p, KEY_DATA_SAVER_MODE, false);
@@ -307,6 +318,7 @@ public final class ColgramShieldConfig {
 
     public static void setAntiPingStrangersBigGroupsEnabled(boolean v) {
         antiPingStrangersBigGroupsEnabled = v;
+        antiPingConfigVersion.incrementAndGet();
         SharedPreferences sp = prefs;
         if (sp != null) {
             sp.edit().putBoolean(KEY_ANTIPING_STRANGERS_BIG_GROUPS, v).apply();
@@ -319,6 +331,7 @@ public final class ColgramShieldConfig {
 
     public static void setCollapseSpamPingsEnabled(boolean v) {
         collapseSpamPingsEnabled = v;
+        antiPingConfigVersion.incrementAndGet();
         SharedPreferences sp = prefs;
         if (sp != null) {
             sp.edit().putBoolean(KEY_COLLAPSE_SPAM_PINGS, v).apply();
@@ -331,6 +344,7 @@ public final class ColgramShieldConfig {
 
     public static void setAntiPingAutoClearServerMentionsEnabled(boolean v) {
         antiPingAutoClearServerMentionsEnabled = v;
+        antiPingConfigVersion.incrementAndGet();
         SharedPreferences sp = prefs;
         if (sp != null) {
             sp.edit().putBoolean(KEY_AUTOCLEAR_SERVER_MENTIONS, v).apply();
@@ -465,5 +479,6 @@ public final class ColgramShieldConfig {
         collapseSpamPingsEnabled = DEFAULT_COLLAPSE_SPAM_PINGS;
         antiPingAutoClearServerMentionsEnabled = DEFAULT_ANTI_PING_AUTO_CLEAR_SERVER_MENTIONS;
         dataSaverModeEnabled = false;
+        antiPingConfigVersion.incrementAndGet();
     }
 }

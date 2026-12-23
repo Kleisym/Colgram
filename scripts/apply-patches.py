@@ -23729,8 +23729,29 @@ def main():
     inject_cg57_runtime_and_manifest_patches(target_repo)
     from cg64_cryocore_patches import apply_cg64_cryocore_patches as inject_cg64_cryocore_patches
     inject_cg64_cryocore_patches(target_repo, eol_patch_fn=_patch_file_eol)
+    _cg64_screen_on_miss = "ScreenReceiver ColgramProxyManager.onScreenTurnedOn hook"
+    if _cg64_screen_on_miss in PATCH_MISSES:
+        _sr_file = os.path.join(target_repo, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "ScreenReceiver.java")
+        if os.path.exists(_sr_file):
+            with open(_sr_file, "r", encoding="utf-8", errors="ignore") as _f:
+                if "// colgram-cg64-screen-on-cryocore" in _f.read():
+                    PATCH_MISSES[:] = [m for m in PATCH_MISSES if m != _cg64_screen_on_miss]
+                    print(f" [=] Already patched (CG64 screen-on cryocore): {_cg64_screen_on_miss}")
     from cg65_antiping_patches import apply as inject_cg65_antiping_patches
     inject_cg65_antiping_patches(target_repo, eol_patch_fn=_patch_file_eol)
+    _cg65_mc_superseded = (
+        ("MessagesController.getChannelDifference seed observed presence & pre-filter mentions before UI dispatch (CG30)", "COLGRAM_CG65_ANTIPING_CHDIFF_CHATS = 1"),
+        ("MessagesController.getDifference seed observed presence & pre-filter mentions before UI dispatch (CG30)", "COLGRAM_CG65_ANTIPING_DIFF_CHATS_CALL = 1"),
+        ("MessagesController.processUpdateArray pre-filter edited messages for phantom/stealth mentions (CG30)", "COLGRAM_CG65_ANTIPING_EDITING_CHATS = 1"),
+    )
+    _cg65_mc_file = os.path.join(target_repo, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "MessagesController.java")
+    if os.path.exists(_cg65_mc_file):
+        with open(_cg65_mc_file, "r", encoding="utf-8", errors="ignore") as _f:
+            _cg65_mc_text = _f.read()
+        for _miss_label, _cg65_marker in _cg65_mc_superseded:
+            if _miss_label in PATCH_MISSES and _cg65_marker in _cg65_mc_text:
+                PATCH_MISSES[:] = [m for m in PATCH_MISSES if m != _miss_label]
+                print(f" [=] Already patched (CG65 chatsDict pre-filter): {_miss_label}")
     _cg64_koliti_orb_miss = "ChatActivity orb creation Koliti gate"
     if _cg64_koliti_orb_miss in PATCH_MISSES:
         _ca_file = os.path.join(target_repo, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "ChatActivity.java")

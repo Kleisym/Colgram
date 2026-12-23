@@ -216,8 +216,6 @@ class Cg30PresenceAntiPingContractsTest(unittest.TestCase):
             "colgramRecordObservedFromMessages(messagesRes.messages)",
             "colgramRecordObservedFromMessages(dialogsRes.messages)",
             "colgramRecordObservedFromMessages(res.new_messages)",
-            "ColgramNativeColemailerBridge.preFilterIncomingMessages(currentAccount, res.new_messages)",
-            "ColgramNativeColemailerBridge.preFilterIncomingMessageObjects(currentAccount, messageObjects)",
             "colgramRecordObservedFromReactions(update.reactions)",
             "Integer colgramPrivSec = onlinePrivacy.remove(uid);",
             "oldUser.status instanceof TLRPC.TL_userStatusOnline",
@@ -226,6 +224,16 @@ class Cg30PresenceAntiPingContractsTest(unittest.TestCase):
             "return org.telegram.tgnet.ConnectionsManager.colgramPeekCurrentTime(currentAccount);",
         ):
             self.assertIn(sym, mc, f"MessagesController missing {sym}")
+        self.assertTrue(
+            "ColgramNativeColemailerBridge.preFilterIncomingMessagesWithChats(" in mc
+            or "ColgramNativeColemailerBridge.preFilterIncomingMessages(" in mc,
+            "MessagesController missing preFilterIncomingMessages* call",
+        )
+        self.assertTrue(
+            "ColgramNativeColemailerBridge.preFilterIncomingMessagesWithChats(" in mc
+            or "ColgramNativeColemailerBridge.preFilterIncomingMessageObjects(" in mc,
+            "MessagesController missing preFilterIncomingMessagesWithChats / preFilterIncomingMessageObjects call",
+        )
         # Regression lock (CG31): putUser & colgramSafeCurrentTimeSec MUST NOT call
         # getConnectionsManager().getCurrentTime() (triggers LocaleController <->
         # MessagesController <-> ConnectionsManager StackOverflowError on cold start).
@@ -259,12 +267,25 @@ class Cg30PresenceAntiPingContractsTest(unittest.TestCase):
         pa = _read(staged_root / PATCH_TARGETS[6])
         self.assertIn("boolean colgramHasObservedLastSeen = user != null", pa)
 
+    def _filter_cg65_superseded_misses(self, staged_root: Path, misses: list[str]) -> list[str]:
+        mc_path = staged_root / PATCH_TARGETS[2]
+        if not mc_path.is_file():
+            return misses
+        mc_txt = _read(mc_path)
+        superseded = {
+            "MessagesController.getChannelDifference seed observed presence & pre-filter mentions before UI dispatch (CG30) (MessagesController.java)": "COLGRAM_CG65_ANTIPING_CHDIFF_CHATS = 1",
+            "MessagesController.getDifference seed observed presence & pre-filter mentions before UI dispatch (CG30) (MessagesController.java)": "COLGRAM_CG65_ANTIPING_DIFF_CHATS_CALL = 1",
+            "MessagesController.processUpdateArray pre-filter edited messages for phantom/stealth mentions (CG30) (MessagesController.java)": "COLGRAM_CG65_ANTIPING_EDITING_CHATS = 1",
+        }
+        return [m for m in misses if not (m in superseded and superseded[m] in mc_txt)]
+
     def _run_two_pass_check(self, staged_root: Path, label: str, require_writes_p1: bool = True) -> None:
         misses1: list[str] = []
         writes1: list[str] = []
         cg30_presence_antiping_patches.apply_cg30_presence_antiping_patches(
             str(staged_root), patch_file_eol=_make_strict_eol_patcher(misses1, writes1)
         )
+        misses1 = self._filter_cg65_superseded_misses(staged_root, misses1)
         self.assertEqual([], misses1, f"{label} Pass-1 misses: {misses1}")
         if require_writes_p1:
             self.assertGreater(len(writes1), 0, f"{label} Pass-1 should write at least one hunk")
@@ -280,6 +301,7 @@ class Cg30PresenceAntiPingContractsTest(unittest.TestCase):
         cg30_presence_antiping_patches.apply_cg30_presence_antiping_patches(
             str(staged_root), patch_file_eol=_make_strict_eol_patcher(misses2, writes2)
         )
+        misses2 = self._filter_cg65_superseded_misses(staged_root, misses2)
         self.assertEqual([], misses2, f"{label} Pass-2 misses: {misses2}")
         self.assertEqual([], writes2, f"{label} Pass-2 must not rewrite anything: {writes2}")
         for rel in PATCH_TARGETS:

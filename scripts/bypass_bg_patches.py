@@ -1835,6 +1835,30 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                     || object instanceof TLRPC.TL_channels_readHistory
                     || object instanceof TLRPC.TL_messages_readDiscussion
                     || object instanceof TLRPC.TL_messages_readSavedHistory
+                    || object instanceof TLRPC.TL_messages_readReactions
+                    || object instanceof TLRPC.TL_messages_readPollVotes
+                    || object instanceof TLRPC.TL_messages_readEncryptedHistory) {
+                return true;
+            }
+            if (!org.colgram.core.ColgramGhostMode.isAllowingSpamMentionClear()
+                    && (object instanceof TLRPC.TL_messages_readMentions
+                            || object instanceof TLRPC.TL_messages_readMessageContents
+                            || object instanceof TLRPC.TL_channels_readMessageContents)) {
+                return true;
+            }
+        }""",
+                "ConnectionsManager.java allow spam mention clear for readMentions and readMessageContents",
+            )
+        if "colgramShouldDropFirewallRequest" in _cm_txt:
+            _patch_eol_variants(
+                eol_patch_fn,
+                conn_mgr,
+                [
+                    """        if (org.colgram.core.ColgramConfig.isGhostReadEnabled()) {
+            if (object instanceof TLRPC.TL_messages_readHistory
+                    || object instanceof TLRPC.TL_channels_readHistory
+                    || object instanceof TLRPC.TL_messages_readDiscussion
+                    || object instanceof TLRPC.TL_messages_readSavedHistory
                     || object instanceof TLRPC.TL_messages_readMentions
                     || object instanceof TLRPC.TL_messages_readReactions
                     || object instanceof TLRPC.TL_messages_readPollVotes
@@ -1847,7 +1871,26 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                 return true;
             }
         }""",
-                "ConnectionsManager.java narrow spam mention clear exemption strictly to readMessageContents",
+                ],
+                """        if (org.colgram.core.ColgramConfig.isGhostReadEnabled()) {
+            if (object instanceof TLRPC.TL_messages_readHistory
+                    || object instanceof TLRPC.TL_channels_readHistory
+                    || object instanceof TLRPC.TL_messages_readDiscussion
+                    || object instanceof TLRPC.TL_messages_readSavedHistory
+                    || object instanceof TLRPC.TL_messages_readReactions
+                    || object instanceof TLRPC.TL_messages_readPollVotes
+                    || object instanceof TLRPC.TL_messages_readEncryptedHistory) {
+                return true;
+            }
+            if (!org.colgram.core.ColgramGhostMode.isAllowingSpamMentionClear()
+                    && (object instanceof TLRPC.TL_messages_readMentions
+                            || object instanceof TLRPC.TL_messages_readMessageContents
+                            || object instanceof TLRPC.TL_channels_readMessageContents)) {
+                return true;
+            }
+        }""",
+                "ConnectionsManager.java exempt TL_messages_readMentions during explicit spam mention clear (CG65 P0-1)",
+                superseded_marker="&& (object instanceof TLRPC.TL_messages_readMentions",
             )
     _cm_norm = ""
     if os.path.exists(conn_mgr):
@@ -1893,14 +1936,14 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                     || object instanceof TLRPC.TL_channels_readHistory
                     || object instanceof TLRPC.TL_messages_readDiscussion
                     || object instanceof TLRPC.TL_messages_readSavedHistory
-                    || object instanceof TLRPC.TL_messages_readMentions
                     || object instanceof TLRPC.TL_messages_readReactions
                     || object instanceof TLRPC.TL_messages_readPollVotes
                     || object instanceof TLRPC.TL_messages_readEncryptedHistory) {
                 return true;
             }
             if (!org.colgram.core.ColgramGhostMode.isAllowingSpamMentionClear()
-                    && (object instanceof TLRPC.TL_messages_readMessageContents
+                    && (object instanceof TLRPC.TL_messages_readMentions
+                            || object instanceof TLRPC.TL_messages_readMessageContents
                             || object instanceof TLRPC.TL_channels_readMessageContents)) {
                 return true;
             }

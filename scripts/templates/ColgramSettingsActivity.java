@@ -32,6 +32,7 @@ import org.colgram.core.ColgramSettingsBackup;
 import org.colgram.core.ColgramShieldConfig;
 import org.colgram.core.ColgramStorageSandbox;
 import org.telegram.messenger.AndroidUtilities;
+import org.telegram.messenger.ColgramNativeColemailerBridge;
 import org.telegram.messenger.LocaleController;
 import org.telegram.messenger.R;
 import org.telegram.tgnet.ConnectionsManager;
@@ -507,6 +508,7 @@ public class ColgramSettingsActivity extends BaseFragment {
     private int antiSpamRow;
     private int colemailerBroadcastRow;
     private int colemailerCommandsRow;
+    private int spamGuardMasterRow;
     private int antiPingBigGroupsRow;
     private int collapseSpamPingsRow;
     private int autoClearMentionsRow;
@@ -715,6 +717,7 @@ public class ColgramSettingsActivity extends BaseFragment {
         antiSpamRow = -1;
         colemailerBroadcastRow = -1;
         colemailerCommandsRow = -1;
+        spamGuardMasterRow = -1;
         antiPingBigGroupsRow = -1;
         collapseSpamPingsRow = -1;
         autoClearMentionsRow = -1;
@@ -824,6 +827,7 @@ public class ColgramSettingsActivity extends BaseFragment {
             chatUiHeaderRow = rowCount++;
             categoryGuideRow = rowCount++;
             adBlockRow = rowCount++;
+            spamGuardMasterRow = rowCount++;
             antiPingBigGroupsRow = rowCount++;
             collapseSpamPingsRow = rowCount++;
             autoClearMentionsRow = rowCount++;
@@ -1310,19 +1314,28 @@ public class ColgramSettingsActivity extends BaseFragment {
                 ColgramShieldConfig.setMalwareDownloadShieldEnabled(val);
                 if (view instanceof TextCheckCell) ((TextCheckCell) view).setChecked(val);
                 return;
+            } else if (position == spamGuardMasterRow) {
+                boolean val = !ColgramConfig.isSpamGuardEnabled();
+                ColgramConfig.setSpamGuardEnabled(val);
+                ColgramNativeColemailerBridge.invalidateAntiPingCaches();
+                if (view instanceof TextCheckCell) ((TextCheckCell) view).setChecked(val);
+                return;
             } else if (position == antiPingBigGroupsRow) {
                 boolean val = !ColgramShieldConfig.isAntiPingStrangersBigGroupsEnabled();
                 ColgramShieldConfig.setAntiPingStrangersBigGroupsEnabled(val);
+                ColgramNativeColemailerBridge.invalidateAntiPingCaches();
                 if (view instanceof TextCheckCell) ((TextCheckCell) view).setChecked(val);
                 return;
             } else if (position == collapseSpamPingsRow) {
                 boolean val = !ColgramShieldConfig.isCollapseSpamPingsEnabled();
                 ColgramShieldConfig.setCollapseSpamPingsEnabled(val);
+                ColgramNativeColemailerBridge.invalidateAntiPingCaches();
                 if (view instanceof TextCheckCell) ((TextCheckCell) view).setChecked(val);
                 return;
             } else if (position == autoClearMentionsRow) {
                 boolean val = !ColgramShieldConfig.isAntiPingAutoClearServerMentionsEnabled();
                 ColgramShieldConfig.setAntiPingAutoClearServerMentionsEnabled(val);
+                ColgramNativeColemailerBridge.invalidateAntiPingCaches();
                 if (view instanceof TextCheckCell) ((TextCheckCell) view).setChecked(val);
                 return;
             } else if (position == defenderRow) {
@@ -3602,7 +3615,7 @@ public class ColgramSettingsActivity extends BaseFragment {
                    || position == storageAdvancedToggleRow || position == toolsAdvancedToggleRow
                    || position == infiniteStorageRow || position == storageCapRow
                    || position == lazyShadowVaultRow || position == malwareShieldRow
-                   || position == antiPingBigGroupsRow || position == collapseSpamPingsRow
+                   || position == spamGuardMasterRow || position == antiPingBigGroupsRow || position == collapseSpamPingsRow
                    || position == autoClearMentionsRow || position == systemDpiRow
                    || position == catNetworkRow || position == catPrivacyRow || position == catChatsRow
                    || position == catNewsRow || position == catAppearanceRow || position == catToolsRow
@@ -3893,6 +3906,12 @@ public class ColgramSettingsActivity extends BaseFragment {
                         checkCell.setTextAndValueAndCheck("Команды ColeMailer (!инструкция)",
                                 "Обрабатывает исходящие команды !инструкция / !рассылка в «Избранном»",
                                 ColgramConfig.isColemailerCommandsEnabled(), true, true);
+                    } else if (position == spamGuardMasterRow) {
+                        ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_CRIMSON, R.drawable.outline_shield_check);
+                        checkCell.setColgramWrapTitle(true);
+                        checkCell.setTextAndValueAndCheck("Антиспам-детектор спам-пингов",
+                                "Главный выключатель 3-уровневого фильтра рекламы, спам- и скрытых пингов",
+                                ColgramConfig.isSpamGuardEnabled(), true, true);
                     } else if (position == antiPingBigGroupsRow) {
                         ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_VIOLET, R.drawable.msg_block);
                         checkCell.setColgramWrapTitle(true);

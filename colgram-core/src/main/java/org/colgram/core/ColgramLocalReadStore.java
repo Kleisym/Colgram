@@ -173,9 +173,6 @@ public final class ColgramLocalReadStore {
         final java.util.concurrent.CountDownLatch latch = warmReadyLatch;
         Thread warm = new Thread(() -> {
             try {
-                try {
-                    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
-                } catch (Throwable ignored) {}
                 loadFromPrefs(app);
             } finally {
                 latch.countDown();
@@ -208,11 +205,9 @@ public final class ColgramLocalReadStore {
             return;
         }
         init(ctx);
-        if (isOnMainThread()) {
-            return;
-        }
+        long waitMs = isOnMainThread() ? 25L : 2_000L;
         try {
-            warmReadyLatch.await(2_000L, java.util.concurrent.TimeUnit.MILLISECONDS);
+            warmReadyLatch.await(waitMs, java.util.concurrent.TimeUnit.MILLISECONDS);
         } catch (InterruptedException ie) {
             Thread.currentThread().interrupt();
         }
@@ -773,7 +768,7 @@ public final class ColgramLocalReadStore {
             if (set != null && !set.isEmpty()) {
                 for (Integer mid : set) {
                     if (mid == null || mid <= wm) continue;
-                    if (topMessageId > 0 && mid > topMessageId) continue;
+                    // Do not skip mid > topMessageId: dialog top_message can lag behind incoming mentions.
                     localReadCount++;
                 }
             }
@@ -816,6 +811,10 @@ public final class ColgramLocalReadStore {
                 }
             }
             if (!hadWm && !hadIds) {
+                if (!initialized) {
+                    stagePrefOpLocked(mentionWmPrefKey(account, dialogId), PENDING_REMOVE);
+                    stagePrefOpLocked(mentionIdsPrefKey(account, dialogId), PENDING_REMOVE);
+                }
                 return false;
             }
             recomputeHasAnyPendingLocked();

@@ -212,12 +212,115 @@ public final class ColgramSpamGuardTest {
                 ColgramSpamGuard.classifyEntityPing(scamText, fake3Char, selfId, ownLabels),
                 "3-char prefix 'про' inside 'программист' must be caught as PING_STEALTH");
 
-        // Exact match or >=4-char own prefix token still works
+        // Exact match or >=4-char own prefix token with allowed Russian/English suffix still works
         List<ColgramSpamGuard.MentionTarget> exact = Collections.singletonList(
                 new ColgramSpamGuard.MentionTarget(selfId, "", 7, 11));
         checkEq(ColgramSpamGuard.PING_NAME,
                 ColgramSpamGuard.classifyEntityPing("Привет программист!", exact, selfId, ownLabels),
                 "exact name MentionName must remain PING_NAME");
+
+        // Negative regression: "максимум" must NOT match own name "Макс" (4-char prefix bug)
+        checkEq(ColgramSpamGuard.PING_STEALTH,
+                ColgramSpamGuard.classifyEntityPing(
+                        "максимум пользы здесь",
+                        Collections.singletonList(new ColgramSpamGuard.MentionTarget(selfId, "", 0, 8)),
+                        selfId,
+                        Collections.singletonList("Макс")),
+                "'максимум' must NOT match own name 'Макс'");
+        // Allowed inflections like "Макса"/"Максу" must still match PING_NAME
+        checkEq(ColgramSpamGuard.PING_NAME,
+                ColgramSpamGuard.classifyEntityPing(
+                        "Привет Максу!",
+                        Collections.singletonList(new ColgramSpamGuard.MentionTarget(selfId, "", 7, 5)),
+                        selfId,
+                        Collections.singletonList("Макс")),
+                "'Максу' must match own name 'Макс'");
+    }
+
+    private static void testNyamochkaScreenshotAndRegexParity() {
+        final long selfId = 777001L;
+        final List<String> ownUsernames = Collections.singletonList("my_handle");
+        final List<String> ownLabels = Arrays.asList("my_handle", "Макс");
+
+        // Exact ci389 screenshot message ("Нямочка 🍉"):
+        // blue hidden entity on "кирюха", no digit before 💎, comma decimal "2,3 💲", "135 ⭐",
+        // multi-price pipe row, "@pfbwork/@NyamNyamNyamochka"
+        String nyamMsg = "Продам клики в канале кирюха\n\n"
+                + "100 кликов - 💎 по курсу | 2,3 💲 | 135 ⭐ (комм ваша)\n\n"
+                + "от 500 кликов\n"
+                + "писать сюда @pfbwork/@NyamNyamNyamochka\n\n"
+                + "теги в чатах не читаю";
+        List<ColgramSpamGuard.MentionTarget> nyamEnts = Collections.singletonList(
+                new ColgramSpamGuard.MentionTarget(selfId, "", nyamMsg.indexOf("кирюха"), "кирюха".length()));
+        checkEq(ColgramSpamGuard.PING_STEALTH,
+                ColgramSpamGuard.classifyGroupMention(nyamMsg, nyamEnts, true,
+                        ColgramSpamGuard.REPLY_NONE, selfId, ownUsernames, ownLabels),
+                "Nyamochka hidden entity on 'кирюха' -> PING_STEALTH");
+
+        // Verify scoring even WITHOUT stealth/ping context (pure content detector!)
+        ColgramSpamGuard.SpamReport nyamContent = ColgramSpamGuard.diagnose(nyamMsg);
+        check(nyamContent.isSpam && nyamContent.shouldAutoRead,
+                "Nyamochka message must score spam+autoRead even without ping, score=" + nyamContent.score + " factors=" + nyamContent.factors);
+        check(nyamContent.factors.stream().anyMatch(f -> f.startsWith("price_list_")),
+                "Nyamochka '2,3 💲 | 135 ⭐' must hit price_list_*: " + nyamContent.factors);
+        check(nyamContent.factors.contains("seller_price_catalogue(+60)") || nyamContent.score >= 80,
+                "Nyamochka message must score strongly: " + nyamContent.score + " factors=" + nyamContent.factors);
+
+        // Verify NotificationFilter catches Nyamochka message and emoji prices
+        check(ColgramNotificationFilter.isAd(nyamMsg),
+                "ColgramNotificationFilter must classify Nyamochka message as ad");
+        check(ColgramNotificationFilter.isAd("продам клики @abc/@def 135 ⭐ писать в лс"),
+                "ColgramNotificationFilter must catch 3-char @abc/@def pair + ⭐ price");
+
+        // Full Lisa Williams message with emojis
+        String lisaEmoji = "продам клики в каналах - @лемур | @барсик\n"
+                + "100 кликов - по курсу 2.7 💎 | 2 💲 | 150 ⭐ ( комм на вас )\n"
+                + "продаю до 500 кликов 💎";
+        ColgramSpamGuard.SpamReport lisaRep = ColgramSpamGuard.diagnose(lisaEmoji);
+        check(lisaRep.isSpam && lisaRep.factors.stream().anyMatch(f -> f.startsWith("price_list_")),
+                "Lisa Williams emoji message must score spam with price_list_*: " + lisaRep.score + " factors=" + lisaRep.factors);
+
+        // 3-char ASCII pair @abc/@def detected as multiple usernames
+        ColgramSpamGuard.SpamReport shortPair = ColgramSpamGuard.diagnose(
+                "продам клики 2,3 💲 | 135 ⭐ писать сюда @abc/@def");
+        check(shortPair.isSpam && shortPair.factors.contains("multiple_usernames_2(+15)"),
+                "3-char ASCII pair @abc/@def must count as multiple_usernames_2: " + shortPair.factors);
+
+        // Mixed ASCII @foox (4-char) + fullwidth ＠bar／＠baz (3-char pair) must detect all 3 handles and reject buyer-lead veto
+        String mixedFw = "продам клики писать @foox \uff20bar\uff0f\uff20baz 135 ⭐";
+        ColgramSpamGuard.SpamReport mixedFwRep = ColgramSpamGuard.diagnose(mixedFw);
+        check(mixedFwRep.isSpam && mixedFwRep.factors.contains("multiple_usernames_3(+15)"),
+                "mixed ASCII + fullwidth ＠bar／＠baz must count 3 handles: " + mixedFwRep.factors);
+        check(!ColgramSpamGuard.isGenuineBuyerQuestion(
+                "Сколько стоит? \uff20bar\uff0f\uff20baz", Collections.singletonList("my_handle")),
+                "fullwidth ＠bar／＠baz must fail isGenuineBuyerQuestion");
+
+        // Cyrillic handle pair parity in ColgramNotificationFilter
+        check(ColgramNotificationFilter.isAd("продам клики в каналах - @лемур | @барсик 100 кликов - 2.7 💎 | 150 ⭐ писать в лс"),
+                "ColgramNotificationFilter must detect Cyrillic @лемур | @барсик pair ad");
+
+        // Huge single line (>512 chars) must not stall CATALOG_PRICE_ROW_RE
+        StringBuilder huge = new StringBuilder(4096);
+        huge.append("привет ");
+        for (int i = 0; i < 600; i++) huge.append("слово ");
+        huge.append("- 100 ⭐");
+        long t0 = System.nanoTime();
+        ColgramSpamGuard.diagnose(huge.toString());
+        long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+        check(elapsedMs < 200L, "Huge single line must not hang CATALOG_PRICE_ROW_RE, elapsedMs=" + elapsedMs);
+
+        // Bidi isolates U+2066..U+206F caught by STRICT_GHOST_RE
+        for (char c = '\u2066'; c <= '\u206f'; c++) {
+            check(ColgramSpamGuard.hasStrictOrSuspiciousGhostChars("Привет" + c + "чат"),
+                    "STRICT_GHOST_RE must catch bidi isolate U+" + Integer.toHexString(c));
+        }
+
+        // Anti-Ping config version bumps on toggle change
+        long vBefore = ColgramShieldConfig.getAntiPingConfigVersion();
+        ColgramShieldConfig.setAntiPingStrangersBigGroupsEnabled(!ColgramShieldConfig.isAntiPingStrangersBigGroupsEnabled());
+        check(ColgramShieldConfig.getAntiPingConfigVersion() > vBefore,
+                "antiPingConfigVersion must increment on toggle change");
+        ColgramShieldConfig.resetForTest();
     }
 
     private static void testChannelAnonSenderAndUncachedReply() {
@@ -270,6 +373,7 @@ public final class ColgramSpamGuardTest {
         testAlternateMentionUriSchemes();
         testInvisibleGhostAndEmojiZwjSafety();
         testFullwidthAtAndPrefixMatch();
+        testNyamochkaScreenshotAndRegexParity();
         testChannelAnonSenderAndUncachedReply();
         testGhostModeAllowSpamMentionClear();
         System.out.println("ColgramSpamGuardTest: ALL " + passed + " CHECKS PASSED");

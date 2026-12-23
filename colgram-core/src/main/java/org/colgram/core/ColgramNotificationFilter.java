@@ -18,7 +18,7 @@ public final class ColgramNotificationFilter {
     private static final int MAX_TEXT = 8192;
     private static final int MAX_MESSAGES = 25;
 
-    private static final Pattern HANDLE = p("(?<![\\w@])@[a-z0-9_]{4,32}\\b|https?://[^\\s]+|t\\.me/[^\\s]+");
+    private static final Pattern HANDLE = p("(?<![\\w@])@[a-z0-9_]{4,32}\\b|(?<![\\p{L}0-9_@])@[\\p{L}0-9_]{3,32}\\s*[|/]\\s*@[\\p{L}0-9_]{3,32}(?![\\p{L}0-9_])|https?://[^\\s]+|t\\.me/[^\\s]+");
     private static final Pattern SPACED = p("(?<![\\p{L}0-9_])(?:[а-яa-z][.\\-_*•|·~/\\\\]{1,2}){3,}[а-яa-z](?![\\p{L}0-9_])");
     private static final Pattern SPACED_WS = p("(?<![\\p{L}0-9_])(?:[а-я] ){3,}[а-я](?![\\p{L}0-9_])");
     private static final Pattern SPACED_STRIP = Pattern.compile("[\\s.\\-_*•|·~/\\\\]");
@@ -33,7 +33,7 @@ public final class ColgramNotificationFilter {
     private static final Pattern SALE = p("\\b(?:продаю|продам|продаем|продажа|скупаю|скупка|скупаем|предлагаю|предлагаем|сдам|сдаю|принимаю|принимаем|при[её]м\\s+(?:смс|номер\\w*|физ\\w*|акк\\w*)|выгодн\\w*\\s+(?:тем\\w*|услови\\w*|курс\\w*)|открыт\\s+к\\s+заказам|всегда\\s+на\\s+связи|пополн(?:ю|яю|ени\\w*)|в\\s+продаже|в\\s+наличии)\\b");
     private static final Pattern CATALOG = p("\\b(?:прайс\\w*|каталог\\w*|отзывы|баланс\\w*|гаранти[яию]|price\\s*list)\\b");
     private static final Pattern CONTACT = p("\\b(?:писать|пишите|пиши|заказать|заказам|купить|обращайтесь|контакты|в\\s+лс|в\\s+личку|в\\s+био)\\b");
-    private static final Pattern PRICE = p("\\d+(?:[.,]\\d+)?\\s*(?:\\$|₽|€|руб\\w*|usd|ton|тон|звезд\\w*)|\\$\\s*\\d+");
+    private static final Pattern PRICE = p("\\d+(?:[.,]\\d+)?\\s*(?:\\$|₽|€|(?:⭐|🌟|💲|💎)\\ufe0f?|руб\\w*|usd|ton|тон|звезд\\w*)|(?:\\$|💲\\ufe0f?)\\s*\\d+");
     private static final Pattern WATERMARK = p("(?:отправленн?о|передано|переслано|опубликовано|рассылка|разослано|доставлено|запощено|sent|posted)\\s+(?:через|с\\s+помощью|при\\s+помощи|via|through|by)\\s+@[a-z0-9_]{4,32}\\b");
     private static final Pattern TARIFF_HEADER = p("\\b(?:репост\\w*|размещени\\w*|рассылк\\w*|закреп\\w*|тариф\\w*)\\s*:");
     private static final Pattern TARIFF_ROW = p("(?m)^[^\\p{L}0-9\\r\\n]{0,8}\\d+[ \\t]*(?:минут(?:а|ы)?|час(?:а|ов)?|сут(?:ки|ок)|д(?:ень|ня|ней))[ \\t]*[-–—:=][ \\t]*\\d+(?:[.,]\\d+)?[ \\t]*(?:\\$|₽|€|v|ton|руб\\w*|звезд\\w*)?[^\\p{L}0-9\\r\\n]*$");
@@ -68,7 +68,7 @@ public final class ColgramNotificationFilter {
     private ColgramNotificationFilter() {}
 
     private static Pattern p(String expr) {
-        return Pattern.compile(expr, Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
+        return Pattern.compile(expr, Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE | Pattern.UNICODE_CHARACTER_CLASS);
     }
 
     public static boolean supportsPackage(String packageName) {

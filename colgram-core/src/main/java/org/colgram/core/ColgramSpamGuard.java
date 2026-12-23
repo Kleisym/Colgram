@@ -59,7 +59,7 @@ public final class ColgramSpamGuard {
     private static final Pattern INVISIBLE_RE = Pattern.compile(
             "[\\u00ad\\u034f\\u061c\\u17b4\\u17b5\\u180b-\\u180e\\u200b-\\u200f\\u202a-\\u202e\\u2060-\\u206f\\u2800\\u3164\\u115f\\u1160\\ufe0e\\ufe0f\\ufeff\\uffa0]");
     private static final Pattern STRICT_GHOST_RE = Pattern.compile(
-            "[\\u00ad\\u034f\\u061c\\u17b4\\u17b5\\u180b-\\u180e\\u200b\\u200c\\u200e\\u200f\\u202a-\\u202e\\u2060-\\u2065\\u2800\\u3164\\u115f\\u1160\\ufeff\\uffa0]");
+            "[\\u00ad\\u034f\\u061c\\u17b4\\u17b5\\u180b-\\u180e\\u200b\\u200c\\u200e\\u200f\\u202a-\\u202e\\u2060-\\u206f\\u2800\\u3164\\u115f\\u1160\\ufeff\\uffa0]");
 
     private static final long WINDOW_MS = 10 * 60 * 1000L;
 
@@ -332,14 +332,14 @@ public final class ColgramSpamGuard {
     private static final Pattern ROUTING_RE = p("(?:пиш(?:и|ите)|писать|связь|обращаться|отпиш(?:и|ите)|стучи(?:те)?|жду|заказ|менеджер\\w*|contact|для\\s+заказа|купить)\\s*(?:в\\s+лс|в\\s+личку|в\\s+пм|сюда|тут|мне)?\\s*[:\\-—–]?\\s*@\\w+");
     private static final Pattern EMOJI_ROUTING_RE = p("(?:📩|👉|📲|💬|✍️|✍|✉️|☎️|📞|➡️|⬇️)\\s*(?:в\\s+лс|пишите|связь|обращаться)?\\s*@\\w+");
     private static final Pattern DM_CTA_RE = p("(?:\\bв\\s+лс\\b|\\bв\\s+личк\\w*|\\bв\\s+пм\\b|\\bлс\\s+открыт\\w*|\\bпиш(?:и|ите)\\b|\\bписать\\s+(?:сюда|мне|в\\s+лс|в\\s+личк\\w*)|\\bнапиш(?:и|ите)\\b|\\bотпиш(?:и|ите)\\w*|\\bстуч(?:и|ите)\\b|подробн\\w*|ссылка\\s+в\\s+(?:профиле|био|описании)|\\bв\\s+био\\b|\\bпо\\s+ссылке\\b|жми(?:\\s+сюда)?\\b|кликай\\w*|переходи\\w*|\\bтык(?:ай)?\\b|\\bуспей\\b|\\bdm\\b|\\bpm\\b|\\bwrite\\s+me\\b|\\bcontact\\b)");
-    private static final Pattern PRICE_RE = p("\\d+(?:[\\s.,]\\d{3})*(?:[.,]\\d+)?\\s*(?:₽|руб\\w*|\\$|usd\\w*|€|грн|тг|⭐|🌟|звезд\\w*|ton\\b|тон\\b)|\\$\\s*\\d+");
+    private static final Pattern PRICE_RE = p("\\d+(?:[\\s.,]\\d{3})*(?:[.,]\\d+)?\\s*(?:₽|руб\\w*|\\$|usd\\w*|€|грн|тг|(?:⭐|🌟|💲|💎)\\ufe0f?|звезд\\w*|ton\\b|тон\\b)|(?:\\$|💲\\ufe0f?)\\s*\\d+");
     private static final Pattern LINK_RE = p("t\\.me/(?:\\+|joinchat/|m/[a-z0-9_-]+|[a-z0-9_]{5,})|telegram\\.me/|https?://\\S+");
     private static final Pattern PRIVATE_LINK_RE = p("t\\.me/(?:\\+|joinchat/|m/[a-z0-9_-]+)|t\\.me/[a-z0-9_]*bot\\b|\\?start=");
     private static final Pattern TG_BUSINESS_DM_LINK_RE = p("(?:https?://)?(?:t\\.me|telegram\\.me)/m/[a-z0-9_-]{4,}");
     private static final Pattern DEST_RE = p("(?:https?://)?(?:t\\.me|telegram\\.me)/([a-z0-9_+/-]+)");
     private static final Pattern HANDLE_RE = p("(?<![\\w@])@([a-zA-Z0-9_]{4,32})");
     private static final Pattern CONVO_RE = p("\\b(?:я|мне|меня|мы|нас|ты|тебе|тебя|привет|ку|здравствуйте|спасибо|спс|лол|хах\\w*|ок|понял\\w*|ага|угу|да|нет|тоже)\\b");
-    private static final Pattern CATALOG_PRICE_ROW_RE = p("(?:\\(\\+?\\d{1,4}\\)|\\b(?:19|20)\\d{2}\\b|\\b\\d+\\s*(?:минут(?:а|ы)?|час(?:а|ов)?|сут(?:ки|ок)|д(?:ень|ня|ней))\\b|[а-яa-z]{3,})[^\\n]{0,60}?\\s[-–—:=]\\s*\\d+(?:[.,]\\d+)?\\s*(?:[⭐🌟Ⓥ]|\\bv\\b|звезд\\w*|₽|руб\\w*|р\\b|ton\\b|тон\\b|\\$|€)?\\s*$");
+    private static final Pattern CATALOG_PRICE_ROW_RE = p("(?:\\(\\+?\\d{1,4}\\)|\\b(?:19|20)\\d{2}\\b|\\b\\d+\\s*(?:минут(?:а|ы)?|час(?:а|ов)?|сут(?:ки|ок)|д(?:ень|ня|ней))\\b|[а-яa-z]{3,})[^\\n]{0,60}?\\s[-–—:=]\\s*(?:(?:[💎💲⭐🌟]\\ufe0f?\\s*)?по\\s+курсу[^\\n|]{0,35}|\\d+(?:[.,]\\d+)?\\s*(?:[⭐🌟💎💲Ⓥ]\\ufe0f?|\\bv\\b|звезд\\w*|₽|руб\\w*|р\\b|ton\\b|тон\\b|\\$|€)?)(?:\\s*\\|\\s*[^|\\n]{1,35}){0,4}(?:\\s*\\([^)\\n]{0,30}\\))?\\s*$");
     private static final Pattern SELLER_HEADER_RE = p("\\b(?:в\\s+продаже|прайс(?:[- ]лист)?|актуальн\\w*\\s+(?:цен\\w*|прайс\\w*)|наличие|каталог|price\\s*list|(?:репост\\w*|размещени\\w*|тариф\\w*)\\s*:)");
     private static final Pattern CONTACT_SECTION_RE = p("\\b(?:купить|заказать|отзывы|обратная\\s+связь|для\\s+заказа|контакты|reviews|order|contact)\\b");
     private static final Pattern JOIN_PROMO_RE = p("\\b(?:присоединяй(?:ся|тесь)|заход(?:и|ите)|вступ(?:ай|айте)|залета(?:й|те))\\b");
@@ -457,7 +457,7 @@ public final class ColgramSpamGuard {
     private ColgramSpamGuard() {}
 
     private static Pattern p(String regex) {
-        return Pattern.compile(regex, Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
+        return Pattern.compile(regex, Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE | Pattern.UNICODE_CHARACTER_CLASS);
     }
 
     public static boolean hasInvisibleGhostChars(String text) {
@@ -871,7 +871,7 @@ public final class ColgramSpamGuard {
                             matchesSelf = true;
                             break;
                         }
-                        if ((own.length() >= 4 && tok.startsWith(own))
+                        if ((own.length() >= 4 && tok.startsWith(own) && isAllowedNameSuffix(tok.substring(own.length())))
                                 || (tok.length() >= 5 && tok.length() * 2 >= own.length() && own.startsWith(tok))) {
                             matchesSelf = true;
                             break;
@@ -925,9 +925,18 @@ public final class ColgramSpamGuard {
                 if (u != null) own.add(u.toLowerCase(Locale.ROOT).replace("@", ""));
             }
         }
-        Matcher hm = HANDLE_RE.matcher(text);
+        Matcher hm = HANDLE_RE.matcher(clean);
         while (hm.find()) {
             if (!own.contains(hm.group(1).toLowerCase(Locale.ROOT))) return false;
+        }
+        if (clean.indexOf('@') >= 0 && (clean.indexOf('/') >= 0 || clean.indexOf('|') >= 0)) {
+            Matcher pairM = CYR_HANDLE_PAIR_RE.matcher(clean);
+            while (pairM.find()) {
+                Matcher uh = UNICODE_HANDLE_RE.matcher(pairM.group(0));
+                while (uh.find()) {
+                    if (!own.contains(uh.group(1).toLowerCase(Locale.ROOT))) return false;
+                }
+            }
         }
         if (LINK_RE.matcher(clean).find()) return false;
         if (countCountryFlags(text) >= 2) return false;
@@ -1148,7 +1157,8 @@ public final class ColgramSpamGuard {
                 String hLow = h.toLowerCase(Locale.ROOT);
                 if (!own.contains(hLow) && seenHandles.add(hLow)) foreignHandles.add(h);
             }
-            if ((normCf & CF_CYR) != 0 || CYR_CHAR_RE.matcher(handleSource).find()) {
+            if ((cf & CF_SLASH) != 0 || handleSource.indexOf('|') >= 0
+                    || (normCf & CF_CYR) != 0 || CYR_CHAR_RE.matcher(handleSource).find()) {
                 Matcher pairM = CYR_HANDLE_PAIR_RE.matcher(handleSource);
                 while (pairM.find()) {
                     Matcher uh = UNICODE_HANDLE_RE.matcher(pairM.group(0));
@@ -1156,6 +1166,27 @@ public final class ColgramSpamGuard {
                         String h = uh.group(1);
                         String hLow = h.toLowerCase(Locale.ROOT);
                         if (!own.contains(hLow) && seenHandles.add(hLow)) foreignHandles.add(h);
+                    }
+                }
+            }
+            // Also scan normalized text when raw had CF_AT alongside fullwidth ＠/／/｜ markers (e.g. "@foo ＠bar／＠baz").
+            if ((cf & CF_AT) != 0 && (cf & CF_FANCY_OR_COMPAT) != 0 && !combined.normalized.equals(combinedInput)) {
+                Matcher normHm = HANDLE_RE.matcher(combined.normalized);
+                while (normHm.find()) {
+                    String h = normHm.group(1);
+                    String hLow = h.toLowerCase(Locale.ROOT);
+                    if (!own.contains(hLow) && seenHandles.add(hLow)) foreignHandles.add(h);
+                }
+                if ((normCf & CF_SLASH) != 0 || combined.normalized.indexOf('|') >= 0
+                        || (normCf & CF_CYR) != 0) {
+                    Matcher normPairM = CYR_HANDLE_PAIR_RE.matcher(combined.normalized);
+                    while (normPairM.find()) {
+                        Matcher uh = UNICODE_HANDLE_RE.matcher(normPairM.group(0));
+                        while (uh.find()) {
+                            String h = uh.group(1);
+                            String hLow = h.toLowerCase(Locale.ROOT);
+                            if (!own.contains(hLow) && seenHandles.add(hLow)) foreignHandles.add(h);
+                        }
                     }
                 }
             }
@@ -1188,7 +1219,8 @@ public final class ColgramSpamGuard {
         if ((normCf & CF_DIGIT) != 0) {
             for (int i = 0; i < normLineLimit; i++) {
                 String normLine = normTextLines[i].trim();
-                if (!normLine.isEmpty() && CATALOG_PRICE_ROW_RE.matcher(normLine).find()) catalogueRows++;
+                // Guard CATALOG_PRICE_ROW_RE against quadratic backtracking on giant single lines.
+                if (!normLine.isEmpty() && normLine.length() <= 512 && CATALOG_PRICE_ROW_RE.matcher(normLine).find()) catalogueRows++;
             }
         }
         boolean catalogueOffer = catalogueRows >= 2 && (hasSaleVerb || sellerHeader || contactSection);
@@ -1512,6 +1544,14 @@ public final class ColgramSpamGuard {
 
     public static void resetInteractionsForTest() {
         recentUserInteractedSenders.clear();
+    }
+
+    private static final Set<String> ALLOWED_NAME_SUFFIXES = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
+            "а", "я", "у", "ю", "е", "ы", "и", "ь", "ой", "ей", "ом", "ем", "ёй", "ём", "s"
+    )));
+
+    private static boolean isAllowedNameSuffix(String suffix) {
+        return suffix != null && !suffix.isEmpty() && ALLOWED_NAME_SUFFIXES.contains(suffix);
     }
 
     private static String lettersOnly(String raw) {
