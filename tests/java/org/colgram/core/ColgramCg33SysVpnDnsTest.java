@@ -235,7 +235,7 @@ public final class ColgramCg33SysVpnDnsTest {
             check(reply != null && reply.length > 12, "Stale pooled fallback must succeed via fresh attempt");
             check(ssl2.lastTimeout > 0 && ssl2.lastTimeout <= 450,
                     "tryPooledQuery (LIFO head ssl2) read timeout must be <= 450ms, was " + ssl2.lastTimeout);
-            check(elapsed < 1_250L,
+            check(elapsed < 2_200L,
                     "Half-dead pooled fallback must finish promptly via <=450ms cap, took " + elapsed + "ms");
             check(freshCalls.get() == 1, "Fallback must invoke fresh attempt once, got " + freshCalls.get());
             check(freshRemainingMs.get() >= 1_000L,

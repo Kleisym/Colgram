@@ -253,7 +253,7 @@ public final class ColgramNetPulseMobileV2Test {
             socks5EchoRoundTrip(socksPort,
                     new byte[]{1, (byte) 149, (byte) 154, (byte) 167, 50}, 443, "hello-ipv4-v2");
             check(tunnel.lastTcpDstIp.equals("149.154.167.50"),
-                    "IPv4 CONNECT must dial 149.154.167.50");
+                    "IPv4 CONNECT must dial 149.154.167.50, got " + tunnel.lastTcpDstIp);
 
             // 2. SOCKS5 CONNECT DOMAIN via in-tunnel DNS (non-static host -> 1.1.1.1:53 query -> 149.154.167.91).
             int dnsBefore = tunnel.dnsQueries.get();
@@ -266,7 +266,7 @@ public final class ColgramNetPulseMobileV2Test {
             check(tunnel.dnsQueries.get() == dnsBefore + 1,
                     "DOMAIN CONNECT must issue in-tunnel DNS A query");
             check("149.154.167.91".equals(tunnel.lastTcpDstIp),
-                    "DOMAIN CONNECT must dial DNS-resolved IP 149.154.167.91");
+                    "DOMAIN CONNECT must dial DNS-resolved IP 149.154.167.91, got " + tunnel.lastTcpDstIp);
 
             // 3. SOCKS5 CONNECT IPv6 TG DC2 literal (2001:67c:4e8:f002::d -> 149.154.167.51).
             byte[] tgV6 = InetAddress.getByName("2001:67c:4e8:f002::d").getAddress();
@@ -278,7 +278,7 @@ public final class ColgramNetPulseMobileV2Test {
             System.arraycopy(tgV6, 0, v6Addr, 1, 16);
             socks5EchoRoundTrip(socksPort, v6Addr, 443, "hello-ipv6-tg");
             check("149.154.167.51".equals(tunnel.lastTcpDstIp),
-                    "IPv6 TG DC2 CONNECT must carry IPv4 149.154.167.51 inside tunnel");
+                    "IPv6 TG DC2 CONNECT must carry IPv4 149.154.167.51 inside tunnel, got " + tunnel.lastTcpDstIp);
 
             // 4. SOCKS5 UDP ASSOCIATE (RFC 1928 CMD=0x03).
             try (Socket ctrl = new Socket("127.0.0.1", socksPort);
@@ -1182,10 +1182,9 @@ public final class ColgramNetPulseMobileV2Test {
                 int flags = pkt[tOff + 13] & 0xFF;
                 int payOff = tOff + dataOff;
                 int payLen = (off + len) - payOff;
-                lastTcpV6SrcIp = formatIpv6(srcIp);
-                lastTcpV6DstIp = formatIpv6(dstIp);
-
                 if ((flags & 0x02) != 0 && (flags & 0x10) == 0) {
+                    lastTcpV6SrcIp = formatIpv6(srcIp);
+                    lastTcpV6DstIp = formatIpv6(dstIp);
                     if (dataOff >= 24 && (pkt[tOff + 20] & 0xFF) == 2 && (pkt[tOff + 21] & 0xFF) == 4) {
                         lastV6SynMss = u16(pkt, tOff + 22);
                     }
@@ -1246,10 +1245,9 @@ public final class ColgramNetPulseMobileV2Test {
                 int flags = pkt[tOff + 13] & 0xFF;
                 int payOff = tOff + dataOff;
                 int payLen = (off + len) - payOff;
-                lastTcpDstIp = (dstIp[0] & 0xFF) + "." + (dstIp[1] & 0xFF) + "."
-                        + (dstIp[2] & 0xFF) + "." + (dstIp[3] & 0xFF);
-
                 if ((flags & 0x02) != 0 && (flags & 0x10) == 0) {
+                    lastTcpDstIp = (dstIp[0] & 0xFF) + "." + (dstIp[1] & 0xFF) + "."
+                            + (dstIp[2] & 0xFF) + "." + (dstIp[3] & 0xFF);
                     byte[] synAck = buildIpv4Tcp(dstIp, srcIp, dstPort, srcPort,
                             serverSeq, (seq + 1L) & 0xFFFFFFFFL, 0x12, new byte[0]);
                     serverSeq = (serverSeq + 1L) & 0xFFFFFFFFL;
