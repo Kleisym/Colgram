@@ -298,6 +298,13 @@ public final class ColgramSpamGuardTest {
         // Cyrillic handle pair parity in ColgramNotificationFilter
         check(ColgramNotificationFilter.isAd("продам клики в каналах - @лемур | @барсик 100 кликов - 2.7 💎 | 150 ⭐ писать в лс"),
                 "ColgramNotificationFilter must detect Cyrillic @лемур | @барсик pair ad");
+        String lisa1624 = "Открыта продажа кликов\n@лемур × @барсик\n100 кликов – по курсу 2 | 150\nОбъём до 500 кликов";
+        check(ColgramNotificationFilter.isAd(lisa1624),
+                "ColgramNotificationFilter must detect 16:24 @лемур × @барсик ad without emoji fallback");
+        ColgramSpamGuard.SpamReport lisa1624Rep = ColgramSpamGuard.diagnose(
+                lisa1624, "", ColgramSpamGuard.PING_PHANTOM, true, false, false, false, true, Collections.emptyList());
+        check(lisa1624Rep.isSpam && lisa1624Rep.factors.contains("multiple_usernames_2(+15)"),
+                "16:24 @лемур × @барсик must count as multiple_usernames_2: " + lisa1624Rep.factors);
 
         // Huge single line (>512 chars) must not stall CATALOG_PRICE_ROW_RE
         StringBuilder huge = new StringBuilder(4096);
