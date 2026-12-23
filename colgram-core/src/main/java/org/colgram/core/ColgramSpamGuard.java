@@ -83,7 +83,7 @@ public final class ColgramSpamGuard {
     private static final Pattern TG_USER_URL_RE = Pattern.compile(
             "(?:tg://user\\?id=(\\d+)|tg://openmessage\\?user_id=(\\d+)|(?:https?://)?(?:t\\.me|telegram\\.me)/@id(\\d+))");
     private static final Pattern CYR_HANDLE_PAIR_RE = p(
-            "(?<![\\p{L}0-9_@])@[\\p{L}0-9_]{3,32}\\s*[|/]\\s*@[\\p{L}0-9_]{3,32}(?![\\p{L}0-9_])");
+            "(?<![\\p{L}0-9_@])@[\\p{L}0-9_]{3,32}\\s*[|/×✕•,]\\s*@[\\p{L}0-9_]{3,32}(?![\\p{L}0-9_])");
     private static final Pattern UNICODE_HANDLE_RE = p(
             "(?<![\\p{L}0-9_@])@([\\p{L}0-9_]{3,32})");
     private static final Pattern CYR_CHAR_RE = Pattern.compile("[\\u0400-\\u04ff]");
@@ -929,7 +929,9 @@ public final class ColgramSpamGuard {
         while (hm.find()) {
             if (!own.contains(hm.group(1).toLowerCase(Locale.ROOT))) return false;
         }
-        if (clean.indexOf('@') >= 0 && (clean.indexOf('/') >= 0 || clean.indexOf('|') >= 0)) {
+        if (clean.indexOf('@') >= 0 && (clean.indexOf('/') >= 0 || clean.indexOf('|') >= 0
+                || clean.indexOf('\u00d7') >= 0 || clean.indexOf('\u2715') >= 0
+                || clean.indexOf('\u2022') >= 0 || clean.indexOf(',') >= 0)) {
             Matcher pairM = CYR_HANDLE_PAIR_RE.matcher(clean);
             while (pairM.find()) {
                 Matcher uh = UNICODE_HANDLE_RE.matcher(pairM.group(0));
@@ -1158,6 +1160,8 @@ public final class ColgramSpamGuard {
                 if (!own.contains(hLow) && seenHandles.add(hLow)) foreignHandles.add(h);
             }
             if ((cf & CF_SLASH) != 0 || handleSource.indexOf('|') >= 0
+                    || handleSource.indexOf('\u00d7') >= 0 || handleSource.indexOf('\u2715') >= 0
+                    || handleSource.indexOf('\u2022') >= 0 || handleSource.indexOf(',') >= 0
                     || (normCf & CF_CYR) != 0 || CYR_CHAR_RE.matcher(handleSource).find()) {
                 Matcher pairM = CYR_HANDLE_PAIR_RE.matcher(handleSource);
                 while (pairM.find()) {
