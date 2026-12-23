@@ -246,11 +246,25 @@ public final class ColgramCg63MasqueFixTest {
         try (PingOnlyH2Server srv = new PingOnlyH2Server()) {
             MasqueH2Carrier c = MasqueH2Carrier.openLoopbackForTest(
                     srv.clientSocket, MasqueH2Engine.getPacketHandler());
+            // 20B single-packet rejection: carrier lived 20s with only 20B payload RX -> MUST stay unhealthy!
+            ((AtomicLong) payloadRxF.get(c)).set(20L);
+            openedAtF.setLong(c, c.getOpenedAtMs() - 20_000L);
+            slot0F.set(eng, c);
+            lockedF.setBoolean(eng, false);
+            lastEdgeF.set(eng, "");
+            verifyM.invoke(eng, c);
+            check(!lockedF.getBoolean(eng),
+                    "20B packet on >=15s carrier MUST NOT lock verifiedTlsModeLocked=true");
+            check(!MasqueH2Engine.isSlot0HealthVerified(),
+                    "20B packet on >=15s carrier MUST NOT verify slot0 health");
+            MasqueH2Engine.getPacketHandler().onCarrierClosed(c, "h2-ping-timeout-8000ms-misses-2");
+            checkEq(1, MasqueH2Engine.getConsecutiveUnhealthyCloses(),
+                    "20B close increments consecutiveUnhealthyCloses to 1");
+
             // Simulate TSPU 16 KB cap: PING ACK succeeded (hasPostOpenRx==true), lived 20s,
             // but only 16 KB real payload RX passed before stall!
             check(c.verifyPostOpenPingBlocking(1_500L) && c.hasPostOpenRx(), "PING ACK received");
             ((AtomicLong) payloadRxF.get(c)).set(16_384L);
-            openedAtF.setLong(c, c.getOpenedAtMs() - 20_000L);
             edgeIpF.set(c, "162.159.198.2");
             tlsModeF.set(c, MasqueTlsDialer.TlsMode.NO_SNI);
 
@@ -270,9 +284,9 @@ public final class ColgramCg63MasqueFixTest {
                     "TSPU 16 KB close MUST rotate edgeCursor from 0 to 1");
             check(lastModeF.get(eng) != MasqueTlsDialer.TlsMode.NO_SNI,
                     "TSPU 16 KB close MUST demote failedMode away from NO_SNI, got: " + lastModeF.get(eng));
-            checkEq(1, MasqueH2Engine.getConsecutiveUnhealthyCloses(),
-                    "1st unhealthy close increments consecutiveUnhealthyCloses to 1");
-            check(!MasqueH2Engine.isAllEdgesDegraded(), "1 unhealthy close is below degraded threshold");
+            checkEq(2, MasqueH2Engine.getConsecutiveUnhealthyCloses(),
+                    "TSPU 16 KB close increments consecutiveUnhealthyCloses to 2");
+            check(!MasqueH2Engine.isAllEdgesDegraded(), "2 unhealthy closes are below degraded threshold");
 
             // Stalled edge IP must be deprioritized to the tail of edge list!
             @SuppressWarnings("unchecked")
@@ -289,20 +303,28 @@ public final class ColgramCg63MasqueFixTest {
             openedAtF.setLong(c, c.getOpenedAtMs() + 18_000L); // lifeMs ~ 2s (<15s)
             slot0F.set(eng, c);
             MasqueH2Engine.getPacketHandler().onCarrierClosed(c, "rx-eof");
-            checkEq(2, MasqueH2Engine.getConsecutiveUnhealthyCloses(),
-                    "Short-lived (<15s) non-benign close increments consecutiveUnhealthyCloses to 2");
+            checkEq(3, MasqueH2Engine.getConsecutiveUnhealthyCloses(),
+                    "Short-lived (<15s) non-benign close increments consecutiveUnhealthyCloses to 3");
 
             // Push consecutive unhealthy closes to threshold (4) -> isAllEdgesDegraded() becomes true.
-            for (int i = 0; i < 2; i++) {
-                ((AtomicLong) payloadRxF.get(c)).set(8_192L);
-                slot0F.set(eng, c);
-                MasqueH2Engine.getPacketHandler().onCarrierClosed(c, "h2-tx-write-stall-8000ms");
-            }
+            ((AtomicLong) payloadRxF.get(c)).set(8_192L);
+            slot0F.set(eng, c);
+            MasqueH2Engine.getPacketHandler().onCarrierClosed(c, "h2-tx-write-stall-8000ms");
             check(MasqueH2Engine.getConsecutiveUnhealthyCloses() >= 4 && MasqueH2Engine.isAllEdgesDegraded(),
                     "Repeated <64 KB closes must trigger isAllEdgesDegraded()==true");
 
-            // Sustained healthy carrier (>=64 KB payload RX) promotes verifiedTlsModeLocked=true & resets streak!
+            // Sustained healthy carrier (>=64 KB payload RX AND >=15s life) promotes verifiedTlsModeLocked=true & resets streak!
+            Method sustainedM = MasqueH2Engine.class.getDeclaredMethod("isCarrierSustainedHealthy", MasqueH2Carrier.class, long.class);
+            sustainedM.setAccessible(true);
+            Method nowMsM = MasqueH2Carrier.class.getDeclaredMethod("monotonicMs");
+            nowMsM.setAccessible(true);
+            long now = (Long) nowMsM.invoke(null);
             ((AtomicLong) payloadRxF.get(c)).set(70_000L);
+            openedAtF.setLong(c, now - 2_000L);
+            check(!Boolean.TRUE.equals(sustainedM.invoke(null, c, now)),
+                    "70 KB carrier younger than 15s MUST NOT be sustained healthy");
+
+            openedAtF.setLong(c, now - 20_000L);
             edgeIpF.set(c, "162.159.198.3");
             tlsModeF.set(c, MasqueTlsDialer.TlsMode.RECORD_SPLIT);
             slot0F.set(eng, c);
@@ -315,6 +337,23 @@ public final class ColgramCg63MasqueFixTest {
                     "Sustained >=64 KB payload RX must reset consecutiveUnhealthyCloses to 0");
             check(!MasqueH2Engine.isAllEdgesDegraded(),
                     "Sustained >=64 KB payload RX must clear isAllEdgesDegraded()");
+
+            // Active verified Main-DC flow RX (>= 1024B) also satisfies sustained health even below 64 KB when >=15s old.
+            Method recordMainDcM = MasqueH2Carrier.class.getDeclaredMethod("recordMainDcFlowRx", long.class, long.class);
+            recordMainDcM.setAccessible(true);
+            ((AtomicLong) payloadRxF.get(c)).set(2_048L);
+            Field rxBytesF = MasqueH2Carrier.class.getDeclaredField("rxBytes");
+            rxBytesF.setAccessible(true);
+            ((AtomicLong) rxBytesF.get(c)).set(2_048L);
+            check(!Boolean.TRUE.equals(sustainedM.invoke(null, c, now)),
+                    "2 KB without verified Main-DC flow RX must NOT be sustained healthy");
+            recordMainDcM.invoke(c, 2_048L, now);
+            openedAtF.setLong(c, now - 2_000L);
+            check(!Boolean.TRUE.equals(sustainedM.invoke(null, c, now)),
+                    "2 KB verified Main-DC flow RX younger than 15s MUST NOT be sustained healthy");
+            openedAtF.setLong(c, now - 20_000L);
+            check(Boolean.TRUE.equals(sustainedM.invoke(null, c, now)),
+                    "2 KB with active verified Main-DC flow RX (>=15s old) MUST be sustained healthy");
             c.close("test-replace");
         } finally {
             MasqueH2Engine.resetStateForTest();

@@ -317,6 +317,10 @@ public final class MasqueTcpFlow {
         return ipv6;
     }
 
+    public byte[] copyDstIp() {
+        return Arrays.copyOf(dstIp, dstIp.length);
+    }
+
     public MasqueH2Carrier getCarrier() {
         return carrier;
     }

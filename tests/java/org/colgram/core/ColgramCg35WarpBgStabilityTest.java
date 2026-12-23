@@ -121,13 +121,13 @@ public final class ColgramCg35WarpBgStabilityTest {
         long throttledActiveMs = ColgramMasqueVpnService.computeHeartbeatIntervalMs(true, true);
         long dozeMs = ColgramMasqueVpnService.computeHeartbeatIntervalMs(false, true);
 
-        check(activeMs >= 20_000L && activeMs <= 25_000L, "Active heartbeat must be 20-25s: " + activeMs);
-        check(screenOffMs >= 20_000L && screenOffMs <= 25_000L, "Screen-off heartbeat must be 20-25s: " + screenOffMs);
-        check(throttledActiveMs >= 20_000L && throttledActiveMs <= 25_000L,
-                "Throttled heartbeat must be 20-25s: " + throttledActiveMs);
-        check(dozeMs >= 20_000L && dozeMs <= 25_000L, "Doze heartbeat must be 20-25s: " + dozeMs);
+        check(activeMs == 45_000L, "Active heartbeat must be 45s: " + activeMs);
+        check(screenOffMs == 90_000L, "Screen-off heartbeat must be 90s: " + screenOffMs);
+        check(throttledActiveMs == 90_000L,
+                "Throttled heartbeat must be 90s: " + throttledActiveMs);
+        check(dozeMs == 90_000L, "Doze heartbeat must be 90s: " + dozeMs);
         check(dozeMs * 2L < ColgramWarpState.HEARTBEAT_TTL_MS,
-                "Doze heartbeat must remain strictly < half of 65s HEARTBEAT_TTL_MS");
+                "Doze heartbeat must remain strictly < half of 240s HEARTBEAT_TTL_MS");
 
         // Simulate 5+ minutes of background screen-off Doze ticks with +15s OS handler jitter:
         // ColgramWarpState must stay UP the entire time (fixing the old 65s background drop bug!).

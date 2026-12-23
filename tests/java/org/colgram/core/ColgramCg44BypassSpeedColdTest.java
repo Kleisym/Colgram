@@ -258,14 +258,14 @@ public final class ColgramCg44BypassSpeedColdTest {
                 "BRIDGE_TIMER_TICK_MS constant preserved at 25ms");
         checkEq(1_000L, ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.BRIDGE_TIMER_IDLE_SWEEP_MS,
                 "BRIDGE_TIMER_IDLE_SWEEP_MS must be 1_000L");
-        checkEq(15_000L, ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.H2_PING_INTERVAL_MS,
-                "Active H2_PING_INTERVAL_MS must remain 15s");
-        checkEq(25_000L, ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.H2_INTERACTIVE_THROTTLED_PING_INTERVAL_MS,
-                "Interactive throttled H2 PING must stay <= 25s");
-        checkEq(45_000L, ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.H2_IDLE_PING_INTERVAL_MS,
-                "Screen-off H2_IDLE_PING_INTERVAL_MS must be 45s");
-        checkEq(50_000L, ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.H2_DEEP_DOZE_PING_INTERVAL_MS,
-                "CG50: Deep screen-off thermal/Doze H2 PING set to 50s");
+        checkEq(45_000L, ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.H2_PING_INTERVAL_MS,
+                "Active H2_PING_INTERVAL_MS must remain 45s");
+        checkEq(45_000L, ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.H2_INTERACTIVE_THROTTLED_PING_INTERVAL_MS,
+                "Interactive throttled H2 PING must stay <= 45s");
+        checkEq(90_000L, ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.H2_IDLE_PING_INTERVAL_MS,
+                "Screen-off H2_IDLE_PING_INTERVAL_MS must be 90s");
+        checkEq(180_000L, ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.H2_DEEP_DOZE_PING_INTERVAL_MS,
+                "CG65: Deep screen-off thermal/Doze H2 PING set to 180s");
 
         // 1. 0-spin H2Carrier.txLoop waits indefinitely in Thread.State.WAITING (no 250ms spin!)
         PipedOutputStream rxFeedPipe = new PipedOutputStream();
@@ -338,25 +338,25 @@ public final class ColgramCg44BypassSpeedColdTest {
             bridge.close();
         }
 
-        // 3. Adaptive H2 PING (15s FG cool -> 25s FG throttled -> 45s screen-off -> 120s Doze/thermal)
-        checkEq(15_000L,
+        // 3. Adaptive H2 PING (45s FG cool / 55s BG cool -> 90s screen-off -> 180s Doze/thermal)
+        checkEq(55_000L,
                 ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.computeH2PingIntervalMs(false, true, false),
-                "Active foreground cool state keeps 15s H2 PING");
-        checkEq(15_000L,
+                "Host-BG cool state uses 55s H2 PING");
+        checkEq(55_000L,
                 ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.computeH2PingIntervalMs(true, true, false),
-                "Screen-interactive cool state keeps 15s H2 PING");
-        checkEq(45_000L,
+                "Screen-interactive host-BG cool state uses 55s H2 PING");
+        checkEq(90_000L,
                 ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.computeH2PingIntervalMs(false, false, false),
-                "Idle TCP flow screen-off relaxes H2 PING to 45s");
-        checkEq(45_000L,
+                "Idle TCP flow screen-off relaxes H2 PING to 90s");
+        checkEq(90_000L,
                 ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.computeH2PingIntervalMs(true, false, false),
-                "Idle 0-flow screen-off relaxes H2 PING to 45s");
-        checkEq(25_000L,
+                "Idle 0-flow screen-off relaxes H2 PING to 90s");
+        checkEq(55_000L,
                 ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.computeH2PingIntervalMs(true, true, true),
                 "Idle 0-flow screen-ON throttled keeps 25s H2 PING");
-        checkEq(50_000L,
+        checkEq(180_000L,
                 ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.computeH2PingIntervalMs(false, false, true, true),
-                "CG50: Deep screen-off thermal/Doze sets H2 PING to 50s even with idle TCP flow");
+                "CG65: Deep screen-off thermal/Doze sets H2 PING to 180s even with idle TCP flow");
 
         // 4. Main-DC IPv4 fallback edges route to TX_PRIO_MAIN_DC even if marked CDN dynamically
         String[] fallbackEdges = {
@@ -499,8 +499,8 @@ public final class ColgramCg44BypassSpeedColdTest {
                 "MODE_OFF allows cellular Media-DC4 hot cap 2");
 
         // 2. ProxyManager adaptive watchdog period (8s active -> 12s idle/throttled, never 20s stall!)
-        checkEq(20L, ColgramProxyManager.computeWatchdogPeriodSec(true, true, false),
-                "CG50: Connected + active RX + cool stretches healthy watchdog to 20s");
+        checkEq(60L, ColgramProxyManager.computeWatchdogPeriodSec(true, true, false),
+                "CG65: Connected + active RX + cool stretches healthy watchdog to 60s");
         checkEq(8L, ColgramProxyManager.computeWatchdogPeriodSec(false, false, true),
                 "Disconnected/Updating keeps 8s watchdog for fast recovery");
         checkEq(12L, ColgramProxyManager.computeWatchdogPeriodSec(true, false, false),

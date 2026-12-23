@@ -32,6 +32,7 @@ public final class ColgramSpamGuard {
     public static final int SPAM_THRESHOLD = 50;
 
     public static final String PING_REPLY = "reply";
+    public static final String PING_UNCACHED_REPLY = "uncached_reply";
     public static final String PING_USERNAME = "username";
     public static final String PING_NAME = "name";
     public static final String PING_STEALTH = "stealth";
@@ -56,9 +57,9 @@ public final class ColgramSpamGuard {
             "[\\u0262\\u026a\\u0274\\u0280\\u028f\\u0299\\u029c\\u029f\\u1d00-\\u1d2b]");
 
     private static final Pattern INVISIBLE_RE = Pattern.compile(
-            "[\\u00ad\\u034f\\u061c\\u200b\\u200c\\u200e\\u200f\\u202a-\\u202e\\u2060-\\u2064\\u2066-\\u206f\\ufeff\\u180e\\u3164\\u115f\\u1160\\u2800\\uffa0]");
+            "[\\u00ad\\u034f\\u061c\\u17b4\\u17b5\\u180b-\\u180e\\u200b-\\u200f\\u202a-\\u202e\\u2060-\\u206f\\u2800\\u3164\\u115f\\u1160\\ufe0e\\ufe0f\\ufeff\\uffa0]");
     private static final Pattern STRICT_GHOST_RE = Pattern.compile(
-            "[\\u00ad\\u034f\\u061c\\u200b\\u200c\\u202a-\\u202e\\u2060-\\u2064\\u180e\\u3164\\u115f\\u1160\\uffa0]");
+            "[\\u00ad\\u034f\\u061c\\u17b4\\u17b5\\u180b-\\u180e\\u200b\\u200c\\u200e\\u200f\\u202a-\\u202e\\u2060-\\u2065\\u2800\\u3164\\u115f\\u1160\\ufeff\\uffa0]");
 
     private static final long WINDOW_MS = 10 * 60 * 1000L;
 
@@ -79,7 +80,13 @@ public final class ColgramSpamGuard {
             "(?:[а-я][036]+[а-я]|(?<![0-9])(?:0[а-я]{2,}|0т\\b|[36][а-я]{2,}))");
     private static final Pattern NUMBER_CYR_O_RE = Pattern.compile(
             "(?<!\\d)(\\d{1,3}\\s+)([о]{3})(?![а-яa-z])|(\\d+)([о]{2,3})(?![а-яa-z])");
-    private static final Pattern TG_USER_URL_RE = Pattern.compile("tg://user\\?id=(\\d+)");
+    private static final Pattern TG_USER_URL_RE = Pattern.compile(
+            "(?:tg://user\\?id=(\\d+)|tg://openmessage\\?user_id=(\\d+)|(?:https?://)?(?:t\\.me|telegram\\.me)/@id(\\d+))");
+    private static final Pattern CYR_HANDLE_PAIR_RE = p(
+            "(?<![\\p{L}0-9_@])@[\\p{L}0-9_]{3,32}\\s*[|/]\\s*@[\\p{L}0-9_]{3,32}(?![\\p{L}0-9_])");
+    private static final Pattern UNICODE_HANDLE_RE = p(
+            "(?<![\\p{L}0-9_@])@([\\p{L}0-9_]{3,32})");
+    private static final Pattern CYR_CHAR_RE = Pattern.compile("[\\u0400-\\u04ff]");
     private static final Pattern HAS_LETTER_RE = Pattern.compile("\\p{L}");
     private static final Pattern HAS_DIGIT_RE = Pattern.compile("\\d");
     private static final Pattern HANDLE_STRIP_RE = Pattern.compile("@[A-Za-z0-9_]{3,32}");
@@ -135,8 +142,8 @@ public final class ColgramSpamGuard {
                     "акк", "сессии", "tdata", "виртуальн", "премиум", "premium", "премк", "буст", "username"),
             new LexiconRule("\\bфиз(?:\\s*номер\\w*|\\s*сим\\w*|\\s*акк\\w*|ы|ов)?\\b|\\bе?-?сим(?:ки|ок|ка)?\\b|\\besim\\b|\\bсимк\\w*|\\bсим[-\\s]*карт\\w*|\\bнерег\\w*|\\bпод\\s+рег\\w*|\\bпри[её]м\\s+смс\\b|\\bотлеж\\w*\\b", 25, "sim_numbers", false,
                     "физ", "сим", "esim", "нерег", "под ", "под\t", "под\n", "прием", "приём", "отлеж"),
-            new LexiconRule("заработ\\w*(?:\\s+(?:в\\s+день|в\\s+неделю|от\\s+\\d+|онлайн|на\\s+(?:крипт\\w*|удален\\w*)))?|зарабат\\w*|криптосигнал\\w*|сигнал\\w*\\s+(?:на\\s+)?(?:фьючерс\\w*|трейд\\w*|крипт\\w*|бинар\\w*)|памп\\w*\\s+канал\\w*|вип\\s*сигнал\\w*|\\bворк\\w*|\\bдоход\\w*(?:\\s+от\\s+\\d+)?|пассивн\\w*|без\\s+вложени\\w*|подработк\\w*|удаленн\\w*\\s+(?:работ\\w*|основ\\w*|заработ\\w*)|\\bопыт\\s+не\\s+нужен\\b|\\bбез\\s+опыта\\b|\\bот\\s+18\\s+лет\\b|\\bваканси(?:я|и)\\b|\\bтребу(?:ю|е)тся\\b|набор\\s+(?:в\\s+команду|людей|сотрудник\\w*)|момент(?:альн\\w*)?\\s+оплат\\w*|выплат\\w*\\s+(?:от|до|сразу|момент\\w*|кажд\\w*)|выгодн\\w*\\s+(?:тем\\w*|услови\\w*|курс\\w*)|репутац\\w*\\s+в\\s+тим\\w*|(?<!\\w)\\+rep\\b|\\bпрофит\\w*|инвест\\w*|\\bearn\\w*|\\bprofit\\w*|\\binvest\\w*|\\bсхем[ауы]\\b|\\bарбитраж\\w*", 35, "earnings", true,
-                    "заработ", "зарабат", "сигнал", "памп", "ворк", "доход", "пассивн", "вложени", "подработк", "удаленн", "опыт", "18", "ваканси", "требу", "набор", "момент", "выплат", "выгодн", "репутац", "+rep", "профит", "инвест", "earn", "profit", "invest", "схем", "арбитраж"),
+            new LexiconRule("заработ\\w*(?:\\s+(?:в\\s+день|в\\s+неделю|от\\s+\\d+|онлайн|на\\s+(?:крипт\\w*|удален\\w*)))?|зарабат\\w*|шабашк[а-яa-z0-9_]*|подработ[а-яa-z0-9_]*|нужн[оы]\\s+(?:\\d+(?:\\s*[-–—]\\s*\\d+)?\\s+)?(?:человек[а-яa-z0-9_]*|люд[а-яa-z0-9_]*|ребят[а-яa-z0-9_]*|работник[а-яa-z0-9_]*|сотрудник[а-яa-z0-9_]*|помощник[а-яa-z0-9_]*)|криптосигнал\\w*|сигнал\\w*\\s+(?:на\\s+)?(?:фьючерс\\w*|трейд\\w*|крипт\\w*|бинар\\w*)|памп\\w*\\s+канал\\w*|вип\\s*сигнал\\w*|\\bворк\\w*|\\bдоход\\w*(?:\\s+от\\s+\\d+)?|пассивн\\w*|без\\s+вложени\\w*|подработк\\w*|удаленн\\w*\\s+(?:работ\\w*|основ\\w*|заработ\\w*)|\\bопыт\\s+не\\s+нужен\\b|\\bбез\\s+опыта\\b|\\bот\\s+18\\s+лет\\b|\\bваканси(?:я|и)\\b|\\bтребу(?:ю|е)тся\\b|набор\\s+(?:в\\s+команду|людей|сотрудник\\w*)|момент(?:альн\\w*)?\\s+оплат\\w*|выплат\\w*\\s+(?:от|до|сразу|момент\\w*|кажд\\w*)|выгодн\\w*\\s+(?:тем\\w*|услови\\w*|курс\\w*)|репутац\\w*\\s+в\\s+тим\\w*|(?<!\\w)\\+rep\\b|\\bпрофит\\w*|инвест\\w*|\\bearn\\w*|\\bprofit\\w*|\\binvest\\w*|\\bсхем[ауы]\\b|\\bарбитраж\\w*", 35, "earnings", true,
+                    "заработ", "зарабат", "шабашк", "подработ", "нужн", "сигнал", "памп", "ворк", "доход", "пассивн", "вложени", "подработк", "удаленн", "опыт", "18", "ваканси", "требу", "набор", "момент", "выплат", "выгодн", "репутац", "+rep", "профит", "инвест", "earn", "profit", "invest", "схем", "арбитраж"),
             new LexiconRule("казино|\\bcasino\\b|\\bkazino\\b|\\bказик\\w*|гемблинг|\\bazart\\b|\\b1win\\b|\\bstake\\b|ставк[иа]\\b(?:\\s+на\\s+спорт)?|букмекер\\w*|фриспин\\w*|промокод\\w*|джекпот\\w*|рулетк\\w*|прогноз\\w*\\s+на\\s+(?:спорт|матч)|\\bслоты\\b|\\bbet\\b|\\bбеттинг\\w*", 35, "gambling", true,
                     "казин", "casino", "kazino", "казик", "гемблинг", "azart", "1win", "stake", "ставк", "букмекер", "фриспин", "промокод", "джекпот", "рулетк", "прогноз", "слоты", "bet", "беттинг"),
             new LexiconRule("\\bинтим\\w*|\\b18\\s*\\+|\\bэро\\b|\\bслив\\w*|\\bприват\\w*\\s+канал|\\bonlyfans\\b|\\bнюдс\\w*|\\bnudes?\\b", 35, "adult", true,
@@ -159,8 +166,8 @@ public final class ColgramSpamGuard {
 
     private static final String[] SALE_VERB_STEMS = {
             "прода", "скуп", "куп", "покупа", "обмен", "сда", "предлага", "оказыва", "отда",
-            "дарю", "разда", "делаю", "помогу", "ищ", "требу", "нужны", "принима", "прием",
-            "приём", "возьму", "момент", "выплат", "выгодн", "открыт", "связи", "пополн",
+            "дарю", "разда", "делаю", "помогу", "ищ", "требу",
+            "принима", "прием", "приём", "возьму", "момент", "выплат", "выгодн", "открыт", "связи", "пополн",
             "обращайтесь", "дешев", "недорого", "курсу", "рынка", "наличии", "цена", "прайс",
             "sell", "buy", "cheap"
     };
@@ -195,12 +202,14 @@ public final class ColgramSpamGuard {
 
     private static boolean isGhostChar(char c) {
         return c == '\u00ad' || c == '\u034f' || c == '\u061c'
-                || c == '\u200b' || c == '\u200c' || c == '\u200e' || c == '\u200f'
+                || c == '\u17b4' || c == '\u17b5'
+                || (c >= '\u180b' && c <= '\u180e')
+                || (c >= '\u200b' && c <= '\u200f')
                 || (c >= '\u202a' && c <= '\u202e')
-                || (c >= '\u2060' && c <= '\u2064')
-                || (c >= '\u2066' && c <= '\u206f')
-                || c == '\ufeff' || c == '\u180e' || c == '\u3164'
-                || c == '\u115f' || c == '\u1160' || c == '\u2800' || c == '\uffa0';
+                || (c >= '\u2060' && c <= '\u206f')
+                || c == '\ufeff' || c == '\u3164'
+                || c == '\u115f' || c == '\u1160' || c == '\u2800' || c == '\uffa0'
+                || c == '\ufe0e' || c == '\ufe0f';
     }
 
     private static boolean isSmallCapsOrGreekChar(char c) {
@@ -318,7 +327,7 @@ public final class ColgramSpamGuard {
 
     private static final Pattern CARRIER_RE = p("\\b(?:билайн\\w*|мтс|мегафон\\w*|теле2|tele2|йота|yota|сб[-\\s]*моб\\w*|сбермоб\\w*|т[-\\s]*мобайл\\w*|тинькофф\\s*моб\\w*|ростелеком\\w*)\\b");
     private static final Pattern PROMO_RE = p("\\b(?:бонус\\w*|промокод\\w*|купон\\w*|к[еэ]шб[еэ]к\\w*|акци[яи]|скидк\\w*|бесплатн\\w*|халяв\\w*|розыгрыш\\w*|раздач\\w*|выигр\\w*|вывод\\w*|оптом|опт\\b)");
-    private static final Pattern SALE_VERB_RE = p("\\b(?:продам|продаю|продается|продаем|продажа|скупаю|скупка|скупаем|куплю|покупаю|обменяю|обмен|сдам|сдаю|предлагаю|предлагаем|оказываю|оказываем|отдам|отдаю|дарю|раздаю|раздача|делаю|помогу|ищу\\s+менеджер\\w*|ищ(?:у|ем)\\s+(?:партнер\\w*|админ\\w*|людей|сотрудник\\w*|работник\\w*)|требу(?:ю|е)тся|нужны\\s+люди|принима(?:ю|ем)|при[её]м\\s+(?:смс|номер\\w*|физ\\w*|акк\\w*)|возьму\\s+(?:под|на\\s+ворк|на\\s+рег\\w*|физ\\w*|сим\\w*|акк\\w*)|момент(?:альн\\w*)?\\s+оплат\\w*|выплат\\w*\\s+(?:момент\\w*|сразу|от\\b)|выгодн\\w*\\s+(?:тем\\w*|услови\\w*|курс\\w*)|открыт\\s+к\\s+заказам|всегда\\s+на\\s+связи|пополн(?:ю|яю|ение)|обращайтесь|дешевле|дешево|выгодно|недорого|по\\s+курсу|ниже\\s+рынка|купить\\s+можно|в\\s+наличии|цена\\s+за|прайс\\s*:|sell\\w*|buy\\w*|cheap\\w*)\\b");
+    private static final Pattern SALE_VERB_RE = p("\\b(?:продам|продаю|продается|продаем|продажа|скупаю|скупка|скупаем|куплю|покупаю|обменяю|обмен|сдам|сдаю|предлагаю|предлагаем|оказываю|оказываем|отдам|отдаю|дарю|раздаю|раздача|делаю|помогу|ищу\\s+менеджер\\w*|ищ(?:у|ем)\\s+(?:партнер\\w*|админ\\w*|людей|сотрудник\\w*|работник\\w*)|требу(?:ю|е)тся|принима(?:ю|ем)|при[её]м\\s+(?:смс|номер\\w*|физ\\w*|акк\\w*)|возьму\\s+(?:под|на\\s+ворк|на\\s+рег\\w*|физ\\w*|сим\\w*|акк\\w*)|момент(?:альн\\w*)?\\s+оплат\\w*|выплат\\w*\\s+(?:момент\\w*|сразу|от\\b)|выгодн\\w*\\s+(?:тем\\w*|услови\\w*|курс\\w*)|открыт\\s+к\\s+заказам|всегда\\s+на\\s+связи|пополн(?:ю|яю|ение)|обращайтесь|дешевле|дешево|выгодно|недорого|по\\s+курсу|ниже\\s+рынка|купить\\s+можно|в\\s+наличии|цена\\s+за|прайс\\s*:|sell\\w*|buy\\w*|cheap\\w*)\\b");
     private static final Pattern SELLER_ASK_RE = p("\\b(?:купишь|купите|покупайте|покупай|закажи|заказывай|нужн[ыао]\\s+(?:звезд|акк|подписчик|просмотр|клик|реклам|бусты|премиум)|хочешь\\s+(?:заработать|зарабатывать|звезд|бесплатн|подарок|подарки|премиум)|хотите\\s+(?:заработать|зарабатывать))");
     private static final Pattern ROUTING_RE = p("(?:пиш(?:и|ите)|писать|связь|обращаться|отпиш(?:и|ите)|стучи(?:те)?|жду|заказ|менеджер\\w*|contact|для\\s+заказа|купить)\\s*(?:в\\s+лс|в\\s+личку|в\\s+пм|сюда|тут|мне)?\\s*[:\\-—–]?\\s*@\\w+");
     private static final Pattern EMOJI_ROUTING_RE = p("(?:📩|👉|📲|💬|✍️|✍|✉️|☎️|📞|➡️|⬇️)\\s*(?:в\\s+лс|пишите|связь|обращаться)?\\s*@\\w+");
@@ -455,6 +464,78 @@ public final class ColgramSpamGuard {
         return text != null && INVISIBLE_RE.matcher(text).find();
     }
 
+    /**
+     * Checks whether a code point at {@code idx} belongs to an emoji/pictograph symbol
+     * (so normal emoji ZWJ sequences like 👨‍👩‍👧‍👦 and VS16 hearts like ❤️ do not false-positive).
+     */
+    private static boolean isEmojiBaseCodePoint(int cp) {
+        return (cp >= 0x203C && cp <= 0x3299)
+                || (cp >= 0x1F000 && cp <= 0x1FAFF)
+                || (cp >= 0x2600 && cp <= 0x27BF);
+    }
+
+    /**
+     * Returns true if {@code text} contains strict ghost characters OR suspicious ZWJ/variation-selector
+     * characters that are NOT part of a legitimate emoji sequence (e.g. attached to letters/spaces/start/end).
+     */
+    public static boolean hasStrictOrSuspiciousGhostChars(String text) {
+        if (text == null || text.isEmpty()) return false;
+        if (STRICT_GHOST_RE.matcher(text).find()) return true;
+        int len = text.length();
+        for (int i = 0; i < len; ) {
+            int cp = text.codePointAt(i);
+            int charCount = Character.charCount(cp);
+            if (cp == 0x200D) {
+                int prevCp = i > 0 ? text.codePointBefore(i) : -1;
+                int nextIdx = i + charCount;
+                int nextCp = nextIdx < len ? text.codePointAt(nextIdx) : -1;
+                boolean prevEmoji = prevCp >= 0 && (isEmojiBaseCodePoint(prevCp) || prevCp == 0xFE0F || prevCp == 0x20E3);
+                boolean nextEmoji = nextCp >= 0 && isEmojiBaseCodePoint(nextCp);
+                if (!prevEmoji || !nextEmoji) {
+                    return true;
+                }
+            } else if (cp == 0xFE0E || cp == 0xFE0F) {
+                int prevCp = i > 0 ? text.codePointBefore(i) : -1;
+                int nextIdx = i + charCount;
+                int nextCp = nextIdx < len ? text.codePointAt(nextIdx) : -1;
+                boolean isKeycap = nextCp == 0x20E3
+                        && ((prevCp >= '0' && prevCp <= '9') || prevCp == '#' || prevCp == '*');
+                boolean isValidBase = prevCp >= 0
+                        && (isEmojiBaseCodePoint(prevCp) || prevCp == 0x00A9 || prevCp == 0x00AE || isKeycap);
+                if (!isValidBase) {
+                    return true;
+                }
+            }
+            i += charCount;
+        }
+        return false;
+    }
+
+    /** Returns true if a {@code TextUrl} points to a Telegram user profile ({@code tg://user?id=}, {@code tg://openmessage?user_id=}, or {@code t.me/@id<uid>}). */
+    public static boolean isUserMentionUrl(String url) {
+        if (url == null || url.isEmpty()) return false;
+        String low = url.toLowerCase(Locale.ROOT);
+        return TG_USER_URL_RE.matcher(low).find();
+    }
+
+    /** Extracts the numeric user ID from a Telegram user-mention URL, or {@code 0L} if absent. */
+    public static long extractUserIdFromUrl(String url) {
+        if (url == null || url.isEmpty()) return 0L;
+        Matcher um = TG_USER_URL_RE.matcher(url.toLowerCase(Locale.ROOT));
+        if (!um.find()) return 0L;
+        for (int g = 1; g <= 3; g++) {
+            String val = um.group(g);
+            if (val != null && !val.isEmpty()) {
+                try {
+                    return Long.parseLong(val);
+                } catch (NumberFormatException ignored) {
+                    return 0L;
+                }
+            }
+        }
+        return 0L;
+    }
+
     /** Returns true if a mention-entity slice has no visible letter or digit (e.g. spaces/NBSP/ZWJ/punctuation/emoji only). */
     public static boolean isBlankOrInvisibleMentionSlice(String slice) {
         if (slice == null || slice.isEmpty()) return true;
@@ -522,12 +603,12 @@ public final class ColgramSpamGuard {
         }
         if (replyState == REPLY_UNCACHED_SAME_CHAT) {
             if (serverMentioned) {
-                return hasInvisibleGhostChars(safeText) ? PING_STEALTH : PING_REPLY;
+                return hasStrictOrSuspiciousGhostChars(safeText) ? PING_STEALTH : PING_UNCACHED_REPLY;
             }
             return null;
         }
         if (serverMentioned) {
-            return hasInvisibleGhostChars(safeText) ? PING_STEALTH : PING_PHANTOM;
+            return hasStrictOrSuspiciousGhostChars(safeText) ? PING_STEALTH : PING_PHANTOM;
         }
         return null;
     }
@@ -757,10 +838,7 @@ public final class ColgramSpamGuard {
         for (MentionTarget ent : entities) {
             long target = ent.targetUserId;
             if (target == 0 && !ent.targetUrl.isEmpty()) {
-                Matcher um = TG_USER_URL_RE.matcher(ent.targetUrl.toLowerCase(Locale.ROOT));
-                if (um.find()) {
-                    try { target = Long.parseLong(um.group(1)); } catch (NumberFormatException ignored) {}
-                }
+                target = extractUserIdFromUrl(ent.targetUrl);
             }
             if (target != 0 && selfUserId != 0 && target == selfUserId) {
                 if (ent.length <= 0) {
@@ -793,7 +871,8 @@ public final class ColgramSpamGuard {
                             matchesSelf = true;
                             break;
                         }
-                        if (own.length() >= 3 && (tok.startsWith(own) || (tok.length() >= 3 && own.startsWith(tok)))) {
+                        if ((own.length() >= 4 && tok.startsWith(own))
+                                || (tok.length() >= 5 && tok.length() * 2 >= own.length() && own.startsWith(tok))) {
                             matchesSelf = true;
                             break;
                         }
@@ -815,8 +894,7 @@ public final class ColgramSpamGuard {
         int totalMentions = 0;
         int userMentions = 0;
         for (MentionTarget ent : entities) {
-            boolean isUserRef = ent.targetUserId != 0
-                    || ent.targetUrl.toLowerCase(Locale.ROOT).contains("tg://user?id=");
+            boolean isUserRef = ent.targetUserId != 0 || isUserMentionUrl(ent.targetUrl);
             String slice = utf16Slice(text, ent.offset, ent.length);
             if (isUserRef) {
                 userMentions++;
@@ -835,7 +913,7 @@ public final class ColgramSpamGuard {
 
     public static boolean isGenuineBuyerQuestion(String text, Collection<String> ownUsernames) {
         if (text == null || text.isEmpty()) return false;
-        if (hasInvisibleGhostChars(text)) return false;
+        if (hasStrictOrSuspiciousGhostChars(text)) return false;
         NormalizedResult nr = normalizeText(text);
         String clean = nr.normalized.trim();
         if (clean.length() >= 220 || !nr.flags.isEmpty()) return false;
@@ -949,9 +1027,21 @@ public final class ColgramSpamGuard {
                                       boolean isLeadCheckAllowed, Collection<String> ownUsernames,
                                       boolean hasInlineUrlButtons, boolean isForwardedFromChannel,
                                       int customEmojiCount, boolean hasUrlEntity) {
+        return diagnose(rawText, metadata, pingKind, isPing, viaBot, visualMedia, hiddenOrMassEntity,
+                isLeadCheckAllowed, ownUsernames, hasInlineUrlButtons, isForwardedFromChannel,
+                customEmojiCount, hasUrlEntity, false, Collections.emptyList());
+    }
+
+    public static SpamReport diagnose(String rawText, String metadata, String pingKind, boolean isPing,
+                                      boolean viaBot, boolean visualMedia, boolean hiddenOrMassEntity,
+                                      boolean isLeadCheckAllowed, Collection<String> ownUsernames,
+                                      boolean hasInlineUrlButtons, boolean isForwardedFromChannel,
+                                      int customEmojiCount, boolean hasUrlEntity,
+                                      boolean isDeletedSender, Collection<String> entityBackedHandles) {
         String text = rawText == null ? "" : rawText;
         String meta = metadata == null ? "" : metadata;
-        if (isTinyCleanFastSkip(text, meta, pingKind, isPing, hiddenOrMassEntity, hasInlineUrlButtons, hasUrlEntity)) {
+        if (!isDeletedSender && (entityBackedHandles == null || entityBackedHandles.isEmpty())
+                && isTinyCleanFastSkip(text, meta, pingKind, isPing, hiddenOrMassEntity, hasInlineUrlButtons, hasUrlEntity)) {
             return SHORT_CLEAN_FAST_REPORT;
         }
         String combinedInput = meta.isEmpty() ? text : (text + "\n" + meta);
@@ -974,11 +1064,12 @@ public final class ColgramSpamGuard {
             return new SpamReport(100, true, true, true, false, false, "sent_via_inline_bot",
                     Collections.singletonList("inline_bot"), combined.flags, combined.normalized);
         }
-        if (isPing && (cf & CF_GHOST) != 0 && (STRICT_GHOST_RE.matcher(text).find() || hasInvisibleGhostChars(text))) {
+        if (isPing && (cf & CF_GHOST) != 0 && hasStrictOrSuspiciousGhostChars(text)) {
             return new SpamReport(100, true, true, true, false, false, "invisible_ghost_ping",
                     Collections.singletonList("zero_width_ghost_chars"), combined.flags, combined.normalized);
         }
-        if (hiddenOrMassEntity || ((cf & CF_AT) != 0 && MASS_MENTION_TAG_RE.matcher(text).find())) {
+        if (hiddenOrMassEntity || (((cf & CF_AT) != 0 || (normCf & CF_AT) != 0)
+                && (MASS_MENTION_TAG_RE.matcher(text).find() || MASS_MENTION_TAG_RE.matcher(combined.normalized).find()))) {
             return new SpamReport(100, true, true, true, false, false, "hidden_or_mass_entity",
                     Collections.singletonList("entity_ghost_or_mass_mention"), combined.flags, combined.normalized);
         }
@@ -1042,17 +1133,41 @@ public final class ColgramSpamGuard {
                 && SELLER_ASK_RE.matcher(prose).find();
 
         List<String> foreignHandles = new ArrayList<>();
-        if ((cf & CF_AT) != 0) {
+        if ((cf & CF_AT) != 0 || (normCf & CF_AT) != 0 || (entityBackedHandles != null && !entityBackedHandles.isEmpty())) {
             Set<String> own = new HashSet<>();
             if (ownUsernames != null) {
                 for (String u : ownUsernames) {
                     if (u != null) own.add(u.toLowerCase(Locale.ROOT).replace("@", ""));
                 }
             }
-            Matcher hm = HANDLE_RE.matcher(text);
+            Set<String> seenHandles = new LinkedHashSet<>();
+            String handleSource = (cf & CF_AT) != 0 ? combinedInput : combined.normalized;
+            Matcher hm = HANDLE_RE.matcher(handleSource);
             while (hm.find()) {
                 String h = hm.group(1);
-                if (!own.contains(h.toLowerCase(Locale.ROOT))) foreignHandles.add(h);
+                String hLow = h.toLowerCase(Locale.ROOT);
+                if (!own.contains(hLow) && seenHandles.add(hLow)) foreignHandles.add(h);
+            }
+            if ((normCf & CF_CYR) != 0 || CYR_CHAR_RE.matcher(handleSource).find()) {
+                Matcher pairM = CYR_HANDLE_PAIR_RE.matcher(handleSource);
+                while (pairM.find()) {
+                    Matcher uh = UNICODE_HANDLE_RE.matcher(pairM.group(0));
+                    while (uh.find()) {
+                        String h = uh.group(1);
+                        String hLow = h.toLowerCase(Locale.ROOT);
+                        if (!own.contains(hLow) && seenHandles.add(hLow)) foreignHandles.add(h);
+                    }
+                }
+            }
+            if (entityBackedHandles != null && !entityBackedHandles.isEmpty()) {
+                for (String eh : entityBackedHandles) {
+                    if (eh == null) continue;
+                    String cleanEh = eh.trim();
+                    if (cleanEh.startsWith("@")) cleanEh = cleanEh.substring(1);
+                    if (cleanEh.length() < 3) continue;
+                    String ehLow = cleanEh.toLowerCase(Locale.ROOT);
+                    if (!own.contains(ehLow) && seenHandles.add(ehLow)) foreignHandles.add(cleanEh);
+                }
             }
         }
 
@@ -1199,6 +1314,10 @@ public final class ColgramSpamGuard {
             factors.add("offer_with_contact(+15)");
         }
 
+        if (isDeletedSender && isPing) {
+            score += 15;
+            factors.add("deleted_account_sender(+15)");
+        }
         int damp = 0;
         if (combined.normalized.contains("?") && !hasEmojiRouting && !hasTextRouting) {
             damp += 25;
@@ -1371,10 +1490,11 @@ public final class ColgramSpamGuard {
                                                             boolean isGenuineReplyToSelf,
                                                             boolean antiPingStrangersEnabled,
                                                             long nowMs) {
-        if (!antiPingStrangersEnabled || senderId <= 0L) return false;
+        if (!antiPingStrangersEnabled) return false;
         if (participantsCount < 50) return false;
         if (isContact || isWhitelisted || isGenuineReplyToSelf) return false;
-        return !hasRecentInteraction(senderId, nowMs);
+        if (senderId > 0L && hasRecentInteraction(senderId, nowMs)) return false;
+        return true;
     }
 
     /**

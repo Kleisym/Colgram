@@ -262,8 +262,8 @@ public final class ColgramCg25SpeedBypassTest {
 
     private static void testWave2ActiveCellularKeepaliveAndWidenedConnectBackoff() throws Exception {
         int[] ka = ColgramDpiBypass.activeKeepaliveParamsForTest();
-        check(Arrays.equals(ka, new int[]{24, 6, 3, 45_000}),
-                "Active foreground keepalive must use RU LTE CGNAT-safe (<28s) idle and 45s LTE-fade user timeout: (24, 6, 3, 45_000)");
+        check(Arrays.equals(ka, new int[]{55, 10, 3, 45_000}),
+                "Active foreground keepalive must use CGNAT-safe lean idle and 45s LTE-fade user timeout: (55, 10, 3, 45_000)");
 
         Field cfField = ColgramDpiBypass.class.getDeclaredField("connectFailures");
         cfField.setAccessible(true);

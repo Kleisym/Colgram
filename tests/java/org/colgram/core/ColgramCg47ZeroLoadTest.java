@@ -63,19 +63,19 @@ public final class ColgramCg47ZeroLoadTest {
     }
 
     private static void test1MasqueIdleTimerAndPingIntervals() throws Exception {
-        checkEq(45_000L, ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.H2_IDLE_PING_INTERVAL_MS,
-                "Screen-off H2 PING interval must be 45s");
-        checkEq(50_000L, ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.H2_DEEP_DOZE_PING_INTERVAL_MS,
-                "CG50: Doze/thermal H2 PING interval must be 50s");
-        checkEq(15_000L,
+        checkEq(90_000L, ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.H2_IDLE_PING_INTERVAL_MS,
+                "Screen-off H2 PING interval must be 90s");
+        checkEq(180_000L, ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.H2_DEEP_DOZE_PING_INTERVAL_MS,
+                "CG65: Doze/thermal H2 PING interval must be 180s");
+        checkEq(55_000L,
                 ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.computeH2PingIntervalMs(false, true, false, false),
-                "FG cool with flow keeps 15s H2 PING");
-        checkEq(45_000L,
+                "Host-BG cool with flow keeps 55s H2 PING");
+        checkEq(90_000L,
                 ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.computeH2PingIntervalMs(false, false, false, false),
-                "Screen-off with idle flow relaxes H2 PING to 45s");
-        checkEq(50_000L,
+                "Screen-off with idle flow relaxes H2 PING to 90s");
+        checkEq(180_000L,
                 ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.computeH2PingIntervalMs(false, false, true, true),
-                "CG50: Doze with idle flow sets H2 PING to 50s");
+                "CG65: Doze with idle flow sets H2 PING to 180s");
 
         byte[] primaryIp = new byte[]{(byte) 172, 16, 0, 2};
         ColgramWarpMasqueTunnel.MasqueIdentity primaryId =
@@ -160,13 +160,13 @@ public final class ColgramCg47ZeroLoadTest {
     private static void test3DpiBypassSilentTxOneShotIdleMainDcAndKeepalive() {
         checkEq(24, ColgramDpiBypass.maxWorkerPoolThreadsForTest(), "workerPool=24");
         checkEq(24, ColgramDpiBypass.overflowWorkerPoolCapacityForTest(), "overflowWorkerPool=24");
-        checkEq(180, ColgramDpiBypass.ECO_KEEPALIVE_IDLE_SEC, "ECO_KEEPALIVE_IDLE_SEC=180");
+        checkEq(90, ColgramDpiBypass.ECO_KEEPALIVE_IDLE_SEC, "ECO_KEEPALIVE_IDLE_SEC=90");
         checkEq(ColgramDpiBypass.KEEPALIVE_MODE_DOZE,
                 ColgramDpiBypass.computeCellularKeepaliveMode(false, false, false, true, true),
-                "Main-DC honors DOZE_KEEPALIVE (300s) during Doze instead of downgrading to ECO");
-        checkEq(180_000L, ColgramDpiBypass.IDLE_MAIN_DC_SCREEN_OFF_THRESHOLD_MS, "CG64.4: screen-off idle Main-DC=180s");
-        checkEq(180_000L, ColgramDpiBypass.IDLE_MAIN_DC_SCREEN_OFF_ECO_THRESHOLD_MS, "CG64.4: screen-off eco idle Main-DC=180s");
-        checkEq(300_000L, ColgramDpiBypass.IDLE_MAIN_DC_DOZE_THRESHOLD_MS, "Doze idle Main-DC=300s");
+                "Main-DC honors DOZE_KEEPALIVE (150s) during Doze instead of downgrading to ECO");
+        checkEq(90_000L, ColgramDpiBypass.IDLE_MAIN_DC_SCREEN_OFF_THRESHOLD_MS, "CG65: screen-off idle Main-DC=90s");
+        checkEq(90_000L, ColgramDpiBypass.IDLE_MAIN_DC_SCREEN_OFF_ECO_THRESHOLD_MS, "CG65: screen-off eco idle Main-DC=90s");
+        checkEq(150_000L, ColgramDpiBypass.IDLE_MAIN_DC_DOZE_THRESHOLD_MS, "CG65: Doze idle Main-DC=150s");
         checkEq(10_000L, ColgramDpiBypass.computeMainDcProactiveCooldownMs(0), "cooldown streak 0 = 10s");
         checkEq(20_000L, ColgramDpiBypass.computeMainDcProactiveCooldownMs(1), "cooldown streak 1 = 20s");
         checkEq(40_000L, ColgramDpiBypass.computeMainDcProactiveCooldownMs(2), "cooldown streak 2 = 40s");

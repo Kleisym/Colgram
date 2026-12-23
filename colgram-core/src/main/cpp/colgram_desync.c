@@ -27,9 +27,15 @@
 #include <unistd.h>
 
 #define LOG_TAG "ColgramNativeDesync"
+#if defined(NDEBUG) && !defined(COLGRAM_DESYNC_DEBUG_LOGS)
+#define LOGD(...) ((void)0)
+#define LOGI(...) ((void)0)
+#define LOGW(...) ((void)0)
+#else
 #define LOGD(...) __android_log_print(ANDROID_LOG_DEBUG, LOG_TAG, __VA_ARGS__)
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 #define LOGW(...) __android_log_print(ANDROID_LOG_WARN, LOG_TAG, __VA_ARGS__)
+#endif
 
 #define MAX_CONNS 2048
 #define DEFAULT_TTL_FALLBACK 64
@@ -982,6 +988,7 @@ static jlong native_connect_impl(JNIEnv *env, jstring jIp, jint port,
         socklen_t err_len = sizeof(so_err);
         if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &err_len) != 0 || so_err != 0) {
             int gs_err = (so_err != 0) ? so_err : errno;
+            (void)gs_err;
             LOGW("nativeConnect %s:%d SO_ERROR=%d (%s)", ip_log, (int)port, gs_err, strerror(gs_err));
             close(fd);
             return 0;

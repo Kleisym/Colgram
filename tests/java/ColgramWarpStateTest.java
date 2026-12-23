@@ -11,7 +11,7 @@ public final class ColgramWarpStateTest {
         check(state.accept(first, ColgramWarpState.UP, 100));
         check(state.isUp(100));
         long expiresAt = 100 + ColgramWarpState.HEARTBEAT_TTL_MS;
-        check(ColgramWarpState.HEARTBEAT_TTL_MS == 150_000L);
+        check(ColgramWarpState.HEARTBEAT_TTL_MS == 360_000L);
         check(state.isUp(expiresAt));
         check(!state.isUp(expiresAt + 1));
         check(!state.isUp(99));

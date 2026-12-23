@@ -3071,14 +3071,38 @@ public final class ColgramUiKit {
             } catch (Throwable ignored) {
             }
 
+            boolean v2Active = false;
+            try {
+                v2Active = ColgramDpiBypass.isNetPulseV2Active();
+            } catch (Throwable ignored) {
+            }
+
             String wsSummary = isRu() ? "Универсальный обход" : "Universal bypass";
             int rttMs = -1;
             int prewarmed = 0;
-            try {
-                wsSummary = ColgramTelegramWsBridge.getLiveTelemetrySummary();
-                rttMs = ColgramTelegramWsBridge.getLastHandshakeRttMs();
-                prewarmed = ColgramTelegramWsBridge.getPrewarmedTotalCount();
-            } catch (Throwable ignored) {
+            String v2RxSuffix = "";
+            if (v2Active) {
+                try {
+                    wsSummary = org.colgram.core.net.MasqueH2Engine.unifiedUserStatus();
+                    long v2Rtt = org.colgram.core.net.MasqueH2Engine.getLastRttMs();
+                    if (v2Rtt > 0L) {
+                        rttMs = (int) Math.min(Integer.MAX_VALUE, v2Rtt);
+                    }
+                    long rxAgeMs = org.colgram.core.net.MasqueH2Engine.getLastFlowRxAgeMs();
+                    if (rxAgeMs >= 0L) {
+                        v2RxSuffix = " · RX " + (rxAgeMs / 1_000L) + (isRu() ? "с" : "s");
+                    } else if (org.colgram.core.net.MasqueH2Engine.isPersistentFailure()) {
+                        v2RxSuffix = isRu() ? " · сбой WARP" : " · WARP err";
+                    }
+                } catch (Throwable ignored) {
+                }
+            } else {
+                try {
+                    wsSummary = ColgramTelegramWsBridge.getLiveTelemetrySummary();
+                    rttMs = ColgramTelegramWsBridge.getLastHandshakeRttMs();
+                    prewarmed = ColgramTelegramWsBridge.getPrewarmedTotalCount();
+                } catch (Throwable ignored) {
+                }
             }
 
             boolean sysWideActive = false;
@@ -3164,6 +3188,12 @@ public final class ColgramUiKit {
                 plainRoute = isRu() ? "Пользовательский прокси активен" : "Custom proxy active";
             } else if (sysWideActive) {
                 plainRoute = isRu() ? "Все приложения · локальный фильтр" : "All apps · local filter";
+            } else if (v2Active && "АКТИВЕН".equals(unifiedStatus)) {
+                plainRoute = (!TextUtils.isEmpty(wsSummary) ? wsSummary : "WARP MASQUE H2") + v2RxSuffix;
+            } else if (v2Active) {
+                plainRoute = (!TextUtils.isEmpty(wsSummary)
+                        ? wsSummary
+                        : (isRu() ? "Подключение к WARP MASQUE…" : "Connecting to WARP MASQUE…")) + v2RxSuffix;
             } else if ("АКТИВЕН".equals(unifiedStatus)) {
                 plainRoute = isRu() ? "Универсальный обход работает" : "Universal bypass active";
             } else if (!bound) {

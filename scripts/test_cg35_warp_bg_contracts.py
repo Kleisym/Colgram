@@ -106,8 +106,8 @@ class Cg35WarpBgStabilityContractsTest(unittest.TestCase):
 
         # MASQUE heartbeat clamped to 20-25s (never multiplied by intervalFactor above 65s TTL!)
         masque = _read(CORE / "ColgramMasqueVpnService.java")
-        self.assertIn("ACTIVE_HEARTBEAT_INTERVAL_MS = 20_000L;", masque)
-        self.assertIn("DOZE_HEARTBEAT_INTERVAL_MS = 25_000L;", masque)
+        self.assertIn("ACTIVE_HEARTBEAT_INTERVAL_MS = 45_000L;", masque)
+        self.assertIn("DOZE_HEARTBEAT_INTERVAL_MS = 90_000L;", masque)
         self.assertIn("computeHeartbeatIntervalMs(", masque)
         self.assertIn("selectEdgeForAttempt(", masque)
         self.assertIn("ACTION_PING", masque)

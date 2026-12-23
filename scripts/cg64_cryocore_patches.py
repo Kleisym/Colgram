@@ -98,6 +98,31 @@ def _patch_once(
     raise RuntimeError(f"cg64_cryocore_patches: missing anchor for {label} in {path}")
 
 
+def _patch_if_present(
+    path: str,
+    anchors: Sequence[str],
+    replacement: str,
+    label: str,
+    marker: str = "",
+    eol_patch_fn: Optional[Callable[[str, str, str, str], bool]] = None,
+) -> bool:
+    """Apply patch only when an anchor is present (for upgrade-only transitions)."""
+    if not os.path.isfile(path):
+        return False
+    norm, eol = _read_norm(path)
+    new_norm = replacement.replace("\r\n", "\n")
+    marker_norm = marker.replace("\r\n", "\n") if marker else ""
+    if (marker_norm and marker_norm in norm) or (new_norm and new_norm in norm):
+        return False
+    for anchor in anchors:
+        old_norm = anchor.replace("\r\n", "\n")
+        if old_norm in norm:
+            if eol_patch_fn is not None:
+                return bool(eol_patch_fn(path, old_norm, new_norm, label))
+            return _write_if_changed(path, norm, norm.replace(old_norm, new_norm, 1), eol)
+    return False
+
+
 def _patch_choreographer(repo_path: str, eol_patch_fn=None) -> bool:
     path = os.path.join(
         repo_path,
@@ -160,10 +185,12 @@ def _patch_choreographer(repo_path: str, eol_patch_fn=None) -> bool:
         "        return false;\n"
         "    }\n"
         "\n"
+        "    // COLGRAM_CG64_CRYOCORE_CHOREO_FPS_FILTER = 1\n"
         "    private boolean hasPersistentGroupWork() {\n"
         "        for (int i = 0; i < mGroups.size(); i++) {\n"
         "            CallbackGroup group = mGroups.valueAt(i);\n"
-        "            if (!group.callbacks.isEmpty() || !group.runnableCallbacks.isEmpty()) {\n"
+        "            if (group.intervalNs <= 33_333_334L\n"
+        "                    && (!group.callbacks.isEmpty() || !group.runnableCallbacks.isEmpty())) {\n"
         "                return true;\n"
         "            }\n"
         "        }\n"
@@ -298,7 +325,36 @@ def _patch_choreographer(repo_path: str, eol_patch_fn=None) -> bool:
         eol_patch_fn=eol_patch_fn,
     )
 
-    changed |= _patch_once(
+    changed |= _patch_if_present(
+        path,
+        [
+            "    private boolean hasPersistentGroupWork() {\n"
+            "        for (int i = 0; i < mGroups.size(); i++) {\n"
+            "            CallbackGroup group = mGroups.valueAt(i);\n"
+            "            if (!group.callbacks.isEmpty() || !group.runnableCallbacks.isEmpty()) {\n"
+            "                return true;\n"
+            "            }\n"
+            "        }\n"
+            "        return false;\n"
+            "    }",
+        ],
+        "    // COLGRAM_CG64_CRYOCORE_CHOREO_FPS_FILTER = 1\n"
+        "    private boolean hasPersistentGroupWork() {\n"
+        "        for (int i = 0; i < mGroups.size(); i++) {\n"
+        "            CallbackGroup group = mGroups.valueAt(i);\n"
+        "            if (group.intervalNs <= 33_333_334L\n"
+        "                    && (!group.callbacks.isEmpty() || !group.runnableCallbacks.isEmpty())) {\n"
+        "                return true;\n"
+        "            }\n"
+        "        }\n"
+        "        return false;\n"
+        "    }",
+        "Choreographer60FpsContent filter persistent LTPO tick to >=30fps (CG64)",
+        marker="COLGRAM_CG64_CRYOCORE_CHOREO_FPS_FILTER = 1",
+        eol_patch_fn=eol_patch_fn,
+    )
+
+    changed |= _patch_if_present(
         path,
         [
             "    private Choreographer60FpsContent() {\n"
@@ -353,8 +409,10 @@ def _patch_choreographer(repo_path: str, eol_patch_fn=None) -> bool:
         "\n"
         "        if (!mHostPaused && !org.telegram.messenger.ApplicationLoader.mainInterfacePaused\n"
         "                && isScreenInteractiveCached() && hasPendingWork()) {\n"
+        "            // COLGRAM_CG64_CRYOCORE_CHOREO_NOTIFY_30FPS = 1\n"
+        "            // Only keep LTPO above idle for visible >=30fps persistent animations (not slow emoji particles).\n"
         "            if (hasPersistentGroupWork()) {\n"
-        "                org.telegram.ui.ColgramAdaptiveHz.notifyLiveAnimationTick();\n"
+        "                org.telegram.ui.ColgramAdaptiveHz.notifyLiveAnimationTick(30);\n"
         "            }\n"
         "            if (!mFrameCallbackPosted) {\n"
         "                mFrameCallbackPosted = true;\n"
@@ -366,6 +424,24 @@ def _patch_choreographer(repo_path: str, eol_patch_fn=None) -> bool:
         "        }\n"
         "    }",
         "Choreographer60FpsContent demand-driven ctor and doFrame (CG64)",
+        marker="COLGRAM_CG64_CRYOCORE_CHOREO_NOTIFY_30FPS = 1",
+        eol_patch_fn=eol_patch_fn,
+    )
+
+    changed |= _patch_if_present(
+        path,
+        [
+            "            if (hasPersistentGroupWork()) {\n"
+            "                org.telegram.ui.ColgramAdaptiveHz.notifyLiveAnimationTick();\n"
+            "            }",
+        ],
+        "            // COLGRAM_CG64_CRYOCORE_CHOREO_NOTIFY_30FPS = 1\n"
+        "            // Only keep LTPO above idle for visible >=30fps persistent animations (not slow emoji particles).\n"
+        "            if (hasPersistentGroupWork()) {\n"
+        "                org.telegram.ui.ColgramAdaptiveHz.notifyLiveAnimationTick(30);\n"
+        "            }",
+        "Choreographer60FpsContent pass 30fps floor to ColgramAdaptiveHz (CG64)",
+        marker="COLGRAM_CG64_CRYOCORE_CHOREO_NOTIFY_30FPS = 1",
         eol_patch_fn=eol_patch_fn,
     )
 
@@ -902,6 +978,24 @@ def _patch_rlottie_and_emoji(repo_path: str, eol_patch_fn=None) -> bool:
             "        return false;\n"
             "    }\n"
             "\n"
+            "    // COLGRAM_CG64_CRYOCORE_RLOTTIE_THERMAL_V2 = 1\n"
+            "    // COLGRAM_CG64_CRYOCORE_RLOTTIE_REFLIST_FOREACH = 1\n"
+            "    private boolean colgramHasVisibleParentView() {\n"
+            "        if (parentViews == null || parentViews.isEmpty()) {\n"
+            "            return true;\n"
+            "        }\n"
+            "        boolean visible = false;\n"
+            "        for (org.telegram.ui.Components.ImageReceiver ir : parentViews) {\n"
+            "            if (ir != null) {\n"
+            "                android.view.View pv = ir.getParentView();\n"
+            "                if (pv != null && pv.isAttachedToWindow() && pv.getVisibility() == android.view.View.VISIBLE && pv.isShown()) {\n"
+            "                    visible = true;\n"
+            "                }\n"
+            "            }\n"
+            "        }\n"
+            "        return visible;\n"
+            "    }\n"
+            "\n"
             "    private boolean colgramShouldPauseDecorativeNow() {\n"
             "        if (!colgramIsDecorativeLoop() || renderingBitmap == null) {\n"
             "            return false;\n"
@@ -914,6 +1008,12 @@ def _patch_rlottie_and_emoji(repo_path: str, eol_patch_fn=None) -> bool:
             "        if (ctx == null) {\n"
             "            return false;\n"
             "        }\n"
+            "        boolean warmOrCoolLock = org.colgram.core.ColgramPowerGuard.isWarmOrHotThermal(ctx)\n"
+            "                || org.colgram.core.ColgramPowerGuard.isCoolLockActive(ctx)\n"
+            "                || org.colgram.core.ColgramPowerGuard.isThermalThrottled(ctx);\n"
+            "        if (warmOrCoolLock && !colgramHasVisibleParentView()) {\n"
+            "            return true;\n"
+            "        }\n"
             "        return org.colgram.core.ColgramOptimizer.getEcoMode(ctx) == org.colgram.core.ColgramOptimizer.ECO_ULTRA\n"
             "                || org.colgram.core.ColgramPowerGuard.isDeviceIdle(ctx)\n"
             "                || !org.colgram.core.ColgramPowerGuard.isScreenInteractive(ctx)\n"
@@ -921,6 +1021,163 @@ def _patch_rlottie_and_emoji(repo_path: str, eol_patch_fn=None) -> bool:
             "    }",
             "RLottieDrawable pause when paused or occluded by fullscreen overlay (CG64 CG62-safe)",
             marker="COLGRAM_CG64_CRYOCORE_RLOTTIE_OCCLUDE = 1",
+            eol_patch_fn=eol_patch_fn,
+        )
+
+        # Also upgrade already-patched trees (without warm thermal cap / off-screen decorative pause)
+        changed |= _patch_if_present(
+            rl_path,
+            [
+                "    private boolean colgramShouldPauseDecorativeNow() {\n"
+                "        if (!colgramIsDecorativeLoop() || renderingBitmap == null) {\n"
+                "            return false;\n"
+                "        }\n"
+                "        // colgram-cg62-rlottie-interactive-keepalive\n"
+                "        if (org.telegram.messenger.ApplicationLoader.mainInterfacePaused || colgramIsOccludedByFullscreenOverlay()) {\n"
+                "            return true;\n"
+                "        }\n"
+                "        android.content.Context ctx = org.telegram.messenger.ApplicationLoader.applicationContext;\n"
+                "        if (ctx == null) {\n"
+                "            return false;\n"
+                "        }\n"
+                "        return org.colgram.core.ColgramOptimizer.getEcoMode(ctx) == org.colgram.core.ColgramOptimizer.ECO_ULTRA\n"
+                "                || org.colgram.core.ColgramPowerGuard.isDeviceIdle(ctx)\n"
+                "                || !org.colgram.core.ColgramPowerGuard.isScreenInteractive(ctx)\n"
+                "                || org.colgram.core.ColgramPowerGuard.isPowerSaveMode(ctx);\n"
+                "    }",
+            ],
+            "    // COLGRAM_CG64_CRYOCORE_RLOTTIE_THERMAL_V2 = 1\n"
+            "    // COLGRAM_CG64_CRYOCORE_RLOTTIE_REFLIST_FOREACH = 1\n"
+            "    private boolean colgramHasVisibleParentView() {\n"
+            "        if (parentViews == null || parentViews.isEmpty()) {\n"
+            "            return true;\n"
+            "        }\n"
+            "        boolean visible = false;\n"
+            "        for (org.telegram.ui.Components.ImageReceiver ir : parentViews) {\n"
+            "            if (ir != null) {\n"
+            "                android.view.View pv = ir.getParentView();\n"
+            "                if (pv != null && pv.isAttachedToWindow() && pv.getVisibility() == android.view.View.VISIBLE && pv.isShown()) {\n"
+            "                    visible = true;\n"
+            "                }\n"
+            "            }\n"
+            "        }\n"
+            "        return visible;\n"
+            "    }\n"
+            "\n"
+            "    private boolean colgramShouldPauseDecorativeNow() {\n"
+            "        if (!colgramIsDecorativeLoop() || renderingBitmap == null) {\n"
+            "            return false;\n"
+            "        }\n"
+            "        // colgram-cg62-rlottie-interactive-keepalive\n"
+            "        if (org.telegram.messenger.ApplicationLoader.mainInterfacePaused || colgramIsOccludedByFullscreenOverlay()) {\n"
+            "            return true;\n"
+            "        }\n"
+            "        android.content.Context ctx = org.telegram.messenger.ApplicationLoader.applicationContext;\n"
+            "        if (ctx == null) {\n"
+            "            return false;\n"
+            "        }\n"
+            "        boolean warmOrCoolLock = org.colgram.core.ColgramPowerGuard.isWarmOrHotThermal(ctx)\n"
+            "                || org.colgram.core.ColgramPowerGuard.isCoolLockActive(ctx)\n"
+            "                || org.colgram.core.ColgramPowerGuard.isThermalThrottled(ctx);\n"
+            "        if (warmOrCoolLock && !colgramHasVisibleParentView()) {\n"
+            "            return true;\n"
+            "        }\n"
+            "        return org.colgram.core.ColgramOptimizer.getEcoMode(ctx) == org.colgram.core.ColgramOptimizer.ECO_ULTRA\n"
+            "                || org.colgram.core.ColgramPowerGuard.isDeviceIdle(ctx)\n"
+            "                || !org.colgram.core.ColgramPowerGuard.isScreenInteractive(ctx)\n"
+            "                || org.colgram.core.ColgramPowerGuard.isPowerSaveMode(ctx);\n"
+            "    }",
+            "RLottieDrawable pause off-screen decorative rows when warm/hot (CG64 thermal v2)",
+            marker="COLGRAM_CG64_CRYOCORE_RLOTTIE_THERMAL_V2 = 1",
+            eol_patch_fn=eol_patch_fn,
+        )
+
+        # Upgrade previously patched ReferenceList index loop (compile error + deadlock on early return)
+        changed |= _patch_if_present(
+            rl_path,
+            [
+                "    private boolean colgramHasVisibleParentView() {\n"
+                "        if (parentViews == null || parentViews.isEmpty()) {\n"
+                "            return true;\n"
+                "        }\n"
+                "        for (int i = 0, n = parentViews.size(); i < n; i++) {\n"
+                "            org.telegram.ui.Components.ImageReceiver ir = parentViews.get(i);\n"
+                "            if (ir != null) {\n"
+                "                android.view.View pv = ir.getParentView();\n"
+                "                if (pv != null && pv.isAttachedToWindow() && pv.getVisibility() == android.view.View.VISIBLE && pv.isShown()) {\n"
+                "                    return true;\n"
+                "                }\n"
+                "            }\n"
+                "        }\n"
+                "        return false;\n"
+                "    }",
+            ],
+            "    // COLGRAM_CG64_CRYOCORE_RLOTTIE_REFLIST_FOREACH = 1\n"
+            "    private boolean colgramHasVisibleParentView() {\n"
+            "        if (parentViews == null || parentViews.isEmpty()) {\n"
+            "            return true;\n"
+            "        }\n"
+            "        boolean visible = false;\n"
+            "        for (org.telegram.ui.Components.ImageReceiver ir : parentViews) {\n"
+            "            if (ir != null) {\n"
+            "                android.view.View pv = ir.getParentView();\n"
+            "                if (pv != null && pv.isAttachedToWindow() && pv.getVisibility() == android.view.View.VISIBLE && pv.isShown()) {\n"
+            "                    visible = true;\n"
+            "                }\n"
+            "            }\n"
+            "        }\n"
+            "        return visible;\n"
+            "    }",
+            "RLottieDrawable iterate parentViews ReferenceList via full for-each (no deadlock)",
+            marker="COLGRAM_CG64_CRYOCORE_RLOTTIE_REFLIST_FOREACH = 1",
+            eol_patch_fn=eol_patch_fn,
+        )
+
+        # Restore thermal 20-30fps cap on warm/hot devices (33ms ~30fps warm/Cool-Lock, 50ms ~20fps hot/ultra/powersave)
+        changed |= _patch_once(
+            rl_path,
+            [
+                "    private long colgramDecorativeMinIntervalMs() {\n"
+                "        if (!colgramIsDecorativeLoop() || renderingBitmap == null) {\n"
+                "            return 0L;\n"
+                "        }\n"
+                "        android.content.Context ctx = org.telegram.messenger.ApplicationLoader.applicationContext;\n"
+                "        if (ctx == null) {\n"
+                "            return 0L;\n"
+                "        }\n"
+                "        if (org.colgram.core.ColgramOptimizer.getEcoMode(ctx) == org.colgram.core.ColgramOptimizer.ECO_ULTRA\n"
+                "                || org.colgram.core.ColgramPowerGuard.isDeviceIdle(ctx)\n"
+                "                || !org.colgram.core.ColgramPowerGuard.isScreenInteractive(ctx)\n"
+                "                || org.colgram.core.ColgramPowerGuard.isPowerSaveMode(ctx)) {\n"
+                "            long intervalMs = org.colgram.core.ColgramOptimizer.getRecommendedDecorativeFpsIntervalMs(ctx);\n"
+                "            return intervalMs > 16L ? intervalMs : 0L;\n"
+                "        }\n"
+                "        return 0L;\n"
+                "    }",
+            ],
+            "    // COLGRAM_CG64_CRYOCORE_RLOTTIE_FPS_CAP = 1\n"
+            "    private long colgramDecorativeMinIntervalMs() {\n"
+            "        if (!colgramIsDecorativeLoop() || renderingBitmap == null) {\n"
+            "            return 0L;\n"
+            "        }\n"
+            "        android.content.Context ctx = org.telegram.messenger.ApplicationLoader.applicationContext;\n"
+            "        if (ctx == null) {\n"
+            "            return 0L;\n"
+            "        }\n"
+            "        if (org.colgram.core.ColgramOptimizer.getEcoMode(ctx) == org.colgram.core.ColgramOptimizer.ECO_ULTRA\n"
+            "                || org.colgram.core.ColgramPowerGuard.isDeviceIdle(ctx)\n"
+            "                || !org.colgram.core.ColgramPowerGuard.isScreenInteractive(ctx)\n"
+            "                || org.colgram.core.ColgramPowerGuard.isPowerSaveMode(ctx)\n"
+            "                || org.colgram.core.ColgramPowerGuard.isThermalThrottled(ctx)\n"
+            "                || org.colgram.core.ColgramPowerGuard.isWarmOrHotThermal(ctx)\n"
+            "                || org.colgram.core.ColgramPowerGuard.isCoolLockActive(ctx)) {\n"
+            "            long intervalMs = org.colgram.core.ColgramOptimizer.getRecommendedDecorativeFpsIntervalMs(ctx);\n"
+            "            return intervalMs > 16L ? intervalMs : 33L;\n"
+            "        }\n"
+            "        return 0L;\n"
+            "    }",
+            "RLottieDrawable restore thermal 20-30fps cap on warm/Cool-Lock/hot devices (CG64)",
+            marker="COLGRAM_CG64_CRYOCORE_RLOTTIE_FPS_CAP = 1",
             eol_patch_fn=eol_patch_fn,
         )
 
@@ -1407,6 +1664,46 @@ def _patch_dialog_stories_cell_overlay(repo_path: str, eol_patch_fn=None) -> boo
     return changed
 
 
+def _patch_short_poll_clamp(repo_path: str, eol_patch_fn=None) -> bool:
+    path = os.path.join(
+        repo_path,
+        "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger",
+        "MessagesController.java",
+    )
+    if not os.path.isfile(path):
+        return False
+    changed = False
+    changed |= _patch_once(
+        path,
+        [
+            "                        if (colgramDeadSec - colgramNowSec > 12 && !ApplicationLoader.mainInterfacePaused) {\n"
+            "                            shortPollChannels.put(chat.id, colgramNowSec + 12);",
+        ],
+        "                        // COLGRAM_CG64_CRYOCORE_SHORT_POLL_30S = 1\n"
+        "                        if (colgramDeadSec - colgramNowSec > 30 && !ApplicationLoader.mainInterfacePaused) {\n"
+        "                            shortPollChannels.put(chat.id, colgramNowSec + 30);",
+        "MessagesController raise startShortPoll foreground clamp 12s -> 30s (CG64 thermal)",
+        marker="COLGRAM_CG64_CRYOCORE_SHORT_POLL_30S = 1",
+        eol_patch_fn=eol_patch_fn,
+    )
+    changed |= _patch_once(
+        path,
+        [
+            "                            if (needShortPollChannels.indexOfKey(channelId) >= 0 && !ApplicationLoader.mainInterfacePaused && colgramTimeout > 12) {\n"
+            "                                colgramTimeout = 12;\n"
+            "                            }",
+        ],
+        "                            // COLGRAM_CG64_CRYOCORE_SHORT_POLL_CAP_30S = 1\n"
+        "                            if (needShortPollChannels.indexOfKey(channelId) >= 0 && !ApplicationLoader.mainInterfacePaused && colgramTimeout > 30) {\n"
+        "                                colgramTimeout = 30;\n"
+        "                            }",
+        "MessagesController raise getChannelDifference foreground clamp 12s -> 30s (CG64 thermal)",
+        marker="COLGRAM_CG64_CRYOCORE_SHORT_POLL_CAP_30S = 1",
+        eol_patch_fn=eol_patch_fn,
+    )
+    return changed
+
+
 def apply_cg64_cryocore_patches(repo_path: str, eol_patch_fn=None) -> bool:
     """Apply all CG64 CryoDisplay, Koliti orb init, and CG64.5 ActionBar/shield patches idempotently."""
     changed = False
@@ -1415,6 +1712,7 @@ def apply_cg64_cryocore_patches(repo_path: str, eol_patch_fn=None) -> bool:
     changed |= _patch_adaptive_hz_hooks(repo_path, eol_patch_fn=eol_patch_fn)
     changed |= _patch_blur3_and_liquid_glass(repo_path, eol_patch_fn=eol_patch_fn)
     changed |= _patch_rlottie_and_emoji(repo_path, eol_patch_fn=eol_patch_fn)
+    changed |= _patch_short_poll_clamp(repo_path, eol_patch_fn=eol_patch_fn)
     changed |= _patch_dialog_cell_savelayer(repo_path, eol_patch_fn=eol_patch_fn)
     changed |= _patch_chat_activity(repo_path, eol_patch_fn=eol_patch_fn)
     changed |= _patch_dialogs_proxy_button(repo_path, eol_patch_fn=eol_patch_fn)

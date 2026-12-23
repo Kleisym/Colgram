@@ -541,14 +541,29 @@ public class ColgramProxyManager {
         return isNetPulseV2() && !isExternalRemoteProxyActive();
     }
 
-    /** CG63/CG64.5: V2 Updating/Unreachable watchdog thresholds & automatic V2->V1 fallback cooldown. */
-    static final long V2_UPDATING_REAP_STALL_MS = 12_000L;
-    static final long V2_UPDATING_ROTATE_STALL_MS = 30_000L;
+    /** CG63/CG64.5/CG64.7: V2 Updating/Connecting/Unreachable watchdog thresholds & per-topology V2->V1 fallback pins. */
+    static final long V2_UPDATING_REAP_STALL_MS = 22_000L;
+    static final long V2_UPDATING_ROTATE_STALL_MS = 40_000L;
+    static final long V2_SLOT0_SYNC_RX_GUARD_MS = 10_000L;
+    static final long V2_CONNECTING_REAP_STALL_MS = 12_000L;
+    static final long V2_CONNECTING_ROTATE_STALL_MS = 20_000L;
+    static final long V2_CONNECTING_FALLBACK_STALL_MS = 30_000L;
     static final long V2_UNREACHABLE_DIAL_FALLBACK_STALL_MS = 12_000L;
     static final long V2_CONNECTED_RESET_GRACE_MS = 6_000L;
     static final long V2_UPDATING_REAP_COOLDOWN_MS = 10_000L;
     static final long V2_UPDATING_ROTATE_COOLDOWN_MS = 20_000L;
+    static final long V2_CONNECTING_REAP_COOLDOWN_MS = 8_000L;
+    static final long V2_CONNECTING_ROTATE_COOLDOWN_MS = 10_000L;
     static final long V2_DEGRADED_V1_FALLBACK_COOLDOWN_MS = 15L * 60L * 1000L;
+    static final long[] V2_FALLBACK_BACKOFF_MS = {
+        15L * 60L * 1000L,      // 15m
+        60L * 60L * 1000L,      // 1h
+        6L * 60L * 60L * 1000L  // 6h
+    };
+    static final int V2_FALLBACK_STICKY_LEVEL = 3;
+    static final int V2_PROXY_ERROR_ROTATE_STREAK = 3;
+    static final int V2_PROXY_ERROR_FALLBACK_STREAK = 6;
+    static final long V2_PROXY_ERROR_WINDOW_MS = 20_000L;
     static final long V2_EXT_PROXY_STALL_PROBE_COOLDOWN_MS = 10_000L;
     private static volatile long v2UpdatingStallSinceMs = 0L;
     private static volatile long v2ConnectedSinceMs = 0L;
@@ -557,18 +572,155 @@ public class ColgramProxyManager {
     private static volatile int v2UpdatingRecoveryCycles = 0;
     private static volatile int v2UpdatingRotateCycles = 0;
     private static volatile long lastV2ExtProxyProbeAtMs = 0L;
+    private static volatile long lastV2LocalProxyErrorAtMs = 0L;
+    private static final java.util.concurrent.atomic.AtomicInteger v2LocalProxyErrorStreak =
+            new java.util.concurrent.atomic.AtomicInteger(0);
     private static final AtomicBoolean v2V1TransitionInFlight = new AtomicBoolean(false);
+
+    static final class V2FallbackPin {
+        final String fingerprint;
+        final int level;
+        final long cooldownUntilMs;
+        final boolean sticky;
+        final String reason;
+
+        V2FallbackPin(String fingerprint, int level, long cooldownUntilMs, boolean sticky, String reason) {
+            this.fingerprint = fingerprint;
+            this.level = level;
+            this.cooldownUntilMs = cooldownUntilMs;
+            this.sticky = sticky;
+            this.reason = reason != null ? reason : "";
+        }
+    }
+
+    private static final java.util.concurrent.ConcurrentHashMap<String, V2FallbackPin> v2FallbackPins =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static volatile String activeV2FallbackFingerprint = "";
+
+    static String buildV2TopologyFingerprint(boolean cellular, String ifaceName, boolean vpnActive) {
+        return ColgramNetworkWinnerCache.buildFingerprint(cellular, ifaceName, vpnActive);
+    }
+
+    static String currentV2TopologyFingerprint() {
+        return buildV2TopologyFingerprint(
+                ColgramDpiBypass.isCellularNetwork(),
+                lastConfirmedIface,
+                NetworkCallbackBridge.lastThirdPartyVpnActive);
+    }
+
+    static long computeV2FallbackCooldownMs(int level) {
+        if (level < 0) return V2_FALLBACK_BACKOFF_MS[0];
+        if (level < V2_FALLBACK_BACKOFF_MS.length) return V2_FALLBACK_BACKOFF_MS[level];
+        return Long.MAX_VALUE;
+    }
+
+    static long engageV2FallbackPinForFingerprint(String fingerprint, long nowElapsedMs, String reason) {
+        String fp = (fingerprint != null && !fingerprint.isEmpty()) ? fingerprint : "default";
+        V2FallbackPin prev = v2FallbackPins.get(fp);
+        int nextLevel = prev == null ? 0 : Math.min(V2_FALLBACK_STICKY_LEVEL, prev.level + 1);
+        long cooldownMs = computeV2FallbackCooldownMs(nextLevel);
+        boolean sticky = (cooldownMs == Long.MAX_VALUE);
+        long until = sticky ? Long.MAX_VALUE : (Math.max(0L, nowElapsedMs) + cooldownMs);
+        v2FallbackPins.put(fp, new V2FallbackPin(fp, nextLevel, until, sticky, reason));
+        activeV2FallbackFingerprint = fp;
+        return cooldownMs;
+    }
+
+    static V2FallbackPin getV2FallbackPinForTest(String fingerprint) {
+        return v2FallbackPins.get(fingerprint);
+    }
+
+    static void clearV2FallbackPinsForTest() {
+        v2FallbackPins.clear();
+        activeV2FallbackFingerprint = "";
+        v2LocalProxyErrorStreak.set(0);
+        lastV2LocalProxyErrorAtMs = 0L;
+    }
+
+    static boolean shouldRestoreV2FromFallback(String oldFingerprint,
+                                               String newFingerprint,
+                                               boolean explicitUserRecheck,
+                                               long nowElapsedMs) {
+        String oldFp = (oldFingerprint != null && !oldFingerprint.isEmpty())
+                ? oldFingerprint : activeV2FallbackFingerprint;
+        if (explicitUserRecheck) {
+            v2FallbackPins.clear();
+            activeV2FallbackFingerprint = "";
+            v2LocalProxyErrorStreak.set(0);
+            return true;
+        }
+        if (oldFp != null && !oldFp.isEmpty()
+                && newFingerprint != null && !newFingerprint.isEmpty()
+                && !oldFp.equals(newFingerprint)) {
+            return true;
+        }
+        V2FallbackPin pin = (oldFp != null && !oldFp.isEmpty()) ? v2FallbackPins.get(oldFp) : null;
+        if (pin == null) {
+            return true;
+        }
+        if (pin.sticky) {
+            return false;
+        }
+        return nowElapsedMs >= pin.cooldownUntilMs;
+    }
 
     private static void resetV2UpdatingWatchdogState() {
         v2UpdatingStallSinceMs = 0L;
         v2ConnectedSinceMs = 0L;
         v2UpdatingRecoveryCycles = 0;
         v2UpdatingRotateCycles = 0;
+        v2LocalProxyErrorStreak.set(0);
     }
 
     /**
-     * CG63: Clean, reversible transition from V2 MASQUE to V1 direct TLS/WSS DPI bypass when
-     * Cloudflare edges repeatedly fail (<64 KB TSPU cap / stuck Updating across rotations).
+     * Escalates native {@code ConnectionsManager.onProxyError()} callbacks under V2 loopback
+     * when consecutive errors arrive with 0 Main-DC flow RX (replaces bare H2 PING wake no-op).
+     */
+    public static void onV2LocalProxyError() {
+        boolean hasMainDcRx = false;
+        try {
+            hasMainDcRx = org.colgram.core.net.MasqueH2Engine.hasRecentMainDcFlowRxWithin(8_000L);
+        } catch (Throwable ignored) {}
+        if (hasMainDcRx) {
+            v2LocalProxyErrorStreak.set(0);
+            try { org.colgram.core.net.MasqueH2Engine.onWakePulse(); } catch (Throwable ignored) {}
+            return;
+        }
+        boolean engineReadyForErrorCounting = false;
+        try {
+            engineReadyForErrorCounting = org.colgram.core.net.MasqueH2Engine.isBound()
+                    && (org.colgram.core.net.MasqueH2Engine.isConnected()
+                        || org.colgram.core.net.MasqueH2Engine.isPersistentFailure());
+        } catch (Throwable ignored) {}
+        if (!engineReadyForErrorCounting) {
+            try { org.colgram.core.net.MasqueH2Engine.onWakePulse(); } catch (Throwable ignored) {}
+            return;
+        }
+        long now = safeClockMs();
+        long prev = lastV2LocalProxyErrorAtMs;
+        if (prev > 0L && now >= prev && (now - prev) > V2_PROXY_ERROR_WINDOW_MS) {
+            v2LocalProxyErrorStreak.set(0);
+        }
+        lastV2LocalProxyErrorAtMs = now;
+        int streak = v2LocalProxyErrorStreak.incrementAndGet();
+        if (streak >= V2_PROXY_ERROR_FALLBACK_STREAK && appContext != null) {
+            v2LocalProxyErrorStreak.set(0);
+            triggerV2AutoFallbackToV1(appContext, "v2-proxy-errors-0rx");
+            return;
+        }
+        if (streak >= V2_PROXY_ERROR_ROTATE_STREAK) {
+            try {
+                org.colgram.core.net.MasqueH2Engine.forceRotateCarrier("v2-proxy-error-streak-" + streak);
+            } catch (Throwable ignored) {}
+            return;
+        }
+        try { org.colgram.core.net.MasqueH2Engine.onWakePulse(); } catch (Throwable ignored) {}
+    }
+
+    /**
+     * CG63/CG64.7: Clean, reversible transition from V2 MASQUE to V1 direct TLS/WSS DPI bypass
+     * pinned per network topology fingerprint with exponential cooldown (15m -> 1h -> 6h -> sticky).
+     * Recovery discard/resume/getDifference runs strictly AFTER ensureLocalBaseRoute(ctx) finishes.
      */
     private static void triggerV2AutoFallbackToV1(final Context ctx, final String reason) {
         if (ctx == null || ColgramDpiBypass.isV2RuntimeFallbackActive()) return;
@@ -584,13 +736,22 @@ public class ColgramProxyManager {
                         || ColgramConfig.isWarpEnabled() || ColgramWarpTunnel.isUp()) {
                     return;
                 }
+                final String fp = currentV2TopologyFingerprint();
+                final long cooldownMs = engageV2FallbackPinForFingerprint(fp, safeClockMs(), reason);
                 Log.w(TAG, "CG63 triggering automatic V2->V1 direct TLS/WSS fallback (reason=" + reason
-                        + ", cooldownMs=" + V2_DEGRADED_V1_FALLBACK_COOLDOWN_MS + ")");
+                        + ", fp=" + fp
+                        + ", cooldownMs=" + (cooldownMs == Long.MAX_VALUE ? "STICKY" : String.valueOf(cooldownMs)) + ")");
                 stopV2OverlayWatchdog();
                 resetV2UpdatingWatchdogState();
-                boolean v1Bound = ColgramDpiBypass.engageV2RuntimeFallbackToV1(
-                        V2_DEGRADED_V1_FALLBACK_COOLDOWN_MS, reason);
+                boolean v1Bound = ColgramDpiBypass.engageV2RuntimeFallbackToV1(cooldownMs, reason);
                 try { ColgramTelegramWsBridge.warmUp(); } catch (Throwable ignored) {}
+                final Runnable postAttachRecovery = () -> executor.execute(() -> {
+                    ensureLocalWatchSchedulerRunning();
+                    ensurePeriodicSchedulersRunning();
+                    tgnetDiscardStaleConnections("cg63-v2-fallback-v1:" + reason);
+                    tgnetSoftResume("cg63-v2-fallback-v1:" + reason);
+                    triggerMessagesControllerDifferenceRecovery();
+                });
                 if (v1Bound && !shouldDetachLocalBaseForOverlay(ctx)) {
                     Runnable attachV1 = () -> {
                         try {
@@ -602,16 +763,16 @@ public class ColgramProxyManager {
                             }
                             proxySelectionStatus = "Автопереход на прямой обход (WSS/DPI)";
                             notifyProxySettingsChanged();
-                        } catch (Throwable ignored) {}
+                        } catch (Throwable ignored) {
+                        } finally {
+                            postAttachRecovery.run();
+                        }
                     };
                     if (mainHandler != null) mainHandler.post(attachV1);
                     else attachV1.run();
+                } else {
+                    postAttachRecovery.run();
                 }
-                ensureLocalWatchSchedulerRunning();
-                ensurePeriodicSchedulersRunning();
-                tgnetDiscardStaleConnections("cg63-v2-fallback-v1:" + reason);
-                tgnetSoftResume("cg63-v2-fallback-v1:" + reason);
-                triggerMessagesControllerDifferenceRecovery();
             } catch (Throwable t) {
                 Log.w(TAG, "CG63 V2->V1 auto-fallback failed: " + t);
             } finally {
@@ -621,19 +782,34 @@ public class ColgramProxyManager {
     }
 
     /**
-     * CG63: Reverses an automatic V2->V1 runtime fallback when the network changes or cooldown expires.
+     * CG63/CG64.7: Reverses an automatic V2->V1 runtime fallback ONLY on real topology change,
+     * expired non-sticky cooldown, or explicit user recheck (never transient handle/wasLost flips).
      */
     private static void restoreV2FromRuntimeFallbackIfNeeded(final String reason) {
+        restoreV2FromRuntimeFallbackIfNeeded(reason, currentV2TopologyFingerprint(), false);
+    }
+
+    private static void restoreV2FromRuntimeFallbackIfNeeded(final String reason,
+                                                             final String targetFingerprint,
+                                                             final boolean explicitUserRecheck) {
         if (!ColgramDpiBypass.isV2RuntimeFallbackActive()) return;
         if (!ColgramConfig.isNetPulseMobileV2Enabled()) {
+            v2FallbackPins.clear();
+            activeV2FallbackFingerprint = "";
+            v2LocalProxyErrorStreak.set(0);
             ColgramDpiBypass.clearV2RuntimeFallbackToV1("v2-disabled");
+            return;
+        }
+        if (!shouldRestoreV2FromFallback(
+                activeV2FallbackFingerprint, targetFingerprint, explicitUserRecheck, safeClockMs())) {
             return;
         }
         if (!v2V1TransitionInFlight.compareAndSet(false, true)) return;
         executor.execute(() -> {
             try {
                 if (!ColgramDpiBypass.isV2RuntimeFallbackActive()) return;
-                Log.i(TAG, "CG63 restoring NetPulse V2 from temporary V1 fallback (reason=" + reason + ")");
+                Log.i(TAG, "CG63 restoring NetPulse V2 from temporary V1 fallback (reason=" + reason
+                        + ", fp=" + targetFingerprint + ", explicit=" + explicitUserRecheck + ")");
                 stopBackgroundFeedScraping();
                 synchronized (periodicTasksLock) {
                     if (localRouteWatchTask != null) {
@@ -764,6 +940,37 @@ public class ColgramProxyManager {
             return "masque-all-edges-degraded";
         }
         return null;
+    }
+
+    static int evaluateV2ConnectingStallAction(
+            int tgState,
+            long stallMs,
+            boolean hasRecentMainDcRx,
+            int recoveryCycles,
+            int rotateCycles,
+            long lastReapAtMs,
+            long lastRotateAtMs,
+            long nowElapsed) {
+        if (tgState != TG_STATE_CONNECTING_TO_PROXY && tgState != TG_STATE_CONNECTING) {
+            return V2_UPDATING_ACTION_NONE;
+        }
+        if (hasRecentMainDcRx) {
+            return V2_UPDATING_ACTION_NONE;
+        }
+        if (stallMs >= V2_CONNECTING_FALLBACK_STALL_MS) {
+            return V2_UPDATING_ACTION_FALLBACK_V1;
+        }
+        boolean rotateReady = lastRotateAtMs <= 0L || nowElapsed < lastRotateAtMs
+                || (nowElapsed - lastRotateAtMs) >= V2_CONNECTING_ROTATE_COOLDOWN_MS;
+        if (stallMs >= V2_CONNECTING_ROTATE_STALL_MS && rotateReady) {
+            return V2_UPDATING_ACTION_ROTATE_CARRIER;
+        }
+        boolean reapReady = lastReapAtMs <= 0L || nowElapsed < lastReapAtMs
+                || (nowElapsed - lastReapAtMs) >= V2_CONNECTING_REAP_COOLDOWN_MS;
+        if (stallMs >= V2_CONNECTING_REAP_STALL_MS && reapReady) {
+            return V2_UPDATING_ACTION_REAP_AND_RESUME;
+        }
+        return V2_UPDATING_ACTION_NONE;
     }
 
     static int evaluateV2UpdatingWatchdogAction(
@@ -1231,6 +1438,7 @@ public class ColgramProxyManager {
         // or tears down sessions twice on cold start.
         if (isNetPulseV2()) {
             try { ColgramDpiBypass.setAppContext(appContext); } catch (Throwable t) { Log.e(TAG, "DPI setAppContext failed", t); }
+            try { ColgramTelegramDcAddresses.init(appContext); } catch (Throwable t) { Log.e(TAG, "V2 DcAddresses init failed", t); }
             boolean coldThirdPartyVpn = false;
             Network coldPhysNet = null;
             long coldPhysHandle = 0L;
@@ -2291,13 +2499,17 @@ public class ColgramProxyManager {
                         lastNetworkValidated = validated;
                         if (!newIface.isEmpty()) lastConfirmedIface = newIface;
                         if (!linkSig.isEmpty()) lastLinkSignature = linkSig;
+                        String newTopologyFp = buildV2TopologyFingerprint(
+                                ColgramDpiBypass.isCellularNetwork(),
+                                lastConfirmedIface,
+                                lastThirdPartyVpnActive);
                         publishNetworkWinnerFingerprint(
                                 ColgramDpiBypass.isCellularNetwork(),
                                 lastConfirmedIface,
                                 lastThirdPartyVpnActive);
-                        boolean topologyChangedForFallback = handleChanged || crossTransport || linkChanged || wasLost;
-                        if (topologyChangedForFallback && ColgramDpiBypass.isV2RuntimeFallbackActive()) {
-                            restoreV2FromRuntimeFallbackIfNeeded("network-available-topology");
+                        boolean realTopologyChanged = crossTransport || linkChanged;
+                        if (realTopologyChanged && ColgramDpiBypass.isV2RuntimeFallbackActive()) {
+                            restoreV2FromRuntimeFallbackIfNeeded("network-available-topology", newTopologyFp, false);
                         }
                         if (isNetPulseV2()) {
                             clearOwnWarpVpnStoppingIfNoVpnActive(manager);
@@ -2541,8 +2753,10 @@ public class ColgramProxyManager {
                         lastCapNetworkHandle = handle;
                         lastCapTransportMask = transportMask;
                         lastCapValidated = validated;
-                        if ((crossTransport || handleChanged || wasLost) && ColgramDpiBypass.isV2RuntimeFallbackActive()) {
-                            restoreV2FromRuntimeFallbackIfNeeded("network-caps-topology");
+                        if (crossTransport && ColgramDpiBypass.isV2RuntimeFallbackActive()) {
+                            String capsTopologyFp = buildV2TopologyFingerprint(
+                                    cellular, lastConfirmedIface, lastThirdPartyVpnActive);
+                            restoreV2FromRuntimeFallbackIfNeeded("network-caps-topology", capsTopologyFp, false);
                         }
                         if (isNetPulseV2()) {
                             initialNetworkSeen = true;
@@ -3862,7 +4076,7 @@ public class ColgramProxyManager {
     private static volatile boolean v2OverlayWatchdogActive = false;
     static final long WATCHDOG_ACTIVE_PERIOD_SEC = 8L;
     static final long WATCHDOG_IDLE_THROTTLED_PERIOD_SEC = 12L;
-    static final long WATCHDOG_HEALTHY_CONNECTED_PERIOD_SEC = 20L;
+    static final long WATCHDOG_HEALTHY_CONNECTED_PERIOD_SEC = 60L;
     private static final boolean[] watchdogReapSilentFlag = new boolean[1];
     private static final boolean[] watchdogReapStalledFlag = new boolean[1];
 
@@ -4034,18 +4248,22 @@ public class ColgramProxyManager {
         boolean allEdgesDegraded = false;
         boolean persistentFailure = false;
         boolean dialFailurePersistent = false;
+        boolean missingV6Dc24Degraded = false;
         int consecutiveDialFails = 0;
         long unreachableDurationMs = 0L;
         boolean hasRecentMainDcRx = false;
+        boolean hasRecentSlot0Rx10s = false;
         boolean slot0HealthVerified = false;
         boolean carrierConnected = false;
         try {
             allEdgesDegraded = org.colgram.core.net.MasqueH2Engine.isAllEdgesDegraded();
             persistentFailure = org.colgram.core.net.MasqueH2Engine.isPersistentFailure();
+            missingV6Dc24Degraded = org.colgram.core.net.MasqueH2Engine.isMissingTunnelIpv6Degraded();
             consecutiveDialFails = org.colgram.core.net.MasqueH2Engine.getConsecutiveDialFailures();
             dialFailurePersistent = consecutiveDialFails >= 2;
             unreachableDurationMs = org.colgram.core.net.MasqueH2Engine.getUnreachableDurationMs();
             hasRecentMainDcRx = org.colgram.core.net.MasqueH2Engine.hasRecentMainDcFlowRxWithin(8_000L);
+            hasRecentSlot0Rx10s = org.colgram.core.net.MasqueH2Engine.hasRecentSlot0FlowRxWithin(V2_SLOT0_SYNC_RX_GUARD_MS);
             slot0HealthVerified = org.colgram.core.net.MasqueH2Engine.isSlot0HealthVerified();
             carrierConnected = org.colgram.core.net.MasqueH2Engine.isConnected();
         } catch (Throwable ignored) {}
@@ -4079,13 +4297,19 @@ public class ColgramProxyManager {
 
         if (isV2FallbackEligibleTgState(state)) {
             boolean activelyReceivingInUpdating = (state == TG_STATE_UPDATING)
-                    && hasRecentMainDcRx;
+                    && (hasRecentMainDcRx || hasRecentSlot0Rx10s);
             if (!activelyReceivingInUpdating && (v2UpdatingStallSinceMs == 0L || nowElapsed < v2UpdatingStallSinceMs)) {
                 v2UpdatingStallSinceMs = nowElapsed;
             }
             long currentStallMs = (v2UpdatingStallSinceMs > 0L && nowElapsed >= v2UpdatingStallSinceMs)
                     ? (nowElapsed - v2UpdatingStallSinceMs)
                     : 0L;
+            if (missingV6Dc24Degraded && !hasRecentMainDcRx && !hasRecentSlot0Rx10s) {
+                Log.w(TAG, "CG64.7 V2 watchdog: missing srcV6 with DC2/DC4 0-RX blackhole (state=" + state
+                        + ", stallMs=" + currentStallMs + "); auto-falling back to V1 direct TLS/WSS bypass");
+                triggerV2AutoFallbackToV1(ctx, "v2-missing-ipv6-dc24-blackhole");
+                return;
+            }
             String fallbackReason = evaluateV2PersistentFailureFallbackReason(
                     state,
                     persistentFailure,
@@ -4107,14 +4331,70 @@ public class ColgramProxyManager {
                 triggerV2AutoFallbackToV1(ctx, fallbackReason);
                 return;
             }
+            // Even when carrierConnected==true && !isPersistentFailure(), escalate stuck CONNECTING_TO_PROXY (4)
+            // / CONNECTING (1) with 0 Main-DC flow RX: 12s reap/wake -> 20s forceRotateCarrier -> 30s fallback.
+            if (state == TG_STATE_CONNECTING_TO_PROXY || state == TG_STATE_CONNECTING) {
+                if (hasRecentMainDcRx) {
+                    if (slot0HealthVerified) {
+                        resetV2UpdatingWatchdogState();
+                    }
+                    return;
+                }
+                int connAction = evaluateV2ConnectingStallAction(
+                        state,
+                        currentStallMs,
+                        false,
+                        v2UpdatingRecoveryCycles,
+                        v2UpdatingRotateCycles,
+                        lastV2UpdatingReapAtMs,
+                        lastV2UpdatingRotateAtMs,
+                        nowElapsed);
+                if (connAction == V2_UPDATING_ACTION_REAP_AND_RESUME) {
+                    lastV2UpdatingReapAtMs = nowElapsed;
+                    v2UpdatingRecoveryCycles++;
+                    final int cycle = v2UpdatingRecoveryCycles;
+                    Log.w(TAG, "CG64.7 V2 watchdog: state=" + state + " stuck " + currentStallMs
+                            + "ms with 0 Main-DC RX (carrierConnected=" + carrierConnected
+                            + ", cycle=" + cycle + "); reaping wedged flows + wake pulse");
+                    executor.execute(() -> {
+                        int reaped = 0;
+                        try {
+                            reaped = org.colgram.core.net.MasqueH2Engine.reapWedgedInteractiveFlows(V2_CONNECTING_REAP_STALL_MS);
+                            org.colgram.core.net.MasqueH2Engine.onWakePulse();
+                        } catch (Throwable ignored) {}
+                        tgnetSoftResume("v2-connecting-stall reaped=" + reaped + " cycle=" + cycle);
+                    });
+                } else if (connAction == V2_UPDATING_ACTION_ROTATE_CARRIER) {
+                    lastV2UpdatingRotateAtMs = nowElapsed;
+                    v2UpdatingRotateCycles++;
+                    final int rotCycle = v2UpdatingRotateCycles;
+                    Log.w(TAG, "CG64.7 V2 watchdog: state=" + state + " stuck " + currentStallMs
+                            + "ms (rotCycle=" + rotCycle + "); forcing MASQUE carrier rotation");
+                    executor.execute(() -> {
+                        try {
+                            org.colgram.core.net.MasqueH2Engine.forceRotateCarrier("v2-connecting-stuck");
+                        } catch (Throwable ignored) {}
+                        tgnetDiscardStaleConnections("v2-connecting-stuck-rotate");
+                        tgnetSoftResume("v2-connecting-stuck-rotate");
+                    });
+                } else if (connAction == V2_UPDATING_ACTION_FALLBACK_V1) {
+                    Log.w(TAG, "CG64.7 V2 watchdog: state=" + state + " stuck " + currentStallMs
+                            + "ms after reap+rotate; auto-falling back to V1 direct TLS/WSS bypass");
+                    triggerV2AutoFallbackToV1(ctx, "v2-connecting-stuck-fallback");
+                }
+                return;
+            }
         }
 
         if (state != TG_STATE_UPDATING) {
             return;
         }
-        if (hasRecentMainDcRx) {
+        // Protect large admin-group syncs (e.g. 5399 unread): skip discard while ANY flow on slot0 has RX within 10s.
+        if (hasRecentMainDcRx || hasRecentSlot0Rx10s) {
             if (slot0HealthVerified) {
                 resetV2UpdatingWatchdogState();
+            } else {
+                v2UpdatingStallSinceMs = 0L;
             }
             return;
         }
@@ -4845,9 +5125,10 @@ public class ColgramProxyManager {
 
     private static void connectionWatchdogTick() {
         if (isNetPulseV2()) return;
-        if (ColgramDpiBypass.isV2RuntimeFallbackExpired()) {
-            // Runtime fallback cooldown expired: restore NetPulse V2 cleanly.
-            restoreV2FromRuntimeFallbackIfNeeded("fallback-cooldown-expired");
+        if (ColgramDpiBypass.isV2RuntimeFallbackExpired()
+                && shouldRestoreV2FromFallback(activeV2FallbackFingerprint, currentV2TopologyFingerprint(), false, safeClockMs())) {
+            // Non-sticky runtime fallback cooldown expired: restore NetPulse V2 cleanly.
+            restoreV2FromRuntimeFallbackIfNeeded("fallback-cooldown-expired", currentV2TopologyFingerprint(), false);
             return;
         }
         Context ctx = appContext;
@@ -12708,8 +12989,11 @@ public static void reportProxyFailure() {
      */
     public static void recheckBypassListener() {
         lastSystemVpnCheckedAtMs = 0L;
+        v2FallbackPins.clear();
+        activeV2FallbackFingerprint = "";
+        v2LocalProxyErrorStreak.set(0);
         if (ColgramDpiBypass.isV2RuntimeFallbackActive() && ColgramConfig.isNetPulseMobileV2Enabled()) {
-            restoreV2FromRuntimeFallbackIfNeeded("user-recheck");
+            restoreV2FromRuntimeFallbackIfNeeded("user-recheck", currentV2TopologyFingerprint(), true);
             return;
         }
         if (isNetPulseV2()) {

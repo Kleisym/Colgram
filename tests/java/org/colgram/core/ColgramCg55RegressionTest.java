@@ -64,7 +64,7 @@ public final class ColgramCg55RegressionTest {
         String engineSrc = Files.readString(
                 Paths.get("colgram-core/src/main/java/org/colgram/core/net/MasqueH2Engine.java"),
                 StandardCharsets.UTF_8);
-        check(engineSrc.contains("carrier.verifyPostOpenPingBlocking(1_200L)"),
+        check(engineSrc.contains("carrier.verifyPostOpenPingBlocking(2_500L)"),
                 "MasqueH2Engine.trySingleEdge must probe H2 PING before accepting carrier");
         check(engineSrc.contains("\"zero-rx-probe-failed\""),
                 "MasqueH2Engine must reject blackholed CONNECT 200 carriers");

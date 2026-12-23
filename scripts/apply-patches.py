@@ -4964,13 +4964,50 @@ def inject_hooks(repo_path):
         "    }"
     )
 
-    cm_proxy_v2 = (
+    cm_proxy_v2_prev2 = (
         "    public static void onProxyError() {\n"
         "        // colgram-cg51-netpulse-v2-proxy-err\n"
         "        // colgram-cg63-v2-local-only-proxy-err\n"
         "        if (org.colgram.core.ColgramProxyManager.isV2LocalLoopbackRouteActive()) {\n"
         "            try {\n"
         "                org.colgram.core.net.MasqueH2Engine.onWakePulse();\n"
+        "            } catch (Throwable ignore) {\n"
+        "\n"
+        "            }\n"
+        "            return;\n"
+        "        }\n"
+        "        // Colgram: the native layer reports a proxy connection failure here, which is the\n"
+        "        // only signal that actually travelled the whole proxy path. Record it against the\n"
+        "        // applied entry, then rotate immediately instead of waiting for the health check.\n"
+        "        try {\n"
+        "            org.colgram.core.ColgramProxyManager.reportProxyFailure();\n"
+        "        } catch (Throwable ignore) {\n"
+        "\n"
+        "        }\n"
+        "        try {\n"
+        "            org.colgram.core.ColgramProxyManager.switchToNextProxy();\n"
+        "        } catch (Throwable ignore) {\n"
+        "\n"
+        "        }\n"
+        "        // The stock alert is his to see only when the proxy was his choice. A transport the\n"
+        "        // bypass picked - and is already replacing - must not pop a dialog on top of the\n"
+        "        // rotation that is fixing it.\n"
+        "        AndroidUtilities.runOnUIThread(() -> {\n"
+        "            if (org.colgram.core.ColgramProxyManager.shouldShowProxyAlert()) {\n"
+        "                NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.needShowAlert, 3);\n"
+        "            }\n"
+        "        });\n"
+        "    }"
+    )
+
+    cm_proxy_v2 = (
+        "    public static void onProxyError() {\n"
+        "        // colgram-cg51-netpulse-v2-proxy-err\n"
+        "        // colgram-cg63-v2-local-only-proxy-err\n"
+        "        // colgram-cg647-v2-proxy-err-escalate\n"
+        "        if (org.colgram.core.ColgramProxyManager.isV2LocalLoopbackRouteActive()) {\n"
+        "            try {\n"
+        "                org.colgram.core.ColgramProxyManager.onV2LocalProxyError();\n"
         "            } catch (Throwable ignore) {\n"
         "\n"
         "            }\n"
@@ -5009,12 +5046,20 @@ def inject_hooks(repo_path):
             "    public static void onProxyError() {\n",
             "    public static void onProxyError() {\n"
             "        if (ColgramGuestProxyService.inProbeProcess()) return;\n", 1)
+        guarded_v2_prev2 = cm_proxy_v2_prev2.replace(
+            "    public static void onProxyError() {\n",
+            "    public static void onProxyError() {\n"
+            "        if (ColgramGuestProxyService.inProbeProcess()) return;\n", 1)
         guarded_v2 = cm_proxy_v2.replace(
             "    public static void onProxyError() {\n",
             "    public static void onProxyError() {\n"
             "        if (ColgramGuestProxyService.inProbeProcess()) return;\n", 1)
-        if "// colgram-cg63-v2-local-only-proxy-err" in content:
+        if "// colgram-cg647-v2-proxy-err-escalate" in content:
             return CONVERGED
+        if guarded_v2_prev2 in content:
+            return content.replace(guarded_v2_prev2, guarded_v2, 1)
+        if cm_proxy_v2_prev2 in content:
+            return content.replace(cm_proxy_v2_prev2, cm_proxy_v2, 1)
         if guarded_v2_prev in content:
             return content.replace(guarded_v2_prev, guarded_v2, 1)
         if cm_proxy_v2_prev in content:
@@ -5034,8 +5079,8 @@ def inject_hooks(repo_path):
     patch_file(
         cm_file,
         proxy_error_hook,
-        "// colgram-cg63-v2-local-only-proxy-err",
-        "ConnectionsManager onProxyError V2 Local-Only WakePulse / External Proxy Failover (CG51+CG63)"
+        "// colgram-cg647-v2-proxy-err-escalate",
+        "ConnectionsManager onProxyError V2 Local-Only Escalation / External Proxy Failover (CG51+CG63+CG64.7)"
     )
 
     # 48. ChangeUsernameActivity.java -> Bot Username Notice Hook
@@ -23684,6 +23729,8 @@ def main():
     inject_cg57_runtime_and_manifest_patches(target_repo)
     from cg64_cryocore_patches import apply_cg64_cryocore_patches as inject_cg64_cryocore_patches
     inject_cg64_cryocore_patches(target_repo, eol_patch_fn=_patch_file_eol)
+    from cg65_antiping_patches import apply as inject_cg65_antiping_patches
+    inject_cg65_antiping_patches(target_repo, eol_patch_fn=_patch_file_eol)
     _cg64_koliti_orb_miss = "ChatActivity orb creation Koliti gate"
     if _cg64_koliti_orb_miss in PATCH_MISSES:
         _ca_file = os.path.join(target_repo, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "ChatActivity.java")

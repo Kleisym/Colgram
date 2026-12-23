@@ -3,7 +3,7 @@ package org.colgram.core;
 /** Generation-checked service verdicts, liveness guards, and UI control invariants. No Android dependencies, I/O or native loads. */
 public final class ColgramWarpState {
     public static final int STARTING = 0, UP = 1, FAILED = 2, STOPPED = 3, RECONNECTING = 4;
-    public static final long HEARTBEAT_TTL_MS = 150_000L;
+    public static final long HEARTBEAT_TTL_MS = 360_000L;
     /** Minimum outbound packet delta with 0 inbound replies required to count as a data-plane blackout strike. */
     public static final long BLACKOUT_MIN_TX_DELTA = 6L;
     /** Single-window outbound burst with 0 inbound replies that immediately confirms a data-plane blackout. */

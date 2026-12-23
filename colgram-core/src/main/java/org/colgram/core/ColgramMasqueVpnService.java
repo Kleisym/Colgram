@@ -29,10 +29,10 @@ public final class ColgramMasqueVpnService extends VpnService {
     private static final String STOCK_TELEGRAM_PACKAGE = "org.telegram.messenger";
     private static final String CHANNEL = "colgram_warp";
     private static final int FOREGROUND_ID = 0x4302;
-    /** Doze-aware NAT keepalive / heartbeat cadence (20s active, 25s screen-off/Doze, 90s idle screen-off 0-delta; always << 150s HEARTBEAT_TTL_MS). */
-    static final long ACTIVE_HEARTBEAT_INTERVAL_MS = 20_000L;
-    static final long DOZE_HEARTBEAT_INTERVAL_MS = 25_000L;
-    static final long IDLE_DOZE_HEARTBEAT_INTERVAL_MS = 90_000L;
+    /** Doze-aware NAT keepalive / heartbeat cadence (45s active, 90s screen-off/Doze, 180s idle screen-off 0-delta). */
+    static final long ACTIVE_HEARTBEAT_INTERVAL_MS = 45_000L;
+    static final long DOZE_HEARTBEAT_INTERVAL_MS = 90_000L;
+    static final long IDLE_DOZE_HEARTBEAT_INTERVAL_MS = 180_000L;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private static volatile ColgramMasqueVpnService activeServiceInstance;
     private static final java.util.concurrent.atomic.AtomicLong OWNERS = new java.util.concurrent.atomic.AtomicLong();
@@ -101,7 +101,7 @@ public final class ColgramMasqueVpnService extends VpnService {
     private static final long V2_POST_OPEN_PING_TIMEOUT_MS = 1_800L;
     private static final long V2_PHASE1_RACE_BUDGET_MS = 4_500L;
     private static final long V2_PHASE2_RACE_BUDGET_MS = 3_600L;
-    private static final long V2_FAST_INITIAL_HEARTBEAT_MS = 3_000L;
+    private static final long V2_INITIAL_HANDSHAKE_HEARTBEAT_MS = 8_000L;
     private static final String EXTRA_EXCLUDE_STOCK_TG = "exclude_stock_tg";
     private static final String EXTRA_V2_MODE = "v2_mode";
     static final String EXTRA_HINT_EDGE_IP = "extra_hint_edge_ip";
@@ -121,8 +121,8 @@ public final class ColgramMasqueVpnService extends VpnService {
 
     /**
      * Computes the Doze-aware MASQUE heartbeat / NAT keepalive delay in milliseconds.
-     * Always clamped to 20-25s so NAT mappings stay warm and {@link ColgramWarpState#HEARTBEAT_TTL_MS}
-     * (150s) never expires in the background even when {@link ColgramPowerGuard#intervalFactor} is high.
+     * Uses 45s active / 90s Doze so NAT mappings stay warm and {@link ColgramWarpState#HEARTBEAT_TTL_MS}
+     * (360s) never expires in the background even when {@link ColgramPowerGuard#intervalFactor} is high.
      */
     static long computeHeartbeatIntervalMs(boolean screenInteractive, boolean powerThrottled) {
         if (!screenInteractive || powerThrottled) {
@@ -131,7 +131,7 @@ public final class ColgramMasqueVpnService extends VpnService {
         return ACTIVE_HEARTBEAT_INTERVAL_MS;
     }
 
-    /** Stretches idle background heartbeat to 90s (< 150s HEARTBEAT_TTL_MS) when screen OFF and 0 packet deltas. */
+    /** Stretches idle background heartbeat to 180s (half of 360s HEARTBEAT_TTL_MS) when screen OFF and 0 packet deltas. */
     static long computeHeartbeatIntervalMs(boolean screenInteractive, boolean powerThrottled,
                                            boolean zeroTrafficDelta) {
         if (!screenInteractive && zeroTrafficDelta) {
@@ -620,7 +620,8 @@ public final class ColgramMasqueVpnService extends VpnService {
                 }
                 lastHeartbeatZeroTrafficDelta = (txDelta == 0L && rxDelta == 0L);
                 report(ColgramWarpState.UP, null);
-                long nextDelay = v2RealRxObserved ? nextHeartbeatDelayMs() : V2_FAST_INITIAL_HEARTBEAT_MS;
+                // Do not keep polling every 3s after initial handshake; use adaptive heartbeat cadence.
+                long nextDelay = nextHeartbeatDelayMs();
                 handler.postDelayed(this, nextDelay);
                 return;
             }
@@ -2423,7 +2424,7 @@ public final class ColgramMasqueVpnService extends VpnService {
             if (generation == attempt && running) {
                 foregroundSafe("WARP: защищённый канал подключён");
                 handler.removeCallbacks(heartbeat);
-                handler.postDelayed(heartbeat, V2_FAST_INITIAL_HEARTBEAT_MS);
+                handler.postDelayed(heartbeat, V2_INITIAL_HANDSHAKE_HEARTBEAT_MS);
             }
         });
         try (FileInputStream in = new FileInputStream(descriptor.getFileDescriptor())) {
@@ -2433,8 +2434,8 @@ public final class ColgramMasqueVpnService extends VpnService {
                 int read = in.read(buffer);
                 if (read < 0) break;
                 if (read == 0) {
-                    idleReads = Math.min(8, idleReads + 1);
-                    Thread.sleep(Math.min(250L, 10L + (idleReads * 30L)));
+                    idleReads = Math.min(10, idleReads + 1);
+                    Thread.sleep(Math.min(1_000L, 25L + (idleReads * idleReads * 10L)));
                     continue;
                 }
                 idleReads = 0;
@@ -2586,8 +2587,8 @@ public final class ColgramMasqueVpnService extends VpnService {
                 int read = in.read(buffer);
                 if (read < 0) break;
                 if (read == 0) {
-                    idleReads = Math.min(8, idleReads + 1);
-                    Thread.sleep(Math.min(250L, 10L + (idleReads * 30L)));
+                    idleReads = Math.min(10, idleReads + 1);
+                    Thread.sleep(Math.min(1_000L, 25L + (idleReads * idleReads * 10L)));
                     continue;
                 }
                 idleReads = 0;

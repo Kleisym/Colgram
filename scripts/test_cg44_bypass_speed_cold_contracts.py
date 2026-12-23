@@ -118,8 +118,8 @@ class Cg44BypassSpeedColdContractsTest(unittest.TestCase):
         for sym in (
             "BRIDGE_TIMER_TICK_MS = 25L;",
             "BRIDGE_TIMER_IDLE_SWEEP_MS = 1_000L;",
-            "H2_PING_INTERVAL_MS = 15_000L;",
-            "H2_IDLE_PING_INTERVAL_MS = 45_000L;",
+            "H2_PING_INTERVAL_MS = 45_000L;",
+            "H2_IDLE_PING_INTERVAL_MS = 90_000L;",
             "static long computeH2PingIntervalMs(",
             "static boolean isInteractiveDestination(byte[] dstIpv4, int dstPort, boolean mainDcHint)",
         ):

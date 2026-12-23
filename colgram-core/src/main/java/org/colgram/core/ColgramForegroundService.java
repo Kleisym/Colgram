@@ -95,17 +95,17 @@ public class ColgramForegroundService extends Service {
     static final long SMART_PULSE_RX_FRESH_WINDOW_MS = 35L * 60L * 1000L;
     static final long SMART_PULSE_UNEXPECTED_BG_GAP_MS = 10L * 60L * 1000L;
     static final long[] SMART_PULSE_ZERO_WAKE_BACKOFF_MS = new long[]{
+            45L * 60L * 1000L,
             60L * 60L * 1000L,
-            90L * 60L * 1000L,
-            120L * 60L * 1000L
+            90L * 60L * 1000L
     };
     static final long[] SMART_PULSE_ADAPTIVE_WAKE_INTERVALS_MS = new long[]{
-            60L * 60L * 1000L,
-            90L * 60L * 1000L,
-            120L * 60L * 1000L
+            20L * 60L * 1000L,
+            30L * 60L * 1000L,
+            45L * 60L * 1000L
     };
-    static final long SMART_PULSE_MAX_NON_WAKING_INTERVAL_MS = 180L * 60L * 1000L;
-    static final long SMART_PULSE_MAX_WAKING_INTERVAL_MS = 120L * 60L * 1000L;
+    static final long SMART_PULSE_MAX_NON_WAKING_INTERVAL_MS = 120L * 60L * 1000L;
+    static final long SMART_PULSE_MAX_WAKING_INTERVAL_MS = 45L * 60L * 1000L;
     static final long SMART_PULSE_NON_WAKING_WINDOW_IDLE_MS = 15L * 60L * 1000L;
     static final long SMART_PULSE_NON_WAKING_WINDOW_INTERACTIVE_MS = 5L * 60L * 1000L;
     static final int SMART_PULSE_MAX_DROP_STREAK = 5;
@@ -1726,16 +1726,16 @@ public class ColgramForegroundService extends Service {
             long intervalMs = SMART_PULSE_ADAPTIVE_WAKE_INTERVALS_MS[2];
             boolean stretched = false;
             if (coolLockOrThermal) {
-                intervalMs = stretchIntervalForThermal(intervalMs, false);
+                intervalMs = stretchIntervalForThermal(intervalMs, true);
                 stretched = true;
             }
             return new SmartPulsePlan(
-                    SMART_PULSE_MODE_ZERO_WAKE,
-                    AlarmManager.ELAPSED_REALTIME,
-                    false,
-                    false,
+                    SMART_PULSE_MODE_ADAPTIVE_WAKE,
+                    AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                    true,
+                    true,
                     intervalMs,
-                    SMART_PULSE_NON_WAKING_WINDOW_IDLE_MS,
+                    0L,
                     stretched,
                     streak,
                     healthy,

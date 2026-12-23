@@ -154,9 +154,9 @@ class Cg44OptimizerTrafficContractsTest(unittest.TestCase):
 
         masque = _read(CORE / "ColgramMasqueVpnService.java")
         for sym in (
-            "ACTIVE_HEARTBEAT_INTERVAL_MS = 20_000L;",
-            "DOZE_HEARTBEAT_INTERVAL_MS = 25_000L;",
-            "IDLE_DOZE_HEARTBEAT_INTERVAL_MS = 90_000L;",
+            "ACTIVE_HEARTBEAT_INTERVAL_MS = 45_000L;",
+            "DOZE_HEARTBEAT_INTERVAL_MS = 90_000L;",
+            "IDLE_DOZE_HEARTBEAT_INTERVAL_MS = 180_000L;",
             "lastHeartbeatZeroTrafficDelta",
         ):
             self.assertIn(sym, masque, f"ColgramMasqueVpnService missing {sym}")

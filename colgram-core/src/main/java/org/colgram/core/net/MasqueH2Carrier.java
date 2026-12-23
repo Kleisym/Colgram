@@ -46,11 +46,11 @@ public final class MasqueH2Carrier {
     public static final int H2_RX_CREDIT_BATCH = 2_097_152;         // 2 MB (8x fewer WINDOW_UPDATE wakeups)
     public static final long WRITE_STALL_MS = 8_000L;
     public static final long SEND_WINDOW_STALL_MS = 12_000L;
-    // CryoRadio (CG64/CG64.4) adaptive H2 PING tiers (always <= TCP_KEEPIDLE - 15s)
-    public static final long PING_INTERVAL_FG_MS = 25_000L;
+    // CryoRadio adaptive H2 PING tiers (always <= TCP_KEEPIDLE - 15s; lean yet below CGNAT/TSPU drop)
+    public static final long PING_INTERVAL_FG_MS = 45_000L;
     public static final long PING_INTERVAL_BG_MS = 55_000L;
-    public static final long PING_INTERVAL_SCREEN_OFF_MS = 240_000L;
-    public static final long PING_INTERVAL_DOZE_MS = 480_000L;
+    public static final long PING_INTERVAL_SCREEN_OFF_MS = 90_000L;
+    public static final long PING_INTERVAL_DOZE_MS = 180_000L;
     public static final long PING_TIMEOUT_MS = 8_000L;
     public static final int PING_MISS_LIMIT = 2;
     public static final long ZERO_RX_PROBE_AFTER_MS = 2_500L;
@@ -157,6 +157,8 @@ public final class MasqueH2Carrier {
     private final AtomicLong txBytes = new AtomicLong(0L);
     private final AtomicLong rxBytes = new AtomicLong(0L);
     private final AtomicLong payloadRxBytes = new AtomicLong(0L);
+    private final AtomicLong verifiedMainDcRxBytes = new AtomicLong(0L);
+    private final AtomicLong lastVerifiedMainDcRxMs = new AtomicLong(0L);
     private final AtomicLong postOpenRxFrames = new AtomicLong(0L);
     private final AtomicLong firstTxAtMs = new AtomicLong(0L);
     private final AtomicBoolean zeroRxPingSent = new AtomicBoolean(false);
@@ -794,6 +796,32 @@ public final class MasqueH2Carrier {
 
     public boolean hasPayloadRx() {
         return payloadRxBytes.get() > 0L;
+    }
+
+    void recordMainDcFlowRx(long count, long nowMs) {
+        if (count <= 0L) return;
+        verifiedMainDcRxBytes.addAndGet(count);
+        lastVerifiedMainDcRxMs.set(nowMs > 0L ? nowMs : MasqueTcpFlow.NetPacketCodec.nowMs());
+    }
+
+    public long getVerifiedMainDcRxBytes() {
+        return verifiedMainDcRxBytes.get();
+    }
+
+    public boolean hasActiveVerifiedMainDcFlowRxWithin(long windowMs) {
+        if (windowMs <= 0L) return false;
+        long last = lastVerifiedMainDcRxMs.get();
+        if (last <= 0L) return false;
+        long now = MasqueTcpFlow.NetPacketCodec.nowMs();
+        return now >= last ? (now - last) <= windowMs : true;
+    }
+
+    /** Exact check used by MasqueH2Engine to allow quiet Main-DC flows while rejecting tiny packets. */
+    public boolean hasActiveVerifiedMainDcFlowRxWithin(long windowMs, long nowMs) {
+        if (windowMs <= 0L) return false;
+        long last = lastVerifiedMainDcRxMs.get();
+        if (last <= 0L) return false;
+        return nowMs >= last ? (nowMs - last) <= windowMs : true;
     }
 
     public long getLastPayloadRxMs() {

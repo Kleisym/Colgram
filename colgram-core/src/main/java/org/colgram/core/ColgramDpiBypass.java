@@ -889,6 +889,7 @@ public class ColgramDpiBypass {
     public static boolean isV2RuntimeFallbackExpired() {
         if (!v2RuntimeFallbackToV1) return false;
         long until = v2RuntimeFallbackUntilMs;
+        if (until == Long.MAX_VALUE) return false;
         return until > 0L && safeElapsedRealtime() >= until;
     }
 
@@ -898,7 +899,9 @@ public class ColgramDpiBypass {
 
     public static synchronized boolean engageV2RuntimeFallbackToV1(long cooldownMs, String reason) {
         long now = safeElapsedRealtime();
-        long until = now + Math.max(60_000L, cooldownMs);
+        boolean sticky = (cooldownMs == Long.MAX_VALUE);
+        long clamped = sticky ? Long.MAX_VALUE : Math.max(60_000L, cooldownMs);
+        long until = sticky ? Long.MAX_VALUE : (now + clamped);
         boolean wasActive = v2RuntimeFallbackToV1;
         v2RuntimeFallbackToV1 = true;
         v2RuntimeFallbackUntilMs = until;
@@ -907,7 +910,7 @@ public class ColgramDpiBypass {
             return false;
         }
         safeLogW("CG63 V2->V1 runtime fallback ENGAGED reason=" + v2RuntimeFallbackReason
-                + " cooldownMs=" + Math.max(60_000L, cooldownMs));
+                + " cooldownMs=" + (sticky ? "STICKY" : String.valueOf(clamped)));
         try {
             org.colgram.core.net.MasqueH2Engine.stop();
         } catch (Throwable ignored) {}
@@ -1027,7 +1030,11 @@ public class ColgramDpiBypass {
         if (userProxyActive) return "ПРОКСИ";
         if (isNetPulseV2()) {
             if (systemWideActive) return "ВСЕ ПРИЛОЖЕНИЯ";
-            return org.colgram.core.net.MasqueH2Engine.isConnected() ? "АКТИВЕН" : "ПОДКЛЮЧЕНИЕ";
+            boolean connected = org.colgram.core.net.MasqueH2Engine.isConnected();
+            boolean persistentFail = org.colgram.core.net.MasqueH2Engine.isPersistentFailure();
+            boolean verified = org.colgram.core.net.MasqueH2Engine.isSlot0HealthVerified()
+                    || org.colgram.core.net.MasqueH2Engine.hasRecentFlowRxWithin(60_000L);
+            return (connected && !persistentFail && verified) ? "АКТИВЕН" : "ПОДКЛЮЧЕНИЕ";
         }
         if (!bound) return "ПОДКЛЮЧЕНИЕ";
         if (systemWideActive) return "ВСЕ ПРИЛОЖЕНИЯ";
@@ -1080,9 +1087,9 @@ public class ColgramDpiBypass {
     static final long SILENT_WRITE_MIN_TX_BYTES = 48L;
     /** CG50/CG64: Pre-57s /apiws keepalive in FG (42s); screen-off 180s, Doze 300s (no 45s BG wake). */
     static final long IDLE_MAIN_DC_KEEPALIVE_THRESHOLD_MS = 42_000L;
-    static final long IDLE_MAIN_DC_SCREEN_OFF_THRESHOLD_MS = 180_000L;
-    static final long IDLE_MAIN_DC_SCREEN_OFF_ECO_THRESHOLD_MS = 180_000L;
-    static final long IDLE_MAIN_DC_DOZE_THRESHOLD_MS = 300_000L;
+    static final long IDLE_MAIN_DC_SCREEN_OFF_THRESHOLD_MS = 90_000L;
+    static final long IDLE_MAIN_DC_SCREEN_OFF_ECO_THRESHOLD_MS = 90_000L;
+    static final long IDLE_MAIN_DC_DOZE_THRESHOLD_MS = 150_000L;
     static final long MAIN_DC_KEEPALIVE_CALLBACK_COOLDOWN_MS = 10_000L;
     static final long MAIN_DC_KEEPALIVE_CALLBACK_MAX_COOLDOWN_MS = 60_000L;
     static final long MAIN_DC_IMMEDIATE_CALLBACK_COOLDOWN_MS = 2_500L;
@@ -6318,28 +6325,28 @@ public class ColgramDpiBypass {
         return KEEPALIVE_MODE_ECO;
     }
 
-    static final int ACTIVE_KEEPALIVE_IDLE_SEC = 24;
-    static final int ACTIVE_KEEPALIVE_INTVL_SEC = 6;
+    static final int ACTIVE_KEEPALIVE_IDLE_SEC = 55;
+    static final int ACTIVE_KEEPALIVE_INTVL_SEC = 10;
     static final int ACTIVE_KEEPALIVE_CNT = 3;
     static final int ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 45_000;
-    static final int ECO_KEEPALIVE_IDLE_SEC = 180;
+    static final int ECO_KEEPALIVE_IDLE_SEC = 90;
     static final int ECO_KEEPALIVE_INTVL_SEC = 15;
     static final int ECO_KEEPALIVE_CNT = 3;
     static final int ECO_KEEPALIVE_USER_TIMEOUT_MS = 45_000;
-    static final int DOZE_KEEPALIVE_IDLE_SEC = 300;
+    static final int DOZE_KEEPALIVE_IDLE_SEC = 150;
     static final int DOZE_KEEPALIVE_INTVL_SEC = 20;
     static final int DOZE_KEEPALIVE_CNT = 3;
     static final int DOZE_KEEPALIVE_USER_TIMEOUT_MS = 45_000;
-    static final int MAIN_DC_MAX_KEEPALIVE_IDLE_SEC = 180;
-    static final int MAIN_DC_DOZE_MAX_KEEPALIVE_IDLE_SEC = 300;
-    static final int WIFI_KEEPALIVE_IDLE_SEC = 28;
-    static final int WIFI_KEEPALIVE_INTVL_SEC = 5;
+    static final int MAIN_DC_MAX_KEEPALIVE_IDLE_SEC = 90;
+    static final int MAIN_DC_DOZE_MAX_KEEPALIVE_IDLE_SEC = 150;
+    static final int WIFI_KEEPALIVE_IDLE_SEC = 60;
+    static final int WIFI_KEEPALIVE_INTVL_SEC = 10;
     static final int WIFI_KEEPALIVE_CNT = 4;
     static final int WIFI_KEEPALIVE_USER_TIMEOUT_MS = 45_000;
-    static final int WIFI_ECO_KEEPALIVE_IDLE_SEC = 180;
+    static final int WIFI_ECO_KEEPALIVE_IDLE_SEC = 90;
     static final int WIFI_ECO_KEEPALIVE_INTVL_SEC = 15;
     static final int WIFI_ECO_KEEPALIVE_CNT = 3;
-    static final int WIFI_DOZE_KEEPALIVE_IDLE_SEC = 300;
+    static final int WIFI_DOZE_KEEPALIVE_IDLE_SEC = 150;
     static final int WIFI_DOZE_KEEPALIVE_INTVL_SEC = 20;
     static final int WIFI_DOZE_KEEPALIVE_CNT = 3;
 

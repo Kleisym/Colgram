@@ -240,13 +240,13 @@ public final class ColgramCg50DpiWssStabilityTest {
         checkEq(24_000L, ColgramTelegramWsBridge.HOT_POOL_CELLULAR_REFRESH_MS,
                 "HOT_POOL_CELLULAR_REFRESH_MS must be 24_000L");
 
-        // CG64.4: Screen-off idle Main-DC threshold = 180s for both alwaysBackground=true and false
-        checkEq(180_000L, ColgramDpiBypass.IDLE_MAIN_DC_SCREEN_OFF_THRESHOLD_MS,
-                "IDLE_MAIN_DC_SCREEN_OFF_THRESHOLD_MS must be 180_000L");
-        checkEq(180_000L, ColgramDpiBypass.effectiveIdleMainDcThresholdMs(false, false, true),
-                "Screen-off threshold with alwaysBackground=true must be 180s");
-        checkEq(180_000L, ColgramDpiBypass.effectiveIdleMainDcThresholdMs(false, false, false),
-                "Screen-off threshold with alwaysBackground=false must be 180s");
+        // CG65: Screen-off idle Main-DC threshold = 90s for both alwaysBackground=true and false
+        checkEq(90_000L, ColgramDpiBypass.IDLE_MAIN_DC_SCREEN_OFF_THRESHOLD_MS,
+                "IDLE_MAIN_DC_SCREEN_OFF_THRESHOLD_MS must be 90_000L");
+        checkEq(90_000L, ColgramDpiBypass.effectiveIdleMainDcThresholdMs(false, false, true),
+                "Screen-off threshold with alwaysBackground=true must be 90s");
+        checkEq(90_000L, ColgramDpiBypass.effectiveIdleMainDcThresholdMs(false, false, false),
+                "Screen-off threshold with alwaysBackground=false must be 90s");
 
         // CG64.4: isInteractiveOrAlwaysBackgroundActive() returns false when screen is off
         // even with alwaysBackground=true (OS SO_KEEPALIVE + TL_updatesTooLong handle wake).
@@ -264,8 +264,8 @@ public final class ColgramCg50DpiWssStabilityTest {
         int[] cellEcoMain = ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_ECO, true);
         int[] cellDozeMain = ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_DOZE, true);
         int[] wifiMain = ColgramDpiBypass.keepaliveParamsForMode(false, ColgramDpiBypass.KEEPALIVE_MODE_ACTIVE, true);
-        check(cellActiveMain[0] <= 45 && cellEcoMain[0] <= 180 && cellDozeMain[0] == 300 && wifiMain[0] <= 45,
-                "CG64.4: keepaliveParamsForMode(..., mainDc=true) <= 45s ACTIVE, <= 180s ECO, and 300s DOZE");
+        check(cellActiveMain[0] <= 60 && cellEcoMain[0] <= 90 && cellDozeMain[0] == 150 && wifiMain[0] <= 60,
+                "CG65: keepaliveParamsForMode(..., mainDc=true) <= 60s ACTIVE, <= 90s ECO, and 150s DOZE");
         checkEq(45_000, cellActiveMain[3], "ACTIVE_KEEPALIVE_USER_TIMEOUT_MS must be 45_000ms");
         checkEq(45_000, wifiMain[3], "WIFI_KEEPALIVE_USER_TIMEOUT_MS must be 45_000ms");
         checkEq(45_000, cellEcoMain[3], "ECO_KEEPALIVE_USER_TIMEOUT_MS must be 45_000ms");

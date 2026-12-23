@@ -346,6 +346,10 @@ jobs:
             fi
           fi
 
+      - name: Build Fresh Native libcolgramdesync.so (4-ABI, NDEBUG)
+        run: |
+          python3 scripts/build_desync_native.py --ndk "$ANDROID_HOME/ndk/27.2.12479018"
+
       - name: Apply Patches (Main APK — No Koliti)
         env:
           COLGRAM_KOLITI: "0"
@@ -590,6 +594,10 @@ jobs:
               "$SDK_MGR" "ndk;27.2.12479018"
             fi
           fi
+
+      - name: Build Fresh Native libcolgramdesync.so (4-ABI, NDEBUG)
+        run: |
+          python3 scripts/build_desync_native.py --ndk "$ANDROID_HOME/ndk/27.2.12479018"
 
       - name: Stage Offline Koliti Weights & Apply Koliti Patches
         env:

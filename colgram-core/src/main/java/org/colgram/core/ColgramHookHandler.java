@@ -4034,10 +4034,6 @@ public class ColgramHookHandler {
 
     public static boolean shouldSilenceNotificationsFrom(int account, long senderUserId) {
         if (senderUserId == 0 || appContext == null) return false;
-        // MessageObject.getFromChatId() resolves from_id, which for a channel post is the
-        // CHANNEL id, not a user. Restrict this to the user id space so a muted user can
-        // never accidentally collide with a channel.
-        if (senderUserId < 0) return false;
         return ColgramDatabase.getInstance(appContext).isNotificationsBlockedFrom(resolveAccountOrSelected(account), senderUserId);
     }
 

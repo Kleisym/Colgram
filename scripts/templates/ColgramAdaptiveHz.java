@@ -37,9 +37,10 @@ public final class ColgramAdaptiveHz {
     public static final long BOOST_TOUCH_MS = 450L;
     public static final long BOOST_SCROLL_MS = 450L;
     public static final long BOOST_TRANSITION_MS = 600L;
-    private static final long LIVE_ANIM_WINDOW_MS = 250L;
-    private static final long LIVE_ANIM_RECHECK_MS = 500L;
+    private static final long LIVE_ANIM_WINDOW_MS = 180L;
+    private static final long LIVE_ANIM_RECHECK_MS = 320L;
     private static final long MOVE_EXTEND_DEBOUNCE_MS = 120L;
+    private static final float MIN_LIVE_ANIM_HZ_FPS = 30f;
 
     private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
     private static final WeakHashMap<Window, WindowState> STATES = new WeakHashMap<>();
@@ -153,9 +154,16 @@ public final class ColgramAdaptiveHz {
 
     private ColgramAdaptiveHz() {}
 
-    /** Ultra-cheap heartbeat called when Choreographer60FpsContent dispatches persistent anim work. */
+    /** Ultra-cheap heartbeat called when Choreographer60FpsContent dispatches persistent >=30fps anim work. */
     public static void notifyLiveAnimationTick() {
-        lastLiveAnimMs = SystemClock.uptimeMillis();
+        notifyLiveAnimationTick(60);
+    }
+
+    /** Only pins LTPO above idle for visible foreground animations running at >=30fps (not slow emoji particles). */
+    public static void notifyLiveAnimationTick(int effectiveFps) {
+        if (effectiveFps >= MIN_LIVE_ANIM_HZ_FPS) {
+            lastLiveAnimMs = SystemClock.uptimeMillis();
+        }
     }
 
     public static void onTouchEvent(@Nullable Window window, @Nullable MotionEvent ev) {

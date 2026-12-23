@@ -40,8 +40,8 @@ import java.util.concurrent.atomic.AtomicReference;
  *   lazily-registered {@code ACTION_BATTERY_CHANGED} receiver active ONLY while screen-ON or
  *   charging (unregistered on screen-OFF while unplugged so battery ticks never wake the process).
  * - API 29+ {@code PowerManager.addThermalStatusListener} push updates + API 30+ cached
- *   {@code PowerManager.getThermalHeadroom(10)} sampled at most once per 15s while screen-ON
- *   (and never on the UI thread).
+ *   {@code PowerManager.getThermalHeadroom(10)} sampled only on thermal/battery/screen-state
+ *   broadcasts or at most once per 60s off the UI thread (never polled from UI snapshots).
  * - Pure-JVM safe: every Android API call degrades cleanly on host JVM unit tests.
  */
 public final class ColgramCryoPulse {
@@ -144,7 +144,7 @@ public final class ColgramCryoPulse {
     public static final int FAST_CHARGE_COOL_LOCK_TEMP_TENTHS_C = 370;
     public static final int DEEP_SLEEP_BATTERY_PERCENT = 15;
     public static final int HOT_TEMP_TENTHS_C = 400;
-    private static final long HEADROOM_MIN_SAMPLE_INTERVAL_MS = 15_000L;
+    private static final long HEADROOM_MIN_SAMPLE_INTERVAL_MS = 60_000L;
     private static final long BATTERY_FALLBACK_REFRESH_MS = 30_000L;
     private static final long EXECUTOR_KEEPALIVE_SEC = 30L;
 
@@ -329,7 +329,6 @@ public final class ColgramCryoPulse {
     public static CryoSnapshot snapshot(Context context) {
         if (context != null) {
             ensureInitialized(context);
-            maybeScheduleHeadroomRefresh(context);
         }
         return currentSnapshot;
     }
@@ -485,6 +484,7 @@ public final class ColgramCryoPulse {
         }
         notifySnapshotChanged(prev, next);
         if (foreground && appContext != null) {
+            // Only sample headroom on foreground transition if >= 60s elapsed (zero UI-path polling).
             maybeScheduleHeadroomRefresh(appContext);
         }
     }
@@ -791,10 +791,13 @@ public final class ColgramCryoPulse {
         notifySnapshotChanged(prev, next);
         if (screenBecameOn || chargingBecameOn || needPowerManagerSync) {
             final boolean fScreenBecameOn = screenBecameOn;
+            final boolean fNeedPmSync = needPowerManagerSync;
             executeHousekeeping(() -> {
                 refreshBatteryStickyOnce(app);
-                if (fScreenBecameOn) {
+                if (fScreenBecameOn || fNeedPmSync) {
                     sampleThermalHeadroomIfEligible(app);
+                }
+                if (fScreenBecameOn) {
                     triggerCoalescedMaintenance("screen_on");
                 }
             });
@@ -825,6 +828,11 @@ public final class ColgramCryoPulse {
                     prev.screenInteractive, prev.appForeground, prev.networkOnline,
                     prev.unmeteredNetwork, prev.dataSaverRestricted, now);
             currentSnapshot = next;
+        }
+        if (prev == null || prev.tempTenthsC != tempTenths) {
+            if (appContext != null) {
+                maybeScheduleHeadroomRefresh(appContext);
+            }
         }
         notifySnapshotChanged(prev, next);
     }
@@ -885,6 +893,9 @@ public final class ColgramCryoPulse {
             currentSnapshot = next;
         }
         notifySnapshotChanged(prev, next);
+        if (appContext != null) {
+            maybeScheduleHeadroomRefresh(appContext);
+        }
     }
 
     private static void registerNetworkCallbackOnce(final Context app) {
@@ -1107,7 +1118,7 @@ public final class ColgramCryoPulse {
         }
     }
 
-    /** Schedules an off-UI-thread thermal headroom(10) sample at most once every 15s while screen-ON. */
+    /** Schedules an off-UI-thread thermal headroom(10) sample at most once every 60s while screen-ON. */
     private static void maybeScheduleHeadroomRefresh(final Context context) {
         if (context == null || Build.VERSION.SDK_INT < 30) return;
         CryoSnapshot snap = currentSnapshot;

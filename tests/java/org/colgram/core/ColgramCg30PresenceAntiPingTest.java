@@ -245,7 +245,14 @@ public final class ColgramCg30PresenceAntiPingTest {
         String uncachedReply = ColgramSpamGuard.classifyGroupMention(
                 "Отвечаю на старое", Collections.emptyList(), true,
                 ColgramSpamGuard.REPLY_UNCACHED_SAME_CHAT, selfId, ownUsernames, ownLabels);
-        checkEq(ColgramSpamGuard.PING_REPLY, uncachedReply, "uncached same-chat reply -> PING_REPLY");
+        checkEq(ColgramSpamGuard.PING_UNCACHED_REPLY, uncachedReply,
+                "uncached same-chat reply -> PING_UNCACHED_REPLY (must not exempt stranger big-group ping)");
+        check(!ColgramSpamGuard.isPhantomOrStealthPing(uncachedReply),
+                "PING_UNCACHED_REPLY is not phantom/stealth");
+        check(ColgramSpamGuard.isUnsolicitedStrangerBigGroupPing(
+                777123L, 200, false, false,
+                ColgramSpamGuard.PING_REPLY.equals(uncachedReply), true, System.currentTimeMillis()),
+                "PING_UNCACHED_REPLY must NOT exempt stranger big-group anti-ping");
 
         String realUname1 = ColgramSpamGuard.classifyGroupMention(
                 "Привет, @minidrop, глянь", Collections.emptyList(), true,

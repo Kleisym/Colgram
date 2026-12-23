@@ -26,9 +26,9 @@ import java.util.function.Supplier;
  * flow through ONE idle-expiring background thread ({@code colgram-vault-writer}, 30s timeout)
  * and commit together inside a single {@code BEGIN IMMEDIATE ... COMMIT} WAL transaction:
  * <ul>
- *   <li>Immediate crash-safe tier (&lt;=150ms cool / &lt;=300ms warm / &gt;=32 items):
+ *   <li>Immediate crash-safe tier (&lt;=500ms cool / &lt;=1000ms warm / &gt;=32 items):
  *       anti-delete tombstones, dialog deletes, text edits, media revisions, backfills, spam.</li>
- *   <li>Lazy piggyback tier (2s cool / 8s warm / 15s Cool-Lock / &gt;=128 items):
+ *   <li>Lazy piggyback tier (5s cool / 8s warm / 15s Cool-Lock / &gt;=128 items):
  *       shadow metadata records and peer profile snapshots ride in the SAME transaction whenever
  *       an immediate flush fires or the lazy deadline expires.</li>
  * </ul>
@@ -38,11 +38,11 @@ public final class ColgramCryoWriteCoalescer {
     public static final String WRITER_THREAD_NAME = "colgram-vault-writer";
     public static final long WRITER_IDLE_TIMEOUT_SEC = 30L;
 
-    public static final long IMMEDIATE_FLUSH_DELAY_COOL_MS = 150L;
-    public static final long IMMEDIATE_FLUSH_DELAY_WARM_MS = 300L;
+    public static final long IMMEDIATE_FLUSH_DELAY_COOL_MS = 500L;
+    public static final long IMMEDIATE_FLUSH_DELAY_WARM_MS = 1_000L;
     public static final int IMMEDIATE_BATCH_THRESHOLD = 32;
 
-    public static final long LAZY_FLUSH_DELAY_COOL_MS = 2_000L;
+    public static final long LAZY_FLUSH_DELAY_COOL_MS = 5_000L;
     public static final long LAZY_FLUSH_DELAY_WARM_MS = 8_000L;
     public static final long LAZY_FLUSH_DELAY_COOLLOCK_MS = 15_000L;
     public static final int LAZY_BATCH_THRESHOLD = 128;

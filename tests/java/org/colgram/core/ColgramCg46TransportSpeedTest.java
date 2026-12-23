@@ -220,9 +220,9 @@ public final class ColgramCg46TransportSpeedTest {
                 ColgramDpiBypass.computeCellularKeepaliveMode(false, false, false, true, true),
                 "Always-Bg / live Main-DC honors DOZE_KEEPALIVE (120s) during Doze");
         int[] ecoParams = ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_ECO);
-        check(ecoParams[0] == 180 && ecoParams[3] == 45_000,
-                "CG64.4: Cellular ECO keepalive idle (" + ecoParams[0] + "s) and userTimeout ("
-                        + ecoParams[3] + "ms) must be 180s / 45s");
+        check(ecoParams[0] == 90 && ecoParams[3] == 45_000,
+                "CG65: Cellular ECO keepalive idle (" + ecoParams[0] + "s) and userTimeout ("
+                        + ecoParams[3] + "ms) must be 90s / 45s");
     }
 
     private static void test2AmbiguousPeekFastAndZeroMediaBurstRst() {
@@ -320,9 +320,9 @@ public final class ColgramCg46TransportSpeedTest {
             check(bridge.selectCarrierForDestination(false, 500L) == cBulk,
                     "Bulk destination MUST select isolated bulkCarrier");
 
-            // Priority ping interval stays <= 25_000L ms on interactiveCarrier even when idle
-            check(cInt.effectiveH2PingIntervalMs() <= 25_000L,
-                    "interactiveCarrier effectiveH2PingIntervalMs must stay <= 25,000ms, got "
+            // Priority ping interval stays <= 45_000L ms on interactiveCarrier even when idle
+            check(cInt.effectiveH2PingIntervalMs() <= 45_000L,
+                    "interactiveCarrier effectiveH2PingIntervalMs must stay <= 45,000ms, got "
                             + cInt.effectiveH2PingIntervalMs());
 
             // Force small peer connection send window (32KB <= 128KB threshold) on BOTH carriers:

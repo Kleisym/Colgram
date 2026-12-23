@@ -1796,6 +1796,59 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
     }""",
                 "ConnectionsManager.java fix synthetic firewall TL response types",
             )
+        if "colgramShouldDropFirewallRequest" in _cm_txt and "if (org.colgram.core.ColgramConfig.isGhostReadEnabled()) {" not in _cm_txt:
+            _patch_eol_variants(
+                eol_patch_fn,
+                conn_mgr,
+                [
+                    """        if (org.colgram.core.ColgramConfig.isGhostReadEnabled()
+                && !org.colgram.core.ColgramGhostMode.isAllowingSpamMentionClear()) {
+            if (object instanceof TLRPC.TL_messages_readHistory
+                    || object instanceof TLRPC.TL_channels_readHistory
+                    || object instanceof TLRPC.TL_messages_readDiscussion
+                    || object instanceof TLRPC.TL_messages_readSavedHistory
+                    || object instanceof TLRPC.TL_messages_readMessageContents
+                    || object instanceof TLRPC.TL_channels_readMessageContents
+                    || object instanceof TLRPC.TL_messages_readMentions
+                    || object instanceof TLRPC.TL_messages_readReactions
+                    || object instanceof TLRPC.TL_messages_readPollVotes
+                    || object instanceof TLRPC.TL_messages_readEncryptedHistory) {
+                return true;
+            }
+        }""",
+                    """        if (org.colgram.core.ColgramConfig.isGhostReadEnabled()
+                && !org.colgram.core.ColgramGhostMode.isAllowingSpamMentionClear()) {
+            if (object instanceof TLRPC.TL_messages_readHistory
+                    || object instanceof TLRPC.TL_channels_readHistory
+                    || object instanceof TLRPC.TL_messages_readSavedHistory
+                    || object instanceof TLRPC.TL_messages_readMessageContents
+                    || object instanceof TLRPC.TL_channels_readMessageContents
+                    || object instanceof TLRPC.TL_messages_readMentions
+                    || object instanceof TLRPC.TL_messages_readReactions
+                    || object instanceof TLRPC.TL_messages_readPollVotes) {
+                return true;
+            }
+        }""",
+                ],
+                """        if (org.colgram.core.ColgramConfig.isGhostReadEnabled()) {
+            if (object instanceof TLRPC.TL_messages_readHistory
+                    || object instanceof TLRPC.TL_channels_readHistory
+                    || object instanceof TLRPC.TL_messages_readDiscussion
+                    || object instanceof TLRPC.TL_messages_readSavedHistory
+                    || object instanceof TLRPC.TL_messages_readMentions
+                    || object instanceof TLRPC.TL_messages_readReactions
+                    || object instanceof TLRPC.TL_messages_readPollVotes
+                    || object instanceof TLRPC.TL_messages_readEncryptedHistory) {
+                return true;
+            }
+            if (!org.colgram.core.ColgramGhostMode.isAllowingSpamMentionClear()
+                    && (object instanceof TLRPC.TL_messages_readMessageContents
+                            || object instanceof TLRPC.TL_channels_readMessageContents)) {
+                return true;
+            }
+        }""",
+                "ConnectionsManager.java narrow spam mention clear exemption strictly to readMessageContents",
+            )
     _cm_norm = ""
     if os.path.exists(conn_mgr):
         with open(conn_mgr, "r", encoding="utf-8", errors="ignore") as f:
@@ -1835,16 +1888,20 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                 && object instanceof TLRPC.TL_messages_sendScreenshotNotification) {
             return true;
         }
-        if (org.colgram.core.ColgramConfig.isGhostReadEnabled()
-                && !org.colgram.core.ColgramGhostMode.isAllowingSpamMentionClear()) {
+        if (org.colgram.core.ColgramConfig.isGhostReadEnabled()) {
             if (object instanceof TLRPC.TL_messages_readHistory
                     || object instanceof TLRPC.TL_channels_readHistory
+                    || object instanceof TLRPC.TL_messages_readDiscussion
                     || object instanceof TLRPC.TL_messages_readSavedHistory
-                    || object instanceof TLRPC.TL_messages_readMessageContents
-                    || object instanceof TLRPC.TL_channels_readMessageContents
                     || object instanceof TLRPC.TL_messages_readMentions
                     || object instanceof TLRPC.TL_messages_readReactions
-                    || object instanceof TLRPC.TL_messages_readPollVotes) {
+                    || object instanceof TLRPC.TL_messages_readPollVotes
+                    || object instanceof TLRPC.TL_messages_readEncryptedHistory) {
+                return true;
+            }
+            if (!org.colgram.core.ColgramGhostMode.isAllowingSpamMentionClear()
+                    && (object instanceof TLRPC.TL_messages_readMessageContents
+                            || object instanceof TLRPC.TL_channels_readMessageContents)) {
                 return true;
             }
         }
@@ -7917,17 +7974,6 @@ static int64_t colgramLastOnUpdateMs[MAX_ACCOUNT_COUNT] = {0};""",
             [
                 """        if (llabs(now - lastPushPingTime) >= nextPingTimeOffset) {
             if (LOGS_ENABLED) DEBUG_D("time for push ping");
-            lastPushPingTime = now;
-            uint8_t offset;
-            RAND_bytes(&offset, 1);
-            nextPingTimeOffset = 60000 * 3 + (offset % 40) - 20;
-            if (datacenter != nullptr) {
-                sendPing(datacenter, true);
-            }
-        }""",
-            ],
-            """        if (llabs(now - lastPushPingTime) >= nextPingTimeOffset) {
-            if (LOGS_ENABLED) DEBUG_D("time for push ping");
             // colgram-cg64-epoch-aligned-push-ping
             int32_t colgramBasePeriod = (networkPaused && currentNetworkType != NETWORK_TYPE_WIFI) ? 240000 : 180000;
             int64_t colgramEpoch = colgramSharedPushEpochMs.load(std::memory_order_relaxed);
@@ -7942,24 +7988,42 @@ static int64_t colgramLastOnUpdateMs[MAX_ACCOUNT_COUNT] = {0};""",
                 sendPing(datacenter, true);
             }
         }""",
-            "ConnectionsManager.cpp CG64 align lastPushPingTime across all accounts to shared monotonic epoch (180s Wi-Fi / 240s screen-off cell)",
-            superseded_marker="// colgram-cg64-epoch-aligned-push-ping",
+                """        if (llabs(now - lastPushPingTime) >= nextPingTimeOffset) {
+            if (LOGS_ENABLED) DEBUG_D("time for push ping");
+            lastPushPingTime = now;
+            uint8_t offset;
+            RAND_bytes(&offset, 1);
+            nextPingTimeOffset = 60000 * 3 + (offset % 40) - 20;
+            if (datacenter != nullptr) {
+                sendPing(datacenter, true);
+            }
+        }""",
+            ],
+            """        if (llabs(now - lastPushPingTime) >= nextPingTimeOffset) {
+            if (LOGS_ENABLED) DEBUG_D("time for push ping");
+            // colgram-cg64-epoch-aligned-push-ping
+            // colgram-cg647-epoch-push-ping-90-120
+            int32_t colgramBasePeriod = (networkPaused && currentNetworkType != NETWORK_TYPE_WIFI) ? 120000 : 90000;
+            int64_t colgramEpoch = colgramSharedPushEpochMs.load(std::memory_order_relaxed);
+            if (colgramEpoch <= 0 || now < colgramEpoch || (now - colgramEpoch) > 15000) {
+                colgramSharedPushEpochMs.store(now, std::memory_order_relaxed);
+                lastPushPingTime = now;
+            } else {
+                lastPushPingTime = colgramEpoch;
+            }
+            nextPingTimeOffset = colgramBasePeriod;
+            if (datacenter != nullptr) {
+                sendPing(datacenter, true);
+            }
+        }""",
+            "ConnectionsManager.cpp CG64.7 align lastPushPingTime across all accounts to shared monotonic epoch (90s Wi-Fi / 120s screen-off cell)",
+            superseded_marker="// colgram-cg647-epoch-push-ping-90-120",
         )
         _safe_patch_eol_variants(
             eol_patch_fn,
             cpp_path,
             [
-                """    if (delegate != nullptr) {
-        delegate->onUpdate(instanceNum);
-    }
-    if (datacenter != nullptr) {
-        if (datacenter->hasAuthKey(ConnectionTypeGeneric, 1)) {
-            if (llabs(now - lastPingTime) >= (testBackend ? 2000 : 19000)) {
-                lastPingTime = now;
-                sendPing(datacenter, false);
-            }""",
-            ],
-            """    // colgram-cg64-bg-pace-update-and-ping
+                """    // colgram-cg64-bg-pace-update-and-ping
     bool colgramBgPausedNotSleeping = (lastPauseTime != 0 && !networkPaused);
     if (delegate != nullptr) {
         int32_t colgramAccSlot = (instanceNum >= 0 && instanceNum < MAX_ACCOUNT_COUNT) ? instanceNum : 0;
@@ -7975,8 +8039,35 @@ static int64_t colgramLastOnUpdateMs[MAX_ACCOUNT_COUNT] = {0};""",
                 lastPingTime = now;
                 sendPing(datacenter, false);
             }""",
-            "ConnectionsManager.cpp CG64 pace onUpdate to 5s and Generic ping to 45s while appPaused && !networkPaused (keeping 19s FG)",
-            superseded_marker="// colgram-cg64-bg-pace-update-and-ping",
+                """    if (delegate != nullptr) {
+        delegate->onUpdate(instanceNum);
+    }
+    if (datacenter != nullptr) {
+        if (datacenter->hasAuthKey(ConnectionTypeGeneric, 1)) {
+            if (llabs(now - lastPingTime) >= (testBackend ? 2000 : 19000)) {
+                lastPingTime = now;
+                sendPing(datacenter, false);
+            }""",
+            ],
+            """    // colgram-cg64-bg-pace-update-and-ping
+    // colgram-cg647-bg-pace-ping-30s
+    bool colgramBgPausedNotSleeping = (lastPauseTime != 0 && !networkPaused);
+    if (delegate != nullptr) {
+        int32_t colgramAccSlot = (instanceNum >= 0 && instanceNum < MAX_ACCOUNT_COUNT) ? instanceNum : 0;
+        if (!colgramBgPausedNotSleeping || llabs(now - colgramLastOnUpdateMs[colgramAccSlot]) >= 5000) {
+            colgramLastOnUpdateMs[colgramAccSlot] = now;
+            delegate->onUpdate(instanceNum);
+        }
+    }
+    if (datacenter != nullptr) {
+        if (datacenter->hasAuthKey(ConnectionTypeGeneric, 1)) {
+            int64_t colgramPingPeriod = testBackend ? 2000 : (colgramBgPausedNotSleeping ? 30000 : 19000);
+            if (llabs(now - lastPingTime) >= colgramPingPeriod) {
+                lastPingTime = now;
+                sendPing(datacenter, false);
+            }""",
+            "ConnectionsManager.cpp CG64.7 pace onUpdate to 5s and Generic ping to 30s while appPaused && !networkPaused (keeping 19s FG)",
+            superseded_marker="// colgram-cg647-bg-pace-ping-30s",
         )
 
     # 17. CG44: Eliminate UI-thread CountDownLatch.await() in SendMessagesHelper after sends.
@@ -10889,8 +10980,8 @@ def apply_post_cg35(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         superseded_marker="// colgram-cg644-keepalive-coalesce-window",
     )
 
-    # 8b. KeepAliveJob.java: skip enqueue when ColgramForegroundService is already alive,
-    #     coalesce back-to-back enqueues >=15s under sync lock, and clear startingJob on error (CG64.4).
+    # 8b. KeepAliveJob.java: skip enqueue when ColgramForegroundService is already alive AND connected,
+    #     coalesce back-to-back enqueues >=15s under sync lock, and clear startingJob on error (CG64.4+CG64.7).
     keep_alive_job = os.path.join(
         repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "KeepAliveJob.java"
     )
@@ -10899,28 +10990,6 @@ def apply_post_cg35(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         keep_alive_job,
         [
             """    private static volatile boolean startingJob;
-    private static final Object sync = new Object();
-
-    public static void startJob() {
-        Utilities.globalQueue.postRunnable(() -> {
-            if (startingJob || countDownLatch != null) {
-                return;
-            }
-            try {
-                if (BuildVars.LOGS_ENABLED) {
-                    FileLog.d("starting keep-alive job");
-                }
-                synchronized (sync) {
-                    startingJob = true;
-                }
-                enqueueWork(ApplicationLoader.applicationContext, KeepAliveJob.class, 1000, new Intent());
-            } catch (Exception ignore) {
-
-            }
-        });
-    }""",
-        ],
-        """    private static volatile boolean startingJob;
     private static volatile long colgramLastEnqueueElapsedMs;
     private static final Object sync = new Object();
 
@@ -10958,8 +11027,71 @@ def apply_post_cg35(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             }
         });
     }""",
-        "KeepAliveJob.java skip when ColgramForegroundService running and coalesce >=15s (CG64.4)",
-        superseded_marker="// colgram-cg644-keepalive-guard-coalesce",
+            """    private static volatile boolean startingJob;
+    private static final Object sync = new Object();
+
+    public static void startJob() {
+        Utilities.globalQueue.postRunnable(() -> {
+            if (startingJob || countDownLatch != null) {
+                return;
+            }
+            try {
+                if (BuildVars.LOGS_ENABLED) {
+                    FileLog.d("starting keep-alive job");
+                }
+                synchronized (sync) {
+                    startingJob = true;
+                }
+                enqueueWork(ApplicationLoader.applicationContext, KeepAliveJob.class, 1000, new Intent());
+            } catch (Exception ignore) {
+
+            }
+        });
+    }""",
+        ],
+        """    private static volatile boolean startingJob;
+    private static volatile long colgramLastEnqueueElapsedMs;
+    private static final Object sync = new Object();
+
+    public static void startJob() {
+        // colgram-cg644-keepalive-guard-coalesce
+        // colgram-cg647-keepalive-no-skip-dead
+        if (org.colgram.core.ColgramForegroundService.isServiceRunning()
+                && org.colgram.core.ColgramProxyManager.isTelegramConnected()) {
+            return;
+        }
+        Utilities.globalQueue.postRunnable(() -> {
+            if (org.colgram.core.ColgramForegroundService.isServiceRunning()
+                    && org.colgram.core.ColgramProxyManager.isTelegramConnected()) {
+                return;
+            }
+            try {
+                long colgramNowMs = android.os.SystemClock.elapsedRealtime();
+                synchronized (sync) {
+                    if (startingJob || countDownLatch != null) {
+                        return;
+                    }
+                    if (colgramLastEnqueueElapsedMs > 0L
+                            && colgramNowMs >= colgramLastEnqueueElapsedMs
+                            && (colgramNowMs - colgramLastEnqueueElapsedMs) < 15_000L) {
+                        return;
+                    }
+                    startingJob = true;
+                    colgramLastEnqueueElapsedMs = colgramNowMs;
+                }
+                if (BuildVars.LOGS_ENABLED) {
+                    FileLog.d("starting keep-alive job");
+                }
+                enqueueWork(ApplicationLoader.applicationContext, KeepAliveJob.class, 1000, new Intent());
+            } catch (Exception ignore) {
+                synchronized (sync) {
+                    startingJob = false;
+                }
+            }
+        });
+    }""",
+        "KeepAliveJob.java skip only when FGS running AND Telegram connected, coalesce >=15s (CG64.4+CG64.7)",
+        superseded_marker="// colgram-cg647-keepalive-no-skip-dead",
     )
 
     # 8c. MusicPlayerService.java: eliminate 9h+ zombie FGS by stopping foreground + self on onStop()

@@ -273,15 +273,15 @@ public final class ColgramCg44OptimizerTrafficTest {
         check(ColgramLocalDnsProxy.shouldSkipPopRttProbe(false, true, false, true, true),
                 "Throttled background work skips POP probes");
 
-        // 3. MASQUE VPN service 90s (< 150s TTL) idle screen-off heartbeat (CG64)
-        checkEq(20_000L, ColgramMasqueVpnService.computeHeartbeatIntervalMs(true, false, true),
-                "Screen-on active heartbeat remains 20s");
-        checkEq(25_000L, ColgramMasqueVpnService.computeHeartbeatIntervalMs(false, false, false),
-                "Screen-off with traffic delta remains 25s");
+        // 3. MASQUE VPN service 180s (< 360s TTL) idle screen-off heartbeat (CG65)
+        checkEq(45_000L, ColgramMasqueVpnService.computeHeartbeatIntervalMs(true, false, true),
+                "Screen-on active heartbeat is 45s");
+        checkEq(90_000L, ColgramMasqueVpnService.computeHeartbeatIntervalMs(false, false, false),
+                "Screen-off with traffic delta is 90s");
         long idleDozeMs = ColgramMasqueVpnService.computeHeartbeatIntervalMs(false, false, true);
-        checkEq(90_000L, idleDozeMs, "CG64: Screen-off with 0 delta stretched to 90s");
+        checkEq(180_000L, idleDozeMs, "CG65: Screen-off with 0 delta stretched to 180s");
         check(idleDozeMs < ColgramWarpState.HEARTBEAT_TTL_MS,
-                "90s idle heartbeat must remain strictly < 150s HEARTBEAT_TTL_MS");
+                "180s idle heartbeat must remain strictly < 360s HEARTBEAT_TTL_MS");
 
         // 4. ForegroundService adaptive heartbeat stretching without breaking active broadcasts
         check(ColgramForegroundService.computeAdaptiveHeartbeatDelayMs(

@@ -69,7 +69,8 @@ public final class ColgramVideoWallpaperView extends TextureView implements Text
     private static final ConcurrentHashMap<String, Boolean> FILE_EXISTS_CACHE = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, String> VIDEO_POSTER_PATH_CACHE = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, Float> VIDEO_FPS_CACHE = new ConcurrentHashMap<>();
-    private static final long OCCLUSION_RECHECK_MS = 650L;
+    private static final long OCCLUSION_RECHECK_MS = 5_000L;
+    private static final int MAX_OCCLUSION_FALLBACK_RECHECKS = 2;
     private static void cacheFileExists(String key, boolean exists) {
         if (key == null || key.isEmpty()) return;
         if (FILE_EXISTS_CACHE.size() >= MAX_PATH_META_CACHE && !FILE_EXISTS_CACHE.containsKey(key)) {
@@ -114,6 +115,7 @@ public final class ColgramVideoWallpaperView extends TextureView implements Text
     private int pendingFileCheckGen;
     private int errorRetryCount;
     private int stallRecoveryCount;
+    private int occlusionFallbackCount;
     private Runnable fallbackCheckRunnable;
     private Runnable watchdogCheckRunnable;
     private Runnable retryRunnable;
@@ -307,31 +309,48 @@ public final class ColgramVideoWallpaperView extends TextureView implements Text
     }
 
     private void cancelOcclusionRecheck() {
+        occlusionFallbackCount = 0;
         if (occlusionRecheckRunnable != null) {
             removeCallbacks(occlusionRecheckRunnable);
             occlusionRecheckRunnable = null;
         }
     }
 
+    /**
+     * Occlusion recovery is driven by window focus, window visibility, host lifecycle, and view
+     * visibility callbacks. At most two coarse 5s fallback checks run during focus transitions
+     * so there is no continuous 650ms idle Handler polling loop.
+     */
     private void scheduleOcclusionRecheck() {
-        cancelOcclusionRecheck();
+        if (occlusionRecheckRunnable != null) {
+            return;
+        }
         if (pausedByHost || !windowVisible || !isAttachedToWindow() || !hostViewVisible
                 || videoPath == null || videoPath.isEmpty()) {
             return;
         }
+        if (occlusionFallbackCount >= MAX_OCCLUSION_FALLBACK_RECHECKS) {
+            return;
+        }
+        occlusionFallbackCount++;
         occlusionRecheckRunnable = () -> {
             occlusionRecheckRunnable = null;
             if (pausedByHost || !windowVisible || !isAttachedToWindow() || !hostViewVisible
                     || videoPath == null || videoPath.isEmpty()) {
                 occludedPaused = false;
+                occlusionFallbackCount = 0;
                 return;
             }
             if (isOccludedByOverlay()) {
                 occludedPaused = true;
                 pausePlaybackOnly();
-                scheduleOcclusionRecheck();
+                // Rely on onWindowFocusChanged / onVisibilityChanged / setHostPaused once settled.
+                if (occlusionFallbackCount < MAX_OCCLUSION_FALLBACK_RECHECKS) {
+                    scheduleOcclusionRecheck();
+                }
             } else {
                 occludedPaused = false;
+                occlusionFallbackCount = 0;
                 resumePlaybackIfReady();
             }
         };
@@ -783,7 +802,8 @@ public final class ColgramVideoWallpaperView extends TextureView implements Text
         windowFocused = hasWindowFocus;
         if (!hasWindowFocus) {
             pausePlaybackOnly();
-            scheduleOcclusionRecheck();
+            occludedPaused = true;
+            cancelOcclusionRecheck();
         } else {
             cancelOcclusionRecheck();
             occludedPaused = false;

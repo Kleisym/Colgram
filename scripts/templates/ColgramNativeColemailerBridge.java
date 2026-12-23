@@ -3685,15 +3685,47 @@ public final class ColgramNativeColemailerBridge {
      *   3. Ads, promos (`erid:`, `#реклама`, promo links, suspicious URL buttons / ad channel forwards) and spam pings
      *      from non-contacts — with 0% false positives on contacts, Saved Messages, Secret Chats, and normal conversations.
      */
+    private static final ThreadLocal<java.util.Map<Long, TLRPC.Chat>> pendingChatsContext = new ThreadLocal<>();
+
+    private static TLRPC.Chat resolveChatWithFallback(int account, long chatId) {
+        if (chatId <= 0L) return null;
+        java.util.Map<Long, TLRPC.Chat> localChats = pendingChatsContext.get();
+        TLRPC.Chat chat = localChats != null ? localChats.get(chatId) : null;
+        if (chat != null && !chat.min && chat.access_hash != 0L) {
+            return chat;
+        }
+        MessagesController mc = MessagesController.getInstance(account);
+        TLRPC.Chat mcChat = mc != null ? mc.getChat(chatId) : null;
+        if (mcChat != null) {
+            chat = mcChat;
+            if (!chat.min && chat.access_hash != 0L) {
+                return chat;
+            }
+        }
+        if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
+            try {
+                MessagesStorage ms = MessagesStorage.getInstance(account);
+                if (ms != null) {
+                    DispatchQueue storageQueue = ms.getStorageQueue();
+                    TLRPC.Chat dbChat = storageQueue == null ? null
+                            : (Thread.currentThread() == storageQueue ? ms.getChat(chatId) : ms.getChatSync(chatId));
+                    if (dbChat != null && (chat == null || (!dbChat.min && dbChat.access_hash != 0L) || chat.participants_count <= 0)) {
+                        chat = dbChat;
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        return chat;
+    }
+
     private static int getGroupParticipantsCount(int account, long dialogId) {
         if (dialogId >= 0L) return 0;
         MessagesController mc = MessagesController.getInstance(account);
-        if (mc == null) return 0;
-        TLRPC.Chat chat = mc.getChat(-dialogId);
+        TLRPC.Chat chat = resolveChatWithFallback(account, -dialogId);
         int raw = 0;
         if (chat != null && chat.participants_count > 0) {
             raw = chat.participants_count;
-        } else {
+        } else if (mc != null) {
             TLRPC.ChatFull full = mc.getChatFull(-dialogId);
             if (full != null && full.participants_count > 0) {
                 raw = full.participants_count;
@@ -3716,6 +3748,94 @@ public final class ColgramNativeColemailerBridge {
                 interceptIncomingSpamPing(account, m);
             }
         }
+    }
+
+    /**
+     * Race-free variant used by MessagesController.processUpdateArray where chatsDict is populated
+     * synchronously before async UI putChats() runs, ensuring getGroupParticipantsCount() never sees null.
+     */
+    public static void preFilterIncomingMessagesWithChats(int account, List<TLRPC.Message> messages,
+                                                          java.util.Map<Long, TLRPC.Chat> chatsDict) {
+        if (messages == null || messages.isEmpty()) return;
+        java.util.Map<Long, TLRPC.Chat> prev = pendingChatsContext.get();
+        if (chatsDict != null && !chatsDict.isEmpty()) {
+            pendingChatsContext.set(chatsDict);
+        }
+        try {
+            for (int i = 0, n = messages.size(); i < n; i++) {
+                TLRPC.Message m = messages.get(i);
+                if (m != null) {
+                    interceptIncomingSpamPing(account, m);
+                }
+            }
+        } finally {
+            if (prev != null) {
+                pendingChatsContext.set(prev);
+            } else {
+                pendingChatsContext.remove();
+            }
+        }
+    }
+
+    private static String extractWebPageMetadata(TLRPC.Message msg) {
+        if (msg == null || !(msg.media instanceof TLRPC.TL_messageMediaWebPage)) {
+            return "";
+        }
+        TLRPC.WebPage wp = msg.media.webpage;
+        if (wp == null || wp instanceof TLRPC.TL_webPageEmpty) {
+            return "";
+        }
+        StringBuilder sb = null;
+        String[] parts = {wp.site_name, wp.title, wp.description, wp.url, wp.display_url, wp.author};
+        for (String part : parts) {
+            if (part == null || part.isEmpty()) continue;
+            if (sb == null) {
+                sb = new StringBuilder(128);
+            } else {
+                sb.append('\n');
+            }
+            if (part.length() > 256) {
+                sb.append(part, 0, 256);
+            } else {
+                sb.append(part);
+            }
+        }
+        return sb == null ? "" : sb.toString();
+    }
+
+    private static boolean isDeletedSender(int account, long senderId) {
+        if (senderId <= 0L) return false;
+        try {
+            MessagesController mc = MessagesController.getInstance(account);
+            TLRPC.User u = mc != null ? mc.getUser(senderId) : null;
+            return u != null && u.deleted;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static List<String> extractEntityBackedHandles(TLRPC.Message msg) {
+        if (msg == null || msg.entities == null || msg.entities.isEmpty() || TextUtils.isEmpty(msg.message)) {
+            return Collections.emptyList();
+        }
+        List<String> out = null;
+        String text = msg.message;
+        for (int i = 0, n = msg.entities.size(); i < n; i++) {
+            TLRPC.MessageEntity ent = msg.entities.get(i);
+            if (ent == null || ent.length < 3) continue;
+            boolean isMentionLike = ent instanceof TLRPC.TL_messageEntityMentionName
+                    || ent instanceof TLRPC.TL_inputMessageEntityMentionName
+                    || ent instanceof TLRPC.TL_messageEntityMention
+                    || (ent instanceof TLRPC.TL_messageEntityTextUrl
+                        && ColgramSpamGuard.isUserMentionUrl(((TLRPC.TL_messageEntityTextUrl) ent).url));
+            if (!isMentionLike) continue;
+            String slice = ColgramSpamGuard.utf16Slice(text, ent.offset, ent.length).trim();
+            if (slice.startsWith("@") && slice.length() >= 4) {
+                if (out == null) out = new ArrayList<>(4);
+                out.add(slice);
+            }
+        }
+        return out == null ? Collections.emptyList() : out;
     }
 
     public static void preFilterIncomingMessageObjects(int account, List<MessageObject> messageObjects) {
@@ -3787,7 +3907,7 @@ public final class ColgramNativeColemailerBridge {
                 return false;
             }
             if (!isContactOrWhitelisted && senderId != 0L && engine.getMuteActionFor(senderId, dialogId) != null) {
-                clearMentionFlagsAndEnqueueClear(account, dialogId, msg, senderId, "mute_rule", msg.mentioned);
+                clearMentionFlagsAndEnqueueClear(account, dialogId, msg, senderId, "mute_rule", msg.mentioned, true);
                 return true;
             }
             if (!ColgramConfig.isSpamGuardEnabled()) return false;
@@ -3802,17 +3922,18 @@ public final class ColgramNativeColemailerBridge {
                 ColgramSpamGuard.SpamReport adReport = earlyCached != null ? earlyCached.report : null;
                 if (adReport == null) {
                     adReport = ColgramSpamGuard.diagnose(
-                            msg.message, "", null, msg.mentioned, msg.via_bot_id != 0,
+                            msg.message, extractWebPageMetadata(msg), null, msg.mentioned, msg.via_bot_id != 0,
                             isVisualMedia(msg), false, false, Collections.emptyList(),
                             hasInlineUrlButtons(msg), isForwardedFromChannel(msg),
-                            countCustomEmojiEntities(msg), hasAnyUrlEntity(msg));
+                            countCustomEmojiEntities(msg), hasAnyUrlEntity(msg),
+                            isDeletedSender(account, senderId), extractEntityBackedHandles(msg));
                     if (adReport != null && earlyCacheKey != null && !msg.mentioned) {
                         putCachedSpamVerdict(earlyCacheKey, new CachedSpamVerdict(
                                 adReport, null, false, false, false, earlyNowMs));
                     }
                 }
                 if (adReport != null && adReport.isExplicitAd && !adReport.isLead) {
-                    clearMentionFlagsAndEnqueueClear(account, dialogId, msg, senderId, "explicit_ad_disclosure", true);
+                    clearMentionFlagsAndEnqueueClear(account, dialogId, msg, senderId, "explicit_ad_disclosure", true, true);
                     return true;
                 }
             }
@@ -3820,8 +3941,7 @@ public final class ColgramNativeColemailerBridge {
 
             boolean isGroup = dialogId < 0L;
             if (isGroup) {
-                MessagesController mc = MessagesController.getInstance(account);
-                TLRPC.Chat chat = mc != null ? mc.getChat(-dialogId) : null;
+                TLRPC.Chat chat = resolveChatWithFallback(account, -dialogId);
                 if (chat != null && ChatObject.isChannelAndNotMegaGroup(chat)) {
                     return false;
                 }
@@ -3863,7 +3983,8 @@ public final class ColgramNativeColemailerBridge {
                         return false;
                     }
                     String contactReason = ColgramSpamGuard.isPhantomOrStealthPing(pingKind) ? pingKind : "hidden_entity";
-                    clearMentionFlagsAndEnqueueClear(account, dialogId, msg, senderId, contactReason, false);
+                    boolean allowContactServerClear = !ColgramSpamGuard.PING_PHANTOM.equals(contactReason);
+                    clearMentionFlagsAndEnqueueClear(account, dialogId, msg, senderId, contactReason, false, allowContactServerClear);
                     return true;
                 }
                 boolean viaBot = msg.via_bot_id != 0;
@@ -3874,8 +3995,9 @@ public final class ColgramNativeColemailerBridge {
                 boolean hasUrlEnt = hasAnyUrlEntity(msg);
 
                 report = ColgramSpamGuard.diagnose(
-                        text, "", pingKind, isPing, viaBot, visualMedia, hiddenEntity,
-                        allowLeads, own, inlineUrlBtns, fwdFromChannel, customEmojiCount, hasUrlEnt);
+                        text, extractWebPageMetadata(msg), pingKind, isPing, viaBot, visualMedia, hiddenEntity,
+                        allowLeads, own, inlineUrlBtns, fwdFromChannel, customEmojiCount, hasUrlEnt,
+                        isDeletedSender(account, senderId), extractEntityBackedHandles(msg));
                 putCachedSpamVerdict(cacheKey, new CachedSpamVerdict(
                         report, pingKind, isPing, hiddenEntity, allowLeads, nowMs));
             }
@@ -3886,7 +4008,8 @@ public final class ColgramNativeColemailerBridge {
                     return false;
                 }
                 String contactReason = isPhantomOrStealth ? pingKind : "hidden_entity";
-                clearMentionFlagsAndEnqueueClear(account, dialogId, msg, senderId, contactReason, false);
+                boolean allowContactServerClear = !ColgramSpamGuard.PING_PHANTOM.equals(contactReason);
+                clearMentionFlagsAndEnqueueClear(account, dialogId, msg, senderId, contactReason, false, allowContactServerClear);
                 return true;
             }
 
@@ -3909,7 +4032,9 @@ public final class ColgramNativeColemailerBridge {
                     : (strangerPing ? "stranger_big_group_ping"
                     : (!TextUtils.isEmpty(report.primaryTrigger) ? report.primaryTrigger : "spam_ping"));
             boolean shouldCollapse = ColgramSpamGuard.shouldCollapseAsSpamPing(isPing, pingKind, hiddenEntity, report);
-            clearMentionFlagsAndEnqueueClear(account, dialogId, msg, senderId, reason, shouldCollapse);
+            boolean allowServerClear = hiddenEntity || ColgramSpamGuard.PING_STEALTH.equals(pingKind)
+                    || report.isHardSpam || report.isExplicitAd || report.isSpam || report.shouldAutoRead;
+            clearMentionFlagsAndEnqueueClear(account, dialogId, msg, senderId, reason, shouldCollapse, allowServerClear);
             return true;
         } catch (Throwable ignored) {
             return false;
@@ -3942,12 +4067,18 @@ public final class ColgramNativeColemailerBridge {
 
     private static void clearMentionFlagsAndEnqueueClear(int account, long dialogId,
                                                          TLRPC.Message msg, long senderId, String reason) {
-        clearMentionFlagsAndEnqueueClear(account, dialogId, msg, senderId, reason, false);
+        clearMentionFlagsAndEnqueueClear(account, dialogId, msg, senderId, reason, false, true);
     }
 
     private static void clearMentionFlagsAndEnqueueClear(int account, long dialogId,
                                                          TLRPC.Message msg, long senderId, String reason,
                                                          boolean allowCollapse) {
+        clearMentionFlagsAndEnqueueClear(account, dialogId, msg, senderId, reason, allowCollapse, true);
+    }
+
+    private static void clearMentionFlagsAndEnqueueClear(int account, long dialogId,
+                                                         TLRPC.Message msg, long senderId, String reason,
+                                                         boolean allowCollapse, boolean allowServerClearInGhost) {
         boolean hadMention = msg.mentioned || msg.media_unread;
         msg.mentioned = false;
         msg.media_unread = false;
@@ -3963,11 +4094,16 @@ public final class ColgramNativeColemailerBridge {
             ColgramHookHandler.recordCollapsedSpam(account, dialogId, msg.id, senderId, reason);
         }
         if (hadMention && msg.id > 0) {
-            if (ColgramHookHandler.shouldPreventReadReceipt(dialogId)) {
+            boolean ghostOn = ColgramHookHandler.shouldPreventReadReceipt(dialogId);
+            if (ghostOn) {
                 ColgramLocalReadStore.recordLocalMentionRead(
                         ApplicationLoader.applicationContext, account, dialogId, msg.id);
-            } else if (ColgramShieldConfig.isAntiPingAutoClearServerMentionsEnabled()) {
-                enqueueServerSpamMentionClear(account, dialogId, msg.id);
+            }
+            if (allowServerClearInGhost || !ghostOn) {
+                ColgramShieldConfig.init(ApplicationLoader.applicationContext);
+                if (ColgramShieldConfig.isAntiPingAutoClearServerMentionsEnabled()) {
+                    enqueueServerSpamMentionClear(account, dialogId, msg.id);
+                }
             }
         }
     }
@@ -3989,6 +4125,9 @@ public final class ColgramNativeColemailerBridge {
         if (ColgramHookHandler.shouldPreventReadReceipt(dialogId)) {
             ColgramLocalReadStore.recordLocalMentionRead(
                     ApplicationLoader.applicationContext, account, dialogId, msgId);
+        }
+        ColgramShieldConfig.init(ApplicationLoader.applicationContext);
+        if (!ColgramShieldConfig.isAntiPingAutoClearServerMentionsEnabled()) {
             return;
         }
         final String key = account + ":" + dialogId;
@@ -4016,17 +4155,17 @@ public final class ColgramNativeColemailerBridge {
                     batch = pendingMentionClearIds.remove(key);
                 }
                 if (batch != null && !batch.isEmpty()) {
-                    if (ColgramHookHandler.shouldPreventReadReceipt(dialogId)) return;
-                    AndroidUtilities.runOnUIThread(() -> markMessageIdsRead(account, dialogId, batch, false));
+                    ColgramShieldConfig.init(ApplicationLoader.applicationContext);
+                    if (!ColgramShieldConfig.isAntiPingAutoClearServerMentionsEnabled()) return;
+                    markMessageIdsRead(account, dialogId, batch, false);
                 }
             }, 150, TimeUnit.MILLISECONDS);
         }
     }
 
-    /** Reconciles unread spam mentions when TL_updates_channelDifferenceTooLong resets a channel dialog. */
+    /** Reconciles unread spam mentions when TL_updates_channelDifferenceTooLong or dialog sync reports unread @ mentions. */
     public static void reconcileChannelMentionsAfterTooLong(int account, long channelId, TLRPC.Dialog dialog) {
         if (channelId <= 0L || dialog == null || dialog.unread_mentions_count <= 0) return;
-        if (ColgramHookHandler.shouldPreventReadReceipt(-channelId)) return;
         if (!ColgramConfig.isSpamGuardEnabled()) return;
         ColgramShieldConfig.init(ApplicationLoader.applicationContext);
         if (!ColgramShieldConfig.isAntiPingAutoClearServerMentionsEnabled()) return;
@@ -4036,13 +4175,21 @@ public final class ColgramNativeColemailerBridge {
         if (prev != null && (now - prev) < TOO_LONG_RECONCILE_DEBOUNCE_MS) return;
         putTooLongReconcileBounded(k, now);
         AndroidUtilities.runOnUIThread(() -> {
-            if (ColgramHookHandler.shouldPreventReadReceipt(-channelId)) return;
+            if (!ColgramConfig.isSpamGuardEnabled()) return;
+            ColgramShieldConfig.init(ApplicationLoader.applicationContext);
+            if (!ColgramShieldConfig.isAntiPingAutoClearServerMentionsEnabled()) return;
             MessagesController mc = MessagesController.getInstance(account);
             if (mc == null) return;
             TLRPC.InputPeer peer = mc.getInputPeer(-channelId);
             if (peer == null || peer instanceof TLRPC.TL_inputPeerEmpty) return;
             fetchMentionsPage(account, -channelId, peer, 0, 0, 0, 0, 0, true, false);
         });
+    }
+
+    /** Debounced reconciliation helper for group dialogs loaded via getDialogs / loadPinnedDialogs / getPeerDialogs. */
+    public static void reconcileDialogMentionsIfNeeded(int account, TLRPC.Dialog dialog) {
+        if (dialog == null || dialog.id >= 0L || dialog.unread_mentions_count <= 0) return;
+        reconcileChannelMentionsAfterTooLong(account, -dialog.id, dialog);
     }
 
     /** 1-tap cleanup of unread spam mentions across all active group/channel dialogs. */
@@ -4132,8 +4279,10 @@ public final class ColgramNativeColemailerBridge {
             }
 
             // 3. Anti-spam / phantom anti-ping / ad suppression.
+            ColgramShieldConfig.init(ApplicationLoader.applicationContext);
             if (!ColgramConfig.isSpamGuardEnabled()) return false;
 
+            // Only trust fast cache if not FCM-ambiguous; FCM checks keep strict evaluation.
             String cacheKey = msg.id > 0 ? (account + ":" + dialogId + ":" + msg.id + ":" + msg.edit_date) : null;
             if (cacheKey != null) {
                 synchronized (recentSuppressVerdicts) {
@@ -4182,15 +4331,13 @@ public final class ColgramNativeColemailerBridge {
                 List<ColgramSpamGuard.MentionTarget> targets = extractMentionTargets(msg);
                 String ownUname = ownUsername(account);
                 List<String> own = ownLabels(account);
-                pingKind = isFcm
-                        ? (msg.mentioned ? ColgramSpamGuard.PING_UNKNOWN : null)
-                        : classifyMessagePing(account, dialogId, msg, selfId, ownUname, own, targets);
+                pingKind = classifyMessagePing(account, dialogId, msg, selfId, ownUname, own, targets);
                 isPing = msg.mentioned || pingKind != null;
                 hiddenEntity = ColgramSpamGuard.hasHiddenOrMassMentionEntity(text, targets);
                 if (isContactOrWhitelisted) {
-                    boolean contactPhantomOrStealth = !isFcm && isGroup && !isBroadcastChannel
+                    boolean contactPhantomOrStealth = isGroup && !isBroadcastChannel
                             && (ColgramSpamGuard.isPhantomOrStealthPing(pingKind) || hiddenEntity);
-                    if (cacheKey != null) {
+                    if (!isFcm && cacheKey != null) {
                         synchronized (recentSuppressVerdicts) {
                             recentSuppressVerdicts.put(cacheKey, contactPhantomOrStealth);
                         }
@@ -4202,18 +4349,21 @@ public final class ColgramNativeColemailerBridge {
                 boolean allowLead = isPing && needLeadCheck;
 
                 report = ColgramSpamGuard.diagnose(
-                        text, "", pingKind, isPing, viaBot, visualMedia, hiddenEntity,
+                        text, extractWebPageMetadata(msg), pingKind, isPing, viaBot, visualMedia, hiddenEntity,
                         allowLead, own, inlineUrlBtns, fwdFromChannel,
-                        countCustomEmojiEntities(msg), hasAnyUrlEntity(msg));
-                putCachedSpamVerdict(cacheKey, new CachedSpamVerdict(
-                        report, pingKind, isPing, hiddenEntity, allowLead, nowMs));
+                        countCustomEmojiEntities(msg), hasAnyUrlEntity(msg),
+                        isDeletedSender(account, senderId), extractEntityBackedHandles(msg));
+                if (!isFcm) {
+                    putCachedSpamVerdict(cacheKey, new CachedSpamVerdict(
+                            report, pingKind, isPing, hiddenEntity, allowLead, nowMs));
+                }
             }
 
-            boolean isPhantomOrStealth = !isFcm && isGroup && !isBroadcastChannel
+            boolean isPhantomOrStealth = isGroup && !isBroadcastChannel
                     && ColgramSpamGuard.isPhantomOrStealthPing(pingKind);
             if (isContactOrWhitelisted) {
-                boolean contactSuppress = isPhantomOrStealth || (!isFcm && isGroup && !isBroadcastChannel && hiddenEntity);
-                if (cacheKey != null) {
+                boolean contactSuppress = isPhantomOrStealth || (isGroup && !isBroadcastChannel && hiddenEntity);
+                if (!isFcm && cacheKey != null) {
                     synchronized (recentSuppressVerdicts) {
                         recentSuppressVerdicts.put(cacheKey, contactSuppress);
                     }
@@ -4228,6 +4378,12 @@ public final class ColgramNativeColemailerBridge {
                     ColgramShieldConfig.isAntiPingStrangersBigGroupsEnabled(),
                     nowMs);
 
+            boolean fcmUnsolicitedMention = isFcm && isGroup && !isBroadcastChannel && msg.mentioned
+                    && !ColgramSpamGuard.hasVisibleSelfUsername(text, collectOwnUsernames(account, ownUsername(account)))
+                    && !ColgramSpamGuard.PING_REPLY.equals(pingKind)
+                    && !ColgramSpamGuard.PING_UNCACHED_REPLY.equals(pingKind)
+                    && (isPhantomOrStealth || strangerBigGroup || report.score >= ColgramSpamGuard.SPAM_THRESHOLD);
+
             boolean suppress;
             if (report.isLead) {
                 suppress = false;
@@ -4235,14 +4391,14 @@ public final class ColgramNativeColemailerBridge {
                 suppress = report.isExplicitAd
                         || (report.isSpam && report.score >= 85 && (inlineUrlBtns || report.isHardSpam || report.shouldAutoRead));
             } else if (isGroup) {
-                suppress = isPhantomOrStealth || (!isFcm && hiddenEntity)
+                suppress = isPhantomOrStealth || hiddenEntity || fcmUnsolicitedMention
                         || strangerBigGroup || report.isSpam || report.shouldAutoRead;
             } else {
                 // Non-contact 1-on-1 DM: silence obvious cold spam/ad disclosures without touching ordinary first DMs.
                 suppress = report.isExplicitAd || report.isHardSpam || report.score >= 70;
             }
 
-            if (cacheKey != null) {
+            if (!isFcm && cacheKey != null) {
                 synchronized (recentSuppressVerdicts) {
                     recentSuppressVerdicts.put(cacheKey, suppress);
                 }
@@ -4362,25 +4518,24 @@ public final class ColgramNativeColemailerBridge {
             handleGatekeeperMessage(account, dialogId, msg);
         }
 
-        if (senderId == 0) return;
-
         // 1. Explicit Mute Rule overrides everything (except whitelisted users, handled inside engine)
-        String ruleAction = engine.getMuteActionFor(senderId, dialogId);
-        if (ruleAction != null) {
-            applyMuteAction(account, dialogId, senderId, msg.id, ruleAction);
-            return;
+        if (senderId != 0L) {
+            String ruleAction = engine.getMuteActionFor(senderId, dialogId);
+            if (ruleAction != null) {
+                applyMuteAction(account, dialogId, senderId, msg.id, ruleAction);
+                return;
+            }
         }
 
         if (!ColgramConfig.isSpamGuardEnabled()) return;
-        if (isUserContact(account, senderId) || engine.isWhitelisted(senderId)) return;
+        if (senderId > 0L && (isUserContact(account, senderId) || engine.isWhitelisted(senderId))) return;
 
         // 1-on-1 private DMs and pure broadcast channels are NEVER touched by automatic
         // group spam deletion, auto-read, or Saved Messages lead forwarding.
         if (msg.post) return;
         boolean isGroup = dialogId < 0;
         if (!isGroup) return;
-        MessagesController mc = MessagesController.getInstance(account);
-        TLRPC.Chat chat = mc != null ? mc.getChat(-dialogId) : null;
+        TLRPC.Chat chat = resolveChatWithFallback(account, -dialogId);
         if (chat != null && ChatObject.isChannelAndNotMegaGroup(chat)) {
             return;
         }
@@ -4417,9 +4572,10 @@ public final class ColgramNativeColemailerBridge {
 
             allowLeadCheck = isPing && saveLeadsEnabled;
             report = ColgramSpamGuard.diagnose(
-                    text, "", pingKind, isPing, viaBot, visualMedia, hiddenEntity,
+                    text, extractWebPageMetadata(msg), pingKind, isPing, viaBot, visualMedia, hiddenEntity,
                     allowLeadCheck, own, inlineUrlBtns, fwdFromChannel,
-                    countCustomEmojiEntities(msg), hasAnyUrlEntity(msg));
+                    countCustomEmojiEntities(msg), hasAnyUrlEntity(msg),
+                    isDeletedSender(account, senderId), extractEntityBackedHandles(msg));
             putCachedSpamVerdict(dedupeKey, new CachedSpamVerdict(
                     report, pingKind, isPing, hiddenEntity, allowLeadCheck, nowMs));
         }
@@ -4430,10 +4586,10 @@ public final class ColgramNativeColemailerBridge {
         }
 
         // Unified sender-burst verdict (replaces duplicate MessagesStorage.colgramSpamVerdict pass)
-        if (!text.isEmpty() && !report.isLead) {
+        if (senderId != 0L && !text.isEmpty() && !report.isLead) {
             int burstVerdict = ColgramSpamGuard.recordSenderBurstVerdict(senderId, report, true);
             if (burstVerdict >= ColgramSpamGuard.VERDICT_MUTE) {
-                ColgramHookHandler.setNotificationsBlocked(senderId, true);
+                ColgramHookHandler.setNotificationsBlocked(account, senderId, true);
             }
         }
 
@@ -4458,7 +4614,9 @@ public final class ColgramNativeColemailerBridge {
                 ColgramHookHandler.recordCollapsedSpam(account, dialogId, msg.id, senderId, trigger);
             }
             if (isPing) {
-                clearMentionFlagsAndEnqueueClear(account, dialogId, msg, senderId, trigger, shouldCollapse);
+                boolean allowServerClear = hiddenEntity || ColgramSpamGuard.PING_STEALTH.equals(pingKind)
+                        || report.isHardSpam || report.isExplicitAd || report.isSpam || report.shouldAutoRead;
+                clearMentionFlagsAndEnqueueClear(account, dialogId, msg, senderId, trigger, shouldCollapse, allowServerClear);
             }
             // CG27: NEVER permanently mute/block non-spam strangers or ordinary non-ping group chatters
             // via TABLE_BLOCKED_USERS; mute only verified high-confidence spam pings or explicit ads.
@@ -4528,6 +4686,7 @@ public final class ColgramNativeColemailerBridge {
             String ownUname = ownUsername(account);
             List<String> own = ownLabels(account);
             ArrayList<Integer> spamIds = new ArrayList<>();
+            ArrayList<Integer> serverClearIds = new ArrayList<>();
             int leadsInPage = 0;
             int minId = Integer.MAX_VALUE;
             ColgramColemailerEngine engine = ColgramColemailerEngine.getInstance();
@@ -4546,15 +4705,19 @@ public final class ColgramNativeColemailerBridge {
                 if (isContactOrWl) {
                     if (isPhantomOrStealth || hiddenEntity) {
                         spamIds.add(m.id);
+                        if (hiddenEntity || ColgramSpamGuard.PING_STEALTH.equals(pingKind)) {
+                            serverClearIds.add(m.id);
+                        }
                     }
                     continue;
                 }
                 boolean allowLeads = dialogId < 0 && ColgramConfig.isSaveLeadsEnabled();
                 ColgramSpamGuard.SpamReport report = ColgramSpamGuard.diagnose(
-                        txt, "", pingKind, true, m.via_bot_id != 0, isVisualMedia(m),
+                        txt, extractWebPageMetadata(m), pingKind, true, m.via_bot_id != 0, isVisualMedia(m),
                         hiddenEntity,
                         allowLeads, own, hasInlineUrlButtons(m), isForwardedFromChannel(m),
-                        countCustomEmojiEntities(m), hasAnyUrlEntity(m));
+                        countCustomEmojiEntities(m), hasAnyUrlEntity(m),
+                        isDeletedSender(account, sender), extractEntityBackedHandles(m));
                 if (report.isLead && allowLeads) {
                     saveLeadCopyToSavedMessages(account, dialogId, m, report);
                     leadsInPage++;
@@ -4569,6 +4732,10 @@ public final class ColgramNativeColemailerBridge {
                 if (forced != null || isPhantomOrStealth || hiddenEntity || strangerPing
                         || report.shouldAutoRead || report.isSpam) {
                     spamIds.add(m.id);
+                    if (forced != null || hiddenEntity || ColgramSpamGuard.PING_STEALTH.equals(pingKind)
+                            || report.isHardSpam || report.isExplicitAd || report.isSpam || report.shouldAutoRead) {
+                        serverClearIds.add(m.id);
+                    }
                     boolean shouldCollapse = forced != null
                             || ColgramSpamGuard.shouldCollapseAsSpamPing(true, pingKind, hiddenEntity, report);
                     if (shouldCollapse && ColgramShieldConfig.isCollapseSpamPingsEnabled()) {
@@ -4579,8 +4746,25 @@ public final class ColgramNativeColemailerBridge {
             }
 
             if (!spamIds.isEmpty()) {
-                if (userInitiated || !ColgramHookHandler.shouldPreventReadReceipt(dialogId)) {
-                    markMessageIdsRead(account, dialogId, spamIds, userInitiated);
+                ColgramShieldConfig.init(ApplicationLoader.applicationContext);
+                boolean autoClearOn = ColgramShieldConfig.isAntiPingAutoClearServerMentionsEnabled();
+                boolean ghostOn = ColgramHookHandler.shouldPreventReadReceipt(dialogId);
+                if (ghostOn) {
+                    MessagesStorage ms = MessagesStorage.getInstance(account);
+                    for (int si = 0, sn = spamIds.size(); si < sn; si++) {
+                        int sid = spamIds.get(si);
+                        ColgramLocalReadStore.recordLocalMentionRead(
+                                ApplicationLoader.applicationContext, account, dialogId, sid);
+                        if (!userInitiated && !serverClearIds.contains(sid) && ms != null) {
+                            try {
+                                ms.markMentionMessageAsRead(dialogId, sid, dialogId);
+                            } catch (Throwable ignored) {}
+                        }
+                    }
+                }
+                List<Integer> idsToMarkServer = (ghostOn && !userInitiated) ? serverClearIds : spamIds;
+                if (!idsToMarkServer.isEmpty() && (userInitiated || autoClearOn || !ghostOn)) {
+                    markMessageIdsRead(account, dialogId, idsToMarkServer, userInitiated);
                 }
             }
 
@@ -4648,8 +4832,14 @@ public final class ColgramNativeColemailerBridge {
             return;
         }
         ColgramSpamGuard.SpamReport rep = ColgramSpamGuard.diagnose(
-                text, "", pingKind, pingKind != null || replyObj == null, viaBot, visual, hidden,
-                true, ownLabels(account), inlineUrlBtns, fwdFromChannel);
+                text,
+                replyObj != null && replyObj.messageOwner != null ? extractWebPageMetadata(replyObj.messageOwner) : "",
+                pingKind, pingKind != null || replyObj == null, viaBot, visual, hidden,
+                true, ownLabels(account), inlineUrlBtns, fwdFromChannel,
+                replyObj != null && replyObj.messageOwner != null ? countCustomEmojiEntities(replyObj.messageOwner) : 0,
+                replyObj != null && replyObj.messageOwner != null && hasAnyUrlEntity(replyObj.messageOwner),
+                isDeletedSender(account, senderId),
+                replyObj != null && replyObj.messageOwner != null ? extractEntityBackedHandles(replyObj.messageOwner) : Collections.emptyList());
         StringBuilder sb = new StringBuilder();
         sb.append("Скор: ").append(rep.score).append(" / ").append(ColgramSpamGuard.SPAM_THRESHOLD);
         sb.append(rep.isSpam ? " [СПАМ]" : (rep.isLead ? " [ЖИВОЙ ЛИД]" : " [ЧИСТО]")).append("\n");
@@ -4798,26 +4988,76 @@ public final class ColgramNativeColemailerBridge {
 
     private static void markMessageIdsRead(int account, long dialogId, List<Integer> ids, boolean explicitUserAction) {
         if (ids == null || ids.isEmpty() || dialogId == 0L) return;
-        if (!explicitUserAction && ColgramHookHandler.shouldPreventReadReceipt(dialogId)) return;
-        MessagesController mc = MessagesController.getInstance(account);
-        if (mc == null) return;
-        Runnable send = () -> {
-            if (dialogId < 0 && ChatObject.isChannel(mc.getChat(-dialogId))) {
-                TLRPC.TL_channels_readMessageContents req = new TLRPC.TL_channels_readMessageContents();
-                req.channel = mc.getInputChannel(-dialogId);
-                req.id.addAll(ids);
-                ConnectionsManager.getInstance(account).sendRequest(req, null);
+        ColgramShieldConfig.init(ApplicationLoader.applicationContext);
+        boolean autoClearOn = ColgramShieldConfig.isAntiPingAutoClearServerMentionsEnabled();
+        boolean ghostOn = ColgramHookHandler.shouldPreventReadReceipt(dialogId);
+        if (ghostOn) {
+            for (int i = 0, n = ids.size(); i < n; i++) {
+                Integer id = ids.get(i);
+                if (id != null && id > 0) {
+                    ColgramLocalReadStore.recordLocalMentionRead(
+                            ApplicationLoader.applicationContext, account, dialogId, id);
+                }
+            }
+        }
+        if (!explicitUserAction && ghostOn && !autoClearOn) return;
+        final List<Integer> idsCopy = new ArrayList<>(ids);
+        final boolean allowInGhost = explicitUserAction || autoClearOn;
+        Runnable dispatch = () -> {
+            MessagesController mc = MessagesController.getInstance(account);
+            if (mc == null) return;
+            TLRPC.Chat chat = dialogId < 0L ? resolveChatWithFallback(account, -dialogId) : null;
+            // Sync local SQLite & in-memory dialog.unread_mentions_count cleanly
+            try {
+                MessagesStorage ms = MessagesStorage.getInstance(account);
+                if (ms != null) {
+                    for (int i = 0, n = idsCopy.size(); i < n; i++) {
+                        Integer id = idsCopy.get(i);
+                        if (id != null && id > 0) {
+                            ms.markMentionMessageAsRead(dialogId, id, dialogId);
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+            Runnable send = () -> {
+                if (dialogId < 0L) {
+                    if (chat != null && ChatObject.isChannel(chat)) {
+                        if (chat.access_hash == 0L) {
+                            return;
+                        }
+                        TLRPC.TL_channels_readMessageContents req = new TLRPC.TL_channels_readMessageContents();
+                        TLRPC.TL_inputChannel inCh = new TLRPC.TL_inputChannel();
+                        inCh.channel_id = chat.id;
+                        inCh.access_hash = chat.access_hash;
+                        req.channel = inCh;
+                        req.id.addAll(idsCopy);
+                        ConnectionsManager.getInstance(account).sendRequest(req, null);
+                    } else if (chat != null) {
+                        TLRPC.TL_messages_readMessageContents req = new TLRPC.TL_messages_readMessageContents();
+                        req.id.addAll(idsCopy);
+                        ConnectionsManager.getInstance(account).sendRequest(req, null);
+                    }
+                } else {
+                    TLRPC.TL_messages_readMessageContents req = new TLRPC.TL_messages_readMessageContents();
+                    req.id.addAll(idsCopy);
+                    ConnectionsManager.getInstance(account).sendRequest(req, null);
+                }
+            };
+            if (allowInGhost) {
+                ColgramGhostMode.runAllowingSpamMentionClear(send);
             } else {
-                TLRPC.TL_messages_readMessageContents req = new TLRPC.TL_messages_readMessageContents();
-                req.id.addAll(ids);
-                ConnectionsManager.getInstance(account).sendRequest(req, null);
+                send.run();
             }
         };
-        if (explicitUserAction) {
-            ColgramGhostMode.runAllowingSpamMentionClear(send);
-        } else {
-            send.run();
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper() && dialogId < 0L) {
+            MessagesController mc = MessagesController.getInstance(account);
+            TLRPC.Chat cached = mc != null ? mc.getChat(-dialogId) : null;
+            if (cached == null || cached.min || (ChatObject.isChannel(cached) && cached.access_hash == 0L)) {
+                mentionClearExecutor.execute(dispatch);
+                return;
+            }
         }
+        dispatch.run();
     }
 
     private static void saveLeadCopyToSavedMessages(int account, long fromDialogId,
@@ -4950,7 +5190,7 @@ public final class ColgramNativeColemailerBridge {
                 }
             } else if (ent instanceof TLRPC.TL_messageEntityTextUrl) {
                 String url = ((TLRPC.TL_messageEntityTextUrl) ent).url;
-                if (url != null && url.toLowerCase(Locale.ROOT).contains("tg://user?id=")) {
+                if (ColgramSpamGuard.isUserMentionUrl(url)) {
                     out.add(new ColgramSpamGuard.MentionTarget(0L, url, ent.offset, ent.length));
                 }
             } else if (ent instanceof TLRPC.TL_messageEntityMention) {

@@ -61,11 +61,11 @@ class Cg45NetworkStabilityContractsTest(unittest.TestCase):
     def test_u2_ru_lte_cgnat_keepalives_and_watchdog_responsiveness(self):
         dpi = _read(CORE / "ColgramDpiBypass.java")
         for sym in (
-            "ACTIVE_KEEPALIVE_IDLE_SEC = 24;",
-            "ACTIVE_KEEPALIVE_INTVL_SEC = 6;",
+            "ACTIVE_KEEPALIVE_IDLE_SEC = 55;",
+            "ACTIVE_KEEPALIVE_INTVL_SEC = 10;",
             "ACTIVE_KEEPALIVE_CNT = 3;",
             "ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 45_000;",
-            "ECO_KEEPALIVE_IDLE_SEC = 180;",
+            "ECO_KEEPALIVE_IDLE_SEC = 90;",
             "ECO_KEEPALIVE_INTVL_SEC = 15;",
             "ECO_KEEPALIVE_CNT = 3;",
             "ECO_KEEPALIVE_USER_TIMEOUT_MS = 45_000;",
@@ -84,9 +84,9 @@ class Cg45NetworkStabilityContractsTest(unittest.TestCase):
     def test_r4_masque_h2_keepalive_and_bufferbloat_burst_tolerance(self):
         masque = _read(CORE / "ColgramWarpMasqueTunnel.java")
         for sym in (
-            "H2_INTERACTIVE_THROTTLED_PING_INTERVAL_MS = 25_000L;",
-            "H2_IDLE_PING_INTERVAL_MS = 45_000L;",
-            "H2_DEEP_DOZE_PING_INTERVAL_MS = 50_000L;",
+            "H2_INTERACTIVE_THROTTLED_PING_INTERVAL_MS = 45_000L;",
+            "H2_IDLE_PING_INTERVAL_MS = 90_000L;",
+            "H2_DEEP_DOZE_PING_INTERVAL_MS = 180_000L;",
             "H2_PING_ACK_TIMEOUT_MS = 9_000L;",
             "H2_PING_RECENT_RX_GRACE_MS = 8_000L;",
             "H2_PING_MISS_STREAK_LIMIT = 2;",

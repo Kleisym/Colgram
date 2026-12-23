@@ -405,15 +405,15 @@ public final class ColgramCg26SysVpnBgTest {
 
     private static void testCgnatKeepalivesAndBackgroundPolicies() {
         check(Arrays.equals(ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_ACTIVE),
-                new int[]{24, 6, 3, 45_000}), "Cellular ACTIVE keepalive is (24, 6, 3, 45_000)");
+                new int[]{55, 10, 3, 45_000}), "Cellular ACTIVE keepalive is (55, 10, 3, 45_000)");
         check(Arrays.equals(ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_ECO),
-                new int[]{180, 15, 3, 45_000}), "Cellular ECO keepalive is (180, 15, 3, 45_000)");
+                new int[]{90, 15, 3, 45_000}), "Cellular ECO keepalive is (90, 15, 3, 45_000)");
         check(Arrays.equals(ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_DOZE),
-                new int[]{300, 20, 3, 45_000}), "Cellular DOZE keepalive is (300, 20, 3, 45_000)");
+                new int[]{150, 20, 3, 45_000}), "Cellular DOZE keepalive is (150, 20, 3, 45_000)");
         check(Arrays.equals(ColgramDpiBypass.keepaliveParamsForMode(false, ColgramDpiBypass.KEEPALIVE_MODE_ECO),
-                new int[]{180, 15, 3, 45_000}), "CG64.4: Wi-Fi ECO keepalive is (180, 15, 3, 45_000)");
+                new int[]{90, 15, 3, 45_000}), "CG65: Wi-Fi ECO keepalive is (90, 15, 3, 45_000)");
         check(Arrays.equals(ColgramDpiBypass.keepaliveParamsForMode(false, ColgramDpiBypass.KEEPALIVE_MODE_DOZE),
-                new int[]{300, 20, 3, 45_000}), "CG64.4: Wi-Fi DOZE keepalive is (300, 20, 3, 45_000)");
+                new int[]{150, 20, 3, 45_000}), "CG65: Wi-Fi DOZE keepalive is (150, 20, 3, 45_000)");
 
         check(ColgramForegroundService.shouldKeepBackgroundAlive(true, false),
                 "Human account with alwaysBackground=true keeps FGS background alive");

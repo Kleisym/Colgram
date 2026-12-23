@@ -1674,20 +1674,60 @@ def _patch_messages_controller_post_cg29(repo_path: str, eol_patch_fn=None) -> b
             marker="// colgram-cg41-resetdialogs-stagequeue-sync",
         )
 
-    # 8. CG43 + CG63: Fast-unwedge silent getDifference stalls after 12s (instead of waiting 35s)
-    #    when Main-DC has had zero RX within 8s, AND reap wedged interactive flows / discard stale
-    #    tgnet sockets in V2 before retrying getDifference() so retries never re-enter the same wedged socket.
+    # 8. CG43 + CG63 + CG64.7: Fast-unwedge silent getDifference stalls after 25s (15s silent Main-DC RX),
+    #    reap wedged interactive flows, and retry getDifference() once BEFORE native_discardConnection().
     mc_cur_norm = _read_norm(path)[0]
     if (
         "colgramGettingDifferenceSinceMs" in mc_cur_norm
         and (
             "colgramWatchNow - colgramGettingDifferenceSinceMs >= 35_000L" in mc_cur_norm
             or "// colgram-cg43-fast-unwedge-getdiff-12s" in mc_cur_norm
+            or "// colgram-cg63-v2-getdiff-reap-discard" in mc_cur_norm
         )
     ):
         changed |= _patch_eol_variants(
             path,
             [
+                "            long colgramWatchNow = SystemClock.elapsedRealtime();\n"
+                "            // colgram-cg43-fast-unwedge-getdiff-12s\n"
+                "            // colgram-cg63-v2-getdiff-reap-discard\n"
+                "            long colgramDiffElapsedMs = colgramGettingDifferenceSinceMs > 0L\n"
+                "                    ? (colgramWatchNow - colgramGettingDifferenceSinceMs)\n"
+                "                    : 0L;\n"
+                "            boolean colgramDiffFastSilentStall = false;\n"
+                "            if (gettingDifference && !resetingDialogs && colgramDiffElapsedMs >= 12_000L && colgramDiffElapsedMs < 35_000L\n"
+                "                    && getConnectionsManager().getConnectionState() == ConnectionsManager.ConnectionStateUpdating) {\n"
+                "                try {\n"
+                "                    colgramDiffFastSilentStall = !org.colgram.core.ColgramDpiBypass.hasRecentMainDcRxWithin(8_000L);\n"
+                "                } catch (Throwable ignored) {}\n"
+                "            }\n"
+                "            if (gettingDifference && !resetingDialogs && colgramGettingDifferenceSinceMs > 0L\n"
+                "                    && getConnectionsManager().getConnectionState() == ConnectionsManager.ConnectionStateUpdating\n"
+                "                    && (colgramDiffElapsedMs >= 35_000L || colgramDiffFastSilentStall)) {\n"
+                "                int staleReqId = colgramGetDifferenceReqId;\n"
+                "                colgramGetDifferenceReqId = 0;\n"
+                "                colgramGettingDifferenceSinceMs = 0L;\n"
+                "                gettingDifference = false;\n"
+                "                if (staleReqId != 0) {\n"
+                "                    getConnectionsManager().cancelRequest(staleReqId, true);\n"
+                "                }\n"
+                "                getConnectionsManager().setIsUpdating(false);\n"
+                "                try {\n"
+                "                    if (!org.colgram.core.ColgramDpiBypass.isOverlayVpnActive()) {\n"
+                "                        if (org.colgram.core.ColgramDpiBypass.isNetPulseV2Active()) {\n"
+                "                            org.colgram.core.net.MasqueH2Engine.reapWedgedInteractiveFlows(8_000L);\n"
+                "                            ConnectionsManager.native_discardConnection(currentAccount, Integer.MAX_VALUE, ConnectionsManager.ConnectionTypeGeneric);\n"
+                "                        } else if (colgramDiffFastSilentStall || !org.colgram.core.ColgramDpiBypass.hasRecentMainDcRxWithin(8_000L)) {\n"
+                "                            org.colgram.core.ColgramDpiBypass.reapWedgedUpdatingMainDcSessions(8_000L);\n"
+                "                        }\n"
+                "                        getConnectionsManager().checkConnection();\n"
+                "                    }\n"
+                "                } catch (Throwable ignored) {}\n"
+                "                if (colgramDiffFastSilentStall) {\n"
+                "                    FileLog.w(\"colgram: recovered stalled getDifference (>12s silent Main-DC RX in Updating)\");\n"
+                "                } else {\n"
+                "                    FileLog.w(\"colgram: recovered stalled getDifference (>35s in Updating)\");\n"
+                "                }",
                 "            long colgramWatchNow = SystemClock.elapsedRealtime();\n"
                 "            // colgram-cg43-fast-unwedge-getdiff-12s\n"
                 "            long colgramDiffElapsedMs = colgramGettingDifferenceSinceMs > 0L\n"
@@ -1734,14 +1774,15 @@ def _patch_messages_controller_post_cg29(repo_path: str, eol_patch_fn=None) -> b
                 "            long colgramWatchNow = SystemClock.elapsedRealtime();\n"
                 "            // colgram-cg43-fast-unwedge-getdiff-12s\n"
                 "            // colgram-cg63-v2-getdiff-reap-discard\n"
+                "            // colgram-cg647-v2-getdiff-25s-retry\n"
                 "            long colgramDiffElapsedMs = colgramGettingDifferenceSinceMs > 0L\n"
                 "                    ? (colgramWatchNow - colgramGettingDifferenceSinceMs)\n"
                 "                    : 0L;\n"
                 "            boolean colgramDiffFastSilentStall = false;\n"
-                "            if (gettingDifference && !resetingDialogs && colgramDiffElapsedMs >= 12_000L && colgramDiffElapsedMs < 35_000L\n"
+                "            if (gettingDifference && !resetingDialogs && colgramDiffElapsedMs >= 25_000L && colgramDiffElapsedMs < 35_000L\n"
                 "                    && getConnectionsManager().getConnectionState() == ConnectionsManager.ConnectionStateUpdating) {\n"
                 "                try {\n"
-                "                    colgramDiffFastSilentStall = !org.colgram.core.ColgramDpiBypass.hasRecentMainDcRxWithin(8_000L);\n"
+                "                    colgramDiffFastSilentStall = !org.colgram.core.ColgramDpiBypass.hasRecentMainDcRxWithin(15_000L);\n"
                 "                } catch (Throwable ignored) {}\n"
                 "            }\n"
                 "            if (gettingDifference && !resetingDialogs && colgramGettingDifferenceSinceMs > 0L\n"
@@ -1758,23 +1799,25 @@ def _patch_messages_controller_post_cg29(repo_path: str, eol_patch_fn=None) -> b
                 "                try {\n"
                 "                    if (!org.colgram.core.ColgramDpiBypass.isOverlayVpnActive()) {\n"
                 "                        if (org.colgram.core.ColgramDpiBypass.isNetPulseV2Active()) {\n"
-                "                            org.colgram.core.net.MasqueH2Engine.reapWedgedInteractiveFlows(8_000L);\n"
-                "                            ConnectionsManager.native_discardConnection(currentAccount, Integer.MAX_VALUE, ConnectionsManager.ConnectionTypeGeneric);\n"
-                "                        } else if (colgramDiffFastSilentStall || !org.colgram.core.ColgramDpiBypass.hasRecentMainDcRxWithin(8_000L)) {\n"
-                "                            org.colgram.core.ColgramDpiBypass.reapWedgedUpdatingMainDcSessions(8_000L);\n"
+                "                            if (colgramConsecutiveDiffStalls >= 1) {\n"
+                "                                org.colgram.core.net.MasqueH2Engine.reapWedgedInteractiveFlows(15_000L);\n"
+                "                                ConnectionsManager.native_discardConnection(currentAccount, Integer.MAX_VALUE, ConnectionsManager.ConnectionTypeGeneric);\n"
+                "                            }\n"
+                "                        } else if (colgramDiffFastSilentStall || !org.colgram.core.ColgramDpiBypass.hasRecentMainDcRxWithin(15_000L)) {\n"
+                "                            org.colgram.core.ColgramDpiBypass.reapWedgedUpdatingMainDcSessions(15_000L);\n"
                 "                        }\n"
                 "                        getConnectionsManager().checkConnection();\n"
                 "                    }\n"
                 "                } catch (Throwable ignored) {}\n"
                 "                if (colgramDiffFastSilentStall) {\n"
-                "                    FileLog.w(\"colgram: recovered stalled getDifference (>12s silent Main-DC RX in Updating)\");\n"
+                "                    FileLog.w(\"colgram: recovered stalled getDifference (>25s silent Main-DC RX in Updating)\");\n"
                 "                } else {\n"
                 "                    FileLog.w(\"colgram: recovered stalled getDifference (>35s in Updating)\");\n"
                 "                }"
             ),
-            "MessagesController.updateTimerProc fast-unwedge silent getDifference stalls after 12s & reap/discard wedged V2 sockets (CG43+CG63)",
+            "MessagesController.updateTimerProc fast-unwedge silent getDifference stalls after 25s (15s silent) & retry once before V2 discard (CG43+CG63+CG64.7)",
             eol_patch_fn=eol_patch_fn,
-            marker="// colgram-cg63-v2-getdiff-reap-discard",
+            marker="// colgram-cg647-v2-getdiff-25s-retry",
         )
 
     return changed
@@ -4262,6 +4305,36 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn=None) -> bool:
             (
                 "                            if (colgramNeedGlobalKick) {\n"
                 "                                // colgram-cg51-netpulse-v2-chat9s\n"
+                "                                // colgram-cg63-v2-chat9s-reap-check\n"
+                "                                if (org.colgram.core.ColgramDpiBypass.isNetPulseV2Active()) {\n"
+                "                                    try {\n"
+                "                                        if (!org.colgram.core.ColgramDpiBypass.isOverlayVpnActive()) {\n"
+                "                                            if (!org.colgram.core.net.MasqueH2Engine.hasRecentMainDcFlowRxWithin(6_000L)) {\n"
+                "                                                org.colgram.core.net.MasqueH2Engine.reapWedgedInteractiveFlows(6_000L);\n"
+                "                                            }\n"
+                "                                            org.colgram.core.net.MasqueH2Engine.onWakePulse();\n"
+                "                                            getConnectionsManager().checkConnection();\n"
+                "                                        } else {\n"
+                "                                            org.colgram.core.net.MasqueH2Engine.onWakePulse();\n"
+                "                                        }\n"
+                "                                    } catch (Throwable ignored) {}\n"
+                "                                } else {\n"
+                "                                    try {\n"
+                "                                        if (org.colgram.core.ColgramWarpMasqueTunnel.isLocalSocksBridgeActive()) {\n"
+                "                                            org.colgram.core.ColgramWarpMasqueTunnel.probeLocalBridgeLivenessOnWakeAsync(1_500L);\n"
+                "                                        }\n"
+                "                                    } catch (Throwable ignored) {}\n"
+                "                                    try {\n"
+                "                                        if (!org.colgram.core.ColgramDpiBypass.isOverlayVpnActive()) {\n"
+                "                                            getConnectionsManager().checkConnection();\n"
+                "                                        }\n"
+                "                                    } catch (Throwable ignored) {}\n"
+                "                                }\n"
+                "                            }"
+            ),
+            (
+                "                            if (colgramNeedGlobalKick) {\n"
+                "                                // colgram-cg51-netpulse-v2-chat9s\n"
                 "                                if (org.colgram.core.ColgramConfig.isNetPulseMobileV2Enabled()) {\n"
                 "                                    try {\n"
                 "                                        org.colgram.core.net.MasqueH2Engine.onWakePulse();\n"
@@ -4316,11 +4389,12 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn=None) -> bool:
             "                            if (colgramNeedGlobalKick) {\n"
             "                                // colgram-cg51-netpulse-v2-chat9s\n"
             "                                // colgram-cg63-v2-chat9s-reap-check\n"
+            "                                // colgram-cg647-v2-chat9s-reap-12s\n"
             "                                if (org.colgram.core.ColgramDpiBypass.isNetPulseV2Active()) {\n"
             "                                    try {\n"
             "                                        if (!org.colgram.core.ColgramDpiBypass.isOverlayVpnActive()) {\n"
-            "                                            if (!org.colgram.core.net.MasqueH2Engine.hasRecentMainDcFlowRxWithin(6_000L)) {\n"
-            "                                                org.colgram.core.net.MasqueH2Engine.reapWedgedInteractiveFlows(6_000L);\n"
+            "                                            if (!org.colgram.core.net.MasqueH2Engine.hasRecentMainDcFlowRxWithin(12_000L)) {\n"
+            "                                                org.colgram.core.net.MasqueH2Engine.reapWedgedInteractiveFlows(12_000L);\n"
             "                                            }\n"
             "                                            org.colgram.core.net.MasqueH2Engine.onWakePulse();\n"
             "                                            getConnectionsManager().checkConnection();\n"
@@ -4342,9 +4416,9 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn=None) -> bool:
             "                                }\n"
             "                            }"
         ),
-        "ChatActivity 9s/5s stalled-load kick reaps wedged V2 interactive flows + checkConnection() under NetPulse-Mobile V2 (CG51+CG63)",
+        "ChatActivity 9s/5s stalled-load kick reaps wedged V2 interactive flows after 12s + checkConnection() under NetPulse-Mobile V2 (CG51+CG63+CG64.7)",
         eol_patch_fn=eol_patch_fn,
-        marker="// colgram-cg63-v2-chat9s-reap-check",
+        marker="// colgram-cg647-v2-chat9s-reap-12s",
     )
 
     # 3. Clean up retry runnable in onFragmentDestroy
@@ -7320,12 +7394,51 @@ def _patch_cg46_connections_manager(repo_path: str, eol_patch_fn=None) -> bool:
                 "        } else {\n"
                 "            if (appPaused) {"
             ),
+            (
+                "            // colgram-cg47-pause-generic-in-bg (superseded by cg50)\n"
+                "            // colgram-cg50-alwaysbg-keep-generic-alive\n"
+                "            // colgram-cg64-push-armed-adaptive-pause\n"
+                "            boolean colgramScreenOffPause = byScreenState && value || !ApplicationLoader.isScreenOn;\n"
+                "            boolean colgramMustKeepGeneric = colgramBroadcastActive\n"
+                "                    || (colgramHasBots\n"
+                "                        && org.colgram.core.ColgramOptimizer.shouldKeepBackgroundNetwork(\n"
+                "                                colgramPauseCtx, true, false));\n"
+                "            boolean colgramKeepGenericAlive = colgramMustKeepGeneric\n"
+                "                    || (!colgramScreenOffPause && !byScreenState && ApplicationLoader.isScreenOn\n"
+                "                        && org.colgram.core.ColgramOptimizer.shouldKeepBackgroundNetwork(\n"
+                "                                colgramPauseCtx, colgramHasBots, colgramBroadcastActive));\n"
+                "            if (colgramScreenOffPause && !colgramMustKeepGeneric) {\n"
+                "                org.telegram.messenger.AndroidUtilities.cancelRunOnUIThread(colgramGracePauseRunnable);\n"
+                "                if (lastPauseTime == 0) {\n"
+                "                    lastPauseTime = System.currentTimeMillis();\n"
+                "                }\n"
+                "                native_pauseNetwork(currentAccount);\n"
+                "            } else if (!colgramKeepGenericAlive) {\n"
+                "                org.telegram.messenger.AndroidUtilities.cancelRunOnUIThread(colgramGracePauseRunnable);\n"
+                "                if (lastPauseTime == 0) {\n"
+                "                    lastPauseTime = System.currentTimeMillis();\n"
+                "                }\n"
+                "                native_pauseNetwork(currentAccount);\n"
+                "            } else if (!colgramMustKeepGeneric) {\n"
+                "                org.telegram.messenger.AndroidUtilities.cancelRunOnUIThread(colgramGracePauseRunnable);\n"
+                "                org.telegram.messenger.AndroidUtilities.runOnUIThread(colgramGracePauseRunnable, 50_000L);\n"
+                "            } else if (lastPauseTime != 0) {\n"
+                "                org.telegram.messenger.AndroidUtilities.cancelRunOnUIThread(colgramGracePauseRunnable);\n"
+                "                lastPauseTime = 0;\n"
+                "                native_resumeNetwork(currentAccount, false);\n"
+                "            }\n"
+                "        } else {\n"
+                "            org.telegram.messenger.AndroidUtilities.cancelRunOnUIThread(colgramGracePauseRunnable);\n"
+                "            if (appPaused) {"
+            ),
         ],
         (
             "            // colgram-cg47-pause-generic-in-bg (superseded by cg50)\n"
             "            // colgram-cg50-alwaysbg-keep-generic-alive\n"
             "            // colgram-cg64-push-armed-adaptive-pause\n"
+            "            // colgram-cg647-alwaysbg-screenoff-grace\n"
             "            boolean colgramScreenOffPause = byScreenState && value || !ApplicationLoader.isScreenOn;\n"
+            "            boolean colgramAlwaysBgPause = org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled();\n"
             "            boolean colgramMustKeepGeneric = colgramBroadcastActive\n"
             "                    || (colgramHasBots\n"
             "                        && org.colgram.core.ColgramOptimizer.shouldKeepBackgroundNetwork(\n"
@@ -7334,13 +7447,13 @@ def _patch_cg46_connections_manager(repo_path: str, eol_patch_fn=None) -> bool:
             "                    || (!colgramScreenOffPause && !byScreenState && ApplicationLoader.isScreenOn\n"
             "                        && org.colgram.core.ColgramOptimizer.shouldKeepBackgroundNetwork(\n"
             "                                colgramPauseCtx, colgramHasBots, colgramBroadcastActive));\n"
-            "            if (colgramScreenOffPause && !colgramMustKeepGeneric) {\n"
+            "            if (colgramScreenOffPause && !colgramMustKeepGeneric && !colgramAlwaysBgPause) {\n"
             "                org.telegram.messenger.AndroidUtilities.cancelRunOnUIThread(colgramGracePauseRunnable);\n"
             "                if (lastPauseTime == 0) {\n"
             "                    lastPauseTime = System.currentTimeMillis();\n"
             "                }\n"
             "                native_pauseNetwork(currentAccount);\n"
-            "            } else if (!colgramKeepGenericAlive) {\n"
+            "            } else if (!colgramKeepGenericAlive && !(colgramScreenOffPause && colgramAlwaysBgPause)) {\n"
             "                org.telegram.messenger.AndroidUtilities.cancelRunOnUIThread(colgramGracePauseRunnable);\n"
             "                if (lastPauseTime == 0) {\n"
             "                    lastPauseTime = System.currentTimeMillis();\n"
@@ -7358,9 +7471,9 @@ def _patch_cg46_connections_manager(repo_path: str, eol_patch_fn=None) -> bool:
             "            org.telegram.messenger.AndroidUtilities.cancelRunOnUIThread(colgramGracePauseRunnable);\n"
             "            if (appPaused) {"
         ),
-        "ConnectionsManager upgrade setAppPaused to CG64 Push-Armed Adaptive Pause (screen-off immediate Push-only pause, screen-ON 50s grace)",
+        "ConnectionsManager upgrade setAppPaused to CG64.7 Push-Armed Adaptive Pause (50s grace on screen-off when alwaysBackground ON)",
         eol_patch_fn=eol_patch_fn,
-        marker="// colgram-cg64-push-armed-adaptive-pause",
+        marker="// colgram-cg647-alwaysbg-screenoff-grace",
     )
     changed |= _patch_eol_variants(
         path,
@@ -7468,6 +7581,34 @@ def _patch_cg46_connections_manager(repo_path: str, eol_patch_fn=None) -> bool:
                 "        native_resumeNetwork(currentAccount, !colgramFullResume);\n"
                 "    }"
             ),
+            (
+                "    private volatile long colgramLastFullResumeMs = 0L;\n\n"
+                "    public void resumeNetworkMaybe() {\n"
+                "        colgramEnsureMainDcHealthCallback();\n"
+                "        // colgram-cg50-resume-full-when-alwaysbg\n"
+                "        // colgram-cg64-partial-resume-in-bg\n"
+                "        boolean colgramBroadcastActive = org.colgram.core.ColgramColemailerEngine.isBackgroundBroadcastActive();\n"
+                "        if (ApplicationLoader.mainInterfacePaused && !colgramBroadcastActive) {\n"
+                "            native_resumeNetwork(currentAccount, true);\n"
+                "            return;\n"
+                "        }\n"
+                "        android.content.Context colgramCtx = ApplicationLoader.applicationContext;\n"
+                "        boolean colgramAlwaysBg = org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled()\n"
+                "                && (colgramCtx == null\n"
+                "                    || !org.colgram.core.ColgramOptimizer.shouldThrottleBackgroundNetwork(colgramCtx));\n"
+                "        boolean colgramFullResume = false;\n"
+                "        if (colgramAlwaysBg) {\n"
+                "            long colgramNowMs = android.os.SystemClock.elapsedRealtime();\n"
+                "            long colgramPrevMs = colgramLastFullResumeMs;\n"
+                "            if (lastPauseTime != 0 || colgramPrevMs <= 0L || colgramNowMs < colgramPrevMs || (colgramNowMs - colgramPrevMs) >= 10_000L) {\n"
+                "                colgramLastFullResumeMs = colgramNowMs;\n"
+                "                lastPauseTime = 0;\n"
+                "                colgramFullResume = true;\n"
+                "            }\n"
+                "        }\n"
+                "        native_resumeNetwork(currentAccount, !colgramFullResume);\n"
+                "    }"
+            ),
         ],
         (
             "    private volatile long colgramLastFullResumeMs = 0L;\n\n"
@@ -7475,8 +7616,9 @@ def _patch_cg46_connections_manager(repo_path: str, eol_patch_fn=None) -> bool:
             "        colgramEnsureMainDcHealthCallback();\n"
             "        // colgram-cg50-resume-full-when-alwaysbg\n"
             "        // colgram-cg64-partial-resume-in-bg\n"
+            "        // colgram-cg647-full-resume-if-disconnected-bg\n"
             "        boolean colgramBroadcastActive = org.colgram.core.ColgramColemailerEngine.isBackgroundBroadcastActive();\n"
-            "        if (ApplicationLoader.mainInterfacePaused && !colgramBroadcastActive) {\n"
+            "        if (ApplicationLoader.mainInterfacePaused && !colgramBroadcastActive && getConnectionState() == ConnectionStateConnected) {\n"
             "            native_resumeNetwork(currentAccount, true);\n"
             "            return;\n"
             "        }\n"
@@ -7497,9 +7639,9 @@ def _patch_cg46_connections_manager(repo_path: str, eol_patch_fn=None) -> bool:
             "        native_resumeNetwork(currentAccount, !colgramFullResume);\n"
             "    }"
         ),
-        "ConnectionsManager resumeNetworkMaybe use partial=true when mainInterfacePaused && !colgramBroadcastActive (CG46+CG50+CG64)",
+        "ConnectionsManager resumeNetworkMaybe use partial=true only when connected in background (CG46+CG50+CG64+CG64.7)",
         eol_patch_fn=eol_patch_fn,
-        marker="// colgram-cg64-partial-resume-in-bg",
+        marker="// colgram-cg647-full-resume-if-disconnected-bg",
     )
     # Also ensure colgramProbeSingleAccountHealth idle keepalive does not permanently clear lastPauseTime when paused in background
     changed |= _patch_eol_variants(
@@ -7639,6 +7781,48 @@ def _patch_cg46_connections_manager(repo_path: str, eol_patch_fn=None) -> bool:
                 "        }\n"
                 "    }"
             ),
+            (
+                "    public static void onInternalPushReceived(final int currentAccount) {\n"
+                "        if (ColgramGuestProxyService.inProbeProcess()) return;\n"
+                "        // colgram-cg46-instant-internal-push-wakeup\n"
+                "        // colgram-cg47-push-wake-1s (superseded by cg644)\n"
+                "        // colgram-cg644-push-coalesce-no-jobstorm\n"
+                "        if (currentAccount < 0 || currentAccount >= org.telegram.messenger.UserConfig.MAX_ACCOUNT_COUNT\n"
+                "                || !org.telegram.messenger.UserConfig.getInstance(currentAccount).isClientActivated()) {\n"
+                "            return;\n"
+                "        }\n"
+                "        final ConnectionsManager cm = getInstance(currentAccount);\n"
+                "        final boolean colgramConnected = cm.getConnectionState() == ConnectionStateConnected;\n"
+                "        final boolean colgramFgsAlive = org.colgram.core.ColgramForegroundService.isServiceRunning();\n"
+                "        if (!colgramFgsAlive && !colgramConnected) {\n"
+                "            KeepAliveJob.startJob();\n"
+                "        }\n"
+                "        boolean colgramHealthy = colgramConnected\n"
+                "                && org.colgram.core.ColgramDpiBypass.hasRecentMainDcOrPushRxWithin(6_000L);\n"
+                "        long colgramNowMs = android.os.SystemClock.elapsedRealtime();\n"
+                "        long colgramPrevMs = colgramLastInternalPushMs.get(currentAccount);\n"
+                "        boolean colgramCooldownOk = colgramPrevMs <= 0L || colgramNowMs < colgramPrevMs || (colgramNowMs - colgramPrevMs) >= 15_000L;\n"
+                "        if (!colgramHealthy) {\n"
+                "            if (!colgramConnected) {\n"
+                "                cm.resumeNetworkMaybe();\n"
+                "            }\n"
+                "            cm.checkConnection();\n"
+                "        }\n"
+                "        if (colgramCooldownOk) {\n"
+                "            colgramLastInternalPushMs.set(currentAccount, colgramNowMs);\n"
+                "            org.telegram.messenger.Utilities.stageQueue.postRunnable(() -> {\n"
+                "                if (org.telegram.messenger.UserConfig.getInstance(currentAccount).isClientActivated()) {\n"
+                "                    org.telegram.messenger.MessagesController mc = org.telegram.messenger.MessagesController.getInstance(currentAccount);\n"
+                "                    mc.getDifference();\n"
+                "                    // colgram-cg64-no-speculative-push-antidelete-scan\n"
+                "                    if (!ApplicationLoader.mainInterfacePaused) {\n"
+                "                        mc.colgramKickActiveShortPollChannels();\n"
+                "                    }\n"
+                "                }\n"
+                "            });\n"
+                "        }\n"
+                "    }"
+            ),
         ],
         (
             "    public static void onInternalPushReceived(final int currentAccount) {\n"
@@ -7646,6 +7830,7 @@ def _patch_cg46_connections_manager(repo_path: str, eol_patch_fn=None) -> bool:
             "        // colgram-cg46-instant-internal-push-wakeup\n"
             "        // colgram-cg47-push-wake-1s (superseded by cg644)\n"
             "        // colgram-cg644-push-coalesce-no-jobstorm\n"
+            "        // colgram-cg647-push-full-resume-unhealthy\n"
             "        if (currentAccount < 0 || currentAccount >= org.telegram.messenger.UserConfig.MAX_ACCOUNT_COUNT\n"
             "                || !org.telegram.messenger.UserConfig.getInstance(currentAccount).isClientActivated()) {\n"
             "            return;\n"
@@ -7662,9 +7847,8 @@ def _patch_cg46_connections_manager(repo_path: str, eol_patch_fn=None) -> bool:
             "        long colgramPrevMs = colgramLastInternalPushMs.get(currentAccount);\n"
             "        boolean colgramCooldownOk = colgramPrevMs <= 0L || colgramNowMs < colgramPrevMs || (colgramNowMs - colgramPrevMs) >= 15_000L;\n"
             "        if (!colgramHealthy) {\n"
-            "            if (!colgramConnected) {\n"
-            "                cm.resumeNetworkMaybe();\n"
-            "            }\n"
+            "            cm.lastPauseTime = 0;\n"
+            "            native_resumeNetwork(currentAccount, false);\n"
             "            cm.checkConnection();\n"
             "        }\n"
             "        if (colgramCooldownOk) {\n"
@@ -7682,9 +7866,9 @@ def _patch_cg46_connections_manager(repo_path: str, eol_patch_fn=None) -> bool:
             "        }\n"
             "    }"
         ),
-        "ConnectionsManager.onInternalPushReceived skip KeepAliveJob when FGS/connected, coalesce getDifference >=15s, skip resumeNetworkMaybe when connected (CG64.4)",
+        "ConnectionsManager.onInternalPushReceived skip KeepAliveJob when FGS/connected, coalesce getDifference >=15s, full native_resumeNetwork when !colgramHealthy (CG64.4+CG64.7)",
         eol_patch_fn=eol_patch_fn,
-        marker="// colgram-cg644-push-coalesce-no-jobstorm",
+        marker="// colgram-cg647-push-full-resume-unhealthy",
     )
     changed |= _patch_eol_variants(
         path,

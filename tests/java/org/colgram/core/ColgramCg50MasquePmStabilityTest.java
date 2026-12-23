@@ -29,7 +29,7 @@ import java.util.concurrent.atomic.AtomicReference;
  *      deep-doze ping interval <= 55_000L.
  *   2. P0-5: onCarrierClosed preserves hadFlows == true into scheduleProactiveReconnectInternal,
  *      FG/BG reconnect caps are 20s / 60s, and LOCAL_BRIDGE_FAIL_COOLDOWN_MS <= 5_000L.
- *   3. P0-4: HEARTBEAT_TTL_MS >= 150_000L, IDLE_DOZE_HEARTBEAT_INTERVAL_MS <= 40_000L,
+ *   3. P0-4: HEARTBEAT_TTL_MS >= 360_000L, IDLE_DOZE_HEARTBEAT_INTERVAL_MS == 180_000L,
  *      and wake stale-heartbeat check grants a 5s ping grace window before tearing down.
  *   4. P0-3: isLocalBridgeReconnectPaused() escape hatch runs BEFORE cooldown gate in
  *      triggerImmediateL3RelayRefresh(), and shouldQuarantineTier2PublicSocksRelays() honors
@@ -82,12 +82,12 @@ public final class ColgramCg50MasquePmStabilityTest {
                 "H2_INTERACTIVE_HS_PING_DEADLINE_MS must be >= 3_000L");
         check(ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.H2_WAKE_PROBE_MIN_ACK_TIMEOUT_MS >= 3_000L,
                 "H2_WAKE_PROBE_MIN_ACK_TIMEOUT_MS must be >= 3_000L");
-        check(ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.H2_DEEP_DOZE_PING_INTERVAL_MS <= 55_000L,
-                "H2_DEEP_DOZE_PING_INTERVAL_MS must be <= 55_000L");
-        check(ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.H2_DEEP_DOZE_PING_INTERVAL_MS >= 45_000L,
-                "H2_DEEP_DOZE_PING_INTERVAL_MS must be >= 45_000L");
-        check(ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.computeH2PingIntervalMs(true, false, true, true) <= 55_000L,
-                "Deep doze BG cellular ping must be <= 55_000L");
+        check(ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.H2_DEEP_DOZE_PING_INTERVAL_MS <= 180_000L,
+                "H2_DEEP_DOZE_PING_INTERVAL_MS must be <= 180_000L");
+        check(ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.H2_DEEP_DOZE_PING_INTERVAL_MS >= 90_000L,
+                "H2_DEEP_DOZE_PING_INTERVAL_MS must be >= 90_000L");
+        check(ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.computeH2PingIntervalMs(true, false, true, true) <= 180_000L,
+                "Deep doze BG cellular ping must be <= 180_000L");
 
         // Wake probe clamp must floor timeouts < 3_000L up to >= 3_000L.
         List<Long> observedClamps = new ArrayList<>();
@@ -113,19 +113,19 @@ public final class ColgramCg50MasquePmStabilityTest {
 
             long t0 = 50_000_000L;
             carrier.setLastRxFrameAtMsForTest(t0);
-            check(!carrier.checkWatchdogAt(t0 + 15_000L) && carrier.pingSentAtMs() == t0 + 15_000L,
-                    "Initial idle ping armed at +15s");
-            check(!carrier.hasRecentCarrierRxAt(t0 + 24_001L),
+            check(!carrier.checkWatchdogAt(t0 + 45_000L) && carrier.pingSentAtMs() == t0 + 45_000L,
+                    "Initial idle ping armed at +45s");
+            check(!carrier.hasRecentCarrierRxAt(t0 + 54_001L),
                     "Carrier must be idle (no recent RX) during test");
-            check(!carrier.isWedgedAt(t0 + 24_001L),
+            check(!carrier.isWedgedAt(t0 + 54_001L),
                     "Idle carrier must NOT report wedged before 1st retry ping");
-            check(!carrier.checkWatchdogAt(t0 + 24_001L) && carrier.isOpen(),
+            check(!carrier.checkWatchdogAt(t0 + 54_001L) && carrier.isOpen(),
                     "Idle carrier MUST retry once on 1st missed ping ACK instead of closing");
             checkEq(1, carrier.consecutiveMissedPingAcksForTest(),
                     "1st idle miss increments consecutiveMissedPingAcks to 1");
-            checkEq(t0 + 24_001L, carrier.pingSentAtMs(),
+            checkEq(t0 + 54_001L, carrier.pingSentAtMs(),
                     "1st idle miss re-arms pingSentAtMs");
-            check(carrier.checkWatchdogAt(t0 + 33_002L) && !carrier.isOpen(),
+            check(carrier.checkWatchdogAt(t0 + 63_002L) && !carrier.isOpen(),
                     "2nd consecutive idle miss MUST close stalled carrier");
 
             // armWakePingDeadline also clamps < 3_000L and retries once before closing when idle.
@@ -238,12 +238,12 @@ public final class ColgramCg50MasquePmStabilityTest {
     }
 
     private static void test4P04HeartbeatTtlDozeIntervalAndWakeGraceWindow() throws Exception {
-        check(ColgramWarpState.HEARTBEAT_TTL_MS >= 150_000L,
-                "HEARTBEAT_TTL_MS must be >= 150_000L");
-        check(ColgramMasqueVpnService.IDLE_DOZE_HEARTBEAT_INTERVAL_MS == 90_000L,
-                "CG64: IDLE_DOZE_HEARTBEAT_INTERVAL_MS must be 90_000L (< 150s TTL)");
+        check(ColgramWarpState.HEARTBEAT_TTL_MS >= 360_000L,
+                "HEARTBEAT_TTL_MS must be >= 360_000L");
+        check(ColgramMasqueVpnService.IDLE_DOZE_HEARTBEAT_INTERVAL_MS == 180_000L,
+                "CG65: IDLE_DOZE_HEARTBEAT_INTERVAL_MS must be 180_000L (< 360s TTL)");
         check(ColgramMasqueVpnService.IDLE_DOZE_HEARTBEAT_INTERVAL_MS + 30_000L < ColgramWarpState.HEARTBEAT_TTL_MS,
-                "CG64: Idle Doze heartbeat must leave >30s slack before HEARTBEAT_TTL_MS expiry");
+                "CG65: Idle Doze heartbeat must leave >30s slack before HEARTBEAT_TTL_MS expiry");
 
         // Wake check must grant STALE_HEARTBEAT_PING_GRACE_MS (5s) on expired TTL while process & VPN stay live.
         try {
@@ -369,9 +369,9 @@ public final class ColgramCg50MasquePmStabilityTest {
         } finally {
             ColgramConfig.setAlwaysBackgroundEnabled(prevAlwaysBg);
         }
-        checkEq(20L, ColgramProxyManager.WATCHDOG_HEALTHY_CONNECTED_PERIOD_SEC,
-                "Healthy connected FG watchdog period stretched to 20s");
-        checkEq(20L, ColgramProxyManager.computeWatchdogPeriodSec(true, true, true, false),
-                "Connected + recent RX + live Main-DC uses 20s watchdog period");
+        checkEq(60L, ColgramProxyManager.WATCHDOG_HEALTHY_CONNECTED_PERIOD_SEC,
+                "Healthy connected FG watchdog period stretched to 60s");
+        checkEq(60L, ColgramProxyManager.computeWatchdogPeriodSec(true, true, true, false),
+                "Connected + recent RX + live Main-DC uses 60s watchdog period");
     }
 }

@@ -1360,7 +1360,10 @@ public final class ColgramMenuChrome {
         private void syncAnim() {
             Context ctx = getContext();
             boolean run = isAttachedToWindow() && getVisibility() == VISIBLE && getWindowVisibility() == VISIBLE
+                    && isShown()
                     && !org.telegram.messenger.ApplicationLoader.mainInterfacePaused
+                    && !org.colgram.core.ColgramPowerGuard.isWarmOrHotThermal(ctx)
+                    && !org.colgram.core.ColgramPowerGuard.isCoolLockActive(ctx)
                     && org.colgram.core.ColgramOptimizer.snapshotMotionState(ctx)
                     && (Build.VERSION.SDK_INT < 26 || ValueAnimator.areAnimatorsEnabled());
             if (run && anim == null) {
@@ -1371,7 +1374,14 @@ public final class ColgramMenuChrome {
                 anim.setInterpolator(new LinearInterpolator());
                 anim.addUpdateListener(a -> {
                     Context c = getContext();
-                    if (!isAttachedToWindow() || !org.colgram.core.ColgramOptimizer.snapshotMotionState(c)) {
+                    if (!isAttachedToWindow()
+                            || getVisibility() != VISIBLE
+                            || getWindowVisibility() != VISIBLE
+                            || !isShown()
+                            || org.telegram.messenger.ApplicationLoader.mainInterfacePaused
+                            || org.colgram.core.ColgramPowerGuard.isWarmOrHotThermal(c)
+                            || org.colgram.core.ColgramPowerGuard.isCoolLockActive(c)
+                            || !org.colgram.core.ColgramOptimizer.snapshotMotionState(c)) {
                         syncAnim();
                         return;
                     }
@@ -1392,6 +1402,12 @@ public final class ColgramMenuChrome {
                 a.removeAllListeners();
                 a.cancel();
             }
+        }
+
+        @Override
+        protected void onVisibilityChanged(@NonNull View changedView, int visibility) {
+            super.onVisibilityChanged(changedView, visibility);
+            syncAnim();
         }
 
         @Override

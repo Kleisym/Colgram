@@ -406,18 +406,18 @@ public final class ColgramCg39BypassHardeningTest {
                 ColgramWarpMasqueTunnel.LocalMasqueH2Bridge.H2Carrier.createForTest(
                         null, null, new ByteArrayInputStream(new byte[0]), pingOut, null, false);
         long base = System.nanoTime() / 1_000_000L;
-        check(!pingCarrier.checkWatchdogAt(base + 14_000L), "No PING before 15s idle");
-        check(pingCarrier.pingSentAtMs() == 0L, "pingSentAtMs must stay 0 before 15s idle");
-        check(!pingCarrier.checkWatchdogAt(base + 15_500L), "At 15.5s idle, enqueue PING without closing yet");
-        check(pingCarrier.pingSentAtMs() == base + 15_500L && pingCarrier.queuedTxCount() >= 1,
-                "Watchdog must enqueue H2 PING at >= 15s idle");
-        check(!pingCarrier.checkWatchdogAt(base + 15_500L + 8_500L), "No timeout before 9.0s PING ACK window");
-        check(!pingCarrier.checkWatchdogAt(base + 15_500L + 9_100L) && pingCarrier.isOpen(),
+        check(!pingCarrier.checkWatchdogAt(base + 44_000L), "No PING before 45s idle");
+        check(pingCarrier.pingSentAtMs() == 0L, "pingSentAtMs must stay 0 before 45s idle");
+        check(!pingCarrier.checkWatchdogAt(base + 45_500L), "At 45.5s idle, enqueue PING without closing yet");
+        check(pingCarrier.pingSentAtMs() == base + 45_500L && pingCarrier.queuedTxCount() >= 1,
+                "Watchdog must enqueue H2 PING at >= 45s idle");
+        check(!pingCarrier.checkWatchdogAt(base + 45_500L + 8_500L), "No timeout before 9.0s PING ACK window");
+        check(!pingCarrier.checkWatchdogAt(base + 45_500L + 9_100L) && pingCarrier.isOpen(),
                 "CG50: 1st missed idle H2 PING ACK retries instead of force-closing immediately");
         check(pingCarrier.consecutiveMissedPingAcksForTest() == 1
-                        && pingCarrier.pingSentAtMs() == base + 15_500L + 9_100L,
+                        && pingCarrier.pingSentAtMs() == base + 45_500L + 9_100L,
                 "CG50: 1st missed idle PING re-arms retry PING");
-        check(pingCarrier.checkWatchdogAt(base + 15_500L + 9_100L + 9_100L),
+        check(pingCarrier.checkWatchdogAt(base + 45_500L + 9_100L + 9_100L),
                 "CG50: 2 consecutive missed H2 PING ACKs (>9.0s each) MUST force-close carrier");
         check(!pingCarrier.isOpen(), "Carrier must be closed after 2 missed H2 PING ACKs");
     }

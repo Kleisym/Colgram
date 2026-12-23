@@ -2624,6 +2624,7 @@ private static volatile String udpRelay;
         static final int MAX_BRIDGE_TX_WORKERS = 128;
         static final int MAX_BRIDGE_RX_WORKERS = 128;
         static final int SERVER_SOCKET_BACKLOG = 128;
+        static final long H2_BG_PING_INTERVAL_MS = 55_000L;
         static final long BRIDGE_TIMER_TICK_MS = 25L;
         static final long BRIDGE_TIMER_IDLE_SWEEP_MS = 1_000L;
         static final long BRIDGE_TIMER_MAX_FLOW_DELAY_MS = 5_000L;
@@ -2638,11 +2639,11 @@ private static volatile String udpRelay;
         static final int H2_RX_WINDOW_CREDIT_BATCH = 262_144;
         static final long H2_WRITE_STALL_TIMEOUT_MS = 6_000L;
         static final long H2_SEND_WINDOW_STALL_TIMEOUT_MS = 12_000L;
-        static final long H2_PING_INTERVAL_MS = 15_000L;
-        static final long H2_INTERACTIVE_THROTTLED_PING_INTERVAL_MS = 25_000L;
-        static final long H2_INTERACTIVE_CARRIER_MAX_PING_INTERVAL_MS = 25_000L;
-        static final long H2_IDLE_PING_INTERVAL_MS = 45_000L;
-        static final long H2_DEEP_DOZE_PING_INTERVAL_MS = 50_000L;
+        static final long H2_PING_INTERVAL_MS = 45_000L;
+        static final long H2_INTERACTIVE_THROTTLED_PING_INTERVAL_MS = 45_000L;
+        static final long H2_INTERACTIVE_CARRIER_MAX_PING_INTERVAL_MS = 45_000L;
+        static final long H2_IDLE_PING_INTERVAL_MS = 90_000L;
+        static final long H2_DEEP_DOZE_PING_INTERVAL_MS = 180_000L;
         static final long H2_PING_ACK_TIMEOUT_MS = 9_000L;
         static final long H2_WAKE_PROBE_MIN_ACK_TIMEOUT_MS = 3_000L;
         static final long H2_PING_RECENT_RX_GRACE_MS = 8_000L;
@@ -3115,7 +3116,8 @@ private static volatile String udpRelay;
         static long computeH2PingIntervalMs(boolean flowsEmpty, boolean screenInteractive,
                                             boolean throttleNetwork, boolean deepScreenOffThermalOrDoze) {
             if (screenInteractive) {
-                return throttleNetwork ? H2_INTERACTIVE_THROTTLED_PING_INTERVAL_MS : H2_PING_INTERVAL_MS;
+                return (!ColgramUiBridge.isAppInForeground() || throttleNetwork)
+                        ? H2_BG_PING_INTERVAL_MS : H2_PING_INTERVAL_MS;
             }
             if (deepScreenOffThermalOrDoze) {
                 return H2_DEEP_DOZE_PING_INTERVAL_MS;
@@ -5302,7 +5304,8 @@ private static volatile String udpRelay;
                 long elapsed = (lastRx > 0L && now >= lastRx) ? (now - lastRx) : 0L;
                 long pingRem = pingIntervalMs - elapsed;
                 if (pingRem <= 0L) {
-                    pingRem = BRIDGE_TIMER_TICK_MS;
+                    pingRem = (hasPendingDataQueues() || (owner != null && !owner.tcpFlows.isEmpty()))
+                            ? BRIDGE_TIMER_TICK_MS : BRIDGE_TIMER_IDLE_SWEEP_MS;
                 }
                 return Math.min(earliestDelay, pingRem);
             }
