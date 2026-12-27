@@ -91,6 +91,22 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         for (auto & datacenter : datacenters) {
             datacenter.second->resetInitVersion();
         }
+        if (engineMode) {
+            engineApplyEnvironment();
+        }
+        saveConfig();
+        updateDcSettings(0, false, false);
+    });
+}""",
+            """void ConnectionsManager::setSystemLangCode(std::string langCode) {
+    scheduleTask([&, langCode] {
+        if (currentSystemLangCode == langCode) {
+            return;
+        }
+        lastInitSystemLangcode = currentSystemLangCode = langCode;
+        for (auto & datacenter : datacenters) {
+            datacenter.second->resetInitVersion();
+        }
         saveConfig();
         updateDcSettings(0, false, false);
     });
@@ -104,6 +120,9 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         lastInitSystemLangcode = currentSystemLangCode = langCode;
         for (auto & datacenter : datacenters) {
             datacenter.second->resetInitVersion();
+        }
+        if (engineMode) {
+            engineApplyEnvironment();
         }
         saveConfig();
         updateDcSettings(0, false, false);
@@ -128,11 +147,15 @@ void ConnectionsManager::setDeviceIdentity(std::string deviceModel, std::string 
         for (auto & datacenter : datacenters) {
             datacenter.second->resetInitVersion();
         }
+        if (engineMode) {
+            engineApplyEnvironment();
+        }
         saveConfig();
         updateDcSettings(0, false, false);
     });
 }""",
         "ConnectionsManager.cpp implement setDeviceIdentity live reload",
+        superseded_marker="void ConnectionsManager::setDeviceIdentity(",
     )
 
     tgnet_wrapper = os.path.join(repo_path, "TMessagesProj", "jni", "TgNetWrapper.cpp")
@@ -464,6 +487,13 @@ void setDeviceIdentity(JNIEnv *env, jclass c, jint instanceNum, jstring deviceMo
             packageId = "";
         }
 
+        // Server config: the account's sessions run on the Rust MTProto engine (jni/tgnet/EngineHost.h).
+        // Read at each account's first init, so a change takes effect after a restart.
+        native_setRustEngine(currentAccount, false); // COLGRAM_CG72_DISABLE_RUST_MTPROTO = 1""",
+            """        if (packageId == null) {
+            packageId = "";
+        }
+
         boolean effectivePush = enablePushConnection || org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled();""",
         ],
         """        if (packageId == null) {
@@ -481,7 +511,10 @@ void setDeviceIdentity(JNIEnv *env, jclass c, jint instanceNum, jstring deviceMo
             cFingerprint = "";
             timezoneOffset = 0;
         }
-        boolean effectivePush = enablePushConnection || org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled();""",
+        boolean effectivePush = enablePushConnection || org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled();
+        // Server config: the account's sessions run on the Rust MTProto engine (jni/tgnet/EngineHost.h).
+        // Read at each account's first init, so a change takes effect after a restart.
+        native_setRustEngine(currentAccount, false); // COLGRAM_CG72_DISABLE_RUST_MTPROTO = 1""",
         "ConnectionsManager.java sanitize device token, app/system version, and omit fake installer in init",
         superseded_marker='            installer = "";\n            regId = "";',
     )
@@ -627,6 +660,7 @@ void setDeviceIdentity(JNIEnv *env, jclass c, jint instanceNum, jstring deviceMo
         colgramLastWireLangCode = langCode != null ? langCode : "";
         colgramLastWireSystemLangCode = systemLangCode != null ? systemLangCode : "";
         native_init(currentAccount, version, layer, apiId, deviceModel, systemVersion, appVersion, langCode, systemLangCode, configPath, logPath, regId, cFingerprint, installer, packageId, timezoneOffset, userId, userPremium, effectivePush, ApplicationLoader.isNetworkOnline(), ApplicationLoader.getCurrentNetworkType(), perfClass);""",
+            """        native_init(currentAccount, version, layer, apiId, deviceModel, systemVersion, appVersion, langCode, systemLangCode, configPath, logPath, regId, cFingerprint, installer, packageId, timezoneOffset, userId, userPremium, enablePushConnection, ApplicationLoader.isNetworkOnline(), ApplicationLoader.getCurrentNetworkType(), SharedConfig.measureDevicePerformanceClass());""",
             """        int perfClass = org.colgram.core.ColgramConfig.isCloakEnabled()
                 ? SharedConfig.PERFORMANCE_CLASS_HIGH
                 : SharedConfig.measureDevicePerformanceClass();
@@ -1027,19 +1061,23 @@ void setDeviceIdentity(JNIEnv *env, jclass c, jint instanceNum, jstring deviceMo
     )
 
     settings_act = os.path.join(repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "SettingsActivity.java")
-    _patch_eol_variants(
-        eol_patch_fn,
-        settings_act,
-        [
-            """                if (org.colgram.core.ColgramConfig.isCloakEnabled()) {
+    if os.path.exists(settings_act):
+        with open(settings_act, "r", encoding="utf-8", errors="ignore") as f:
+            sa_norm = f.read().replace("\r\n", "\n")
+        if "ColgramCloak.getEffectiveManufacturer()" in sa_norm:
+            _patch_eol_variants(
+                eol_patch_fn,
+                settings_act,
+                [
+                    """                if (org.colgram.core.ColgramConfig.isCloakEnabled()) {
                     info.append(org.colgram.core.ColgramCloak.getEffectiveManufacturer()).append(", ").append(org.colgram.core.ColgramCloak.getEffectiveDeviceModel()).append(" (").append(org.colgram.core.ColgramCloak.getEffectiveSystemVersion()).append(")\\n");
                 } else {"""
-        ],
-        """                if (org.colgram.core.ColgramConfig.isCloakEnabled()) {
+                ],
+                """                if (org.colgram.core.ColgramConfig.isCloakEnabled()) {
                     info.append(org.colgram.core.ColgramCloak.getEffectiveDeviceModel()).append(" (").append(org.colgram.core.ColgramCloak.getEffectiveSystemVersion()).append(")\\n");
                 } else {""",
-        "SettingsActivity.java fix duplicated manufacturer in diagnostic string",
-    )
+                "SettingsActivity.java fix duplicated manufacturer in diagnostic string",
+            )
 
     # 8. Pre-login Device Cloak trigger pill in IntroActivity & LoginActivity (CG14).
     intro_act = os.path.join(repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "IntroActivity.java")
@@ -1285,13 +1323,22 @@ void setDeviceIdentity(JNIEnv *env, jclass c, jint instanceNum, jstring deviceMo
         eol_patch_fn,
         login_act,
         [
+            """        if (pal.textPrimary != proxyDrawableColor || proxyDrawable.getColorFilter() == null) {
+            proxyDrawable.setColorFilter(new PorterDuffColorFilter(pal.textPrimary, PorterDuff.Mode.SRC_IN));
+            proxyDrawableColor = pal.textPrimary;
+        }
+        ColgramMenuChrome.attachTactileFeedback(proxyButtonView, 20, pal.cardSurface, pal.borderSubtle, ripple);""",
             """        proxyDrawable.setColorFilter(new PorterDuffColorFilter(pal.textPrimary, PorterDuff.Mode.SRC_IN));
         ColgramMenuChrome.attachTactileFeedback(proxyButtonView, 20, pal.cardSurface, pal.borderSubtle, ripple);"""
         ],
-        """        proxyDrawable.setColorFilter(new PorterDuffColorFilter(pal.textPrimary, PorterDuff.Mode.SRC_IN));
+        """        if (pal.textPrimary != proxyDrawableColor || proxyDrawable.getColorFilter() == null) {
+            proxyDrawable.setColorFilter(new PorterDuffColorFilter(pal.textPrimary, PorterDuff.Mode.SRC_IN));
+            proxyDrawableColor = pal.textPrimary;
+        }
         ColgramMenuChrome.attachTactileFeedback(proxyButtonView, 20, pal.cardSurface, pal.borderSubtle, ripple);
         colgramUpdateCloakBadge();""",
         "LoginActivity.java theme cloak badge in updateColors",
+        superseded_marker="ColgramMenuChrome.attachTactileFeedback(proxyButtonView, 20, pal.cardSurface, pal.borderSubtle, ripple);\n        colgramUpdateCloakBadge();",
     )
     _patch_eol_variants(
         eol_patch_fn,

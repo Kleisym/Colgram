@@ -993,25 +993,25 @@ def apply(repo_path: str, eol_patch_fn: Optional[Callable] = None) -> None:
     _apply_hunk(
         pa_path,
         eol_patch_fn,
-        "                if (onlineTextView[1] != null && !mediaHeaderVisible) {\n"
+        "                if (onlineTextView != null && !mediaHeaderVisible) {\n"
         "                    int key = isOnline[0] && peerColor == null ? Theme.key_profile_status : Theme.key_actionBarDefaultSubtitle;\n"
-        "                    onlineTextView[1].setTag(key);\n"
+        "                    onlineTextView.setTag(key);\n"
         "                    if (!isPulledDown) {\n"
-        "                        onlineTextView[1].setTextColor(applyPeerColor(getThemedColor(key), true, isOnline[0]));\n"
+        "                        onlineTextView.setTextColor(applyPeerColor(getThemedColor(key), true, isOnline[0]));\n"
         "                    }\n"
         "                }",
-        "                if (onlineTextView[1] != null && !mediaHeaderVisible) {\n"
+        "                if (onlineTextView != null && !mediaHeaderVisible) {\n"
         "                    int key = isOnline[0] && peerColor == null ? Theme.key_profile_status : Theme.key_actionBarDefaultSubtitle;\n"
-        "                    onlineTextView[1].setTag(key);\n"
+        "                    onlineTextView.setTag(key);\n"
         "                    if (!isPulledDown) {\n"
-        "                        onlineTextView[1].setTextColor(applyPeerColor(getThemedColor(key), true, isOnline[0]));\n"
+        "                        onlineTextView.setTextColor(applyPeerColor(getThemedColor(key), true, isOnline[0]));\n"
         "                    }\n"
         "                    // COLGRAM_CG71_STATUS_TAP_SHEET = 1\n"
         "                    if (user != null && !user.bot && !user.self && !UserObject.isDeleted(user) && !UserObject.isService(user.id)) {\n"
-        "                        onlineTextView[1].setOnClickListener(v -> org.telegram.ui.ColgramPresenceMonitorSheet.show(ProfileActivity.this, currentAccount, user.id));\n"
+        "                        onlineTextView.setOnClickListener(v -> org.telegram.ui.ColgramPresenceMonitorSheet.show(ProfileActivity.this, currentAccount, user.id));\n"
         "                    }\n"
         "                }",
-        "ProfileActivity make onlineTextView[1] open VIP presence sheet (CG71)",
+        "ProfileActivity make onlineTextView open VIP presence sheet (CG71)",
         "// COLGRAM_CG71_STATUS_TAP_SHEET = 1",
     )
     _apply_hunk(
@@ -1108,56 +1108,126 @@ def apply(repo_path: str, eol_patch_fn: Optional[Callable] = None) -> None:
     # =========================================================================
     # 8. ChatActivity.java & DialogsActivity.java — 33ms fling pace (0ms idle snap)
     # =========================================================================
-    _apply_hunk(
-        ca_path,
-        eol_patch_fn,
-        "        final long colgramBlurIntervalMs = org.colgram.core.ColgramOptimizer.getRecommendedDecorativeFpsIntervalMs(colgramBlurCtx);\n"
-        "        if (!immediate && colgramBlurIntervalMs > 16L && nowMs - colgramLastChatBlurMs < colgramBlurIntervalMs) {\n"
-        "            return;\n"
-        "        }",
-        "        // COLGRAM_CG71_CHAT_BLUR_FLING_PACE = 1\n"
-        "        final long colgramBlurIntervalMs = org.colgram.core.ColgramOptimizer.getRecommendedDecorativeFpsIntervalMs(colgramBlurCtx);\n"
-        "        final boolean colgramChatFlinging = chatListView != null\n"
-        "                && chatListView.getScrollState() == androidx.recyclerview.widget.RecyclerView.SCROLL_STATE_SETTLING;\n"
-        "        final long colgramEffectiveChatBlurMs = colgramChatFlinging ? Math.max(33L, colgramBlurIntervalMs) : colgramBlurIntervalMs;\n"
-        "        if (!immediate && colgramEffectiveChatBlurMs > 16L && nowMs - colgramLastChatBlurMs < colgramEffectiveChatBlurMs) {\n"
-        "            return;\n"
-        "        }",
-        "ChatActivity pace blur3 invalidations to >=33ms during fast fling (CG71)",
-        "// COLGRAM_CG71_CHAT_BLUR_FLING_PACE = 1",
-    )
-    _apply_hunk(
-        da_path,
-        eol_patch_fn,
-        "            final long colgramMinIntervalMs = org.colgram.core.ColgramOptimizer.getRecommendedDecorativeFpsIntervalMs(colgramBlurCtx);\n"
-        "            if (colgramLastBlur3InvalidateMs > 0L\n"
-        "                    && colgramNowMs >= colgramLastBlur3InvalidateMs\n"
-        "                    && (colgramNowMs - colgramLastBlur3InvalidateMs) < colgramMinIntervalMs) {\n"
-        "                return;\n"
-        "            }",
-        "            // COLGRAM_CG71_DIALOGS_BLUR_FLING_PACE = 1\n"
-        "            long colgramMinIntervalMs = org.colgram.core.ColgramOptimizer.getRecommendedDecorativeFpsIntervalMs(colgramBlurCtx);\n"
-        "            boolean colgramDlgFlinging = false;\n"
-        "            if (viewPages != null) {\n"
-        "                for (ViewPage colgramVp : viewPages) {\n"
-        "                    if (colgramVp != null && colgramVp.getVisibility() == View.VISIBLE && colgramVp.listView != null\n"
-        "                            && colgramVp.listView.getScrollState() == androidx.recyclerview.widget.RecyclerView.SCROLL_STATE_SETTLING) {\n"
-        "                        colgramDlgFlinging = true;\n"
-        "                        break;\n"
-        "                    }\n"
-        "                }\n"
-        "            }\n"
-        "            if (colgramDlgFlinging && colgramMinIntervalMs < 33L) {\n"
-        "                colgramMinIntervalMs = 33L;\n"
-        "            }\n"
-        "            if (colgramLastBlur3InvalidateMs > 0L\n"
-        "                    && colgramNowMs >= colgramLastBlur3InvalidateMs\n"
-        "                    && (colgramNowMs - colgramLastBlur3InvalidateMs) < colgramMinIntervalMs) {\n"
-        "                return;\n"
-        "            }",
-        "DialogsActivity pace blur3 invalidations to >=33ms during fast fling (CG71)",
-        "// COLGRAM_CG71_DIALOGS_BLUR_FLING_PACE = 1",
-    )
+    _ca_blur_src = _read_norm(ca_path)[0] if os.path.isfile(ca_path) else ""
+    if "if (!immediate && nowMs - colgramLastChatBlurMs < 16L) {" in _ca_blur_src:
+        _apply_hunk(
+            ca_path,
+            eol_patch_fn,
+            "        final long nowMs = android.os.SystemClock.uptimeMillis();\n"
+            "        if (!immediate && nowMs - colgramLastChatBlurMs < 16L) {\n"
+            "            return;\n"
+            "        }",
+            "        final long nowMs = android.os.SystemClock.uptimeMillis();\n"
+            "        // COLGRAM_CG71_CHAT_BLUR_FLING_PACE = 1\n"
+            "        final android.content.Context colgramBlurCtx = getContext();\n"
+            "        final long colgramBlurIntervalMs = org.colgram.core.ColgramOptimizer.getRecommendedDecorativeFpsIntervalMs(colgramBlurCtx);\n"
+            "        final boolean colgramChatFlinging = chatListView != null\n"
+            "                && chatListView.getScrollState() == androidx.recyclerview.widget.RecyclerView.SCROLL_STATE_SETTLING;\n"
+            "        final long colgramEffectiveChatBlurMs = colgramChatFlinging ? Math.max(33L, colgramBlurIntervalMs) : colgramBlurIntervalMs;\n"
+            "        if (!immediate && colgramEffectiveChatBlurMs > 16L && nowMs - colgramLastChatBlurMs < colgramEffectiveChatBlurMs) {\n"
+            "            return;\n"
+            "        }",
+            "ChatActivity pace blur3 invalidations to >=33ms during fast fling (CG71)",
+            "// COLGRAM_CG71_CHAT_BLUR_FLING_PACE = 1",
+        )
+    else:
+        _apply_hunk(
+            ca_path,
+            eol_patch_fn,
+            "        final long colgramBlurIntervalMs = org.colgram.core.ColgramOptimizer.getRecommendedDecorativeFpsIntervalMs(colgramBlurCtx);\n"
+            "        if (!immediate && colgramBlurIntervalMs > 16L && nowMs - colgramLastChatBlurMs < colgramBlurIntervalMs) {\n"
+            "            return;\n"
+            "        }",
+            "        // COLGRAM_CG71_CHAT_BLUR_FLING_PACE = 1\n"
+            "        final long colgramBlurIntervalMs = org.colgram.core.ColgramOptimizer.getRecommendedDecorativeFpsIntervalMs(colgramBlurCtx);\n"
+            "        final boolean colgramChatFlinging = chatListView != null\n"
+            "                && chatListView.getScrollState() == androidx.recyclerview.widget.RecyclerView.SCROLL_STATE_SETTLING;\n"
+            "        final long colgramEffectiveChatBlurMs = colgramChatFlinging ? Math.max(33L, colgramBlurIntervalMs) : colgramBlurIntervalMs;\n"
+            "        if (!immediate && colgramEffectiveChatBlurMs > 16L && nowMs - colgramLastChatBlurMs < colgramEffectiveChatBlurMs) {\n"
+            "            return;\n"
+            "        }",
+            "ChatActivity pace blur3 invalidations to >=33ms during fast fling (CG71)",
+            "// COLGRAM_CG71_CHAT_BLUR_FLING_PACE = 1",
+        )
+    _da_blur_src = _read_norm(da_path)[0] if os.path.isfile(da_path) else ""
+    if "colgramLastBlur3InvalidateMs" not in _da_blur_src and "private void invalidateBlurCaptures(int flags) {" in _da_blur_src:
+        _apply_hunk(
+            da_path,
+            eol_patch_fn,
+            "    private void invalidateBlurCaptures(int flags) {\n"
+            "        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || scrollableViewNoiseSuppressor == null) {\n"
+            "            return;\n"
+            "        }",
+            "    private long colgramLastBlur3InvalidateMs;\n\n"
+            "    private void invalidateBlurCaptures(int flags) {\n"
+            "        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || scrollableViewNoiseSuppressor == null) {\n"
+            "            return;\n"
+            "        }\n"
+            "        // COLGRAM_CG71_DIALOGS_BLUR_FLING_PACE = 1\n"
+            "        final boolean colgramImmediate = BitwiseUtils.hasFlag(flags, GlassEngine.FLAG_INVALIDATED_POSITIONS)\n"
+            "                || BitwiseUtils.hasFlag(flags, GlassEngine.FLAG_INVALIDATED_THEMED)\n"
+            "                || BitwiseUtils.hasFlag(flags, GlassEngine.FLAG_INVALIDATED_LITE_MODE)\n"
+            "                || BitwiseUtils.hasFlag(flags, GlassEngine.FLAG_INVALIDATED_OTHER);\n"
+            "        if (!colgramImmediate) {\n"
+            "            final long colgramNowMs = android.os.SystemClock.uptimeMillis();\n"
+            "            final android.content.Context colgramBlurCtx = getContext();\n"
+            "            long colgramMinIntervalMs = org.colgram.core.ColgramOptimizer.getRecommendedDecorativeFpsIntervalMs(colgramBlurCtx);\n"
+            "            boolean colgramDlgFlinging = false;\n"
+            "            if (viewPages != null) {\n"
+            "                for (ViewPage colgramVp : viewPages) {\n"
+            "                    if (colgramVp != null && colgramVp.getVisibility() == View.VISIBLE && colgramVp.listView != null\n"
+            "                            && colgramVp.listView.getScrollState() == androidx.recyclerview.widget.RecyclerView.SCROLL_STATE_SETTLING) {\n"
+            "                        colgramDlgFlinging = true;\n"
+            "                        break;\n"
+            "                    }\n"
+            "                }\n"
+            "            }\n"
+            "            if (colgramDlgFlinging && colgramMinIntervalMs < 33L) {\n"
+            "                colgramMinIntervalMs = 33L;\n"
+            "            }\n"
+            "            if (colgramLastBlur3InvalidateMs > 0L\n"
+            "                    && colgramNowMs >= colgramLastBlur3InvalidateMs\n"
+            "                    && (colgramNowMs - colgramLastBlur3InvalidateMs) < colgramMinIntervalMs) {\n"
+            "                return;\n"
+            "            }\n"
+            "            colgramLastBlur3InvalidateMs = colgramNowMs;\n"
+            "        }",
+            "DialogsActivity pace blur3 invalidations to >=33ms during fast fling (CG71)",
+            "// COLGRAM_CG71_DIALOGS_BLUR_FLING_PACE = 1",
+        )
+    else:
+        _apply_hunk(
+            da_path,
+            eol_patch_fn,
+            "            final long colgramMinIntervalMs = org.colgram.core.ColgramOptimizer.getRecommendedDecorativeFpsIntervalMs(colgramBlurCtx);\n"
+            "            if (colgramLastBlur3InvalidateMs > 0L\n"
+            "                    && colgramNowMs >= colgramLastBlur3InvalidateMs\n"
+            "                    && (colgramNowMs - colgramLastBlur3InvalidateMs) < colgramMinIntervalMs) {\n"
+            "                return;\n"
+            "            }",
+            "            // COLGRAM_CG71_DIALOGS_BLUR_FLING_PACE = 1\n"
+            "            long colgramMinIntervalMs = org.colgram.core.ColgramOptimizer.getRecommendedDecorativeFpsIntervalMs(colgramBlurCtx);\n"
+            "            boolean colgramDlgFlinging = false;\n"
+            "            if (viewPages != null) {\n"
+            "                for (ViewPage colgramVp : viewPages) {\n"
+            "                    if (colgramVp != null && colgramVp.getVisibility() == View.VISIBLE && colgramVp.listView != null\n"
+            "                            && colgramVp.listView.getScrollState() == androidx.recyclerview.widget.RecyclerView.SCROLL_STATE_SETTLING) {\n"
+            "                        colgramDlgFlinging = true;\n"
+            "                        break;\n"
+            "                    }\n"
+            "                }\n"
+            "            }\n"
+            "            if (colgramDlgFlinging && colgramMinIntervalMs < 33L) {\n"
+            "                colgramMinIntervalMs = 33L;\n"
+            "            }\n"
+            "            if (colgramLastBlur3InvalidateMs > 0L\n"
+            "                    && colgramNowMs >= colgramLastBlur3InvalidateMs\n"
+            "                    && (colgramNowMs - colgramLastBlur3InvalidateMs) < colgramMinIntervalMs) {\n"
+            "                return;\n"
+            "            }",
+            "DialogsActivity pace blur3 invalidations to >=33ms during fast fling (CG71)",
+            "// COLGRAM_CG71_DIALOGS_BLUR_FLING_PACE = 1",
+        )
 
     # =========================================================================
     # 9. AnimatedFileDrawable.java — PAUSE_AFTER_TICKS = 3 (occlusion-safe)

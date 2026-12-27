@@ -1485,14 +1485,22 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             """                if (wasInBackground) {
                     ensureCurrentNetworkGet(true);
                     refreshNetworkAndNotify();
+                    SimBindController.onAppForeground();
                 }""",
             """                if (wasInBackground) {
                     ensureCurrentNetworkGet(true);
+                    SimBindController.onAppForeground();
+                    refreshNetworkAndNotify();
+                }""",
+            """                if (wasInBackground) {
+                    ensureCurrentNetworkGet(true);
+                    SimBindController.onAppForeground();
                 }""",
         ],
         """                if (wasInBackground) {
                     // colgram-cg42-fg-skip-connected-refresh
                     ensureCurrentNetworkGet(true);
+                    SimBindController.onAppForeground();
                     if (colgramShouldRefreshNetworkOnResume()) {
                         refreshNetworkAndNotify();
                     }
@@ -2017,6 +2025,27 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         "ConnectionsManager.java gate updateDeviceLocked drop strictly on max-anonymity",
         superseded_marker="// colgram-cg68-fw-ghost-online-drops",
     )
+    _conn_mgr_norm = ""
+    if os.path.exists(conn_mgr):
+        with open(conn_mgr, "r", encoding="utf-8", errors="ignore") as _cm_f:
+            _conn_mgr_norm = _cm_f.read().replace("\r\n", "\n")
+    _conn_has_eff_push = "        boolean effectivePush = enablePushConnection || org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled();" in _conn_mgr_norm
+    _conn_rust_guard_line = (
+        "        // Server config: keep C++ MTProto engine active (Rust libtgrust.a bypasses C++ loopback/proxy/pacing hooks).\n"
+        "        native_setRustEngine(currentAccount, false); // COLGRAM_CG72_DISABLE_RUST_MTPROTO = 1\n"
+        if "native_setRustEngine(" in _conn_mgr_norm
+        else ""
+    )
+    _conn_eff_push_line = (
+        "        boolean effectivePush = enablePushConnection || org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled();"
+        if (_conn_has_eff_push or "native_setRustEngine(" not in _conn_mgr_norm)
+        else ""
+    )
+    _conn_repl_tail = (
+        f"{_conn_rust_guard_line}{_conn_eff_push_line}"
+        if _conn_eff_push_line
+        else _conn_rust_guard_line.rstrip("\n")
+    )
     _patch_eol_variants(
         eol_patch_fn,
         conn_mgr,
@@ -2089,24 +2118,54 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             packageId = "";
         }
 
+        // Server config: the account's sessions run on the Rust MTProto engine (jni/tgnet/EngineHost.h).
+        // Read at each account's first init, so a change takes effect after a restart.
+        native_setRustEngine(currentAccount, false); // COLGRAM_CG72_DISABLE_RUST_MTPROTO = 1
         boolean effectivePush = enablePushConnection || org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled();""",
-        ],
-        """        if (packageId == null) {
+            """        if (packageId == null) {
             packageId = "";
         }
+
+        // Server config: the account's sessions run on the Rust MTProto engine (jni/tgnet/EngineHost.h).
+        // Read at each account's first init, so a change takes effect after a restart.
+        native_setRustEngine(currentAccount, isMtprotoEngineEnabled(currentAccount));
+        boolean effectivePush = enablePushConnection || org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled();""",
+            """        if (packageId == null) {
+            packageId = "";
+        }
+
+        // Server config: the account's sessions run on the Rust MTProto engine (jni/tgnet/EngineHost.h).
+        // Read at each account's first init, so a change takes effect after a restart.
+        native_setRustEngine(currentAccount, false); // COLGRAM_CG72_DISABLE_RUST_MTPROTO = 1""",
+            """        if (packageId == null) {
+            packageId = "";
+        }
+
+        // Server config: the account's sessions run on the Rust MTProto engine (jni/tgnet/EngineHost.h).
+        // Read at each account's first init, so a change takes effect after a restart.
+        native_setRustEngine(currentAccount, isMtprotoEngineEnabled(currentAccount));""",
+            """        if (packageId == null) {
+            packageId = "";
+        }
+
+        boolean effectivePush = enablePushConnection || org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled();""",
+        ],
+        f"""        if (packageId == null) {{
+            packageId = "";
+        }}
 
         regId = org.colgram.core.ColgramSessionHygiene.sanitizeDeviceToken(regId);
         systemVersion = org.colgram.core.ColgramSessionHygiene.normalizeAndroidSystemVersion(systemVersion);
         appVersion = org.colgram.core.ColgramSessionHygiene.stripColgramVersionPreservingBuild(appVersion);
-        if (org.colgram.core.ColgramConfig.isMaxAnonymityEnabled()) {
+        if (org.colgram.core.ColgramConfig.isMaxAnonymityEnabled()) {{
             packageId = "org.telegram.messenger";
-            if (!enablePushConnection) {
+            if (!enablePushConnection) {{
                 regId = "";
-            }
+            }}
             cFingerprint = "";
             timezoneOffset = 0;
-        }
-        boolean effectivePush = enablePushConnection || org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled();""",
+        }}
+{_conn_repl_tail}""",
         "ConnectionsManager.java strip fake installer, normalize identity, and gate max-anonymity native_init overrides",
         superseded_marker='            installer = "";\n            regId = "";',
     )
@@ -2350,13 +2409,28 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         }""",
         "ConnectionsManager.java keep pre-send instant wake non-blocking",
     )
+    # Telegram 13.4.6+: keep C++ MTProto engine active (Rust libtgrust.a bypasses C++ loopback/proxy/pacing hooks).
+    _safe_patch_eol_variants(
+        eol_patch_fn,
+        conn_mgr,
+        [
+            """        native_setRustEngine(currentAccount, isMtprotoEngineEnabled(currentAccount));""",
+            """        boolean effectivePush = enablePushConnection || org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled();
+        native_init(""",
+        ],
+        """        native_setRustEngine(currentAccount, false); // COLGRAM_CG72_DISABLE_RUST_MTPROTO = 1
+        boolean effectivePush = enablePushConnection || org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled();
+        native_init(""",
+        "ConnectionsManager.java force C++ MTProto engine (disable Rust engine bypass) (CG72)",
+        superseded_marker="COLGRAM_CG72_DISABLE_RUST_MTPROTO = 1",
+    )
     _patch_eol_variants(
         eol_patch_fn,
         conn_mgr,
         [
-            """            native_sendRequest(currentAccount, buffer.address, flags, datacenterId, connectionType, immediate, requestToken);
+            """            native_sendRequest(currentAccount, buffer.address, flags, datacenterId, connectionType, immediate, requestToken, downloadSize);
         } catch (Exception e) {""",
-            """            native_sendRequest(currentAccount, buffer.address, flags, datacenterId, connectionType, immediate, requestToken);
+            """            native_sendRequest(currentAccount, buffer.address, flags, datacenterId, connectionType, immediate, requestToken, downloadSize);
             if (colgramInstantWake) {
                 final boolean colgramNeedConnCheck = colgramIsRawDisconnected();
                 final boolean colgramNeedBypassWake = !org.colgram.core.ColgramDpiBypass.isBound()
@@ -2376,7 +2450,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             }
         } catch (Exception e) {""",
         ],
-        """            native_sendRequest(currentAccount, buffer.address, flags, datacenterId, connectionType, immediate, requestToken);
+        """            native_sendRequest(currentAccount, buffer.address, flags, datacenterId, connectionType, immediate, requestToken, downloadSize);
             if (colgramInstantWake) {
                 final boolean colgramNeedConnCheck = colgramIsRawDisconnected();
                 final boolean colgramNeedBypassWake = org.colgram.core.ColgramHookHandler.canAutoRestartDpiBypass()
@@ -3639,6 +3713,9 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         eol_patch_fn,
         prio_queue,
         [
+            """        if (org.colgram.core.ColgramDesignConfig.isDownloadSpeedBoostEnabled()) {
+            max = Math.max(max, type == TYPE_LARGE ? 4 : 6);
+        }""",
             """            boolean colgramThrottleSmall = org.colgram.core.ColgramDpiBypass.isCellularNetwork()
                     || org.colgram.core.ColgramPowerGuard.shouldThrottle(ApplicationLoader.applicationContext);
             max = Math.max(max, type == TYPE_LARGE ? 4 : (colgramThrottleSmall ? 12 : 16));""",
@@ -3656,12 +3733,15 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                     ? (type == TYPE_LARGE ? 4 : 8)
                     : (type == TYPE_LARGE ? 4 : 8));""",
         ],
-        """            boolean colgramWifiQueue = ApplicationLoader.isConnectedToWiFi()
+        """        if (org.colgram.core.ColgramDesignConfig.isDownloadSpeedBoostEnabled()) {
+            boolean colgramWifiQueue = ApplicationLoader.isConnectedToWiFi()
                     && !org.colgram.core.ColgramPowerGuard.shouldThrottle(ApplicationLoader.applicationContext);
             max = Math.max(max, colgramWifiQueue
                     ? (type == TYPE_LARGE ? 4 : 8)
-                    : (type == TYPE_LARGE ? 2 : 4));""",
+                    : (type == TYPE_LARGE ? 2 : 4));
+        }""",
         "FileLoaderPriorityQueue.java balanced concurrency (CG47: Wi-Fi 4/8, cellular 2/4)",
+        superseded_marker="boolean colgramWifiQueue = ApplicationLoader.isConnectedToWiFi()",
     )
 
     # 10. ImageLoader.java: cacheOutQueue/cacheThumbOutQueue threads (3/2) + dedicated Lottie queue.
@@ -3799,6 +3879,8 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
     private DispatchQueuePriority cacheThumbOutQueue = new DispatchQueuePriority("cacheThumbOutQueue", 2);""",
             """    private DispatchQueuePriority cacheOutQueue = new DispatchQueuePriority("cacheOutQueue", 2);
     private DispatchQueuePriority cacheThumbOutQueue = new DispatchQueuePriority("cacheThumbOutQueue", 1);""",
+            """    private DispatchQueuePriority cacheOutQueue = new DispatchQueuePriority("cacheOutQueue");
+    private DispatchQueue2 cacheThumbOutQueue = new DispatchQueue2("cacheThumbOutQueue");""",
         ],
         """    private DispatchQueuePriority cacheOutQueue = new DispatchQueuePriority("cacheOutQueue", 3);
     private DispatchQueuePriority cacheThumbOutQueue = new DispatchQueuePriority("cacheThumbOutQueue", 2);
@@ -5191,12 +5273,16 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         [
             """    private void log(boolean success) {
         final boolean vendor = DualCameraView.dualAvailableDefault(ApplicationLoader.applicationContext, false);
-        if (MessagesController.getInstance(UserConfig.selectedAccount).collectDeviceStats) {"""
+        if (MessagesController.getInstance(UserConfig.selectedAccount).config.collectDeviceStats.get()) {""",
+            """    private void log(boolean success) {
+        final boolean vendor = DualCameraView.dualAvailableDefault(ApplicationLoader.applicationContext, false);
+        if (MessagesController.getInstance(UserConfig.selectedAccount).collectDeviceStats) {""",
         ],
         """    private void log(boolean success) {
         final boolean vendor = DualCameraView.dualAvailableDefault(ApplicationLoader.applicationContext, false);
-        if (false && MessagesController.getInstance(UserConfig.selectedAccount).collectDeviceStats) {""",
+        if (false && MessagesController.getInstance(UserConfig.selectedAccount).config.collectDeviceStats.get()) {""",
         "DualCameraView.java disable TL_help_saveAppLog telemetry",
+        superseded_marker="if (false && MessagesController.getInstance(UserConfig.selectedAccount).",
     )
     push_ctrl = os.path.join(
         repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "PushListenerController.java"
@@ -5266,17 +5352,22 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
     msg_ctrl_privacy = os.path.join(
         repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "MessagesController.java"
     )
-    _patch_eol_variants(
-        eol_patch_fn,
-        msg_ctrl_privacy,
-        [
-            """    public void logDeviceStats() {
+    # Telegram 13.4.6+ deleted logDeviceStats() outright; only patch if present.
+    if os.path.isfile(msg_ctrl_privacy):
+        with open(msg_ctrl_privacy, "r", encoding="utf-8", errors="ignore") as _mc_f:
+            _mc_has_log_dev = "public void logDeviceStats()" in _mc_f.read()
+        if _mc_has_log_dev:
+            _patch_eol_variants(
+                eol_patch_fn,
+                msg_ctrl_privacy,
+                [
+                    """    public void logDeviceStats() {
         if (collectDeviceStats && !loggedDeviceStats) {"""
-        ],
-        """    public void logDeviceStats() {
+                ],
+                """    public void logDeviceStats() {
         if (false && collectDeviceStats && !loggedDeviceStats) {""",
-        "MessagesController.java disable TL_help_saveAppLog device stats telemetry",
-    )
+                "MessagesController.java disable TL_help_saveAppLog device stats telemetry",
+            )
 
     launch_act = os.path.join(
         repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "LaunchActivity.java"
@@ -5367,8 +5458,12 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
     )
 
     net_mon = os.path.join(
-        repo_path, "TMessagesProj", "src", "main", "java", "org", "webrtc", "NetworkMonitorAutoDetect.java"
+        repo_path, "TMessagesProj_Modules", "webrtc", "src", "main", "java", "org", "webrtc", "NetworkMonitorAutoDetect.java"
     )
+    if not os.path.isfile(net_mon):
+        net_mon = os.path.join(
+            repo_path, "TMessagesProj", "src", "main", "java", "org", "webrtc", "NetworkMonitorAutoDetect.java"
+        )
     _patch_eol_variants(
         eol_patch_fn,
         net_mon,
@@ -6979,6 +7074,19 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         [
             """                    } else if (position == colgramSubscriptionRemoveRow) {
                         ColgramMenuChrome.applySettingIcon(textCell, R.drawable.msg_delete, ColgramMenuChrome.COLOR_ROSE);
+                        ThemeBind.textColor(textCell.getTextView(), Theme.key_text_RedRegular);
+                        textCell.setText(ColgramSubscriptionControls.label("Удалить подписку", "Remove subscription"), true);
+                    } else if (position == callsRow) {
+                        ColgramMenuChrome.applySettingIcon(textCell, R.drawable.settings_calls, ColgramMenuChrome.COLOR_EMERALD);
+                        textCell.setTextAndValue("Звонки", ColgramCallRoutes.summary(), true);
+                    } else if (position == browserRow) {
+                        ColgramMenuChrome.applySettingIcon(textCell, R.drawable.msg_link, ColgramMenuChrome.COLOR_CYAN);
+                        textCell.setTextAndValue("Браузер и ссылки", ColgramBrowserRoutes.summary(), true);
+                    } else if (position == proxyAddRow) {
+                        ColgramMenuChrome.applySettingIcon(textCell, R.drawable.msg_add, ColgramMenuChrome.COLOR_BLUE);
+                        textCell.setText(getString(R.string.AddProxy), deleteAllRow != -1);""",
+            """                    } else if (position == colgramSubscriptionRemoveRow) {
+                        ColgramMenuChrome.applySettingIcon(textCell, R.drawable.msg_delete, ColgramMenuChrome.COLOR_ROSE);
                         textCell.setTextColor(Theme.getColor(Theme.key_text_RedRegular));
                         textCell.setText(ColgramSubscriptionControls.label("Удалить подписку", "Remove subscription"), true);
                     } else if (position == callsRow) {
@@ -6989,11 +7097,11 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                         textCell.setTextAndValue("Браузер и ссылки", ColgramBrowserRoutes.summary(), true);
                     } else if (position == proxyAddRow) {
                         ColgramMenuChrome.applySettingIcon(textCell, R.drawable.msg_add, ColgramMenuChrome.COLOR_BLUE);
-                        textCell.setText(getString(R.string.AddProxy), deleteAllRow != -1);"""
+                        textCell.setText(getString(R.string.AddProxy), deleteAllRow != -1);""",
         ],
         """                    } else if (position == colgramSubscriptionRemoveRow) {
                         ColgramMenuChrome.applySettingIcon(textCell, R.drawable.msg_delete, ColgramMenuChrome.COLOR_ROSE);
-                        textCell.setTextColor(Theme.getColor(Theme.key_text_RedRegular));
+                        ThemeBind.textColor(textCell.getTextView(), Theme.key_text_RedRegular);
                         textCell.setText(ColgramSubscriptionControls.label("Удалить подписку", "Remove subscription"), false);
                     } else if (position == callsRow) {
                         ColgramMenuChrome.applySettingIcon(textCell, R.drawable.settings_calls, ColgramMenuChrome.COLOR_EMERALD);
@@ -7005,6 +7113,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                         ColgramMenuChrome.applySettingIcon(textCell, R.drawable.msg_add, ColgramMenuChrome.COLOR_BLUE);
                         textCell.setText(getString(R.string.AddProxy), false);""",
         "ProxyListActivity.java remove stray bottom dividers on settings rows",
+        superseded_marker='textCell.setText(getString(R.string.AddProxy), false);',
     )
     _patch_eol_variants(
         eol_patch_fn,
@@ -7107,6 +7216,30 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         [
             """                case VIEW_TYPE_TEXT_SETTING:
                     view = new TextSettingsCell(mContext);
+                    ThemeBind.backgroundColor(view, Theme.key_windowBackgroundWhite);
+                    break;
+                case VIEW_TYPE_HEADER:
+                    view = new HeaderCell(mContext);
+                    ThemeBind.backgroundColor(view, Theme.key_windowBackgroundWhite);
+                    break;
+                case VIEW_TYPE_TEXT_CHECK:
+                    view = new TextCheckCell(mContext);
+                    ThemeBind.backgroundColor(view, Theme.key_windowBackgroundWhite);
+                    break;
+                case VIEW_TYPE_INFO:
+                    view = new TextInfoPrivacyCell(mContext);
+                    break;
+                case VIEW_TYPE_SLIDE_CHOOSER:
+                    view = new SlideChooseView(mContext);
+                    ThemeBind.backgroundColor(view, Theme.key_windowBackgroundWhite);
+                    break;
+                case VIEW_TYPE_PROXY_DETAIL:
+                default:
+                    view = new TextDetailProxyCell(mContext);
+                    ThemeBind.backgroundColor(view, Theme.key_windowBackgroundWhite);
+                    break;""",
+            """                case VIEW_TYPE_TEXT_SETTING:
+                    view = new TextSettingsCell(mContext);
                     view.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite));
                     break;
                 case VIEW_TYPE_HEADER:
@@ -7128,7 +7261,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                 default:
                     view = new TextDetailProxyCell(mContext);
                     view.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite));
-                    break;"""
+                    break;""",
         ],
         """                case VIEW_TYPE_TEXT_SETTING:
                     view = new TextSettingsCell(mContext);
@@ -7182,12 +7315,16 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             """        ArrayList<ThemeDescription> themeDescriptions = new ArrayList<>();
 
         themeDescriptions.add(new ThemeDescription(listView, ThemeDescription.FLAG_CELLBACKGROUNDCOLOR, new Class[]{TextSettingsCell.class, TextCheckCell.class, HeaderCell.class, TextDetailProxyCell.class}, null, null, null, Theme.key_windowBackgroundWhite));
-        themeDescriptions.add(new ThemeDescription(fragmentView, ThemeDescription.FLAG_BACKGROUND, null, null, null, null, Theme.key_windowBackgroundGray));"""
+        themeDescriptions.add(new ThemeDescription(fragmentView, ThemeDescription.FLAG_BACKGROUND, null, null, null, null, Theme.key_windowBackgroundGray));""",
+            """        ArrayList<ThemeDescription> themeDescriptions = new ArrayList<>();
+
+
+//        themeDescriptions.add(new ThemeDescription(actionBar, ThemeDescription.FLAG_BACKGROUND, null, null, null, null, Theme.key_actionBarDefault));""",
         ],
         """        ArrayList<ThemeDescription> themeDescriptions = new ArrayList<>();
-
-        themeDescriptions.add(new ThemeDescription(fragmentView, ThemeDescription.FLAG_BACKGROUND, null, null, null, null, Theme.key_windowBackgroundGray));""",
+        // SimpleActionBar manages its own glass header; do NOT paint opaque actionBar background.""",
         "ProxyListActivity.java remove legacy FLAG_CELLBACKGROUNDCOLOR override",
+        superseded_marker="SimpleActionBar manages its own glass header",
     )
     _patch_eol_variants(
         eol_patch_fn,
@@ -7360,20 +7497,18 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                     useProxySettings = false;
                     NotificationCenter.getGlobalInstance().removeObserver(ProxyListActivity.this, NotificationCenter.proxySettingsChanged);
                     NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.proxySettingsChanged);
-                    NotificationCenter.getGlobalInstance().addObserver(ProxyListActivity.this, NotificationCenter.proxySettingsChanged);
+                    NotificationCenter.getGlobalInstance().addWeakObserver(ProxyListActivity.this, NotificationCenter.proxySettingsChanged);
                     updateRows(true);
                     if (listAdapter != null) {
                         listAdapter.notifyItemChanged(useProxyRow, ListAdapter.PAYLOAD_CHECKED_CHANGED);
                         listAdapter.clearSelected();
                     }
-                });"""
-        ],
-        """                builder.setPositiveButton(getString(R.string.Delete), (dialog, which) -> {
+                });""",
+            """                builder.setPositiveButton(getString(R.string.Delete), (dialog, which) -> {
                     for (SharedConfig.ProxyInfo info : proxyList) {
                         SharedConfig.deleteProxy(info);
                     }
                     useProxySettings = false;
-                    org.colgram.core.ColgramProxyManager.onTelegramProxyCleared();
                     NotificationCenter.getGlobalInstance().removeObserver(ProxyListActivity.this, NotificationCenter.proxySettingsChanged);
                     NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.proxySettingsChanged);
                     NotificationCenter.getGlobalInstance().addObserver(ProxyListActivity.this, NotificationCenter.proxySettingsChanged);
@@ -7383,12 +7518,79 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                         listAdapter.clearSelected();
                     }
                 });""",
+        ],
+        """                builder.setPositiveButton(getString(R.string.Delete), (dialog, which) -> {
+                    for (SharedConfig.ProxyInfo info : proxyList) {
+                        SharedConfig.deleteProxy(info);
+                    }
+                    useProxySettings = false;
+                    org.colgram.core.ColgramProxyManager.onTelegramProxyCleared();
+                    NotificationCenter.getGlobalInstance().removeObserver(ProxyListActivity.this, NotificationCenter.proxySettingsChanged);
+                    NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.proxySettingsChanged);
+                    NotificationCenter.getGlobalInstance().addWeakObserver(ProxyListActivity.this, NotificationCenter.proxySettingsChanged);
+                    updateRows(true);
+                    if (listAdapter != null) {
+                        listAdapter.notifyItemChanged(useProxyRow, ListAdapter.PAYLOAD_CHECKED_CHANGED);
+                        listAdapter.clearSelected();
+                    }
+                });""",
         "ProxyListActivity.java sync ColgramProxyManager when deleting all proxies",
+        superseded_marker="org.colgram.core.ColgramProxyManager.onTelegramProxyCleared();\n                    NotificationCenter.getGlobalInstance().removeObserver(ProxyListActivity.this, NotificationCenter.proxySettingsChanged);",
     )
     _patch_eol_variants(
         eol_patch_fn,
         proxy_act,
         [
+            """                    case MENU_DELETE:
+                        AlertDialog.Builder builder = new AlertDialog.Builder(getParentActivity());
+                        builder.setMessage(getString(selectedItems.size() > 1 ? R.string.DeleteProxyMultiConfirm : R.string.DeleteProxyConfirm));
+                        builder.setNegativeButton(getString(R.string.Cancel), null);
+                        builder.setTitle(getString(R.string.DeleteProxyTitle));
+                        builder.setPositiveButton(getString(R.string.Delete), (dialog, which) -> {
+                            for (SharedConfig.ProxyInfo info : selectedItems) {
+                                SharedConfig.deleteProxy(info);
+                            }
+                            if (SharedConfig.currentProxy == null) {
+                                useProxySettings = false;
+                            }
+                            NotificationCenter.getGlobalInstance().removeObserver(ProxyListActivity.this, NotificationCenter.proxySettingsChanged);
+                            NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.proxySettingsChanged);
+                            NotificationCenter.getGlobalInstance().addWeakObserver(ProxyListActivity.this, NotificationCenter.proxySettingsChanged);
+                            updateRows(true);
+                            if (listAdapter != null) {
+                                if (SharedConfig.currentProxy == null) {
+                                    listAdapter.notifyItemChanged(useProxyRow, ListAdapter.PAYLOAD_CHECKED_CHANGED);
+                                }
+                                listAdapter.clearSelected();
+                            }
+                        });
+                        AlertDialog dialog = builder.create();
+                        showDialog(dialog);
+                        TextView button = (TextView) dialog.getButton(DialogInterface.BUTTON_POSITIVE);
+                        if (button != null) {
+                            ThemeBind.textColor(button, Theme.key_text_RedBold);
+                        }
+                        break;
+                    case MENU_SHARE:
+                        StringBuilder links = new StringBuilder();
+                        for (SharedConfig.ProxyInfo info : selectedItems) {
+                            if (links.length() > 0) {
+                                links.append("\\n\\n");
+                            }
+                            links.append(info.settings.getLink());
+                        }
+
+                        Intent shareIntent = new Intent(Intent.ACTION_SEND);
+                        shareIntent.setType("text/plain");
+                        shareIntent.putExtra(Intent.EXTRA_TEXT, links.toString());
+                        Intent chooserIntent = Intent.createChooser(shareIntent, getString(selectedItems.size() > 1 ? R.string.ShareLinks : R.string.ShareLink));
+                        chooserIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        context.startActivity(chooserIntent);
+
+                        if (listAdapter != null) {
+                            listAdapter.clearSelected();
+                        }
+                        break;""",
             """                    case MENU_DELETE:
                         AlertDialog.Builder builder = new AlertDialog.Builder(getParentActivity());
                         builder.setMessage(getString(selectedItems.size() > 1 ? R.string.DeleteProxyMultiConfirm : R.string.DeleteProxyConfirm));
@@ -7438,7 +7640,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                         if (listAdapter != null) {
                             listAdapter.clearSelected();
                         }
-                        break;"""
+                        break;""",
         ],
         """                    case MENU_DELETE:
                         android.app.Activity deleteAct = getParentActivity();
@@ -7460,7 +7662,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                             }
                             NotificationCenter.getGlobalInstance().removeObserver(ProxyListActivity.this, NotificationCenter.proxySettingsChanged);
                             NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.proxySettingsChanged);
-                            NotificationCenter.getGlobalInstance().addObserver(ProxyListActivity.this, NotificationCenter.proxySettingsChanged);
+                            NotificationCenter.getGlobalInstance().addWeakObserver(ProxyListActivity.this, NotificationCenter.proxySettingsChanged);
                             updateRows(true);
                             if (listAdapter != null) {
                                 if (SharedConfig.currentProxy == null) {
@@ -7473,7 +7675,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                         showDialog(dialog);
                         TextView button = (TextView) dialog.getButton(DialogInterface.BUTTON_POSITIVE);
                         if (button != null) {
-                            button.setTextColor(Theme.getColor(Theme.key_text_RedBold));
+                            ThemeBind.textColor(button, Theme.key_text_RedBold);
                         }
                         break;
                     case MENU_SHARE:
@@ -7503,11 +7705,32 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                         }
                         break;""",
         "ProxyListActivity.java harden MENU_DELETE and MENU_SHARE guards and sync manager",
+        superseded_marker="boolean deletedCurrent = SharedConfig.currentProxy != null && selectedItems.contains(SharedConfig.currentProxy);",
     )
     _patch_eol_variants(
         eol_patch_fn,
         proxy_act,
         [
+            """        public void clearSelected() {
+            selectedItems.clear();
+            notifyItemRangeChanged(proxyStartRow, proxyEndRow - proxyStartRow, PAYLOAD_SELECTION_CHANGED);
+            checkActionMode();
+        }
+
+        private void checkActionMode() {
+            int selectedCount = selectedItems.size();
+            boolean actionModeShowed = simpleActionBar.isActionModeShowed();
+            if (selectedCount > 0) {
+                simpleActionBar.setActionModeCount(selectedCount, actionModeShowed);
+                if (!actionModeShowed) {
+                    simpleActionBar.showActionMode();
+                    notifyItemRangeChanged(proxyStartRow, proxyEndRow - proxyStartRow, PAYLOAD_SELECTION_MODE_CHANGED);
+                }
+            } else if (actionModeShowed) {
+                simpleActionBar.hideActionMode();
+                notifyItemRangeChanged(proxyStartRow, proxyEndRow - proxyStartRow, PAYLOAD_SELECTION_MODE_CHANGED);
+            }
+        }""",
             """        public void clearSelected() {
             selectedItems.clear();
             notifyItemRangeChanged(proxyStartRow, proxyEndRow - proxyStartRow, PAYLOAD_SELECTION_CHANGED);
@@ -7527,7 +7750,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                 actionBar.hideActionMode();
                 notifyItemRangeChanged(proxyStartRow, proxyEndRow - proxyStartRow, PAYLOAD_SELECTION_MODE_CHANGED);
             }
-        }"""
+        }""",
         ],
         """        public void clearSelected() {
             selectedItems.clear();
@@ -7539,34 +7762,36 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
 
         private void checkActionMode() {
             int selectedCount = selectedItems.size();
-            boolean actionModeShowed = actionBar.isActionModeShowed();
+            boolean actionModeShowed = simpleActionBar.isActionModeShowed();
             if (selectedCount > 0) {
-                selectedCountTextView.setNumber(selectedCount, actionModeShowed);
+                simpleActionBar.setActionModeCount(selectedCount, actionModeShowed);
                 if (!actionModeShowed) {
-                    actionBar.showActionMode();
+                    simpleActionBar.showActionMode();
                     if (proxyStartRow >= 0 && proxyEndRow > proxyStartRow) {
                         notifyItemRangeChanged(proxyStartRow, proxyEndRow - proxyStartRow, PAYLOAD_SELECTION_MODE_CHANGED);
                     }
                 }
             } else if (actionModeShowed) {
-                actionBar.hideActionMode();
+                simpleActionBar.hideActionMode();
                 if (proxyStartRow >= 0 && proxyEndRow > proxyStartRow) {
                     notifyItemRangeChanged(proxyStartRow, proxyEndRow - proxyStartRow, PAYLOAD_SELECTION_MODE_CHANGED);
                 }
             }
         }""",
         "ProxyListActivity.java guard clearSelected and checkActionMode against unset proxyStartRow",
+        superseded_marker="if (proxyStartRow >= 0 && proxyEndRow > proxyStartRow) {\n                notifyItemRangeChanged(proxyStartRow, proxyEndRow - proxyStartRow, PAYLOAD_SELECTION_CHANGED);",
     )
-    _patch_eol_variants(
-        eol_patch_fn,
-        proxy_act,
-        [
-            """        themeDescriptions.add(new ThemeDescription(fragmentView, ThemeDescription.FLAG_BACKGROUND, null, null, null, null, Theme.key_windowBackgroundGray));"""
-        ],
-        """        themeDescriptions.add(new ThemeDescription(fragmentView, ThemeDescription.FLAG_BACKGROUND, null, null, null, null, Theme.key_windowBackgroundGray));
+    if os.path.isfile(proxy_act) and "protected boolean useSimpleActionBar()" not in open(proxy_act, "r", encoding="utf-8", errors="ignore").read():
+        _patch_eol_variants(
+            eol_patch_fn,
+            proxy_act,
+            [
+                """        themeDescriptions.add(new ThemeDescription(fragmentView, ThemeDescription.FLAG_BACKGROUND, null, null, null, null, Theme.key_windowBackgroundGray));"""
+            ],
+            """        themeDescriptions.add(new ThemeDescription(fragmentView, ThemeDescription.FLAG_BACKGROUND, null, null, null, null, Theme.key_windowBackgroundGray));
         themeDescriptions.add(new ThemeDescription(actionBar, 0, null, null, null, () -> ColgramMenuChrome.styleActionBar(actionBar), Theme.key_actionBarDefault));""",
-        "ProxyListActivity.java restyle actionBar via ThemeDescriptionDelegate on theme switch",
-    )
+            "ProxyListActivity.java restyle actionBar via ThemeDescriptionDelegate on theme switch",
+        )
     # Two-tier setAppPaused + CG44 ColgramOptimizer smart background network gate:
     # - Screen-ON while appResumeCount==0 skips native_resumeNetwork(false) + ping stampede
     #   unless ColgramOptimizer.shouldKeepBackgroundNetwork(ctx, hasBots, broadcastActive).
@@ -8091,6 +8316,28 @@ static int64_t colgramLastOnUpdateMs[MAX_ACCOUNT_COUNT] = {0};""",
             eol_patch_fn,
             cpp_path,
             [
+                """    if (delegate != nullptr) {
+        delegate->onUpdate(instanceNum);
+    }
+    if (engineMode) {
+        engineCheckReachability();
+    }
+    if (datacenter != nullptr && engineMode) {
+        // The engine pings and makes temporary keys itself.
+        if (datacenter->hasPermanentAuthKey()) {
+            if (abs((int32_t) (now / 1000) - lastDcUpdateTime) >= DC_UPDATE_TIME) {
+                updateDcSettings(0, false, false);
+            }
+            processRequestQueue(0, 0);
+        } else {
+            engineMakeAuthKey(datacenter);
+        }
+    } else if (datacenter != nullptr) {
+        if (datacenter->hasAuthKey(ConnectionTypeGeneric, 1)) {
+            if (llabs(now - lastPingTime) >= (testBackend ? 2000 : 19000)) {
+                lastPingTime = now;
+                sendPing(datacenter, false);
+            }""",
                 """    // colgram-cg64-bg-pace-update-and-ping
     bool colgramBgPausedNotSleeping = (lastPauseTime != 0 && !networkPaused);
     if (delegate != nullptr) {
@@ -8127,7 +8374,20 @@ static int64_t colgramLastOnUpdateMs[MAX_ACCOUNT_COUNT] = {0};""",
             delegate->onUpdate(instanceNum);
         }
     }
-    if (datacenter != nullptr) {
+    if (engineMode) {
+        engineCheckReachability();
+    }
+    if (datacenter != nullptr && engineMode) {
+        // The engine pings and makes temporary keys itself.
+        if (datacenter->hasPermanentAuthKey()) {
+            if (abs((int32_t) (now / 1000) - lastDcUpdateTime) >= DC_UPDATE_TIME) {
+                updateDcSettings(0, false, false);
+            }
+            processRequestQueue(0, 0);
+        } else {
+            engineMakeAuthKey(datacenter);
+        }
+    } else if (datacenter != nullptr) {
         if (datacenter->hasAuthKey(ConnectionTypeGeneric, 1)) {
             int64_t colgramPingPeriod = testBackend ? 2000 : (colgramBgPausedNotSleeping ? 30000 : 19000);
             if (llabs(now - lastPingTime) >= colgramPingPeriod) {

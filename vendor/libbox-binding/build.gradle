@@ -9,7 +9,7 @@ apply plugin: 'com.android.library'
 def libboxVersion = '1.14.2'
 def libboxArtifact = "SFA-${libboxVersion}-universal.apk"
 def libboxUrl = "https://github.com/SagerNet/sing-box/releases/download/v${libboxVersion}/${libboxArtifact}"
-def libboxDir = file("${buildDir}/libbox")
+def libboxDir = layout.buildDirectory.dir("libbox").get().asFile
 
 configurations { libbox }
 
@@ -20,11 +20,11 @@ dependencies {
 
 android {
     namespace 'org.colgram.singbox'
-    compileSdkVersion 36
+    compileSdk 36
 
     defaultConfig {
-        minSdkVersion 24
-        targetSdkVersion 35
+        minSdk 24
+        targetSdk 35
     }
 
     compileOptions {

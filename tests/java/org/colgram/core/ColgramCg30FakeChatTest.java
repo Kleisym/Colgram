@@ -529,7 +529,7 @@ public final class ColgramCg30FakeChatTest {
         check(chatSrc.contains("cell.setSlidingOffset(0f);") && chatSrc.contains("cell.setTranslationX(0f);"), "Defensive swipe offset reset in onBindViewHolder");
         check(chatSrc.contains("buildDeletedReplyStub("), "Deleted-target reply stub present");
         check(chatSrc.contains("resolveReplyAuthorTitle("), "Group reply banner sender resolution present");
-        check(chatSrc.contains("BlurredBackgroundSourceRenderNode"), "Liquid glass RenderNode blur present");
+        check(chatSrc.contains("GlassSourceRenderNode"), "Liquid glass RenderNode blur present");
         check(chatSrc.contains("chatAdapter.setHasStableIds(true)"), "ChatAdapter enables stable IDs");
         check(chatSrc.contains("cell.replyImageReceiver.setImage("), "Local reply photo thumbnail bound to replyImageReceiver");
         check(chatSrc.contains("RoundStatusDrawable"), "Recording video status drawable supported");

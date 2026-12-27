@@ -99,6 +99,23 @@ def _patch_login_activity(repo_path: str, eol_patch_fn=None) -> None:
             """        private void updateColors() {
             fabTransform.setColor(Theme.getColor(Theme.key_chats_actionIcon));
             fabTransform.setBackgroundColor(Theme.getColor(Theme.key_chats_actionBackground));
+            final int popupColor = Theme.getColor(Theme.key_dialogBackground);
+            if (popupLayout.getBackground() == null) {
+                popupLayout.setBackground(Theme.createRoundRectDrawable(AndroidUtilities.dp(12), popupColor));
+            } else if (popupColor != popupLayoutColor) {
+                Theme.setDrawableColor(popupLayout.getBackground(), popupColor);
+                popupLayout.invalidate();
+            }
+            popupLayoutColor = popupColor;
+            confirmMessageView.setTextColor(Theme.getColor(Theme.key_dialogTextGray2));
+            numberView.setTextColor(Theme.getColor(Theme.key_dialogTextBlack));
+            editTextView.setTextColor(Theme.getColor(Theme.key_changephoneinfo_image2));
+            confirmTextView.setTextColor(Theme.getColor(Theme.key_changephoneinfo_image2));
+            fabButton.updateColors();
+        }""",
+            """        private void updateColors() {
+            fabTransform.setColor(Theme.getColor(Theme.key_chats_actionIcon));
+            fabTransform.setBackgroundColor(Theme.getColor(Theme.key_chats_actionBackground));
             popupLayout.setBackground(Theme.createRoundRectDrawable(AndroidUtilities.dp(12), Theme.getColor(Theme.key_dialogBackground)));
             confirmMessageView.setTextColor(Theme.getColor(Theme.key_dialogTextGray2));
             numberView.setTextColor(Theme.getColor(Theme.key_dialogTextBlack));
@@ -114,17 +131,22 @@ def _patch_login_activity(repo_path: str, eol_patch_fn=None) -> None:
             fabTransform.setColor(pal.onAccentPrimary);
             fabTransform.setBackgroundColor(pal.accentPrimary);
             fabButton.progressView.setProgressColor(pal.onAccentPrimary);
+            ThemeBind.clear(fabButton);
             fabButton.setBackground(Theme.createSimpleSelectorCircleDrawable(AndroidUtilities.dp(56), pal.accentPrimary, pal.accentSecondary));
             android.graphics.drawable.GradientDrawable cardBg = new android.graphics.drawable.GradientDrawable();
             cardBg.setColor(pal.cardSurface);
             cardBg.setCornerRadius(AndroidUtilities.dp(16));
             cardBg.setStroke(Math.max(1, AndroidUtilities.dp(1)), pal.borderSubtle);
+            ThemeBind.clear(popupLayout);
             popupLayout.setBackground(cardBg);
+            popupLayoutColor = pal.cardSurface;
             confirmMessageView.setTextColor(pal.textSecondary);
             numberView.setTextColor(pal.textPrimary);
             editTextView.setTextColor(pal.textSecondary);
+            ThemeBind.clear(editTextView);
             editTextView.setBackground(Theme.createSimpleSelectorRoundRectDrawable(AndroidUtilities.dp(8), Color.TRANSPARENT, pal.accentSoft));
             confirmTextView.setTextColor(pal.accentPrimary);
+            ThemeBind.clear(confirmTextView);
             confirmTextView.setBackground(Theme.createSimpleSelectorRoundRectDrawable(AndroidUtilities.dp(8), Color.TRANSPARENT, pal.accentSoft));
         }""",
         "LoginActivity.PhoneNumberConfirmView.updateColors Colgram palette & contrast ink",
@@ -331,6 +353,24 @@ def _patch_login_activity(repo_path: str, eol_patch_fn=None) -> None:
         [
             """                    keyboardLinearLayout.setAlpha(1);
                     startMessagingButton.setVisibility(View.VISIBLE);
+                    ThemeBind.backgroundColor(fragmentView, Theme.key_windowBackgroundWhite);
+                    floatingButton.setButtonVisible(true, false);
+
+                    FrameLayout frameLayout = (FrameLayout) fragmentView;
+                    frameLayout.removeView(transformButton);
+
+                    if (animationFinishCallback != null) {
+                        AndroidUtilities.runOnUIThread(animationFinishCallback);
+                        animationFinishCallback = null;
+                    }
+                    isAnimatingIntro = false;
+
+                    callback.run();
+                }
+            });
+            int bgColor = Theme.getColor(Theme.key_windowBackgroundWhite);""",
+            """                    keyboardLinearLayout.setAlpha(1);
+                    startMessagingButton.setVisibility(View.VISIBLE);
                     fragmentView.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite));
                     floatingButton.setButtonVisible(true, false);
 
@@ -346,10 +386,11 @@ def _patch_login_activity(repo_path: str, eol_patch_fn=None) -> None:
                     callback.run();
                 }
             });
-            int bgColor = Theme.getColor(Theme.key_windowBackgroundWhite);"""
+            int bgColor = Theme.getColor(Theme.key_windowBackgroundWhite);""",
         ],
         """                    keyboardLinearLayout.setAlpha(1);
                     startMessagingButton.setVisibility(View.VISIBLE);
+                    ThemeBind.clear(fragmentView);
                     fragmentView.setBackgroundColor(colgramPal.sheetBgBottom);
                     floatingButton.setButtonVisible(true, false);
 
@@ -432,6 +473,23 @@ def _patch_login_activity(repo_path: str, eol_patch_fn=None) -> None:
                 openFragmentButtonText = new TextView(context);
                 openFragmentButtonText.setText(getString(R.string.OpenFragment));
                 openFragmentButtonText.setTextColor(Color.WHITE);""",
+            """                ThemeBind.selectorBackground(openFragmentButton, Theme.createSimpleSelectorRoundRectDrawable(AndroidUtilities.dp(6), Theme.getColor(Theme.key_changephoneinfo_image2), Theme.getColor(Theme.key_chats_actionPressedBackground)), ThemeBind.of(Theme.key_changephoneinfo_image2), ThemeBind.of(Theme.key_chats_actionPressedBackground));
+                openFragmentButton.setOnClickListener(v -> {
+                    try {
+                        getContext().startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+                    } catch (Exception e) {
+                        FileLog.e(e);
+                    }
+                });
+                errorViewSwitcher.addView(openFragmentButton, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, 52));
+
+                openFragmentImageView = new RLottieImageView(context);
+                openFragmentImageView.setAnimation(R.raw.fragment, 36, 36);
+                openFragmentButton.addView(openFragmentImageView, LayoutHelper.createLinear(36, 36, Gravity.CENTER_VERTICAL, 0, 0, 2, 0));
+
+                openFragmentButtonText = new TextView(context);
+                openFragmentButtonText.setText(getString(R.string.OpenFragment));
+                openFragmentButtonText.setTextColor(Color.WHITE);""",
             """                openFragmentButton.setBackground(Theme.createSimpleSelectorRoundRectDrawable(AndroidUtilities.dp(6), Theme.getColor(Theme.key_changephoneinfo_image2), Theme.getColor(Theme.key_chats_actionPressedBackground)));
                 openFragmentButton.setOnClickListener(v -> {
                     try {
@@ -451,6 +509,7 @@ def _patch_login_activity(repo_path: str, eol_patch_fn=None) -> None:
                 openFragmentButtonText.setTextColor(Color.WHITE);""",
         ],
         """                ColgramAeroStyler.Palette colgramFragPal = ColgramAeroStyler.Palette.resolve();
+                ThemeBind.clear(openFragmentButton);
                 openFragmentButton.setBackground(Theme.createSimpleSelectorRoundRectDrawable(AndroidUtilities.dp(6), colgramFragPal.accentPrimary, colgramFragPal.accentSecondary));
                 openFragmentButton.setOnClickListener(v -> {
                     try {
@@ -520,11 +579,23 @@ def _patch_login_activity(repo_path: str, eol_patch_fn=None) -> None:
         [
             """            ColgramAeroStyler.Palette colgramResetPal = ColgramAeroStyler.Palette.resolve();
             resetAccountButton.setBackground(Theme.createSimpleSelectorRoundRectDrawable(AndroidUtilities.dp(6), colgramResetPal.accentPrimary, colgramResetPal.accentSecondary));""",
+            """            final int resetColor = Theme.getColor(Theme.key_changephoneinfo_image2), resetPressedColor = Theme.getColor(Theme.key_chats_actionPressedBackground);
+            if (resetAccountButton.getBackground() == null) {
+                resetAccountButton.setBackground(Theme.createSimpleSelectorRoundRectDrawable(AndroidUtilities.dp(6), resetColor, resetPressedColor));
+            } else if (resetColor != resetAccountButtonColor || resetPressedColor != resetAccountButtonPressedColor) {
+                Theme.setSelectorDrawableColor(resetAccountButton.getBackground(), resetColor, false);
+                Theme.setSelectorDrawableColor(resetAccountButton.getBackground(), resetPressedColor, true);
+            }
+            resetAccountButtonColor = resetColor;
+            resetAccountButtonPressedColor = resetPressedColor;""",
             """            resetAccountButton.setBackground(Theme.createSimpleSelectorRoundRectDrawable(AndroidUtilities.dp(6), Theme.getColor(Theme.key_changephoneinfo_image2), Theme.getColor(Theme.key_chats_actionPressedBackground)));""",
         ],
         """            ColgramAeroStyler.Palette colgramResetPal = ColgramAeroStyler.Palette.resolve();
+            ThemeBind.clear(resetAccountButton);
             resetAccountButton.setBackground(Theme.createSimpleSelectorRoundRectDrawable(AndroidUtilities.dp(6), colgramResetPal.accentPrimary, colgramResetPal.accentSecondary));
-            resetAccountButton.setTextColor(colgramResetPal.onAccentPrimary);""",
+            resetAccountButton.setTextColor(colgramResetPal.onAccentPrimary);
+            resetAccountButtonColor = colgramResetPal.accentPrimary;
+            resetAccountButtonPressedColor = colgramResetPal.accentSecondary;""",
         "LoginActivity resetAccountButton Colgram palette + contrast ink",
         eol_patch_fn=eol_patch_fn,
         marker="resetAccountButton.setTextColor(colgramResetPal.onAccentPrimary);",

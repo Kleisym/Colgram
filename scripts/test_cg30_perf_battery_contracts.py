@@ -29,7 +29,7 @@ SCRIPTS = ROOT / "scripts"
 CORE = ROOT / "colgram-core" / "src" / "main" / "java" / "org" / "colgram" / "core"
 TEMPLATES = SCRIPTS / "templates"
 TG_SRC = ROOT / "Telegram-Src"
-CONSOLIDATED_PATCH = ROOT / "patches" / "010-colgram-12.10.6-consolidated.patch"
+CONSOLIDATED_PATCH = ROOT / "patches" / "010-colgram-13.4.6-consolidated.patch"
 
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
@@ -329,7 +329,7 @@ class Cg30PerfBatteryContractsTest(unittest.TestCase):
             # Reconstruct exact pristine f2908b14 versions of STAGED_RELS
             for rel in STAGED_RELS:
                 res = subprocess.run(
-                    ["git", "-C", str(TG_SRC), "show", f"f2908b14:{rel}"],
+                    ["git", "-C", str(TG_SRC), "show", f"4a0740dc:{rel}"],
                     capture_output=True,
                     check=True,
                 )

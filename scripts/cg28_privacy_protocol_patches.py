@@ -261,14 +261,33 @@ def _patch_gms_firewall_and_filelog(repo_path: str, eol_patch_fn) -> None:
     )
 
     # 3a/b. CaptchaController: guard Recaptcha.getTasksClient under Max Anon OR Cloak & redact token log
-    _eol_replace(
+    _upgrade_or_patch(
         captcha_path,
+        [
+            (
+                "        Recaptcha.getTasksClient(activity.getApplication(), key_id)\n"
+                "            .addOnSuccessListener(client -> {\n"
+                "                client.executeTask(getAction(action))\n"
+                "                    .addOnSuccessListener(token -> {\n"
+                '                        FileLog.d("CaptchaController: got token for {action="+action+", key_id="+key_id+"}: " + token);'
+            ),
+        ],
         (
             "        Recaptcha.getTasksClient(activity.getApplication(), key_id)\n"
             "            .addOnSuccessListener(client -> {\n"
             "                client.executeTask(getAction(action))\n"
             "                    .addOnSuccessListener(token -> {\n"
-            '                        FileLog.d("CaptchaController: got token for {action="+action+", key_id="+key_id+"}: " + token);'
+            "                        if (BuildVars.LOGS_ENABLED) {\n"
+            "                            final String tokenPreview = token == null\n"
+            '                                ? "null"\n'
+            '                                : token.substring(0, Math.min(24, token.length())) + "...";\n'
+            "\n"
+            '                            FileLog.d("CaptchaController: got token for account=" + currentAccount\n'
+            '                                + ", request=" + requestToken\n'
+            '                                + ", generation=" + generation\n'
+            '                                + ", token=" + tokenPreview\n'
+            '                                + ", length=" + (token == null ? 0 : token.length()));\n'
+            "                        }"
         ),
         (
             "        if (org.colgram.core.ColgramConfig.isMaxAnonymityEnabled() || org.colgram.core.ColgramConfig.isCloakEnabled()) {\n"
@@ -279,7 +298,13 @@ def _patch_gms_firewall_and_filelog(repo_path: str, eol_patch_fn) -> None:
             "            .addOnSuccessListener(client -> {\n"
             "                client.executeTask(getAction(action))\n"
             "                    .addOnSuccessListener(token -> {\n"
-            '                        FileLog.d("CaptchaController: got token for {action="+action+", key_id="+key_id+"}: <redacted>");'
+            "                        if (BuildVars.LOGS_ENABLED) {\n"
+            '                            FileLog.d("CaptchaController: got token for account=" + currentAccount\n'
+            '                                + ", request=" + requestToken\n'
+            '                                + ", generation=" + generation\n'
+            '                                + ", token=<redacted>"\n'
+            '                                + ", length=" + (token == null ? 0 : token.length()));\n'
+            "                        }"
         ),
         "CaptchaController guard Recaptcha under Max Anonymity/Cloak & redact token log",
         eol_patch_fn,
@@ -976,17 +1001,29 @@ def _patch_antidelete_forward_and_lifecycle(repo_path: str, eol_patch_fn) -> Non
     )
 
     # 9c. MessagesStorage: apply keepClauseCh to messages_topics & media_v4 alongside messages_v2
-    _eol_replace(
+    _upgrade_or_patch(
         ms_path,
+        [
+            (
+                "            String keepClauseCh = colgramAntiDeleteNotInClause(-channelId);\n"
+                '            database.executeFast(String.format(Locale.US, "DELETE FROM messages_v2 WHERE uid = %d AND mid <= %d%s", -channelId, mid, keepClauseCh)).stepThis().dispose();\n'
+                '            database.executeFast(String.format(Locale.US, "DELETE FROM messages_topics WHERE uid = %d AND mid <= %d", -channelId, mid)).stepThis().dispose();\n'
+                '            database.executeFast(String.format(Locale.US, "DELETE FROM media_v4 WHERE uid = %d AND mid <= %d", -channelId, mid)).stepThis().dispose();'
+            ),
+        ],
         (
             "            String keepClauseCh = colgramAntiDeleteNotInClause(-channelId);\n"
             '            database.executeFast(String.format(Locale.US, "DELETE FROM messages_v2 WHERE uid = %d AND mid <= %d%s", -channelId, mid, keepClauseCh)).stepThis().dispose();\n'
+            '            database.executeFast(String.format(Locale.US, "DELETE FROM widget_state WHERE uid = %d AND mid <= %d%s", -channelId, mid, keepClauseCh)).stepThis().dispose();\n'
+            '            database.executeFast(String.format(Locale.US, "DELETE FROM widget_heights WHERE uid = %d AND mid <= %d%s", -channelId, mid, keepClauseCh)).stepThis().dispose();\n'
             '            database.executeFast(String.format(Locale.US, "DELETE FROM messages_topics WHERE uid = %d AND mid <= %d", -channelId, mid)).stepThis().dispose();\n'
             '            database.executeFast(String.format(Locale.US, "DELETE FROM media_v4 WHERE uid = %d AND mid <= %d", -channelId, mid)).stepThis().dispose();'
         ),
         (
             "            String keepClauseCh = colgramAntiDeleteNotInClause(-channelId);\n"
             '            database.executeFast(String.format(Locale.US, "DELETE FROM messages_v2 WHERE uid = %d AND mid <= %d%s", -channelId, mid, keepClauseCh)).stepThis().dispose();\n'
+            '            database.executeFast(String.format(Locale.US, "DELETE FROM widget_state WHERE uid = %d AND mid <= %d%s", -channelId, mid, keepClauseCh)).stepThis().dispose();\n'
+            '            database.executeFast(String.format(Locale.US, "DELETE FROM widget_heights WHERE uid = %d AND mid <= %d%s", -channelId, mid, keepClauseCh)).stepThis().dispose();\n'
             '            database.executeFast(String.format(Locale.US, "DELETE FROM messages_topics WHERE uid = %d AND mid <= %d%s", -channelId, mid, keepClauseCh)).stepThis().dispose();\n'
             '            database.executeFast(String.format(Locale.US, "DELETE FROM media_v4 WHERE uid = %d AND mid <= %d%s", -channelId, mid, keepClauseCh)).stepThis().dispose();'
         ),
@@ -1157,13 +1194,16 @@ def _patch_antidelete_forward_and_lifecycle(repo_path: str, eol_patch_fn) -> Non
     )
 
     # 12a. SendMessagesHelper: never force drop_author when peer == myId (Saved Messages) & respect explicit forwardFromMyName
-    _eol_replace(
+    _upgrade_or_patch(
         smh_path,
-        "                if (!forwardFromMyName && !org.colgram.core.ColgramHookHandler.shouldForwardNoQuote()) {",
-        "                if (!forwardFromMyName || peer == myId) {",
+        [
+            "                if (!forwardFromMyName && !org.colgram.core.ColgramHookHandler.shouldForwardNoQuote()) {",
+        ],
+        "                if ((!forwardFromMyName && !org.colgram.core.ColgramHookHandler.shouldForwardNoQuote()) || msgObj.messageOwner.media instanceof TLRPC.TL_messageMediaWidget) {",
+        "                if ((!forwardFromMyName || peer == myId) || msgObj.messageOwner.media instanceof TLRPC.TL_messageMediaWidget) {",
         "SendMessagesHelper preserve fwd_from for Saved Messages and respect explicit forwardFromMyName",
         eol_patch_fn,
-        marker="if (!forwardFromMyName || peer == myId) {",
+        marker="if ((!forwardFromMyName || peer == myId) || msgObj.messageOwner.media instanceof TLRPC.TL_messageMediaWidget) {",
     )
     _eol_replace(
         smh_path,
@@ -1492,14 +1532,20 @@ def _patch_bg_metered_traffic_diet(repo_path: str, eol_patch_fn) -> None:
     )
 
     # 1d. FileLoaderPriorityQueue: skip boost & pause <= PRIORITY_VALUE_LOW auto-downloads while bg metered
-    _eol_replace(
+    _upgrade_or_patch(
         flpq_path,
+        [
+            (
+                "        int max = type == TYPE_LARGE ? MessagesController.getInstance(currentAccount).largeQueueMaxActiveOperations : MessagesController.getInstance(currentAccount).smallQueueMaxActiveOperations;\n"
+                "        if (org.colgram.core.ColgramDesignConfig.isDownloadSpeedBoostEnabled()) {"
+            ),
+        ],
         (
-            "        int max = type == TYPE_LARGE ? MessagesController.getInstance(currentAccount).largeQueueMaxActiveOperations : MessagesController.getInstance(currentAccount).smallQueueMaxActiveOperations;\n"
+            "        int max = type == TYPE_LARGE ? MessagesController.getInstance(currentAccount).config.largeQueueMaxActiveOperations.get() : MessagesController.getInstance(currentAccount).config.smallQueueMaxActiveOperations.get();\n"
             "        if (org.colgram.core.ColgramDesignConfig.isDownloadSpeedBoostEnabled()) {"
         ),
         (
-            "        int max = type == TYPE_LARGE ? MessagesController.getInstance(currentAccount).largeQueueMaxActiveOperations : MessagesController.getInstance(currentAccount).smallQueueMaxActiveOperations;\n"
+            "        int max = type == TYPE_LARGE ? MessagesController.getInstance(currentAccount).config.largeQueueMaxActiveOperations.get() : MessagesController.getInstance(currentAccount).config.smallQueueMaxActiveOperations.get();\n"
             "        boolean colgramBgMetered = (ApplicationLoader.mainInterfacePaused || !org.colgram.core.ColgramUiBridge.isAppInForeground())\n"
             "                && ApplicationLoader.getAutodownloadNetworkType() != StatsController.TYPE_WIFI;\n"
             "        if (!colgramBgMetered && org.colgram.core.ColgramDesignConfig.isDownloadSpeedBoostEnabled()) {"

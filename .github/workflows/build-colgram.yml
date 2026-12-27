@@ -248,7 +248,8 @@ jobs:
             scripts/test_ui_premium_contracts.py \
             scripts/test_cg37_updater_sync_contracts.py \
             scripts/test_cg46_boot_conflict_contracts.py \
-            scripts/test_cg71_presence_power_ci_contracts.py
+            scripts/test_cg71_presence_power_ci_contracts.py \
+            scripts/test_cg72_tg1346_migration_contracts.py
 
       - name: Run Host JVM Verification
         run: |
@@ -297,13 +298,13 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /tmp/telegram-src-pristine
-          key: telegram-src-${{ needs.host-verify.outputs.cache_ref }}-v1
+          key: telegram-src-${{ needs.host-verify.outputs.cache_ref }}-v2
 
       - name: Cache Pinned Telegram Native APK
         uses: actions/cache@v4
         with:
           path: .native-cache
-          key: native-apk-${{ hashFiles('config/telegram-native.json') }}-v1
+          key: native-apk-${{ hashFiles('config/telegram-native.json') }}-v2
 
       - name: Clone Telegram Upstream (Official Base)
         run: |
@@ -337,7 +338,7 @@ jobs:
               fi
             fi
             git -C "$PRISTINE" config core.autocrlf false
-            git -C "$PRISTINE" submodule update --init --depth 1 TMessagesProj_Modules/media TMessagesProj/lib/jlatexmath || git -C "$PRISTINE" submodule update --init --depth 1 TMessagesProj_Modules/media TMessagesProj_Modules/jlatexmath
+            git -C "$PRISTINE" submodule update --init --depth 1 TMessagesProj_Modules/media TMessagesProj_Modules/jlatexmath || git -C "$PRISTINE" submodule update --init --depth 1 TMessagesProj_Modules/media TMessagesProj/lib/jlatexmath
           else
             echo "Restored pristine Telegram-Src from cache ($PRISTINE)"
           fi
@@ -442,12 +443,27 @@ jobs:
           python3 -c '
           import sys, zipfile
           forbidden = ("libcolgram_llama.so", "libsherpa-onnx-jni.so", "libomp.so", ".gguf", "assets/koliti", "res/raw/koliti_", "sherpa-onnx")
+          required_main = (
+              "lib/arm64-v8a/libtmessages.49.so",
+              "lib/armeabi-v7a/libtmessages.49.so",
+              "lib/x86/libtmessages.49.so",
+              "lib/x86_64/libtmessages.49.so",
+              "lib/arm64-v8a/libtwidget.so",
+              "lib/armeabi-v7a/libtwidget.so",
+              "lib/x86/libtwidget.so",
+              "lib/x86_64/libtwidget.so",
+          )
           with zipfile.ZipFile(sys.argv[1]) as zf:
-              bad = [n for n in zf.namelist() if any(f in n.lower() for f in forbidden)]
+              names = {i.filename: i for i in zf.infolist()}
+              bad = [n for n in names if any(f in n.lower() for f in forbidden)]
+              missing = [req for req in required_main if req not in names or names[req].file_size <= 0]
           if bad:
               print("::error::Koliti entries leaked into Main APK:", bad[:10])
               sys.exit(1)
-          print("Main APK Koliti exclusion audit: PASS")
+          if missing:
+              print("::error::Missing required native libraries in Main APK:", missing)
+              sys.exit(1)
+          print("Main APK Koliti exclusion & 4-ABI native audit: PASS")
           ' "$APK"
           USAGE_TXT="Telegram-Src/TMessagesProj_AppStandalone/build/outputs/mapping/afatRelease/usage.txt"
           if [ -f "$USAGE_TXT" ] && grep -Eq "^go\.(Seq|Universe|error)" "$USAGE_TXT"; then
@@ -720,6 +736,10 @@ jobs:
           python3 -c '
           import sys, zipfile
           required_exact = (
+              "lib/arm64-v8a/libtmessages.49.so",
+              "lib/arm64-v8a/libtwidget.so",
+              "lib/x86_64/libtmessages.49.so",
+              "lib/x86_64/libtwidget.so",
               "lib/arm64-v8a/libcolgram_llama.so",
               "lib/arm64-v8a/libsherpa-onnx-jni.so",
               "lib/arm64-v8a/libomp.so",

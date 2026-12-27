@@ -34,7 +34,7 @@ TRACK_A_TELEGRAM_RELS = (
     "TMessagesProj/src/main/java/org/telegram/ui/PremiumPreviewFragment.java",
     "TMessagesProj/src/main/java/org/telegram/ui/LaunchActivity.java",
     "TMessagesProj/src/main/java/org/telegram/ui/LoginActivity.java",
-    "TMessagesProj/src/main/java/org/webrtc/NetworkMonitorAutoDetect.java",
+    "TMessagesProj_Modules/webrtc/src/main/java/org/webrtc/NetworkMonitorAutoDetect.java",
     "TMessagesProj/src/main/java/org/telegram/messenger/secretmedia/ExtendedDefaultDataSourceFactory.java",
     "TMessagesProj/src/main/java/org/telegram/messenger/secretmedia/ExtendedDefaultDataSource.java",
     "TMessagesProj/src/main/java/org/telegram/ui/web/BotWebViewContainer.java",

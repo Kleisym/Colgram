@@ -719,7 +719,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                 "                            long fileSize = cursor.getLong(3);\n"
                 "                            String mimeType = cursor.getString(4);\n"
                 "                            int colgramSoundAcc = parentAlert != null ? parentAlert.currentAccount : UserConfig.selectedAccount;\n"
-                "                            if (duration > MessagesController.getInstance(colgramSoundAcc).ringtoneDurationMax * 1000 || fileSize > MessagesController.getInstance(colgramSoundAcc).ringtoneSizeMax || (!TextUtils.isEmpty(mimeType) && !(\"audio/mpeg\".equals(mimeType) || !\"audio/mpeg4\".equals(mimeType)))) {\n"
+                "                            if (duration > MessagesController.getInstance(colgramSoundAcc).config.ringtoneDurationMax.get() * 1000 || fileSize > MessagesController.getInstance(colgramSoundAcc).config.ringtoneSizeMax.get() || (!TextUtils.isEmpty(mimeType) && !(\"audio/mpeg\".equals(mimeType) || !\"audio/mpeg4\".equals(mimeType)))) {\n"
                 "                                continue;\n"
                 "                            }\n"
                 "                            loaded.add(colgramCreateFileListItem(file));\n"
@@ -818,10 +818,17 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         "colgramAddImportedFiles(",
         "ChatAttachAlertDocumentLayout.java SAF/Colgram roots, off-UI recent files, and composer bridge",
     )
+    _doc_old_13 = 'if (duration > MessagesController.getInstance(UserConfig.selectedAccount).config.ringtoneDurationMax.get() * 1000 || fileSize > MessagesController.getInstance(UserConfig.selectedAccount).config.ringtoneSizeMax.get() || (!TextUtils.isEmpty(mimeType) && !("audio/mpeg".equals(mimeType) || !"audio/mpeg4".equals(mimeType)))) {'
+    _doc_old_pre13 = 'int colgramSoundAcc = parentAlert != null ? parentAlert.currentAccount : UserConfig.selectedAccount;\n                            if (duration > MessagesController.getInstance(colgramSoundAcc).ringtoneDurationMax * 1000 || fileSize > MessagesController.getInstance(colgramSoundAcc).ringtoneSizeMax || (!TextUtils.isEmpty(mimeType) && !("audio/mpeg".equals(mimeType) || !"audio/mpeg4".equals(mimeType)))) {'
+    _doc_new_13 = 'int colgramSoundAcc = parentAlert != null ? parentAlert.currentAccount : UserConfig.selectedAccount;\n                            if (duration > MessagesController.getInstance(colgramSoundAcc).config.ringtoneDurationMax.get() * 1000 || fileSize > MessagesController.getInstance(colgramSoundAcc).config.ringtoneSizeMax.get() || (!TextUtils.isEmpty(mimeType) && !("audio/mpeg".equals(mimeType) || !"audio/mpeg4".equals(mimeType)))) {'
+    _doc_norm = ""
+    if os.path.exists(doc_layout):
+        with open(doc_layout, "r", encoding="utf-8", errors="ignore") as _df:
+            _doc_norm = _df.read().replace("\r\n", "\n")
     eol_patch_fn(
         doc_layout,
-        'if (duration > MessagesController.getInstance(UserConfig.selectedAccount).ringtoneDurationMax * 1000 || fileSize > MessagesController.getInstance(UserConfig.selectedAccount).ringtoneSizeMax || (!TextUtils.isEmpty(mimeType) && !("audio/mpeg".equals(mimeType) || !"audio/mpeg4".equals(mimeType)))) {',
-        'int colgramSoundAcc = parentAlert != null ? parentAlert.currentAccount : UserConfig.selectedAccount;\n                            if (duration > MessagesController.getInstance(colgramSoundAcc).ringtoneDurationMax * 1000 || fileSize > MessagesController.getInstance(colgramSoundAcc).ringtoneSizeMax || (!TextUtils.isEmpty(mimeType) && !("audio/mpeg".equals(mimeType) || !"audio/mpeg4".equals(mimeType)))) {',
+        _doc_old_pre13 if _doc_old_pre13 in _doc_norm else _doc_old_13,
+        _doc_new_13,
         "ChatAttachAlertDocumentLayout.java upgrade ringtone limit check to parentAlert.currentAccount",
     )
 
@@ -1020,6 +1027,11 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
     else:
         _mc_norm = None
     if _mc_norm is not None and "// colgram-cg64-adaptive-progress-timer" not in _mc_norm:
+        _mc_audio_pos_pair = (
+            "                                    currentPlayingMessageObject.audioPositionMs = lastProgress;\n"
+            "                                    currentPlayingMessageObject.audioDurationMs = duration;\n"
+        )
+        _mc_has_audio_pos = _mc_audio_pos_pair in _mc_norm
         eol_patch_fn(
             media_ctrl,
             "    private void startProgressTimer(final MessageObject currentPlayingMessageObject) {\n"
@@ -1069,7 +1081,8 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             "                                    currentPlayingMessageObject.audioPlayerDuration = (int) (duration / 1000);\n"
             "                                    currentPlayingMessageObject.audioProgress = value;\n"
             "                                    currentPlayingMessageObject.audioProgressSec = (int) (lastProgress / 1000);\n"
-            "                                    currentPlayingMessageObject.bufferedProgress = bufferedValue;\n"
+            + (_mc_audio_pos_pair if _mc_has_audio_pos else "")
+            + "                                    currentPlayingMessageObject.bufferedProgress = bufferedValue;\n"
             "                                    if (value >= 0 && shouldSavePositionForCurrentAudio != null && SystemClock.elapsedRealtime() - lastSaveTime >= 1000) {\n"
             "                                        final String saveFor = shouldSavePositionForCurrentAudio;\n"
             "                                        lastSaveTime = SystemClock.elapsedRealtime();\n"
@@ -1190,7 +1203,8 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             "                            currentPlayingMessageObject.audioPlayerDuration = (int) (duration / 1000);\n"
             "                            currentPlayingMessageObject.audioProgress = value;\n"
             "                            currentPlayingMessageObject.audioProgressSec = (int) (lastProgress / 1000);\n"
-            "                            currentPlayingMessageObject.bufferedProgress = bufferedValue;\n"
+            + ("                            currentPlayingMessageObject.audioPositionMs = lastProgress;\n                            currentPlayingMessageObject.audioDurationMs = duration;\n" if _mc_has_audio_pos else "")
+            + "                            currentPlayingMessageObject.bufferedProgress = bufferedValue;\n"
             "                            if (value >= 0 && shouldSavePositionForCurrentAudio != null && SystemClock.elapsedRealtime() - lastSaveTime >= 10_000L) {\n"
             "                                colgramFlushSavedAudioPosition(value);\n"
             "                            }\n"
@@ -1977,7 +1991,11 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         "MessagesController.java scoped mid<=0/unsent anti-delete rejection",
     )
 
-    eol_patch_fn(
+    _mc_has_purge_guard = False
+    if os.path.isfile(msgs_ctrl):
+        with open(msgs_ctrl, "r", encoding="utf-8", errors="ignore") as _mcf:
+            _mc_has_purge_guard = "boolean colgramHasPositivePurge = false;" in _mcf.read()
+    ((lambda *_: print(" [=] Already patched: MessagesController.java skip UI-thread SQLite purge when alreadyDeletedPurge has only mid<=0")) if _mc_has_purge_guard else eol_patch_fn)(
         msgs_ctrl,
         "                if (!alreadyDeletedPurge.isEmpty()) {\n"
         "                    if (channelId == 0) {\n"
@@ -3320,7 +3338,11 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
     #     on every sent message does not schedule backup I/O.
     # =========================================================================
     user_cfg = _join(repo_path, "TMessagesProj/src/main/java/org/telegram/messenger/UserConfig.java")
-    eol_patch_fn(
+    _uc_has_withfile_backup = False
+    if os.path.isfile(user_cfg):
+        with open(user_cfg, "r", encoding="utf-8", errors="ignore") as _ucf:
+            _uc_has_withfile_backup = "if (withFile && currentUser != null && ApplicationLoader.applicationContext != null)" in _ucf.read()
+    ((lambda *_: print(" [=] Already patched: UserConfig.java gate scheduleAutoBackup on withFile")) if _uc_has_withfile_backup else eol_patch_fn)(
         user_cfg,
         "                    editor.apply();\n"
         "                    if (currentUser != null && ApplicationLoader.applicationContext != null) {\n"
@@ -3369,90 +3391,213 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         "Theme.java ResourcesProvider colgramDelegatesToGlobalTheme & colgramReturnsGuardedColor defaults",
     )
     _theme_has_needs_guard = False
+    _theme_has_compact_provider = False
     if os.path.isfile(theme_java):
         with open(theme_java, "r", encoding="utf-8", errors="ignore") as _tf:
-            _theme_has_needs_guard = "boolean colgramNeedsGuard = !provider.colgramReturnsGuardedColor();" in _tf.read()
-    ((lambda *_: print(" [=] Already patched: Theme.java short-circuit global ThemeDelegate and avoid double colgramGuard")) if _theme_has_needs_guard else eol_patch_fn)(
-        theme_java,
-        "    public static int getColor(int key, ResourcesProvider provider) {\n"
-        "        if (provider == null) {\n"
-        "            return getColor(key);\n"
-        "        }\n"
-        "        if (org.colgram.core.ColgramConfig.isCyberThemeEnabled()) {\n"
-        "            // Delegate to the shared palette so this path and the\n"
-        "            // getColor(key, isDefault, ignoreAnimation) wrapper cannot disagree.\n"
-        "            int colgramCyberColor = colgramCyberOverride(key);\n"
-        "            if (colgramCyberColor != 0) {\n"
-        "                return colgramGuard(key, colgramCyberColor, provider);\n"
-        "            }\n"
-        "        }\n"
-        "        int resolved = provider.getColor(key);\n"
-        "        if (resolved == 0 && (provider.isDark() || colgramHasDarkSurface())) {\n"
-        "            if (colgramNightHasKey(key)) {\n"
-        "                resolved = colgramNightColor(key);\n"
-        "            } else if (colgramIsReadableKey(key)) {\n"
-        "                resolved = 0xffffffff;\n"
-        "            } else if (colgramLooksLikeBackground(key)) {\n"
-        "                resolved = colgramNightColor(key_windowBackgroundWhite);\n"
-        "            }\n"
-        "        }\n"
-        "        return colgramGuard(key, resolved, provider);\n"
-        "    }",
-        "    public static int getColor(int key, ResourcesProvider provider) {\n"
-        "        if (provider == null || provider.colgramDelegatesToGlobalTheme()) {\n"
-        "            return getColor(key);\n"
-        "        }\n"
-        "        if (org.colgram.core.ColgramConfig.isCyberThemeEnabled()) {\n"
-        "            // Delegate to the shared palette so this path and the\n"
-        "            // getColor(key, isDefault, ignoreAnimation) wrapper cannot disagree.\n"
-        "            int colgramCyberColor = colgramCyberOverride(key);\n"
-        "            if (colgramCyberColor != 0) {\n"
-        "                return colgramGuard(key, colgramCyberColor, provider);\n"
-        "            }\n"
-        "        }\n"
-        "        int resolved = provider.getColor(key);\n"
-        "        boolean colgramNeedsGuard = !provider.colgramReturnsGuardedColor();\n"
-        "        if (resolved == 0 && (provider.isDark() || colgramHasDarkSurface())) {\n"
-        "            if (colgramNightHasKey(key)) {\n"
-        "                resolved = colgramNightColor(key);\n"
-        "                colgramNeedsGuard = true;\n"
-        "            } else if (colgramIsReadableKey(key)) {\n"
-        "                resolved = 0xffffffff;\n"
-        "                colgramNeedsGuard = true;\n"
-        "            } else if (colgramLooksLikeBackground(key)) {\n"
-        "                resolved = colgramNightColor(key_windowBackgroundWhite);\n"
-        "                colgramNeedsGuard = true;\n"
-        "            }\n"
-        "        }\n"
-        "        return colgramNeedsGuard ? colgramGuard(key, resolved, provider) : resolved;\n"
-        "    }",
-        "Theme.java short-circuit global ThemeDelegate and avoid double colgramGuard",
-    )
+            _theme_src = _tf.read().replace("\r\n", "\n")
+            _theme_has_needs_guard = "boolean colgramNeedsGuard = !provider.colgramReturnsGuardedColor();" in _theme_src
+            _theme_has_compact_provider = "if (provider.isCompactMode()) {" in _theme_src
+    if _theme_has_needs_guard:
+        print(" [=] Already patched: Theme.java short-circuit global ThemeDelegate and avoid double colgramGuard")
+    elif _theme_has_compact_provider:
+        if (
+            "    public static int getColor(int key, ResourcesProvider provider) {\n"
+            "        if (org.colgram.core.ColgramConfig.isCyberThemeEnabled()) {"
+        ) in _theme_src:
+            eol_patch_fn(
+                theme_java,
+                "    public static int getColor(int key, ResourcesProvider provider) {\n"
+                "        if (org.colgram.core.ColgramConfig.isCyberThemeEnabled()) {",
+                "    public static int getColor(int key, ResourcesProvider provider) {\n"
+                "        if (provider == null) {\n"
+                "            return getColor(key);\n"
+                "        }\n"
+                "        if (org.colgram.core.ColgramConfig.isCyberThemeEnabled()) {",
+                "Theme.java guard null provider before cyber override (CG72)",
+            )
+        eol_patch_fn(
+            theme_java,
+            "    public static int getColor(int key, ResourcesProvider provider) {\n"
+            "        if (provider == null) {\n"
+            "            return getColor(key);\n"
+            "        }\n"
+            "        if (org.colgram.core.ColgramConfig.isCyberThemeEnabled()) {\n"
+            "            // Delegate to the shared palette so this path and the\n"
+            "            // getColor(key, isDefault, ignoreAnimation) wrapper cannot disagree.\n"
+            "            int colgramCyberColor = colgramCyberOverride(key);\n"
+            "            if (colgramCyberColor != 0) {\n"
+            "                return colgramGuard(key, colgramCyberColor, provider);\n"
+            "            }\n"
+            "        }\n"
+            "        if (provider != null) {\n"
+            "            if (provider.isCompactMode()) {\n"
+            "                final Integer compactColor = getCompactColor(key, provider);\n"
+            "                if (compactColor != null) {\n"
+            "                    return colgramGuard(key, compactColor, provider);\n"
+            "                }\n"
+            "            }\n"
+            "            int resolved = provider.getColor(key);\n"
+            "            if (resolved == 0 && (provider.isDark() || colgramHasDarkSurface())) {\n"
+            "                if (colgramNightHasKey(key)) {\n"
+            "                    resolved = colgramNightColor(key);\n"
+            "                } else if (colgramIsReadableKey(key)) {\n"
+            "                    resolved = 0xffffffff;\n"
+            "                } else if (colgramLooksLikeBackground(key)) {\n"
+            "                    resolved = colgramNightColor(key_windowBackgroundWhite);\n"
+            "                }\n"
+            "            }\n"
+            "            return colgramGuard(key, resolved, provider);\n"
+            "        }\n"
+            "        return getColor(key);\n"
+            "    }",
+            "    public static int getColor(int key, ResourcesProvider provider) {\n"
+            "        if (provider == null || provider.colgramDelegatesToGlobalTheme()) {\n"
+            "            return getColor(key);\n"
+            "        }\n"
+            "        if (org.colgram.core.ColgramConfig.isCyberThemeEnabled()) {\n"
+            "            // Delegate to the shared palette so this path and the\n"
+            "            // getColor(key, isDefault, ignoreAnimation) wrapper cannot disagree.\n"
+            "            int colgramCyberColor = colgramCyberOverride(key);\n"
+            "            if (colgramCyberColor != 0) {\n"
+            "                return colgramGuard(key, colgramCyberColor, provider);\n"
+            "            }\n"
+            "        }\n"
+            "        if (provider.isCompactMode()) {\n"
+            "            final Integer compactColor = getCompactColor(key, provider);\n"
+            "            if (compactColor != null) {\n"
+            "                return colgramGuard(key, compactColor, provider);\n"
+            "            }\n"
+            "        }\n"
+            "        int resolved = provider.getColor(key);\n"
+            "        boolean colgramNeedsGuard = !provider.colgramReturnsGuardedColor();\n"
+            "        if (resolved == 0 && (provider.isDark() || colgramHasDarkSurface())) {\n"
+            "            if (colgramNightHasKey(key)) {\n"
+            "                resolved = colgramNightColor(key);\n"
+            "                colgramNeedsGuard = true;\n"
+            "            } else if (colgramIsReadableKey(key)) {\n"
+            "                resolved = 0xffffffff;\n"
+            "                colgramNeedsGuard = true;\n"
+            "            } else if (colgramLooksLikeBackground(key)) {\n"
+            "                resolved = colgramNightColor(key_windowBackgroundWhite);\n"
+            "                colgramNeedsGuard = true;\n"
+            "            }\n"
+            "        }\n"
+            "        return colgramNeedsGuard ? colgramGuard(key, resolved, provider) : resolved;\n"
+            "    }",
+            "Theme.java short-circuit global ThemeDelegate and avoid double colgramGuard",
+        )
+    else:
+        eol_patch_fn(
+            theme_java,
+            "    public static int getColor(int key, ResourcesProvider provider) {\n"
+            "        if (provider == null) {\n"
+            "            return getColor(key);\n"
+            "        }\n"
+            "        if (org.colgram.core.ColgramConfig.isCyberThemeEnabled()) {\n"
+            "            // Delegate to the shared palette so this path and the\n"
+            "            // getColor(key, isDefault, ignoreAnimation) wrapper cannot disagree.\n"
+            "            int colgramCyberColor = colgramCyberOverride(key);\n"
+            "            if (colgramCyberColor != 0) {\n"
+            "                return colgramGuard(key, colgramCyberColor, provider);\n"
+            "            }\n"
+            "        }\n"
+            "        int resolved = provider.getColor(key);\n"
+            "        if (resolved == 0 && (provider.isDark() || colgramHasDarkSurface())) {\n"
+            "            if (colgramNightHasKey(key)) {\n"
+            "                resolved = colgramNightColor(key);\n"
+            "            } else if (colgramIsReadableKey(key)) {\n"
+            "                resolved = 0xffffffff;\n"
+            "            } else if (colgramLooksLikeBackground(key)) {\n"
+            "                resolved = colgramNightColor(key_windowBackgroundWhite);\n"
+            "            }\n"
+            "        }\n"
+            "        return colgramGuard(key, resolved, provider);\n"
+            "    }",
+            "    public static int getColor(int key, ResourcesProvider provider) {\n"
+            "        if (provider == null || provider.colgramDelegatesToGlobalTheme()) {\n"
+            "            return getColor(key);\n"
+            "        }\n"
+            "        if (org.colgram.core.ColgramConfig.isCyberThemeEnabled()) {\n"
+            "            // Delegate to the shared palette so this path and the\n"
+            "            // getColor(key, isDefault, ignoreAnimation) wrapper cannot disagree.\n"
+            "            int colgramCyberColor = colgramCyberOverride(key);\n"
+            "            if (colgramCyberColor != 0) {\n"
+            "                return colgramGuard(key, colgramCyberColor, provider);\n"
+            "            }\n"
+            "        }\n"
+            "        int resolved = provider.getColor(key);\n"
+            "        boolean colgramNeedsGuard = !provider.colgramReturnsGuardedColor();\n"
+            "        if (resolved == 0 && (provider.isDark() || colgramHasDarkSurface())) {\n"
+            "            if (colgramNightHasKey(key)) {\n"
+            "                resolved = colgramNightColor(key);\n"
+            "                colgramNeedsGuard = true;\n"
+            "            } else if (colgramIsReadableKey(key)) {\n"
+            "                resolved = 0xffffffff;\n"
+            "                colgramNeedsGuard = true;\n"
+            "            } else if (colgramLooksLikeBackground(key)) {\n"
+            "                resolved = colgramNightColor(key_windowBackgroundWhite);\n"
+            "                colgramNeedsGuard = true;\n"
+            "            }\n"
+            "        }\n"
+            "        return colgramNeedsGuard ? colgramGuard(key, resolved, provider) : resolved;\n"
+            "    }",
+            "Theme.java short-circuit global ThemeDelegate and avoid double colgramGuard",
+        )
 
-    eol_patch_fn(
-        chat_act,
-        "        private boolean isDark;\n"
-        "        private AnimatorSet patternAlphaAnimator;\n\n"
-        "        MessageDrawable animatingMessageDrawable;\n"
-        "        MessageDrawable animatingMessageMediaDrawable;\n",
-        "        private boolean isDark;\n"
-        "        private AnimatorSet patternAlphaAnimator;\n"
-        "        private SparseIntArray colgramGuardedColorCache;\n"
-        "        private long colgramCacheThemeRev = -1L;\n"
-        "        private long colgramCacheDesignRev = -1L;\n"
-        "        private boolean colgramCacheCyber;\n"
-        "        private SparseIntArray colgramCacheColorsRef;\n\n"
-        "        MessageDrawable animatingMessageDrawable;\n"
-        "        MessageDrawable animatingMessageMediaDrawable;\n",
-        "ChatActivity.ThemeDelegate cache fields for guarded colors",
-    )
+    _ca_theme_norm = ""
+    if os.path.isfile(chat_act):
+        with open(chat_act, "r", encoding="utf-8", errors="ignore") as _caf:
+            _ca_theme_norm = _caf.read().replace("\r\n", "\n")
+    if "private SparseIntArray colgramGuardedColorCache;" not in _ca_theme_norm:
+        if "        private AnimatorSet patternAlphaAnimator;\n\n        /**\n" in _ca_theme_norm:
+            eol_patch_fn(
+                chat_act,
+                "        private boolean isDark;\n"
+                "        private AnimatorSet patternAlphaAnimator;\n",
+                "        private boolean isDark;\n"
+                "        private AnimatorSet patternAlphaAnimator;\n"
+                "        private SparseIntArray colgramGuardedColorCache;\n"
+                "        private long colgramCacheThemeRev = -1L;\n"
+                "        private long colgramCacheDesignRev = -1L;\n"
+                "        private boolean colgramCacheCyber;\n"
+                "        private SparseIntArray colgramCacheColorsRef;\n",
+                "ChatActivity.ThemeDelegate cache fields for guarded colors",
+            )
+        else:
+            eol_patch_fn(
+                chat_act,
+                "        private boolean isDark;\n"
+                "        private AnimatorSet patternAlphaAnimator;\n\n"
+                "        MessageDrawable animatingMessageDrawable;\n"
+                "        MessageDrawable animatingMessageMediaDrawable;\n",
+                "        private boolean isDark;\n"
+                "        private AnimatorSet patternAlphaAnimator;\n"
+                "        private SparseIntArray colgramGuardedColorCache;\n"
+                "        private long colgramCacheThemeRev = -1L;\n"
+                "        private long colgramCacheDesignRev = -1L;\n"
+                "        private boolean colgramCacheCyber;\n"
+                "        private SparseIntArray colgramCacheColorsRef;\n\n"
+                "        MessageDrawable animatingMessageDrawable;\n"
+                "        MessageDrawable animatingMessageMediaDrawable;\n",
+                "ChatActivity.ThemeDelegate cache fields for guarded colors",
+            )
     def patch_chat_theme_delegate_cache(content: str) -> str:
         norm = content.replace("\r\n", "\n")
         eol = "\r\n" if "\r\n" in content else "\n"
+        compact_guard = (
+            "            if (ownCompactResources) {\n"
+            "                final Integer compactColor = Theme.getCompactColor(key, this);\n"
+            "                if (compactColor != null) {\n"
+            "                    return compactColor;\n"
+            "                }\n"
+            "            }\n"
+            if "ownCompactResources" in norm
+            else ""
+        )
         new_body = (
             "        @Override\n"
             "        public boolean colgramDelegatesToGlobalTheme() {\n"
-            "            return chatTheme == null && animatingColors == null;\n"
+            "            return chatTheme == null && animatingColors == null && !ownCompactResources;\n"
             "        }\n\n"
             "        @Override\n"
             "        public boolean colgramReturnsGuardedColor() {\n"
@@ -3466,7 +3611,8 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             "                    return Theme.colgramGuard(key, animatingColors.valueAt(index), this);\n"
             "                }\n"
             "            }\n"
-            "            if (chatTheme == null) {\n"
+            + compact_guard
+            + "            if (chatTheme == null) {\n"
             "                return Theme.getColor(key);\n"
             "            }\n"
             "            final boolean canUseCache = Theme.colgramCanUseUiColorCache();\n"
@@ -3553,7 +3699,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         prev_body = (
             "        @Override\n"
             "        public boolean colgramDelegatesToGlobalTheme() {\n"
-            "            return chatTheme == null && animatingColors == null;\n"
+            "            return chatTheme == null && animatingColors == null && !ownCompactResources;\n"
             "        }\n\n"
             "        @Override\n"
             "        public boolean colgramReturnsGuardedColor() {\n"
@@ -3617,7 +3763,39 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             "            return result;\n"
             "        }"
         )
-        for cand in (prev_body, old_body):
+        old_body_1346 = (
+            "        @Override\n"
+            "        public int getColor(int key) {\n"
+            "            if (animatingColors != null) {\n"
+            "                int index = animatingColors.indexOfKey(key);\n"
+            "                if (index >= 0) {\n"
+            "                    return Theme.colgramGuard(key, animatingColors.valueAt(index), this);\n"
+            "                }\n"
+            "            }\n"
+            "            if (ownCompactResources) {\n"
+            "                final Integer compactColor = Theme.getCompactColor(key, this);\n"
+            "                if (compactColor != null) {\n"
+            "                    return compactColor;\n"
+            "                }\n"
+            "            }\n"
+            "            if (chatTheme == null) {\n"
+            "                return Theme.getColor(key);\n"
+            "            }\n"
+            "            int index = currentColors.indexOfKey(key);\n"
+            "            if (index >= 0) {\n"
+            "                return Theme.colgramGuard(key, currentColors.valueAt(index), this);\n"
+            "            }\n\n"
+            "            int fallbackKey = Theme.getFallbackKey(key);\n"
+            "            if (fallbackKey >= 0) {\n"
+            "                index = currentColors.indexOfKey(fallbackKey);\n"
+            "                if (index >= 0) {\n"
+            "                    return Theme.colgramGuard(key, currentColors.valueAt(index), this);\n"
+            "                }\n"
+            "            }\n"
+            "            return Theme.getColor(key);\n"
+            "        }"
+        )
+        for cand in (prev_body, old_body_1346, old_body):
             if cand in norm:
                 return norm.replace(cand, new_body, 1).replace("\n", eol)
         return content
@@ -3672,44 +3850,81 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
     #     Coalesce continuous 120Hz scroll-blur recaptures to 60Hz (16ms cadence)
     #     while applying clip/position/scroll-idle updates immediately.
     # =========================================================================
-    eol_patch_fn(
-        chat_act,
-        "                    updateVisibleRows();\n"
-        "                    invalidateMergedVisibleBlurredPositionsAndSources(BLUR_INVALIDATE_FLAG_SCROLL);\n"
-        "                    scrollByTouch = false;",
-        "                    updateVisibleRows();\n"
-        "                    colgramLastChatBlurMs = 0L;\n"
-        "                    invalidateMergedVisibleBlurredPositionsAndSources(BLUR_INVALIDATE_FLAG_SCROLL);\n"
-        "                    scrollByTouch = false;",
-        "ChatActivity.java reset blur coalesce timestamp on SCROLL_STATE_IDLE",
-    )
     _chat_blur_norm = ""
     if os.path.isfile(chat_act):
         with open(chat_act, "r", encoding="utf-8", errors="ignore") as _f:
             _chat_blur_norm = _f.read().replace("\r\n", "\n")
-    if "// colgram-cg61-chat-blur-cool-lock" not in _chat_blur_norm:
+    if "invalidateMergedVisibleBlurredPositionsAndSources(BLUR_INVALIDATE_FLAG_SCROLL);" in _chat_blur_norm:
         eol_patch_fn(
             chat_act,
-            "    private void invalidateMergedVisibleBlurredPositionsAndSourcesImpl(int flags) {\n"
-            "        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || scrollableViewNoiseSuppressor == null) {\n"
-            "            return;\n"
-            "        }\n\n"
-            "        if (BitwiseUtils.hasFlag(flags, BLUR_INVALIDATE_FLAG_CLIP)) {",
-            "    private long colgramLastChatBlurMs;\n\n"
-            "    private void invalidateMergedVisibleBlurredPositionsAndSourcesImpl(int flags) {\n"
-            "        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || scrollableViewNoiseSuppressor == null) {\n"
-            "            return;\n"
-            "        }\n"
-            "        final boolean immediate = BitwiseUtils.hasFlag(flags, BLUR_INVALIDATE_FLAG_CLIP)\n"
-            "                || BitwiseUtils.hasFlag(flags, BLUR_INVALIDATE_FLAG_POSITIONS);\n"
-            "        final long nowMs = android.os.SystemClock.uptimeMillis();\n"
-            "        if (!immediate && nowMs - colgramLastChatBlurMs < 16L) {\n"
-            "            return;\n"
-            "        }\n"
-            "        colgramLastChatBlurMs = nowMs;\n\n"
-            "        if (BitwiseUtils.hasFlag(flags, BLUR_INVALIDATE_FLAG_CLIP)) {",
-            "ChatActivity.java coalesce scroll-blur RenderNode recaptures to 60Hz",
+            "                    updateVisibleRows();\n"
+            "                    invalidateMergedVisibleBlurredPositionsAndSources(BLUR_INVALIDATE_FLAG_SCROLL);\n"
+            "                    scrollByTouch = false;",
+            "                    updateVisibleRows();\n"
+            "                    colgramLastChatBlurMs = 0L;\n"
+            "                    invalidateMergedVisibleBlurredPositionsAndSources(BLUR_INVALIDATE_FLAG_SCROLL);\n"
+            "                    scrollByTouch = false;",
+            "ChatActivity.java reset blur coalesce timestamp on SCROLL_STATE_IDLE",
         )
+    else:
+        eol_patch_fn(
+            chat_act,
+            "                    updateVisibleRows();\n"
+            "                    scrollByTouch = false;",
+            "                    updateVisibleRows();\n"
+            "                    colgramLastChatBlurMs = 0L;\n"
+            "                    scrollByTouch = false;",
+            "ChatActivity.java reset blur coalesce timestamp on SCROLL_STATE_IDLE (GlassEngine)",
+        )
+    if "// colgram-cg61-chat-blur-cool-lock" not in _chat_blur_norm and "private long colgramLastChatBlurMs;" not in _chat_blur_norm:
+        if "private void invalidateBlurCaptures(int flags) {" in _chat_blur_norm:
+            eol_patch_fn(
+                chat_act,
+                "    private void invalidateBlurCaptures(int flags) {\n"
+                "        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || scrollableViewNoiseSuppressor == null) {\n"
+                "            return;\n"
+                "        }\n\n"
+                "        if (BitwiseUtils.hasFlag(flags, GlassEngine.FLAG_INVALIDATED_POSITIONS)) {",
+                "    private long colgramLastChatBlurMs;\n\n"
+                "    private void invalidateBlurCaptures(int flags) {\n"
+                "        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || scrollableViewNoiseSuppressor == null) {\n"
+                "            return;\n"
+                "        }\n"
+                "        final boolean immediate = BitwiseUtils.hasFlag(flags, GlassEngine.FLAG_INVALIDATED_POSITIONS)\n"
+                "                || BitwiseUtils.hasFlag(flags, GlassEngine.FLAG_INVALIDATED_THEMED)\n"
+                "                || BitwiseUtils.hasFlag(flags, GlassEngine.FLAG_INVALIDATED_LITE_MODE)\n"
+                "                || BitwiseUtils.hasFlag(flags, GlassEngine.FLAG_INVALIDATED_OTHER);\n"
+                "        final long nowMs = android.os.SystemClock.uptimeMillis();\n"
+                "        if (!immediate && nowMs - colgramLastChatBlurMs < 16L) {\n"
+                "            return;\n"
+                "        }\n"
+                "        colgramLastChatBlurMs = nowMs;\n\n"
+                "        if (BitwiseUtils.hasFlag(flags, GlassEngine.FLAG_INVALIDATED_POSITIONS)) {",
+                "ChatActivity.java coalesce scroll-blur RenderNode recaptures to 60Hz (GlassEngine)",
+            )
+        else:
+            eol_patch_fn(
+                chat_act,
+                "    private void invalidateMergedVisibleBlurredPositionsAndSourcesImpl(int flags) {\n"
+                "        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || scrollableViewNoiseSuppressor == null) {\n"
+                "            return;\n"
+                "        }\n\n"
+                "        if (BitwiseUtils.hasFlag(flags, BLUR_INVALIDATE_FLAG_CLIP)) {",
+                "    private long colgramLastChatBlurMs;\n\n"
+                "    private void invalidateMergedVisibleBlurredPositionsAndSourcesImpl(int flags) {\n"
+                "        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || scrollableViewNoiseSuppressor == null) {\n"
+                "            return;\n"
+                "        }\n"
+                "        final boolean immediate = BitwiseUtils.hasFlag(flags, BLUR_INVALIDATE_FLAG_CLIP)\n"
+                "                || BitwiseUtils.hasFlag(flags, BLUR_INVALIDATE_FLAG_POSITIONS);\n"
+                "        final long nowMs = android.os.SystemClock.uptimeMillis();\n"
+                "        if (!immediate && nowMs - colgramLastChatBlurMs < 16L) {\n"
+                "            return;\n"
+                "        }\n"
+                "        colgramLastChatBlurMs = nowMs;\n\n"
+                "        if (BitwiseUtils.hasFlag(flags, BLUR_INVALIDATE_FLAG_CLIP)) {",
+                "ChatActivity.java coalesce scroll-blur RenderNode recaptures to 60Hz",
+            )
 
     # =========================================================================
     # 21. MessagesStorage.java (P0-8):
@@ -3915,6 +4130,15 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         'database.executeFast("PRAGMA wal_autocheckpoint = 2000")',
         "MessagesStorage.java SQLite safe WAL/mmap=0/NORMAL/wal_autocheckpoint=2000/cache/busy_timeout PRAGMAs + 2-strike open sentinel v2 (CG68/CG70/CG71)",
     )
+
+    # CG72: Guard Colgram WAL checkpoint & VACUUM hooks against 13.4.6 background DEFERRED_INDEXES migration
+    if os.path.isfile(msgs_storage):
+        with open(msgs_storage, "r", encoding="utf-8", errors="ignore") as _msf:
+            _ms_norm = _msf.read().replace("\r\n", "\n")
+        if "isDatabaseMigrationInProgress()" in _ms_norm and "deferredIndexGlobalBusy" in _ms_norm:
+            # CG72: WAL/VACUUM migration guards are applied in cg72_pin_reorder_ui_patches.py
+            # after spam_storage_patches.py injects colgramCheckpointWalIfIdle / colgram-cg68-wal-passive-only.
+            pass
 
     # =========================================================================
     # 22. Telegram background worker thread priorities (P0-10):
@@ -4357,39 +4581,42 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         )
 
     image_loader = _join(repo_path, "TMessagesProj/src/main/java/org/telegram/messenger/ImageLoader.java")
+    _il_dq = "DispatchQueue2" if (os.path.isfile(image_loader) and "DispatchQueue2 thumbGeneratingQueue" in open(image_loader, "r", encoding="utf-8", errors="ignore").read()) else "DispatchQueue"
     eol_patch_fn(
         image_loader,
-        '    private DispatchQueue thumbGeneratingQueue = new DispatchQueue("thumbGeneratingQueue");\n'
-        '    private DispatchQueue imageLoadQueue = new DispatchQueue("imageLoadQueue");',
-        '    private DispatchQueue thumbGeneratingQueue = new DispatchQueue("thumbGeneratingQueue", true, android.os.Process.THREAD_PRIORITY_BACKGROUND);\n'
-        '    private DispatchQueue imageLoadQueue = new DispatchQueue("imageLoadQueue", true, android.os.Process.THREAD_PRIORITY_BACKGROUND);',
+        f'    private {_il_dq} thumbGeneratingQueue = new {_il_dq}("thumbGeneratingQueue");\n'
+        f'    private {_il_dq} imageLoadQueue = new {_il_dq}("imageLoadQueue");',
+        f'    private {_il_dq} thumbGeneratingQueue = new {_il_dq}("thumbGeneratingQueue", true, android.os.Process.THREAD_PRIORITY_BACKGROUND);\n'
+        f'    private {_il_dq} imageLoadQueue = new {_il_dq}("imageLoadQueue", true, android.os.Process.THREAD_PRIORITY_BACKGROUND);',
         "ImageLoader.java THREAD_PRIORITY_BACKGROUND on thumb and image load queues",
     )
 
+    _fl_dq = "DispatchQueue2" if (os.path.isfile(file_loader) and "DispatchQueue2 fileLoaderQueue" in open(file_loader, "r", encoding="utf-8", errors="ignore").read()) else "DispatchQueue"
     eol_patch_fn(
         file_loader,
-        '    private volatile static DispatchQueue fileLoaderQueue = new DispatchQueue("fileUploadQueue");',
-        '    private volatile static DispatchQueue fileLoaderQueue = new DispatchQueue("fileUploadQueue", true, android.os.Process.THREAD_PRIORITY_BACKGROUND);',
+        f'    private volatile static {_fl_dq} fileLoaderQueue = new {_fl_dq}("fileUploadQueue");',
+        f'    private volatile static {_fl_dq} fileLoaderQueue = new {_fl_dq}("fileUploadQueue", true, android.os.Process.THREAD_PRIORITY_BACKGROUND);',
         "FileLoader.java THREAD_PRIORITY_BACKGROUND on fileLoaderQueue",
     )
 
     utilities = _join(repo_path, "TMessagesProj/src/main/java/org/telegram/messenger/Utilities.java")
+    _ut_dq = "DispatchQueue2" if (os.path.isfile(utilities) and "DispatchQueue2 stageQueue" in open(utilities, "r", encoding="utf-8", errors="ignore").read()) else "DispatchQueue"
     eol_patch_fn(
         utilities,
-        '    public static volatile DispatchQueue stageQueue = new DispatchQueue("stageQueue");\n'
-        '    public static volatile DispatchQueue globalQueue = new DispatchQueue("globalQueue");\n'
-        '    public static volatile DispatchQueue cacheClearQueue = new DispatchQueue("cacheClearQueue");\n'
-        '    public static volatile DispatchQueue searchQueue = new DispatchQueue("searchQueue");\n'
-        '    public static volatile DispatchQueue phoneBookQueue = new DispatchQueue("phoneBookQueue");\n'
-        '    public static volatile DispatchQueue themeQueue = new DispatchQueue("themeQueue");\n'
-        '    public static volatile DispatchQueue externalNetworkQueue = new DispatchQueue("externalNetworkQueue");',
-        '    public static volatile DispatchQueue stageQueue = new DispatchQueue("stageQueue");\n'
-        '    public static volatile DispatchQueue globalQueue = new DispatchQueue("globalQueue", true, android.os.Process.THREAD_PRIORITY_BACKGROUND);\n'
-        '    public static volatile DispatchQueue cacheClearQueue = new DispatchQueue("cacheClearQueue", true, android.os.Process.THREAD_PRIORITY_BACKGROUND);\n'
-        '    public static volatile DispatchQueue searchQueue = new DispatchQueue("searchQueue", true, android.os.Process.THREAD_PRIORITY_BACKGROUND);\n'
-        '    public static volatile DispatchQueue phoneBookQueue = new DispatchQueue("phoneBookQueue", true, android.os.Process.THREAD_PRIORITY_BACKGROUND);\n'
-        '    public static volatile DispatchQueue themeQueue = new DispatchQueue("themeQueue", true, android.os.Process.THREAD_PRIORITY_BACKGROUND);\n'
-        '    public static volatile DispatchQueue externalNetworkQueue = new DispatchQueue("externalNetworkQueue", true, android.os.Process.THREAD_PRIORITY_BACKGROUND);',
+        f'    public static volatile {_ut_dq} stageQueue = new {_ut_dq}("stageQueue");\n'
+        f'    public static volatile {_ut_dq} globalQueue = new {_ut_dq}("globalQueue");\n'
+        f'    public static volatile {_ut_dq} cacheClearQueue = new {_ut_dq}("cacheClearQueue");\n'
+        f'    public static volatile {_ut_dq} searchQueue = new {_ut_dq}("searchQueue");\n'
+        f'    public static volatile {_ut_dq} phoneBookQueue = new {_ut_dq}("phoneBookQueue");\n'
+        f'    public static volatile {_ut_dq} themeQueue = new {_ut_dq}("themeQueue");\n'
+        f'    public static volatile {_ut_dq} externalNetworkQueue = new {_ut_dq}("externalNetworkQueue");',
+        f'    public static volatile {_ut_dq} stageQueue = new {_ut_dq}("stageQueue");\n'
+        f'    public static volatile {_ut_dq} globalQueue = new {_ut_dq}("globalQueue", true, android.os.Process.THREAD_PRIORITY_BACKGROUND);\n'
+        f'    public static volatile {_ut_dq} cacheClearQueue = new {_ut_dq}("cacheClearQueue", true, android.os.Process.THREAD_PRIORITY_BACKGROUND);\n'
+        f'    public static volatile {_ut_dq} searchQueue = new {_ut_dq}("searchQueue", true, android.os.Process.THREAD_PRIORITY_BACKGROUND);\n'
+        f'    public static volatile {_ut_dq} phoneBookQueue = new {_ut_dq}("phoneBookQueue", true, android.os.Process.THREAD_PRIORITY_BACKGROUND);\n'
+        f'    public static volatile {_ut_dq} themeQueue = new {_ut_dq}("themeQueue", true, android.os.Process.THREAD_PRIORITY_BACKGROUND);\n'
+        f'    public static volatile {_ut_dq} externalNetworkQueue = new {_ut_dq}("externalNetworkQueue", true, android.os.Process.THREAD_PRIORITY_BACKGROUND);',
         "Utilities.java THREAD_PRIORITY_BACKGROUND on background queues keeping stageQueue default",
     )
 

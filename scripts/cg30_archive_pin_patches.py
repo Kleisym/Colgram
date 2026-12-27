@@ -322,69 +322,125 @@ def _patch_messages_controller(repo_path: str, patch_file_eol=None) -> None:
         marker="colgramPendingUnknownDialogs = new java.util.concurrent.ConcurrentHashMap<>();",
     )
 
+    # Upgrade pre-13.4.6 colgramGetServerFolderPinCap() to read config.dialogFiltersPinnedLimit*.get()
+    if "public int colgramGetServerFolderPinCap()" in _read_norm(mc_path)[0]:
+        _eol_replace(
+            mc_path,
+            "        int configured = getUserConfig().isPremium() ? dialogFiltersPinnedLimitPremium : dialogFiltersPinnedLimitDefault;",
+            "        int configured = getUserConfig().isPremium() ? config.dialogFiltersPinnedLimitPremium.get() : config.dialogFiltersPinnedLimitDefault.get();",
+            "MessagesController.colgramGetServerFolderPinCap use AppGlobalConfig (CG72)",
+            patch_file_eol=patch_file_eol,
+            marker="config.dialogFiltersPinnedLimitPremium.get()",
+        )
+
     # 2. Capture real server dialog_filters_pinned_limit_* from appConfig while keeping unlimited UI pins
-    _eol_replace(
-        mc_path,
-        (
-            '                case "dialog_filters_pinned_limit_default": {\n'
-            "                    if (value.value instanceof TLRPC.TL_jsonNumber) {\n"
-            "                        TLRPC.TL_jsonNumber number = (TLRPC.TL_jsonNumber) value.value;\n"
-            "                        if (number.value != dialogFiltersPinnedLimitDefault && dialogFiltersPinnedLimitDefault < 10000) { // Colgram: keep unlimited pins\n"
-            "                            dialogFiltersPinnedLimitDefault = 10000;\n"
-            '                            editor.putInt("dialogFiltersPinnedLimitDefault", dialogFiltersPinnedLimitDefault);\n'
-            "                            changed = true;\n"
-            "                        }\n"
-            "                    }\n"
-            "                    break;\n"
-            "                }\n"
-            '                case "dialog_filters_pinned_limit_premium": {\n'
-            "                    if (value.value instanceof TLRPC.TL_jsonNumber) {\n"
-            "                        TLRPC.TL_jsonNumber number = (TLRPC.TL_jsonNumber) value.value;\n"
-            "                        if (number.value != dialogFiltersPinnedLimitPremium && dialogFiltersPinnedLimitPremium < 10000) { // Colgram: keep unlimited pins\n"
-            "                            dialogFiltersPinnedLimitPremium = 10000;\n"
-            '                            editor.putInt("dialogFiltersPinnedLimitPremium", dialogFiltersPinnedLimitPremium);\n'
-            "                            changed = true;\n"
-            "                        }\n"
-            "                    }\n"
-            "                    break;\n"
-            "                }"
-        ),
-        (
-            '                case "dialog_filters_pinned_limit_default": {\n'
-            "                    if (value.value instanceof TLRPC.TL_jsonNumber) {\n"
-            "                        TLRPC.TL_jsonNumber number = (TLRPC.TL_jsonNumber) value.value;\n"
-            "                        int realLim = (int) number.value;\n"
-            "                        if (realLim > 0 && realLim < 1000) {\n"
-            "                            colgramServerFilterPinLimitDefault = realLim;\n"
-            "                        }\n"
-            "                        if (number.value != dialogFiltersPinnedLimitDefault && dialogFiltersPinnedLimitDefault < 10000) { // Colgram: keep unlimited pins\n"
-            "                            dialogFiltersPinnedLimitDefault = 10000;\n"
-            '                            editor.putInt("dialogFiltersPinnedLimitDefault", dialogFiltersPinnedLimitDefault);\n'
-            "                            changed = true;\n"
-            "                        }\n"
-            "                    }\n"
-            "                    break;\n"
-            "                }\n"
-            '                case "dialog_filters_pinned_limit_premium": {\n'
-            "                    if (value.value instanceof TLRPC.TL_jsonNumber) {\n"
-            "                        TLRPC.TL_jsonNumber number = (TLRPC.TL_jsonNumber) value.value;\n"
-            "                        int realLim = (int) number.value;\n"
-            "                        if (realLim > 0 && realLim < 1000) {\n"
-            "                            colgramServerFilterPinLimitPremium = realLim;\n"
-            "                        }\n"
-            "                        if (number.value != dialogFiltersPinnedLimitPremium && dialogFiltersPinnedLimitPremium < 10000) { // Colgram: keep unlimited pins\n"
-            "                            dialogFiltersPinnedLimitPremium = 10000;\n"
-            '                            editor.putInt("dialogFiltersPinnedLimitPremium", dialogFiltersPinnedLimitPremium);\n'
-            "                            changed = true;\n"
-            "                        }\n"
-            "                    }\n"
-            "                    break;\n"
-            "                }"
-        ),
-        "MessagesController.loadAppConfig capture real server filter pin limits (CG30)",
-        patch_file_eol=patch_file_eol,
-        marker="colgramServerFilterPinLimitDefault = realLim;",
+    _mc_appcfg_norm, _ = _read_norm(mc_path)
+    _mc_134_switch = (
+        "            switch (value.key) {\n"
+        '                case "lite_app_options": {'
     )
+    if _mc_134_switch in _mc_appcfg_norm or (
+        "colgramServerFilterPinLimitDefault = realLim;" in _mc_appcfg_norm
+        and 'case "lite_app_options": {' in _mc_appcfg_norm
+    ):
+        _eol_replace(
+            mc_path,
+            _mc_134_switch,
+            (
+                "            switch (value.key) {\n"
+                '                case "dialog_filters_pinned_limit_default": {\n'
+                "                    if (value.value instanceof TLRPC.TL_jsonNumber) {\n"
+                "                        TLRPC.TL_jsonNumber number = (TLRPC.TL_jsonNumber) value.value;\n"
+                "                        int realLim = (int) number.value;\n"
+                "                        if (realLim > 0 && realLim < 1000) {\n"
+                "                            colgramServerFilterPinLimitDefault = realLim;\n"
+                "                        }\n"
+                '                        editor.putInt("dialogFiltersPinnedLimitDefault", 10000); // Colgram: keep unlimited pins\n'
+                "                        changed = true;\n"
+                "                    }\n"
+                "                    break;\n"
+                "                }\n"
+                '                case "dialog_filters_pinned_limit_premium": {\n'
+                "                    if (value.value instanceof TLRPC.TL_jsonNumber) {\n"
+                "                        TLRPC.TL_jsonNumber number = (TLRPC.TL_jsonNumber) value.value;\n"
+                "                        int realLim = (int) number.value;\n"
+                "                        if (realLim > 0 && realLim < 1000) {\n"
+                "                            colgramServerFilterPinLimitPremium = realLim;\n"
+                "                        }\n"
+                '                        editor.putInt("dialogFiltersPinnedLimitPremium", 10000); // Colgram: keep unlimited pins\n'
+                "                        changed = true;\n"
+                "                    }\n"
+                "                    break;\n"
+                "                }\n"
+                '                case "lite_app_options": {'
+            ),
+            "MessagesController.loadAppConfig capture real server filter pin limits (CG30)",
+            patch_file_eol=patch_file_eol,
+            marker="colgramServerFilterPinLimitDefault = realLim;",
+        )
+    else:
+        _eol_replace(
+            mc_path,
+            (
+                '                case "dialog_filters_pinned_limit_default": {\n'
+                "                    if (value.value instanceof TLRPC.TL_jsonNumber) {\n"
+                "                        TLRPC.TL_jsonNumber number = (TLRPC.TL_jsonNumber) value.value;\n"
+                "                        if (number.value != dialogFiltersPinnedLimitDefault && dialogFiltersPinnedLimitDefault < 10000) { // Colgram: keep unlimited pins\n"
+                "                            dialogFiltersPinnedLimitDefault = 10000;\n"
+                '                            editor.putInt("dialogFiltersPinnedLimitDefault", dialogFiltersPinnedLimitDefault);\n'
+                "                            changed = true;\n"
+                "                        }\n"
+                "                    }\n"
+                "                    break;\n"
+                "                }\n"
+                '                case "dialog_filters_pinned_limit_premium": {\n'
+                "                    if (value.value instanceof TLRPC.TL_jsonNumber) {\n"
+                "                        TLRPC.TL_jsonNumber number = (TLRPC.TL_jsonNumber) value.value;\n"
+                "                        if (number.value != dialogFiltersPinnedLimitPremium && dialogFiltersPinnedLimitPremium < 10000) { // Colgram: keep unlimited pins\n"
+                "                            dialogFiltersPinnedLimitPremium = 10000;\n"
+                '                            editor.putInt("dialogFiltersPinnedLimitPremium", dialogFiltersPinnedLimitPremium);\n'
+                "                            changed = true;\n"
+                "                        }\n"
+                "                    }\n"
+                "                    break;\n"
+                "                }"
+            ),
+            (
+                '                case "dialog_filters_pinned_limit_default": {\n'
+                "                    if (value.value instanceof TLRPC.TL_jsonNumber) {\n"
+                "                        TLRPC.TL_jsonNumber number = (TLRPC.TL_jsonNumber) value.value;\n"
+                "                        int realLim = (int) number.value;\n"
+                "                        if (realLim > 0 && realLim < 1000) {\n"
+                "                            colgramServerFilterPinLimitDefault = realLim;\n"
+                "                        }\n"
+                "                        if (number.value != dialogFiltersPinnedLimitDefault && dialogFiltersPinnedLimitDefault < 10000) { // Colgram: keep unlimited pins\n"
+                "                            dialogFiltersPinnedLimitDefault = 10000;\n"
+                '                            editor.putInt("dialogFiltersPinnedLimitDefault", dialogFiltersPinnedLimitDefault);\n'
+                "                            changed = true;\n"
+                "                        }\n"
+                "                    }\n"
+                "                    break;\n"
+                "                }\n"
+                '                case "dialog_filters_pinned_limit_premium": {\n'
+                "                    if (value.value instanceof TLRPC.TL_jsonNumber) {\n"
+                "                        TLRPC.TL_jsonNumber number = (TLRPC.TL_jsonNumber) value.value;\n"
+                "                        int realLim = (int) number.value;\n"
+                "                        if (realLim > 0 && realLim < 1000) {\n"
+                "                            colgramServerFilterPinLimitPremium = realLim;\n"
+                "                        }\n"
+                "                        if (number.value != dialogFiltersPinnedLimitPremium && dialogFiltersPinnedLimitPremium < 10000) { // Colgram: keep unlimited pins\n"
+                "                            dialogFiltersPinnedLimitPremium = 10000;\n"
+                '                            editor.putInt("dialogFiltersPinnedLimitPremium", dialogFiltersPinnedLimitPremium);\n'
+                "                            changed = true;\n"
+                "                        }\n"
+                "                    }\n"
+                "                    break;\n"
+                "                }"
+            ),
+            "MessagesController.loadAppConfig capture real server filter pin limits (CG30)",
+            patch_file_eol=patch_file_eol,
+            marker="colgramServerFilterPinLimitDefault = realLim;",
+        )
 
     # 3. Clear unknown-dialog retry tracking in cleanup()
     _eol_replace(
@@ -1162,7 +1218,7 @@ def _patch_messages_controller(repo_path: str, patch_file_eol=None) -> None:
         "    }\n"
         "\n"
         "    public int colgramGetServerFolderPinCap() {\n"
-        "        int configured = getUserConfig().isPremium() ? dialogFiltersPinnedLimitPremium : dialogFiltersPinnedLimitDefault;\n"
+        "        int configured = getUserConfig().isPremium() ? config.dialogFiltersPinnedLimitPremium.get() : config.dialogFiltersPinnedLimitDefault.get();\n"
         "        if (configured > 0 && configured < 1000) {\n"
         "            return configured;\n"
         "        }\n"
@@ -2121,8 +2177,15 @@ def _patch_filter_create_activity(repo_path: str, patch_file_eol=None) -> None:
         return
 
     # Use real folder pinned limit (dialogFiltersPinnedLimitDefault/Premium -> 100/200) instead of hardcoded 5/10
-    _eol_replace(
+    _upgrade_or_patch(
         fc_path,
+        [
+            (
+                "            int rawFolderPinLimit = fragment.getUserConfig().isPremium()\n"
+                "                    ? messagesController.dialogFiltersPinnedLimitPremium\n"
+                "                    : messagesController.dialogFiltersPinnedLimitDefault;\n"
+            ),
+        ],
         (
             "            int serverPinCap = fragment.getUserConfig().isPremium() ? 10 : 5;\n"
             "            if (pinArray.size() > serverPinCap) {\n"
@@ -2131,8 +2194,8 @@ def _patch_filter_create_activity(repo_path: str, patch_file_eol=None) -> None:
         ),
         (
             "            int rawFolderPinLimit = fragment.getUserConfig().isPremium()\n"
-            "                    ? messagesController.dialogFiltersPinnedLimitPremium\n"
-            "                    : messagesController.dialogFiltersPinnedLimitDefault;\n"
+            "                    ? messagesController.config.dialogFiltersPinnedLimitPremium.get()\n"
+            "                    : messagesController.config.dialogFiltersPinnedLimitDefault.get();\n"
             "            int serverPinCap = (rawFolderPinLimit > 0 && rawFolderPinLimit < 1000)\n"
             "                    ? rawFolderPinLimit\n"
             "                    : messagesController.colgramGetServerFolderPinCap();\n"
@@ -2142,7 +2205,7 @@ def _patch_filter_create_activity(repo_path: str, patch_file_eol=None) -> None:
         ),
         "FilterCreateActivity.saveFilterToServer use real folder pin limit 100/200 instead of 5/10 (CG30)",
         patch_file_eol=patch_file_eol,
-        marker="messagesController.colgramGetServerFolderPinCap();",
+        marker="messagesController.config.dialogFiltersPinnedLimitPremium.get()",
     )
 
 
@@ -2372,7 +2435,47 @@ def _patch_launch_activity(repo_path: str, patch_file_eol=None) -> None:
     )
 
 
+def _patch_app_global_config(repo_path: str, patch_file_eol=None) -> None:
+    agc_path = os.path.join(
+        repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "AppGlobalConfig.java"
+    )
+    if not os.path.isfile(agc_path):
+        return
+    # Re-apply the 4 unlimited-pin default overrides introduced in 13.4.6 AppGlobalConfig.
+    _eol_replace(
+        agc_path,
+        (
+            '    public final ConfigInt maxPinnedDialogsCountDefault = ConfigInt.builder().name("pinned_dialogs_count_max_default").storageKey("maxPinnedDialogsCountDefault").defaultValue(5).build(registry);\n'
+            '    public final ConfigInt maxPinnedDialogsCountPremium = ConfigInt.builder().name("pinned_dialogs_count_max_premium").storageKey("maxPinnedDialogsCountPremium").defaultValue(5).build(registry);\n'
+        ),
+        (
+            "    // COLGRAM_CG72_UNLIMITED_PINS_DEFAULT = 1\n"
+            '    public final ConfigInt maxPinnedDialogsCountDefault = ConfigInt.builder().name("pinned_dialogs_count_max_default").storageKey("maxPinnedDialogsCountDefault").defaultValue(10000).build(registry);\n'
+            '    public final ConfigInt maxPinnedDialogsCountPremium = ConfigInt.builder().name("pinned_dialogs_count_max_premium").storageKey("maxPinnedDialogsCountPremium").defaultValue(10000).build(registry);\n'
+        ),
+        "AppGlobalConfig unlimited maxPinnedDialogsCount defaults (CG72)",
+        patch_file_eol=patch_file_eol,
+        marker="COLGRAM_CG72_UNLIMITED_PINS_DEFAULT = 1",
+    )
+    _eol_replace(
+        agc_path,
+        (
+            '    public final ConfigInt dialogFiltersPinnedLimitDefault = ConfigInt.builder().name("dialog_filters_pinned_limit_default").storageKey("dialogFiltersPinnedLimitDefault").defaultValue(5).build(registry);\n'
+            '    public final ConfigInt dialogFiltersPinnedLimitPremium = ConfigInt.builder().name("dialog_filters_pinned_limit_premium").storageKey("dialogFiltersPinnedLimitPremium").defaultValue(10).build(registry);\n'
+        ),
+        (
+            "    // COLGRAM_CG72_UNLIMITED_FILTER_PINS_DEFAULT = 1\n"
+            '    public final ConfigInt dialogFiltersPinnedLimitDefault = ConfigInt.builder().name("dialog_filters_pinned_limit_default").storageKey("dialogFiltersPinnedLimitDefault").defaultValue(10000).build(registry);\n'
+            '    public final ConfigInt dialogFiltersPinnedLimitPremium = ConfigInt.builder().name("dialog_filters_pinned_limit_premium").storageKey("dialogFiltersPinnedLimitPremium").defaultValue(10000).build(registry);\n'
+        ),
+        "AppGlobalConfig unlimited dialogFiltersPinnedLimit defaults (CG72)",
+        patch_file_eol=patch_file_eol,
+        marker="COLGRAM_CG72_UNLIMITED_FILTER_PINS_DEFAULT = 1",
+    )
+
+
 def apply_cg30_archive_pin_patches(repo_path: str, patch_file_eol=None) -> None:
+    _patch_app_global_config(repo_path, patch_file_eol)
     _patch_messages_storage(repo_path, patch_file_eol)
     _patch_messages_controller(repo_path, patch_file_eol)
     _patch_dialogs_activity(repo_path, patch_file_eol)

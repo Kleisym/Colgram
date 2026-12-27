@@ -2379,8 +2379,6 @@ def inject_hooks(repo_path):
         "                || key == key_chat_mediaLoaderPhoto\n"
         "                || key == key_chat_mediaLoaderPhotoSelected\n"
         "                || key == key_chat_gifSaveHintBackground\n"
-        "                || key == key_chat_BlurAlpha\n"
-        "                || key == key_chat_BlurAlphaSlow\n"
         "                || key == key_chat_messagePanelShadow\n"
         "                || key == key_chat_messagePanelVoiceLockShadow\n"
         "                || key == key_groupcreate_sectionShadow\n"
@@ -5338,61 +5336,10 @@ def inject_hooks(repo_path):
     }
 
     private void colgramOpenMiniAppInPip(android.app.Activity activity) {
-        if (activity == null || webViewContainer == null) return;
-        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.N) {
-            android.widget.Toast.makeText(activity, "PiP требует Android 7.0 или новее",
-                    android.widget.Toast.LENGTH_LONG).show();
-            return;
-        }
-        try {
-            final int permission = org.telegram.messenger.pip.utils.PipUtils.checkPermissions(activity);
-            if (permission != org.telegram.messenger.pip.utils.PipPermissions.PIP_GRANTED_PIP
-                    && permission != org.telegram.messenger.pip.utils.PipPermissions.PIP_GRANTED_OVERLAY) {
-                android.widget.Toast.makeText(activity,
-                        "Включи «Картинка в картинке» для Colgram в настройках приложения",
-                        android.widget.Toast.LENGTH_LONG).show();
-                return;
-            }
-            colgramRestorePipMiniAppView();
-            if (colgramPipSource != null) {
-                colgramPipSource.destroy();
-                colgramPipSource = null;
-            }
-            final android.view.View content = webViewContainer;
-            colgramPipSource = new org.telegram.messenger.pip.PipSource.Builder(activity, colgramPipDelegate)
-                    .setTagPrefix("colgram-miniapp-" + botId + "-" + System.identityHashCode(content))
-                    .setPriority(1)
-                    .setContentView(content)
-                    .setContentRatio(Math.max(1, content.getWidth()), Math.max(1, content.getHeight()))
-                    .build();
-
-            boolean entered;
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-                entered = activity.enterPictureInPictureMode(colgramPipSource.buildPictureInPictureParams());
-            } else {
-                activity.enterPictureInPictureMode();
-                entered = activity.isInPictureInPictureMode();
-            }
-            if (!entered) {
-                colgramPipSource.destroy();
-                colgramPipSource = null;
-                colgramRestorePipMiniAppView();
-                android.widget.Toast.makeText(activity, "Система не открыла окно PiP",
-                        android.widget.Toast.LENGTH_LONG).show();
-                return;
-            }
-            android.widget.Toast.makeText(activity, "Мини-приложение открыто в системном окне PiP",
-                    android.widget.Toast.LENGTH_SHORT).show();
-        } catch (Throwable t) {
-            org.telegram.messenger.FileLog.e(t);
-            if (colgramPipSource != null) {
-                colgramPipSource.destroy();
-                colgramPipSource = null;
-            }
-            colgramRestorePipMiniAppView();
-            android.widget.Toast.makeText(activity, "Не удалось открыть Mini App в PiP",
-                    android.widget.Toast.LENGTH_LONG).show();
-        }
+        if (activity == null) return;
+        android.widget.Toast.makeText(activity,
+                "Используйте закрепление Mini App внутри приложения (без системных разрешений)",
+                android.widget.Toast.LENGTH_SHORT).show();
     }
 
     private void colgramRestorePipMiniAppView() {
@@ -5417,55 +5364,8 @@ def inject_hooks(repo_path):
     }
 
     private org.telegram.ui.ColgramFloatWindowManager.FloatWindow colgramFloatingWindow;
-    private org.telegram.messenger.pip.PipSource colgramPipSource;
     private android.view.ViewGroup colgramPipOriginalParent;
     private android.view.ViewGroup.LayoutParams colgramPipOriginalLayoutParams;
-
-    /**
-     * IPipSourceDelegate for the pinned mini-app.
-     *
-     * The interface has mandatory members (pipCreatePrimaryWindowViewBitmap and friends),
-     * so every one of them has to exist - they are not default methods. The WebView is
-     * re-parented into the PiP view, and a placeholder fills the original slot.
-     */
-    private final org.telegram.messenger.pip.source.IPipSourceDelegate colgramPipDelegate =
-            new org.telegram.messenger.pip.source.IPipSourceDelegate() {
-                @Override
-                public android.graphics.Bitmap pipCreatePrimaryWindowViewBitmap() {
-                    return null;
-                }
-
-                @Override
-                public android.view.View pipCreatePictureInPictureView() {
-                    if (webViewContainer != null
-                            && webViewContainer.getParent() instanceof android.view.ViewGroup) {
-                        colgramPipOriginalParent = (android.view.ViewGroup) webViewContainer.getParent();
-                        colgramPipOriginalLayoutParams = webViewContainer.getLayoutParams();
-                        colgramPipOriginalParent.removeView(webViewContainer);
-                    }
-                    return webViewContainer;
-                }
-
-                @Override
-                public void pipHidePrimaryWindowView(Runnable firstFrameCallback) {
-                    if (firstFrameCallback != null) {
-                        firstFrameCallback.run();
-                    }
-                }
-
-                @Override
-                public android.graphics.Bitmap pipCreatePictureInPictureViewBitmap() {
-                    return null;
-                }
-
-                @Override
-                public void pipShowPrimaryWindowView(Runnable firstFrameCallback) {
-                    colgramRestorePipMiniAppView();
-                    if (firstFrameCallback != null) {
-                        firstFrameCallback.run();
-                    }
-                }
-            };
 
 """
         def minifloat_replacer(content):
@@ -7215,23 +7115,56 @@ def download_official_binaries(repo_path):
         if write_text_if_changed(tmessages_gradle, gradle_content):
             print(" [+] Cleanly configured Gradle jniLibs and removed externalNativeBuild")
 
-    # 2. Configure packagingOptions in all app and library modules to pickFirst on .so files
+    # 1b. Telegram 13.4.6+ also declares externalNativeBuild in TMessagesProj_AppStandalone/build.gradle
+    standalone_gradle_nb = os.path.join(repo_path, "TMessagesProj_AppStandalone", "build.gradle")
+    if os.path.exists(standalone_gradle_nb):
+        with open(standalone_gradle_nb, "r", encoding="utf-8") as f:
+            sa_content = f.read()
+        if "externalNativeBuild {" in sa_content:
+            sa_out = []
+            in_block = False
+            brace_count = 0
+            for line in sa_content.split('\n'):
+                if 'externalNativeBuild {' in line:
+                    in_block = True
+                    brace_count = line.count('{') - line.count('}')
+                    continue
+                if in_block:
+                    brace_count += line.count('{') - line.count('}')
+                    if brace_count <= 0:
+                        in_block = False
+                    continue
+                sa_out.append(line)
+            if write_text_if_changed(standalone_gradle_nb, '\n'.join(sa_out)):
+                print(" [+] Removed externalNativeBuild from TMessagesProj_AppStandalone/build.gradle")
+
+    # 2. Configure AGP 9 packaging { jniLibs { pickFirsts += ['**/*.so'] } } in app and library modules
     for module in ["TMessagesProj", "TMessagesProj_AppStandalone"]:
         gradle_path = os.path.join(repo_path, module, "build.gradle")
         if os.path.exists(gradle_path):
             with open(gradle_path, "r", encoding="utf-8") as f:
                 content = f.read()
-            packaging_code = """
-    packagingOptions {
+            if "packagingOptions {" in content:
+                content = content.replace("packagingOptions {", "packaging {", 1)
+            if "pickFirsts += ['**/*.so']" not in content:
+                if re.search(r"packaging\s*\{[\s\S]*?jniLibs\s*\{", content):
+                    content = re.sub(
+                        r"(packaging\s*\{[\s\S]*?jniLibs\s*\{)",
+                        r"\1\n            pickFirsts += ['**/*.so']",
+                        content,
+                        count=1,
+                    )
+                else:
+                    packaging_code = """
+    packaging {
         jniLibs {
             pickFirsts += ['**/*.so']
         }
     }
 """
-            if "pickFirsts += ['**/*.so']" not in content:
-                content = content.replace("android {", "android {" + packaging_code, 1)
-                if write_text_if_changed(gradle_path, content):
-                    print(f" [+] Added packagingOptions to {module}/build.gradle")
+                    content = content.replace("android {", "android {" + packaging_code, 1)
+            if write_text_if_changed(gradle_path, content):
+                print(f" [+] Configured AGP 9 packaging jniLibs pickFirsts in {module}/build.gradle")
 
     # The source is version-pinned; a moving telegram.org APK can keep the same
     # libtmessages.49.so name while changing RegisterNatives signatures and abort
@@ -7409,6 +7342,26 @@ def inject_core(repo_path, core_source_dir, koliti_enabled=True):
             write_text_if_changed(tmessages_gradle, content)
             print(" [+] Added colgram-core dependency to TMessagesProj/build.gradle")
 
+    # Telegram 13.4.6 split org.webrtc into its own module; NetworkMonitorAutoDetect checks ColgramConfig.
+    webrtc_gradle = os.path.join(repo_path, "TMessagesProj_Modules", "webrtc", "build.gradle")
+    if os.path.exists(webrtc_gradle):
+        with open(webrtc_gradle, "r", encoding="utf-8") as f:
+            wc = f.read()
+        w_eol = "\r\n" if "\r\n" in wc else "\n"
+        w_norm = wc.replace("\r\n", "\n")
+        w_new = w_norm
+        if "minSdk 23" in w_new:
+            w_new = w_new.replace("minSdk 23", "minSdk 24", 1)
+        if "project(':colgram-core')" not in w_new:
+            w_new = w_new.replace(
+                "dependencies {\n",
+                "dependencies {\n    implementation project(':colgram-core')\n",
+                1,
+            )
+        if w_new != w_norm:
+            write_text_if_changed(webrtc_gradle, w_new.replace("\n", w_eol))
+            print(" [+] Added colgram-core dependency & minSdk 24 to TMessagesProj_Modules/webrtc/build.gradle (CG72)")
+
 def configure_chaquopy_build(repo_path):
     print("[*] Configuring Chaquopy CPython plugin in root and application build.gradle...")
 
@@ -7418,11 +7371,17 @@ def configure_chaquopy_build(repo_path):
         with open(root_gradle, "r", encoding="utf-8") as f:
             content = f.read()
 
-        if "com.chaquo.python:gradle" not in content:
-            if "buildscript {" in content:
+        if "com.chaquo.python:gradle:17.2.0" not in content:
+            if "com.chaquo.python:gradle:" in content:
+                content = re.sub(
+                    r"com\.chaquo\.python:gradle:[^'\"]+",
+                    "com.chaquo.python:gradle:17.2.0",
+                    content,
+                )
+            elif "buildscript {" in content:
                 content = content.replace(
                     "dependencies {",
-                    "dependencies {\n        classpath 'com.chaquo.python:gradle:15.0.1'",
+                    "dependencies {\n        classpath 'com.chaquo.python:gradle:17.2.0'",
                     1
                 )
                 if "mavenCentral()" not in content:
@@ -7438,14 +7397,14 @@ def configure_chaquopy_build(repo_path):
         mavenCentral()
     }
     dependencies {
-        classpath 'com.chaquo.python:gradle:15.0.1'
+        classpath 'com.chaquo.python:gradle:17.2.0'
     }
 }
 """
                 content = buildscript_block + content
 
             if write_text_if_changed(root_gradle, content):
-                print(" [+] Configured Chaquopy classpath in root build.gradle")
+                print(" [+] Configured Chaquopy 17.2.0 classpath in root build.gradle")
 
     # 2. Apply Chaquopy plugin to TMessagesProj_AppStandalone (the application module)
     standalone_gradle = os.path.join(repo_path, "TMessagesProj_AppStandalone", "build.gradle")
@@ -7481,16 +7440,20 @@ chaquopy {
             if write_text_if_changed(standalone_gradle, content):
                 print(" [+] Applied Chaquopy plugin to TMessagesProj_AppStandalone/build.gradle")
 
-    # 3. Ensure minSdkVersion 24 and skip unnecessary FULL native debug symbol extraction
+    # 3. Ensure minSdk 24 and skip unnecessary FULL native debug symbol extraction
     for mod in ["TMessagesProj", "TMessagesProj_AppStandalone"]:
         mod_gradle = os.path.join(repo_path, mod, "build.gradle")
         if os.path.exists(mod_gradle):
             with open(mod_gradle, "r", encoding="utf-8") as f:
                 m_content = f.read()
-            m_content = re.sub(r'minSdkVersion\s+\d+', 'minSdkVersion 24', m_content)
+            m_content = re.sub(
+                r'\bminSdk(Version)?\s+\d+',
+                lambda m: f"minSdk{m.group(1) or ''} 24",
+                m_content,
+            )
             m_content = m_content.replace("ndk.debugSymbolLevel = 'FULL'", "ndk.debugSymbolLevel = 'NONE'")
             if write_text_if_changed(mod_gradle, m_content):
-                print(f" [+] Ensured minSdkVersion 24 and ndk.debugSymbolLevel='NONE' in {mod}/build.gradle")
+                print(f" [+] Ensured minSdk 24 and ndk.debugSymbolLevel='NONE' in {mod}/build.gradle")
 
     configure_build_performance(repo_path)
 
@@ -7688,25 +7651,64 @@ def configure_build_performance(repo_path):
     else:
         print(" [=] Gradle build-performance settings already present")
 
+def _read_submodule_commit(repo_path, rel_path, fallback_commit):
+    try:
+        out = subprocess.check_output(
+            ["git", "-C", repo_path, "ls-tree", "HEAD", rel_path],
+            text=True, stderr=subprocess.DEVNULL,
+        ).strip()
+        parts = out.split()
+        if len(parts) >= 3 and len(parts[2]) >= 40:
+            return parts[2]
+    except Exception:
+        pass
+    return fallback_commit
+
+
+def _parse_gitmodules_path(repo_path, needle, fallback_rel):
+    gm = os.path.join(repo_path, ".gitmodules")
+    if os.path.isfile(gm):
+        with open(gm, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                m = re.match(r"\s*path\s*=\s*(\S+)", line)
+                if m and needle in m.group(1):
+                    return m.group(1).strip()
+    return fallback_rel
+
+
 def clone_required_submodules(repo_path):
     print("[*] Checking out required submodules for Gradle (media & jlatexmath)...")
-    media_dir = os.path.join(repo_path, "TMessagesProj_Modules", "media")
-    core_settings = os.path.join(media_dir, "core_settings.gradle")
-    
-    if not os.path.exists(core_settings):
+    media_rel = _parse_gitmodules_path(repo_path, "media", "TMessagesProj_Modules/media")
+    media_commit = _read_submodule_commit(repo_path, media_rel, "393837e1b6f2591d0fa943c176fefeb5952955ad")
+    media_dir = os.path.join(repo_path, *media_rel.split("/"))
+    media_ready = (
+        os.path.exists(os.path.join(media_dir, "build-logic-settings", "settings.gradle"))
+        or os.path.exists(os.path.join(media_dir, "build-logic-settings", "build.gradle.kts"))
+        or os.path.exists(os.path.join(media_dir, "core_settings.gradle"))
+    )
+    if not media_ready:
         shutil.rmtree(media_dir, ignore_errors=True)
-        print(" -> Cloning media submodule at pinned commit c822f1f33d30591fdbbf3919662be258f7cfbfc6...")
-        subprocess.run(["git", "clone", "https://github.com/Arseny271/media.git", media_dir], check=True)
-        subprocess.run(["git", "checkout", "c822f1f33d30591fdbbf3919662be258f7cfbfc6"], cwd=media_dir, check=True)
-        print(" [+] Successfully checked out media submodule with core_settings.gradle")
+        print(f" -> Cloning media submodule ({media_rel}) at pinned commit {media_commit}...")
+        subprocess.run(["git", "-c", "core.longpaths=true", "clone", "--depth", "1", "https://github.com/Arseny271/media.git", media_dir], check=True)
+        subprocess.run(["git", "-C", media_dir, "config", "core.longpaths", "true"], check=True)
+        subprocess.run(["git", "-C", media_dir, "fetch", "--depth", "1", "origin", media_commit], check=True)
+        subprocess.run(["git", "-C", media_dir, "checkout", "--detach", media_commit], check=True)
+        print(f" [+] Successfully checked out media submodule ({media_commit})")
 
-    jlatex_dir = os.path.join(repo_path, "TMessagesProj", "lib", "jlatexmath")
-    if not os.path.exists(os.path.join(jlatex_dir, "jlatexmath")):
+    jlatex_rel = _parse_gitmodules_path(repo_path, "jlatexmath", "TMessagesProj_Modules/jlatexmath")
+    jlatex_commit = _read_submodule_commit(repo_path, jlatex_rel, "7f5bf74af829081093b01155dbdd85acd2ee7c90")
+    jlatex_dir = os.path.join(repo_path, *jlatex_rel.split("/"))
+    jlatex_ready = (
+        os.path.exists(os.path.join(jlatex_dir, "jlatexmath", "build.gradle"))
+        or os.path.exists(os.path.join(jlatex_dir, "jlatexmath"))
+    )
+    if not jlatex_ready:
         shutil.rmtree(jlatex_dir, ignore_errors=True)
-        print(" -> Cloning jlatexmath submodule at pinned commit 919e50b2f6f64b04b712cdb13d558ff9ecf9c8ed...")
-        subprocess.run(["git", "clone", "https://github.com/dkaraush/jlatexmath-android.git", jlatex_dir], check=True)
-        subprocess.run(["git", "checkout", "919e50b2f6f64b04b712cdb13d558ff9ecf9c8ed"], cwd=jlatex_dir, check=True)
-        print(" [+] Successfully checked out jlatexmath submodule")
+        print(f" -> Cloning jlatexmath submodule ({jlatex_rel}) at pinned commit {jlatex_commit}...")
+        subprocess.run(["git", "clone", "--depth", "1", "https://github.com/dkaraush/jlatexmath-android.git", jlatex_dir], check=True)
+        subprocess.run(["git", "fetch", "--depth", "1", "origin", jlatex_commit], cwd=jlatex_dir, check=True)
+        subprocess.run(["git", "checkout", "--detach", jlatex_commit], cwd=jlatex_dir, check=True)
+        print(f" [+] Successfully checked out jlatexmath submodule ({jlatex_commit})")
 
 def stamp_build_version(repo_path):
     """Append a Colgram build id to APP_VERSION_NAME so a build can be identified on a phone.
@@ -8681,13 +8683,21 @@ def sync_colgram_extra_templates_and_assets(repo_path, root_dir, koliti_enabled=
 
 
 def apply_pinned_consolidated_patch(repo_path, root_dir):
-    """Apply the consolidated Colgram 12.10.6 upstream delta cleanly on a fresh pinned checkout."""
-    patch_path = os.path.join(root_dir, "patches", "010-colgram-12.10.6-consolidated.patch")
+    """Apply the consolidated Colgram upstream delta cleanly on a fresh pinned checkout."""
     manifest_path = os.path.join(root_dir, "config", "telegram-native.json")
-    if not os.path.isfile(patch_path) or not os.path.isfile(manifest_path):
+    if not os.path.isfile(manifest_path):
         return False
     with open(manifest_path, "r", encoding="utf-8") as mf:
-        pinned_commit = json.load(mf).get("telegram_commit", "").strip()
+        manifest = json.load(mf)
+    pinned_commit = manifest.get("telegram_commit", "").strip()
+    pinned_version = manifest.get("telegram_version", "13.4.6").strip()
+    patch_candidates = [
+        os.path.join(root_dir, "patches", f"010-colgram-{pinned_version}-consolidated.patch"),
+        os.path.join(root_dir, "patches", "010-colgram-13.4.6-consolidated.patch"),
+    ]
+    patch_path = next((p for p in patch_candidates if os.path.isfile(p)), "")
+    if not patch_path:
+        return False
     head_proc = subprocess.run(
         ["git", "-C", repo_path, "rev-parse", "HEAD"],
         capture_output=True, text=True
@@ -8701,7 +8711,7 @@ def apply_pinned_consolidated_patch(repo_path, root_dir):
     if os.path.isfile(launch_path):
         with open(launch_path, "r", encoding="utf-8", errors="ignore") as lf:
             if "colgramSyncAllPanesAfterTheme" in lf.read():
-                print(" [=] Consolidated 12.10.6 upstream delta already applied")
+                print(f" [=] Consolidated {pinned_version} upstream delta already applied")
                 return True
     check = subprocess.run(
         ["git", "-C", repo_path, "apply", "--check", "--ignore-whitespace", patch_path],
@@ -8712,7 +8722,7 @@ def apply_pinned_consolidated_patch(repo_path, root_dir):
             ["git", "-C", repo_path, "apply", "--ignore-whitespace", "--whitespace=nowarn", patch_path],
             check=True
         )
-        print(" [+] Applied consolidated Colgram 12.10.6 upstream delta cleanly")
+        print(f" [+] Applied consolidated Colgram {pinned_version} upstream delta cleanly")
         return True
     print(f" [!] Consolidated patch skipped (tree already customized): {check.stderr.strip()[:200]}")
     return False
@@ -8736,6 +8746,21 @@ def inject_zero_perm_pip_patches(repo_path):
         patch_file(pip_overlay, pip_target, pip_inject, "PipVideoOverlay zero-permission in-app fallback")
 
     embed_sheet = os.path.join(comp_dir, "EmbedBottomSheet.java")
+    embed_target_13 = (
+        '        @Override\n'
+        '        public boolean isOverlayAllowed() {\n'
+        '            return pipView != webView || !(isYouTube && "inapp".equals(MessagesController.getInstance(currentAccount).config.youtubePipType.get()));\n'
+        '        }'
+    )
+    embed_inject_13 = (
+        '        @Override\n'
+        '        public boolean isOverlayAllowed() {\n'
+        '            if (parentActivity != null && !AndroidUtilities.checkInlinePermissions(parentActivity)) {\n'
+        '                return false;\n'
+        '            }\n'
+        '            return pipView != webView || !(isYouTube && "inapp".equals(MessagesController.getInstance(currentAccount).config.youtubePipType.get()));\n'
+        '        }'
+    )
     embed_target = (
         '            boolean inAppOnly = isYouTube && "inapp".equals(MessagesController.getInstance(currentAccount).youtubePipType);\n'
         '            if (!inAppOnly && !checkInlinePermissions()) {'
@@ -8746,13 +8771,34 @@ def inject_zero_perm_pip_patches(repo_path):
         '            if (!inAppOnly && !checkInlinePermissions()) {'
     )
     if os.path.exists(embed_sheet):
-        patch_file(embed_sheet, embed_target, embed_inject, "EmbedBottomSheet zero-permission in-app PiP")
+        with open(embed_sheet, "r", encoding="utf-8", errors="ignore") as _f:
+            _eb_src = _f.read()
+        if "config.youtubePipType.get()" in _eb_src and "public boolean isOverlayAllowed()" in _eb_src:
+            patch_file(embed_sheet, embed_target_13, embed_inject_13, "EmbedBottomSheet zero-permission in-app PiP")
+        else:
+            patch_file(embed_sheet, embed_target, embed_inject, "EmbedBottomSheet zero-permission in-app PiP")
 
     photo_web = os.path.join(comp_dir, "PhotoViewerWebView.java")
+    photo_target_13 = (
+        '    public boolean isInAppOnly() {\n'
+        '        return isYouTube && "inapp".equals(MessagesController.getInstance(currentAccount).config.youtubePipType.get());\n'
+        '    }'
+    )
+    photo_inject_13 = (
+        '    public boolean isInAppOnly() {\n'
+        '        return (isYouTube && "inapp".equals(MessagesController.getInstance(currentAccount).config.youtubePipType.get()))\n'
+        '                || !AndroidUtilities.checkInlinePermissions(getContext());\n'
+        '    }'
+    )
     photo_target = "        boolean inAppOnly = isInAppOnly();"
     photo_inject = "        boolean inAppOnly = isInAppOnly() || !AndroidUtilities.checkInlinePermissions(getContext());"
     if os.path.exists(photo_web):
-        patch_file(photo_web, photo_target, photo_inject, "PhotoViewerWebView zero-permission in-app PiP")
+        with open(photo_web, "r", encoding="utf-8", errors="ignore") as _f:
+            _pw_src = _f.read()
+        if "config.youtubePipType.get()" in _pw_src and "public boolean isInAppOnly()" in _pw_src:
+            patch_file(photo_web, photo_target_13, photo_inject_13, "PhotoViewerWebView zero-permission in-app PiP")
+        else:
+            patch_file(photo_web, photo_target, photo_inject, "PhotoViewerWebView zero-permission in-app PiP")
 
     bot_sheet = os.path.join(
         repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "bots", "BotWebViewSheet.java"
@@ -9481,24 +9527,20 @@ _PERFORMANCE_PATCH_SPECS = [
         'TMessagesProj/src/main/java/org/telegram/messenger/ImageLoader.java',
         'ImageLoader.java perf #3',
         (
-            '                URL downloadUrl = new URL(url);\n'
-            '                httpConnection = org.telegram.ui.ColgramBrowserRoutes.openConnection(downloadUrl);\n'
-            '                httpConnection.addRequestProperty("User-Agent", "Mozilla/5.0 (iPhone; CPU iPhone OS 10_0 like Mac OS X) AppleWebKit/602.1.38 (KHTML, like Gecko) Version/10.0 Mobile/14A5297c Safari/602.1");\n'
-            '                httpConnection.setConnectTimeout(5000);\n'
-            '                httpConnection.setReadTimeout(5000);\n'
-            '                if (httpConnection instanceof HttpURLConnection) {\n'
-            '                    HttpURLConnection httpURLConnection = (HttpURLConnection) httpConnection;\n'
-            '                    httpURLConnection.setInstanceFollowRedirects(true);\n'
+            '                    httpConnection.addRequestProperty("User-Agent", "Mozilla/5.0 (iPhone; CPU iPhone OS 10_0 like Mac OS X) AppleWebKit/602.1.38 (KHTML, like Gecko) Version/10.0 Mobile/14A5297c Safari/602.1");\n'
+            '                    if (cookies != null) {\n'
+            '                        httpConnection.setRequestProperty("Cookie", cookies);\n'
+            '                    }\n'
+            '                    httpConnection.setConnectTimeout(5000);\n'
+            '                    httpConnection.setReadTimeout(5000);\n'
         ),
         (
-            '                URL downloadUrl = new URL(url);\n'
-            '                httpConnection = org.telegram.ui.ColgramBrowserRoutes.openConnection(downloadUrl);\n'
-            '                httpConnection.addRequestProperty("User-Agent", "Mozilla/5.0 (iPhone; CPU iPhone OS 10_0 like Mac OS X) AppleWebKit/602.1.38 (KHTML, like Gecko) Version/10.0 Mobile/14A5297c Safari/602.1");\n'
-            '                httpConnection.setConnectTimeout(3500);\n'
-            '                httpConnection.setReadTimeout(5000);\n'
-            '                if (httpConnection instanceof HttpURLConnection) {\n'
-            '                    HttpURLConnection httpURLConnection = (HttpURLConnection) httpConnection;\n'
-            '                    httpURLConnection.setInstanceFollowRedirects(true);\n'
+            '                    httpConnection.addRequestProperty("User-Agent", "Mozilla/5.0 (iPhone; CPU iPhone OS 10_0 like Mac OS X) AppleWebKit/602.1.38 (KHTML, like Gecko) Version/10.0 Mobile/14A5297c Safari/602.1");\n'
+            '                    if (cookies != null) {\n'
+            '                        httpConnection.setRequestProperty("Cookie", cookies);\n'
+            '                    }\n'
+            '                    httpConnection.setConnectTimeout(3500);\n'
+            '                    httpConnection.setReadTimeout(5000);\n'
         ),
     ),
     (
@@ -9671,7 +9713,7 @@ _PERFORMANCE_PATCH_SPECS = [
             '                }\n'
             '            }\n'
             '            try {\n'
-            '                runInternal();\n'
+            '                colgramRunInternalBody();\n'
             '            } finally {\n'
             '                synchronized (sync) {\n'
             '                    runningThread = null;\n'
@@ -9680,7 +9722,7 @@ _PERFORMANCE_PATCH_SPECS = [
             '            }\n'
             '        }\n'
             '\n'
-            '        private void runInternal() {\n'
+            '        private void colgramRunInternalBody() {\n'
             '\n'
             '            if (cacheImage.imageLocation.photoSize instanceof TLRPC.TL_photoStrippedSize) {\n'
             '                TLRPC.TL_photoStrippedSize photoSize = (TLRPC.TL_photoStrippedSize) cacheImage.imageLocation.photoSize;\n'
@@ -10978,38 +11020,32 @@ _PERFORMANCE_PATCH_SPECS = [
         'TMessagesProj/src/main/java/org/telegram/ui/ActionBar/Theme.java',
         'Theme.java perf #6',
         (
-            '\n'
-            '    public static void refreshThemeColors(boolean bg, boolean messages) {\n'
-            '        currentColors = currentColorsNoAccent.clone();\n'
-            '        shouldDrawGradientIcons = true;\n'
-            '        ThemeAccent accent = currentTheme.getAccent(false);\n'
-            '        if (accent != null) {\n'
+            '        shouldDrawGradientIcons = gradientIcons;\n'
+            '        currentColors = colors;\n'
+            '        if (!messages) {\n'
         ),
         (
-            '\n'
-            '    public static void refreshThemeColors(boolean bg, boolean messages) {\n'
-            '        currentColors = currentColorsNoAccent.clone();\n'
+            '        shouldDrawGradientIcons = gradientIcons;\n'
+            '        currentColors = colors;\n'
             '        colgramBumpThemeRevision();\n'
-            '        shouldDrawGradientIcons = true;\n'
-            '        ThemeAccent accent = currentTheme.getAccent(false);\n'
-            '        if (accent != null) {\n'
+            '        if (!messages) {\n'
         ),
     ),
     (
         'TMessagesProj/src/main/java/org/telegram/ui/ActionBar/Theme.java',
         'Theme.java perf #7',
         (
-            '        applyCalculatedTableColors(currentColorsNoAccent, currentColors, currentTheme.isDark());\n'
-            '        applyCalculatedArticleCodeColors(currentColorsNoAccent, currentColors, currentTheme.isDark());\n'
-            '        colgramEnforceSmartContrast(currentColors, currentTheme.isDark());\n'
+            '        applyCalculatedTableColors(currentColorsNoAccent, colors, currentTheme.isDark());\n'
+            '        applyCalculatedArticleCodeColors(currentColorsNoAccent, colors, currentTheme.isDark());\n'
+            '        colgramEnforceSmartContrast(colors, currentTheme.isDark());\n'
             '        if (colgramPaintCache != null) {\n'
             '            colgramPaintCache.clear();\n'
             '        }\n'
         ),
         (
-            '        applyCalculatedTableColors(currentColorsNoAccent, currentColors, currentTheme.isDark());\n'
-            '        applyCalculatedArticleCodeColors(currentColorsNoAccent, currentColors, currentTheme.isDark());\n'
-            '        colgramEnforceSmartContrast(currentColors, currentTheme.isDark());\n'
+            '        applyCalculatedTableColors(currentColorsNoAccent, colors, currentTheme.isDark());\n'
+            '        applyCalculatedArticleCodeColors(currentColorsNoAccent, colors, currentTheme.isDark());\n'
+            '        colgramEnforceSmartContrast(colors, currentTheme.isDark());\n'
             '        colgramBumpThemeRevision();\n'
             '        if (colgramPaintCache != null) {\n'
             '            colgramPaintCache.clear();\n'
@@ -11021,7 +11057,7 @@ _PERFORMANCE_PATCH_SPECS = [
         'Theme.java perf #8',
         (
             '\n'
-            '            chat_actionBackgroundGradientDarkenPaint.setAlpha(0x15);\n'
+            '            chat_actionBackgroundGradientDarkenPaint.setAlpha(compact ? 0 : 0x15);\n'
             '        }\n'
             '    }\n'
             '\n'
@@ -11029,7 +11065,7 @@ _PERFORMANCE_PATCH_SPECS = [
         ),
         (
             '\n'
-            '            chat_actionBackgroundGradientDarkenPaint.setAlpha(0x15);\n'
+            '            chat_actionBackgroundGradientDarkenPaint.setAlpha(compact ? 0 : 0x15);\n'
             '        }\n'
             '        colgramBumpThemeRevision();\n'
             '    }\n'
@@ -11110,6 +11146,12 @@ _PERFORMANCE_PATCH_SPECS = [
             '            }\n'
             '        }\n'
             '        if (provider != null) {\n'
+            '            if (provider.isCompactMode()) {\n'
+            '                final Integer compactColor = getCompactColor(key, provider);\n'
+            '                if (compactColor != null) {\n'
+            '                    return colgramGuard(key, compactColor, provider);\n'
+            '                }\n'
+            '            }\n'
             '            int resolved = provider.getColor(key);\n'
             '            if (resolved == 0 && (provider.isDark() || colgramHasDarkSurface())) {\n'
             '                if (colgramNightHasKey(key)) {\n'
@@ -11129,6 +11171,12 @@ _PERFORMANCE_PATCH_SPECS = [
         ),
         (
             '                return colgramGuard(key, colgramCyberColor, provider);\n'
+            '            }\n'
+            '        }\n'
+            '        if (provider.isCompactMode()) {\n'
+            '            final Integer compactColor = getCompactColor(key, provider);\n'
+            '            if (compactColor != null) {\n'
+            '                return colgramGuard(key, compactColor, provider);\n'
             '            }\n'
             '        }\n'
             '        int resolved = provider.getColor(key);\n'
@@ -11154,7 +11202,7 @@ _PERFORMANCE_PATCH_SPECS = [
             '\n'
             '    private static final int COLGRAM_THEME_PATCH = 23;\n'
             '\n'
-            'public static int getColor(int key, boolean[] isDefault, boolean ignoreAnimation) {\n'
+            '    public static int getColor(int key, boolean[] isDefault, boolean ignoreAnimation) {\n'
             '        boolean[] colgramIsDefault = new boolean[1];\n'
             '        int colgramResolved = colgramGetColorInternal(key, colgramIsDefault, ignoreAnimation);\n'
             '        if (isDefault != null) {\n'
@@ -11278,7 +11326,7 @@ _PERFORMANCE_PATCH_SPECS = [
             '        return colgramGuard(key, colgramResolved, null);\n'
             '    }\n'
             '\n'
-            'public static int getColor(int key, boolean[] isDefault, boolean ignoreAnimation) {\n'
+            '    public static int getColor(int key, boolean[] isDefault, boolean ignoreAnimation) {\n'
             '        if ((ignoreAnimation || animatingColors == null) && !(colgramIsMainThread() && colgramUiInGuard)) {\n'
             '            ColgramColorCache cache = colgramGetOrCreateColorCache();\n'
             '            if (cache != null && key >= 0 && key < cache.entries.length()) {\n'
@@ -12298,36 +12346,178 @@ _PERFORMANCE_PATCH_SPECS = [
             '    }\n'
             '\n'
             '    private static int colgramGetColorInternal(int key, boolean[] isDefault, boolean ignoreAnimation) {\n'
+            '        if (SharedConfig.compactMode) {\n'
+            '            // compact mode swaps some message colors for its own keys, see getCompactColor\n'
+            '            final Integer compactColor = getCompactColor(key, null);\n'
+            '            if (compactColor != null) {\n'
+            '                return compactColor;\n'
+            '            }\n'
+            '        }\n'
             '        if (!ignoreAnimation && animatingColors != null) {\n'
             '            int index = animatingColors.indexOfKey(key);\n'
             '            if (index >= 0) {\n'
             '                return animatingColors.valueAt(index);\n'
             '            }\n'
             '        }\n'
+            '        return getColorFromTable(currentColors, key, isDefault);\n'
+            '    }\n'
+            '\n'
+            '    /**\n'
+            '     * {@link #getColor(int)} without the animated colors, on the given color table: also used while a new table is computed\n'
+            '     * and not published yet ({@link ThemeAccent#fillAccentColors}).\n'
+            '     */\n'
+            '    private static int getColorFromTable(SparseIntArray currentColors, int key, boolean[] isDefault) {\n'
             '        if (serviceBitmapShader != null && (key_chat_serviceText == key || key_chat_serviceLink == key || key_chat_serviceIcon == key\n'
             '                || key_chat_stickerReplyLine == key || key_chat_stickerReplyNameText == key || key_chat_stickerReplyMessageText == key)) {\n'
             '            return 0xffffffff;\n'
             '        }\n'
             '        if (currentTheme == defaultTheme) {\n'
             '            boolean useDefault;\n'
+            '            if (isMyMessagesBubbles(key)) {\n'
+            '                useDefault = currentTheme.isDefaultMyMessagesBubbles();\n'
+            '            } else if (isMyMessages(key)) {\n'
+            '                useDefault = currentTheme.isDefaultMyMessages();\n'
+            '            } else if (key_chat_wallpaper == key || key_chat_wallpaper_gradient_to1 == key || key_chat_wallpaper_gradient_to2 == key || key_chat_wallpaper_gradient_to3 == key) {\n'
+            '                useDefault = false;\n'
+            '            } else {\n'
+            '                useDefault = currentTheme.isDefaultMainAccent();\n'
+            '            }\n'
+            '            if (useDefault) {\n'
+            '                if (key == key_chat_serviceBackground) {\n'
+            '                    return serviceMessageColor;\n'
+            '                } else if (key == key_chat_serviceBackgroundSelected) {\n'
+            '                    return serviceSelectedMessageColor;\n'
+            '                }\n'
+            '                return getDefaultColor(key);\n'
+            '            }\n'
+            '        }\n'
+            '        int index = currentColors.indexOfKey(key);\n'
+            '        int color;\n'
+            '        if (index < 0) {\n'
+            '            int fallbackKey = fallbackKeys.get(key, -1);\n'
+            '            if (fallbackKey != -1) {\n'
+            '                int fallbackIndex = currentColors.indexOfKey(fallbackKey);\n'
+            '                if (fallbackIndex >= 0) {\n'
+            '                    return currentColors.valueAt(fallbackIndex);\n'
+            '                }\n'
+            '            }\n'
+            '\n'
+            '            if (isDefault != null) {\n'
+            '                isDefault[0] = true;\n'
+            '            }\n'
+            '            if (key == key_chat_serviceBackground) {\n'
+            '                return serviceMessageColor;\n'
+            '            } else if (key == key_chat_serviceBackgroundSelected) {\n'
+            '                return serviceSelectedMessageColor;\n'
+            '            }\n'
+            '            return getDefaultColor(key);\n'
+            '        } else {\n'
+            '            color = currentColors.valueAt(index);\n'
+            '        }\n'
+            '        if (key_windowBackgroundWhite == key || key_windowBackgroundGray == key || key_actionBarDefault == key || key_actionBarDefaultArchived == key) {\n'
+            '            color |= 0xff000000;\n'
+            '        }\n'
+            '        return color;\n'
+            '    }\n'
+            '\n'
+            '    private static boolean isMyMessagesBubbles(int key) {\n'
         ),
         (
             '                || key == key_actionBarDefaultSelector;\n'
             '    }\n'
             '\n'
             '    private static long colgramGetColorInternalPacked(int key, boolean ignoreAnimation) {\n'
+            '        if (SharedConfig.compactMode) {\n'
+            '            // compact mode swaps some message colors for its own keys, see getCompactColor\n'
+            '            final Integer compactColor = getCompactColor(key, null);\n'
+            '            if (compactColor != null) {\n'
+            '                return compactColor & 0xffffffffL;\n'
+            '            }\n'
+            '        }\n'
             '        if (!ignoreAnimation && animatingColors != null) {\n'
             '            int index = animatingColors.indexOfKey(key);\n'
             '            if (index >= 0) {\n'
             '                return animatingColors.valueAt(index) & 0xffffffffL;\n'
             '            }\n'
             '        }\n'
+            '        return getColorFromTablePacked(currentColors, key);\n'
+            '    }\n'
+            '\n'
+            '    /**\n'
+            '     * {@link #getColor(int)} without the animated colors, on the given color table: also used while a new table is computed\n'
+            '     * and not published yet ({@link ThemeAccent#fillAccentColors}).\n'
+            '     */\n'
+            '    private static int getColorFromTable(SparseIntArray currentColors, int key, boolean[] isDefault) {\n'
+            '        long packed = getColorFromTablePacked(currentColors, key);\n'
+            '        if (isDefault != null) {\n'
+            '            isDefault[0] = (packed & 0x100000000L) != 0L;\n'
+            '        }\n'
+            '        return (int) packed;\n'
+            '    }\n'
+            '\n'
+            '    private static long getColorFromTablePacked(SparseIntArray currentColors, int key) {\n'
             '        if (serviceBitmapShader != null && (key_chat_serviceText == key || key_chat_serviceLink == key || key_chat_serviceIcon == key\n'
             '                || key_chat_stickerReplyLine == key || key_chat_stickerReplyNameText == key || key_chat_stickerReplyMessageText == key)) {\n'
             '            return 0xffffffffL;\n'
             '        }\n'
             '        if (currentTheme == defaultTheme) {\n'
             '            boolean useDefault;\n'
+            '            if (isMyMessagesBubbles(key)) {\n'
+            '                useDefault = currentTheme.isDefaultMyMessagesBubbles();\n'
+            '            } else if (isMyMessages(key)) {\n'
+            '                useDefault = currentTheme.isDefaultMyMessages();\n'
+            '            } else if (key_chat_wallpaper == key || key_chat_wallpaper_gradient_to1 == key || key_chat_wallpaper_gradient_to2 == key || key_chat_wallpaper_gradient_to3 == key) {\n'
+            '                useDefault = false;\n'
+            '            } else {\n'
+            '                useDefault = currentTheme.isDefaultMainAccent();\n'
+            '            }\n'
+            '            if (useDefault) {\n'
+            '                if (key == key_chat_serviceBackground) {\n'
+            '                    return serviceMessageColor & 0xffffffffL;\n'
+            '                } else if (key == key_chat_serviceBackgroundSelected) {\n'
+            '                    return serviceSelectedMessageColor & 0xffffffffL;\n'
+            '                }\n'
+            '                return getDefaultColor(key) & 0xffffffffL;\n'
+            '            }\n'
+            '        }\n'
+            '        int index = currentColors.indexOfKey(key);\n'
+            '        int color;\n'
+            '        if (index < 0) {\n'
+            '            int fallbackKey = fallbackKeys.get(key, -1);\n'
+            '            if (fallbackKey != -1) {\n'
+            '                int fallbackIndex = currentColors.indexOfKey(fallbackKey);\n'
+            '                if (fallbackIndex >= 0) {\n'
+            '                    return currentColors.valueAt(fallbackIndex) & 0xffffffffL;\n'
+            '                }\n'
+            '            }\n'
+            '\n'
+            '            int defColor;\n'
+            '            if (key == key_chat_serviceBackground) {\n'
+            '                defColor = serviceMessageColor;\n'
+            '            } else if (key == key_chat_serviceBackgroundSelected) {\n'
+            '                defColor = serviceSelectedMessageColor;\n'
+            '            } else {\n'
+            '                defColor = getDefaultColor(key);\n'
+            '            }\n'
+            '            return (defColor & 0xffffffffL) | 0x100000000L;\n'
+            '        } else {\n'
+            '            color = currentColors.valueAt(index);\n'
+            '        }\n'
+            '        if (key_windowBackgroundWhite == key || key_windowBackgroundGray == key || key_actionBarDefault == key || key_actionBarDefaultArchived == key) {\n'
+            '            color |= 0xff000000;\n'
+            '        }\n'
+            '        return color & 0xffffffffL;\n'
+            '    }\n'
+            '\n'
+            '    private static int colgramGetColorInternal(int key, boolean[] isDefault, boolean ignoreAnimation) {\n'
+            '        long packed = colgramGetColorInternalPacked(key, ignoreAnimation);\n'
+            '        if (isDefault != null) {\n'
+            '            isDefault[0] = (packed & 0x100000000L) != 0L;\n'
+            '        }\n'
+            '        return (int) packed;\n'
+            '    }\n'
+            '\n'
+            '    private static boolean isMyMessagesBubbles(int key) {\n'
         ),
     ),
     (
@@ -13004,20 +13194,22 @@ _PERFORMANCE_PATCH_SPECS = [
         (
             '\n'
             '        final MessagesController.DialogFilter filter = getCurrentFilter();\n'
-            '        if ((filter == null || filter.isDefault()) && parentFragment != null && parentFragment.isReplyTo && parentFragment.replyMessageAuthor != 0) {\n'
+            '        if ((filter == null || filter.isDefault()) && parentFragment != null && parentFragment.isReplyTo && (parentFragment.replyChannelDirect != 0 || parentFragment.replyMessageAuthor != 0)) {\n'
+            '            final long pinnedDialogId = parentFragment.replyChannelDirect != 0 ? parentFragment.replyChannelDirect : parentFragment.replyMessageAuthor;\n'
             '            itemInternals.add(new ItemInternal(VIEW_TYPE_GRAY_SECTION));\n'
             '            TLRPC.Dialog foundDialog = null;\n'
             '            for (int i = 0; i < array.size(); ++i) {\n'
-            '                if (array.get(i).id == parentFragment.replyMessageAuthor) {\n'
+            '                if (array.get(i).id == pinnedDialogId) {\n'
         ),
         (
             '\n'
             '        final MessagesController.DialogFilter filter = getCurrentFilter();\n'
-            '        if ((filter == null || filter.isDefault()) && parentFragment != null && parentFragment.isReplyTo && parentFragment.replyMessageAuthor != 0) {\n'
+            '        if ((filter == null || filter.isDefault()) && parentFragment != null && parentFragment.isReplyTo && (parentFragment.replyChannelDirect != 0 || parentFragment.replyMessageAuthor != 0)) {\n'
+            '            final long pinnedDialogId = parentFragment.replyChannelDirect != 0 ? parentFragment.replyChannelDirect : parentFragment.replyMessageAuthor;\n'
             '            addInternalItem(new ItemInternal(VIEW_TYPE_GRAY_SECTION));\n'
             '            TLRPC.Dialog foundDialog = null;\n'
             '            for (int i = 0; i < array.size(); ++i) {\n'
-            '                if (array.get(i).id == parentFragment.replyMessageAuthor) {\n'
+            '                if (array.get(i).id == pinnedDialogId) {\n'
         ),
     ),
     (
@@ -13025,7 +13217,7 @@ _PERFORMANCE_PATCH_SPECS = [
         'DialogsAdapter.java perf #13',
         (
             '                foundDialog = new TLRPC.TL_dialog();\n'
-            '                foundDialog.id = parentFragment.replyMessageAuthor;\n'
+            '                foundDialog.id = pinnedDialogId;\n'
             '            }\n'
             '            itemInternals.add(new ItemInternal(VIEW_TYPE_DIALOG, foundDialog));\n'
             '            itemInternals.add(new ItemInternal(VIEW_TYPE_GRAY_SECTION));\n'
@@ -13037,7 +13229,7 @@ _PERFORMANCE_PATCH_SPECS = [
         ),
         (
             '                foundDialog = new TLRPC.TL_dialog();\n'
-            '                foundDialog.id = parentFragment.replyMessageAuthor;\n'
+            '                foundDialog.id = pinnedDialogId;\n'
             '            }\n'
             '            addInternalItem(new ItemInternal(VIEW_TYPE_DIALOG, foundDialog));\n'
             '            addInternalItem(new ItemInternal(VIEW_TYPE_GRAY_SECTION));\n'
@@ -13132,7 +13324,7 @@ _PERFORMANCE_PATCH_SPECS = [
         'TMessagesProj/src/main/java/org/telegram/ui/Adapters/DialogsAdapter.java',
         'DialogsAdapter.java perf #16',
         (
-            '        if (dialogsCount == 0 && forceUpdatingContacts) {\n'
+            '        if (dialogsCount == 0 && forceUpdatingContacts && !unreadOnly) {\n'
             '            isEmpty = true;\n'
             '            if (requestPeerType != null) {\n'
             '                itemInternals.add(new ItemInternal(VIEW_TYPE_REQUIRED_EMPTY));\n'
@@ -13142,7 +13334,7 @@ _PERFORMANCE_PATCH_SPECS = [
             '            itemInternals.add(new ItemInternal(VIEW_TYPE_SHADOW));\n'
             '            itemInternals.add(new ItemInternal(VIEW_TYPE_HEADER));\n'
             '            itemInternals.add(new ItemInternal(VIEW_TYPE_CONTACTS_FLICKER));\n'
-            '        } else if (onlineContacts != null && !onlineContacts.isEmpty() && dialogsType != 7 && dialogsType != 8) {\n'
+            '        } else if (onlineContacts != null && !onlineContacts.isEmpty() && dialogsType != 7 && dialogsType != 8 && !unreadOnly) {\n'
             '            if (dialogsCount == 0) {\n'
             '                isEmpty = true;\n'
             '                if (requestPeerType != null) {\n'
@@ -13200,8 +13392,8 @@ _PERFORMANCE_PATCH_SPECS = [
             '                    itemInternals.add(new ItemInternal(VIEW_TYPE_FLICKER));\n'
             '                }\n'
             '                itemInternals.add(new ItemInternal(VIEW_TYPE_LAST_EMPTY));\n'
-            '            } else if (dialogsCount == 0) {\n'
-            '                isEmpty = true;\n'
+            '            } else if (dialogsCount == 0 || unreadOnlyEmpty) {\n'
+            '                isEmpty = dialogsCount == 0;\n'
             '                if (requestPeerType != null) {\n'
             '                    itemInternals.add(new ItemInternal(VIEW_TYPE_REQUIRED_EMPTY));\n'
             '                } else {\n'
@@ -13217,7 +13409,7 @@ _PERFORMANCE_PATCH_SPECS = [
             '\n'
         ),
         (
-            '        if (dialogsCount == 0 && forceUpdatingContacts) {\n'
+            '        if (dialogsCount == 0 && forceUpdatingContacts && !unreadOnly) {\n'
             '            isEmpty = true;\n'
             '            if (requestPeerType != null) {\n'
             '                addInternalItem(new ItemInternal(VIEW_TYPE_REQUIRED_EMPTY));\n'
@@ -13227,7 +13419,7 @@ _PERFORMANCE_PATCH_SPECS = [
             '            addInternalItem(new ItemInternal(VIEW_TYPE_SHADOW));\n'
             '            addInternalItem(new ItemInternal(VIEW_TYPE_HEADER));\n'
             '            addInternalItem(new ItemInternal(VIEW_TYPE_CONTACTS_FLICKER));\n'
-            '        } else if (onlineContacts != null && !onlineContacts.isEmpty() && dialogsType != 7 && dialogsType != 8) {\n'
+            '        } else if (onlineContacts != null && !onlineContacts.isEmpty() && dialogsType != 7 && dialogsType != 8 && !unreadOnly) {\n'
             '            if (dialogsCount == 0) {\n'
             '                isEmpty = true;\n'
             '                if (requestPeerType != null) {\n'
@@ -13285,8 +13477,8 @@ _PERFORMANCE_PATCH_SPECS = [
             '                    addInternalItem(new ItemInternal(VIEW_TYPE_FLICKER));\n'
             '                }\n'
             '                addInternalItem(new ItemInternal(VIEW_TYPE_LAST_EMPTY));\n'
-            '            } else if (dialogsCount == 0) {\n'
-            '                isEmpty = true;\n'
+            '            } else if (dialogsCount == 0 || unreadOnlyEmpty) {\n'
+            '                isEmpty = dialogsCount == 0;\n'
             '                if (requestPeerType != null) {\n'
             '                    addInternalItem(new ItemInternal(VIEW_TYPE_REQUIRED_EMPTY));\n'
             '                } else {\n'
@@ -13603,7 +13795,7 @@ _PERFORMANCE_PATCH_SPECS = [
             '        drawable.setColorFilter(colgramLastCheckFilter);\n'
             '    }\n'
             '\n'
-            '    private Drawable getThemedDrawable(String key) {\n'
+            '    Drawable getThemedDrawable(String key) {\n'
         ),
         (
             '                && !org.colgram.core.ColgramConfig.isCyberThemeEnabled()) {\n'
@@ -13626,7 +13818,7 @@ _PERFORMANCE_PATCH_SPECS = [
             '        }\n'
             '    }\n'
             '\n'
-            '    private Drawable getThemedDrawable(String key) {\n'
+            '    Drawable getThemedDrawable(String key) {\n'
         ),
     ),
     # --- DialogCell.java (15 hunks) ---
@@ -14316,37 +14508,17 @@ _PERFORMANCE_PATCH_SPECS = [
             '\n'
             '        @Override\n'
             '        protected void dispatchDraw(Canvas canvas) {\n'
-            '            if (Build.VERSION.SDK_INT >= 31 && scrollableViewNoiseSuppressor != null) {\n'
-            '                blur3_InvalidateBlur();\n'
-            '            }\n'
-            '\n'
+            '            glassEngine.invalidate();\n'
             '            if (invalidateScrollY && (rightSlidingDialogContainer == null || !rightSlidingDialogContainer.hasFragment()) && progressToActionMode == 0) {\n'
         ),
         (
             '            blurScrimPaint.setAlpha(oldScrimAlpha);\n'
             '        }\n'
             '\n'
-            '        private boolean colgramBlurredLastFrame;\n'
-            '        private long colgramLastBlurInvalidateMs;\n'
-            '\n'
             '        @Override\n'
             '        protected void dispatchDraw(Canvas canvas) {\n'
             '            Theme.colgramSyncDrawableTintsIfNeeded();\n'
-            '            if (Build.VERSION.SDK_INT >= 31 && scrollableViewNoiseSuppressor != null) {\n'
-            '                boolean blurActive = SharedConfig.chatBlurEnabled()\n'
-            '                        && BlurredBackgroundProviderImpl.checkBlurEnabled(currentAccount, resourceProvider);\n'
-            '                boolean stateChanged = blurActive != colgramBlurredLastFrame;\n'
-            '                if (stateChanged || blurActive) {\n'
-            '                    colgramBlurredLastFrame = blurActive;\n'
-            '                    long nowMs = android.os.SystemClock.uptimeMillis();\n'
-            '                    // colgram-cg44-blur-adaptive-interval\n'
-            '                    if (stateChanged || nowMs - colgramLastBlurInvalidateMs >= org.colgram.core.ColgramOptimizer.getUiMotionFrameIntervalMs(getParentActivity())) {\n'
-            '                        colgramLastBlurInvalidateMs = nowMs;\n'
-            '                        blur3_InvalidateBlur();\n'
-            '                    }\n'
-            '                }\n'
-            '            }\n'
-            '\n'
+            '            glassEngine.invalidate();\n'
             '            if (invalidateScrollY && (rightSlidingDialogContainer == null || !rightSlidingDialogContainer.hasFragment()) && progressToActionMode == 0) {\n'
         ),
     ),
@@ -14446,6 +14618,7 @@ _PERFORMANCE_PATCH_SPECS = [
             '    @Override\n'
             '    public void onResume() {\n'
             '        super.onResume();\n'
+            '        listViewTick();\n'
             '        if (ColgramGlobalOrbController.getInstance() != null) {\n'
             '            ColgramGlobalOrbController.getInstance().scheduleRelayout();\n'
             '        }\n'
@@ -14454,6 +14627,7 @@ _PERFORMANCE_PATCH_SPECS = [
             '    @Override\n'
             '    public void onResume() {\n'
             '        super.onResume();\n'
+            '        listViewTick();\n'
             '        Theme.colgramSyncDrawableTintsIfNeeded();\n'
             '        if (ColgramGlobalOrbController.getInstance() != null) {\n'
             '            ColgramGlobalOrbController.getInstance().scheduleRelayout();\n'
@@ -14705,27 +14879,27 @@ _PRE_BYPASS_BG_SPECS = [
         ('type == TYPE_LARGE ? 3 : 6', 'type == TYPE_LARGE ? 3 : 12', 'type == TYPE_LARGE ? 4 : (colgramThrottleSmall ? 12 : 16)', 'colgramWifiQueue'),
         (
             '        boolean pauseAllNextOperations = false;\n'
-            '        int max = type == TYPE_LARGE ? MessagesController.getInstance(currentAccount).largeQueueMaxActiveOperations : MessagesController.getInstance(currentAccount).smallQueueMaxActiveOperations;\n'
+            '        int max = type == TYPE_LARGE ? MessagesController.getInstance(currentAccount).config.largeQueueMaxActiveOperations.get() : MessagesController.getInstance(currentAccount).config.smallQueueMaxActiveOperations.get();\n'
             '        if (org.colgram.core.ColgramDesignConfig.isDownloadSpeedBoostEnabled()) {\n'
             '            max = Math.max(max, type == TYPE_LARGE ? 4 : 6);\n'
             '        }\n'
             '        tmpListOperations.clear();\n'
-            '        for (int i = 0; i < allOperations.size(); i++) {\n'
+            '        // Until the visible story can be shown, other large downloads wait, as they would share its bandwidth.\n'
         ),
         (
             '        boolean pauseAllNextOperations = false;\n'
-            '        int max = type == TYPE_LARGE ? MessagesController.getInstance(currentAccount).largeQueueMaxActiveOperations : MessagesController.getInstance(currentAccount).smallQueueMaxActiveOperations;\n'
+            '        int max = type == TYPE_LARGE ? MessagesController.getInstance(currentAccount).config.largeQueueMaxActiveOperations.get() : MessagesController.getInstance(currentAccount).config.smallQueueMaxActiveOperations.get();\n'
             '        if (org.colgram.core.ColgramDesignConfig.isDownloadSpeedBoostEnabled()) {\n'
             '            max = Math.max(max, type == TYPE_LARGE ? 8 : 24);\n'
             '        }\n'
             '        tmpListOperations.clear();\n'
-            '        for (int i = 0; i < allOperations.size(); i++) {\n'
+            '        // Until the visible story can be shown, other large downloads wait, as they would share its bandwidth.\n'
         ),
     ),
     (
         'TMessagesProj/src/main/java/org/telegram/messenger/FileLoadOperation.java',
         'FileLoadOperation.java perf #1',
-        'boolean isSmallOrThumbOrAvatar = !allowDisordererFileSave',
+        ('boolean isSmallOrThumbOrAvatar = !allowDisordererFileSave', '// colgram-cg46-media-hol-fix'),
         (
             '    private void updateParams() {\n'
             '        boolean boost = org.colgram.core.ColgramDesignConfig.isDownloadSpeedBoostEnabled();\n'
@@ -14789,9 +14963,9 @@ _PRE_BYPASS_BG_SPECS = [
             '    private LinkedList<HttpImageTask> httpTasks = new LinkedList<>();\n'
             '    private LinkedList<ArtworkLoadTask> artworkTasks = new LinkedList<>();\n'
             '    private DispatchQueuePriority cacheOutQueue = new DispatchQueuePriority("cacheOutQueue");\n'
-            '    private DispatchQueue cacheThumbOutQueue = new DispatchQueue("cacheThumbOutQueue");\n'
-            '    private DispatchQueue thumbGeneratingQueue = new DispatchQueue("thumbGeneratingQueue");\n'
-            '    private DispatchQueue imageLoadQueue = new DispatchQueue("imageLoadQueue");\n'
+            '    private DispatchQueue2 cacheThumbOutQueue = new DispatchQueue2("cacheThumbOutQueue");\n'
+            '    private DispatchQueue2 thumbGeneratingQueue = new DispatchQueue2("thumbGeneratingQueue");\n'
+            '    private DispatchQueue2 imageLoadQueue = new DispatchQueue2("imageLoadQueue");\n'
         ),
         (
             '    private SparseArray<String> waitingForQualityThumbByTag = new SparseArray<>();\n'
@@ -14799,8 +14973,8 @@ _PRE_BYPASS_BG_SPECS = [
             '    private LinkedList<ArtworkLoadTask> artworkTasks = new LinkedList<>();\n'
             '    private DispatchQueuePriority cacheOutQueue = new DispatchQueuePriority("cacheOutQueue", 4);\n'
             '    private DispatchQueuePriority cacheThumbOutQueue = new DispatchQueuePriority("cacheThumbOutQueue", 2);\n'
-            '    private DispatchQueue thumbGeneratingQueue = new DispatchQueue("thumbGeneratingQueue");\n'
-            '    private DispatchQueue imageLoadQueue = new DispatchQueue("imageLoadQueue");\n'
+            '    private DispatchQueue2 thumbGeneratingQueue = new DispatchQueue2("thumbGeneratingQueue");\n'
+            '    private DispatchQueue2 imageLoadQueue = new DispatchQueue2("imageLoadQueue");\n'
         ),
     ),
 ]
@@ -14832,9 +15006,15 @@ _SUPERSEDED_PERF_MARKERS = {
     "ImageLoader.java perf #14": "boolean isCustomEmojiRequest =",
     "ImageLoader.java perf #15": "boolean isCustomEmojiLoad =",
     "Theme.java perf #1": "colgramPaintCacheThemeRevision",
-    "Theme.java perf #8": "chat_actionBackgroundGradientDarkenPaint.setAlpha(0x15);\n        }\n        colgramPaintCache.clear();\n        colgramBumpThemeRevision();",
+    "Theme.java perf #8": "chat_actionBackgroundGradientDarkenPaint.setAlpha(compact ? 0 : 0x15);\n        }\n        colgramPaintCache.clear();\n        colgramBumpThemeRevision();",
+    "ImageLoader.java perf #4": (
+        "if (newCookies != null) {\n                                cookies = newCookies;\n                            }",
+    ),
     "Theme.java perf #11": "if (provider == null || provider.colgramDelegatesToGlobalTheme())",
-    "Theme.java perf #12": "boolean colgramNeedsGuard = !provider.colgramReturnsGuardedColor();",
+    "Theme.java perf #12": (
+        "boolean colgramNeedsGuard = !provider.colgramReturnsGuardedColor();",
+        "boolean colgramNeedsGuard = !colgramProviderAlreadyGuarded;",
+    ),
     "Theme.java perf #13": "colgramIsScrimOrOverlayBgKey(key)",
     "Theme.java perf #14": "final int customSurf = org.colgram.core.ColgramDesignConfig.resolveCustomBaseSurfaceColor();\n        final boolean colgramCyber =",
     "Theme.java perf #18": "// COLGRAM_CG34_MEDIA_LOADER_CONTRAST = 1",
@@ -14850,6 +15030,7 @@ _SUPERSEDED_PERF_MARKERS = {
     "DialogsActivity.java perf #1": (
         "org.colgram.core.ColgramOptimizer.getUiMotionFrameIntervalMs(getParentActivity())",
         "// colgram-cg50-blur-state-hash",
+        "Theme.colgramSyncDrawableTintsIfNeeded();\n            glassEngine.invalidate();",
     ),
     "DialogsActivity.java perf #1b": "// colgram-cg50-blur-state-hash",
     "DialogsActivity.java perf #5": "// colgram-premium-dialogs-resume-archive-v1",
@@ -14878,7 +15059,11 @@ _SUPERSEDED_TURBO_MARKERS = {
     "ConnectionsManager.java turbo #2": "private static boolean colgramIsInstantSendRequest(TLObject object)",
     "ConnectionsManager.java turbo #4": "colgramNeedConnCheck",
     "ConnectionsManager.java turbo #5": "// colgram-cg42-push-dedup",
-    "ConnectionsManager.java turbo #6": "// colgram-cg42-init-push-state",
+    "ConnectionsManager.java turbo #6": (
+        "// colgram-cg42-init-push-state",
+        "boolean effectivePush = enablePushConnection || org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled();",
+        "colgramLastWireDeviceModel",
+    ),
     "ConnectionsManager.java turbo #7": "// colgram-cg42-setapppaused-safe-push",
     "ConnectionsManager.java turbo #8": "// colgram-cg42-setapppaused-safe-push",
     "SendMessagesHelper.java turbo #27": (
@@ -15033,6 +15218,13 @@ def inject_performance_patches(repo_path):
         full_path = os.path.join(repo_path, *rel_path.split("/"))
         if _has_superseded_marker(full_path, label, _SUPERSEDED_PERF_MARKERS):
             continue
+        if label in ("DialogsActivity.java perf #1b", "DialogsActivity.java perf #2") and os.path.isfile(full_path):
+            with open(full_path, "r", encoding="utf-8", errors="ignore") as _f:
+                _da_src = _f.read()
+            _needed = "public void invalidateBlur()" if label.endswith("#1b") else "contentView.updateBlurContent()"
+            if _needed not in _da_src and "glassEngine.invalidate();" in _da_src:
+                print(f" [=] Skipped (deleted upstream in 13.4.6, replaced by glassEngine): {label}")
+                continue
         _patch_file_eol(full_path, target, replacement, label)
 
 
@@ -15432,15 +15624,13 @@ _TURBO_MESSAGING_PATCH_SPECS = [
         'TMessagesProj/src/main/java/org/telegram/tgnet/ConnectionsManager.java',
         'ConnectionsManager.java turbo #6',
         (
-            '        }\n'
-            '\n'
+            '        native_setRustEngine(currentAccount, false); // COLGRAM_CG72_DISABLE_RUST_MTPROTO = 1\n'
             '        native_init(currentAccount, version, layer, apiId, deviceModel, systemVersion, appVersion, langCode, systemLangCode, configPath, logPath, regId, cFingerprint, installer, packageId, timezoneOffset, userId, userPremium, enablePushConnection, ApplicationLoader.isNetworkOnline(), ApplicationLoader.getCurrentNetworkType(), SharedConfig.measureDevicePerformanceClass());\n'
             '        checkConnection();\n'
             '    }\n'
         ),
         (
-            '        }\n'
-            '\n'
+            '        native_setRustEngine(currentAccount, false); // COLGRAM_CG72_DISABLE_RUST_MTPROTO = 1\n'
             '        boolean effectivePush = enablePushConnection || org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled();\n'
             '        native_init(currentAccount, version, layer, apiId, deviceModel, systemVersion, appVersion, langCode, systemLangCode, configPath, logPath, regId, cFingerprint, installer, packageId, timezoneOffset, userId, userPremium, effectivePush, ApplicationLoader.isNetworkOnline(), ApplicationLoader.getCurrentNetworkType(), SharedConfig.measureDevicePerformanceClass());\n'
             '        if (effectivePush) {\n'
@@ -15558,6 +15748,7 @@ _TURBO_MESSAGING_PATCH_SPECS = [
         (
             '                if (wasInBackground) {\n'
             '                    ensureCurrentNetworkGet(true);\n'
+            '                    SimBindController.onAppForeground();\n'
             '                }\n'
             '            }\n'
         ),
@@ -15565,6 +15756,7 @@ _TURBO_MESSAGING_PATCH_SPECS = [
             '                if (wasInBackground) {\n'
             '                    ensureCurrentNetworkGet(true);\n'
             '                    refreshNetworkAndNotify();\n'
+            '                    SimBindController.onAppForeground();\n'
             '                }\n'
             '            }\n'
         ),
@@ -15608,15 +15800,15 @@ _TURBO_MESSAGING_PATCH_SPECS = [
             '            ApplicationLoader.startPushService();\n'
             '            ConnectionsManager connectionsManager = getConnectionsManager();\n'
             '            connectionsManager.setPushConnectionEnabled(connectionsManager.isPushConnectionEnabled());\n'
-            '        }\n'
-            '        if (storiesChanged) {\n'
+            '        };\n'
+            '        config.keepAliveService.addListener(pushServiceSettingsChanged);\n'
         ),
         (
             '            ApplicationLoader.startPushService();\n'
             '            ConnectionsManager connectionsManager = getConnectionsManager();\n'
             '            connectionsManager.setPushConnectionEnabled(connectionsManager.isPushConnectionEnabled() || org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled());\n'
-            '        }\n'
-            '        if (storiesChanged) {\n'
+            '        };\n'
+            '        config.keepAliveService.addListener(pushServiceSettingsChanged);\n'
         ),
     ),
     (
@@ -16102,12 +16294,16 @@ _TURBO_MESSAGING_PATCH_SPECS = [
         (
             '                        media.video_cover = null;\n'
             '                        req.media = media;\n'
+            '                        final boolean spoiler = media.spoiler;\n'
+            '                        final int ttlSeconds = media.ttl_seconds;\n'
             '                        getConnectionsManager().sendRequest(req, (res, err) -> AndroidUtilities.runOnUIThread(() -> {\n'
             '                            if (res instanceof TLRPC.TL_messageMediaDocument) {\n'
         ),
         (
             '                        media.video_cover = null;\n'
             '                        req.media = media;\n'
+            '                        final boolean spoiler = media.spoiler;\n'
+            '                        final int ttlSeconds = media.ttl_seconds;\n'
             '                        colgramPrepareInstantSend();\n'
             '                        getConnectionsManager().sendRequest(req, (res, err) -> AndroidUtilities.runOnUIThread(() -> {\n'
             '                            if (res instanceof TLRPC.TL_messageMediaDocument) {\n'
@@ -16519,6 +16715,36 @@ def inject_cg42_tgnet_chatload_patches(repo_path):
             flo_orig = f.read()
         flo_eol = "\r\n" if "\r\n" in flo_orig else "\n"
         flo_norm = flo_orig.replace("\r\n", "\n")
+        _flo_var_decl = (
+            "        boolean isSmallOrThumbOrAvatar = !allowDisordererFileSave\n"
+            "                || location instanceof TLRPC.TL_inputPeerPhotoFileLocation\n"
+            "                || location instanceof TLRPC.TL_inputStickerSetThumb\n"
+            "                || location instanceof TLRPC.TL_inputPhotoFileLocation\n"
+            "                || totalBytesCount <= 0\n"
+            "                || totalBytesCount < 256 * 1024;\n"
+            "        boolean colgramWifi = ApplicationLoader.isConnectedToWiFi();\n"
+            "        boolean colgramIsLargeStream = !isSmallOrThumbOrAvatar && totalBytesCount > 1024L * 1024L;\n"
+        )
+        if (
+            (
+                "// colgram-cg42-keep-cellular-download-cap" in flo_norm
+                or "if (boost && !forceSmallChunk && !colgramWifi" in flo_norm
+            )
+            and "boolean colgramWifi = ApplicationLoader.isConnectedToWiFi();" not in flo_norm
+            and "boolean isSmallOrThumbOrAvatar =" not in flo_norm
+        ):
+            _flo_134_hdr = (
+                "        boolean experimental = preloadPrefixSize > 0 || MessagesController.getInstance(currentAccount).config.getfileExperimentalParams.get();\n"
+                "        boolean bigOrStory = isStory || totalBytesCount >= bigFileSizeFrom;\n"
+                "        if (((experimental && ApplicationLoader.isConnectedToWiFi()) || (boost && bigOrStory)) && !forceSmallChunk) {"
+            )
+            if _flo_134_hdr in flo_norm:
+                flo_norm = flo_norm.replace(_flo_134_hdr, _flo_var_decl + _flo_134_hdr, 1)
+                write_text_if_changed(flo_path, flo_norm.replace("\n", flo_eol))
+                print(" [+] Restored FileLoadOperation.updateParams HOL-safe local vars (CG72)")
+                with open(flo_path, "r", encoding="utf-8", errors="ignore", newline="") as f:
+                    flo_orig = f.read()
+                flo_norm = flo_orig.replace("\r\n", "\n")
         stale_cg24_dup = (
             "        if (boost && !forceSmallChunk && !colgramWifi && priority > FileLoader.PRIORITY_LOW && !isPreloadVideoOperation) {\n"
             "            downloadChunkSize = isSmallOrThumbOrAvatar\n"
@@ -16617,9 +16843,46 @@ def inject_cg42_tgnet_chatload_patches(repo_path):
                     updated = updated.replace(prev_cg46, new_override, 1)
             if stale_cg24_dup in updated:
                 updated = updated.replace(stale_cg24_dup, "", 1)
+            _cg69_cell_branch = (
+                "        } else if (!colgramWifi && colgramSmartOrUltraCell && !forceSmallChunk && !isSmallOrThumbOrAvatar) { // colgram-cg69-avatar-small-chunk\n"
+                "            downloadChunkSize = 1024 * 64;\n"
+                "            downloadChunkSizeBig = 1024 * 128;\n"
+                "            maxDownloadRequests = 2;\n"
+                "            maxDownloadRequestsBig = 2;\n"
+                "            maxDownloadRequestsAnimation = 2;\n"
+                "        }"
+            )
+            _cg69_old_tail = (
+                "            maxDownloadRequests = 6;\n"
+                "            maxDownloadRequestsBig = 6;\n"
+                "            maxDownloadRequestsAnimation = 6;\n"
+                "        }\n"
+                "        maxCdnParts = (int) (FileLoader.DEFAULT_MAX_FILE_SIZE / downloadChunkSizeBig);"
+            )
+            if (
+                "} else if (!colgramWifi && colgramSmartOrUltraCell && !forceSmallChunk" not in updated
+                and _cg69_old_tail in updated
+            ):
+                updated = updated.replace(
+                    _cg69_old_tail,
+                    "            maxDownloadRequests = 6;\n"
+                    "            maxDownloadRequestsBig = 6;\n"
+                    "            maxDownloadRequestsAnimation = 6;\n"
+                    + _cg69_cell_branch
+                    + "\n        maxCdnParts = (int) (FileLoader.DEFAULT_MAX_FILE_SIZE / downloadChunkSizeBig);",
+                    1,
+                )
             if updated != flo_norm:
                 write_text_if_changed(flo_path, updated.replace("\n", flo_eol))
                 print(" [+] Upgraded FileLoadOperation CG46/CG47 cellular chunk gate (2x128KB on Smart/Ultra or LOW priority)")
+            if "boolean colgramWifi = ApplicationLoader.isConnectedToWiFi();" in updated and "boolean isSmallOrThumbOrAvatar =" in updated:
+                PATCH_MISSES[:] = [
+                    m for m in PATCH_MISSES
+                    if m not in (
+                        "FileLoadOperation.java perf #1",
+                        "FileLoadOperation.java HOL-safe tiered depth (small/avatar/thumb 2x32KB, active >1MB streams 6, other 3/4)",
+                    )
+                ]
         else:
             old_overrides = (
                 (
@@ -16661,6 +16924,102 @@ def inject_cg42_tgnet_chatload_patches(repo_path):
                         "FileLoadOperation.updateParams fix cellular HOL guard and reserve 6-depth for >1MB active streams (CG42+CG46)",
                     )
                     break
+            with open(flo_path, "r", encoding="utf-8", errors="ignore") as _f:
+                _flo_after = _f.read()
+            if "boolean colgramWifi = ApplicationLoader.isConnectedToWiFi();" in _flo_after and "boolean isSmallOrThumbOrAvatar =" in _flo_after:
+                PATCH_MISSES[:] = [
+                    m for m in PATCH_MISSES
+                    if m not in (
+                        "FileLoadOperation.java perf #1",
+                        "FileLoadOperation.java HOL-safe tiered depth (small/avatar/thumb 2x32KB, active >1MB streams 6, other 3/4)",
+                    )
+                ]
+
+    # CG72: Strip legacy org.telegram.messenger.pip.* from BotWebViewSheet (removed in TG 13.4.6;
+    # zero-permission in-app ColgramFloatWindowManager PiP v4 is used instead).
+    bws_path = os.path.join(repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "bots", "BotWebViewSheet.java")
+    if os.path.isfile(bws_path):
+        with open(bws_path, "r", encoding="utf-8", errors="ignore", newline="") as _f:
+            _bws_raw = _f.read()
+        _bws_eol = "\r\n" if "\r\n" in _bws_raw else "\n"
+        _bws_norm = _bws_raw.replace("\r\n", "\n")
+        if "org.telegram.messenger.pip." in _bws_norm:
+            _bws_new = re.sub(
+                r"    private void colgramOpenMiniAppInPip\(android\.app\.Activity activity\) \{.*?\n    \}\n\n    private void colgramRestorePipMiniAppView\(\)",
+                "    private void colgramOpenMiniAppInPip(android.app.Activity activity) {\n"
+                "        if (activity == null) return;\n"
+                "        android.widget.Toast.makeText(activity,\n"
+                '                "Используйте закрепление Mini App внутри приложения (без системных разрешений)",\n'
+                "                android.widget.Toast.LENGTH_SHORT).show();\n"
+                "    }\n\n"
+                "    private void colgramRestorePipMiniAppView()",
+                _bws_norm,
+                count=1,
+                flags=re.DOTALL,
+            )
+            _bws_new = _bws_new.replace("    private org.telegram.messenger.pip.PipSource colgramPipSource;\n", "")
+            _bws_new = re.sub(
+                r"\n    /\*\*\n     \* IPipSourceDelegate for the pinned mini-app\..*?\n            \};\n",
+                "\n",
+                _bws_new,
+                count=1,
+                flags=re.DOTALL,
+            )
+            if _bws_new != _bws_norm and "org.telegram.messenger.pip." not in _bws_new:
+                write_text_if_changed(bws_path, _bws_new.replace("\n", _bws_eol))
+                print(" [+] Stripped legacy org.telegram.messenger.pip.* from BotWebViewSheet (CG72)")
+
+    # CG72: Fix upstream 13.4.6 IntroActivity unqualified FileLog.e(e).
+    ia_path = os.path.join(repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "IntroActivity.java")
+    if os.path.isfile(ia_path):
+        with open(ia_path, "r", encoding="utf-8", errors="ignore", newline="") as _f:
+            _ia_raw = _f.read()
+        _ia_old = "            updateColors(true);\n        } catch (Exception e) {\n            FileLog.e(e);\n        }"
+        _ia_new = "            updateColors(true);\n        } catch (Exception e) {\n            org.telegram.messenger.FileLog.e(e);\n        }"
+        _ia_eol = "\r\n" if "\r\n" in _ia_raw else "\n"
+        _ia_norm = _ia_raw.replace("\r\n", "\n")
+        if _ia_old in _ia_norm:
+            write_text_if_changed(ia_path, _ia_norm.replace(_ia_old, _ia_new, 1).replace("\n", _ia_eol))
+            print(" [+] Qualified IntroActivity FileLog.e(e) (CG72)")
+
+    # CG72: Fix upstream 13.4.6 FileLoader.startVideoStream missing 14th arg (isAutoDownload).
+    fl_path = os.path.join(repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "FileLoader.java")
+    if os.path.isfile(fl_path):
+        _fl_old = "fileLoaderQueue.postRunnable(() -> loadFileInternal(document, null, null, null, null, parentObject, null, 0, FileStreamLoadOperation.getStreamPrioriy(document), pendingPlayerStream, 0, false, 0));"
+        _fl_new = "fileLoaderQueue.postRunnable(() -> loadFileInternal(document, null, null, null, null, parentObject, null, 0, FileStreamLoadOperation.getStreamPrioriy(document), pendingPlayerStream, 0, false, 0, false));"
+        with open(fl_path, "r", encoding="utf-8", errors="ignore", newline="") as _f:
+            _fl_raw = _f.read()
+        if _fl_old in _fl_raw:
+            write_text_if_changed(fl_path, _fl_raw.replace(_fl_old, _fl_new, 1))
+            print(" [+] Fixed FileLoader.startVideoStream 14th isAutoDownload arg (CG72)")
+
+    # CG72: Ensure ConnectionsManager.init declares effectivePush & enables push when AlwaysBackground is on.
+    cm_path = os.path.join(repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "tgnet", "ConnectionsManager.java")
+    if os.path.isfile(cm_path):
+        with open(cm_path, "r", encoding="utf-8", errors="ignore", newline="") as f:
+            cm_orig = f.read()
+        cm_eol = "\r\n" if "\r\n" in cm_orig else "\n"
+        cm_norm = cm_orig.replace("\r\n", "\n")
+        if "native_init(" in cm_norm and ", effectivePush," in cm_norm and "boolean effectivePush =" not in cm_norm:
+            _cm_target = "        int perfClass = org.colgram.core.ColgramConfig.isCloakEnabled()"
+            _cm_after = "        colgramEnsureMainDcHealthCallback();\n        checkConnection();"
+            if _cm_target in cm_norm:
+                _cm_updated = cm_norm.replace(
+                    _cm_target,
+                    "        boolean effectivePush = enablePushConnection || org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled();\n"
+                    + _cm_target,
+                    1,
+                )
+                if _cm_after in _cm_updated and "// colgram-cg42-init-push-state" not in _cm_updated:
+                    _cm_updated = _cm_updated.replace(
+                        _cm_after,
+                        "        // colgram-cg42-init-push-state\n"
+                        "        colgramLastPushEnabledState = effectivePush ? 1 : 0;\n"
+                        + _cm_after,
+                        1,
+                    )
+                write_text_if_changed(cm_path, _cm_updated.replace("\n", cm_eol))
+                print(" [+] Restored ConnectionsManager.init effectivePush declaration & init state (CG72)")
 
 
 def inject_cg46_isolation_and_boot_patches(repo_path):
@@ -17122,7 +17481,7 @@ _CHAT_WALLPAPER_UNLOCK_PATCH_SPECS = [
             '                    applyTextView.setText(LocaleController.getString(R.string.ChatResetTheme));\n'
             '                } else {\n'
             '                    applyTextView.setText(LocaleController.getString(R.string.ChatApplyTheme));\n'
-            '                    if (chat != null && boostsStatus != null && boostsStatus.level < chatActivity.getMessagesController().channelWallpaperLevelMin) {\n'
+            '                    if (chat != null && boostsStatus != null && boostsStatus.level < chatActivity.getMessagesController().config.channelWallpaperLevelMin.get()) {\n'
             '                        showSubText = true;\n'
             '                        SpannableStringBuilder text = new SpannableStringBuilder("l");\n'
             '                        if (lockSpan == null) {\n'
@@ -17130,7 +17489,7 @@ _CHAT_WALLPAPER_UNLOCK_PATCH_SPECS = [
             '                            lockSpan.setTopOffset(1);\n'
             '                        }\n'
             '                        text.setSpan(lockSpan, 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);\n'
-            '                        text.append(" ").append(LocaleController.formatPluralString("ReactionLevelRequiredBtn", chatActivity.getMessagesController().channelWallpaperLevelMin));\n'
+            '                        text.append(" ").append(LocaleController.formatPluralString("ReactionLevelRequiredBtn", chatActivity.getMessagesController().config.channelWallpaperLevelMin.get()));\n'
             '                        applySubTextView.setText(text);\n'
             '                    }\n'
             '                }\n'
@@ -17151,7 +17510,7 @@ _CHAT_WALLPAPER_UNLOCK_PATCH_SPECS = [
             '        if (checkingBoostsLevel) {\n'
             '            return;\n'
             '        }\n'
-            '        if (boostsStatus != null && boostsStatus.level < chatActivity.getMessagesController().channelWallpaperLevelMin) {\n'
+            '        if (boostsStatus != null && boostsStatus.level < chatActivity.getMessagesController().config.channelWallpaperLevelMin.get()) {\n'
             '            chatActivity.getMessagesController().getBoostsController().userCanBoostChannel(chatActivity.getDialogId(), boostsStatus, canApplyBoost -> {\n'
             '                if (getContext() == null) {\n'
             '                    return;\n'
@@ -17184,11 +17543,13 @@ _CHAT_WALLPAPER_UNLOCK_PATCH_SPECS = [
             '            ChatThemeController.getInstance(currentAccount).clearWallpaper(chatActivity.getDialogId(), false);\n'
             '            ChatThemeController.getInstance(currentAccount).setDialogTheme(chatActivity.getDialogId(), tlChatTheme, true);\n'
             '            TLRPC.WallPaper wallpaper = hasChanges() ? null : themeDelegate.getCurrentWallpaper();\n'
+            '            final ThemeRevealView reveal = forceDark != originalIsDark ? captureChatForReveal() : null;\n'
             '            if (!chatTheme.showAsDefaultStub) {\n'
-            '                themeDelegate.setCurrentTheme(chatTheme, wallpaper, true, originalIsDark);\n'
+            '                themeDelegate.setCurrentTheme(chatTheme, wallpaper, reveal == null, originalIsDark);\n'
             '            } else {\n'
-            '                themeDelegate.setCurrentTheme(null, wallpaper, true, originalIsDark);\n'
+            '                themeDelegate.setCurrentTheme(null, wallpaper, reveal == null, originalIsDark);\n'
             '            }\n'
+            '            startChatReveal(reveal);\n'
             '            isApplyClicked = true;\n'
             '\n'
             '            TLRPC.User user = chatActivity.getCurrentUser();\n'
@@ -17220,11 +17581,13 @@ _CHAT_WALLPAPER_UNLOCK_PATCH_SPECS = [
             '            }\n'
             '            ChatThemeController.getInstance(currentAccount).setDialogTheme(dId, tlChatTheme, sendServerTheme);\n'
             '            TLRPC.WallPaper wallpaper = hasChanges() ? null : themeDelegate.getCurrentWallpaper();\n'
+            '            final ThemeRevealView reveal = forceDark != originalIsDark ? captureChatForReveal() : null;\n'
             '            if (!chatTheme.showAsDefaultStub) {\n'
-            '                themeDelegate.setCurrentTheme(chatTheme, wallpaper, true, originalIsDark);\n'
+            '                themeDelegate.setCurrentTheme(chatTheme, wallpaper, reveal == null, originalIsDark);\n'
             '            } else {\n'
-            '                themeDelegate.setCurrentTheme(null, wallpaper, true, originalIsDark);\n'
+            '                themeDelegate.setCurrentTheme(null, wallpaper, reveal == null, originalIsDark);\n'
             '            }\n'
+            '            startChatReveal(reveal);\n'
             '            isApplyClicked = true;\n'
             '\n'
             '            if (sendServerTheme && !user.self) {\n'
@@ -17432,42 +17795,16 @@ _CHAT_WALLPAPER_UNLOCK_PATCH_SPECS = [
         'ThemePreviewActivity.java render ColorWallpaper & FileWallpaper resId',
         (
             '        } else if (currentWallpaper instanceof WallpapersListActivity.ColorWallpaper) {\n'
-            '            if (selectedPattern != null) {\n'
+            '            // a pattern wallpaper is composed from the mask of its pattern when it is loaded, nothing is written here\n'
+            '            if (selectedPattern != null && selectedPattern.document != null) {\n'
             '                try {\n'
-            '                    WallpapersListActivity.ColorWallpaper wallPaper = (WallpapersListActivity.ColorWallpaper) currentWallpaper;\n'
-            '                    Bitmap bitmap = backgroundImage.getImageReceiver().getBitmap();\n'
-            '                    @SuppressLint("DrawAllocation")\n'
-            '                    Bitmap dst = Bitmap.createBitmap(bitmap.getWidth(), bitmap.getHeight(), Bitmap.Config.ARGB_8888);\n'
-            '                    Canvas canvas = new Canvas(dst);\n'
-            '                    if (backgroundGradientColor2 != 0) {\n'
-            '\n'
-            '                    } else if (backgroundGradientColor1 != 0) {\n'
-            '                        GradientDrawable gradientDrawable = new GradientDrawable(BackgroundGradientDrawable.getGradientOrientation(backgroundRotation), new int[]{backgroundColor, backgroundGradientColor1});\n'
-            '                        gradientDrawable.setBounds(0, 0, dst.getWidth(), dst.getHeight());\n'
-            '                        gradientDrawable.draw(canvas);\n'
-            '                    } else {\n'
-            '                        canvas.drawColor(backgroundColor);\n'
-            '                    }\n'
-            '                    Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);\n'
-            '                    paint.setColorFilter(new PorterDuffColorFilter(patternColor, blendMode));\n'
-            '                    paint.setAlpha((int) (255 * Math.abs(currentIntensity)));\n'
-            '                    canvas.drawBitmap(bitmap, 0, 0, paint);\n'
-            '\n'
-            '                    FileOutputStream stream = new FileOutputStream(toFile);\n'
-            '                    if (backgroundGradientColor2 != 0) {\n'
-            '                        dst.compress(Bitmap.CompressFormat.PNG, 100, stream);\n'
-            '                    } else {\n'
-            '                        dst.compress(Bitmap.CompressFormat.JPEG, 87, stream);\n'
-            '                    }\n'
-            '                    stream.close();\n'
-            '                    done = true;\n'
+            '                    final File patternFile = FileLoader.getInstance(currentAccount).getPathToAttach(selectedPattern.document, true);\n'
+            '                    WallpaperMaskStore.loadOrCreate(WallpaperMaskStore.Key.of(WallpaperMaskLoader.getPatternName(selectedPattern)), () -> patternFile.exists() ? new FileInputStream(patternFile) : null);\n'
             '                } catch (Throwable e) {\n'
             '                    FileLog.e(e);\n'
-            '                    done = false;\n'
             '                }\n'
-            '            } else {\n'
-            '                done = true;\n'
             '            }\n'
+            '            done = true;\n'
             '        } else if (currentWallpaper instanceof WallpapersListActivity.FileWallpaper) {\n'
             '            WallpapersListActivity.FileWallpaper wallpaper = (WallpapersListActivity.FileWallpaper) currentWallpaper;\n'
             '            if (wallpaper.resId != 0 || Theme.THEME_BACKGROUND_SLUG.equals(wallpaper.slug)) {\n'
@@ -17476,6 +17813,15 @@ _CHAT_WALLPAPER_UNLOCK_PATCH_SPECS = [
         ),
         (
             '        } else if (currentWallpaper instanceof WallpapersListActivity.ColorWallpaper) {\n'
+            '            // a pattern wallpaper is composed from the mask of its pattern when it is loaded, nothing is written here\n'
+            '            if (selectedPattern != null && selectedPattern.document != null) {\n'
+            '                try {\n'
+            '                    final File patternFile = FileLoader.getInstance(currentAccount).getPathToAttach(selectedPattern.document, true);\n'
+            '                    WallpaperMaskStore.loadOrCreate(WallpaperMaskStore.Key.of(WallpaperMaskLoader.getPatternName(selectedPattern)), () -> patternFile.exists() ? new FileInputStream(patternFile) : null);\n'
+            '                } catch (Throwable e) {\n'
+            '                    FileLog.e(e);\n'
+            '                }\n'
+            '            }\n'
             '            if (selectedPattern != null || localOnlyChat) {\n'
             '                done = colgramRenderCurrentWallpaperToFile(toFile);\n'
             '            } else {\n'
@@ -17851,19 +18197,19 @@ _ATTACH_SPOOF_DELETE_PATCH_SPECS = [
         'TMessagesProj/src/main/java/org/telegram/ui/ChatActivity.java',
         'ChatActivity.java sendUriAsDocument null/exception guard',
         (
-            '        String tempPath = AndroidUtilities.getPath(uri);\n'
-            '        String originalPath = tempPath;\n'
-            '        boolean sendAsUri = false;\n'
+            '            String tempPath = AndroidUtilities.getPath(uri);\n'
+            '            String originalPath = tempPath;\n'
+            '            if (tempPath == null) {\n'
         ),
         (
-            '        String tempPath = null;\n'
-            '        try {\n'
-            '            tempPath = AndroidUtilities.getPath(uri);\n'
-            '        } catch (Throwable e) {\n'
-            '            FileLog.e(e);\n'
-            '        }\n'
-            '        String originalPath = tempPath != null ? tempPath : uri.toString();\n'
-            '        boolean sendAsUri = false;\n'
+            '            String tempPath = null;\n'
+            '            try {\n'
+            '                tempPath = AndroidUtilities.getPath(uri);\n'
+            '            } catch (Throwable e) {\n'
+            '                FileLog.e(e);\n'
+            '            }\n'
+            '            String originalPath = tempPath != null ? tempPath : uri.toString();\n'
+            '            if (tempPath == null) {\n'
         ),
     ),
     (
@@ -17887,52 +18233,49 @@ _ATTACH_SPOOF_DELETE_PATCH_SPECS = [
         'TMessagesProj/src/main/java/org/telegram/ui/ChatActivity.java',
         'ChatActivity.java requestCode 21 clipData null guard',
         (
-            '                            ClipData clipData = data.getClipData();\n'
-            '                            for (int i = 0; i < clipData.getItemCount(); i++) {\n'
-            '                                sendUriAsDocument(clipData.getItemAt(i).getUri(), notify, scheduleDate);\n'
-            '                            }\n'
-            '                            afterMessageSend();\n'
-            '                        }, themeDelegate);\n'
-            '                        return;\n'
-            '                    } else {\n'
-            '                        showAttachmentError();\n'
-            '                    }\n'
-            '                } else {\n'
-            '                    fillEditingMediaWithCaption(null, null);\n'
-            '                    if (data.getData() != null) {\n'
-            '                        sendUriAsDocument(data.getData());\n'
-            '                    } else if (data.getClipData() != null) {\n'
-            '                        ClipData clipData = data.getClipData();\n'
-            '                        for (int i = 0; i < clipData.getItemCount(); i++) {\n'
-            '                            sendUriAsDocument(clipData.getItemAt(i).getUri());\n'
-            '                        }\n'
-            '                    } else {\n'
+            '    private void sendClipDataAsDocuments(ClipData clipData, boolean notify, int schedule_date) {\n'
+            '        if (editingMessageObject != null) {\n'
+            '            // the first file replaces the edited media, the rest are sent as new messages\n'
+            '            for (int i = 0; i < clipData.getItemCount(); i++) {\n'
+            '                sendUriAsDocument(clipData.getItemAt(i).getUri(), notify, schedule_date);\n'
+            '            }\n'
+            '            return;\n'
+            '        }\n'
+            '        ArrayList<Uri> uris = new ArrayList<>();\n'
+            '        for (int i = 0; i < clipData.getItemCount(); i++) {\n'
+            '            Uri uri = clipData.getItemAt(i).getUri();\n'
+            '            if (uri != null) {\n'
+            '                uris.add(uri);\n'
+            '            }\n'
+            '        }\n'
+            '        sendUrisAsDocuments(uris, notify, schedule_date);\n'
+            '    }\n'
         ),
         (
-            '                            ClipData clipData = data.getClipData();\n'
-            '                            for (int i = 0; i < clipData.getItemCount(); i++) {\n'
-            '                                if (clipData.getItemAt(i) != null && clipData.getItemAt(i).getUri() != null) {\n'
-            '                                    sendUriAsDocument(clipData.getItemAt(i).getUri(), notify, scheduleDate);\n'
-            '                                }\n'
-            '                            }\n'
-            '                            afterMessageSend();\n'
-            '                        }, themeDelegate);\n'
-            '                        return;\n'
-            '                    } else {\n'
-            '                        showAttachmentError();\n'
-            '                    }\n'
-            '                } else {\n'
-            '                    fillEditingMediaWithCaption(null, null);\n'
-            '                    if (data.getData() != null) {\n'
-            '                        sendUriAsDocument(data.getData());\n'
-            '                    } else if (data.getClipData() != null) {\n'
-            '                        ClipData clipData = data.getClipData();\n'
-            '                        for (int i = 0; i < clipData.getItemCount(); i++) {\n'
-            '                            if (clipData.getItemAt(i) != null && clipData.getItemAt(i).getUri() != null) {\n'
-            '                                sendUriAsDocument(clipData.getItemAt(i).getUri());\n'
-            '                            }\n'
-            '                        }\n'
-            '                    } else {\n'
+            '    private void sendClipDataAsDocuments(ClipData clipData, boolean notify, int schedule_date) {\n'
+            '        if (clipData == null) {\n'
+            '            return;\n'
+            '        }\n'
+            '        if (editingMessageObject != null) {\n'
+            '            // the first file replaces the edited media, the rest are sent as new messages\n'
+            '            for (int i = 0; i < clipData.getItemCount(); i++) {\n'
+            '                ClipData.Item item = clipData.getItemAt(i);\n'
+            '                if (item != null && item.getUri() != null) {\n'
+            '                    sendUriAsDocument(item.getUri(), notify, schedule_date);\n'
+            '                }\n'
+            '            }\n'
+            '            return;\n'
+            '        }\n'
+            '        ArrayList<Uri> uris = new ArrayList<>();\n'
+            '        for (int i = 0; i < clipData.getItemCount(); i++) {\n'
+            '            ClipData.Item item = clipData.getItemAt(i);\n'
+            '            Uri uri = item != null ? item.getUri() : null;\n'
+            '            if (uri != null) {\n'
+            '                uris.add(uri);\n'
+            '            }\n'
+            '        }\n'
+            '        sendUrisAsDocuments(uris, notify, schedule_date);\n'
+            '    }\n'
         ),
     ),
     (
@@ -18055,10 +18398,17 @@ _ATTACH_SPOOF_DELETE_PATCH_SPECS = [
             '                    }\n'
             '                    mediaCount++;\n'
             '                    long prevGroupId = groupId[0];\n'
-            '                    error = prepareSendingDocumentInternal(accountInstance, paths.get(a), originalPaths.get(a), null, mime, dialogId, replyToMsg, replyToTopMsg, storyItem, quote, a == 0 ? captionEntities : null, editingMessageObject, groupId, !forcedPollDoNotSendFinal && (pollSendParams == null && mediaCount == 10 || a == count - 1), captionFinal, notify, scheduleDate, scheduleRepeatPeriod, docType, inputContent == null, sendMessageChatArguments, first ? effectId : 0, invertMedia, payStars, monoForumPeerId, suggestionParams, pollSendParams, pollSendIndexes!= null ? pollSendIndexes.get(a) : -1);\n'
+            '                    final boolean isGroupFinal = !forcedPollDoNotSendFinal && (pollSendParams == null && mediaCount == 10 || a == count - 1);\n'
+            '                    error = prepareSendingDocumentInternal(accountInstance, paths.get(a), originalPaths.get(a), null, mime, dialogId, replyToMsg, replyToTopMsg, storyItem, quote, a == 0 ? captionEntities : null, editingMessageObject, groupId, isGroupFinal, captionFinal, notify, scheduleDate, scheduleRepeatPeriod, docType, inputContent == null, sendMessageChatArguments, first ? effectId : 0, invertMedia, payStars, monoForumPeerId, suggestionParams, pollSendParams, pollSendIndexes!= null ? pollSendIndexes.get(a) : -1);\n'
             '                    first = false;\n'
             '                    if (prevGroupId != groupId[0] || groupId[0] == -1) {\n'
             '                        mediaCount = 1;\n'
+            '                    }\n'
+            '                    if (error != 0 && isGroupFinal && pollSendParams == null && groupId[0] != 0) {\n'
+            '                        // the file that should have closed the group was not sent, close it with the files already queued\n'
+            '                        finishGroup(accountInstance, groupId[0], scheduleDate);\n'
+            '                        groupId[0] = 0;\n'
+            '                        mediaCount = 0;\n'
             '                    }\n'
             '                }\n'
             '            }\n'
@@ -18078,7 +18428,8 @@ _ATTACH_SPOOF_DELETE_PATCH_SPECS = [
             '                    }\n'
             '                    mediaCount++;\n'
             '                    long prevGroupId = groupId[0];\n'
-            '                    error = prepareSendingDocumentInternal(accountInstance, null, null, uris.get(a), mime, dialogId, replyToMsg, replyToTopMsg, storyItem, quote, captionEntitiesFinal, editingMessageObject, groupId, !forcedPollDoNotSendFinal && (pollSendParams == null && mediaCount == 10 || a == count - 1), captionFinal, notify, scheduleDate, scheduleRepeatPeriod, docType, inputContent == null, sendMessageChatArguments, first ? effectId : 0, invertMedia, payStars, monoForumPeerId, suggestionParams, pollSendParams, pollSendUriIndexes != null ? pollSendUriIndexes.get(a) : -1);\n'
+            '                    final boolean isGroupFinal = !forcedPollDoNotSendFinal && (pollSendParams == null && mediaCount == 10 || a == count - 1);\n'
+            '                    error = prepareSendingDocumentInternal(accountInstance, null, null, uris.get(a), mime, dialogId, replyToMsg, replyToTopMsg, storyItem, quote, captionEntitiesFinal, editingMessageObject, groupId, isGroupFinal, captionFinal, notify, scheduleDate, scheduleRepeatPeriod, docType, inputContent == null, sendMessageChatArguments, first ? effectId : 0, invertMedia, payStars, monoForumPeerId, suggestionParams, pollSendParams, pollSendUriIndexes != null ? pollSendUriIndexes.get(a) : -1);\n'
         ),
         (
             '            if (paths != null) {\n'
@@ -18099,10 +18450,17 @@ _ATTACH_SPOOF_DELETE_PATCH_SPECS = [
             '                    }\n'
             '                    mediaCount++;\n'
             '                    long prevGroupId = groupId[0];\n'
-            '                    error = prepareSendingDocumentInternal(accountInstance, pathItem, origPathItem, null, mime, dialogId, replyToMsg, replyToTopMsg, storyItem, quote, a == 0 ? captionEntities : null, editingMessageObject, groupId, !forcedPollDoNotSendFinal && (pollSendParams == null && mediaCount == 10 || a == count - 1), captionFinal, notify, scheduleDate, scheduleRepeatPeriod, docType, inputContent == null, sendMessageChatArguments, first ? effectId : 0, invertMedia, payStars, monoForumPeerId, suggestionParams, pollSendParams, pollSendIndexes!= null ? pollSendIndexes.get(a) : -1);\n'
+            '                    final boolean isGroupFinal = !forcedPollDoNotSendFinal && (pollSendParams == null && mediaCount == 10 || a == count - 1);\n'
+            '                    error = prepareSendingDocumentInternal(accountInstance, pathItem, origPathItem, null, mime, dialogId, replyToMsg, replyToTopMsg, storyItem, quote, a == 0 ? captionEntities : null, editingMessageObject, groupId, isGroupFinal, captionFinal, notify, scheduleDate, scheduleRepeatPeriod, docType, inputContent == null, sendMessageChatArguments, first ? effectId : 0, invertMedia, payStars, monoForumPeerId, suggestionParams, pollSendParams, pollSendIndexes!= null ? pollSendIndexes.get(a) : -1);\n'
             '                    first = false;\n'
             '                    if (prevGroupId != groupId[0] || groupId[0] == -1) {\n'
             '                        mediaCount = 1;\n'
+            '                    }\n'
+            '                    if (error != 0 && isGroupFinal && pollSendParams == null && groupId[0] != 0) {\n'
+            '                        // the file that should have closed the group was not sent, close it with the files already queued\n'
+            '                        finishGroup(accountInstance, groupId[0], scheduleDate);\n'
+            '                        groupId[0] = 0;\n'
+            '                        mediaCount = 0;\n'
             '                    }\n'
             '                }\n'
             '            }\n'
@@ -18126,7 +18484,8 @@ _ATTACH_SPOOF_DELETE_PATCH_SPECS = [
             '                    }\n'
             '                    mediaCount++;\n'
             '                    long prevGroupId = groupId[0];\n'
-            '                    error = prepareSendingDocumentInternal(accountInstance, null, null, uriItem, mime, dialogId, replyToMsg, replyToTopMsg, storyItem, quote, captionEntitiesFinal, editingMessageObject, groupId, !forcedPollDoNotSendFinal && (pollSendParams == null && mediaCount == 10 || a == count - 1), captionFinal, notify, scheduleDate, scheduleRepeatPeriod, docType, inputContent == null, sendMessageChatArguments, first ? effectId : 0, invertMedia, payStars, monoForumPeerId, suggestionParams, pollSendParams, pollSendUriIndexes != null ? pollSendUriIndexes.get(a) : -1);\n'
+            '                    final boolean isGroupFinal = !forcedPollDoNotSendFinal && (pollSendParams == null && mediaCount == 10 || a == count - 1);\n'
+            '                    error = prepareSendingDocumentInternal(accountInstance, null, null, uriItem, mime, dialogId, replyToMsg, replyToTopMsg, storyItem, quote, captionEntitiesFinal, editingMessageObject, groupId, isGroupFinal, captionFinal, notify, scheduleDate, scheduleRepeatPeriod, docType, inputContent == null, sendMessageChatArguments, first ? effectId : 0, invertMedia, payStars, monoForumPeerId, suggestionParams, pollSendParams, pollSendUriIndexes != null ? pollSendUriIndexes.get(a) : -1);\n'
         ),
     ),
     (
@@ -18453,25 +18812,25 @@ _ATTACH_SPOOF_DELETE_PATCH_SPECS = [
         ),
     ),
     (
-        'TMessagesProj/src/main/java/org/telegram/ui/SettingsActivity.java',
+        'TMessagesProj/src/main/java/org/telegram/ui/DebugSettingsActivity.java',
         'SettingsActivity.java cloak diagnostic hardware string',
         (
-            '                StringBuilder info = new StringBuilder();\n'
-            '                info.append(Build.MANUFACTURER).append(", ").append(Build.MODEL).append(" (").append(Build.PRODUCT).append(", ").append(Build.DEVICE).append(") ").append(" (android ").append(Build.VERSION.SDK_INT).append(")\\n");\n'
-            '                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {\n'
-            '                    info.append("SoC: ").append(Build.SOC_MANUFACTURER).append(", ").append(Build.SOC_MODEL).append("\\n");\n'
-            '                }\n'
+            '        StringBuilder info = new StringBuilder();\n'
+            '        info.append(Build.MANUFACTURER).append(", ").append(Build.MODEL).append(" (").append(Build.PRODUCT).append(", ").append(Build.DEVICE).append(") ").append(" (android ").append(Build.VERSION.SDK_INT).append(")\\n");\n'
+            '        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {\n'
+            '            info.append("SoC: ").append(Build.SOC_MANUFACTURER).append(", ").append(Build.SOC_MODEL).append("\\n");\n'
+            '        }\n'
         ),
         (
-            '                StringBuilder info = new StringBuilder();\n'
-            '                if (org.colgram.core.ColgramConfig.isCloakEnabled()) {\n'
-            '                    info.append(org.colgram.core.ColgramCloak.getEffectiveManufacturer()).append(", ").append(org.colgram.core.ColgramCloak.getEffectiveDeviceModel()).append(" (").append(org.colgram.core.ColgramCloak.getEffectiveSystemVersion()).append(")\\n");\n'
-            '                } else {\n'
-            '                    info.append(Build.MANUFACTURER).append(", ").append(Build.MODEL).append(" (").append(Build.PRODUCT).append(", ").append(Build.DEVICE).append(") ").append(" (android ").append(Build.VERSION.SDK_INT).append(")\\n");\n'
-            '                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {\n'
-            '                        info.append("SoC: ").append(Build.SOC_MANUFACTURER).append(", ").append(Build.SOC_MODEL).append("\\n");\n'
-            '                    }\n'
-            '                }\n'
+            '        StringBuilder info = new StringBuilder();\n'
+            '        if (org.colgram.core.ColgramConfig.isCloakEnabled()) {\n'
+            '            info.append(org.colgram.core.ColgramCloak.getEffectiveManufacturer()).append(", ").append(org.colgram.core.ColgramCloak.getEffectiveDeviceModel()).append(" (").append(org.colgram.core.ColgramCloak.getEffectiveSystemVersion()).append(")\\n");\n'
+            '        } else {\n'
+            '            info.append(Build.MANUFACTURER).append(", ").append(Build.MODEL).append(" (").append(Build.PRODUCT).append(", ").append(Build.DEVICE).append(") ").append(" (android ").append(Build.VERSION.SDK_INT).append(")\\n");\n'
+            '            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {\n'
+            '                info.append("SoC: ").append(Build.SOC_MANUFACTURER).append(", ").append(Build.SOC_MODEL).append("\\n");\n'
+            '            }\n'
+            '        }\n'
         ),
     ),
     (
@@ -19056,7 +19415,7 @@ _CG24_THEME_CONTRAST_PATCH_SPECS = [
         'TMessagesProj/src/main/java/org/telegram/ui/ActionBar/Theme.java',
         'Theme.java CG24 #2 clear colgramPaintCache in applyChatServiceMessageColor',
         (
-            '            chat_actionBackgroundGradientDarkenPaint.setAlpha(0x15);\n'
+            '            chat_actionBackgroundGradientDarkenPaint.setAlpha(compact ? 0 : 0x15);\n'
             '        }\n'
             '        colgramBumpThemeRevision();\n'
             '    }\n'
@@ -19064,7 +19423,7 @@ _CG24_THEME_CONTRAST_PATCH_SPECS = [
             '    private static WeakReference<Drawable> lastDrawableToBlur;\n'
         ),
         (
-            '            chat_actionBackgroundGradientDarkenPaint.setAlpha(0x15);\n'
+            '            chat_actionBackgroundGradientDarkenPaint.setAlpha(compact ? 0 : 0x15);\n'
             '        }\n'
             '        colgramPaintCache.clear();\n'
             '        colgramBumpThemeRevision();\n'
@@ -19194,6 +19553,12 @@ _CG24_THEME_CONTRAST_PATCH_SPECS = [
             '                return colgramGuard(key, colgramCyberColor, provider);\n'
             '            }\n'
             '        }\n'
+            '        if (provider.isCompactMode()) {\n'
+            '            final Integer compactColor = getCompactColor(key, provider);\n'
+            '            if (compactColor != null) {\n'
+            '                return colgramGuard(key, compactColor, provider);\n'
+            '            }\n'
+            '        }\n'
             '        int resolved = provider.getColor(key);\n'
             '        boolean colgramNeedsGuard = !provider.colgramReturnsGuardedColor();\n'
             '        if (resolved == 0 && (provider.isDark() || colgramHasDarkSurface())) {\n'
@@ -19236,6 +19601,12 @@ _CG24_THEME_CONTRAST_PATCH_SPECS = [
             '                    return colgramCyberColor;\n'
             '                }\n'
             '                return colgramGuard(key, colgramCyberColor, provider);\n'
+            '            }\n'
+            '        }\n'
+            '        if (provider.isCompactMode()) {\n'
+            '            final Integer compactColor = getCompactColor(key, provider);\n'
+            '            if (compactColor != null) {\n'
+            '                return colgramGuard(key, compactColor, provider);\n'
             '            }\n'
             '        }\n'
             '        int resolved = provider.getColor(key);\n'
@@ -19837,8 +20208,6 @@ _CG24_THEME_CONTRAST_PATCH_SPECS = [
             '                || key == key_chat_mediaLoaderPhoto\n'
             '                || key == key_chat_mediaLoaderPhotoSelected\n'
             '                || key == key_chat_gifSaveHintBackground\n'
-            '                || key == key_chat_BlurAlpha\n'
-            '                || key == key_chat_BlurAlphaSlow\n'
             '                || key == key_chat_messagePanelShadow\n'
             '                || key == key_chat_messagePanelVoiceLockShadow\n'
             '                || key == key_groupcreate_sectionShadow\n'
@@ -20036,6 +20405,53 @@ def inject_cg24_theme_contrast_patches(repo_path):
         full_path = os.path.join(repo_path, *rel_path.split("/"))
         if _has_superseded_marker(full_path, label, _SUPERSEDED_CG24_THEME_MARKERS):
             continue
+        if label.startswith("Theme.java CG24 #5") and os.path.isfile(full_path):
+            with open(full_path, "r", encoding="utf-8", errors="ignore", newline="") as _f:
+                _th_norm = _f.read().replace("\r\n", "\n")
+            if target.replace("\r\n", "\n") not in _th_norm and replacement.replace("\r\n", "\n") not in _th_norm:
+                _alt_target = (
+                    '    public static int getColor(int key, ResourcesProvider provider) {\n'
+                    '        if (provider == null) {\n'
+                    '            return getColor(key);\n'
+                    '        }\n'
+                    '        if (org.colgram.core.ColgramConfig.isCyberThemeEnabled()) {\n'
+                    '            // Delegate to the shared palette so this path and the\n'
+                    '            // getColor(key, isDefault, ignoreAnimation) wrapper cannot disagree.\n'
+                    '            int colgramCyberColor = colgramCyberOverride(key);\n'
+                    '            if (colgramCyberColor != 0) {\n'
+                    '                return colgramGuard(key, colgramCyberColor, provider);\n'
+                    '            }\n'
+                    '        }\n'
+                    '        if (provider.isCompactMode()) {\n'
+                    '            final Integer compactColor = getCompactColor(key, provider);\n'
+                    '            if (compactColor != null) {\n'
+                    '                return colgramGuard(key, compactColor, provider);\n'
+                    '            }\n'
+                    '        }\n'
+                    '        int resolved = provider.getColor(key);\n'
+                    '        if (resolved == 0 && (provider.isDark() || colgramHasDarkSurface())) {\n'
+                    '            if (colgramNightHasKey(key)) {\n'
+                    '                resolved = colgramNightColor(key);\n'
+                    '            } else if (colgramIsReadableKey(key)) {\n'
+                    '                resolved = 0xffffffff;\n'
+                    '            } else if (colgramLooksLikeBackground(key)) {\n'
+                    '                resolved = colgramNightColor(key_windowBackgroundWhite);\n'
+                    '            }\n'
+                    '        }\n'
+                    '        return colgramGuard(key, resolved, provider);\n'
+                    '    }\n'
+                    '\n'
+                    '    public static int getCurrentColor(int key) {\n'
+                    '        if (org.colgram.core.ColgramConfig.isCyberThemeEnabled()) {\n'
+                    '            int cyberColor = colgramCyberOverride(key);\n'
+                    '            if (cyberColor != 0) {\n'
+                    '                return cyberColor;\n'
+                    '            }\n'
+                    '        }\n'
+                )
+                if _alt_target in _th_norm:
+                    _patch_file_eol(full_path, _alt_target, replacement, label)
+                    continue
         _patch_file_eol(full_path, target, replacement, label)
 
 
@@ -20164,10 +20580,8 @@ def inject_cg27_dialogs_ui_patches(repo_path):
     # 2c. RTL doneItem gravity + unique menu IDs without String tag clobbering + proxy visibility gate
     _apply_eol_patch(
         dialogs_path,
-        """            doneItem.setText(LocaleController.getString(R.string.Done).toUpperCase());
-            actionBar.addView(doneItem, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, Gravity.TOP | Gravity.RIGHT, 0, 0, 10, 0));""",
-        """            doneItem.setText(LocaleController.getString(R.string.Done).toUpperCase());
-            actionBar.addView(doneItem, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, Gravity.TOP | (LocaleController.isRTL ? Gravity.LEFT : Gravity.RIGHT), LocaleController.isRTL ? 10 : 0, 0, LocaleController.isRTL ? 0 : 10, 0));""",
+        """            actionBar.addView(doneItem, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, Gravity.TOP | Gravity.RIGHT, 0, 0, 10, 0));""",
+        """            actionBar.addView(doneItem, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, Gravity.TOP | (LocaleController.isRTL ? Gravity.LEFT : Gravity.RIGHT), LocaleController.isRTL ? 10 : 0, 0, LocaleController.isRTL ? 0 : 10, 0));""",
         "DialogsActivity doneItem RTL gravity mirror",
         marker="Gravity.TOP | (LocaleController.isRTL ? Gravity.LEFT : Gravity.RIGHT)",
     )
@@ -20330,16 +20744,39 @@ def inject_cg27_dialogs_ui_patches(repo_path):
         "DialogsActivity.onSearchExpand suppress QuickBar and dismiss popups",
         marker="colgramSuppressQuickBarForSearch();",
     )
-    _apply_eol_patch(
-        dialogs_path,
-        """                updateFloatingButtonVisibility(true);
+    _da_search_src = open(dialogs_path, "r", encoding="utf-8", errors="ignore").read().replace("\r\n", "\n") if os.path.isfile(dialogs_path) else ""
+    if "glassEngine.invalidate();\n            }\n\n            @Override\n            public void onTextChanged(EditText editText) {" in _da_search_src:
+        _apply_eol_patch(
+            dialogs_path,
+            """                updateFloatingButtonVisibility(true);
+                checkUi_mainTabsVisible();
+                glassEngine.invalidate();
+            }
+
+            @Override
+            public void onTextChanged(EditText editText) {""",
+            """                updateFloatingButtonVisibility(true);
+                checkUi_mainTabsVisible();
+                colgramRestoreQuickBarAfterSearchCollapse();
+                glassEngine.invalidate();
+            }
+
+            @Override
+            public void onTextChanged(EditText editText) {""",
+            "DialogsActivity.onSearchCollapse restore QuickBar cleanly",
+            marker="colgramRestoreQuickBarAfterSearchCollapse();",
+        )
+    else:
+        _apply_eol_patch(
+            dialogs_path,
+            """                updateFloatingButtonVisibility(true);
                 checkUi_mainTabsVisible();
                 blur3_InvalidateBlur();
             }
 
             @Override
             public void onTextChanged(EditText editText) {""",
-        """                updateFloatingButtonVisibility(true);
+            """                updateFloatingButtonVisibility(true);
                 checkUi_mainTabsVisible();
                 colgramRestoreQuickBarAfterSearchCollapse();
                 blur3_InvalidateBlur();
@@ -20347,9 +20784,9 @@ def inject_cg27_dialogs_ui_patches(repo_path):
 
             @Override
             public void onTextChanged(EditText editText) {""",
-        "DialogsActivity.onSearchCollapse restore QuickBar cleanly",
-        marker="colgramRestoreQuickBarAfterSearchCollapse();",
-    )
+            "DialogsActivity.onSearchCollapse restore QuickBar cleanly",
+            marker="colgramRestoreQuickBarAfterSearchCollapse();",
+        )
     _apply_eol_patch(
         dialogs_path,
         """    private void showSearch(boolean show, boolean startFromDownloads, boolean animated, boolean forceNotOnlyDialogs) {
@@ -20364,24 +20801,46 @@ def inject_cg27_dialogs_ui_patches(repo_path):
     )
 
     # 2f. Scroll IDLE settle + collapse-to-button persistence + onResume proxy/quickbar update + finishFragment cleanup
-    _apply_eol_patch(
-        dialogs_path,
-        """                        checkAutoscrollToStories(viewPage);
+    if "listViewTick();" in _da_search_src:
+        _apply_eol_patch(
+            dialogs_path,
+            """                        checkAutoscrollToStories(viewPage);
+                    }
+                    if (!isPaused) listViewTick(); // a standstill ends at the scroll's start and begins at its stop
+                }
+
+                @Override
+                public void onScrolled(RecyclerView recyclerView, int dx, int dy) {""",
+            """                        checkAutoscrollToStories(viewPage);
+                        checkUi_searchFieldVisibility();
+                    }
+                    if (!isPaused) listViewTick(); // a standstill ends at the scroll's start and begins at its stop
+                }
+
+                @Override
+                public void onScrolled(RecyclerView recyclerView, int dx, int dy) {""",
+            "DialogsActivity.onScrollStateChanged IDLE settle QuickBar hysteresis",
+            marker="checkAutoscrollToStories(viewPage);\n                        checkUi_searchFieldVisibility();",
+        )
+    else:
+        _apply_eol_patch(
+            dialogs_path,
+            """                        checkAutoscrollToStories(viewPage);
                     }
                 }
 
                 @Override
                 public void onScrolled(RecyclerView recyclerView, int dx, int dy) {""",
-        """                        checkAutoscrollToStories(viewPage);
+            """                        checkAutoscrollToStories(viewPage);
                         checkUi_searchFieldVisibility();
                     }
                 }
 
                 @Override
                 public void onScrolled(RecyclerView recyclerView, int dx, int dy) {""",
-        "DialogsActivity.onScrollStateChanged IDLE settle QuickBar hysteresis",
-        marker="checkAutoscrollToStories(viewPage);\n                        checkUi_searchFieldVisibility();",
-    )
+            "DialogsActivity.onScrollStateChanged IDLE settle QuickBar hysteresis",
+            marker="checkAutoscrollToStories(viewPage);\n                        checkUi_searchFieldVisibility();",
+        )
     _apply_eol_patch(
         dialogs_path,
         """                colgramQuickBarView.setOnCollapseToButtonRequested(() -> {
@@ -20398,16 +20857,41 @@ def inject_cg27_dialogs_ui_patches(repo_path):
         "DialogsActivity persist QuickBar collapse-to-button placement",
         marker="org.colgram.core.ColgramDesignConfig.setQuickBarPlacement(\n                            org.colgram.core.ColgramDesignConfig.QUICK_BAR_ACTION_BUTTON);",
     )
-    _apply_eol_patch(
-        dialogs_path,
-        """        if (filterOptions != null) {
+    if (
+        "        colgramDismissActivePopups();\n    }\n\n    @Override\n    public void onRequestPermissionsResultFragment(" in _da_search_src
+        or "        if (filterOptions != null) {\n            filterOptions.dismiss();\n        }\n    }\n\n    @Override\n    public void onRequestPermissionsResultFragment(" in _da_search_src
+    ):
+        _apply_eol_patch(
+            dialogs_path,
+            """        if (filterOptions != null) {
+            filterOptions.dismiss();
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResultFragment(""",
+            """        if (filterOptions != null) {
+            filterOptions.dismiss();
+        }
+        colgramDismissActivePopups();
+    }
+
+    @Override
+    public void onRequestPermissionsResultFragment(""",
+            "DialogsActivity.finishFragment dismiss Colgram active popups",
+            marker="        colgramDismissActivePopups();\n    }\n\n    @Override\n    public void onRequestPermissionsResultFragment(",
+        )
+    else:
+        _apply_eol_patch(
+            dialogs_path,
+            """        if (filterOptions != null) {
             filterOptions.dismiss();
         }
     }
 
     @Override
     public void onResume() {""",
-        """        if (filterOptions != null) {
+            """        if (filterOptions != null) {
             filterOptions.dismiss();
         }
         colgramDismissActivePopups();
@@ -20415,9 +20899,9 @@ def inject_cg27_dialogs_ui_patches(repo_path):
 
     @Override
     public void onResume() {""",
-        "DialogsActivity.finishFragment dismiss Colgram active popups",
-        marker="        colgramDismissActivePopups();\n    }\n\n    @Override\n    public void onResume()",
-    )
+            "DialogsActivity.finishFragment dismiss Colgram active popups",
+            marker="        colgramDismissActivePopups();\n    }\n\n    @Override\n    public void onResume()",
+        )
     _apply_eol_patch(
         dialogs_path,
         """        if (colgramProxyItem != null) {
@@ -20778,7 +21262,14 @@ def inject_cg28_visual_ui_patches(repo_path):
                 ? org.colgram.core.ColgramThemePolicy.isDarkColor(customSurf)
                 : provider.isDark();""",
         "Theme.getColor(key, provider) per-chat polarity leak fix",
-        marker="        boolean effectiveDark = customSurf != 0\n                ? org.colgram.core.ColgramThemePolicy.isDarkColor(customSurf)\n                : provider.isDark();",
+        marker=(
+            "        boolean effectiveDark = customSurf != 0\n"
+            "                ? org.colgram.core.ColgramThemePolicy.isDarkColor(customSurf)\n"
+            "                : provider.isDark();",
+            "        boolean effectiveDark = customSurf != 0\n"
+            "                ? org.colgram.core.ColgramThemePolicy.isDarkColor(customSurf)\n"
+            "                : colgramProviderDark;",
+        ),
     )
     _apply_cg28_eol(
         theme_path,
@@ -21649,6 +22140,11 @@ def inject_cg47_ghost_hardening_patches(repo_path):
             "                || object instanceof TLRPC.TL_channels_deleteMessages;\n"
             "    }"
         )
+        old_online_rpcs_134 = (
+            "                || object instanceof TLRPC.TL_messages_sendInlineBotResult\n"
+            "                || object instanceof TLRPC.TL_messages_sendVote;\n"
+            "    }"
+        )
         new_online_rpcs = (
             "                // colgram-cg47-ghost-rpcs\n"
             "                || object instanceof TLRPC.TL_messages_deleteMessages\n"
@@ -21661,11 +22157,36 @@ def inject_cg47_ghost_hardening_patches(repo_path):
             "                || object instanceof TLRPC.TL_messages_sendQuickReplyMessages\n"
             "                || object instanceof TLRPC.TL_messages_sendWebViewData\n"
             "                || object instanceof TLRPC.TL_channels_joinChannel\n"
-            "                || object instanceof TLRPC.TL_messages_importChatInvite;\n"
+            "                || object instanceof TLRPC.TL_messages_importChatInvite\n"
+            "                // colgram-cg47-seal-typing-online\n"
+            "                || object instanceof TLRPC.TL_messages_setTyping\n"
+            "                || object instanceof TLRPC.TL_messages_setEncryptedTyping\n"
+            "                // colgram-cg68-ghost-online-rpcs\n"
+            "                || object instanceof TLRPC.TL_messages_readHistory\n"
+            "                || object instanceof TLRPC.TL_channels_readHistory\n"
+            "                || object instanceof TLRPC.TL_messages_readMessageContents\n"
+            "                || object instanceof TLRPC.TL_channels_readMessageContents\n"
+            "                || object instanceof TLRPC.TL_messages_readMentions\n"
+            "                || object instanceof TLRPC.TL_messages_readDiscussion\n"
+            "                || object instanceof TLRPC.TL_messages_readSavedHistory\n"
+            "                || object instanceof TLRPC.TL_messages_readReactions\n"
+            "                || object instanceof TLRPC.TL_messages_readPollVotes\n"
+            "                || object instanceof TLRPC.TL_messages_readEncryptedHistory\n"
+            "                || object instanceof org.telegram.tgnet.tl.TL_stories.TL_stories_readStories\n"
+            "                || object instanceof org.telegram.tgnet.tl.TL_stories.TL_stories_incrementStoryViews\n"
+            "                || object instanceof org.telegram.tgnet.tl.TL_account.setPrivacy;\n"
             "    }"
         )
         if old_online_rpcs in c and "// colgram-cg47-ghost-rpcs" not in c:
             c = c.replace(old_online_rpcs, new_online_rpcs, 1)
+        elif old_online_rpcs_134 in c and "// colgram-cg47-ghost-rpcs" not in c:
+            c = c.replace(
+                old_online_rpcs_134,
+                "                || object instanceof TLRPC.TL_messages_sendInlineBotResult\n"
+                "                || object instanceof TLRPC.TL_messages_sendVote\n"
+                + new_online_rpcs,
+                1,
+            )
         old_typing_fw = (
             "        if (org.colgram.core.ColgramConfig.isGhostTypingEnabled()\n"
             "                && object instanceof TLRPC.TL_messages_setTyping) {\n"
@@ -22375,6 +22896,7 @@ def inject_cg47_seal_net_news_patches(repo_path):
                 "        }\n"
                 "        if (object instanceof TLRPC.TL_messages_reportReadMetrics\n"
                 "                && (org.colgram.core.ColgramConfig.isGhostReadEnabled()\n"
+                "                        || org.colgram.core.ColgramConfig.isGhostOnlineEnabled()\n"
                 "                        || org.colgram.core.ColgramConfig.isMaxAnonymityEnabled())) {\n"
                 "            return true;\n"
                 "        }\n"
@@ -23849,9 +24371,10 @@ def main():
         _mc_file = os.path.join(target_repo, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "MessagesController.java")
         if os.path.exists(_mc_file):
             with open(_mc_file, "r", encoding="utf-8", errors="ignore") as _f:
-                if "// colgram-cg45-responsive-short-poll" in _f.read():
+                _cg28_mc_text = _f.read()
+                if "// colgram-cg45-responsive-short-poll" in _cg28_mc_text or "// colgram-cg47-short-poll-fg-only" in _cg28_mc_text:
                     PATCH_MISSES[:] = [m for m in PATCH_MISSES if m != _cg28_short_poll_miss]
-                    print(f" [=] Already patched (CG45 responsive shortPollChannels): {_cg28_short_poll_miss}")
+                    print(f" [=] Already patched (CG45/CG47 responsive shortPollChannels): {_cg28_short_poll_miss}")
     _cg47_dc_seal_superseded = (
         ("DownloadController.java harden canDownloadMedia(TLRPC.Message)", "// colgram-cg47-candl-msg-antidelete"),
         ("DownloadController.java harden canDownloadMedia(TLRPC.Message, TLRPC.MessageMedia)", "// colgram-cg47-candl-media-antidelete"),
@@ -23903,6 +24426,15 @@ def main():
     inject_cg47_ui_storage_traffic_patches(target_repo)
     inject_cg47_ghost_hardening_patches(target_repo)
     inject_cg47_seal_net_news_patches(target_repo)
+    _cg28_short_poll_miss = "MessagesController.updateTimerProc skip shortPollChannels while mainInterfacePaused"
+    if _cg28_short_poll_miss in PATCH_MISSES:
+        _mc_file = os.path.join(target_repo, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "MessagesController.java")
+        if os.path.exists(_mc_file):
+            with open(_mc_file, "r", encoding="utf-8", errors="ignore") as _f:
+                _cg28_mc_text = _f.read()
+                if "// colgram-cg45-responsive-short-poll" in _cg28_mc_text or "// colgram-cg47-short-poll-fg-only" in _cg28_mc_text:
+                    PATCH_MISSES[:] = [m for m in PATCH_MISSES if m != _cg28_short_poll_miss]
+                    print(f" [=] Already patched (CG45/CG47 responsive shortPollChannels): {_cg28_short_poll_miss}")
     inject_cg48_startup_freeze_patches(target_repo)
     inject_cg50_fg_perf_patches(target_repo)
     inject_cg52_webview_proxy_gate_patch(target_repo)
@@ -23923,6 +24455,8 @@ def main():
     inject_cg69_avatar_reliability_patches(target_repo, eol_patch_fn=_patch_file_eol)
     from cg71_presence_power_patches import apply as inject_cg71_presence_power_patches
     inject_cg71_presence_power_patches(target_repo, eol_patch_fn=_patch_file_eol)
+    from cg72_pin_reorder_ui_patches import apply as inject_cg72_pin_reorder_ui_patches
+    inject_cg72_pin_reorder_ui_patches(target_repo, eol_patch_fn=_patch_file_eol)
     _cg65_mc_superseded = (
         ("MessagesController.getChannelDifference seed observed presence & pre-filter mentions before UI dispatch (CG30)", "COLGRAM_CG65_ANTIPING_CHDIFF_CHATS = 1"),
         ("MessagesController.getDifference seed observed presence & pre-filter mentions before UI dispatch (CG30)", "COLGRAM_CG65_ANTIPING_DIFF_CHATS_CALL = 1"),
@@ -23968,6 +24502,37 @@ def main():
     from tg_feature_unlocker import apply_auto_unlocks as inject_tg_feature_unlocks
     _tg_unlock_res = inject_tg_feature_unlocks(target_repo, manifest_path=os.path.join(root_dir, "config", "tg_feature_gates.json"), eol_patch_fn=_patch_file_eol)
     PATCH_MISSES.extend([f"tg_feature_unlocker:{m}" for m in (_tg_unlock_res.get("missed", []) + _tg_unlock_res.get("denied_refused", [])) if f"tg_feature_unlocker:{m}" not in PATCH_MISSES])
+
+    # CG72: Clear misses that were already satisfied in the final converged files.
+    _cg72_verified_superseded = (
+        (
+            "ConnectionsManager.java turbo #6",
+            os.path.join(target_repo, "TMessagesProj", "src", "main", "java", "org", "telegram", "tgnet", "ConnectionsManager.java"),
+            ("boolean effectivePush = enablePushConnection || org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled();", "// colgram-cg42-init-push-state"),
+        ),
+        (
+            "ConnectionsManager.java perfClass in native_init",
+            os.path.join(target_repo, "TMessagesProj", "src", "main", "java", "org", "telegram", "tgnet", "ConnectionsManager.java"),
+            ("int perfClass = org.colgram.core.ColgramConfig.isCloakEnabled()",),
+        ),
+        (
+            "ConnectionsManager.java sanitize device token, app/system version, and omit fake installer in init",
+            os.path.join(target_repo, "TMessagesProj", "src", "main", "java", "org", "telegram", "tgnet", "ConnectionsManager.java"),
+            ("ColgramSessionHygiene.sanitizeDeviceToken(regId)",),
+        ),
+        (
+            "Theme.java short-circuit global ThemeDelegate and avoid double colgramGuard",
+            os.path.join(target_repo, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "ActionBar", "Theme.java"),
+            ("provider.colgramDelegatesToGlobalTheme()", "boolean colgramNeedsGuard ="),
+        ),
+    )
+    for _miss_label, _target_f, _required_markers in _cg72_verified_superseded:
+        if _miss_label in PATCH_MISSES and os.path.isfile(_target_f):
+            with open(_target_f, "r", encoding="utf-8", errors="ignore") as _f:
+                _txt = _f.read()
+            if all(_m in _txt for _m in _required_markers):
+                PATCH_MISSES[:] = [m for m in PATCH_MISSES if m != _miss_label]
+                print(f" [=] Already patched (verified in final tree): {_miss_label}")
 
     unexpected = [m for m in PATCH_MISSES if m not in ALLOWED_MISSES]
     stale = [] if consolidated_applied else [m for m in ALLOWED_MISSES if m not in PATCH_MISSES]

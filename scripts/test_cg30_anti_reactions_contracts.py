@@ -25,7 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
 TEMPLATES = SCRIPTS / "templates"
 CORE = ROOT / "colgram-core" / "src" / "main" / "java" / "org" / "colgram" / "core"
-PATCH_010 = ROOT / "patches" / "010-colgram-12.10.6-consolidated.patch"
+PATCH_010 = ROOT / "patches" / "010-colgram-13.4.6-consolidated.patch"
 TG_SRC = ROOT / "Telegram-Src"
 
 if str(SCRIPTS) not in sys.path:
@@ -324,7 +324,7 @@ class Cg30AntiReactionsContractsTest(unittest.TestCase):
 
             for rel in TARGET_RELS:
                 raw = subprocess.check_output(
-                    ["git", "-C", str(TG_SRC), "show", f"f2908b14:{rel}"],
+                    ["git", "-C", str(TG_SRC), "show", f"4a0740dc:{rel}"],
                 )
                 dst = tmp_repo / rel
                 dst.parent.mkdir(parents=True, exist_ok=True)

@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "baseline_version": "12.10.6",
+  "baseline_version": "13.4.6",
   "description": "Manifest of known upstream Telegram feature gates, hard-excluded denylist entries, server-enforced registry, and verified EOL-preserving idempotent auto-unlock rules.",
   "denylist": [
     {
@@ -331,8 +331,8 @@
       ],
       "description": "Enable settings_display_passkeys client default regardless of BuildVars.DEBUG_VERSION.",
       "marker": "/* colgram-unlock: app_config_display_passkeys */",
-      "target": "    public final ConfigBoolean settingsDisplayPasskeys = ofBoolean(\"settings_display_passkeys\", BuildVars.DEBUG_VERSION ? true : false);",
-      "replacement": "    public final ConfigBoolean settingsDisplayPasskeys = ofBoolean(\"settings_display_passkeys\", true); /* colgram-unlock: app_config_display_passkeys */"
+      "target": "    public final ConfigBoolean settingsDisplayPasskeys = ConfigBoolean.builder().name(\"settings_display_passkeys\").defaultValue(BuildVars.DEBUG_VERSION).build(registry);",
+      "replacement": "    public final ConfigBoolean settingsDisplayPasskeys = ConfigBoolean.builder().name(\"settings_display_passkeys\").defaultValue(true).build(registry); /* colgram-unlock: app_config_display_passkeys */"
     },
     {
       "id": "app_config_primary_edited_date",
@@ -345,8 +345,8 @@
       ],
       "description": "Enable message_primary_edited_date client default to display edit timestamp directly in message bubbles.",
       "marker": "/* colgram-unlock: app_config_primary_edited_date */",
-      "target": "    public final ConfigBoolean messagePrimaryEditedDate = ofBoolean(\"message_primary_edited_date\", false);",
-      "replacement": "    public final ConfigBoolean messagePrimaryEditedDate = ofBoolean(\"message_primary_edited_date\", true); /* colgram-unlock: app_config_primary_edited_date */"
+      "target": "    public final ConfigBoolean messagePrimaryEditedDate = ConfigBoolean.builder().name(\"message_primary_edited_date\").build(registry);",
+      "replacement": "    public final ConfigBoolean messagePrimaryEditedDate = ConfigBoolean.builder().name(\"message_primary_edited_date\").defaultValue(true).build(registry); /* colgram-unlock: app_config_primary_edited_date */"
     },
     {
       "id": "profile_note_keep_links",

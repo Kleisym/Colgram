@@ -115,8 +115,8 @@ import org.telegram.ui.Components.blur3.ViewGroupPartRenderer;
 import org.telegram.ui.Components.blur3.capture.IBlur3Capture;
 import org.telegram.ui.Components.blur3.drawable.BlurredBackgroundDrawable;
 import org.telegram.ui.Components.blur3.drawable.color.impl.BlurredBackgroundProviderImpl;
-import org.telegram.ui.Components.blur3.source.BlurredBackgroundSourceColor;
-import org.telegram.ui.Components.blur3.source.BlurredBackgroundSourceRenderNode;
+import org.telegram.utils.glass.source.GlassSourceColor;
+import org.telegram.utils.glass.source.GlassSourceRenderNode;
 import org.telegram.ui.Components.chat.ViewPositionWatcher;
 
 import java.util.ArrayList;
@@ -611,7 +611,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
     private ExpandToggleIconView expandIconView;
     private @Nullable BlurredBackgroundWithFadeDrawable headerFadeDrawable;
     private @Nullable BlurredBackgroundDrawable headerFadeInnerBg;
-    private @Nullable BlurredBackgroundSourceColor iBlur3SourceColor;
+    private @Nullable GlassSourceColor iBlur3SourceColor;
 
     private LinearLayout searchBarContainer;
     private GradientDrawable searchBarBg;
@@ -642,8 +642,8 @@ public class ColgramNewsFeedActivity extends BaseFragment
 
     /* Native Telegram Blur3 / Liquid Glass */
     private final @Nullable DownscaleScrollableNoiseSuppressor scrollableViewNoiseSuppressor;
-    private final @Nullable BlurredBackgroundSourceRenderNode iBlur3SourceGlassFrosted;
-    private final @Nullable BlurredBackgroundSourceRenderNode iBlur3SourceGlass;
+    private final @Nullable GlassSourceRenderNode iBlur3SourceGlassFrosted;
+    private final @Nullable GlassSourceRenderNode iBlur3SourceGlass;
     private IBlur3Capture iBlur3Capture;
     private final ArrayList<RectF> iBlur3Positions = new ArrayList<>();
     private final RectF iBlur3PositionActionBar = new RectF();
@@ -666,8 +666,8 @@ public class ColgramNewsFeedActivity extends BaseFragment
         super(args);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             scrollableViewNoiseSuppressor = new DownscaleScrollableNoiseSuppressor();
-            iBlur3SourceGlassFrosted = new BlurredBackgroundSourceRenderNode(null);
-            iBlur3SourceGlass = new BlurredBackgroundSourceRenderNode(null);
+            iBlur3SourceGlassFrosted = new GlassSourceRenderNode(null);
+            iBlur3SourceGlass = new GlassSourceRenderNode(null);
         } else {
             scrollableViewNoiseSuppressor = null;
             iBlur3SourceGlassFrosted = null;
@@ -1145,7 +1145,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
     }
 
     @Override
-    public BlurredBackgroundSourceRenderNode getGlassSource() {
+    public GlassSourceRenderNode getGlassSource() {
         return iBlur3SourceGlass;
     }
 
@@ -1389,7 +1389,6 @@ public class ColgramNewsFeedActivity extends BaseFragment
                 super.dispatchDraw(canvas);
             }
 
-            @Override
             public void drawBlurRect(Canvas canvas, float y, Rect rectTmp, Paint blurScrimPaint, boolean top) {
                 if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q
                         || !SharedConfig.chatBlurEnabled()
@@ -1561,7 +1560,7 @@ public class ColgramNewsFeedActivity extends BaseFragment
         iBlur3Capture = new ViewGroupPartRenderer(listView, rootContainer, listView::drawChild);
 
         /* Real Liquid Glass Blur3 Factories (API 31+, graceful GradientDrawable fallback below API 31) */
-        iBlur3SourceColor = new BlurredBackgroundSourceColor();
+        iBlur3SourceColor = new GlassSourceColor();
         iBlur3SourceColor.setColor(Theme.getColor(Theme.key_windowBackgroundWhite, resourceProvider));
         final ViewPositionWatcher viewPositionWatcher = new ViewPositionWatcher(rootContainer);
         BlurredBackgroundDrawableViewFactory iBlur3FactoryGlass = null;
@@ -1960,7 +1959,22 @@ public class ColgramNewsFeedActivity extends BaseFragment
                 LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT,
                 Gravity.TOP | Gravity.CENTER_HORIZONTAL, 16, 0, 16, 0));
 
-        actionBar.setDrawBlurBackground(rootContainer);
+        actionBar.setDrawBlurBackground((canvas, y, rectTmp, blurScrimPaint) -> {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q
+                    || !SharedConfig.chatBlurEnabled()
+                    || iBlur3SourceGlassFrosted == null) {
+                canvas.drawRect(rectTmp, blurScrimPaint);
+                return;
+            }
+            canvas.save();
+            canvas.translate(0, -y);
+            iBlur3SourceGlassFrosted.draw(canvas, rectTmp.left, rectTmp.top + y, rectTmp.right, rectTmp.bottom + y);
+            canvas.restore();
+            final int oldScrimAlpha = blurScrimPaint.getAlpha();
+            blurScrimPaint.setAlpha(ChatActivity.ACTION_BAR_BLUR_ALPHA);
+            canvas.drawRect(rectTmp, blurScrimPaint);
+            blurScrimPaint.setAlpha(oldScrimAlpha);
+        });
         actionBar.setAdaptiveBackground(listView);
 
         statusBarTop = AndroidUtilities.statusBarHeight;

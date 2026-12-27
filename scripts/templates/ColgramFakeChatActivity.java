@@ -102,7 +102,7 @@ import org.telegram.messenger.FileLoader;
 import org.telegram.messenger.FileLog;
 import org.telegram.messenger.ImageLoader;
 import org.telegram.messenger.ImageLocation;
-import org.telegram.messenger.CodeHighlighting;
+import org.telegram.utils.code.highlight.CodeHighlighting;
 import org.telegram.messenger.LiteMode;
 import org.telegram.messenger.LocaleController;
 import org.telegram.messenger.MediaController;
@@ -159,7 +159,7 @@ import org.telegram.ui.Components.EmojiView;
 import org.telegram.ui.Components.ItemOptions;
 import org.telegram.ui.Components.LayoutHelper;
 import org.telegram.ui.Components.MessageBackgroundDrawable;
-import org.telegram.ui.Components.MotionBackgroundDrawable;
+import org.telegram.utils.wallpaper.drawable.MotionBackgroundDrawable;
 import org.telegram.ui.Components.PopupSwipeBackLayout;
 import org.telegram.ui.Components.QuoteSpan;
 import org.telegram.ui.Components.Reactions.ReactionsLayoutInBubble;
@@ -183,9 +183,9 @@ import org.telegram.ui.Components.blur3.ViewGroupPartRenderer;
 import org.telegram.ui.Components.blur3.capture.IBlur3Capture;
 import org.telegram.ui.Components.blur3.drawable.BlurredBackgroundDrawable;
 import org.telegram.ui.Components.blur3.drawable.color.impl.BlurredBackgroundProviderImpl;
-import org.telegram.ui.Components.blur3.source.BlurredBackgroundSourceBitmap;
-import org.telegram.ui.Components.blur3.source.BlurredBackgroundSourceColor;
-import org.telegram.ui.Components.blur3.source.BlurredBackgroundSourceRenderNode;
+import org.telegram.utils.glass.source.GlassSourceBitmap;
+import org.telegram.utils.glass.source.GlassSourceColor;
+import org.telegram.utils.glass.source.GlassSourceRenderNode;
 import org.telegram.ui.Components.blur3.utils.Blur3Utils;
 import org.telegram.ui.Components.chat.ViewPositionWatcher;
 import org.telegram.ui.Components.inset.WindowInsetsStateHolder;
@@ -455,8 +455,8 @@ public class ColgramFakeChatActivity extends BaseFragment
     private boolean fakeServerWallpaperMotion;
     private boolean fakeWallpaperHostActive;
     private int fakeWallpaperLoadGen;
-    private BlurredBackgroundSourceColor glassSource;
-    private BlurredBackgroundSourceRenderNode glassRenderNode;
+    private GlassSourceColor glassSource;
+    private GlassSourceRenderNode glassRenderNode;
     private DownscaleScrollableNoiseSuppressor fakeNoiseSuppressor;
     private IBlur3Capture fakeBlurCapture;
     private ViewPositionWatcher glassViewPositionWatcher;
@@ -604,7 +604,7 @@ public class ColgramFakeChatActivity extends BaseFragment
     private View scrimDimView;
     private View scrimFocusView;
     private Bitmap scrimBlurBgBitmap;
-    private final BlurredBackgroundSourceBitmap scrimBlur3SourceBitmap = new BlurredBackgroundSourceBitmap();
+    private final GlassSourceBitmap scrimBlur3SourceBitmap = new GlassSourceBitmap();
     private final BlurredBackgroundDrawableViewFactory scrimBlur3Factory = new BlurredBackgroundDrawableViewFactory(scrimBlur3SourceBitmap);
     private final List<View> activeReactionBursts = new ArrayList<>();
     private boolean pendingEmojiReplace;
@@ -1003,14 +1003,14 @@ public class ColgramFakeChatActivity extends BaseFragment
         fakeBlurPositions.add(fakeBlurBottomRect);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && SharedConfig.chatBlurEnabled()) {
             fakeNoiseSuppressor = new DownscaleScrollableNoiseSuppressor();
-            glassRenderNode = new BlurredBackgroundSourceRenderNode(null);
+            glassRenderNode = new GlassSourceRenderNode(null);
             glassRenderNode.setScrollableNoiseSuppressor(fakeNoiseSuppressor, DownscaleScrollableNoiseSuppressor.DRAW_GLASS);
             glassFactory = new BlurredBackgroundDrawableViewFactory(glassRenderNode);
             glassFactory.setLiquidGlassEffectAllowed(LiteMode.isEnabled(LiteMode.FLAG_LIQUID_GLASS));
         } else {
             fakeNoiseSuppressor = null;
             glassRenderNode = null;
-            glassSource = new BlurredBackgroundSourceColor();
+            glassSource = new GlassSourceColor();
             glassSource.setColor(0x00000000);
             glassFactory = new BlurredBackgroundDrawableViewFactory(glassSource);
         }

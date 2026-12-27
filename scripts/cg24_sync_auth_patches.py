@@ -196,8 +196,20 @@ def _patch_connections_and_presence(repo_path: str, eol_patch_fn) -> None:
     )
 
     # 4. Trigger Always-Online tick & pending Ghost-Off read flush upon ConnectionStateConnected
-    _eol_replace(
+    _upgrade_or_patch(
         cm_path,
+        [
+            (
+                "    public static void onConnectionStateChanged(final int state, final int currentAccount) {\n"
+                "        if (ColgramGuestProxyService.inProbeProcess()) return;\n"
+                "        AndroidUtilities.runOnUIThread(() -> {\n"
+                "            getInstance(currentAccount).connectionState = state;\n"
+                "            FeedReports.connectionChanged(currentAccount, state); // reads in flight at a drop (O7)\n"
+                "            AccountInstance.getInstance(currentAccount).getNotificationCenter().postNotificationName(NotificationCenter.didUpdateConnectionState);\n"
+                "        });\n"
+                "    }"
+            ),
+        ],
         (
             "    public static void onConnectionStateChanged(final int state, final int currentAccount) {\n"
             "        if (ColgramGuestProxyService.inProbeProcess()) return;\n"
@@ -219,6 +231,7 @@ def _patch_connections_and_presence(repo_path: str, eol_patch_fn) -> None:
             "        }\n"
             "        AndroidUtilities.runOnUIThread(() -> {\n"
             "            getInstance(currentAccount).connectionState = state;\n"
+            "            FeedReports.connectionChanged(currentAccount, state); // reads in flight at a drop (O7)\n"
             "            AccountInstance.getInstance(currentAccount).getNotificationCenter().postNotificationName(NotificationCenter.didUpdateConnectionState);\n"
             "        });\n"
             "    }"
@@ -851,8 +864,38 @@ def _patch_deleted_reply(repo_path: str, eol_patch_fn) -> None:
     )
 
     # 1C. ChatActivity: strip leading blockquote prefix in reply-bar preview when replying to a deleted-reply (BUG 4C)
-    _eol_replace(
+    _upgrade_or_patch(
         chat_path,
+        [
+            (
+                "                } else if (messageObjectToReply.messageText != null || messageObjectToReply.caption != null) {\n"
+                "                    CharSequence mess = new SpannableStringBuilder(messageObjectToReply.caption != null ? messageObjectToReply.caption : messageObjectToReply.messageText);\n"
+                "                    mess = FormattedDateSpan.restoreFormatedDateEntities(mess);\n"
+                "                    sourceText = mess;\n"
+                "                    if (mess.length() > 150) {\n"
+                "                        mess = mess.subSequence(0, 150);\n"
+                "                    }\n"
+                "                    mess = AndroidUtilities.replaceNewLines(mess);\n"
+                "                    if (mess instanceof Spannable) {\n"
+                "                        // big emoji-only messages carry large emoji spans and lottie-frame spans, re-create them at reply size\n"
+                "                        final Spannable spannable = (Spannable) mess;\n"
+                "                        for (Emoji.EmojiSpan span : spannable.getSpans(0, spannable.length(), Emoji.EmojiSpan.class)) {\n"
+                "                            spannable.removeSpan(span);\n"
+                "                        }\n"
+                "                        for (AnimatedEmojiSpan span : spannable.getSpans(0, spannable.length(), AnimatedEmojiSpan.class)) {\n"
+                "                            if (span.standard) {\n"
+                "                                spannable.removeSpan(span);\n"
+                "                            }\n"
+                "                        }\n"
+                "                    }\n"
+                "                    mess = Emoji.replaceEmoji(mess, replyObjectTextView.getPaint().getFontMetricsInt(), false);\n"
+                "                    if (messageObjectToReply.messageOwner != null && messageObjectToReply.messageOwner.entities != null) {\n"
+                "                        mess = MessageObject.replaceAnimatedEmoji(mess, messageObjectToReply.messageOwner.entities, replyObjectTextView.getPaint().getFontMetricsInt());\n"
+                "                    }\n"
+                "                    replyObjectText = mess;\n"
+                "                }"
+            ),
+        ],
         (
             "                } else if (messageObjectToReply.messageText != null || messageObjectToReply.caption != null) {\n"
             "                    CharSequence mess = new SpannableStringBuilder(messageObjectToReply.caption != null ? messageObjectToReply.caption : messageObjectToReply.messageText);\n"
@@ -900,6 +943,18 @@ def _patch_deleted_reply(repo_path: str, eol_patch_fn) -> None:
             "                        mess = mess.subSequence(0, 150);\n"
             "                    }\n"
             "                    mess = AndroidUtilities.replaceNewLines(mess);\n"
+            "                    if (mess instanceof Spannable) {\n"
+            "                        // big emoji-only messages carry large emoji spans and lottie-frame spans, re-create them at reply size\n"
+            "                        final Spannable spannable = (Spannable) mess;\n"
+            "                        for (Emoji.EmojiSpan span : spannable.getSpans(0, spannable.length(), Emoji.EmojiSpan.class)) {\n"
+            "                            spannable.removeSpan(span);\n"
+            "                        }\n"
+            "                        for (AnimatedEmojiSpan span : spannable.getSpans(0, spannable.length(), AnimatedEmojiSpan.class)) {\n"
+            "                            if (span.standard) {\n"
+            "                                spannable.removeSpan(span);\n"
+            "                            }\n"
+            "                        }\n"
+            "                    }\n"
             "                    mess = Emoji.replaceEmoji(mess, replyObjectTextView.getPaint().getFontMetricsInt(), false);\n"
             "                    if (!colgramStrippedLeadingQuote && messageObjectToReply.messageOwner != null && messageObjectToReply.messageOwner.entities != null) {\n"
             "                        mess = MessageObject.replaceAnimatedEmoji(mess, messageObjectToReply.messageOwner.entities, replyObjectTextView.getPaint().getFontMetricsInt());\n"
@@ -2802,8 +2857,28 @@ def _patch_media_edit_history_and_symbiosis(repo_path: str, eol_patch_fn) -> Non
     )
 
     # S7b: Voluntary channel/group leave on another device (chat.left && !chat.kicked) syncs cleanly instead of ghost-retaining
-    _eol_replace(
+    _upgrade_or_patch(
         mc_path,
+        [
+            (
+                "                            } else if (ChatObject.isNotInChat(chat) && dialog != null && !isNewsOnlyDialog(dialog.id) && (promoDialog == null || promoDialog.id != dialog.id)) {\n"
+                "                                if (org.colgram.core.ColgramConfig.isAntiDeleteEnabled()) {\n"
+                "                                    org.colgram.core.ColgramHookHandler.hookShouldPreventDialogDelete(currentAccount, dialog.id, chat.title, isDialogMuted(dialog.id, 0));\n"
+                "                                } else {\n"
+                "                                    deleteDialog(dialog.id, 0);\n"
+                "                                }\n"
+                "                            }"
+            ),
+            (
+                "                            } else if (ChatObject.isNotInChat(chat) && dialog != null && !isNewsOnlyDialog(dialog.id) && (promoDialog == null || promoDialog.id != dialog.id)) {\n"
+                "                                if (org.colgram.core.ColgramConfig.isAntiDeleteEnabled()) {\n"
+                "                                    org.colgram.core.ColgramHookHandler.hookShouldPreventDialogDelete(dialog.id, chat.title);\n"
+                "                                } else {\n"
+                "                                    deleteDialog(dialog.id, 0);\n"
+                "                                }\n"
+                "                            }"
+            ),
+        ],
         (
             "                            } else if (ChatObject.isNotInChat(chat) && dialog != null && (promoDialog == null || promoDialog.id != dialog.id)) {\n"
             "                                if (org.colgram.core.ColgramConfig.isAntiDeleteEnabled()) {\n"
@@ -2814,9 +2889,9 @@ def _patch_media_edit_history_and_symbiosis(repo_path: str, eol_patch_fn) -> Non
             "                            }"
         ),
         (
-            "                            } else if (ChatObject.isNotInChat(chat) && dialog != null && (promoDialog == null || promoDialog.id != dialog.id)) {\n"
+            "                            } else if (ChatObject.isNotInChat(chat) && dialog != null && !isNewsOnlyDialog(dialog.id) && (promoDialog == null || promoDialog.id != dialog.id)) {\n"
             "                                if (org.colgram.core.ColgramConfig.isAntiDeleteEnabled() && (chat.kicked || chat instanceof TLRPC.TL_channelForbidden)) {\n"
-            "                                    org.colgram.core.ColgramHookHandler.hookShouldPreventDialogDelete(dialog.id, chat.title);\n"
+            "                                    org.colgram.core.ColgramHookHandler.hookShouldPreventDialogDelete(currentAccount, dialog.id, chat.title, isDialogMuted(dialog.id, 0));\n"
             "                                } else {\n"
             "                                    deleteDialog(dialog.id, 0);\n"
             "                                }\n"

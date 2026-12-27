@@ -56,7 +56,7 @@ import org.colgram.core.ColgramConfig;
 import org.colgram.core.ColgramForegroundService;
 import org.colgram.core.ColgramPowerGuard;
 import org.telegram.messenger.AndroidUtilities;
-import org.telegram.messenger.CodeHighlighting;
+import org.telegram.utils.code.highlight.CodeHighlighting;
 import org.telegram.messenger.ColgramNativeColemailerBridge;
 import org.telegram.messenger.Emoji;
 import org.telegram.messenger.FileLog;

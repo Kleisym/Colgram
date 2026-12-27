@@ -122,11 +122,18 @@ def _patch_login_activity(repo_path: str, eol_patch_fn) -> None:
                         } else if (error != null && error.text != null) {""",
         "LoginActivitySmsView problem-click resendCode handle auth_SentCode",
     )
-    _patch_eol_variants(
-        eol_patch_fn,
-        login_act,
-        [
-            """                nextPressed = false;
+    _sms_resend_norm = ""
+    if os.path.exists(login_act):
+        with open(login_act, "r", encoding="utf-8", errors="ignore") as _f:
+            _sms_resend_norm = _f.read().replace("\r\n", "\n")
+    # Upstream 13.4.6 already handles TL_auth_sentCode and TL_auth_sentCodePaymentRequired -> VIEW_PAY safely;
+    # do NOT widen that instanceof to TLRPC.auth_SentCode or it would swallow payment-required responses.
+    if "else if (response instanceof TLRPC.TL_auth_sentCodePaymentRequired)" not in _sms_resend_norm:
+        _patch_eol_variants(
+            eol_patch_fn,
+            login_act,
+            [
+                """                nextPressed = false;
                 if (error == null) {
                     nextCodeParams = params;
                     nextCodeAuth = (TLRPC.TL_auth_sentCode) response;
@@ -136,9 +143,9 @@ def _patch_login_activity(repo_path: str, eol_patch_fn) -> None:
                         nextType = AUTH_TYPE_WORD;
                     }
                     fillNextCodeParams(nextCodeParams, nextCodeAuth);
-                } else {"""
-        ],
-        """                nextPressed = false;
+                } else {""",
+            ],
+            """                nextPressed = false;
                 if (error == null) {
                     if (response instanceof TLRPC.auth_SentCode) {
                         nextCodeParams = params;
@@ -151,8 +158,8 @@ def _patch_login_activity(repo_path: str, eol_patch_fn) -> None:
                         fillNextCodeParams(nextCodeParams, nextCodeAuth);
                     }
                 } else {""",
-        "LoginActivitySmsView.resendCode handle auth_SentCode",
-    )
+            "LoginActivitySmsView.resendCode handle auth_SentCode",
+        )
     _patch_eol_variants(
         eol_patch_fn,
         login_act,
@@ -385,6 +392,35 @@ def _patch_login_activity(repo_path: str, eol_patch_fn) -> None:
         [
             """            TextView textView = new TextView(context);
             textView.setText(getString(R.string.SMSFeeTitle));
+            ThemeBind.textColor(textView, Theme.key_windowBackgroundWhiteBlackText);
+            textView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 20);
+            textView.setTypeface(AndroidUtilities.bold());
+            textView.setGravity(Gravity.CENTER);
+            topView.addView(textView, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.TOP | Gravity.CENTER_HORIZONTAL, 16, 152, 16, 0));
+
+            cells[0] = new ExplainStarsSheet.FeatureCell(context, ExplainStarsSheet.FeatureCell.STYLE_SHEET, resourceProvider);
+            cells[0].set(R.drawable.menu_high_price, getString(R.string.SMSFee1Title), getString(R.string.SMSFee1Text));
+            addView(cells[0], LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.FILL_HORIZONTAL | Gravity.TOP, 0, 0, 0, 6));
+
+            cells[1] = new ExplainStarsSheet.FeatureCell(context, ExplainStarsSheet.FeatureCell.STYLE_SHEET, resourceProvider);
+            cells[1].set(R.drawable.menu_feature_code, getString(R.string.SMSFee2Title), getString(R.string.SMSFee2Text));
+            addView(cells[1], LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.FILL_HORIZONTAL | Gravity.TOP, 0, 0, 0, 6));
+
+            cells[2] = new ExplainStarsSheet.FeatureCell(context, ExplainStarsSheet.FeatureCell.STYLE_SHEET, resourceProvider);
+            cells[2].set(R.drawable.menu_feature_hands, AndroidUtilities.replaceArrows(replaceSingleTag(getString(R.string.SMSFee3Title), () -> {
+                final PremiumPreviewFragment fragment = new PremiumPreviewFragment("sms");
+                fragment.setCurrentAccount(currentAccount);
+                presentFragment(fragment);
+            }), true, dp(8f / 3f), dp(1)), getString(R.string.SMSFee3Text));
+            addView(cells[2], LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.FILL_HORIZONTAL | Gravity.TOP, 0, 0, 0, 6));
+
+            addView(new Space(context), LayoutHelper.createLinear(0, 0, 1, Gravity.FILL));
+
+            button = new ButtonWithCounterView(context, null).setRound();
+            button.setLoading(true);
+            addView(button, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 48, Gravity.FILL_HORIZONTAL, 0, 16, 0, 16));""",
+            """            TextView textView = new TextView(context);
+            textView.setText(getString(R.string.SMSFeeTitle));
             textView.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText));
             textView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 20);
             textView.setTypeface(AndroidUtilities.bold());
@@ -411,12 +447,12 @@ def _patch_login_activity(repo_path: str, eol_patch_fn) -> None:
 
             button = new ButtonWithCounterView(context, null).setRound();
             button.setLoading(true);
-            addView(button, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 48, Gravity.FILL_HORIZONTAL, 0, 16, 0, 16));"""
+            addView(button, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 48, Gravity.FILL_HORIZONTAL, 0, 16, 0, 16));""",
         ],
         """            TextView textView = new TextView(context);
             titleTextView = textView;
             textView.setText(getString(R.string.SMSFeeTitle));
-            textView.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText));
+            ThemeBind.textColor(textView, Theme.key_windowBackgroundWhiteBlackText);
             textView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 20);
             textView.setTypeface(AndroidUtilities.bold());
             textView.setGravity(Gravity.CENTER);
@@ -509,42 +545,51 @@ def _patch_login_activity(repo_path: str, eol_patch_fn) -> None:
             for (int i = 0; i < countryButton.getChildCount(); i++) {""",
         "PhoneView.updateColors refresh colgramEgressBanner",
     )
+    _phone_on_attach_norm = ""
+    if os.path.exists(login_act):
+        with open(login_act, "r", encoding="utf-8", errors="ignore") as _f:
+            _phone_on_attach_norm = _f.read().replace("\r\n", "\n")
+    _phone_obs_call = (
+        "NotificationCenter.getGlobalInstance().addWeakObserver(this, NotificationCenter.emojiLoaded);"
+        if "addWeakObserver(this, NotificationCenter.emojiLoaded);" in _phone_on_attach_norm
+        else "NotificationCenter.getGlobalInstance().addObserver(this, NotificationCenter.emojiLoaded);"
+    )
     _patch_eol_variants(
         eol_patch_fn,
         login_act,
         [
-            """        @Override
-        protected void onAttachedToWindow() {
+            f"""        @Override
+        protected void onAttachedToWindow() {{
             super.onAttachedToWindow();
-            NotificationCenter.getGlobalInstance().addObserver(this, NotificationCenter.emojiLoaded);
-        }""",
-            """        public void refreshColgramEgressBanner() {
+            {_phone_obs_call}
+        }}""",
+            f"""        public void refreshColgramEgressBanner() {{
             ColgramLoginPayHelper.updatePhoneEgressBanner(colgramEgressBanner);
-        }
+        }}
 
         @Override
-        public void onShow() {
+        public void onShow() {{
             super.onShow();
             refreshColgramEgressBanner();
-        }
+        }}
 
         @Override
-        protected void onAttachedToWindow() {
+        protected void onAttachedToWindow() {{
             super.onAttachedToWindow();
-            NotificationCenter.getGlobalInstance().addObserver(this, NotificationCenter.emojiLoaded);
+            {_phone_obs_call}
             refreshColgramEgressBanner();
-        }""",
+        }}""",
         ],
-        """        public void refreshColgramEgressBanner() {
+        f"""        public void refreshColgramEgressBanner() {{
             ColgramLoginPayHelper.updatePhoneEgressBanner(colgramEgressBanner);
-        }
+        }}
 
         @Override
-        protected void onAttachedToWindow() {
+        protected void onAttachedToWindow() {{
             super.onAttachedToWindow();
-            NotificationCenter.getGlobalInstance().addObserver(this, NotificationCenter.emojiLoaded);
+            {_phone_obs_call}
             refreshColgramEgressBanner();
-        }""",
+        }}""",
         "PhoneView refresh colgramEgressBanner onAttachedToWindow",
     )
     _patch_eol_variants(

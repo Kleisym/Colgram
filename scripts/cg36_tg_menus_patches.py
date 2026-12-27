@@ -126,6 +126,43 @@ def _patch_message_seen_view(repo_path: str, eol_patch_fn=None) -> bool:
                 "        drawable.setColorFilter(new PorterDuffColorFilter(Theme.getColor(Theme.key_actionBarDefaultSubmenuItemIcon), PorterDuff.Mode.MULTIPLY));\n"
                 "        iconView.setImageDrawable(drawable);"
             ),
+            (
+                "    FlickerLoadingView flickerLoadingView;\n"
+                "\n"
+                "    public MessageSeenView(@NonNull Context context, int currentAccount, MessageObject messageObject, TLRPC.Chat chat) {\n"
+                "        super(context);\n"
+                "        this.currentAccount = currentAccount;\n"
+                "        isVoice = (messageObject.isRoundVideo() || messageObject.isVoice());\n"
+                "        flickerLoadingView = new FlickerLoadingView(context);\n"
+                "        flickerLoadingView.setColors(Theme.key_actionBarDefaultSubmenuBackground, Theme.key_listSelector, -1);\n"
+                "        flickerLoadingView.setViewType(FlickerLoadingView.MESSAGE_SEEN_TYPE);\n"
+                "        flickerLoadingView.setIsSingleCell(false);\n"
+                "        addView(flickerLoadingView, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, LayoutHelper.MATCH_PARENT));\n"
+                "\n"
+                "        titleView = new SimpleTextView(context);\n"
+                "        titleView.setTextSize(16);\n"
+                "        titleView.setEllipsizeByGradient(true);\n"
+                "        titleView.setRightPadding(AndroidUtilities.dp(62));\n"
+                "\n"
+                "        addView(titleView, LayoutHelper.createFrame(0, LayoutHelper.WRAP_CONTENT, Gravity.LEFT | Gravity.CENTER_VERTICAL, 40, 0, 0, 0));\n"
+                "\n"
+                "        avatarsImageView = new AvatarsImageView(context, false);\n"
+                "        avatarsImageView.setStyle(AvatarsDrawable.STYLE_MESSAGE_SEEN);\n"
+                "        avatarsImageView.setAvatarsTextSize(AndroidUtilities.dp(22));\n"
+                "        addView(avatarsImageView, LayoutHelper.createFrame(24 + 12 + 12 + 8, LayoutHelper.MATCH_PARENT, Gravity.RIGHT | Gravity.CENTER_VERTICAL, 0, 0, 0, 0));\n"
+                "\n"
+                "        ThemeBind.textColor(titleView, Theme.key_actionBarDefaultSubmenuItem);\n"
+                "\n"
+                "        TLRPC.TL_messages_getMessageReadParticipants req = new TLRPC.TL_messages_getMessageReadParticipants();\n"
+                "        req.msg_id = messageObject.getId();\n"
+                "        req.peer = MessagesController.getInstance(currentAccount).getInputPeer(messageObject.getDialogId());\n"
+                "\n"
+                "        iconView = new ImageView(context);\n"
+                "        addView(iconView, LayoutHelper.createFrame(24, 24, Gravity.LEFT | Gravity.CENTER_VERTICAL, 11, 0, 0, 0));\n"
+                "        Drawable drawable = ContextCompat.getDrawable(context, isVoice ? R.drawable.msg_played : R.drawable.msg_seen).mutate();\n"
+                "        ThemeBind.drawableColorFilter(this, drawable, Theme.key_actionBarDefaultSubmenuItemIcon, PorterDuff.Mode.MULTIPLY);\n"
+                "        iconView.setImageDrawable(drawable);"
+            ),
         ],
         (
             "    // COLGRAM_CG36_SEEN_VIEW_THEME = 1\n"
@@ -159,12 +196,12 @@ def _patch_message_seen_view(repo_path: str, eol_patch_fn=None) -> bool:
             "        avatarsImageView.setAvatarsTextSize(AndroidUtilities.dp(22));\n"
             "        addView(avatarsImageView, LayoutHelper.createFrame(24 + 12 + 12 + 8, LayoutHelper.MATCH_PARENT, Gravity.RIGHT | Gravity.CENTER_VERTICAL, 0, 0, 0, 0));\n"
             "\n"
-            "        titleView.setTextColor(Theme.getColor(Theme.key_actionBarDefaultSubmenuItem, resourcesProvider));\n"
+            "        ThemeBind.textColor(titleView, Theme.key_actionBarDefaultSubmenuItem, resourcesProvider);\n"
             "\n"
             "        iconView = new ImageView(context);\n"
             "        addView(iconView, LayoutHelper.createFrame(24, 24, Gravity.LEFT | Gravity.CENTER_VERTICAL, 11, 0, 0, 0));\n"
             "        Drawable drawable = ContextCompat.getDrawable(context, isVoice ? R.drawable.msg_played : R.drawable.msg_seen).mutate();\n"
-            "        drawable.setColorFilter(new PorterDuffColorFilter(Theme.getColor(Theme.key_actionBarDefaultSubmenuItemIcon, resourcesProvider), PorterDuff.Mode.MULTIPLY));\n"
+            "        ThemeBind.drawableColorFilter(this, drawable, Theme.key_actionBarDefaultSubmenuItemIcon, resourcesProvider, PorterDuff.Mode.MULTIPLY);\n"
             "        iconView.setImageDrawable(drawable);"
         ),
         "MessageSeenView.java add ResourcesProvider constructor & themed colors (CG36)",
@@ -176,10 +213,12 @@ def _patch_message_seen_view(repo_path: str, eol_patch_fn=None) -> bool:
     changed |= _patch_variants(
         path,
         [
+            "        setBackground(Theme.createRadSelectorDrawable(themedSelectorColor = Theme.getColor(Theme.key_dialogButtonSelector), 6, 0));",
             "        setBackground(Theme.createRadSelectorDrawable(Theme.getColor(Theme.key_dialogButtonSelector), 6, 0));",
         ],
         "        // COLGRAM_CG36_SEEN_RADIUS = 1\n"
-        "        setBackground(Theme.createRadSelectorDrawable(Theme.getColor(Theme.key_dialogButtonSelector, resourcesProvider), 12, 0));",
+        "        ThemeBind.clear(this);\n"
+        "        setBackground(Theme.createRadSelectorDrawable(themedSelectorColor = Theme.getColor(Theme.key_dialogButtonSelector, resourcesProvider), 12, 0));",
         "MessageSeenView.java match 12dp Liquid Glass popup top selector radius (CG36)",
         marker="COLGRAM_CG36_SEEN_RADIUS = 1",
         eol_patch_fn=eol_patch_fn,
@@ -340,6 +379,29 @@ def _patch_message_seen_view(repo_path: str, eol_patch_fn=None) -> bool:
                 "            nameView.setTextSize(16);\n"
                 "            nameView.setEllipsizeByGradient(!LocaleController.isRTL);\n"
                 "            nameView.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);\n"
+                "            ThemeBind.textColor(nameView, Theme.key_actionBarDefaultSubmenuItem);\n"
+                "            nameView.setGravity(LocaleController.isRTL ? Gravity.RIGHT : Gravity.LEFT);\n"
+                "\n"
+                "            statusBadgeComponent = new StatusBadgeComponent(this);\n"
+                "            nameView.setDrawablePadding(AndroidUtilities.dp(3));\n"
+                "\n"
+                "            readView = new TextView(context);\n"
+                "            readView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13);\n"
+                "            readView.setLines(1);\n"
+                "            readView.setEllipsize(TextUtils.TruncateAt.END);\n"
+                "            readView.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);\n"
+                "            ThemeBind.textColor(readView, Theme.key_windowBackgroundWhiteGrayText);"
+            ),
+            (
+                "        public UserCell(Context context) {\n"
+                "            super(context);\n"
+                "            avatarImageView = new BackupImageView(context);\n"
+                "            avatarImageView.setRoundRadius(AndroidUtilities.dp(18));\n"
+                "\n"
+                "            nameView = new SimpleTextView(context);\n"
+                "            nameView.setTextSize(16);\n"
+                "            nameView.setEllipsizeByGradient(!LocaleController.isRTL);\n"
+                "            nameView.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);\n"
                 "            nameView.setTextColor(Theme.getColor(Theme.key_actionBarDefaultSubmenuItem));\n"
                 "            nameView.setGravity(LocaleController.isRTL ? Gravity.RIGHT : Gravity.LEFT);\n"
                 "\n"
@@ -365,6 +427,7 @@ def _patch_message_seen_view(repo_path: str, eol_patch_fn=None) -> bool:
             "        public UserCell(Context context, Theme.ResourcesProvider resourcesProvider) {\n"
             "            super(context);\n"
             "            this.resourcesProvider = resourcesProvider;\n"
+            "            ThemeBind.clear(this);\n"
             "            setBackground(Theme.createRadSelectorDrawable(Theme.getColor(Theme.key_dialogButtonSelector, resourcesProvider), 0, 0));\n"
             "            avatarImageView = new BackupImageView(context);\n"
             "            avatarImageView.setRoundRadius(AndroidUtilities.dp(18));\n"
@@ -373,7 +436,7 @@ def _patch_message_seen_view(repo_path: str, eol_patch_fn=None) -> bool:
             "            nameView.setTextSize(16);\n"
             "            nameView.setEllipsizeByGradient(!LocaleController.isRTL);\n"
             "            nameView.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);\n"
-            "            nameView.setTextColor(Theme.getColor(Theme.key_actionBarDefaultSubmenuItem, resourcesProvider));\n"
+            "            ThemeBind.textColor(nameView, Theme.key_actionBarDefaultSubmenuItem, resourcesProvider);\n"
             "            nameView.setGravity(LocaleController.isRTL ? Gravity.RIGHT : Gravity.LEFT);\n"
             "\n"
             "            statusBadgeComponent = new StatusBadgeComponent(this);\n"
@@ -384,7 +447,7 @@ def _patch_message_seen_view(repo_path: str, eol_patch_fn=None) -> bool:
             "            readView.setLines(1);\n"
             "            readView.setEllipsize(TextUtils.TruncateAt.END);\n"
             "            readView.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);\n"
-            "            readView.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteGrayText, resourcesProvider));"
+            "            ThemeBind.textColor(readView, Theme.key_windowBackgroundWhiteGrayText, resourcesProvider);"
         ),
         "MessageSeenView.UserCell add ResourcesProvider & press selector (CG36)",
         marker="COLGRAM_CG36_USERCELL_THEME = 1",
@@ -494,6 +557,24 @@ def _patch_chat_activity_seen_and_menu(repo_path: str, eol_patch_fn=None) -> boo
                 "                    FrameLayout backContainer = new FrameLayout(contentView.getContext());\n"
                 "\n"
                 "                    LinearLayout linearLayout = new LinearLayout(contentView.getContext());\n"
+                "                    ThemeBind.backgroundColor(linearLayout, Theme.key_actionBarDefaultSubmenuBackground, getResourceProvider());\n"
+                "                    linearLayout.setOrientation(LinearLayout.VERTICAL);"
+            ),
+            (
+                "                if (showMessageSeen) {\n"
+                "                    messageSeenView = new MessageSeenView(contentView.getContext(), currentAccount, message, currentChat);\n"
+                "                    FrameLayout messageSeenLayout = new FrameLayout(contentView.getContext());\n"
+                "                    messageSeenLayout.addView(messageSeenView, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));\n"
+                "                    MessageSeenView finalMessageSeenView = messageSeenView;\n"
+                "\n"
+                "                    ActionBarMenuSubItem cell = new ActionBarMenuSubItem(getParentActivity(), true, false, themeDelegate);\n"
+                "                    cell.setItemHeight(44);\n"
+                "                    cell.setTextAndIcon(LocaleController.getString(R.string.Back), R.drawable.msg_arrow_back);\n"
+                "                    cell.getTextView().setPadding(LocaleController.isRTL ? 0 : AndroidUtilities.dp(40), 0, LocaleController.isRTL ? AndroidUtilities.dp(40) : 0, 0);\n"
+                "\n"
+                "                    FrameLayout backContainer = new FrameLayout(contentView.getContext());\n"
+                "\n"
+                "                    LinearLayout linearLayout = new LinearLayout(contentView.getContext());\n"
                 "                    linearLayout.setBackgroundColor(getThemedColor(Theme.key_actionBarDefaultSubmenuBackground));\n"
                 "                    linearLayout.setOrientation(LinearLayout.VERTICAL);"
             ),
@@ -514,6 +595,7 @@ def _patch_chat_activity_seen_and_menu(repo_path: str, eol_patch_fn=None) -> boo
             "                    FrameLayout backContainer = new FrameLayout(contentView.getContext());\n"
             "\n"
             "                    LinearLayout linearLayout = new LinearLayout(contentView.getContext());\n"
+            "                    ThemeBind.clear(linearLayout);\n"
             "                    linearLayout.setOrientation(LinearLayout.VERTICAL);"
         ),
         "ChatActivity.java pass themeDelegate to MessageSeenView & match Liquid Glass swipe-back surface (CG36)",
@@ -526,6 +608,19 @@ def _patch_chat_activity_seen_and_menu(repo_path: str, eol_patch_fn=None) -> boo
     changed |= _patch_variants(
         path,
         [
+            (
+                "                scrimPopupWindowItems = new ActionBarMenuSubItem[items.size()];\n"
+                "                scrimPopupRedItem = null;\n"
+                "                for (int a = 0, N = items.size(); a < N; a++) {\n"
+                "                    final Integer option = options.get(a);\n"
+                "                    if (option == OPTION_DELETE && showWelcomeMessageRevertOption(selectedObject)) {\n"
+                "                        continue;\n"
+                "                    }\n"
+                "\n"
+                "                    ActionBarMenuSubItem cell = new ActionBarMenuSubItem(getParentActivity(), a == 0, a == N - 1, themeDelegate);\n"
+                "                    cell.setMinimumWidth(AndroidUtilities.dp(200));\n"
+                "                    cell.setTextAndIcon(items.get(a), icons.get(a));"
+            ),
             (
                 "                scrimPopupWindowItems = new ActionBarMenuSubItem[items.size()];\n"
                 "                for (int a = 0, N = items.size(); a < N; a++) {\n"
@@ -587,6 +682,7 @@ def _patch_chat_activity_seen_and_menu(repo_path: str, eol_patch_fn=None) -> boo
             "                    }\n"
             "                }\n"
             "                scrimPopupWindowItems = new ActionBarMenuSubItem[items.size()];\n"
+            "                scrimPopupRedItem = null;\n"
             "                for (int a = 0, N = items.size(); a < N; a++) {\n"
             "                    final Integer option = options.get(a);\n"
             "                    if (option == OPTION_DELETE && showWelcomeMessageRevertOption(selectedObject)) {\n"
@@ -601,9 +697,9 @@ def _patch_chat_activity_seen_and_menu(repo_path: str, eol_patch_fn=None) -> boo
             "                    cell.setMinimumWidth(AndroidUtilities.dp(200));\n"
             "                    cell.setTextAndIcon(items.get(a), icons.get(a));\n"
             "                    if (option == 9990) {\n"
-            "                        int cgRed = getThemedColor(Theme.key_text_RedRegular);\n"
-            "                        cell.setColors(cgRed, cgRed);\n"
-            "                        cell.setSelectorColor(Theme.multAlpha(cgRed, .12f));\n"
+            "                        cell.setColorKeys(Theme.key_text_RedRegular, Theme.key_text_RedRegular);\n"
+            "                        scrimPopupRedItem = cell;\n"
+            "                        cell.setSelectorColorKey(Theme.key_text_RedRegular, .12f);\n"
             "                    }"
         ),
         "ChatActivity.java organize message context popup native-first with GapView & destructive tint (CG36)",

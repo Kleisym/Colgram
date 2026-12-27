@@ -1026,14 +1026,12 @@ def _patch_messages_controller(repo_path: str, eol_patch_fn=None) -> bool:
     changed |= _patch_once(
         path,
         [
-            "                ImageLoader.saveMessageThumbs(message);\n"
-            "                AndroidUtilities.runOnUIThread(()-> getSendMessagesHelper().onMessageEdited(message));\n"
+            "                });\n"
             "\n"
             "                boolean isDialogCreated = createdDialogIds.contains(message.dialog_id);\n"
             "                MessageObject obj = new MessageObject(currentAccount, message, usersDict, chatsDict, isDialogCreated, isDialogCreated);",
         ],
-        "                ImageLoader.saveMessageThumbs(message);\n"
-        "                AndroidUtilities.runOnUIThread(()-> getSendMessagesHelper().onMessageEdited(message));\n"
+        "                });\n"
         "\n"
         "                // COLGRAM_CG65_ANTIPING_EDIT_PREFILTER_BEFORE_MO = 1\n"
         "                if (!message.out && !message.post && (message.dialog_id < 0L || message.mentioned)) {\n"

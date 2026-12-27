@@ -46,10 +46,16 @@ class Cg18ContractsTest(unittest.TestCase):
         if not TG_SRC.is_dir():
             self.skipTest("Telegram-Src not present")
 
+        import koliti_split_patches
+        koliti_mode_file = TG_SRC / ".colgram-koliti-mode"
+        koliti_on = koliti_mode_file.is_file() and koliti_mode_file.read_text(encoding="utf-8").strip().lower() in ("1", "true")
+        koliti_only_core = set(koliti_split_patches._KOLITI_CORE_CLASS_FILES)
         for src in sorted(CORE.glob("*.java")):
             if src.name == "ColgramBuildFlags.java":
                 continue
             dst = TG_CORE / src.name
+            if not koliti_on and not dst.is_file() and src.name in koliti_only_core:
+                continue
             self.assertTrue(dst.is_file(), f"Missing core mirror: {dst}")
             self.assertEqual(src.read_bytes(), dst.read_bytes(), f"colgram-core mirror drift: {src.name}")
 
@@ -99,8 +105,12 @@ class Cg18ContractsTest(unittest.TestCase):
             self.assertIn("settings.allow_app_hash = false;", la)
             self.assertIn("simcardAvailable = false; checkPermissions = false;", la)
             self.assertNotIn("private TLRPC.TL_auth_sentCode nextCodeAuth;", la)
-            self.assertNotIn("(TLRPC.TL_auth_sentCode) response", la)
-            self.assertNotIn("response instanceof TLRPC.TL_auth_sentCode)", la)
+            # In TG 13.4.6, LoginActivity keeps one guarded `if (response instanceof TLRPC.TL_auth_sentCode)`
+            # branch alongside `else if (response instanceof TLRPC.TL_auth_sentCodePaymentRequired)`.
+            self.assertEqual(
+                la.count("(TLRPC.TL_auth_sentCode) response"),
+                la.count("if (response instanceof TLRPC.TL_auth_sentCode)"),
+            )
             self.assertNotIn("support_email_email", la)
             self.assertEqual(2, la.count("ColgramLoginPayHelper.onGoogleSignInApiException("))
 
@@ -148,7 +158,7 @@ class Cg18ContractsTest(unittest.TestCase):
                 dst = p2 / rel
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 dst.write_bytes(raw)
-            patch_txt = (ROOT / "patches/010-colgram-12.10.6-consolidated.patch").read_text(encoding="utf-8", errors="ignore")
+            patch_txt = (ROOT / "patches/010-colgram-13.4.6-consolidated.patch").read_text(encoding="utf-8", errors="ignore")
             parts = []
             for rel in SIGNUP_RELS:
                 marker = f"diff --git a/{rel} b/{rel}"

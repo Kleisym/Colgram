@@ -314,86 +314,164 @@ def _patch_chat_activity_enter_view(repo_path: str, eol_patch_fn) -> None:
     )
 
     # 2. Legacy send long-press popup menu item (!isStories) + dynamic refresh before measure
-    _upgrade_or_replace(
-        enter,
-        (
-            "                    sendPopupLayout.addView(sendWithoutSoundButton, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, DEFAULT_HEIGHT));\n"
-            "                }\n"
-            "                sendPopupLayout.setupRadialSelectors(getThemedColor(Theme.key_dialogButtonSelector));"
-        ),
-        (
-            "                    sendPopupLayout.addView(sendWithoutSoundButton, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, DEFAULT_HEIGHT));\n"
-            "                }\n"
-            "                // colgram-post-buttons-legacy-send-menu\n"
-            "                if (!isStories && parentFragment != null && parentFragment.colgramCanShowPostButtons()) {\n"
-            "                    ActionBarMenuSubItem colgramButtonsItem = new ActionBarMenuSubItem(getContext(), false, true, resourcesProvider);\n"
-            "                    String colgramBadge = parentFragment.colgramGetPendingPostButtonsBadge();\n"
-            "                    colgramButtonsItem.setTextAndIcon(TextUtils.isEmpty(colgramBadge) ? \"Кнопки поста\" : \"Кнопки поста (\" + colgramBadge + \")\", R.drawable.msg_mini_customize);\n"
-            "                    colgramButtonsItem.setMinimumWidth(dp(196));\n"
-            "                    colgramButtonsItem.setOnClickListener(v -> {\n"
-            "                        if (sendPopupWindow != null && sendPopupWindow.isShowing()) {\n"
-            "                            sendPopupWindow.dismiss();\n"
-            "                        }\n"
-            "                        parentFragment.colgramOpenPostButtonsSheet(null);\n"
-            "                    });\n"
-            "                    sendPopupLayout.addView(colgramButtonsItem, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, DEFAULT_HEIGHT));\n"
-            "                }\n"
-            "                sendPopupLayout.setupRadialSelectors(getThemedColor(Theme.key_dialogButtonSelector));"
-        ),
-        (
-            "                    sendPopupLayout.addView(sendWithoutSoundButton, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, DEFAULT_HEIGHT));\n"
-            "                }\n"
-            "                // colgram-post-buttons-legacy-send-menu\n"
-            "                if (!isStories) {\n"
-            "                    colgramSendPopupButtonsItem = new ActionBarMenuSubItem(getContext(), false, true, resourcesProvider);\n"
-            "                    colgramSendPopupButtonsItem.setTextAndIcon(\"Кнопки поста\", R.drawable.msg_mini_customize);\n"
-            "                    colgramSendPopupButtonsItem.setMinimumWidth(dp(196));\n"
-            "                    colgramSendPopupButtonsItem.setOnClickListener(v -> {\n"
-            "                        if (sendPopupWindow != null && sendPopupWindow.isShowing()) {\n"
-            "                            sendPopupWindow.dismiss();\n"
-            "                        }\n"
-            "                        if (parentFragment != null) {\n"
-            "                            parentFragment.colgramOpenPostButtonsSheet(null);\n"
-            "                        }\n"
-            "                    });\n"
-            "                    sendPopupLayout.addView(colgramSendPopupButtonsItem, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, DEFAULT_HEIGHT));\n"
-            "                }\n"
-            "                sendPopupLayout.setupRadialSelectors(getThemedColor(Theme.key_dialogButtonSelector));"
-        ),
-        "ChatActivityEnterView.java legacy send popup post buttons entry",
-        eol_patch_fn,
-        marker="// colgram-post-buttons-legacy-send-menu",
+    _enter_popup_norm = ""
+    if os.path.isfile(enter):
+        with open(enter, "r", encoding="utf-8", errors="ignore", newline="") as fh:
+            _enter_popup_norm = fh.read().replace("\r\n", "\n")
+    _popup_134_anchor = (
+        "                    sendPopupLayout.addView(sendWithoutSoundButton, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, DEFAULT_HEIGHT));\n"
+        "                }\n"
+        "                sendPopupWindow = new ActionBarPopupWindow(sendPopupLayout, LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT) {"
     )
+    _popup_134_new = (
+        "                    sendPopupLayout.addView(sendWithoutSoundButton, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, DEFAULT_HEIGHT));\n"
+        "                }\n"
+        "                // colgram-post-buttons-legacy-send-menu\n"
+        "                if (!isStories) {\n"
+        "                    colgramSendPopupButtonsItem = new ActionBarMenuSubItem(getContext(), false, true, resourcesProvider);\n"
+        "                    colgramSendPopupButtonsItem.setTextAndIcon(\"Кнопки поста\", R.drawable.msg_mini_customize);\n"
+        "                    colgramSendPopupButtonsItem.setMinimumWidth(dp(196));\n"
+        "                    colgramSendPopupButtonsItem.setOnClickListener(v -> {\n"
+        "                        if (sendPopupWindow != null && sendPopupWindow.isShowing()) {\n"
+        "                            sendPopupWindow.dismiss();\n"
+        "                        }\n"
+        "                        if (parentFragment != null) {\n"
+        "                            parentFragment.colgramOpenPostButtonsSheet(null);\n"
+        "                        }\n"
+        "                    });\n"
+        "                    sendPopupLayout.addView(colgramSendPopupButtonsItem, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, DEFAULT_HEIGHT));\n"
+        "                }\n"
+        "                sendPopupWindow = new ActionBarPopupWindow(sendPopupLayout, LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT) {"
+    )
+    if "// colgram-post-buttons-legacy-send-menu" in _enter_popup_norm:
+        pass
+    elif _popup_134_anchor in _enter_popup_norm:
+        _eol_replace(
+            enter,
+            _popup_134_anchor,
+            _popup_134_new,
+            "ChatActivityEnterView.java legacy send popup post buttons entry",
+            eol_patch_fn,
+            marker="// colgram-post-buttons-legacy-send-menu",
+        )
+    else:
+        _upgrade_or_replace(
+            enter,
+            (
+                "                    sendPopupLayout.addView(sendWithoutSoundButton, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, DEFAULT_HEIGHT));\n"
+                "                }\n"
+                "                sendPopupLayout.setupRadialSelectors(getThemedColor(Theme.key_dialogButtonSelector));"
+            ),
+            (
+                "                    sendPopupLayout.addView(sendWithoutSoundButton, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, DEFAULT_HEIGHT));\n"
+                "                }\n"
+                "                // colgram-post-buttons-legacy-send-menu\n"
+                "                if (!isStories && parentFragment != null && parentFragment.colgramCanShowPostButtons()) {\n"
+                "                    ActionBarMenuSubItem colgramButtonsItem = new ActionBarMenuSubItem(getContext(), false, true, resourcesProvider);\n"
+                "                    String colgramBadge = parentFragment.colgramGetPendingPostButtonsBadge();\n"
+                "                    colgramButtonsItem.setTextAndIcon(TextUtils.isEmpty(colgramBadge) ? \"Кнопки поста\" : \"Кнопки поста (\" + colgramBadge + \")\", R.drawable.msg_mini_customize);\n"
+                "                    colgramButtonsItem.setMinimumWidth(dp(196));\n"
+                "                    colgramButtonsItem.setOnClickListener(v -> {\n"
+                "                        if (sendPopupWindow != null && sendPopupWindow.isShowing()) {\n"
+                "                            sendPopupWindow.dismiss();\n"
+                "                        }\n"
+                "                        parentFragment.colgramOpenPostButtonsSheet(null);\n"
+                "                    });\n"
+                "                    sendPopupLayout.addView(colgramButtonsItem, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, DEFAULT_HEIGHT));\n"
+                "                }\n"
+                "                sendPopupLayout.setupRadialSelectors(getThemedColor(Theme.key_dialogButtonSelector));"
+            ),
+            (
+                "                    sendPopupLayout.addView(sendWithoutSoundButton, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, DEFAULT_HEIGHT));\n"
+                "                }\n"
+                "                // colgram-post-buttons-legacy-send-menu\n"
+                "                if (!isStories) {\n"
+                "                    colgramSendPopupButtonsItem = new ActionBarMenuSubItem(getContext(), false, true, resourcesProvider);\n"
+                "                    colgramSendPopupButtonsItem.setTextAndIcon(\"Кнопки поста\", R.drawable.msg_mini_customize);\n"
+                "                    colgramSendPopupButtonsItem.setMinimumWidth(dp(196));\n"
+                "                    colgramSendPopupButtonsItem.setOnClickListener(v -> {\n"
+                "                        if (sendPopupWindow != null && sendPopupWindow.isShowing()) {\n"
+                "                            sendPopupWindow.dismiss();\n"
+                "                        }\n"
+                "                        if (parentFragment != null) {\n"
+                "                            parentFragment.colgramOpenPostButtonsSheet(null);\n"
+                "                        }\n"
+                "                    });\n"
+                "                    sendPopupLayout.addView(colgramSendPopupButtonsItem, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, DEFAULT_HEIGHT));\n"
+                "                }\n"
+                "                sendPopupLayout.setupRadialSelectors(getThemedColor(Theme.key_dialogButtonSelector));"
+            ),
+            "ChatActivityEnterView.java legacy send popup post buttons entry",
+            eol_patch_fn,
+            marker="// colgram-post-buttons-legacy-send-menu",
+        )
 
-    _eol_replace(
-        enter,
-        (
-            "                } else {\n"
-            "                    sendWhenOnlineButton.setVisibility(GONE);\n"
-            "                }\n"
-            "            }\n"
-            "            sendPopupLayout.measure(MeasureSpec.makeMeasureSpec(dp(1000), MeasureSpec.AT_MOST), MeasureSpec.makeMeasureSpec(dp(1000), MeasureSpec.AT_MOST));"
-        ),
-        (
-            "                } else {\n"
-            "                    sendWhenOnlineButton.setVisibility(GONE);\n"
-            "                }\n"
-            "            }\n"
-            "            // colgram-post-buttons-legacy-send-refresh\n"
-            "            if (colgramSendPopupButtonsItem != null) {\n"
-            "                boolean colgramCanShowMenu = !isStories && parentFragment != null && parentFragment.colgramCanShowPostButtons();\n"
-            "                colgramSendPopupButtonsItem.setVisibility(colgramCanShowMenu ? VISIBLE : GONE);\n"
-            "                if (colgramCanShowMenu) {\n"
-            "                    String colgramMenuBadge = parentFragment.colgramGetPendingPostButtonsBadge();\n"
-            "                    colgramSendPopupButtonsItem.setText(TextUtils.isEmpty(colgramMenuBadge) ? \"Кнопки поста\" : (\"Кнопки поста (\" + colgramMenuBadge + \")\"));\n"
-            "                }\n"
-            "            }\n"
-            "            sendPopupLayout.measure(MeasureSpec.makeMeasureSpec(dp(1000), MeasureSpec.AT_MOST), MeasureSpec.makeMeasureSpec(dp(1000), MeasureSpec.AT_MOST));"
-        ),
-        "ChatActivityEnterView.java dynamic refresh of legacy send popup post buttons item",
-        eol_patch_fn,
-        marker="// colgram-post-buttons-legacy-send-refresh",
+    _refresh_134_anchor = (
+        "                } else {\n"
+        "                    sendWhenOnlineButton.setVisibility(GONE);\n"
+        "                }\n"
+        "            }\n"
+        "            sendPopupLayout.setupRadialSelectors(getThemedColor(Theme.key_dialogButtonSelector));\n"
+        "            sendPopupLayout.measure(MeasureSpec.makeMeasureSpec(dp(1000), MeasureSpec.AT_MOST), MeasureSpec.makeMeasureSpec(dp(1000), MeasureSpec.AT_MOST));"
     )
+    _refresh_134_new = (
+        "                } else {\n"
+        "                    sendWhenOnlineButton.setVisibility(GONE);\n"
+        "                }\n"
+        "            }\n"
+        "            // colgram-post-buttons-legacy-send-refresh\n"
+        "            if (colgramSendPopupButtonsItem != null) {\n"
+        "                boolean colgramCanShowMenu = !isStories && parentFragment != null && parentFragment.colgramCanShowPostButtons();\n"
+        "                colgramSendPopupButtonsItem.setVisibility(colgramCanShowMenu ? VISIBLE : GONE);\n"
+        "                if (colgramCanShowMenu) {\n"
+        "                    String colgramMenuBadge = parentFragment.colgramGetPendingPostButtonsBadge();\n"
+        "                    colgramSendPopupButtonsItem.setText(TextUtils.isEmpty(colgramMenuBadge) ? \"Кнопки поста\" : (\"Кнопки поста (\" + colgramMenuBadge + \")\"));\n"
+        "                }\n"
+        "            }\n"
+        "            sendPopupLayout.setupRadialSelectors(getThemedColor(Theme.key_dialogButtonSelector));\n"
+        "            sendPopupLayout.measure(MeasureSpec.makeMeasureSpec(dp(1000), MeasureSpec.AT_MOST), MeasureSpec.makeMeasureSpec(dp(1000), MeasureSpec.AT_MOST));"
+    )
+    if "// colgram-post-buttons-legacy-send-refresh" in _enter_popup_norm:
+        pass
+    elif _refresh_134_anchor in _enter_popup_norm:
+        _eol_replace(
+            enter,
+            _refresh_134_anchor,
+            _refresh_134_new,
+            "ChatActivityEnterView.java dynamic refresh of legacy send popup post buttons item",
+            eol_patch_fn,
+            marker="// colgram-post-buttons-legacy-send-refresh",
+        )
+    else:
+        _eol_replace(
+            enter,
+            (
+                "                } else {\n"
+                "                    sendWhenOnlineButton.setVisibility(GONE);\n"
+                "                }\n"
+                "            }\n"
+                "            sendPopupLayout.measure(MeasureSpec.makeMeasureSpec(dp(1000), MeasureSpec.AT_MOST), MeasureSpec.makeMeasureSpec(dp(1000), MeasureSpec.AT_MOST));"
+            ),
+            (
+                "                } else {\n"
+                "                    sendWhenOnlineButton.setVisibility(GONE);\n"
+                "                }\n"
+                "            }\n"
+                "            // colgram-post-buttons-legacy-send-refresh\n"
+                "            if (colgramSendPopupButtonsItem != null) {\n"
+                "                boolean colgramCanShowMenu = !isStories && parentFragment != null && parentFragment.colgramCanShowPostButtons();\n"
+                "                colgramSendPopupButtonsItem.setVisibility(colgramCanShowMenu ? VISIBLE : GONE);\n"
+                "                if (colgramCanShowMenu) {\n"
+                "                    String colgramMenuBadge = parentFragment.colgramGetPendingPostButtonsBadge();\n"
+                "                    colgramSendPopupButtonsItem.setText(TextUtils.isEmpty(colgramMenuBadge) ? \"Кнопки поста\" : (\"Кнопки поста (\" + colgramMenuBadge + \")\"));\n"
+                "                }\n"
+                "            }\n"
+                "            sendPopupLayout.measure(MeasureSpec.makeMeasureSpec(dp(1000), MeasureSpec.AT_MOST), MeasureSpec.makeMeasureSpec(dp(1000), MeasureSpec.AT_MOST));"
+            ),
+            "ChatActivityEnterView.java dynamic refresh of legacy send popup post buttons item",
+            eol_patch_fn,
+            marker="// colgram-post-buttons-legacy-send-refresh",
+        )
 
     # 3. Primary MessageSendPreview ItemOptions entry
     _eol_replace(
@@ -1419,15 +1497,24 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn) -> None:
     )
 
     # 5c. Sync composer button, draft bar, and header item when updateBottomOverlay finishes
+    _chat_overlay_norm = ""
+    if os.path.isfile(chat):
+        with open(chat, "r", encoding="utf-8", errors="ignore", newline="") as fh:
+            _chat_overlay_norm = fh.read().replace("\r\n", "\n")
+    _overlay_anim = (
+        "barAnimated"
+        if "ChatActivityChannelButtonsLayout.BUTTON_GIGA_GROUP_INFO, showGigaGroupButton && bottomChannelButtonsLayout.getVisibility() == View.VISIBLE, barAnimated);" in _chat_overlay_norm
+        else "animated"
+    )
     _eol_replace(
         chat,
         (
-            "        bottomChannelButtonsLayout.showButton(ChatActivityChannelButtonsLayout.BUTTON_GIGA_GROUP_INFO, showGigaGroupButton && bottomChannelButtonsLayout.getVisibility() == View.VISIBLE, animated);\n\n"
+            "        bottomChannelButtonsLayout.showButton(ChatActivityChannelButtonsLayout.BUTTON_GIGA_GROUP_INFO, showGigaGroupButton && bottomChannelButtonsLayout.getVisibility() == View.VISIBLE, " + _overlay_anim + ");\n\n"
             "        checkRaiseSensors();\n"
             "    }"
         ),
         (
-            "        bottomChannelButtonsLayout.showButton(ChatActivityChannelButtonsLayout.BUTTON_GIGA_GROUP_INFO, showGigaGroupButton && bottomChannelButtonsLayout.getVisibility() == View.VISIBLE, animated);\n\n"
+            "        bottomChannelButtonsLayout.showButton(ChatActivityChannelButtonsLayout.BUTTON_GIGA_GROUP_INFO, showGigaGroupButton && bottomChannelButtonsLayout.getVisibility() == View.VISIBLE, " + _overlay_anim + ");\n\n"
             "        // colgram-post-buttons-bottom-overlay\n"
             "        if (chatActivityEnterView != null) {\n"
             "            chatActivityEnterView.colgramUpdatePostButtonsBadge();\n"

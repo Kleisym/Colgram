@@ -3865,7 +3865,7 @@ public final class ColgramNativeColemailerBridge {
             try {
                 MessagesStorage ms = MessagesStorage.getInstance(account);
                 if (ms != null) {
-                    DispatchQueue storageQueue = ms.getStorageQueue();
+                    DispatchQueue2 storageQueue = ms.getStorageQueue();
                     TLRPC.Chat dbChat = storageQueue == null ? null
                             : (Thread.currentThread() == storageQueue ? ms.getChat(chatId) : ms.getChatSync(chatId));
                     if (dbChat != null && (chat == null || (!dbChat.min && dbChat.access_hash != 0L) || chat.participants_count <= 0)) {

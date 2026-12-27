@@ -98,76 +98,48 @@ def _patch_profile_gifts_view(repo_path: str, eol_patch_fn) -> None:
     )
 
     # 1b. Backdrop null safety + regular local gift ctor + visual fingerprint + colgramOfflineDrawable
-    _patch_upgrade(
+    _patch_variants(
         path,
+        [
+            "        public final long id;\n"
+            "        public final TLRPC.Document document;\n"
+            "        public final long documentId;\n"
+            "        public final int color, edgeColor;\n"
+            "        public final String slug;\n"
+            "        private StarsReactionsSheet.Particles particles;\n\n"
+            "        public int position = -1;\n\n"
+            "        public Gift(TL_stars.TL_starGiftUnique gift) {\n"
+            "            id = gift.id;\n"
+            "            document = gift.getDocument();\n"
+            "            documentId = document == null ? 0 : document.id;\n"
+            "            final TL_stars.starGiftAttributeBackdrop backdrop = findAttribute(gift.attributes, TL_stars.starGiftAttributeBackdrop.class);\n"
+            "            color = backdrop.center_color | 0xFF000000;\n"
+            "            edgeColor = backdrop.edge_color | 0xFF000000;\n"
+            "            slug = gift.slug;\n"
+            "            initParticles();\n"
+            "        }\n\n"
+            "        public Gift(TLRPC.TL_emojiStatusCollectible status) {\n"
+            "            id = status.collectible_id;\n"
+            "            document = null;\n"
+            "            documentId = status.document_id;\n"
+            "            color = status.center_color | 0xFF000000;\n"
+            "            edgeColor = status.edge_color | 0xFF000000;\n"
+            "            slug = status.slug;\n"
+            "            initParticles();\n"
+            "        }\n\n"
+            "        private void initParticles() {\n"
+            "            particles = new StarsReactionsSheet.Particles(StarsReactionsSheet.Particles.TYPE_RADIAL, 6);\n"
+            "            final float gsz = dp(36);\n"
+            "            particles.bounds.set(-gsz / 2.0f, -gsz / 2.0f, gsz / 2.0f, gsz / 2.0f);\n"
+            "        }\n\n"
+            "        public boolean equals(Gift b) {\n"
+            "            return b != null && b.id == id;\n"
+            "        }",
+        ],
         "        public final long id;\n"
         "        public final TLRPC.Document document;\n"
         "        public final long documentId;\n"
-        "        public final int color;\n"
-        "        public final String slug;\n"
-        "        private StarsReactionsSheet.Particles particles;\n\n"
-        "        public int position = -1;\n\n"
-        "        public Gift(TL_stars.TL_starGiftUnique gift) {\n"
-        "            id = gift.id;\n"
-        "            document = gift.getDocument();\n"
-        "            documentId = document == null ? 0 : document.id;\n"
-        "            final TL_stars.starGiftAttributeBackdrop backdrop = findAttribute(gift.attributes, TL_stars.starGiftAttributeBackdrop.class);\n"
-        "            color = backdrop.center_color | 0xFF000000;\n"
-        "            slug = gift.slug;\n"
-        "            initParticles();\n"
-        "        }\n\n"
-        "        public Gift(TLRPC.TL_emojiStatusCollectible status) {\n"
-        "            id = status.collectible_id;\n"
-        "            document = null;\n"
-        "            documentId = status.document_id;\n"
-        "            color = status.center_color | 0xFF000000;\n"
-        "            slug = status.slug;\n"
-        "            initParticles();\n"
-        "        }\n\n"
-        "        private void initParticles() {\n"
-        "            particles = new StarsReactionsSheet.Particles(StarsReactionsSheet.Particles.TYPE_RADIAL, 6);\n"
-        "            final float gsz = dp(36);\n"
-        "            particles.bounds.set(-gsz / 2.0f, -gsz / 2.0f, gsz / 2.0f, gsz / 2.0f);\n"
-        "        }\n\n"
-        "        public boolean equals(Gift b) {\n"
-        "            return b != null && b.id == id;\n"
-        "        }",
-        "        public final long id;\n"
-        "        public final TLRPC.Document document;\n"
-        "        public final long documentId;\n"
-        "        public final int color;\n"
-        "        public final String slug;\n"
-        "        private StarsReactionsSheet.Particles particles;\n\n"
-        "        public int position = -1;\n\n"
-        "        public Gift(TL_stars.TL_starGiftUnique gift) {\n"
-        "            id = gift.id;\n"
-        "            document = gift.getDocument();\n"
-        "            documentId = document == null ? 0 : document.id;\n"
-        "            final TL_stars.starGiftAttributeBackdrop backdrop = findAttribute(gift.attributes, TL_stars.starGiftAttributeBackdrop.class);\n"
-        "            color = backdrop != null ? (backdrop.center_color | 0xFF000000) : 0xFF5B7DA6;\n"
-        "            slug = gift.slug;\n"
-        "            initParticles();\n"
-        "        }\n\n"
-        "        public Gift(TLRPC.TL_emojiStatusCollectible status) {\n"
-        "            id = status.collectible_id;\n"
-        "            document = null;\n"
-        "            documentId = status.document_id;\n"
-        "            color = status.center_color | 0xFF000000;\n"
-        "            slug = status.slug;\n"
-        "            initParticles();\n"
-        "        }\n\n"
-        "        private void initParticles() {\n"
-        "            particles = new StarsReactionsSheet.Particles(StarsReactionsSheet.Particles.TYPE_RADIAL, 6);\n"
-        "            final float gsz = dp(36);\n"
-        "            particles.bounds.set(-gsz / 2.0f, -gsz / 2.0f, gsz / 2.0f, gsz / 2.0f);\n"
-        "        }\n\n"
-        "        public boolean equals(Gift b) {\n"
-        "            return b != null && b.id == id;\n"
-        "        }",
-        "        public final long id;\n"
-        "        public final TLRPC.Document document;\n"
-        "        public final long documentId;\n"
-        "        public final int color;\n"
+        "        public final int color, edgeColor;\n"
         "        public final String slug;\n"
         "        public final String colgramVisualKey;\n"
         "        private StarsReactionsSheet.Particles particles;\n\n"
@@ -178,6 +150,7 @@ def _patch_profile_gifts_view(repo_path: str, eol_patch_fn) -> None:
         "            documentId = document == null ? 0 : document.id;\n"
         "            final TL_stars.starGiftAttributeBackdrop backdrop = findAttribute(gift.attributes, TL_stars.starGiftAttributeBackdrop.class);\n"
         "            color = backdrop != null ? (backdrop.center_color | 0xFF000000) : 0xFF5B7DA6;\n"
+        "            edgeColor = backdrop != null ? (backdrop.edge_color | 0xFF000000) : 0xFF3E5A82;\n"
         "            slug = gift.slug;\n"
         "            colgramVisualKey = org.telegram.ui.ColgramLocalProfileHelper.getLocalGiftVisualKey(currentAccount, gift);\n"
         "            initParticles();\n"
@@ -187,6 +160,7 @@ def _patch_profile_gifts_view(repo_path: str, eol_patch_fn) -> None:
         "            document = gift.getDocument();\n"
         "            documentId = document == null ? 0 : document.id;\n"
         "            color = bgColor | 0xFF000000;\n"
+        "            edgeColor = bgColor | 0xFF000000;\n"
         "            slug = gift.slug;\n"
         "            colgramVisualKey = org.telegram.ui.ColgramLocalProfileHelper.getLocalGiftVisualKey(currentAccount, gift);\n"
         "            initParticles();\n"
@@ -196,6 +170,7 @@ def _patch_profile_gifts_view(repo_path: str, eol_patch_fn) -> None:
         "            document = null;\n"
         "            documentId = status.document_id;\n"
         "            color = status.center_color | 0xFF000000;\n"
+        "            edgeColor = status.edge_color | 0xFF000000;\n"
         "            slug = status.slug;\n"
         "            colgramVisualKey = status.document_id + \":\" + color;\n"
         "            initParticles();\n"
@@ -213,20 +188,35 @@ def _patch_profile_gifts_view(repo_path: str, eol_patch_fn) -> None:
         eol_patch_fn,
         marker="public final String colgramVisualKey;",
     )
-    _patch_once(
+    _patch_variants(
         path,
-        "        public AnimatedEmojiDrawable emojiDrawable;\n"
-        "        public AnimatedFloat animatedFloat;\n\n"
-        "        public final RectF bounds = new RectF();\n"
-        "        public final ButtonBounce bounce = new ButtonBounce(ProfileGiftsView.this);\n\n"
-        "        public void copy(Gift b) {\n"
-        "            gradient = b.gradient;\n"
-        "            emojiDrawable = b.emojiDrawable;\n"
-        "            gradientPaint = b.gradientPaint;\n"
-        "            animatedFloat = b.animatedFloat;\n"
-        "            particles = b.particles;\n"
-        "            position = b.position;\n"
-        "        }",
+        [
+            "        public AnimatedEmojiDrawable emojiDrawable;\n"
+            "        public AnimatedFloat animatedFloat;\n\n"
+            "        public final RectF bounds = new RectF();\n"
+            "        public final ButtonBounce bounce = new ButtonBounce(ProfileGiftsView.this);\n\n"
+            "        public void copy(Gift b) {\n"
+            "            gradient = b.gradient;\n"
+            "            emojiDrawable = b.emojiDrawable;\n"
+            "            gradientPaint = b.gradientPaint;\n"
+            "            bubblePaint = b.bubblePaint;\n"
+            "            animatedFloat = b.animatedFloat;\n"
+            "            particles = b.particles;\n"
+            "            position = b.position;\n"
+            "        }",
+            "        public AnimatedEmojiDrawable emojiDrawable;\n"
+            "        public AnimatedFloat animatedFloat;\n\n"
+            "        public final RectF bounds = new RectF();\n"
+            "        public final ButtonBounce bounce = new ButtonBounce(ProfileGiftsView.this);\n\n"
+            "        public void copy(Gift b) {\n"
+            "            gradient = b.gradient;\n"
+            "            emojiDrawable = b.emojiDrawable;\n"
+            "            gradientPaint = b.gradientPaint;\n"
+            "            animatedFloat = b.animatedFloat;\n"
+            "            particles = b.particles;\n"
+            "            position = b.position;\n"
+            "        }",
+        ],
         "        public AnimatedEmojiDrawable emojiDrawable;\n"
         "        public org.telegram.ui.Components.RLottieDrawable colgramOfflineDrawable;\n"
         "        public AnimatedFloat animatedFloat;\n\n"
@@ -237,6 +227,7 @@ def _patch_profile_gifts_view(repo_path: str, eol_patch_fn) -> None:
         "            emojiDrawable = b.emojiDrawable;\n"
         "            colgramOfflineDrawable = b.colgramOfflineDrawable;\n"
         "            gradientPaint = b.gradientPaint;\n"
+        "            bubblePaint = b.bubblePaint;\n"
         "            animatedFloat = b.animatedFloat;\n"
         "            particles = b.particles;\n"
         "            position = b.position;\n"
@@ -244,6 +235,29 @@ def _patch_profile_gifts_view(repo_path: str, eol_patch_fn) -> None:
         "ProfileGiftsView Gift colgramOfflineDrawable field + copy",
         eol_patch_fn,
         marker="colgramOfflineDrawable = b.colgramOfflineDrawable;",
+    )
+    _patch_once(
+        path,
+        "            if (emojiDrawable != null) {\n"
+        "                final int sz = dp(BUBBLE_GIFT);\n"
+        "                emojiDrawable.setBounds(-sz / 2, -sz / 2, sz / 2, sz / 2);\n"
+        "                emojiDrawable.setAlpha((int) (0xFF * bubbleAlpha));\n"
+        "                emojiDrawable.draw(canvas);\n"
+        "            }",
+        "            if (emojiDrawable != null) {\n"
+        "                final int sz = dp(BUBBLE_GIFT);\n"
+        "                emojiDrawable.setBounds(-sz / 2, -sz / 2, sz / 2, sz / 2);\n"
+        "                emojiDrawable.setAlpha((int) (0xFF * bubbleAlpha));\n"
+        "                emojiDrawable.draw(canvas);\n"
+        "            } else if (colgramOfflineDrawable != null) {\n"
+        "                final int sz = dp(BUBBLE_GIFT);\n"
+        "                colgramOfflineDrawable.setBounds(-sz / 2, -sz / 2, sz / 2, sz / 2);\n"
+        "                colgramOfflineDrawable.setAlpha((int) (0xFF * bubbleAlpha));\n"
+        "                colgramOfflineDrawable.draw(canvas);\n"
+        "            }",
+        "ProfileGiftsView drawBubble offline RLottie fallback",
+        eol_patch_fn,
+        marker="colgramOfflineDrawable.setAlpha((int) (0xFF * bubbleAlpha));",
     )
     _patch_once(
         path,
@@ -270,17 +284,23 @@ def _patch_profile_gifts_view(repo_path: str, eol_patch_fn) -> None:
     )
 
     # 1c. update(): enable for local gifts, expand slots up to 12, offline RLottie fallback
-    _patch_once(
+    _patch_variants(
         path,
-        "        if (!MessagesController.getInstance(currentAccount).enableGiftsInProfile) {\n"
-        "            return;\n"
-        "        }\n\n"
-        "        maxCount = MessagesController.getInstance(currentAccount).stargiftsPinnedToTopLimit;",
+        [
+            "        if (!MessagesController.getInstance(currentAccount).config.enableGiftsInProfile.get()) {\n"
+            "            return;\n"
+            "        }\n\n"
+            "        maxCount = MessagesController.getInstance(currentAccount).config.stargiftsPinnedToTopLimit.get();",
+            "        if (!MessagesController.getInstance(currentAccount).enableGiftsInProfile) {\n"
+            "            return;\n"
+            "        }\n\n"
+            "        maxCount = MessagesController.getInstance(currentAccount).stargiftsPinnedToTopLimit;",
+        ],
         "        final boolean colgramHasLocal = org.telegram.ui.ColgramLocalProfileHelper.hasLocalGifts(currentAccount, dialogId);\n"
-        "        if (!MessagesController.getInstance(currentAccount).enableGiftsInProfile && !colgramHasLocal) {\n"
+        "        if (!MessagesController.getInstance(currentAccount).config.enableGiftsInProfile.get() && !colgramHasLocal) {\n"
         "            return;\n"
         "        }\n\n"
-        "        maxCount = MessagesController.getInstance(currentAccount).stargiftsPinnedToTopLimit;\n"
+        "        maxCount = MessagesController.getInstance(currentAccount).config.stargiftsPinnedToTopLimit.get();\n"
         "        if (colgramHasLocal) {\n"
         "            int localPinned = org.colgram.core.ColgramLocalProfileStore.getPinnedGifts(currentAccount).size();\n"
         "            maxCount = Math.min(12, Math.max(maxCount, localPinned));\n"
@@ -597,10 +617,48 @@ def _patch_stars_controller(repo_path: str, eol_patch_fn) -> None:
             "                if (!pin) {\n"
             "                    return false;\n"
             "                }\n"
-            "                if (pinned.size() + 1 > MessagesController.getInstance(currentAccount).stargiftsPinnedToTopLimit) {\n"
+            "                if (pinned.size() + 1 > MessagesController.getInstance(currentAccount).config.stargiftsPinnedToTopLimit.get()) {\n"
             "                    if (fixLimit) {\n"
             "                        hitLimit = true;\n"
-            "                        while (pinned.size() > 0 && pinned.size() + 1 > MessagesController.getInstance(currentAccount).stargiftsPinnedToTopLimit) {\n"
+            "                        while (pinned.size() > 0 && pinned.size() + 1 > MessagesController.getInstance(currentAccount).config.stargiftsPinnedToTopLimit.get()) {\n"
+            "                            TL_stars.SavedStarGift pinnedGift = pinned.remove(pinned.size() - 1);\n"
+            "                            pinnedGift.pinned_to_top = false;\n"
+            "                        }\n"
+            "                    } else {\n"
+            "                        return true;\n"
+            "                    }\n"
+            "                }\n"
+            "                pinned.add(gift);\n"
+            "            }\n"
+            "            gift.pinned_to_top = pin;\n"
+            "            gifts.removeAll(pinned);\n"
+            "            if (sort_by_date && !isCollection) {\n"
+            "                Collections.sort(gifts, (a, b) -> b.date - a.date);\n"
+            "            }\n"
+            "            gifts.addAll(0, pinned);\n"
+            "            NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.starUserGiftsLoaded, dialogId, GiftsList.this);\n"
+            "            sendPinnedOrder();\n"
+            "            return hitLimit;\n"
+            "        }",
+            "        public boolean togglePinned(TL_stars.SavedStarGift gift, boolean pin, boolean fixLimit) {\n"
+            "            if (gift == null) {\n"
+            "                return false;\n"
+            "            }\n"
+            "            boolean hitLimit = false;\n"
+            "            final ArrayList<TL_stars.SavedStarGift> pinned = getPinned();\n"
+            "            if (pinned.contains(gift)) {\n"
+            "                if (pin) {\n"
+            "                    return false;\n"
+            "                }\n"
+            "                pinned.remove(gift);\n"
+            "            } else {\n"
+            "                if (!pin) {\n"
+            "                    return false;\n"
+            "                }\n"
+            "                if (pinned.size() + 1 > MessagesController.getInstance(currentAccount).config.stargiftsPinnedToTopLimit.get()) {\n"
+            "                    if (fixLimit) {\n"
+            "                        hitLimit = true;\n"
+            "                        while (pinned.size() > 0 && pinned.size() + 1 > MessagesController.getInstance(currentAccount).config.stargiftsPinnedToTopLimit.get()) {\n"
             "                            TL_stars.SavedStarGift pinnedGift = pinned.remove(pinned.size() - 1);\n"
             "                            pinnedGift.pinned_to_top = false;\n"
             "                        }\n"
@@ -692,10 +750,10 @@ def _patch_stars_controller(repo_path: str, eol_patch_fn) -> None:
         "                if (!pin) {\n"
         "                    return false;\n"
         "                }\n"
-        "                if (pinned.size() + 1 > MessagesController.getInstance(currentAccount).stargiftsPinnedToTopLimit) {\n"
+        "                if (pinned.size() + 1 > MessagesController.getInstance(currentAccount).config.stargiftsPinnedToTopLimit.get()) {\n"
         "                    if (fixLimit) {\n"
         "                        hitLimit = true;\n"
-        "                        while (pinned.size() > 0 && pinned.size() + 1 > MessagesController.getInstance(currentAccount).stargiftsPinnedToTopLimit) {\n"
+        "                        while (pinned.size() > 0 && pinned.size() + 1 > MessagesController.getInstance(currentAccount).config.stargiftsPinnedToTopLimit.get()) {\n"
         "                            TL_stars.SavedStarGift pinnedGift = pinned.remove(pinned.size() - 1);\n"
         "                            pinnedGift.pinned_to_top = false;\n"
         "                        }\n"
@@ -1504,16 +1562,20 @@ def _patch_star_gift_sheet(repo_path: str, eol_patch_fn) -> None:
         eol_patch_fn,
         marker="Продажа на маркете недоступна для локального подарка",
     )
-    _patch_once(
+    _patch_variants(
         path,
-        "    public void onResellPressed(View btn) {\n"
-        "        if (btn.getAlpha() < 0.99f) {",
+        [
+            "    public void onResellPressed(View btn) {\n"
+            "        final TL_stars.TL_starGiftUnique onchainGift = getUniqueGift();",
+            "    public void onResellPressed(View btn) {\n"
+            "        if (btn.getAlpha() < 0.99f) {",
+        ],
         "    public void onResellPressed(View btn) {\n"
         "        if (org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(savedStarGift) || org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(getGift())) {\n"
         "            getBulletinFactory().createSimpleBulletin(R.raw.chats_infotip, \"Локальный подарок\", \"Продажа на маркете недоступна для локального подарка\").show();\n"
         "            return;\n"
         "        }\n"
-        "        if (btn.getAlpha() < 0.99f) {",
+        "        final TL_stars.TL_starGiftUnique onchainGift = getUniqueGift();",
         "StarGiftSheet onResellPressed local zero-RPC notice",
         eol_patch_fn,
         marker="onResellPressed(View btn) {\n        if (org.telegram.ui.ColgramLocalProfileHelper.isLocalGift",
@@ -1692,15 +1754,20 @@ def _patch_star_gift_sheet(repo_path: str, eol_patch_fn) -> None:
     _patch_variants(
         path,
         [
+            "        final boolean withActions = walletTransaction == null;\n"
+            "        topView.setInWallet(withActions && walletCollectible == null && sitsInBuiltInWallet(gift));\n"
+            "        topView.setGift(gift, withActions && isMineWithActions(currentAccount, owner_id), withActions && isMineWithActions(currentAccount, host_id), isWorn(currentAccount, getUniqueGift()), getLink() != null, rolling);",
             "        final boolean colgramIsLocal = org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(gift) || org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(savedStarGift);\n"
             "        topView.setGift(gift, isMineWithActions(currentAccount, owner_id), !colgramIsLocal && isMineWithActions(currentAccount, host_id), isWorn(currentAccount, getUniqueGift()), !colgramIsLocal && getLink() != null, rolling);",
             "        final boolean colgramIsLocal = org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(gift) || org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(savedStarGift);\n"
             "        topView.setGift(gift, !colgramIsLocal && isMineWithActions(currentAccount, owner_id), !colgramIsLocal && isMineWithActions(currentAccount, host_id), !colgramIsLocal && isWorn(currentAccount, getUniqueGift()), !colgramIsLocal && getLink() != null, rolling);",
             "        topView.setGift(gift, isMineWithActions(currentAccount, owner_id), isMineWithActions(currentAccount, host_id), isWorn(currentAccount, getUniqueGift()), getLink() != null, rolling);",
         ],
+        "        final boolean withActions = walletTransaction == null;\n"
         "        final boolean colgramIsLocal = org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(gift) || org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(savedStarGift);\n"
         "        final boolean colgramIsDraftPreview = org.telegram.ui.ColgramLocalProfileHelper.isLocalDraftPreview(savedStarGift) || org.telegram.ui.ColgramLocalProfileHelper.isLocalDraftPreview(gift);\n"
-        "        topView.setGift(gift, !colgramIsDraftPreview && isMineWithActions(currentAccount, owner_id), !colgramIsLocal && isMineWithActions(currentAccount, host_id), !colgramIsDraftPreview && isWorn(currentAccount, getUniqueGift()), !colgramIsLocal && getLink() != null, rolling);",
+        "        topView.setInWallet(!colgramIsLocal && withActions && walletCollectible == null && sitsInBuiltInWallet(gift));\n"
+        "        topView.setGift(gift, withActions && !colgramIsDraftPreview && isMineWithActions(currentAccount, owner_id), withActions && !colgramIsLocal && isMineWithActions(currentAccount, host_id), !colgramIsDraftPreview && isWorn(currentAccount, getUniqueGift()), !colgramIsLocal && getLink() != null, rolling);",
         "StarGiftSheet topView.setGift 1:1 local action bar (read-only for draft preview)",
         eol_patch_fn,
         marker="final boolean colgramIsDraftPreview = org.telegram.ui.ColgramLocalProfileHelper.isLocalDraftPreview(savedStarGift)",
@@ -1772,21 +1839,29 @@ def _patch_star_gift_sheet(repo_path: str, eol_patch_fn) -> None:
     )
 
     # 5c. set(SavedStarGift): non-unique custom sender, local banner, skip toggleShow RPC
-    _patch_once(
+    _patch_variants(
         path,
-        "            if (selfId != fromId || isForChannel) {\n"
-        "                final TLRPC.User fromUser = MessagesController.getInstance(currentAccount).getUser(fromId);\n"
-        "                tableView.addRowUser(getString(R.string.Gift2From), currentAccount, fromId, () -> openProfile(fromId), fromId != selfId && fromId != UserObject.ANONYMOUS && !fromBot && !UserObject.isDeleted(fromUser) && !isForChannel ? getString(R.string.Gift2ButtonSendGift) : null, () -> {\n"
-        "                    new GiftSheet(getContext(), currentAccount, fromId, this::dismiss).show();\n"
-        "                });\n"
-        "            }",
+        [
+            "            if (selfId != fromId || isForChannel) {\n"
+            "                final TLRPC.User fromUser = MessagesController.getInstance(currentAccount).getUser(fromId);\n"
+            "                tableView.addRowUser(getString(R.string.Gift2From), currentAccount, fromId, () -> openProfile(fromId), fromId != selfId && fromId != UserObject.ANONYMOUS && !fromBot && !UserObject.isDeleted(fromUser) && !isForChannel ? getString(R.string.Gift2ButtonSendGift) : null, () -> {\n"
+            "                    openGiftSheet(fromId);\n"
+            "                });\n"
+            "            }",
+            "            if (selfId != fromId || isForChannel) {\n"
+            "                final TLRPC.User fromUser = MessagesController.getInstance(currentAccount).getUser(fromId);\n"
+            "                tableView.addRowUser(getString(R.string.Gift2From), currentAccount, fromId, () -> openProfile(fromId), fromId != selfId && fromId != UserObject.ANONYMOUS && !fromBot && !UserObject.isDeleted(fromUser) && !isForChannel ? getString(R.string.Gift2ButtonSendGift) : null, () -> {\n"
+            "                    new GiftSheet(getContext(), currentAccount, fromId, this::dismiss).show();\n"
+            "                });\n"
+            "            }",
+        ],
         "            if (org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(savedStarGift)) {\n"
         "                String colgramSender = org.telegram.ui.ColgramLocalProfileHelper.getLocalGiftSenderLabel(currentAccount, savedStarGift);\n"
         "                tableView.addRow(getString(R.string.Gift2From), TextUtils.isEmpty(colgramSender) ? \"Анонимно\" : colgramSender);\n"
         "            } else if (selfId != fromId || isForChannel) {\n"
         "                final TLRPC.User fromUser = MessagesController.getInstance(currentAccount).getUser(fromId);\n"
         "                tableView.addRowUser(getString(R.string.Gift2From), currentAccount, fromId, () -> openProfile(fromId), fromId != selfId && fromId != UserObject.ANONYMOUS && !fromBot && !UserObject.isDeleted(fromUser) && !isForChannel ? getString(R.string.Gift2ButtonSendGift) : null, () -> {\n"
-        "                    new GiftSheet(getContext(), currentAccount, fromId, this::dismiss).show();\n"
+        "                    openGiftSheet(fromId);\n"
         "                });\n"
         "            }",
         "StarGiftSheet non-unique custom sender row",
@@ -1974,29 +2049,48 @@ def _patch_profile_and_shared_media(repo_path: str, eol_patch_fn) -> None:
         marker="ColgramLocalProfileHelper.hasLocalGifts(currentAccount, getDialogId())",
     )
 
-    # 6c. Profile header backdrop / pattern / collectible status overlay (:11345-11362)
-    _patch_once(
+    # 6c. Profile header backdrop / pattern / collectible status overlay (:11345-11362 / 13.4.6 :12411-12427)
+    _patch_variants(
         profile,
-        "            final MessagesController.PeerColor wasPeerColor = peerColor;\n"
-        "            peerColor = MessagesController.PeerColor.fromCollectible(user.emoji_status);\n"
-        "            if (peerColor == null) {\n"
-        "                final int colorId = UserObject.getProfileColorId(user);\n"
-        "                final MessagesController.PeerColors peerColors = MessagesController.getInstance(currentAccount).profilePeerColors;\n"
-        "                peerColor = peerColors == null ? null : peerColors.getColor(colorId);\n"
-        "            }\n"
-        "            if (wasPeerColor != peerColor) {\n"
-        "                updatedPeerColor();\n"
-        "            }\n"
-        "            if (topView != null) {\n"
-        "                topView.setBackgroundEmojiId(UserObject.getProfileEmojiId(user), user != null && user.emoji_status instanceof TLRPC.TL_emojiStatusCollectible, true);\n"
-        "            }\n"
-        "            if (ratingView != null) {\n"
-        "                ratingView.updateColors(peerColor);\n"
-        "            }\n"
-        "            setCollectibleGiftStatus(user.emoji_status instanceof TLRPC.TL_emojiStatusCollectible ? (TLRPC.TL_emojiStatusCollectible) user.emoji_status : null);",
+        [
+            "            final MessagesController.PeerColor wasPeerColor = peerColor;\n"
+            "            peerColor = MessagesController.PeerColor.fromCollectible(emojiStatus);\n"
+            "            if (peerColor == null) {\n"
+            "                final int colorId = UserObject.getProfileColorId(user);\n"
+            "                final MessagesController.PeerColors peerColors = MessagesController.getInstance(currentAccount).profilePeerColors;\n"
+            "                peerColor = peerColors == null ? null : peerColors.getColor(colorId);\n"
+            "            }\n"
+            "            if (wasPeerColor != peerColor) {\n"
+            "                updatedPeerColor();\n"
+            "            }\n"
+            "            if (topView != null) {\n"
+            "                topView.setBackgroundEmojiId(emojiStatus instanceof TLRPC.TL_emojiStatusCollectible ? ((TLRPC.TL_emojiStatusCollectible) emojiStatus).pattern_document_id : UserObject.getOnlyProfileEmojiId(user), emojiStatus instanceof TLRPC.TL_emojiStatusCollectible, true);\n"
+            "            }\n"
+            "            if (ratingView != null) {\n"
+            "                ratingView.updateColors(peerColor);\n"
+            "            }\n"
+            "            setCollectibleGiftStatus(emojiStatus instanceof TLRPC.TL_emojiStatusCollectible ? (TLRPC.TL_emojiStatusCollectible) emojiStatus : null);",
+            "            final MessagesController.PeerColor wasPeerColor = peerColor;\n"
+            "            peerColor = MessagesController.PeerColor.fromCollectible(user.emoji_status);\n"
+            "            if (peerColor == null) {\n"
+            "                final int colorId = UserObject.getProfileColorId(user);\n"
+            "                final MessagesController.PeerColors peerColors = MessagesController.getInstance(currentAccount).profilePeerColors;\n"
+            "                peerColor = peerColors == null ? null : peerColors.getColor(colorId);\n"
+            "            }\n"
+            "            if (wasPeerColor != peerColor) {\n"
+            "                updatedPeerColor();\n"
+            "            }\n"
+            "            if (topView != null) {\n"
+            "                topView.setBackgroundEmojiId(UserObject.getProfileEmojiId(user), user != null && user.emoji_status instanceof TLRPC.TL_emojiStatusCollectible, true);\n"
+            "            }\n"
+            "            if (ratingView != null) {\n"
+            "                ratingView.updateColors(peerColor);\n"
+            "            }\n"
+            "            setCollectibleGiftStatus(user.emoji_status instanceof TLRPC.TL_emojiStatusCollectible ? (TLRPC.TL_emojiStatusCollectible) user.emoji_status : null);",
+        ],
         "            final MessagesController.PeerColor wasPeerColor = peerColor;\n"
         "            final TLRPC.EmojiStatus colgramLocalStatusHdr = ColgramLocalProfileHelper.getLocalEmojiStatus(currentAccount, user.id);\n"
-        "            final TLRPC.EmojiStatus colgramEffStatusHdr = colgramLocalStatusHdr != null ? colgramLocalStatusHdr : user.emoji_status;\n"
+        "            final TLRPC.EmojiStatus colgramEffStatusHdr = colgramLocalStatusHdr != null ? colgramLocalStatusHdr : emojiStatus;\n"
         "            final MessagesController.PeerColor colgramLocalPeerColor = ColgramLocalProfileHelper.getLocalProfilePeerColor(currentAccount, user.id);\n"
         "            if (colgramLocalPeerColor != null) {\n"
         "                peerColor = colgramLocalPeerColor;\n"
@@ -2012,7 +2106,7 @@ def _patch_profile_and_shared_media(repo_path: str, eol_patch_fn) -> None:
         "                updatedPeerColor();\n"
         "            }\n"
         "            if (topView != null) {\n"
-        "                topView.setBackgroundEmojiId(UserObject.getProfileEmojiId(user), colgramEffStatusHdr instanceof TLRPC.TL_emojiStatusCollectible, true);\n"
+        "                topView.setBackgroundEmojiId(colgramEffStatusHdr instanceof TLRPC.TL_emojiStatusCollectible ? ((TLRPC.TL_emojiStatusCollectible) colgramEffStatusHdr).pattern_document_id : UserObject.getOnlyProfileEmojiId(user), colgramEffStatusHdr instanceof TLRPC.TL_emojiStatusCollectible, true);\n"
         "            }\n"
         "            if (ratingView != null) {\n"
         "                ratingView.updateColors(peerColor);\n"
@@ -2024,136 +2118,86 @@ def _patch_profile_and_shared_media(repo_path: str, eol_patch_fn) -> None:
     )
 
     # 6d. Profile header badges (verified, custom badge, emoji status, premium star) + rightDrawableOnClick guard
-    _patch_once(
+    _patch_variants(
         profile,
-        "                if (a == 0 && !copyFromChatActivity) {\n"
-        "                    if (user.scam || user.fake) {\n"
-        "                        nameTextView[a].setRightDrawable2(getScamDrawable(user.scam ? 0 : 1));\n"
-        "                        nameTextViewRightDrawable2ContentDescription = LocaleController.getString(R.string.ScamMessage);\n"
-        "                    } else if (user.verified) {\n"
-        "                        nameTextView[a].setRightDrawable2(getVerifiedCrossfadeDrawable(a));\n"
-        "                        nameTextViewRightDrawable2ContentDescription = LocaleController.getString(R.string.AccDescrVerified);\n"
-        "                    } else if (getMessagesController().isDialogMuted(dialogId != 0 ? dialogId : userId, topicId)) {\n"
-        "                        nameTextView[a].setRightDrawable2(getThemedDrawable(Theme.key_drawable_muteIconDrawable));\n"
-        "                        nameTextViewRightDrawable2ContentDescription = LocaleController.getString(R.string.NotificationsMuted);\n"
-        "                    } else {\n"
-        "                        nameTextView[a].setRightDrawable2(null);\n"
-        "                        nameTextViewRightDrawable2ContentDescription = null;\n"
-        "                    }\n"
-        "                    if (user != null/* && !getMessagesController().premiumFeaturesBlocked()*/ && !MessagesController.isSupportUser(user) && DialogObject.getEmojiStatusDocumentId(user.emoji_status) != 0) {\n"
-        "                        rightIconIsStatus = true;\n"
-        "                        rightIconIsPremium = false;\n"
-        "                        nameTextView[a].setRightDrawable(getEmojiStatusDrawable(user.emoji_status, false, false, a));\n"
-        "                        nameTextViewRightDrawableContentDescription = LocaleController.getString(R.string.AccDescrPremium);\n"
-        "                    } else if (getMessagesController().isPremiumUser(user)) {\n"
-        "                        rightIconIsStatus = false;\n"
-        "                        rightIconIsPremium = true;\n"
-        "                        nameTextView[a].setRightDrawable(getEmojiStatusDrawable(null, false, false, a));\n"
-        "                        nameTextViewRightDrawableContentDescription = LocaleController.getString(R.string.AccDescrPremium);\n"
-        "                    } else {\n"
-        "                        nameTextView[a].setRightDrawable(null);\n"
-        "                        nameTextViewRightDrawableContentDescription = null;\n"
-        "                    }\n"
-        "                } else if (a == 1) {\n"
-        "                    if (user.scam || user.fake) {\n"
-        "                        nameTextView[a].setRightDrawable2(getScamDrawable(user.scam ? 0 : 1));\n"
-        "                    } else if (user.verified) {\n"
-        "                        nameTextView[a].setRightDrawable2(getVerifiedCrossfadeDrawable(a));\n"
-        "                    } else {\n"
-        "                        nameTextView[a].setRightDrawable2(null);\n"
-        "                    }\n"
-        "                    if (/*!getMessagesController().premiumFeaturesBlocked() && */user != null && !MessagesController.isSupportUser(user) && DialogObject.getEmojiStatusDocumentId(user.emoji_status) != 0) {\n"
-        "                        rightIconIsStatus = true;\n"
-        "                        rightIconIsPremium = false;\n"
-        "                        nameTextView[a].setRightDrawable(getEmojiStatusDrawable(user.emoji_status, true, true, a));\n"
-        "                    } else if (getMessagesController().isPremiumUser(user)) {\n"
-        "                        rightIconIsStatus = false;\n"
-        "                        rightIconIsPremium = true;\n"
-        "                        nameTextView[a].setRightDrawable(getEmojiStatusDrawable(null, true, true, a));\n"
-        "                    } else {\n"
-        "                        nameTextView[a].setRightDrawable(null);\n"
-        "                    }\n"
-        "                }\n"
-        "                if (leftIcon == null && currentEncryptedChat == null && user.bot_verification_icon != 0) {\n"
-        "                    nameTextView[a].setLeftDrawableOutside(true);\n"
-        "                    leftIcon = getBotVerificationDrawable(user.bot_verification_icon, false, a);\n"
-        "                } else {\n"
-        "                    nameTextView[a].setLeftDrawableOutside(false);\n"
-        "                }\n"
-        "                nameTextView[a].setLeftDrawable(leftIcon);\n"
-        "                if (a == 1 && (rightIconIsStatus || rightIconIsPremium)) {\n"
-        "                    nameTextView[a].setRightDrawableOutside(true);\n"
-        "                }\n"
-        "                if (user.self && getMessagesController().isPremiumUser(user)) {\n"
-        "                    nameTextView[a].setRightDrawableOnClick(v -> {\n"
-        "                        showStatusSelect();\n"
-        "                    });\n"
-        "                }",
+        [
+            "                if (user.scam || user.fake) {\n"
+            "                    nameTextView.setRightDrawable2(getScamDrawable(user.scam ? 0 : 1));\n"
+            "                    nameTextViewRightDrawable2ContentDescription = LocaleController.getString(R.string.ScamMessage);\n"
+            "                } else if (user.verified) {\n"
+            "                    nameTextView.setRightDrawable2(getVerifiedCrossfadeDrawable());\n"
+            "                    nameTextViewRightDrawable2ContentDescription = LocaleController.getString(R.string.AccDescrVerified);\n"
+            "                } else {\n"
+            "                    nameTextView.setRightDrawable2(null);\n"
+            "                    nameTextViewRightDrawable2ContentDescription = null;\n"
+            "                }\n"
+            "                if (user != null && !MessagesController.isSupportUser(user) && DialogObject.getEmojiStatusDocumentId(emojiStatus) != 0) {\n"
+            "                    rightIconIsStatus = true;\n"
+            "                    nameTextView.setRightDrawable(getEmojiStatusDrawable(emojiStatus, true, true));\n"
+            "                    nameTextViewRightDrawableContentDescription = LocaleController.getString(R.string.AccDescrPremium);\n"
+            "                } else if (getMessagesController().isPremiumUser(user)) {\n"
+            "                    rightIconIsPremium = true;\n"
+            "                    nameTextView.setRightDrawable(getEmojiStatusDrawable(null, true, true));\n"
+            "                    nameTextViewRightDrawableContentDescription = LocaleController.getString(R.string.AccDescrPremium);\n"
+            "                } else {\n"
+            "                    nameTextView.setRightDrawable(null);\n"
+            "                    nameTextViewRightDrawableContentDescription = null;\n"
+            "                }\n"
+            "                if (leftIcon == null && currentEncryptedChat == null && user.bot_verification_icon != 0) {\n"
+            "                    nameTextView.setLeftDrawableOutside(true);\n"
+            "                    leftIcon = getBotVerificationDrawable(user.bot_verification_icon, false);\n"
+            "                } else {\n"
+            "                    nameTextView.setLeftDrawableOutside(false);\n"
+            "                }\n"
+            "                nameTextView.setLeftDrawable(leftIcon);\n"
+            "                if (rightIconIsStatus || rightIconIsPremium) {\n"
+            "                    nameTextView.setRightDrawableOutside(true);\n"
+            "                }\n"
+            "                if (user.self && getMessagesController().isPremiumUser(user)) {\n"
+            "                    nameTextView.setRightDrawableOnClick(v -> {\n"
+            "                        showStatusSelect();\n"
+            "                    });\n"
+            "                }",
+        ],
         "                final boolean colgramVerified = user.verified || ColgramLocalProfileHelper.isLocalOfficialVerified(currentAccount, user.id);\n"
         "                final TLRPC.EmojiStatus colgramLocalStatus = ColgramLocalProfileHelper.getLocalEmojiStatus(currentAccount, user.id);\n"
-        "                final TLRPC.EmojiStatus colgramEffStatus = colgramLocalStatus != null ? colgramLocalStatus : user.emoji_status;\n"
+        "                final TLRPC.EmojiStatus colgramEffStatus = colgramLocalStatus != null ? colgramLocalStatus : emojiStatus;\n"
         "                final long colgramCustomBadge = ColgramLocalProfileHelper.getLocalCustomBadgeDocId(currentAccount, user.id);\n"
         "                final long colgramEffBotIcon = colgramCustomBadge != 0L ? colgramCustomBadge : user.bot_verification_icon;\n"
-        "                if (a == 0 && !copyFromChatActivity) {\n"
-        "                    if (user.scam || user.fake) {\n"
-        "                        nameTextView[a].setRightDrawable2(getScamDrawable(user.scam ? 0 : 1));\n"
-        "                        nameTextViewRightDrawable2ContentDescription = LocaleController.getString(R.string.ScamMessage);\n"
-        "                    } else if (colgramVerified) {\n"
-        "                        nameTextView[a].setRightDrawable2(getVerifiedCrossfadeDrawable(a));\n"
-        "                        nameTextViewRightDrawable2ContentDescription = LocaleController.getString(R.string.AccDescrVerified);\n"
-        "                    } else if (getMessagesController().isDialogMuted(dialogId != 0 ? dialogId : userId, topicId)) {\n"
-        "                        nameTextView[a].setRightDrawable2(getThemedDrawable(Theme.key_drawable_muteIconDrawable));\n"
-        "                        nameTextViewRightDrawable2ContentDescription = LocaleController.getString(R.string.NotificationsMuted);\n"
-        "                    } else {\n"
-        "                        nameTextView[a].setRightDrawable2(null);\n"
-        "                        nameTextViewRightDrawable2ContentDescription = null;\n"
-        "                    }\n"
-        "                    if (user != null && !MessagesController.isSupportUser(user) && DialogObject.getEmojiStatusDocumentId(colgramEffStatus) != 0) {\n"
-        "                        rightIconIsStatus = true;\n"
-        "                        rightIconIsPremium = false;\n"
-        "                        nameTextView[a].setRightDrawable(getEmojiStatusDrawable(colgramEffStatus, false, false, a));\n"
-        "                        nameTextViewRightDrawableContentDescription = LocaleController.getString(R.string.AccDescrPremium);\n"
-        "                    } else if (getMessagesController().isPremiumUser(user)) {\n"
-        "                        rightIconIsStatus = false;\n"
-        "                        rightIconIsPremium = true;\n"
-        "                        nameTextView[a].setRightDrawable(getEmojiStatusDrawable(null, false, false, a));\n"
-        "                        nameTextViewRightDrawableContentDescription = LocaleController.getString(R.string.AccDescrPremium);\n"
-        "                    } else {\n"
-        "                        nameTextView[a].setRightDrawable(null);\n"
-        "                        nameTextViewRightDrawableContentDescription = null;\n"
-        "                    }\n"
-        "                } else if (a == 1) {\n"
-        "                    if (user.scam || user.fake) {\n"
-        "                        nameTextView[a].setRightDrawable2(getScamDrawable(user.scam ? 0 : 1));\n"
-        "                    } else if (colgramVerified) {\n"
-        "                        nameTextView[a].setRightDrawable2(getVerifiedCrossfadeDrawable(a));\n"
-        "                    } else {\n"
-        "                        nameTextView[a].setRightDrawable2(null);\n"
-        "                    }\n"
-        "                    if (user != null && !MessagesController.isSupportUser(user) && DialogObject.getEmojiStatusDocumentId(colgramEffStatus) != 0) {\n"
-        "                        rightIconIsStatus = true;\n"
-        "                        rightIconIsPremium = false;\n"
-        "                        nameTextView[a].setRightDrawable(getEmojiStatusDrawable(colgramEffStatus, true, true, a));\n"
-        "                    } else if (getMessagesController().isPremiumUser(user)) {\n"
-        "                        rightIconIsStatus = false;\n"
-        "                        rightIconIsPremium = true;\n"
-        "                        nameTextView[a].setRightDrawable(getEmojiStatusDrawable(null, true, true, a));\n"
-        "                    } else {\n"
-        "                        nameTextView[a].setRightDrawable(null);\n"
-        "                    }\n"
+        "                if (user.scam || user.fake) {\n"
+        "                    nameTextView.setRightDrawable2(getScamDrawable(user.scam ? 0 : 1));\n"
+        "                    nameTextViewRightDrawable2ContentDescription = LocaleController.getString(R.string.ScamMessage);\n"
+        "                } else if (colgramVerified) {\n"
+        "                    nameTextView.setRightDrawable2(getVerifiedCrossfadeDrawable());\n"
+        "                    nameTextViewRightDrawable2ContentDescription = LocaleController.getString(R.string.AccDescrVerified);\n"
+        "                } else {\n"
+        "                    nameTextView.setRightDrawable2(null);\n"
+        "                    nameTextViewRightDrawable2ContentDescription = null;\n"
+        "                }\n"
+        "                if (user != null && !MessagesController.isSupportUser(user) && DialogObject.getEmojiStatusDocumentId(colgramEffStatus) != 0) {\n"
+        "                    rightIconIsStatus = true;\n"
+        "                    nameTextView.setRightDrawable(getEmojiStatusDrawable(colgramEffStatus, true, true));\n"
+        "                    nameTextViewRightDrawableContentDescription = LocaleController.getString(R.string.AccDescrPremium);\n"
+        "                } else if (getMessagesController().isPremiumUser(user)) {\n"
+        "                    rightIconIsPremium = true;\n"
+        "                    nameTextView.setRightDrawable(getEmojiStatusDrawable(null, true, true));\n"
+        "                    nameTextViewRightDrawableContentDescription = LocaleController.getString(R.string.AccDescrPremium);\n"
+        "                } else {\n"
+        "                    nameTextView.setRightDrawable(null);\n"
+        "                    nameTextViewRightDrawableContentDescription = null;\n"
         "                }\n"
         "                if (leftIcon == null && currentEncryptedChat == null && colgramEffBotIcon != 0) {\n"
-        "                    nameTextView[a].setLeftDrawableOutside(true);\n"
-        "                    leftIcon = getBotVerificationDrawable(colgramEffBotIcon, false, a);\n"
+        "                    nameTextView.setLeftDrawableOutside(true);\n"
+        "                    leftIcon = getBotVerificationDrawable(colgramEffBotIcon, false);\n"
         "                } else {\n"
-        "                    nameTextView[a].setLeftDrawableOutside(false);\n"
+        "                    nameTextView.setLeftDrawableOutside(false);\n"
         "                }\n"
-        "                nameTextView[a].setLeftDrawable(leftIcon);\n"
-        "                if (a == 1 && (rightIconIsStatus || rightIconIsPremium)) {\n"
-        "                    nameTextView[a].setRightDrawableOutside(true);\n"
+        "                nameTextView.setLeftDrawable(leftIcon);\n"
+        "                if (rightIconIsStatus || rightIconIsPremium) {\n"
+        "                    nameTextView.setRightDrawableOutside(true);\n"
         "                }\n"
         "                if (user.self && (getMessagesController().isPremiumUser(user) || colgramLocalStatus != null)) {\n"
-        "                    nameTextView[a].setRightDrawableOnClick(v -> {\n"
+        "                    nameTextView.setRightDrawableOnClick(v -> {\n"
         "                        if (ColgramLocalProfileHelper.hasAnyLocalStatusOrPremiumOverride(currentAccount, user.id) && !getUserConfig().isPremium()) {\n"
         "                            presentFragment(new ColgramLocalProfileActivity());\n"
         "                            return;\n"
@@ -2183,11 +2227,14 @@ def _patch_profile_and_shared_media(repo_path: str, eol_patch_fn) -> None:
         marker="if (ColgramLocalProfileHelper.openLocalGiftSheetBySlug(getContext(), currentAccount, getDialogId(), slug",
     )
 
-    # 6f. Local custom verification description row (:14067)
-    _patch_once(
+    # 6f. Local custom verification description row (:14067 / 13.4.6 :15009)
+    _patch_variants(
         profile,
-        "                        TL_bots.botVerification bot_verification = userInfo != null ? userInfo.bot_verification : chatInfo != null ? chatInfo.bot_verification : null;",
-        "                        TL_bots.botVerification bot_verification = userInfo != null ? userInfo.bot_verification : chatInfo != null ? chatInfo.bot_verification : null;\n"
+        [
+            "                        TL_bots.BotVerification bot_verification = userInfo != null ? userInfo.bot_verification : chatInfo != null ? chatInfo.bot_verification : null;",
+            "                        TL_bots.botVerification bot_verification = userInfo != null ? userInfo.bot_verification : chatInfo != null ? chatInfo.bot_verification : null;",
+        ],
+        "                        TL_bots.BotVerification bot_verification = userInfo != null ? userInfo.bot_verification : chatInfo != null ? chatInfo.bot_verification : null;\n"
         "                        if (bot_verification == null) {\n"
         "                            bot_verification = ColgramLocalProfileHelper.getLocalBotVerification(currentAccount, did);\n"
         "                        }",
@@ -2663,11 +2710,15 @@ def _patch_dialogs_and_chat_headers(repo_path: str, eol_patch_fn) -> None:
     )
 
     chat_avatar = _join(repo_path, "TMessagesProj/src/main/java/org/telegram/ui/Components/ChatAvatarContainer.java")
-    _patch_once(
+    _patch_variants(
         chat_avatar,
-        "    public void setTitle(CharSequence value, boolean scam, boolean fake, boolean verified, boolean premium, TLRPC.EmojiStatus emojiStatus, boolean animated) {\n"
-        "        if (value != null) {",
-        "    public void setTitle(CharSequence value, boolean scam, boolean fake, boolean verified, boolean premium, TLRPC.EmojiStatus emojiStatus, boolean animated) {\n"
+        [
+            "    public void setTitle(CharSequence value, boolean scam, boolean fake, boolean spam, boolean verified, boolean premium, TLRPC.EmojiStatus emojiStatus, boolean animated) {\n"
+            "        if (value != null) {",
+            "    public void setTitle(CharSequence value, boolean scam, boolean fake, boolean verified, boolean premium, TLRPC.EmojiStatus emojiStatus, boolean animated) {\n"
+            "        if (value != null) {",
+        ],
+        "    public void setTitle(CharSequence value, boolean scam, boolean fake, boolean spam, boolean verified, boolean premium, TLRPC.EmojiStatus emojiStatus, boolean animated) {\n"
         "        if (parentFragment != null && parentFragment.getCurrentUser() != null && UserObject.isUserSelf(parentFragment.getCurrentUser())) {\n"
         "            long selfId = parentFragment.getCurrentUser().id;\n"
         "            if (org.telegram.ui.ColgramLocalProfileHelper.isLocalOfficialVerified(currentAccount, selfId)) {\n"

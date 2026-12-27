@@ -398,6 +398,17 @@ public final class ColgramGlobalOrbController {
                 setOrbVisible(false);
                 return;
             }
+            if (top != null && top.getSimpleActionBar() != null
+                    && (top.getSimpleActionBar().isActionModeShowed()
+                    || top.getSimpleActionBar().isSearchFieldVisible()
+                    || top.getSimpleActionBar().isMenuOverlayOpened())) {
+                setOrbVisible(false);
+                return;
+            }
+            if (top != null && top.getSimpleMenuOverlay() != null && top.getSimpleMenuOverlay().isOpened()) {
+                setOrbVisible(false);
+                return;
+            }
         } catch (Throwable ignored) {}
 
         ChatActivity activeChat = ColgramAiChatBridge.resolveActiveChat(top);
@@ -414,7 +425,8 @@ public final class ColgramGlobalOrbController {
                 }
                 if (activeChat.getChatActivityEnterView() != null
                         && (activeChat.getChatActivityEnterView().isPopupShowing()
-                        || activeChat.getChatActivityEnterView().isKeyboardVisible())) {
+                        || activeChat.getChatActivityEnterView().isKeyboardVisible()
+                        || activeChat.getChatActivityEnterView().isDictationListening())) {
                     setOrbVisible(false);
                     return;
                 }
@@ -468,6 +480,16 @@ public final class ColgramGlobalOrbController {
             float dBottom = tmpRect.bottom > 0 ? Math.min(hostH, tmpRect.bottom - hostLoc[1]) : hostH;
             nx = preferRight ? (dRight - orbPx - dp(14) + insetPx) : (dLeft + dp(14) - insetPx);
             ny = dBottom - AndroidUtilities.navigationBarHeight - dp(DialogsActivity.MAIN_TABS_HEIGHT_WITH_MARGINS + 14) - orbPx + insetPx;
+        } else if (top instanceof NewsActivity && top.fragmentView != null) {
+            // Keep clear of native 13.4.6 NewsActivity bottom pill/tabs chrome
+            screenTag = "NEWS";
+            top.fragmentView.getGlobalVisibleRect(tmpRect);
+            overlayHost.getLocationOnScreen(hostLoc);
+            float nLeft = Math.max(0, tmpRect.left - hostLoc[0]);
+            float nRight = tmpRect.right > 0 ? Math.min(hostW, tmpRect.right - hostLoc[0]) : hostW;
+            float nBottom = tmpRect.bottom > 0 ? Math.min(hostH, tmpRect.bottom - hostLoc[1]) : hostH;
+            nx = preferRight ? (nRight - orbPx - dp(14) + insetPx) : (nLeft + dp(14) - insetPx);
+            ny = nBottom - AndroidUtilities.navigationBarHeight - dp(DialogsActivity.MAIN_TABS_HEIGHT_WITH_MARGINS + 58) - orbPx + insetPx;
         } else if (top != null && top.fragmentView != null) {
             // Settings / TempMail / Profile / Colgram pages
             screenTag = top.getClass().getSimpleName();
@@ -649,7 +671,7 @@ public final class ColgramGlobalOrbController {
 
     private boolean shouldHideForFragment(BaseFragment f) {
         if (f == null) return true;
-        if (f instanceof ColgramAiActivity || f instanceof QrActivity || f instanceof LoginActivity || f instanceof IntroActivity) {
+        if (f instanceof ColgramAiActivity || f instanceof org.telegram.ui.QrShare.QrShareActivity || f instanceof LoginActivity || f instanceof IntroActivity) {
             return true;
         }
         try {

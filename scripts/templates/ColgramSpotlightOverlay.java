@@ -38,6 +38,8 @@ import org.telegram.messenger.R;
 import org.telegram.ui.ActionBar.ActionBar;
 import org.telegram.ui.ActionBar.ActionBarMenu;
 import org.telegram.ui.ActionBar.BaseFragment;
+import org.telegram.ui.ActionBar.SimpleActionBar;
+import org.telegram.ui.ActionBar.SimpleActionBarMenu;
 import org.telegram.ui.ActionBar.SimpleTextView;
 import org.telegram.ui.ActionBar.Theme;
 import org.telegram.ui.Components.CubicBezierInterpolator;
@@ -159,6 +161,7 @@ public final class ColgramSpotlightOverlay extends FrameLayout {
     private final WeakReference<BaseFragment> hostFragmentRef;
     private final WeakReference<View> rootScopeRef;
     private final WeakReference<ActionBar> actionBarRef;
+    private final WeakReference<SimpleActionBar> simpleActionBarRef;
     private final Theme.ResourcesProvider resourcesProvider;
     private final ColgramAeroStyler.Palette palette;
     private final List<Step> steps;
@@ -343,6 +346,7 @@ public final class ColgramSpotlightOverlay extends FrameLayout {
         this.hostFragmentRef = new WeakReference<>(hostFragment);
         this.rootScopeRef = new WeakReference<>(rootScope);
         this.actionBarRef = new WeakReference<>(actionBar);
+        this.simpleActionBarRef = new WeakReference<>(hostFragment != null ? hostFragment.getSimpleActionBar() : null);
         this.resourcesProvider = rp;
         this.palette = ColgramAeroStyler.Palette.resolve(rp);
         this.steps = steps;
@@ -847,6 +851,11 @@ public final class ColgramSpotlightOverlay extends FrameLayout {
                 ab.getLocationOnScreen(tmpLocC);
                 actionBarBottom = Math.max(actionBarBottom, (tmpLocC[1] - tmpLocA[1]) + ab.getHeight());
             }
+            SimpleActionBar sab = simpleActionBarRef.get();
+            if (sab != null && sab.isShown() && sab.getHeight() > 0) {
+                sab.getLocationOnScreen(tmpLocC);
+                actionBarBottom = Math.max(actionBarBottom, (tmpLocC[1] - tmpLocA[1]) + sab.getHeight());
+            }
             int safeTop = actionBarBottom + dp(8);
             int safeBottom = Math.max(safeTop + dp(48), (int) ovH - AndroidUtilities.navigationBarHeight - dp(8));
 
@@ -870,7 +879,7 @@ public final class ColgramSpotlightOverlay extends FrameLayout {
             float r = rawL + target.getWidth() + pad;
             float b = rawB + pad;
 
-            boolean inActionBar = ab != null && isDescendantOf(ab, target);
+            boolean inActionBar = (ab != null && isDescendantOf(ab, target)) || (sab != null && isDescendantOf(sab, target));
             float minTopClamp = inActionBar ? dp(4) : Math.max(dp(4), safeTop - pad);
             l = Math.max(dp(4), Math.min(ovW - dp(24), l));
             t = Math.max(minTopClamp, Math.min(ovH - dp(24), t));
@@ -1133,10 +1142,18 @@ public final class ColgramSpotlightOverlay extends FrameLayout {
     }
 
     private View findTargetView(Step step) {
-        // 1. ActionBar menu item lookup
+        // 1. ActionBar / SimpleActionBar menu item lookup
         ActionBar ab = actionBarRef.get();
+        SimpleActionBar sab = simpleActionBarRef.get();
         if (step.actionBarItemId != 0 && ab != null) {
             View item = findActionBarMenuItem(ab, step.actionBarItemId);
+            if (item != null && item.isShown()) {
+                return item;
+            }
+        }
+        if (step.actionBarItemId != 0 && sab != null) {
+            SimpleActionBarMenu sMenu = sab.getMenu();
+            View item = sMenu != null ? sMenu.getItem(step.actionBarItemId) : null;
             if (item != null && item.isShown()) {
                 return item;
             }
@@ -1148,6 +1165,10 @@ public final class ColgramSpotlightOverlay extends FrameLayout {
             if (ab != null) {
                 View taggedInBar = findViewByGuideTag(ab, step.targetTag);
                 if (taggedInBar != null && taggedInBar.isShown()) return taggedInBar;
+            }
+            if (sab != null) {
+                View taggedInSBar = findViewByGuideTag(sab, step.targetTag);
+                if (taggedInSBar != null && taggedInSBar.isShown()) return taggedInSBar;
             }
             if (scope != null) {
                 View taggedInScope = findViewByGuideTag(scope, step.targetTag);

@@ -36,7 +36,7 @@ SCRIPTS = ROOT / "scripts"
 CORE = ROOT / "colgram-core" / "src" / "main" / "java" / "org" / "colgram" / "core"
 TEMPLATES = SCRIPTS / "templates"
 TG_SRC = ROOT / "Telegram-Src"
-CONSOLIDATED_PATCH = ROOT / "patches" / "010-colgram-12.10.6-consolidated.patch"
+CONSOLIDATED_PATCH = ROOT / "patches" / "010-colgram-13.4.6-consolidated.patch"
 
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
@@ -327,7 +327,7 @@ class Cg30PresenceAntiPingContractsTest(unittest.TestCase):
             return False
         # Verify f2908b14 commit exists in Telegram-Src git repo
         chk = subprocess.run(
-            ["git", "-C", str(TG_SRC), "cat-file", "-e", "f2908b14^{commit}"],
+            ["git", "-C", str(TG_SRC), "cat-file", "-e", "4a0740dc^{commit}"],
             capture_output=True,
             text=True,
         )
@@ -335,7 +335,7 @@ class Cg30PresenceAntiPingContractsTest(unittest.TestCase):
             return False
         for rel in PATCH_TARGETS:
             show = subprocess.run(
-                ["git", "-C", str(TG_SRC), "show", f"f2908b14:{rel}"],
+                ["git", "-C", str(TG_SRC), "show", f"4a0740dc:{rel}"],
                 capture_output=True,
             )
             if show.returncode != 0:

@@ -204,15 +204,17 @@ public final class ColgramLocalProfileHelper {
         return c.customBadgeText;
     }
 
-    public static TL_bots.botVerification getLocalBotVerification(int account, long userId) {
+    public static TL_bots.BotVerification getLocalBotVerification(int account, long userId) {
         if (!isActiveForSelf(account, userId)) return null;
         CosmeticsSpec c = ColgramLocalProfileStore.getCosmeticsReadOnly(account);
         if (!ColgramLocalProfileStore.VERIFIED_CUSTOM.equals(c.verifiedMode)) return null;
         if (TextUtils.isEmpty(c.customBadgeText)) return null;
-        TL_bots.botVerification bv = new TL_bots.botVerification();
+        TL_bots.BotVerification bv = new TL_bots.BotVerification();
         bv.bot_id = userId;
         bv.icon = c.customBadgeDocId;
-        bv.description = c.customBadgeText;
+        org.telegram.tgnet.TLRPC.TL_textWithEntities bvDesc = new org.telegram.tgnet.TLRPC.TL_textWithEntities();
+        bvDesc.text = c.customBadgeText;
+        bv.description = bvDesc;
         return bv;
     }
 

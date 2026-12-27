@@ -190,7 +190,7 @@ public final class ColgramGuestProxyService extends Service {
                 configSentAt = SystemClock.elapsedRealtime();
                 int flags = ConnectionsManager.RequestFlagEnableUnauthorized | ConnectionsManager.RequestFlagWithoutLogin;
                 ConnectionsManager.native_sendRequest(account, buffer.address, flags,
-                        ConnectionsManager.DEFAULT_DATACENTER_ID, ConnectionsManager.ConnectionTypeGeneric, true, token);
+                        ConnectionsManager.DEFAULT_DATACENTER_ID, ConnectionsManager.ConnectionTypeGeneric, true, token, 0);
             } catch (Exception | LinkageError error) { finish(-1L, "TG_PROBE_UNAVAILABLE"); }
         }
         void measureNearestDcRtt() {
@@ -211,7 +211,7 @@ public final class ColgramGuestProxyService extends Service {
                 main.postDelayed(rttTimeout, Math.min(RTT_RPC_TIMEOUT_MS, remainingForRtt));
                 int flags = ConnectionsManager.RequestFlagEnableUnauthorized | ConnectionsManager.RequestFlagWithoutLogin;
                 ConnectionsManager.native_sendRequest(account, buffer.address, flags,
-                        ConnectionsManager.DEFAULT_DATACENTER_ID, ConnectionsManager.ConnectionTypeGeneric, true, token);
+                        ConnectionsManager.DEFAULT_DATACENTER_ID, ConnectionsManager.ConnectionTypeGeneric, true, token, 0);
             } catch (Throwable error) {
                 finish(fallbackEstimateMs(), "TG_CONFIG_OK");
             }

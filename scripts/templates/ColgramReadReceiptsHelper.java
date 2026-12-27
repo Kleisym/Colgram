@@ -279,11 +279,11 @@ public final class ColgramReadReceiptsHelper {
             if (!message.canSetReaction()) {
                 return false;
             }
-            if (age >= mc.chatReadMarkExpirePeriod) {
+            if (age >= mc.config.chatReadMarkExpirePeriod.get()) {
                 return false;
             }
             TLRPC.ChatFull resolvedChatInfo = chatInfo != null ? chatInfo : mc.getChatFull(chat.id);
-            if (resolvedChatInfo != null && resolvedChatInfo.participants_count > mc.chatReadMarkSizeThreshold) {
+            if (resolvedChatInfo != null && resolvedChatInfo.participants_count > mc.config.chatReadMarkSizeThreshold.get()) {
                 return false;
             }
             return true;
@@ -296,7 +296,7 @@ public final class ColgramReadReceiptsHelper {
                     || UserObject.isService(user.id)) {
                 return false;
             }
-            if (age >= mc.pmReadDateExpirePeriod) {
+            if (age >= mc.config.pmReadDateExpirePeriod.get()) {
                 return false;
             }
             TLRPC.UserFull resolvedUserInfo = userInfo != null ? userInfo : mc.getUserFull(user.id);
@@ -409,7 +409,7 @@ public final class ColgramReadReceiptsHelper {
             // Tier 2: only when memory cache is missing IDs, request participants / full chat
             if (ChatObject.isChannel(chat)) {
                 TLRPC.TL_channels_getParticipants usersReq = new TLRPC.TL_channels_getParticipants();
-                usersReq.limit = Math.max(100, mc.chatReadMarkSizeThreshold);
+                usersReq.limit = Math.max(100, mc.config.chatReadMarkSizeThreshold.get());
                 usersReq.offset = 0;
                 usersReq.filter = new TLRPC.TL_channelParticipantsRecent();
                 usersReq.channel = mc.getInputChannel(chat.id);

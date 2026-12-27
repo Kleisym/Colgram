@@ -688,6 +688,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                     database.executeFast("PRAGMA wal_checkpoint(PASSIVE)").stepThis().dispose(); // colgram-cg68-wal-passive-only
                 } catch (Throwable ignored) {}""",
         "MessagesStorage.java truncate WAL after cleanup VACUUM",
+        superseded_marker="colgram-cg72-guard-vacuum-migration",
     )
 
     # 2. MessagesController.java:

@@ -1150,39 +1150,45 @@ def _patch_stories_controller(repo_path: str, eol_patch_fn=None) -> None:
         boolean canPreloadStories = DownloadController.getInstance(currentAccount).canPreloadStories();""",
         "StoriesController.preloadStory block and meter story preloads via ColgramTrafficSaver",
         eol_patch_fn=eol_patch_fn,
-        marker="org.colgram.core.ColgramTrafficSaver.shouldBlockStoryPreload(colgramStoryIsVideo, colgramStoryBytes, colgramStoryWifi)",
+        marker=("org.colgram.core.ColgramTrafficSaver.shouldBlockStoryPreload(colgramStoryIsVideo, colgramStoryBytes, colgramStoryWifi)", "// colgram-cg47-dedupe-story-blocked"),
     )
 
+    _stories_norm, _ = _read_norm(path)
+    _story_doc_expr = (
+        "getStoryVideoDocument(currentAccount, storyItem)"
+        if "getStoryVideoDocument(currentAccount, storyItem)" in _stories_norm
+        else "storyItem.media.getDocument()"
+    )
     _patch_eol_variants(
         path,
         [
-            """        if (isVideo) {
+            f"""        if (isVideo) {{
             TLRPC.PhotoSize size = FileLoader.getClosestPhotoSizeWithSize(storyItem.media.getDocument().thumbs, 1000);
-            FileLoader.getInstance(currentAccount).loadFile(storyItem.media.getDocument(), storyItem, FileLoader.PRIORITY_LOW, 1);
+            FileLoader.getInstance(currentAccount).loadFile({_story_doc_expr}, storyItem, FileLoader.PRIORITY_LOW, 1);
             FileLoader.getInstance(currentAccount).loadFile(ImageLocation.getForDocument(size, storyItem.media.getDocument()), storyItem, "jpg", FileLoader.PRIORITY_LOW, 1);
-        } else {
+        }} else {{
             TLRPC.Photo photo = storyItem.media == null ? null : storyItem.media.photo;
-            if (photo != null && photo.sizes != null) {
+            if (photo != null && photo.sizes != null) {{
                 TLRPC.PhotoSize size = FileLoader.getClosestPhotoSizeWithSize(photo.sizes, Integer.MAX_VALUE);
                 FileLoader.getInstance(currentAccount).loadFile(ImageLocation.getForPhoto(size, photo), storyItem, "jpg", FileLoader.PRIORITY_LOW, 1);
-            }
-        }""",
+            }}
+        }}""",
         ],
-        """        if (isVideo) {
+        f"""        if (isVideo) {{
             TLRPC.PhotoSize size = FileLoader.getClosestPhotoSizeWithSize(storyItem.media.getDocument().thumbs, 1000);
-            FileLoader.getInstance(currentAccount).loadFile(storyItem.media.getDocument(), storyItem, FileLoader.PRIORITY_LOW, 1, true);
+            FileLoader.getInstance(currentAccount).loadFile({_story_doc_expr}, storyItem, FileLoader.PRIORITY_LOW, 1, true);
             FileLoader.getInstance(currentAccount).loadFile(ImageLocation.getForDocument(size, storyItem.media.getDocument()), storyItem, "jpg", FileLoader.PRIORITY_LOW, 1);
-        } else {
+        }} else {{
             TLRPC.Photo photo = storyItem.media == null ? null : storyItem.media.photo;
-            if (photo != null && photo.sizes != null) {
+            if (photo != null && photo.sizes != null) {{
                 int maxPhotoSide = org.telegram.messenger.ApplicationLoader.getAutodownloadNetworkType() == org.telegram.messenger.StatsController.TYPE_WIFI ? Integer.MAX_VALUE : 1280;
                 TLRPC.PhotoSize size = FileLoader.getClosestPhotoSizeWithSize(photo.sizes, maxPhotoSide);
                 FileLoader.getInstance(currentAccount).loadFile(ImageLocation.getForPhoto(size, photo), storyItem, "jpg", FileLoader.PRIORITY_LOW, 1);
-            }
-        }""",
+            }}
+        }}""",
         "StoriesController.preloadStory route video through auto-download shield and cap cellular photo size",
         eol_patch_fn=eol_patch_fn,
-        marker="loadFile(storyItem.media.getDocument(), storyItem, FileLoader.PRIORITY_LOW, 1, true);",
+        marker=f"loadFile({_story_doc_expr}, storyItem, FileLoader.PRIORITY_LOW, 1, true);",
     )
 
 
@@ -1210,16 +1216,22 @@ def _patch_file_load_operation(repo_path: str, eol_patch_fn=None) -> None:
         eol_patch_fn=eol_patch_fn,
         marker="&& !org.colgram.core.ColgramShieldConfig.isDataSaverModeEnabled();",
     )
+    _flo_norm, _ = _read_norm(path)
+    _flo_exp_expr = (
+        "MessagesController.getInstance(currentAccount).config.getfileExperimentalParams.get()"
+        if "config.getfileExperimentalParams.get()" in _flo_norm
+        else "MessagesController.getInstance(currentAccount).getfileExperimentalParams"
+    )
     _patch_eol_variants(
         path,
         [
-            """        boolean experimental = preloadPrefixSize > 0 || MessagesController.getInstance(currentAccount).getfileExperimentalParams;""",
+            f"""        boolean experimental = preloadPrefixSize > 0 || {_flo_exp_expr};""",
         ],
-        """        if (boost && org.colgram.core.ColgramTrafficSaver.shouldSuppressSpeedBoost(
-                isPreloadVideoOperation, colgramNetType == StatsController.TYPE_WIFI, priority <= FileLoader.PRIORITY_LOW)) {
+        f"""        if (boost && org.colgram.core.ColgramTrafficSaver.shouldSuppressSpeedBoost(
+                isPreloadVideoOperation, colgramNetType == StatsController.TYPE_WIFI, priority <= FileLoader.PRIORITY_LOW)) {{
             boost = false;
-        }
-        boolean experimental = preloadPrefixSize > 0 || MessagesController.getInstance(currentAccount).getfileExperimentalParams;""",
+        }}
+        boolean experimental = preloadPrefixSize > 0 || {_flo_exp_expr};""",
         "FileLoadOperation.updateParams suppress speed boost under ColgramTrafficSaver",
         eol_patch_fn=eol_patch_fn,
         marker="org.colgram.core.ColgramTrafficSaver.shouldSuppressSpeedBoost(",
@@ -1243,24 +1255,36 @@ def _patch_file_load_operation(repo_path: str, eol_patch_fn=None) -> None:
         eol_patch_fn=eol_patch_fn,
         marker="downloadChunkSizeBig = totalBytesCount >= 1024 * 1024 ? 1024 * 256 : 1024 * 128;",
     )
-    _patch_eol_variants(
-        path,
-        [
-            """        } else if (experimental && !forceSmallChunk) {
+    if "if ((experimental || (boost && bigOrStory)) && !forceSmallChunk) {" in _flo_norm or "if (((experimental && ApplicationLoader.isConnectedToWiFi()) || (boost && bigOrStory)) && !forceSmallChunk) {" in _flo_norm:
+        _patch_eol_variants(
+            path,
+            [
+                """        if ((experimental || (boost && bigOrStory)) && !forceSmallChunk) {""",
+            ],
+            """        if (((experimental && ApplicationLoader.isConnectedToWiFi()) || (boost && bigOrStory)) && !forceSmallChunk) {""",
+            "FileLoadOperation.updateParams restrict 512KB/8-req experimental branch to Wi-Fi only",
+            eol_patch_fn=eol_patch_fn,
+            marker="if (((experimental && ApplicationLoader.isConnectedToWiFi()) || (boost && bigOrStory)) && !forceSmallChunk) {",
+        )
+    else:
+        _patch_eol_variants(
+            path,
+            [
+                """        } else if (experimental && !forceSmallChunk) {
             downloadChunkSize = 1024 * 32;
             downloadChunkSizeBig = 1024 * 512;
             maxDownloadRequests = 8;
             maxDownloadRequestsBig = 8;""",
-        ],
-        """        } else if (experimental && !forceSmallChunk && ApplicationLoader.isConnectedToWiFi()) {
+            ],
+            """        } else if (experimental && !forceSmallChunk && ApplicationLoader.isConnectedToWiFi()) {
             downloadChunkSize = 1024 * 32;
             downloadChunkSizeBig = 1024 * 512;
             maxDownloadRequests = 8;
             maxDownloadRequestsBig = 8;""",
-        "FileLoadOperation.updateParams restrict 512KB/8-req experimental branch to Wi-Fi only",
-        eol_patch_fn=eol_patch_fn,
-        marker="} else if (experimental && !forceSmallChunk && ApplicationLoader.isConnectedToWiFi()) {",
-    )
+            "FileLoadOperation.updateParams restrict 512KB/8-req experimental branch to Wi-Fi only",
+            eol_patch_fn=eol_patch_fn,
+            marker="} else if (experimental && !forceSmallChunk && ApplicationLoader.isConnectedToWiFi()) {",
+        )
 
 
 def _patch_file_loader(repo_path: str, eol_patch_fn=None) -> None:

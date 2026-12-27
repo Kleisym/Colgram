@@ -258,6 +258,57 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn=None) -> None:
         path,
         [
             (
+                "        super.onPause();\n"
+                "        // COLGRAM_CG37_MAILER_PAUSE_DETACH = 1\n"
+                "        colgramDetachBroadcastObserver();\n"
+                "        scrolling = false;\n",
+                "        super.onPause();\n"
+                "        if (org.colgram.core.ColgramNotificationCenter.getActiveDialogId() == dialog_id) {\n"
+                "            org.colgram.core.ColgramNotificationCenter.setActiveDialogId(0L);\n"
+                "        }\n"
+                "        // COLGRAM_CG37_MAILER_PAUSE_DETACH = 1\n"
+                "        colgramDetachBroadcastObserver();\n"
+                "        scrolling = false;\n",
+            ),
+            (
+                "    @Override\n"
+                "    public void onPause() {\n"
+                "        if (channelMembershipMenu != null) channelMembershipMenu.dismissImmediately();\n"
+                "        org.telegram.messenger.FeedReports.pendingLink.left(); // a link cancelled here sends nothing later\n"
+                "        super.onPause();\n"
+                "        // COLGRAM_CG37_MAILER_PAUSE_DETACH = 1\n"
+                "        colgramDetachBroadcastObserver();\n"
+                "        scrolling = false;\n",
+                "    @Override\n"
+                "    public void onPause() {\n"
+                "        if (channelMembershipMenu != null) channelMembershipMenu.dismissImmediately();\n"
+                "        org.telegram.messenger.FeedReports.pendingLink.left(); // a link cancelled here sends nothing later\n"
+                "        super.onPause();\n"
+                "        if (org.colgram.core.ColgramNotificationCenter.getActiveDialogId() == dialog_id) {\n"
+                "            org.colgram.core.ColgramNotificationCenter.setActiveDialogId(0L);\n"
+                "        }\n"
+                "        // COLGRAM_CG37_MAILER_PAUSE_DETACH = 1\n"
+                "        colgramDetachBroadcastObserver();\n"
+                "        scrolling = false;\n",
+            ),
+            (
+                "    @Override\n"
+                "    public void onPause() {\n"
+                "        if (channelMembershipMenu != null) channelMembershipMenu.dismissImmediately();\n"
+                "        org.telegram.messenger.FeedReports.pendingLink.left(); // a link cancelled here sends nothing later\n"
+                "        super.onPause();\n"
+                "        scrolling = false;\n",
+                "    @Override\n"
+                "    public void onPause() {\n"
+                "        if (channelMembershipMenu != null) channelMembershipMenu.dismissImmediately();\n"
+                "        org.telegram.messenger.FeedReports.pendingLink.left(); // a link cancelled here sends nothing later\n"
+                "        super.onPause();\n"
+                "        if (org.colgram.core.ColgramNotificationCenter.getActiveDialogId() == dialog_id) {\n"
+                "            org.colgram.core.ColgramNotificationCenter.setActiveDialogId(0L);\n"
+                "        }\n"
+                "        scrolling = false;\n",
+            ),
+            (
                 "    @Override\n"
                 "    public void onPause() {\n"
                 "        super.onPause();\n"

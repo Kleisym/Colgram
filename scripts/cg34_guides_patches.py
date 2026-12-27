@@ -157,10 +157,19 @@ def patch_proxy_list_activity(repo_path: str, patch_file_eol=None) -> bool:
         patch_file_eol=patch_file_eol,
     )
 
-    # 2. Add '?' guide action button in ActionBar menu
+    # 2. Add '?' guide action button in ActionBar / SimpleActionBar menu (no opaque chrome over glass)
     changed |= _patch_pairs(
         path,
         [
+            (
+                '        simpleActionBar.setTitle(ColgramSubscriptionControls.label("Настройки подключения", "Connection Settings"));',
+                '        simpleActionBar.setTitle(ColgramSubscriptionControls.label("Настройки подключения", "Connection Settings"));\n'
+                "        // COLGRAM_PROXY_GUIDE_MENU = 1\n"
+                "        org.telegram.ui.ActionBar.SimpleActionBarMenu colgramGuideMenu = simpleActionBar.getMenu() != null ? simpleActionBar.getMenu() : simpleActionBar.createMenu();\n"
+                "        org.telegram.ui.ActionBar.SimpleActionBarMenuItem colgramGuideBtn = colgramGuideMenu.addItem(COLGRAM_MENU_GUIDE, R.drawable.msg_info);\n"
+                '        colgramGuideBtn.setContentDescription(ColgramSubscriptionControls.label("Интерактивный гайд", "Interactive Guide"));\n'
+                '        colgramGuideBtn.setTag(ColgramSpotlightOverlay.TAG_GUIDE_KEY, "guide_vpn_help");',
+            ),
             (
                 "        ColgramMenuChrome.styleActionBar(actionBar);",
                 "        ColgramMenuChrome.styleActionBar(actionBar);\n"

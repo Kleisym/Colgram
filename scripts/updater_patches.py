@@ -206,18 +206,23 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         [
             """                    if (position == colgramMemoryRow) {
                         textCell.setIcon(0);
+                        textCell.setTextAndValue("Безлимитная память Colgram",
+                                org.colgram.core.ColgramConfig.isUnlimitedMemoryEnabled()
+                                        ? "включена" : "выключена", true);
+                        break;
+                    }""",
+            """                    if (position == colgramMemoryRow) {
+                        textCell.setIcon(0);
                         textCell.setCanDisable(false);
                         textCell.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText));
                         textCell.setTextAndValue("Безлимитная память Colgram",
                                 org.colgram.core.ColgramConfig.isUnlimitedMemoryEnabled()
                                         ? "включена" : "выключена", true);
                         break;
-                    }"""
+                    }""",
         ],
         """                    if (position == colgramMemoryRow) {
                         textCell.setIcon(0);
-                        textCell.setCanDisable(false);
-                        textCell.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText));
                         boolean singularActive = org.colgram.core.ColgramStorageCapEnforcer.isSingularInfiniteModeEnabled();
                         textCell.setTextAndValue("Безлимитная память Colgram",
                                 singularActive ? ("лимит • " + org.colgram.core.ColgramStorageCapEnforcer.formatSingularSettingsSubtitle(getContext())) : "безлимит (облако ∞)",

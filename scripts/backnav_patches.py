@@ -689,15 +689,25 @@ def _patch_action_bar_layout(repo_path: str, eol_patch_fn) -> None:
     _abl_full = _read_norm(abl_path)
     if _is_full_telegram_source(_abl_full):
         # 9. Defense-in-depth guard in LayoutContainer.addView
+        _lc_addview_134 = (
+            "        @Override\n"
+            "        public void addView(View child, int index, ViewGroup.LayoutParams params) {\n"
+            "            super.addView(child, index, params);\n"
+            "            applyInsets(this);\n"
+            "        }"
+        )
+        _lc_addview_1210 = (
+            "        @Override\n"
+            "        public void addView(View child, int index, ViewGroup.LayoutParams params) {\n"
+            "            super.addView(child, index, params);\n"
+            "            ViewCompat.requestApplyInsets(this);\n"
+            "        }"
+        )
+        _lc_use_134 = _abl_full is not None and _lc_addview_134 in _abl_full
+        _lc_insets_call = "applyInsets(this);" if _lc_use_134 else "ViewCompat.requestApplyInsets(this);"
         _eol_replace(
             abl_path,
-            (
-                "        @Override\n"
-                "        public void addView(View child, int index, ViewGroup.LayoutParams params) {\n"
-                "            super.addView(child, index, params);\n"
-                "            ViewCompat.requestApplyInsets(this);\n"
-                "        }"
-            ),
+            _lc_addview_134 if _lc_use_134 else _lc_addview_1210,
             (
                 "        @Override\n"
                 "        public void addView(View child, int index, ViewGroup.LayoutParams params) {\n"
@@ -712,7 +722,7 @@ def _patch_action_bar_layout(repo_path: str, eol_patch_fn) -> None:
                 "                        child.setLayoutParams(checkLayoutParams(params) ? params : generateLayoutParams(params));\n"
                 "                    }\n"
                 "                    bringChildToFront(child);\n"
-                "                    ViewCompat.requestApplyInsets(this);\n"
+                "                    " + _lc_insets_call + "\n"
                 "                    return;\n"
                 "                }\n"
                 "                if (child.getParent() != null) {\n"
@@ -721,7 +731,7 @@ def _patch_action_bar_layout(repo_path: str, eol_patch_fn) -> None:
                 "                }\n"
                 "            }\n"
                 "            super.addView(child, index, params);\n"
-                "            ViewCompat.requestApplyInsets(this);\n"
+                "            " + _lc_insets_call + "\n"
                 "        }"
             ),
             "ActionBarLayout.java LayoutContainer.addView parent-safety guard (CG59)",
@@ -1026,6 +1036,10 @@ def _patch_action_bar_layout(repo_path: str, eol_patch_fn) -> None:
         )
 
         # 14. attachView & attachViewTo: safe attach
+        _av_bg_134 = "ThemeBind.backgroundColor(fragmentView, Theme.key_windowBackgroundWhite);"
+        _av_bg_1210 = "fragmentView.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite));"
+        _av_use_134 = _abl_full is not None and _av_bg_134 in _abl_full
+        _av_bg = _av_bg_134 if _av_use_134 else _av_bg_1210
         _eol_replace(
             abl_path,
             (
@@ -1045,7 +1059,7 @@ def _patch_action_bar_layout(repo_path: str, eol_patch_fn) -> None:
                 "            }\n"
                 "        }\n"
                 "        if (!fragment.hasOwnBackground && fragmentView.getBackground() == null) {\n"
-                "            fragmentView.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite));\n"
+                "            " + _av_bg + "\n"
                 "        }\n"
                 "        containerView.addView(fragmentView, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT));\n"
                 "        containerView.setShouldHandleBottomInsets(fragment.getEdgeToEdgeSupportMode());\n"
@@ -1074,7 +1088,7 @@ def _patch_action_bar_layout(repo_path: str, eol_patch_fn) -> None:
                 "        }\n"
                 "        fragmentView = colgramEnsureAttachedToContainer(containerView, fragment, fragmentView, -1, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT), false);\n"
                 "        if (!fragment.hasOwnBackground && fragmentView != null && fragmentView.getBackground() == null) {\n"
-                "            fragmentView.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite));\n"
+                "            " + _av_bg + "\n"
                 "        }\n"
                 "        containerView.setShouldHandleBottomInsets(fragment.getEdgeToEdgeSupportMode());\n"
                 "        containerView.setDrawNavigationBar(fragment.drawEdgeNavigationBar());\n"
@@ -1106,7 +1120,7 @@ def _patch_action_bar_layout(repo_path: str, eol_patch_fn) -> None:
                 "            }\n"
                 "        }\n"
                 "        if (!fragment.hasOwnBackground && fragmentView.getBackground() == null) {\n"
-                "            fragmentView.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite));\n"
+                "            " + _av_bg + "\n"
                 "        }\n"
                 "        containerView.addView(fragmentView, Utilities.clamp(position, containerView.getChildCount(), 0), LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT));\n"
                 "        containerView.setShouldHandleBottomInsets(fragment.getEdgeToEdgeSupportMode());\n"
@@ -1135,7 +1149,7 @@ def _patch_action_bar_layout(repo_path: str, eol_patch_fn) -> None:
                 "        }\n"
                 "        fragmentView = colgramEnsureAttachedToContainer(containerView, fragment, fragmentView, position, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT), false);\n"
                 "        if (!fragment.hasOwnBackground && fragmentView != null && fragmentView.getBackground() == null) {\n"
-                "            fragmentView.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite));\n"
+                "            " + _av_bg + "\n"
                 "        }\n"
                 "        containerView.setShouldHandleBottomInsets(fragment.getEdgeToEdgeSupportMode());\n"
                 "        containerView.setDrawNavigationBar(fragment.drawEdgeNavigationBar());\n"
@@ -2599,6 +2613,12 @@ def _patch_view_pager_fixed(repo_path: str, eol_patch_fn) -> None:
     vp_path = os.path.join(
         repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "Components", "ViewPagerFixed.java"
     )
+    _vp_norm = _read_norm(vp_path)
+    _vp_anim_cb = (
+        "onTabAnimationUpdateInternal(true);"
+        if (_vp_norm is not None and "onTabAnimationUpdateInternal(true);" in _vp_norm)
+        else "onTabAnimationUpdate(true);"
+    )
     _eol_replace(
         vp_path,
         (
@@ -2616,7 +2636,7 @@ def _patch_view_pager_fixed(repo_path: str, eol_patch_fn) -> None:
             "                setTranslationX(viewPages[0], viewPages[0].getMeasuredWidth() * progress);\n"
             "            }\n"
             "            currentProgress = progress;\n"
-            "            onTabAnimationUpdate(true);\n"
+            "            " + _vp_anim_cb + "\n"
             "            if (tabsView != null) {\n"
             "                tabsView.listView.invalidate();\n"
             "                tabsView.listView.invalidateViews();\n"
@@ -2634,7 +2654,7 @@ def _patch_view_pager_fixed(repo_path: str, eol_patch_fn) -> None:
             "                    viewPages[1] = null;\n"
             "                }\n"
             "                manualScrolling = null;\n"
-            "                onTabAnimationUpdate(true);\n"
+            "                " + _vp_anim_cb + "\n"
             "                if (tabsView != null) {\n"
             "                    tabsView.listView.invalidate();\n"
             "                    tabsView.listView.invalidateViews();\n"
@@ -2660,7 +2680,7 @@ def _patch_view_pager_fixed(repo_path: str, eol_patch_fn) -> None:
             "                setTranslationX(viewPages[0], viewPages[0].getMeasuredWidth() * progress);\n"
             "            }\n"
             "            currentProgress = progress;\n"
-            "            onTabAnimationUpdate(true);\n"
+            "            " + _vp_anim_cb + "\n"
             "            if (tabsView != null && tabsView.listView != null) {\n"
             "                tabsView.listView.invalidate();\n"
             "                tabsView.listView.invalidateViews();\n"
@@ -2695,7 +2715,7 @@ def _patch_view_pager_fixed(repo_path: str, eol_patch_fn) -> None:
             "                if (manualScrolling == animation) {\n"
             "                    manualScrolling = null;\n"
             "                }\n"
-            "                onTabAnimationUpdate(true);\n"
+            "                " + _vp_anim_cb + "\n"
             "                if (tabsView != null && tabsView.listView != null) {\n"
             "                    tabsView.listView.invalidate();\n"
             "                    tabsView.listView.invalidateViews();\n"

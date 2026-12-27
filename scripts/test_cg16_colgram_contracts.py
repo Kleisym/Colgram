@@ -180,7 +180,7 @@ class Cg16ColgramContractsTest(unittest.TestCase):
         ap_spec.loader.exec_module(ap)
 
         # 1. Clean 010-consolidated baseline + bypass_bg_patches + telemetry -> 2-pass convergence
-        patch_010 = (ROOT / "patches" / "010-colgram-12.10.6-consolidated.patch").read_text(
+        patch_010 = (ROOT / "patches" / "010-colgram-13.4.6-consolidated.patch").read_text(
             encoding="utf-8", errors="ignore"
         )
         hdr = f"diff --git a/{PROXY_REL.as_posix()} b/{PROXY_REL.as_posix()}"

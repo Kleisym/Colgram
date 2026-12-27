@@ -112,7 +112,7 @@ class Cg41ManifestReflectionContractsTest(unittest.TestCase):
         )
         self.assertGreaterEqual(ap_src.count("[^/>]*(?:/\\s*>|>["), 4)
 
-        # Exact reproduction of 010-colgram-12.10.6-consolidated.patch self-closing dataSync service
+        # Exact reproduction of 010-colgram-13.4.6-consolidated.patch self-closing dataSync service
         sample_manifest = """<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools" package="org.colgram.messenger">
     <application android:label="Colgram">

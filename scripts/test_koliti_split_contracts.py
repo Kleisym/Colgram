@@ -110,7 +110,7 @@ class KolitiSplitContractsTest(unittest.TestCase):
             sa_gradle.parent.mkdir(parents=True, exist_ok=True)
             sa_gradle.write_text(
                 'android {\n'
-                '    packagingOptions {\n'
+                '    packaging {\n'
                 '        jniLibs {\n'
                 "            pickFirsts += ['**/*.so']\n"
                 '        }\n'

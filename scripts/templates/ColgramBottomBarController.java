@@ -5,6 +5,7 @@ import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Outline;
 import android.graphics.Paint;
+import android.graphics.Path;
 import android.graphics.PorterDuff;
 import android.graphics.RectF;
 import android.graphics.drawable.GradientDrawable;
@@ -32,9 +33,11 @@ import org.colgram.core.ColgramBottomBarPolicy;
 import org.colgram.core.ColgramThemePolicy;
 import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.R;
+import org.telegram.messenger.Utilities;
 import org.telegram.ui.ActionBar.Theme;
 import org.telegram.ui.Components.BackupImageView;
 import org.telegram.ui.Components.CubicBezierInterpolator;
+import org.telegram.ui.Components.ItemOptions;
 import org.telegram.ui.Components.LayoutHelper;
 import org.telegram.ui.Components.blur3.BlurredBackgroundDrawableViewFactory;
 import org.telegram.ui.Components.blur3.drawable.BlurredBackgroundDrawable;
@@ -54,6 +57,27 @@ public final class ColgramBottomBarController {
 
     public interface PositionMapper {
         int mapIndexToPagerPosition(int tabIndex);
+    }
+
+    private static class ColgramDockShellFrame extends FrameLayout implements ItemOptions.ScrimOccluder {
+        private BlurredBackgroundDrawable occluderBg;
+
+        ColgramDockShellFrame(Context context) {
+            super(context);
+        }
+
+        void setOccluderBackground(BlurredBackgroundDrawable bg) {
+            this.occluderBg = bg;
+        }
+
+        @Override
+        public void getScrimOcclusions(Utilities.Callback<Path> shapes) {
+            if (occluderBg != null) {
+                shapes.run(occluderBg.getPath());
+            } else if (getBackground() instanceof BlurredBackgroundDrawable) {
+                shapes.run(((BlurredBackgroundDrawable) getBackground()).getPath());
+            }
+        }
     }
 
     private final MainTabsActivity activity;
@@ -352,7 +376,10 @@ public final class ColgramBottomBarController {
         int maxOrigPos = -1;
         for (int i = 0; i < childCount; i++) {
             GlassTabView child = tabChildren.get(i);
-            Object tagObj = child.getTag();
+            Object tagObj = child.getTag(0x7F0A9C01);
+            if (tagObj == null) {
+                tagObj = child.getTag();
+            }
             int mappedTabIndex = (tagObj instanceof Integer) ? ((Integer) tagObj) : i;
             int origPos = indexMapper != null ? indexMapper.mapIndexToPagerPosition(mappedTabIndex) : mappedTabIndex;
             if (origPos < 0) {
@@ -374,7 +401,10 @@ public final class ColgramBottomBarController {
 
         for (int i = 0; i < childCount; i++) {
             GlassTabView child = tabChildren.get(i);
-            Object tagObj = child.getTag();
+            Object tagObj = child.getTag(0x7F0A9C01);
+            if (tagObj == null) {
+                tagObj = child.getTag();
+            }
             int mappedTabIndex = (tagObj instanceof Integer) ? ((Integer) tagObj) : i;
             String key = ColgramBottomBarPolicy.classifyNativeTab(
                     rawLabels[i],
@@ -594,7 +624,7 @@ public final class ColgramBottomBarController {
         }
 
         if (colgramDockShell == null) {
-            colgramDockShell = new FrameLayout(context) {
+            final ColgramDockShellFrame dockShell = new ColgramDockShellFrame(context) {
                 @Override
                 protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
                     int availW = MeasureSpec.getSize(widthMeasureSpec);
@@ -607,11 +637,13 @@ public final class ColgramBottomBarController {
                             MeasureSpec.makeMeasureSpec(dp(DialogsActivity.MAIN_TABS_HEIGHT_WITH_MARGINS), MeasureSpec.EXACTLY));
                 }
             };
+            colgramDockShell = dockShell;
             if (glassFactory != null) {
                 colgramDockBackground = glassFactory.create(
                         colgramDockShell, BlurredBackgroundProviderImpl.mainTabs(resourceProvider));
                 colgramDockBackground.setRadius(dp(DialogsActivity.MAIN_TABS_HEIGHT / 2f));
                 colgramDockBackground.setPadding(dp(DialogsActivity.MAIN_TABS_MARGIN - 0.334f));
+                dockShell.setOccluderBackground(colgramDockBackground);
                 colgramDockShell.setBackground(colgramDockBackground);
             }
             ColgramAeroStyler.styleMainTabsDock(colgramDockShell);

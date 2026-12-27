@@ -136,11 +136,13 @@ def _patch_choreographer(repo_path: str, eol_patch_fn=None) -> bool:
     changed |= _patch_once(
         path,
         [
+            "    /** Current tick in the repeating 60-tick cycle; also used for legacy 30fps drawables. */\n"
+            "    private int mCounter;",
             "    /** Counts dispatched 60fps frames; used for legacy 30fps drawable support. */\n"
             "    private int mCounter;",
         ],
         "    // COLGRAM_CG64_CRYOCORE_CHOREO_DEMAND = 1\n"
-        "    /** Counts dispatched 60fps frames; used for legacy 30fps drawable support. */\n"
+        "    /** Current tick in the repeating 60-tick cycle; also used for legacy 30fps drawables. */\n"
         "    private int mCounter;\n"
         "    private boolean mFrameCallbackPosted;\n"
         "    private boolean mHostPaused;\n"
@@ -171,7 +173,7 @@ def _patch_choreographer(repo_path: str, eol_patch_fn=None) -> bool:
         "    }\n"
         "\n"
         "    private boolean hasPendingWork() {\n"
-        "        if (!mOneShot.isEmpty() || !mViewsToInvalidate.isEmpty()\n"
+        "        if (!mViewsToInvalidate.isEmpty()\n"
         "                || !mDrawablesToInvalidate.isEmpty() || !mDrawablesToInvalidate30fps.isEmpty()) {\n"
         "            return true;\n"
         "        }\n"
@@ -189,7 +191,7 @@ def _patch_choreographer(repo_path: str, eol_patch_fn=None) -> bool:
         "    private boolean hasPersistentGroupWork() {\n"
         "        for (int i = 0; i < mGroups.size(); i++) {\n"
         "            CallbackGroup group = mGroups.valueAt(i);\n"
-        "            if (group.intervalNs <= 33_333_334L\n"
+        "            if (Long.bitCount(group.frameMask) >= 30\n"
         "                    && (!group.callbacks.isEmpty() || !group.runnableCallbacks.isEmpty())) {\n"
         "                return true;\n"
         "            }\n"
@@ -225,11 +227,6 @@ def _patch_choreographer(repo_path: str, eol_patch_fn=None) -> bool:
     changed |= _patch_once(
         path,
         [
-            "    public void post(FrameCallback callback) {\n"
-            "        checkMainThread();\n"
-            "        mOneShot.add(callback);\n"
-            "    }\n"
-            "\n"
             "    public void postInvalidateDrawable(Drawable drawable) {\n"
             "        checkMainThread();\n"
             "        mDrawablesToInvalidate.add(drawable);\n"
@@ -245,12 +242,6 @@ def _patch_choreographer(repo_path: str, eol_patch_fn=None) -> bool:
             "        mViewsToInvalidate.add(view);\n"
             "    }",
         ],
-        "    public void post(FrameCallback callback) {\n"
-        "        checkMainThread();\n"
-        "        mOneShot.add(callback);\n"
-        "        ensureScheduled();\n"
-        "    }\n"
-        "\n"
         "    public void postInvalidateDrawable(Drawable drawable) {\n"
         "        checkMainThread();\n"
         "        mDrawablesToInvalidate.add(drawable);\n"
@@ -342,7 +333,7 @@ def _patch_choreographer(repo_path: str, eol_patch_fn=None) -> bool:
         "    private boolean hasPersistentGroupWork() {\n"
         "        for (int i = 0; i < mGroups.size(); i++) {\n"
         "            CallbackGroup group = mGroups.valueAt(i);\n"
-        "            if (group.intervalNs <= 33_333_334L\n"
+        "            if (Long.bitCount(group.frameMask) >= 30\n"
         "                    && (!group.callbacks.isEmpty() || !group.runnableCallbacks.isEmpty())) {\n"
         "                return true;\n"
         "            }\n"
@@ -655,10 +646,15 @@ def _patch_adaptive_hz_hooks(repo_path: str, eol_patch_fn=None) -> bool:
             [
                 "    public void onConfigurationChanged(Configuration newConfig) {\n"
                 "        AndroidUtilities.checkDisplaySize(this, newConfig);\n"
+                "        orientationController.update();\n"
+                "        AndroidUtilities.setPreferredMaxRefreshRate(getWindow());",
+                "    public void onConfigurationChanged(Configuration newConfig) {\n"
+                "        AndroidUtilities.checkDisplaySize(this, newConfig);\n"
                 "        AndroidUtilities.setPreferredMaxRefreshRate(getWindow());",
             ],
             "    public void onConfigurationChanged(Configuration newConfig) {\n"
             "        AndroidUtilities.checkDisplaySize(this, newConfig);\n"
+            "        orientationController.update();\n"
             "        // COLGRAM_CG64_CRYOCORE_LA_CONFIG = 1\n"
             "        ColgramAdaptiveHz.onConfigurationChanged(getWindow());",
             "LaunchActivity.onConfigurationChanged notify ColgramAdaptiveHz (CG64)",
@@ -919,14 +915,13 @@ def _patch_rlottie_and_emoji(repo_path: str, eol_patch_fn=None) -> bool:
         changed |= _patch_once(
             rl_path,
             [
+                "                lottieCacheGenerateQueue = new DispatchQueue(\"cache generator queue\");",
                 "    public static void createCacheGenQueue() {\n"
                 "        lottieCacheGenerateQueue = new DispatchQueue(\"cache generator queue\");\n"
                 "    }",
             ],
-            "    // COLGRAM_CG64_CRYOCORE_RLOTTIE_BG_PRIO = 1\n"
-            "    public static void createCacheGenQueue() {\n"
-            "        lottieCacheGenerateQueue = new DispatchQueue(\"cache generator queue\", true, android.os.Process.THREAD_PRIORITY_BACKGROUND);\n"
-            "    }",
+            "                // COLGRAM_CG64_CRYOCORE_RLOTTIE_BG_PRIO = 1\n"
+            "                lottieCacheGenerateQueue = new DispatchQueue(\"cache generator queue\", true, android.os.Process.THREAD_PRIORITY_BACKGROUND);",
             "RLottieDrawable lottieCacheGenerateQueue THREAD_PRIORITY_BACKGROUND (CG64)",
             marker="COLGRAM_CG64_CRYOCORE_RLOTTIE_BG_PRIO = 1",
             eol_patch_fn=eol_patch_fn,
@@ -1692,6 +1687,17 @@ def _patch_dialog_stories_cell_overlay(repo_path: str, eol_patch_fn=None) -> boo
             "\n"
             "            subtitleOverlayContainer.setTranslationX(titleView.getTranslationX());\n"
             "            subtitleOverlayContainer.setTranslationY(bottomY + dp(15 + FAKE_TOP_PADDING + 4.333f + 8));",
+            "            titleView.setTranslationX(lastViewRight);\n"
+            "            titleView.getDrawable().setRightPadding(lastViewRight - dp(12) + actionBar.menu.getVisibleItemsMeasuredWidthWithAlpha() * progress);\n"
+            "\n"
+            "            telegramLogoView.setTranslationX(titleView.getTranslationX() + dp(1));\n"
+            "            telegramLogoView.setTranslationY(bottomY - barOffset + dp(14 + FAKE_TOP_PADDING + 4.333f) + translationOffset /*titleView.getTranslationY() + dpf2(37.33f)*/);\n"
+            "\n"
+            "            emojiStatusView.setTranslationX(titleView.getTranslationX() - dpf2(3.33f) + telegramLogoView.getMeasuredWidth());\n"
+            "            emojiStatusView.setTranslationY(bottomY - barOffset + dp(14 - 11 + FAKE_TOP_PADDING + 4.333f) + translationOffset);\n"
+            "\n"
+            "            subtitleOverlayContainer.setTranslationX(titleView.getTranslationX());\n"
+            "            subtitleOverlayContainer.setTranslationY(bottomY - barOffset + dp(15 + FAKE_TOP_PADDING + 4.333f + 8));",
         ],
         "            titleView.setTranslationX(lastViewRight);\n"
         "            // COLGRAM_CG64_CRYOCORE_DSC_OVERLAY_BOUNDS = 1\n"
@@ -1701,13 +1707,13 @@ def _patch_dialog_stories_cell_overlay(repo_path: str, eol_patch_fn=None) -> boo
         "            titleView.getDrawable().setRightPadding(Math.max(0f, lastViewRight + colgramClipRight + dp(4)));\n"
         "\n"
         "            telegramLogoView.setTranslationX(titleView.getTranslationX() + dp(1));\n"
-        "            telegramLogoView.setTranslationY(bottomY + dp(14 + FAKE_TOP_PADDING + 4.333f) + translationOffset /*titleView.getTranslationY() + dpf2(37.33f)*/);\n"
+        "            telegramLogoView.setTranslationY(bottomY - barOffset + dp(14 + FAKE_TOP_PADDING + 4.333f) + translationOffset /*titleView.getTranslationY() + dpf2(37.33f)*/);\n"
         "\n"
         "            emojiStatusView.setTranslationX(titleView.getTranslationX() - dpf2(3.33f) + telegramLogoView.getMeasuredWidth());\n"
-        "            emojiStatusView.setTranslationY(bottomY + dp(14 - 11 + FAKE_TOP_PADDING + 4.333f) + translationOffset);\n"
+        "            emojiStatusView.setTranslationY(bottomY - barOffset + dp(14 - 11 + FAKE_TOP_PADDING + 4.333f) + translationOffset);\n"
         "\n"
         "            subtitleOverlayContainer.setTranslationX(titleView.getTranslationX());\n"
-        "            subtitleOverlayContainer.setTranslationY(bottomY + dp(15 + FAKE_TOP_PADDING + 4.333f + 8));\n"
+        "            subtitleOverlayContainer.setTranslationY(bottomY - barOffset + dp(15 + FAKE_TOP_PADDING + 4.333f + 8));\n"
         "            boolean colgramNeedPost = false;\n"
         "            if (hasOverlayText && colgramAvailW > 0\n"
         "                    && (colgramLastTitleMaxW < 0 || Math.abs(colgramAvailW - colgramLastTitleMaxW) >= dp(2))) {\n"

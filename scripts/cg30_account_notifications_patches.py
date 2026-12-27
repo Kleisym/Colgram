@@ -927,6 +927,16 @@ def _patch_notifications_settings_activity(repo_path: str, patch_file_eol=None) 
         "        }\n"
     )
 
+    on_fragment_create_tail_weak = (
+        "\n"
+        "        NotificationCenter.getInstance(currentAccount).addWeakObserver(this, NotificationCenter.notificationsSettingsUpdated);\n"
+        "\n"
+        "        getMessagesController().reloadReactionsNotifySettings();\n"
+        "\n"
+        "        return super.onFragmentCreate();\n"
+        "    }\n"
+    )
+
     on_fragment_create_tail = (
         "\n"
         "        NotificationCenter.getInstance(currentAccount).addObserver(this, NotificationCenter.notificationsSettingsUpdated);\n"
@@ -942,9 +952,22 @@ def _patch_notifications_settings_activity(repo_path: str, patch_file_eol=None) 
         "        colgramAutoReplyRow = rowCount++;\n"
     )
 
+    update_rows_prefix_weak = update_rows_prefix.replace(
+        "NotificationCenter.getInstance(currentAccount).addObserver(this, NotificationCenter.notificationsSettingsUpdated);",
+        "NotificationCenter.getInstance(currentAccount).addWeakObserver(this, NotificationCenter.notificationsSettingsUpdated);",
+    )
+
     _patch_pairs(
         path,
         [
+            (
+                stock_accounts_block + middle_rows_common + colgram_extra_rows + tail_rows_common + on_fragment_create_tail_weak,
+                update_rows_prefix_weak + middle_rows_common + colgram_extra_rows + tail_rows_common + "    }\n",
+            ),
+            (
+                stock_accounts_block + middle_rows_common + tail_rows_common + on_fragment_create_tail_weak,
+                update_rows_prefix_weak + middle_rows_common + tail_rows_common + "    }\n",
+            ),
             (
                 stock_accounts_block + middle_rows_common + colgram_extra_rows + tail_rows_common + on_fragment_create_tail,
                 update_rows_prefix + middle_rows_common + colgram_extra_rows + tail_rows_common + "    }\n",

@@ -28,7 +28,7 @@ SCRIPTS = REPO / "scripts"
 CORE = REPO / "colgram-core" / "src" / "main" / "java" / "org" / "colgram" / "core"
 TEMPLATES = SCRIPTS / "templates"
 TG_SRC = REPO / "Telegram-Src"
-CONSOLIDATED_PATCH = REPO / "patches" / "010-colgram-12.10.6-consolidated.patch"
+CONSOLIDATED_PATCH = REPO / "patches" / "010-colgram-13.4.6-consolidated.patch"
 
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
@@ -390,7 +390,7 @@ class Cg30LocalGiftsContractsTest(unittest.TestCase):
             subprocess.run(["git", "init", "-q"], cwd=str(root), check=True)
             for rel in TARGET_REL_PATHS:
                 res = subprocess.run(
-                    ["git", "-C", str(TG_SRC), "show", f"f2908b14:{rel}"],
+                    ["git", "-C", str(TG_SRC), "show", f"4a0740dc:{rel}"],
                     capture_output=True,
                 )
                 self.assertEqual(res.returncode, 0, f"git show f2908b14:{rel} failed")

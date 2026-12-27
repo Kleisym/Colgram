@@ -768,32 +768,64 @@ def _patch_static_color_cache_providers(repo_path: str, eol_patch_fn=None) -> bo
         "ui",
         "ChatActivity.java",
     )
-    changed |= _patch_variants(
-        chat_path,
-        [
+    _chat_td_norm, _ = _read_norm(chat_path)
+    if (
+        "        @Override\n"
+        "        public boolean colgramReturnsGuardedColor() {\n"
+        "            return true;\n"
+        "        }"
+    ) in _chat_td_norm:
+        changed |= _patch_variants(
+            chat_path,
+            [
+                (
+                    "        @Override\n"
+                    "        public boolean colgramReturnsGuardedColor() {\n"
+                    "            return true;\n"
+                    "        }"
+                ),
+            ],
             (
                 "        @Override\n"
                 "        public boolean colgramReturnsGuardedColor() {\n"
                 "            return true;\n"
+                "        }\n"
+                "\n"
+                "        // COLGRAM_CG34_STATIC_COLOR_CACHE = 1\n"
+                "        @Override\n"
+                "        public boolean colgramSupportsStaticColorCache() {\n"
+                "            return animatingColors == null;\n"
                 "        }"
             ),
-        ],
-        (
-            "        @Override\n"
-            "        public boolean colgramReturnsGuardedColor() {\n"
-            "            return true;\n"
-            "        }\n"
-            "\n"
-            "        // COLGRAM_CG34_STATIC_COLOR_CACHE = 1\n"
-            "        @Override\n"
-            "        public boolean colgramSupportsStaticColorCache() {\n"
-            "            return animatingColors == null;\n"
-            "        }"
-        ),
-        "ChatActivity.ThemeDelegate opt into static Theme color cache when idle (CG34 RC-4A)",
-        eol_patch_fn=eol_patch_fn,
-        marker="// COLGRAM_CG34_STATIC_COLOR_CACHE = 1",
-    )
+            "ChatActivity.ThemeDelegate opt into static Theme color cache when idle (CG34 RC-4A)",
+            eol_patch_fn=eol_patch_fn,
+            marker="// COLGRAM_CG34_STATIC_COLOR_CACHE = 1",
+        )
+    else:
+        changed |= _patch_variants(
+            chat_path,
+            [
+                (
+                    "        @Override\n"
+                    "        public int getColor(int key) {\n"
+                    "            if (animatingColors != null) {"
+                ),
+            ],
+            (
+                "        // COLGRAM_CG34_STATIC_COLOR_CACHE = 1\n"
+                "        @Override\n"
+                "        public boolean colgramSupportsStaticColorCache() {\n"
+                "            return animatingColors == null;\n"
+                "        }\n"
+                "\n"
+                "        @Override\n"
+                "        public int getColor(int key) {\n"
+                "            if (animatingColors != null) {"
+            ),
+            "ChatActivity.ThemeDelegate opt into static Theme color cache when idle (CG34 RC-4A)",
+            eol_patch_fn=eol_patch_fn,
+            marker="// COLGRAM_CG34_STATIC_COLOR_CACHE = 1",
+        )
 
     return changed
 

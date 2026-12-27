@@ -1082,6 +1082,212 @@ public final class ColgramAeroStyler {
         }
     }
 
+    // -------------------------------------------------------------------------
+    // CG72 Pinned Chat Reorder Handle Pill (zero-allocation, LTR/RTL, theme-reactive)
+    // -------------------------------------------------------------------------
+    private static final Paint REORDER_FADE_PAINT = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private static final Paint REORDER_PILL_FILL_PAINT = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private static final Paint REORDER_PILL_STROKE_PAINT = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private static final Paint REORDER_PILL_SHADOW_PAINT = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private static final Paint REORDER_DOT_PAINT = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private static final RectF REORDER_PILL_RECT = new RectF();
+    private static final RectF REORDER_SHADOW_RECT = new RectF();
+    private static int reorderCachedRowBg;
+    private static boolean reorderCachedRtl;
+    private static int reorderCachedKeyAccent;
+    private static int reorderCachedKeySurface;
+    private static int reorderCachedKeyBorder;
+    private static int reorderCachedKeyIcon;
+    private static boolean reorderCachedDark;
+    private static boolean reorderCachedCyber;
+    private static int reorderCachedRpHash;
+    private static long reorderThemeGen = -1L;
+
+    static {
+        REORDER_PILL_STROKE_PAINT.setStyle(Paint.Style.STROKE);
+        REORDER_PILL_FILL_PAINT.setStyle(Paint.Style.FILL);
+        REORDER_PILL_SHADOW_PAINT.setStyle(Paint.Style.FILL);
+        REORDER_DOT_PAINT.setStyle(Paint.Style.FILL);
+    }
+
+    private static void syncReorderPaletteCache(Theme.ResourcesProvider rp) {
+        final boolean dark = rp != null ? rp.isDark() : Theme.isCurrentThemeDark();
+        final boolean cyber = dark && ColgramConfig.isCyberThemeEnabled();
+        final int rpHash = rp != null ? System.identityHashCode(rp) : 0;
+        final int curAccent = org.colgram.core.ColgramDesignConfig.getAccentColor();
+        final int curBg = Theme.getColor(Theme.key_windowBackgroundWhite, rp);
+        final long sig = ((long) curBg << 32) ^ (curAccent * 31L) ^ (dark ? 7L : 13L) ^ (cyber ? 19L : 0L);
+        if (reorderThemeGen == sig && reorderCachedRpHash == rpHash
+                && reorderCachedDark == dark && reorderCachedCyber == cyber) {
+            return;
+        }
+        reorderThemeGen = sig;
+        reorderCachedRpHash = rpHash;
+        reorderCachedDark = dark;
+        reorderCachedCyber = cyber;
+        if (cyber) {
+            reorderCachedKeyAccent = 0xFFFF3344;
+            reorderCachedKeySurface = 0xFF212430;
+            reorderCachedKeyBorder = 0x2EFFFFFF;
+            reorderCachedKeyIcon = 0xFFD0D6E2;
+        } else {
+            int accent = curAccent != 0 ? (0xFF000000 | curAccent)
+                    : Theme.getColor(Theme.key_featuredStickers_addButton, rp);
+            if ((accent >>> 24) < 0xE0) {
+                accent = Theme.getColor(Theme.key_windowBackgroundWhiteBlueText4, rp);
+            }
+            if ((accent >>> 24) < 0xE0) {
+                accent = dark ? 0xFF5EA8FF : 0xFF2481CC;
+            }
+            reorderCachedKeyAccent = 0xFF000000 | accent;
+            reorderCachedKeySurface = dark
+                    ? blendArgb(0xFF000000 | curBg, 0xFFFFFFFF, 0.11f)
+                    : blendArgb(0xFF000000 | curBg, 0xFF000000, 0.055f);
+            reorderCachedKeyBorder = dark ? 0x24FFFFFF : 0x1A000000;
+            int icon = Theme.getColor(Theme.key_chats_pinnedIcon, rp);
+            if ((icon >>> 24) < 0x80) {
+                icon = dark ? 0xFFB8C4D4 : 0xFF6B7885;
+            }
+            reorderCachedKeyIcon = 0xFF000000 | icon;
+        }
+    }
+
+    /**
+     * Draws a crisp, rounded frosted-glass capsule drag handle with a 6-dot grip
+     * replacing the legacy flat two-bar webp sprite on pinned DialogCell rows.
+     * Strictly zero allocations per frame; supports LTR/RTL, Day/Night/Cyber & active lift glow.
+     */
+    public static void drawPinnedReorderHandle(
+            Canvas canvas,
+            int rowWidth,
+            int pinLeft,
+            int pinTop,
+            android.graphics.drawable.Drawable fallbackDrawable,
+            float progress,
+            float dragProgress,
+            boolean isRtl,
+            int rowBgColor,
+            Theme.ResourcesProvider rp
+    ) {
+        if (canvas == null || progress <= 0.004f) {
+            return;
+        }
+        syncReorderPaletteCache(rp);
+        final float p = Math.max(0f, Math.min(1f, progress));
+        final float d = Math.max(0f, Math.min(1f, dragProgress));
+        final float eased = 1f - (1f - p) * (1f - p) * (1f - p);
+
+        final float pillW = dp(34f);
+        final float pillH = dp(26f);
+        final float halfW = pillW * 0.5f;
+        final float halfH = pillH * 0.5f;
+
+        final int baseIconW = fallbackDrawable != null ? Math.max(dp(18), fallbackDrawable.getIntrinsicWidth()) : dp(22);
+        final int baseIconH = fallbackDrawable != null ? Math.max(dp(18), fallbackDrawable.getIntrinsicHeight()) : dp(22);
+        final float minCx = dp(10f) + halfW;
+        final float maxCx = Math.max(minCx, rowWidth - dp(10f) - halfW);
+        final float rawCx = pinLeft + baseIconW * 0.5f;
+        final float cx = Math.max(minCx, Math.min(maxCx, rawCx));
+        final float cy = pinTop + baseIconH * 0.5f;
+
+        // Smooth wide fade mask (works symmetrically in LTR and RTL so unread badges/text never clash)
+        final int fadeW = dp(42f);
+        final int solidBg = 0xFF000000 | rowBgColor;
+        if (reorderCachedRowBg != solidBg || reorderCachedRtl != isRtl || REORDER_FADE_PAINT.getShader() == null) {
+            reorderCachedRowBg = solidBg;
+            reorderCachedRtl = isRtl;
+            REORDER_FADE_PAINT.setShader(new LinearGradient(
+                    0, 0, fadeW, 0,
+                    isRtl ? new int[]{solidBg, solidBg & 0x00FFFFFF} : new int[]{solidBg & 0x00FFFFFF, solidBg},
+                    new float[]{0f, 1f},
+                    Shader.TileMode.CLAMP
+            ));
+        }
+        REORDER_FADE_PAINT.setAlpha(Math.round(eased * 255f));
+        canvas.save();
+        if (!isRtl) {
+            final float fadeStart = Math.max(0f, cx - halfW - fadeW * 0.65f);
+            canvas.translate(fadeStart, cy - halfH - dp(2f));
+            canvas.drawRect(0, 0, rowWidth - fadeStart, pillH + dp(4f), REORDER_FADE_PAINT);
+        } else {
+            final float fadeRight = Math.min(rowWidth, cx + halfW + fadeW * 0.65f);
+            canvas.drawRect(0, cy - halfH - dp(2f), fadeRight, cy + halfH + dp(2f), REORDER_FADE_PAINT);
+        }
+        canvas.restore();
+
+        // Scale smoothly in on reorder enter and slightly lift when actively dragging
+        final float scale = (0.76f + 0.24f * eased) * (1f + 0.08f * d);
+        canvas.save();
+        canvas.translate(cx, cy);
+        canvas.scale(scale, scale);
+
+        REORDER_PILL_RECT.set(-halfW, -halfH, halfW, halfH);
+
+        // Soft drop halo during active drag (zero BlurMaskFilter allocation)
+        if (d > 0.01f) {
+            final float pad = dp(2.2f) * d;
+            REORDER_SHADOW_RECT.set(
+                    REORDER_PILL_RECT.left - pad,
+                    REORDER_PILL_RECT.top - pad * 0.6f + dp(1.2f) * d,
+                    REORDER_PILL_RECT.right + pad,
+                    REORDER_PILL_RECT.bottom + pad + dp(1.2f) * d
+            );
+            REORDER_PILL_SHADOW_PAINT.setColor((reorderCachedKeyAccent & 0x00FFFFFF) | (Math.round(eased * d * (reorderCachedDark ? 68f : 44f)) << 24));
+            canvas.drawRoundRect(REORDER_SHADOW_RECT, halfH + pad, halfH + pad, REORDER_PILL_SHADOW_PAINT);
+        }
+
+        // Frosted capsule fill + hairline stroke (morphs toward accent on drag)
+        final int accentSoft = (reorderCachedKeyAccent & 0x00FFFFFF) | ((reorderCachedDark ? 0x40 : 0x26) << 24);
+        final int fillColor = d > 0.005f ? blendArgb(reorderCachedKeySurface, accentSoft, d) : reorderCachedKeySurface;
+        REORDER_PILL_FILL_PAINT.setColor(fillColor);
+        REORDER_PILL_FILL_PAINT.setAlpha(Math.round(Color.alpha(fillColor) * eased));
+        canvas.drawRoundRect(REORDER_PILL_RECT, halfH, halfH, REORDER_PILL_FILL_PAINT);
+
+        final int accentStroke = (reorderCachedKeyAccent & 0x00FFFFFF) | ((reorderCachedDark ? 0xA8 : 0x80) << 24);
+        final int strokeColor = d > 0.005f ? blendArgb(reorderCachedKeyBorder, accentStroke, d) : reorderCachedKeyBorder;
+        REORDER_PILL_STROKE_PAINT.setColor(strokeColor);
+        REORDER_PILL_STROKE_PAINT.setAlpha(Math.round(Color.alpha(strokeColor) * eased));
+        REORDER_PILL_STROKE_PAINT.setStrokeWidth(dp(d > 0.01f ? 1.15f : 0.85f));
+        canvas.drawRoundRect(REORDER_PILL_RECT, halfH, halfH, REORDER_PILL_STROKE_PAINT);
+
+        // Clean 2x3 rounded drag grip dots (horizontal pair x 3 rows — unmistakable grab handle)
+        final int dotBase = d > 0.005f ? blendArgb(reorderCachedKeyIcon, reorderCachedKeyAccent, d) : reorderCachedKeyIcon;
+        REORDER_DOT_PAINT.setColor(dotBase);
+        REORDER_DOT_PAINT.setAlpha(Math.round(255f * eased));
+        final float dotR = dp(1.55f);
+        final float colOffset = dp(3.8f);
+        final float rowStep = dp(4.7f);
+        for (int row = -1; row <= 1; row++) {
+            final float dy = row * rowStep;
+            canvas.drawCircle(-colOffset, dy, dotR, REORDER_DOT_PAINT);
+            canvas.drawCircle(colOffset, dy, dotR, REORDER_DOT_PAINT);
+        }
+
+        canvas.restore();
+    }
+
+    /** Builds a subtle elevated rounded card surface for a pinned chat row while actively dragged. */
+    public static GradientDrawable buildPinnedDragRowBackground(Theme.ResourcesProvider rp) {
+        syncReorderPaletteCache(rp);
+        int bg = Theme.getColor(Theme.key_windowBackgroundWhite, rp);
+        int elevated = reorderCachedDark ? blendArgb(0xFF000000 | bg, 0xFFFFFFFF, 0.06f) : (0xFF000000 | bg);
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(elevated);
+        d.setCornerRadius(dp(14f));
+        int stroke = (reorderCachedKeyAccent & 0x00FFFFFF) | ((reorderCachedDark ? 0x66 : 0x44) << 24);
+        d.setStroke(dp(1f), stroke);
+        return d;
+    }
+
+    private static int blendArgb(int c1, int c2, float t) {
+        float inv = 1f - t;
+        int a = Math.round(Color.alpha(c1) * inv + Color.alpha(c2) * t);
+        int r = Math.round(Color.red(c1) * inv + Color.red(c2) * t);
+        int g = Math.round(Color.green(c1) * inv + Color.green(c2) * t);
+        int b = Math.round(Color.blue(c1) * inv + Color.blue(c2) * t);
+        return Color.argb(a, r, g, b);
+    }
+
     private static int dp(float v) {
         return AndroidUtilities.dp(v);
     }

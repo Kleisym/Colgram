@@ -59,6 +59,12 @@ def _patch_pillar1_read_receipts(repo_path: str, eol_patch_fn) -> None:
         (
             (
                 "            final boolean colgramCircleOrVoice = message.isRoundVideo() || message.isVoice();\n"
+                "            final boolean showMessageSeen = !suggestEdit && !isEphemeral && !isReactionsViewAvailable && !isInScheduleMode() && currentChat != null && message.isOutOwner() && message.isSent() && !message.isEditing() && !message.isSending() && !message.isSendError() && (!message.isContentUnread() || colgramCircleOrVoice) && !message.isUnread() && (ConnectionsManager.getInstance(currentAccount).getCurrentTime() - message.messageOwner.date < getMessagesController().config.chatReadMarkExpirePeriod.get()) && (ChatObject.isMegagroup(currentChat) || !ChatObject.isChannel(currentChat)) && (chatInfo == null || chatInfo.participants_count <= getMessagesController().config.chatReadMarkSizeThreshold.get()) && !(message.messageOwner.action instanceof TLRPC.TL_messageActionChatJoinedByRequest) && chatMode != MODE_SAVED && message.canSetReaction() && !ChatObject.isMonoForum(currentChat);\n"
+                "            final boolean showMessageAuthor = !suggestEdit && !isEphemeral && currentChat != null && !message.isOut() && ChatObject.isMonoForum(currentChat) && ChatObject.canManageMonoForum(currentAccount, currentChat) && -currentChat.linked_monoforum_id == message.getFromChatId();\n"
+                "            final boolean showPrivateMessageSeen = !suggestEdit && !isEphemeral && !isReactionsViewAvailable && currentChat == null && currentEncryptedChat == null && (currentUser != null && !UserObject.isUserSelf(currentUser) && !UserObject.isReplyUser(currentUser) && !UserObject.isAnonymous(currentUser) && !currentUser.bot && !UserObject.isService(currentUser.id)) && (userInfo == null || !userInfo.read_dates_private) && !isInScheduleMode() && message.isOutOwner() && message.isSent() && !message.isEditing() && !message.isSending() && !message.isSendError() && (!message.isContentUnread() || colgramCircleOrVoice) && !message.isUnread() && (ConnectionsManager.getInstance(currentAccount).getCurrentTime() - message.messageOwner.date < getMessagesController().config.pmReadDateExpirePeriod.get()) && !(message.messageOwner.action instanceof TLRPC.TL_messageActionChatJoinedByRequest);"
+            ),
+            (
+                "            final boolean colgramCircleOrVoice = message.isRoundVideo() || message.isVoice();\n"
                 "            final boolean showMessageSeen = !suggestEdit && !isEphemeral && !isReactionsViewAvailable && !isInScheduleMode() && currentChat != null && message.isOutOwner() && message.isSent() && !message.isEditing() && !message.isSending() && !message.isSendError() && (!message.isContentUnread() || colgramCircleOrVoice) && !message.isUnread() && (ConnectionsManager.getInstance(currentAccount).getCurrentTime() - message.messageOwner.date < getMessagesController().chatReadMarkExpirePeriod) && (ChatObject.isMegagroup(currentChat) || !ChatObject.isChannel(currentChat)) && (chatInfo == null || chatInfo.participants_count <= getMessagesController().chatReadMarkSizeThreshold) && !(message.messageOwner.action instanceof TLRPC.TL_messageActionChatJoinedByRequest) && chatMode != MODE_SAVED && message.canSetReaction() && !ChatObject.isMonoForum(currentChat);\n"
                 "            final boolean showMessageAuthor = !suggestEdit && !isEphemeral && currentChat != null && !message.isOut() && ChatObject.isMonoForum(currentChat) && ChatObject.canManageMonoForum(currentAccount, currentChat) && -currentChat.linked_monoforum_id == message.getFromChatId();\n"
                 "            final boolean showPrivateMessageSeen = !suggestEdit && !isEphemeral && !isReactionsViewAvailable && currentChat == null && currentEncryptedChat == null && (currentUser != null && !UserObject.isUserSelf(currentUser) && !UserObject.isReplyUser(currentUser) && !UserObject.isAnonymous(currentUser) && !currentUser.bot && !UserObject.isService(currentUser.id)) && (userInfo == null || !userInfo.read_dates_private) && !isInScheduleMode() && message.isOutOwner() && message.isSent() && !message.isEditing() && !message.isSending() && !message.isSendError() && (!message.isContentUnread() || colgramCircleOrVoice) && !message.isUnread() && (ConnectionsManager.getInstance(currentAccount).getCurrentTime() - message.messageOwner.date < getMessagesController().pmReadDateExpirePeriod) && !(message.messageOwner.action instanceof TLRPC.TL_messageActionChatJoinedByRequest);"
@@ -70,9 +76,9 @@ def _patch_pillar1_read_receipts(repo_path: str, eol_patch_fn) -> None:
             ),
         ),
         (
-            "            final boolean showMessageSeen = !suggestEdit && !isEphemeral && !isReactionsViewAvailable && !isInScheduleMode() && currentChat != null && message.isOutOwner() && message.isSent() && !message.isEditing() && !message.isSending() && !message.isSendError() && !message.isContentUnread() && !message.isUnread() && (ConnectionsManager.getInstance(currentAccount).getCurrentTime() - message.messageOwner.date < getMessagesController().chatReadMarkExpirePeriod) && (ChatObject.isMegagroup(currentChat) || !ChatObject.isChannel(currentChat)) && (chatInfo == null || chatInfo.participants_count <= getMessagesController().chatReadMarkSizeThreshold) && !(message.messageOwner.action instanceof TLRPC.TL_messageActionChatJoinedByRequest) && chatMode != MODE_SAVED && message.canSetReaction() && !ChatObject.isMonoForum(currentChat);\n"
+            "            final boolean showMessageSeen = !suggestEdit && !isEphemeral && !isReactionsViewAvailable && !isInScheduleMode() && currentChat != null && message.isOutOwner() && message.isSent() && !message.isEditing() && !message.isSending() && !message.isSendError() && !message.isContentUnread() && !message.isUnread() && (ConnectionsManager.getInstance(currentAccount).getCurrentTime() - message.messageOwner.date < getMessagesController().config.chatReadMarkExpirePeriod.get()) && (ChatObject.isMegagroup(currentChat) || !ChatObject.isChannel(currentChat)) && (chatInfo == null || chatInfo.participants_count <= getMessagesController().config.chatReadMarkSizeThreshold.get()) && !(message.messageOwner.action instanceof TLRPC.TL_messageActionChatJoinedByRequest) && chatMode != MODE_SAVED && message.canSetReaction() && !ChatObject.isMonoForum(currentChat);\n"
             "            final boolean showMessageAuthor = !suggestEdit && !isEphemeral && currentChat != null && !message.isOut() && ChatObject.isMonoForum(currentChat) && ChatObject.canManageMonoForum(currentAccount, currentChat) && -currentChat.linked_monoforum_id == message.getFromChatId();\n"
-            "            final boolean showPrivateMessageSeen = !suggestEdit && !isEphemeral && !isReactionsViewAvailable && currentChat == null && currentEncryptedChat == null && (currentUser != null && !UserObject.isUserSelf(currentUser) && !UserObject.isReplyUser(currentUser) && !UserObject.isAnonymous(currentUser) && !currentUser.bot && !UserObject.isService(currentUser.id)) && (userInfo == null || !userInfo.read_dates_private) && !isInScheduleMode() && message.isOutOwner() && message.isSent() && !message.isEditing() && !message.isSending() && !message.isSendError() && !message.isContentUnread() && !message.isUnread() && (ConnectionsManager.getInstance(currentAccount).getCurrentTime() - message.messageOwner.date < getMessagesController().pmReadDateExpirePeriod) && !(message.messageOwner.action instanceof TLRPC.TL_messageActionChatJoinedByRequest);"
+            "            final boolean showPrivateMessageSeen = !suggestEdit && !isEphemeral && !isReactionsViewAvailable && currentChat == null && currentEncryptedChat == null && (currentUser != null && !UserObject.isUserSelf(currentUser) && !UserObject.isReplyUser(currentUser) && !UserObject.isAnonymous(currentUser) && !currentUser.bot && !UserObject.isService(currentUser.id)) && (userInfo == null || !userInfo.read_dates_private) && !isInScheduleMode() && message.isOutOwner() && message.isSent() && !message.isEditing() && !message.isSending() && !message.isSendError() && !message.isContentUnread() && !message.isUnread() && (ConnectionsManager.getInstance(currentAccount).getCurrentTime() - message.messageOwner.date < getMessagesController().config.pmReadDateExpirePeriod.get()) && !(message.messageOwner.action instanceof TLRPC.TL_messageActionChatJoinedByRequest);"
         ),
         (
             "            final boolean showMessageSeen = !suggestEdit && !isEphemeral && !isReactionsViewAvailable && currentChat != null && ColgramReadReceiptsHelper.canShowReadReceipts(currentAccount, message, currentChat, chatInfo, null, null, isInScheduleMode(), chatMode);\n"
@@ -105,6 +111,11 @@ def _patch_pillar1_read_receipts(repo_path: str, eol_patch_fn) -> None:
     )
 
     # 4 & 5. TodoItemMenu & PollItemMenu -> ColgramReadReceiptsHelper
+    _item_menu_old_13 = (
+        "        final boolean showMessageSeen = !isReactionsViewAvailable && !chatActivity.isInScheduleMode() && chatActivity.currentChat != null && message.isOutOwner() && message.isSent() && !message.isEditing() && !message.isSending() && !message.isSendError() && !message.isContentUnread() && !message.isUnread() && (ConnectionsManager.getInstance(chatActivity.getCurrentAccount()).getCurrentTime() - message.messageOwner.date < chatActivity.getMessagesController().config.chatReadMarkExpirePeriod.get()) && (ChatObject.isMegagroup(chatActivity.currentChat) || !ChatObject.isChannel(chatActivity.currentChat)) && chatActivity.chatInfo != null && chatActivity.chatInfo.participants_count <= chatActivity.getMessagesController().config.chatReadMarkSizeThreshold.get() && !(message.messageOwner.action instanceof TLRPC.TL_messageActionChatJoinedByRequest) && chatActivity.getChatMode() != ChatActivity.MODE_SAVED && message.canSetReaction() && !ChatObject.isMonoForum(chatActivity.currentChat);\n"
+        "        final boolean showMessageAuthor = chatActivity.currentChat != null && !message.isOut() && ChatObject.isMonoForum(chatActivity.currentChat) && ChatObject.canManageMonoForum(chatActivity.getCurrentAccount(), chatActivity.currentChat) && -chatActivity.currentChat.linked_monoforum_id == message.getFromChatId();\n"
+        "        final boolean showPrivateMessageSeen = !isReactionsViewAvailable && chatActivity.currentChat == null && chatActivity.currentEncryptedChat == null && (chatActivity.currentUser != null && !UserObject.isUserSelf(chatActivity.currentUser) && !UserObject.isReplyUser(chatActivity.currentUser) && !UserObject.isAnonymous(chatActivity.currentUser) && !chatActivity.currentUser.bot && !UserObject.isService(chatActivity.currentUser.id)) && (chatActivity.userInfo == null || !chatActivity.userInfo.read_dates_private) && !chatActivity.isInScheduleMode() && message.isOutOwner() && message.isSent() && !message.isEditing() && !message.isSending() && !message.isSendError() && !message.isContentUnread() && !message.isUnread() && (chatActivity.getConnectionsManager().getCurrentTime() - message.messageOwner.date < chatActivity.getMessagesController().config.pmReadDateExpirePeriod.get()) && !(message.messageOwner.action instanceof TLRPC.TL_messageActionChatJoinedByRequest);"
+    )
     _item_menu_old = (
         "        final boolean showMessageSeen = !isReactionsViewAvailable && !chatActivity.isInScheduleMode() && chatActivity.currentChat != null && message.isOutOwner() && message.isSent() && !message.isEditing() && !message.isSending() && !message.isSendError() && !message.isContentUnread() && !message.isUnread() && (ConnectionsManager.getInstance(chatActivity.getCurrentAccount()).getCurrentTime() - message.messageOwner.date < chatActivity.getMessagesController().chatReadMarkExpirePeriod) && (ChatObject.isMegagroup(chatActivity.currentChat) || !ChatObject.isChannel(chatActivity.currentChat)) && chatActivity.chatInfo != null && chatActivity.chatInfo.participants_count <= chatActivity.getMessagesController().chatReadMarkSizeThreshold && !(message.messageOwner.action instanceof TLRPC.TL_messageActionChatJoinedByRequest) && chatActivity.getChatMode() != ChatActivity.MODE_SAVED && message.canSetReaction() && !ChatObject.isMonoForum(chatActivity.currentChat);\n"
         "        final boolean showMessageAuthor = chatActivity.currentChat != null && !message.isOut() && ChatObject.isMonoForum(chatActivity.currentChat) && ChatObject.canManageMonoForum(chatActivity.getCurrentAccount(), chatActivity.currentChat) && -chatActivity.currentChat.linked_monoforum_id == message.getFromChatId();\n"
@@ -115,17 +126,19 @@ def _patch_pillar1_read_receipts(repo_path: str, eol_patch_fn) -> None:
         "        final boolean showMessageAuthor = chatActivity.currentChat != null && !message.isOut() && ChatObject.isMonoForum(chatActivity.currentChat) && ChatObject.canManageMonoForum(chatActivity.getCurrentAccount(), chatActivity.currentChat) && -chatActivity.currentChat.linked_monoforum_id == message.getFromChatId();\n"
         "        final boolean showPrivateMessageSeen = !isReactionsViewAvailable && chatActivity.currentChat == null && chatActivity.currentEncryptedChat == null && ColgramReadReceiptsHelper.canShowReadReceipts(chatActivity.getCurrentAccount(), message, null, null, chatActivity.currentUser, chatActivity.userInfo, chatActivity.isInScheduleMode(), chatActivity.getChatMode());"
     )
-    _eol_replace(
+    _upgrade_or_patch(
         todo_menu,
-        _item_menu_old,
+        (_item_menu_old,),
+        _item_menu_old_13,
         _item_menu_new,
         "TodoItemMenu.java unify read receipts eligibility",
         eol_patch_fn,
         marker="ColgramReadReceiptsHelper.canShowReadReceipts(chatActivity.getCurrentAccount(), message, chatActivity.currentChat",
     )
-    _eol_replace(
+    _upgrade_or_patch(
         poll_menu,
-        _item_menu_old,
+        (_item_menu_old,),
+        _item_menu_old_13,
         _item_menu_new,
         "PollItemMenu.java unify read receipts eligibility",
         eol_patch_fn,
@@ -133,118 +146,123 @@ def _patch_pillar1_read_receipts(repo_path: str, eol_patch_fn) -> None:
     )
 
     # 6. MessageSeenView.java — use ColgramReadReceiptsHelper (fixes if (true || user == null) & null users bugs)
-    _eol_replace(
+    _msg_seen_old_12 = (
+        "        long fromId = 0;\n"
+        "        if (messageObject.messageOwner.from_id != null) {\n"
+        "            fromId = messageObject.messageOwner.from_id.user_id;\n"
+        "        }\n"
+        "        long finalFromId = fromId;\n"
+        "        ConnectionsManager.getInstance(currentAccount).sendRequest(req, (response, error) -> AndroidUtilities.runOnUIThread(() -> {\n"
+        "            if (error == null && response instanceof Vector) {\n"
+        "                Vector vector = (Vector) response;\n"
+        "                ArrayList<Long> unknownUsers = new ArrayList<>();\n"
+        "                ArrayList<Long> unknownChats = new ArrayList<>();\n"
+        "                HashMap<Long, TLObject> usersLocal = new HashMap<>();\n"
+        "                ArrayList<Pair<Long, Integer>> allPeers = new ArrayList<>();\n"
+        "                for (int i = 0, n = vector.objects.size(); i < n; i++) {\n"
+        "                    Object object = vector.objects.get(i);\n"
+        "                    if (object instanceof TLRPC.TL_readParticipantDate) {\n"
+        "                        int date = ((TLRPC.TL_readParticipantDate) object).date;\n"
+        "                        Long peerId = ((TLRPC.TL_readParticipantDate) object).user_id;\n"
+        "                        if (finalFromId == peerId) {\n"
+        "                            continue;\n"
+        "                        }\n"
+        "                        TLRPC.User user = MessagesController.getInstance(currentAccount).getUser(peerId);\n"
+        "                        allPeers.add(new Pair<>(peerId, date));\n"
+        "                        if (true || user == null) {\n"
+        "                            unknownUsers.add(peerId);\n"
+        "                        } else {\n"
+        "                            usersLocal.put(peerId, user);\n"
+        "                        }\n"
+        "                    } else if (object instanceof Long) {\n"
+        "                        Long peerId = (Long) object;\n"
+        "                        if (finalFromId == peerId) {\n"
+        "                            continue;\n"
+        "                        }\n"
+        "                        if (peerId > 0) {\n"
+        "                            TLRPC.User user = MessagesController.getInstance(currentAccount).getUser(peerId);\n"
+        "                            allPeers.add(new Pair<>(peerId, 0));\n"
+        "                            if (true || user == null) {\n"
+        "                                unknownUsers.add(peerId);\n"
+        "                            } else {\n"
+        "                                usersLocal.put(peerId, user);\n"
+        "                            }\n"
+        "                        } else {\n"
+        "                            TLRPC.Chat chat1 = MessagesController.getInstance(currentAccount).getChat(-peerId);\n"
+        "                            allPeers.add(new Pair<>(peerId, 0));\n"
+        "                            if (true || chat1 == null) {\n"
+        "                                unknownChats.add(peerId);\n"
+        "                            } else {\n"
+        "                                usersLocal.put(peerId, chat1);\n"
+        "                            }\n"
+        "                        }\n"
+        "                    }\n"
+        "                }\n\n"
+        "                if (unknownUsers.isEmpty()) {\n"
+        "                    for (int i = 0; i < allPeers.size(); i++) {\n"
+        "                        Pair<Long, Integer> pair = allPeers.get(i);\n"
+        "                        peerIds.add(pair.first);\n"
+        "                        dates.add(pair.second);\n"
+        "                        users.add(usersLocal.get(pair.first));\n"
+        "                    }\n"
+        "                    updateView();\n"
+        "                } else {\n"
+        "                    if (ChatObject.isChannel(chat)) {\n"
+        "                        TLRPC.TL_channels_getParticipants usersReq = new TLRPC.TL_channels_getParticipants();\n"
+        "                        usersReq.limit = MessagesController.getInstance(currentAccount).chatReadMarkSizeThreshold;\n"
+        "                        usersReq.offset = 0;\n"
+        "                        usersReq.filter = new TLRPC.TL_channelParticipantsRecent();\n"
+        "                        usersReq.channel = MessagesController.getInstance(currentAccount).getInputChannel(chat.id);\n"
+        "                        ConnectionsManager.getInstance(currentAccount).sendRequest(usersReq, (response1, error1) -> AndroidUtilities.runOnUIThread(() -> {\n"
+        "                            if (response1 != null) {\n"
+        "                                TLRPC.TL_channels_channelParticipants users = (TLRPC.TL_channels_channelParticipants) response1;\n"
+        "                                for (int i = 0; i < users.users.size(); i++) {\n"
+        "                                    TLRPC.User user = users.users.get(i);\n"
+        "                                    MessagesController.getInstance(currentAccount).putUser(user, false);\n"
+        "                                    usersLocal.put(user.id, user);\n"
+        "                                }\n"
+        "                                for (int i = 0; i < allPeers.size(); i++) {\n"
+        "                                    Pair<Long, Integer> pair = allPeers.get(i);\n"
+        "                                    peerIds.add(pair.first);\n"
+        "                                    dates.add(pair.second);\n"
+        "                                    this.users.add(usersLocal.get(pair.first));\n"
+        "                                }\n"
+        "                            }\n"
+        "                            updateView();\n"
+        "                        }));\n"
+        "                    } else {\n"
+        "                        TLRPC.TL_messages_getFullChat usersReq = new TLRPC.TL_messages_getFullChat();\n"
+        "                        usersReq.chat_id = chat.id;\n"
+        "                        ConnectionsManager.getInstance(currentAccount).sendRequest(usersReq, (response1, error1) -> AndroidUtilities.runOnUIThread(() -> {\n"
+        "                            if (response1 != null) {\n"
+        "                                TLRPC.TL_messages_chatFull chatFull = (TLRPC.TL_messages_chatFull) response1;\n"
+        "                                for (int i = 0; i < chatFull.users.size(); i++) {\n"
+        "                                    TLRPC.User user = chatFull.users.get(i);\n"
+        "                                    MessagesController.getInstance(currentAccount).putUser(user, false);\n"
+        "                                    usersLocal.put(user.id, user);\n"
+        "                                }\n"
+        "                                for (int i = 0; i < allPeers.size(); i++) {\n"
+        "                                    Pair<Long, Integer> pair = allPeers.get(i);\n"
+        "                                    peerIds.add(pair.first);\n"
+        "                                    dates.add(pair.second);\n"
+        "                                    this.users.add(usersLocal.get(pair.first));\n"
+        "                                }\n"
+        "                            }\n"
+        "                            updateView();\n"
+        "                        }));\n"
+        "                    }\n"
+        "                }\n"
+        "            } else {\n"
+        "                updateView();\n"
+        "            }\n"
+        "        }));"
+    )
+    _upgrade_or_patch(
         msg_seen_view,
-        (
-            "        long fromId = 0;\n"
-            "        if (messageObject.messageOwner.from_id != null) {\n"
-            "            fromId = messageObject.messageOwner.from_id.user_id;\n"
-            "        }\n"
-            "        long finalFromId = fromId;\n"
-            "        ConnectionsManager.getInstance(currentAccount).sendRequest(req, (response, error) -> AndroidUtilities.runOnUIThread(() -> {\n"
-            "            if (error == null && response instanceof Vector) {\n"
-            "                Vector vector = (Vector) response;\n"
-            "                ArrayList<Long> unknownUsers = new ArrayList<>();\n"
-            "                ArrayList<Long> unknownChats = new ArrayList<>();\n"
-            "                HashMap<Long, TLObject> usersLocal = new HashMap<>();\n"
-            "                ArrayList<Pair<Long, Integer>> allPeers = new ArrayList<>();\n"
-            "                for (int i = 0, n = vector.objects.size(); i < n; i++) {\n"
-            "                    Object object = vector.objects.get(i);\n"
-            "                    if (object instanceof TLRPC.TL_readParticipantDate) {\n"
-            "                        int date = ((TLRPC.TL_readParticipantDate) object).date;\n"
-            "                        Long peerId = ((TLRPC.TL_readParticipantDate) object).user_id;\n"
-            "                        if (finalFromId == peerId) {\n"
-            "                            continue;\n"
-            "                        }\n"
-            "                        TLRPC.User user = MessagesController.getInstance(currentAccount).getUser(peerId);\n"
-            "                        allPeers.add(new Pair<>(peerId, date));\n"
-            "                        if (true || user == null) {\n"
-            "                            unknownUsers.add(peerId);\n"
-            "                        } else {\n"
-            "                            usersLocal.put(peerId, user);\n"
-            "                        }\n"
-            "                    } else if (object instanceof Long) {\n"
-            "                        Long peerId = (Long) object;\n"
-            "                        if (finalFromId == peerId) {\n"
-            "                            continue;\n"
-            "                        }\n"
-            "                        if (peerId > 0) {\n"
-            "                            TLRPC.User user = MessagesController.getInstance(currentAccount).getUser(peerId);\n"
-            "                            allPeers.add(new Pair<>(peerId, 0));\n"
-            "                            if (true || user == null) {\n"
-            "                                unknownUsers.add(peerId);\n"
-            "                            } else {\n"
-            "                                usersLocal.put(peerId, user);\n"
-            "                            }\n"
-            "                        } else {\n"
-            "                            TLRPC.Chat chat1 = MessagesController.getInstance(currentAccount).getChat(-peerId);\n"
-            "                            allPeers.add(new Pair<>(peerId, 0));\n"
-            "                            if (true || chat1 == null) {\n"
-            "                                unknownChats.add(peerId);\n"
-            "                            } else {\n"
-            "                                usersLocal.put(peerId, chat1);\n"
-            "                            }\n"
-            "                        }\n"
-            "                    }\n"
-            "                }\n\n"
-            "                if (unknownUsers.isEmpty()) {\n"
-            "                    for (int i = 0; i < allPeers.size(); i++) {\n"
-            "                        Pair<Long, Integer> pair = allPeers.get(i);\n"
-            "                        peerIds.add(pair.first);\n"
-            "                        dates.add(pair.second);\n"
-            "                        users.add(usersLocal.get(pair.first));\n"
-            "                    }\n"
-            "                    updateView();\n"
-            "                } else {\n"
-            "                    if (ChatObject.isChannel(chat)) {\n"
-            "                        TLRPC.TL_channels_getParticipants usersReq = new TLRPC.TL_channels_getParticipants();\n"
-            "                        usersReq.limit = MessagesController.getInstance(currentAccount).chatReadMarkSizeThreshold;\n"
-            "                        usersReq.offset = 0;\n"
-            "                        usersReq.filter = new TLRPC.TL_channelParticipantsRecent();\n"
-            "                        usersReq.channel = MessagesController.getInstance(currentAccount).getInputChannel(chat.id);\n"
-            "                        ConnectionsManager.getInstance(currentAccount).sendRequest(usersReq, (response1, error1) -> AndroidUtilities.runOnUIThread(() -> {\n"
-            "                            if (response1 != null) {\n"
-            "                                TLRPC.TL_channels_channelParticipants users = (TLRPC.TL_channels_channelParticipants) response1;\n"
-            "                                for (int i = 0; i < users.users.size(); i++) {\n"
-            "                                    TLRPC.User user = users.users.get(i);\n"
-            "                                    MessagesController.getInstance(currentAccount).putUser(user, false);\n"
-            "                                    usersLocal.put(user.id, user);\n"
-            "                                }\n"
-            "                                for (int i = 0; i < allPeers.size(); i++) {\n"
-            "                                    Pair<Long, Integer> pair = allPeers.get(i);\n"
-            "                                    peerIds.add(pair.first);\n"
-            "                                    dates.add(pair.second);\n"
-            "                                    this.users.add(usersLocal.get(pair.first));\n"
-            "                                }\n"
-            "                            }\n"
-            "                            updateView();\n"
-            "                        }));\n"
-            "                    } else {\n"
-            "                        TLRPC.TL_messages_getFullChat usersReq = new TLRPC.TL_messages_getFullChat();\n"
-            "                        usersReq.chat_id = chat.id;\n"
-            "                        ConnectionsManager.getInstance(currentAccount).sendRequest(usersReq, (response1, error1) -> AndroidUtilities.runOnUIThread(() -> {\n"
-            "                            if (response1 != null) {\n"
-            "                                TLRPC.TL_messages_chatFull chatFull = (TLRPC.TL_messages_chatFull) response1;\n"
-            "                                for (int i = 0; i < chatFull.users.size(); i++) {\n"
-            "                                    TLRPC.User user = chatFull.users.get(i);\n"
-            "                                    MessagesController.getInstance(currentAccount).putUser(user, false);\n"
-            "                                    usersLocal.put(user.id, user);\n"
-            "                                }\n"
-            "                                for (int i = 0; i < allPeers.size(); i++) {\n"
-            "                                    Pair<Long, Integer> pair = allPeers.get(i);\n"
-            "                                    peerIds.add(pair.first);\n"
-            "                                    dates.add(pair.second);\n"
-            "                                    this.users.add(usersLocal.get(pair.first));\n"
-            "                                }\n"
-            "                            }\n"
-            "                            updateView();\n"
-            "                        }));\n"
-            "                    }\n"
-            "                }\n"
-            "            } else {\n"
-            "                updateView();\n"
-            "            }\n"
-            "        }));"
+        (_msg_seen_old_12,),
+        _msg_seen_old_12.replace(
+            "usersReq.limit = MessagesController.getInstance(currentAccount).chatReadMarkSizeThreshold;",
+            "usersReq.limit = MessagesController.getInstance(currentAccount).config.chatReadMarkSizeThreshold.get();",
         ),
         (
             "        ColgramReadReceiptsHelper.loadGroupReadParticipants(currentAccount, messageObject, chat, false, res -> {\n"
@@ -272,109 +290,120 @@ def _patch_pillar1_read_receipts(repo_path: str, eol_patch_fn) -> None:
         reacted_header,
         (
             (
+                "            boolean showSeen = chat != null && message.isOutOwner() && message.isSent() && !message.isEditing() && !message.isSending() && !message.isSendError() && (!message.isContentUnread() || (message.isRoundVideo() || message.isVoice())) && !message.isUnread() && (ConnectionsManager.getInstance(currentAccount).getCurrentTime() - message.messageOwner.date < MessagesController.getInstance(currentAccount).config.chatReadMarkExpirePeriod.get()) && (ChatObject.isMegagroup(chat) || !ChatObject.isChannel(chat)) && (chatInfo == null || chatInfo.participants_count <= MessagesController.getInstance(currentAccount).config.chatReadMarkSizeThreshold.get()) && !(message.messageOwner.action instanceof TLRPC.TL_messageActionChatJoinedByRequest);"
+            ),
+            (
                 "            boolean showSeen = chat != null && message.isOutOwner() && message.isSent() && !message.isEditing() && !message.isSending() && !message.isSendError() && (!message.isContentUnread() || (message.isRoundVideo() || message.isVoice())) && !message.isUnread() && (ConnectionsManager.getInstance(currentAccount).getCurrentTime() - message.messageOwner.date < MessagesController.getInstance(currentAccount).chatReadMarkExpirePeriod) && (ChatObject.isMegagroup(chat) || !ChatObject.isChannel(chat)) && (chatInfo == null || chatInfo.participants_count <= MessagesController.getInstance(currentAccount).chatReadMarkSizeThreshold) && !(message.messageOwner.action instanceof TLRPC.TL_messageActionChatJoinedByRequest);"
             ),
+            (
+                "            boolean showSeen = chat != null && message.isOutOwner() && message.isSent() && !message.isEditing() && !message.isSending() && !message.isSendError() && !message.isContentUnread() && !message.isUnread() && (ConnectionsManager.getInstance(currentAccount).getCurrentTime() - message.messageOwner.date < 7 * 86400)  && (ChatObject.isMegagroup(chat) || !ChatObject.isChannel(chat)) && chatInfo != null && chatInfo.participants_count <= MessagesController.getInstance(currentAccount).chatReadMarkSizeThreshold && !(message.messageOwner.action instanceof TLRPC.TL_messageActionChatJoinedByRequest);"
+            ),
         ),
-        "            boolean showSeen = chat != null && message.isOutOwner() && message.isSent() && !message.isEditing() && !message.isSending() && !message.isSendError() && !message.isContentUnread() && !message.isUnread() && (ConnectionsManager.getInstance(currentAccount).getCurrentTime() - message.messageOwner.date < 7 * 86400)  && (ChatObject.isMegagroup(chat) || !ChatObject.isChannel(chat)) && chatInfo != null && chatInfo.participants_count <= MessagesController.getInstance(currentAccount).chatReadMarkSizeThreshold && !(message.messageOwner.action instanceof TLRPC.TL_messageActionChatJoinedByRequest);",
+        "            boolean showSeen = chat != null && message.isOutOwner() && message.isSent() && !message.isEditing() && !message.isSending() && !message.isSendError() && !message.isContentUnread() && !message.isUnread() && (ConnectionsManager.getInstance(currentAccount).getCurrentTime() - message.messageOwner.date < 7 * 86400)  && (ChatObject.isMegagroup(chat) || !ChatObject.isChannel(chat)) && chatInfo != null && chatInfo.participants_count <= MessagesController.getInstance(currentAccount).config.chatReadMarkSizeThreshold.get() && !(message.messageOwner.action instanceof TLRPC.TL_messageActionChatJoinedByRequest);",
         "            boolean showSeen = chat != null && org.telegram.ui.ColgramReadReceiptsHelper.canShowReadReceipts(currentAccount, message, chat, chatInfo, null, null, message != null && message.scheduled, 0);",
         "ReactedHeaderView.java unify eligibility via ColgramReadReceiptsHelper",
         eol_patch_fn,
         marker="org.telegram.ui.ColgramReadReceiptsHelper.canShowReadReceipts(currentAccount, message, chat, chatInfo",
     )
-    _eol_replace(
+    _reacted_old_12 = (
+        "            if (showSeen) {\n"
+        "                TLRPC.TL_messages_getMessageReadParticipants req = new TLRPC.TL_messages_getMessageReadParticipants();\n"
+        "                req.msg_id = message.getId();\n"
+        "                req.peer = MessagesController.getInstance(currentAccount).getInputPeer(message.getDialogId());\n"
+        "                long fromId = message.messageOwner.from_id != null ? message.messageOwner.from_id.user_id : 0;\n"
+        "                ConnectionsManager.getInstance(currentAccount).sendRequest(req, (response, error) -> {\n"
+        "                    if (response instanceof Vector) {\n"
+        "                        List<Long> usersToRequest = new ArrayList<>();\n"
+        "                        List<Integer> dates = new ArrayList<>();\n"
+        "                        Vector v = (Vector) response;\n"
+        "                        for (Object obj : v.objects) {\n"
+        "                            if (obj instanceof Long) {\n"
+        "                                long l = (long) obj;\n"
+        "                                if (fromId != l) {\n"
+        "                                    usersToRequest.add(l);\n"
+        "                                    dates.add(0);\n"
+        "                                }\n"
+        "                            } else if (obj instanceof TLRPC.TL_readParticipantDate) {\n"
+        "                                long userId = ((TLRPC.TL_readParticipantDate) obj).user_id;\n"
+        "                                int date = ((TLRPC.TL_readParticipantDate) obj).date;\n"
+        "                                if (fromId != userId) {\n"
+        "                                    usersToRequest.add(userId);\n"
+        "                                    dates.add(date);\n"
+        "                                }\n"
+        "                            }\n"
+        "                        }\n"
+        "                        usersToRequest.add(fromId);\n"
+        "                        dates.add(0);\n\n"
+        "                        List<UserSeen> usersRes = new ArrayList<>();\n"
+        "                        Runnable callback = () -> {\n"
+        "                            seenUsers.addAll(usersRes);\n"
+        "                            for (UserSeen p : usersRes) {\n"
+        "                                boolean hasSame = false;\n"
+        "                                for (int i = 0; i < users.size(); i++) {\n"
+        "                                    if (MessageObject.getObjectPeerId(users.get(i).user) == MessageObject.getObjectPeerId(p.user)) {\n"
+        "                                        hasSame = true;\n"
+        "                                        if (p.date > 0) {\n"
+        "                                            users.get(i).date = p.date;\n"
+        "                                        }\n"
+        "                                        break;\n"
+        "                                    }\n"
+        "                                }\n"
+        "                                if (!hasSame) {\n"
+        "                                    users.add(p);\n"
+        "                                }\n"
+        "                            }\n"
+        "                            if (seenCallback != null)\n"
+        "                                seenCallback.accept(usersRes);\n"
+        "                            loadReactions();\n"
+        "                        };\n"
+        "                        if (ChatObject.isChannel(chat)) {\n"
+        "                            TLRPC.TL_channels_getParticipants usersReq = new TLRPC.TL_channels_getParticipants();\n"
+        "                            usersReq.limit = MessagesController.getInstance(currentAccount).chatReadMarkSizeThreshold;\n"
+        "                            usersReq.offset = 0;\n"
+        "                            usersReq.filter = new TLRPC.TL_channelParticipantsRecent();\n"
+        "                            usersReq.channel = MessagesController.getInstance(currentAccount).getInputChannel(chat.id);\n"
+        "                            ConnectionsManager.getInstance(currentAccount).sendRequest(usersReq, (response1, error1) -> AndroidUtilities.runOnUIThread(() -> {\n"
+        "                                if (response1 != null) {\n"
+        "                                    TLRPC.TL_channels_channelParticipants users = (TLRPC.TL_channels_channelParticipants) response1;\n"
+        "                                    for (int i = 0; i < users.users.size(); i++) {\n"
+        "                                        TLRPC.User user = users.users.get(i);\n"
+        "                                        MessagesController.getInstance(currentAccount).putUser(user, false);\n"
+        "                                        int index = usersToRequest.indexOf(user.id);\n"
+        "                                        if (!user.self && index >= 0) {\n"
+        "                                            usersRes.add(new UserSeen(user, dates.get(index)));\n"
+        "                                        }\n"
+        "                                    }\n"
+        "                                }\n"
+        "                                callback.run();\n"
+        "                            }));\n"
+        "                        } else {\n"
+        "                            TLRPC.TL_messages_getFullChat usersReq = new TLRPC.TL_messages_getFullChat();\n"
+        "                            usersReq.chat_id = chat.id;\n"
+        "                            ConnectionsManager.getInstance(currentAccount).sendRequest(usersReq, (response1, error1) -> AndroidUtilities.runOnUIThread(() -> {\n"
+        "                                if (response1 != null) {\n"
+        "                                    TLRPC.TL_messages_chatFull chatFull = (TLRPC.TL_messages_chatFull) response1;\n"
+        "                                    for (int i = 0; i < chatFull.users.size(); i++) {\n"
+        "                                        TLRPC.User user = chatFull.users.get(i);\n"
+        "                                        MessagesController.getInstance(currentAccount).putUser(user, false);\n"
+        "                                        int index = usersToRequest.indexOf(user.id);\n"
+        "                                        if (!user.self && index >= 0) {\n"
+        "                                            usersRes.add(new UserSeen(user, dates.get(index)));\n"
+        "                                        }\n"
+        "                                    }\n"
+        "                                }\n"
+        "                                callback.run();\n"
+        "                            }));\n"
+        "                        }\n"
+        "                    }\n"
+        "                }, ConnectionsManager.RequestFlagInvokeAfter);\n"
+        "            } else loadReactions();"
+    )
+    _upgrade_or_patch(
         reacted_header,
-        (
-            "            if (showSeen) {\n"
-            "                TLRPC.TL_messages_getMessageReadParticipants req = new TLRPC.TL_messages_getMessageReadParticipants();\n"
-            "                req.msg_id = message.getId();\n"
-            "                req.peer = MessagesController.getInstance(currentAccount).getInputPeer(message.getDialogId());\n"
-            "                long fromId = message.messageOwner.from_id != null ? message.messageOwner.from_id.user_id : 0;\n"
-            "                ConnectionsManager.getInstance(currentAccount).sendRequest(req, (response, error) -> {\n"
-            "                    if (response instanceof Vector) {\n"
-            "                        List<Long> usersToRequest = new ArrayList<>();\n"
-            "                        List<Integer> dates = new ArrayList<>();\n"
-            "                        Vector v = (Vector) response;\n"
-            "                        for (Object obj : v.objects) {\n"
-            "                            if (obj instanceof Long) {\n"
-            "                                long l = (long) obj;\n"
-            "                                if (fromId != l) {\n"
-            "                                    usersToRequest.add(l);\n"
-            "                                    dates.add(0);\n"
-            "                                }\n"
-            "                            } else if (obj instanceof TLRPC.TL_readParticipantDate) {\n"
-            "                                long userId = ((TLRPC.TL_readParticipantDate) obj).user_id;\n"
-            "                                int date = ((TLRPC.TL_readParticipantDate) obj).date;\n"
-            "                                if (fromId != userId) {\n"
-            "                                    usersToRequest.add(userId);\n"
-            "                                    dates.add(date);\n"
-            "                                }\n"
-            "                            }\n"
-            "                        }\n"
-            "                        usersToRequest.add(fromId);\n"
-            "                        dates.add(0);\n\n"
-            "                        List<UserSeen> usersRes = new ArrayList<>();\n"
-            "                        Runnable callback = () -> {\n"
-            "                            seenUsers.addAll(usersRes);\n"
-            "                            for (UserSeen p : usersRes) {\n"
-            "                                boolean hasSame = false;\n"
-            "                                for (int i = 0; i < users.size(); i++) {\n"
-            "                                    if (MessageObject.getObjectPeerId(users.get(i).user) == MessageObject.getObjectPeerId(p.user)) {\n"
-            "                                        hasSame = true;\n"
-            "                                        if (p.date > 0) {\n"
-            "                                            users.get(i).date = p.date;\n"
-            "                                        }\n"
-            "                                        break;\n"
-            "                                    }\n"
-            "                                }\n"
-            "                                if (!hasSame) {\n"
-            "                                    users.add(p);\n"
-            "                                }\n"
-            "                            }\n"
-            "                            if (seenCallback != null)\n"
-            "                                seenCallback.accept(usersRes);\n"
-            "                            loadReactions();\n"
-            "                        };\n"
-            "                        if (ChatObject.isChannel(chat)) {\n"
-            "                            TLRPC.TL_channels_getParticipants usersReq = new TLRPC.TL_channels_getParticipants();\n"
-            "                            usersReq.limit = MessagesController.getInstance(currentAccount).chatReadMarkSizeThreshold;\n"
-            "                            usersReq.offset = 0;\n"
-            "                            usersReq.filter = new TLRPC.TL_channelParticipantsRecent();\n"
-            "                            usersReq.channel = MessagesController.getInstance(currentAccount).getInputChannel(chat.id);\n"
-            "                            ConnectionsManager.getInstance(currentAccount).sendRequest(usersReq, (response1, error1) -> AndroidUtilities.runOnUIThread(() -> {\n"
-            "                                if (response1 != null) {\n"
-            "                                    TLRPC.TL_channels_channelParticipants users = (TLRPC.TL_channels_channelParticipants) response1;\n"
-            "                                    for (int i = 0; i < users.users.size(); i++) {\n"
-            "                                        TLRPC.User user = users.users.get(i);\n"
-            "                                        MessagesController.getInstance(currentAccount).putUser(user, false);\n"
-            "                                        int index = usersToRequest.indexOf(user.id);\n"
-            "                                        if (!user.self && index >= 0) {\n"
-            "                                            usersRes.add(new UserSeen(user, dates.get(index)));\n"
-            "                                        }\n"
-            "                                    }\n"
-            "                                }\n"
-            "                                callback.run();\n"
-            "                            }));\n"
-            "                        } else {\n"
-            "                            TLRPC.TL_messages_getFullChat usersReq = new TLRPC.TL_messages_getFullChat();\n"
-            "                            usersReq.chat_id = chat.id;\n"
-            "                            ConnectionsManager.getInstance(currentAccount).sendRequest(usersReq, (response1, error1) -> AndroidUtilities.runOnUIThread(() -> {\n"
-            "                                if (response1 != null) {\n"
-            "                                    TLRPC.TL_messages_chatFull chatFull = (TLRPC.TL_messages_chatFull) response1;\n"
-            "                                    for (int i = 0; i < chatFull.users.size(); i++) {\n"
-            "                                        TLRPC.User user = chatFull.users.get(i);\n"
-            "                                        MessagesController.getInstance(currentAccount).putUser(user, false);\n"
-            "                                        int index = usersToRequest.indexOf(user.id);\n"
-            "                                        if (!user.self && index >= 0) {\n"
-            "                                            usersRes.add(new UserSeen(user, dates.get(index)));\n"
-            "                                        }\n"
-            "                                    }\n"
-            "                                }\n"
-            "                                callback.run();\n"
-            "                            }));\n"
-            "                        }\n"
-            "                    }\n"
-            "                }, ConnectionsManager.RequestFlagInvokeAfter);\n"
-            "            } else loadReactions();"
+        (_reacted_old_12,),
+        _reacted_old_12.replace(
+            "usersReq.limit = MessagesController.getInstance(currentAccount).chatReadMarkSizeThreshold;",
+            "usersReq.limit = MessagesController.getInstance(currentAccount).config.chatReadMarkSizeThreshold.get();",
         ),
         (
             "            if (showSeen) {\n"
@@ -417,41 +446,46 @@ def _patch_pillar1_read_receipts(repo_path: str, eol_patch_fn) -> None:
     )
 
     # 8. MessagePrivateSeenView.java — use ColgramReadReceiptsHelper (graceful MESSAGE_NOT_READ handling)
-    _eol_replace(
+    _priv_seen_old_12 = (
+        "        TLRPC.TL_messages_getOutboxReadDate req = new TLRPC.TL_messages_getOutboxReadDate();\n"
+        "        req.peer = MessagesController.getInstance(currentAccount).getInputPeer(dialogId);\n"
+        "        req.msg_id = messageId;\n"
+        "        ConnectionsManager.getInstance(currentAccount).sendRequest(req, (res, err) -> AndroidUtilities.runOnUIThread(() -> {\n"
+        "            if (err != null) {\n"
+        '                if ("USER_PRIVACY_RESTRICTED".equals(err.text)) {\n'
+        "                    valueTextView.setText(LocaleController.getString(R.string.PmReadUnknown));\n"
+        "                    premiumTextView.setVisibility(View.GONE);\n"
+        '                } else if ("YOUR_PRIVACY_RESTRICTED".equals(err.text)) {\n'
+        "                    isPremiumLocked = true;\n"
+        "                    valueTextView.setText(LocaleController.getString(R.string.PmRead));\n"
+        "                    premiumTextView.setText(LocaleController.getString(R.string.PmReadShowWhen));\n"
+        "                } else {\n"
+        '                    valueTextView.setText(LocaleController.getString("UnknownError"));\n'
+        "                    premiumTextView.setVisibility(View.GONE);\n"
+        "                    BulletinFactory.of(Bulletin.BulletinWindow.make(getContext()), resourcesProvider).showForError(err);\n"
+        "                }\n"
+        "            } else if (res instanceof TLRPC.TL_outboxReadDate) {\n"
+        "                TLRPC.TL_outboxReadDate r = (TLRPC.TL_outboxReadDate) res;\n"
+        "                valueTextView.setText(LocaleController.formatPmSeenDate(r.date));\n"
+        "                premiumTextView.setVisibility(View.GONE);\n"
+        "            }\n"
+        "            valueLayout.animate().alpha(1f).setInterpolator(CubicBezierInterpolator.EASE_OUT_QUINT).setDuration(320).start();\n"
+        "            loadingView.animate().alpha(0f).setInterpolator(CubicBezierInterpolator.EASE_OUT_QUINT).setDuration(320).start();\n\n"
+        "            if (isPremiumLocked) {\n"
+        "                setBackground(Theme.createRadSelectorDrawable(Theme.getColor(Theme.key_listSelector, resourcesProvider), 6, 0));\n"
+        "                setOnClickListener(v -> showSheet(getContext(), currentAccount, dialogId, false, dismiss, this::request, resourcesProvider));\n"
+        "            } else {\n"
+        "                setBackground(null);\n"
+        "                setOnClickListener(null);\n"
+        "            }\n"
+        "        }));"
+    )
+    _upgrade_or_patch(
         priv_seen_view,
-        (
-            "        TLRPC.TL_messages_getOutboxReadDate req = new TLRPC.TL_messages_getOutboxReadDate();\n"
-            "        req.peer = MessagesController.getInstance(currentAccount).getInputPeer(dialogId);\n"
-            "        req.msg_id = messageId;\n"
-            "        ConnectionsManager.getInstance(currentAccount).sendRequest(req, (res, err) -> AndroidUtilities.runOnUIThread(() -> {\n"
-            "            if (err != null) {\n"
-            '                if ("USER_PRIVACY_RESTRICTED".equals(err.text)) {\n'
-            "                    valueTextView.setText(LocaleController.getString(R.string.PmReadUnknown));\n"
-            "                    premiumTextView.setVisibility(View.GONE);\n"
-            '                } else if ("YOUR_PRIVACY_RESTRICTED".equals(err.text)) {\n'
-            "                    isPremiumLocked = true;\n"
-            "                    valueTextView.setText(LocaleController.getString(R.string.PmRead));\n"
-            "                    premiumTextView.setText(LocaleController.getString(R.string.PmReadShowWhen));\n"
-            "                } else {\n"
-            '                    valueTextView.setText(LocaleController.getString("UnknownError"));\n'
-            "                    premiumTextView.setVisibility(View.GONE);\n"
-            "                    BulletinFactory.of(Bulletin.BulletinWindow.make(getContext()), resourcesProvider).showForError(err);\n"
-            "                }\n"
-            "            } else if (res instanceof TLRPC.TL_outboxReadDate) {\n"
-            "                TLRPC.TL_outboxReadDate r = (TLRPC.TL_outboxReadDate) res;\n"
-            "                valueTextView.setText(LocaleController.formatPmSeenDate(r.date));\n"
-            "                premiumTextView.setVisibility(View.GONE);\n"
-            "            }\n"
-            "            valueLayout.animate().alpha(1f).setInterpolator(CubicBezierInterpolator.EASE_OUT_QUINT).setDuration(320).start();\n"
-            "            loadingView.animate().alpha(0f).setInterpolator(CubicBezierInterpolator.EASE_OUT_QUINT).setDuration(320).start();\n\n"
-            "            if (isPremiumLocked) {\n"
-            "                setBackground(Theme.createRadSelectorDrawable(Theme.getColor(Theme.key_listSelector, resourcesProvider), 6, 0));\n"
-            "                setOnClickListener(v -> showSheet(getContext(), currentAccount, dialogId, false, dismiss, this::request, resourcesProvider));\n"
-            "            } else {\n"
-            "                setBackground(null);\n"
-            "                setOnClickListener(null);\n"
-            "            }\n"
-            "        }));"
+        (_priv_seen_old_12,),
+        _priv_seen_old_12.replace(
+            "                setBackground(Theme.createRadSelectorDrawable(Theme.getColor(Theme.key_listSelector, resourcesProvider), 6, 0));",
+            "                ThemeBind.selectorBackground(this, Theme.createRadSelectorDrawable(Theme.getColor(Theme.key_listSelector, resourcesProvider), 6, 0), null, ThemeBind.of(Theme.key_listSelector), resourcesProvider);",
         ),
         (
             "        org.telegram.ui.ColgramReadReceiptsHelper.loadPrivateReadDate(currentAccount, dialogId, messageId, false, pr -> {\n"
@@ -482,7 +516,7 @@ def _patch_pillar1_read_receipts(repo_path: str, eol_patch_fn) -> None:
             "            valueLayout.animate().alpha(1f).setInterpolator(CubicBezierInterpolator.EASE_OUT_QUINT).setDuration(320).start();\n"
             "            loadingView.animate().alpha(0f).setInterpolator(CubicBezierInterpolator.EASE_OUT_QUINT).setDuration(320).start();\n\n"
             "            if (isPremiumLocked) {\n"
-            "                setBackground(Theme.createRadSelectorDrawable(Theme.getColor(Theme.key_listSelector, resourcesProvider), 6, 0));\n"
+            "                ThemeBind.selectorBackground(this, Theme.createRadSelectorDrawable(Theme.getColor(Theme.key_listSelector, resourcesProvider), 6, 0), null, ThemeBind.of(Theme.key_listSelector), resourcesProvider);\n"
             "                setOnClickListener(v -> showSheet(getContext(), currentAccount, dialogId, false, dismiss, () -> {\n"
             "                    org.telegram.ui.ColgramReadReceiptsHelper.invalidateMessage(currentAccount, dialogId, messageId);\n"
             "                    request();\n"
@@ -558,45 +592,90 @@ def _patch_pillar2_outbox_truth(repo_path: str, eol_patch_fn) -> None:
         marker="MessagesController.getInstance(currentAccount).isOutboxMessageRead(currentDialogId, message.getId(), message.isUnread())",
     )
 
-    # 3. ChatMessageCell.java outbox checkmark + accessibility consistency
-    _eol_replace(
-        msg_cell,
-        (
-            "                } else if (currentMessageObject.isSent()) {\n"
-            "                    if (!currentMessageObject.scheduled && !currentMessageObject.isUnread()) {\n"
-            "                        drawCheck1 = true;\n"
-            "                    } else {\n"
-            "                        drawCheck1 = false;\n"
-            "                    }"
-        ),
-        (
-            "                } else if (currentMessageObject.isSent()) {\n"
-            "                    if (!currentMessageObject.scheduled && MessagesController.getInstance(currentAccount).isOutboxMessageRead(currentMessageObject.getDialogId(), currentMessageObject.getId(), currentMessageObject.isUnread())) {\n"
-            "                        drawCheck1 = true;\n"
-            "                    } else {\n"
-            "                        drawCheck1 = false;\n"
-            "                    }"
-        ),
-        "ChatMessageCell.java computeCheckStatus use isOutboxMessageRead",
-        eol_patch_fn,
-        marker="!currentMessageObject.scheduled && MessagesController.getInstance(currentAccount).isOutboxMessageRead(",
-    )
-    _eol_replace(
-        msg_cell,
-        "                final boolean unread = currentMessageObject != null && currentMessageObject.isOut() && !currentMessageObject.scheduled && currentMessageObject.isUnread();",
-        "                final boolean unread = currentMessageObject != null && currentMessageObject.isOut() && !currentMessageObject.scheduled && !MessagesController.getInstance(currentAccount).isOutboxMessageRead(currentMessageObject.getDialogId(), currentMessageObject.getId(), currentMessageObject.isUnread());",
-        "ChatMessageCell.java accessibility unread flag use isOutboxMessageRead",
-        eol_patch_fn,
-        marker="!currentMessageObject.scheduled && !MessagesController.getInstance(currentAccount).isOutboxMessageRead(",
-    )
-    _eol_replace(
-        msg_cell,
-        '                                sb.append(currentMessageObject.isUnread() ? getString("AccDescrMsgUnread", R.string.AccDescrMsgUnread) : getString("AccDescrMsgRead", R.string.AccDescrMsgRead));',
-        '                                sb.append(!MessagesController.getInstance(currentAccount).isOutboxMessageRead(currentMessageObject.getDialogId(), currentMessageObject.getId(), currentMessageObject.isUnread()) ? getString("AccDescrMsgUnread", R.string.AccDescrMsgUnread) : getString("AccDescrMsgRead", R.string.AccDescrMsgRead));',
-        "ChatMessageCell.java accessibility status label use isOutboxMessageRead",
-        eol_patch_fn,
-        marker='sb.append(!MessagesController.getInstance(currentAccount).isOutboxMessageRead(',
-    )
+    # 3. ChatMessageCell / 13.4.6 ChatMessageTransitionParams + ChatMessageAccessibilityNodeProvider
+    cells_dir = os.path.dirname(msg_cell)
+    msg_trans = os.path.join(cells_dir, "ChatMessageTransitionParams.java")
+    msg_a11y = os.path.join(cells_dir, "ChatMessageAccessibilityNodeProvider.java")
+    if os.path.isfile(msg_trans):
+        _eol_replace(
+            msg_trans,
+            (
+                "            } else if (cell.currentMessageObject.isSent()) {\n"
+                "                if (!cell.currentMessageObject.scheduled && !cell.currentMessageObject.isUnread()) {\n"
+                "                    drawCheck1 = true;\n"
+                "                } else {\n"
+                "                    drawCheck1 = false;\n"
+                "                }"
+            ),
+            (
+                "            } else if (cell.currentMessageObject.isSent()) {\n"
+                "                if (!cell.currentMessageObject.scheduled && org.telegram.messenger.MessagesController.getInstance(cell.currentAccount).isOutboxMessageRead(cell.currentMessageObject.getDialogId(), cell.currentMessageObject.getId(), cell.currentMessageObject.isUnread())) {\n"
+                "                    drawCheck1 = true;\n"
+                "                } else {\n"
+                "                    drawCheck1 = false;\n"
+                "                }"
+            ),
+            "ChatMessageTransitionParams.java computeCheckStatus use isOutboxMessageRead",
+            eol_patch_fn,
+            marker="!cell.currentMessageObject.scheduled && org.telegram.messenger.MessagesController.getInstance(cell.currentAccount).isOutboxMessageRead(",
+        )
+    else:
+        _eol_replace(
+            msg_cell,
+            (
+                "                } else if (currentMessageObject.isSent()) {\n"
+                "                    if (!currentMessageObject.scheduled && !currentMessageObject.isUnread()) {\n"
+                "                        drawCheck1 = true;\n"
+                "                    } else {\n"
+                "                        drawCheck1 = false;\n"
+                "                    }"
+            ),
+            (
+                "                } else if (currentMessageObject.isSent()) {\n"
+                "                    if (!currentMessageObject.scheduled && MessagesController.getInstance(currentAccount).isOutboxMessageRead(currentMessageObject.getDialogId(), currentMessageObject.getId(), currentMessageObject.isUnread())) {\n"
+                "                        drawCheck1 = true;\n"
+                "                    } else {\n"
+                "                        drawCheck1 = false;\n"
+                "                    }"
+            ),
+            "ChatMessageCell.java computeCheckStatus use isOutboxMessageRead",
+            eol_patch_fn,
+            marker="!currentMessageObject.scheduled && MessagesController.getInstance(currentAccount).isOutboxMessageRead(",
+        )
+    if os.path.isfile(msg_a11y):
+        _eol_replace(
+            msg_a11y,
+            "        final boolean unread = cell.currentMessageObject != null && cell.currentMessageObject.isOut() && !cell.currentMessageObject.scheduled && cell.currentMessageObject.isUnread();",
+            "        final boolean unread = cell.currentMessageObject != null && cell.currentMessageObject.isOut() && !cell.currentMessageObject.scheduled && !MessagesController.getInstance(cell.currentAccount).isOutboxMessageRead(cell.currentMessageObject.getDialogId(), cell.currentMessageObject.getId(), cell.currentMessageObject.isUnread());",
+            "ChatMessageAccessibilityNodeProvider.java unread flag use isOutboxMessageRead",
+            eol_patch_fn,
+            marker="!cell.currentMessageObject.scheduled && !MessagesController.getInstance(cell.currentAccount).isOutboxMessageRead(",
+        )
+        _eol_replace(
+            msg_a11y,
+            'sb.append(cell.currentMessageObject.isUnread() ? getString("AccDescrMsgUnread", R.string.AccDescrMsgUnread) : getString("AccDescrMsgRead", R.string.AccDescrMsgRead));',
+            'sb.append(!MessagesController.getInstance(cell.currentAccount).isOutboxMessageRead(cell.currentMessageObject.getDialogId(), cell.currentMessageObject.getId(), cell.currentMessageObject.isUnread()) ? getString("AccDescrMsgUnread", R.string.AccDescrMsgUnread) : getString("AccDescrMsgRead", R.string.AccDescrMsgRead));',
+            "ChatMessageAccessibilityNodeProvider.java status label use isOutboxMessageRead",
+            eol_patch_fn,
+            marker="sb.append(!MessagesController.getInstance(cell.currentAccount).isOutboxMessageRead(",
+        )
+    else:
+        _eol_replace(
+            msg_cell,
+            "                final boolean unread = currentMessageObject != null && currentMessageObject.isOut() && !currentMessageObject.scheduled && currentMessageObject.isUnread();",
+            "                final boolean unread = currentMessageObject != null && currentMessageObject.isOut() && !currentMessageObject.scheduled && !MessagesController.getInstance(currentAccount).isOutboxMessageRead(currentMessageObject.getDialogId(), currentMessageObject.getId(), currentMessageObject.isUnread());",
+            "ChatMessageCell.java accessibility unread flag use isOutboxMessageRead",
+            eol_patch_fn,
+            marker="!currentMessageObject.scheduled && !MessagesController.getInstance(currentAccount).isOutboxMessageRead(",
+        )
+        _eol_replace(
+            msg_cell,
+            '                                sb.append(currentMessageObject.isUnread() ? getString("AccDescrMsgUnread", R.string.AccDescrMsgUnread) : getString("AccDescrMsgRead", R.string.AccDescrMsgRead));',
+            '                                sb.append(!MessagesController.getInstance(currentAccount).isOutboxMessageRead(currentMessageObject.getDialogId(), currentMessageObject.getId(), currentMessageObject.isUnread()) ? getString("AccDescrMsgUnread", R.string.AccDescrMsgUnread) : getString("AccDescrMsgRead", R.string.AccDescrMsgRead));',
+            "ChatMessageCell.java accessibility status label use isOutboxMessageRead",
+            eol_patch_fn,
+            marker='sb.append(!MessagesController.getInstance(currentAccount).isOutboxMessageRead(',
+        )
 
     # 4. ChatActivity.java load reconciliation for ALL dialogs + filteredMessages outbox update
     _upgrade_or_patch(
@@ -1824,8 +1903,49 @@ def _patch_pillar3_local_read_watermark(repo_path: str, eol_patch_fn) -> None:
             marker="// colgram-ghost-read-ttl-mid-order",
         )
     if "createTaskForSecretChat(chat.id, maxDate, serverTime, 0, null);" in _mc_hygiene_src:
-        _eol_replace(
+        _upgrade_or_patch(
             mc_path,
+            (
+                (
+                    "                if (chat != null && chat.ttl > 0) {\n"
+                    "                    int serverTime = Math.max(getConnectionsManager().getCurrentTime(), maxDate);\n"
+                    "                    getMessagesStorage().createTaskForSecretChat(chat.id, maxDate, serverTime, 0, null);\n"
+                    "                }\n"
+                    "            }\n"
+                    "        }\n\n"
+                    "        final long monoForumPeerId;\n"
+                    "        if (getMessagesStorage().isMonoForum(dialogId)) {\n"
+                    "            monoForumPeerId = threadId;\n"
+                    "        } else {\n"
+                    "            monoForumPeerId = 0;\n"
+                    "        }\n\n"
+                    "        // colgram-ghost-read-no-optimistic-clear\n"
+                    "        if (colgramGhostRead) {\n"
+                    "            if (!DialogObject.isEncryptedDialog(dialogId) && threadId == 0 && colgramEffMaxId > 0) {\n"
+                    "                org.colgram.core.ColgramLocalReadStore.recordLocalRead(ApplicationLoader.applicationContext, currentAccount, dialogId, colgramEffMaxId);\n"
+                    "                TLRPC.Dialog ghostDlg = dialogs_dict.get(dialogId);\n"
+                    "                if (ghostDlg != null && colgramEffMaxId > ghostDlg.read_inbox_max_id) {\n"
+                    "                    ghostDlg.read_inbox_max_id = colgramEffMaxId;\n"
+                    "                }\n"
+                    "                ArrayList<MessageObject> dlgMsgs = dialogMessage.get(dialogId);\n"
+                    "                if (dlgMsgs != null) {\n"
+                    "                    for (int gi = 0; gi < dlgMsgs.size(); gi++) {\n"
+                    "                        MessageObject gm = dlgMsgs.get(gi);\n"
+                    "                        if (gm != null && !gm.isOut() && gm.getId() > 0 && gm.getId() <= colgramEffMaxId) {\n"
+                    "                            gm.setIsRead();\n"
+                    "                        }\n"
+                    "                    }\n"
+                    "                }\n"
+                    "                final LongSparseIntArray localInboxMap = new LongSparseIntArray(1);\n"
+                    "                localInboxMap.put(dialogId, colgramEffMaxId);\n"
+                    "                AndroidUtilities.runOnUIThread(() -> {\n"
+                    "                    getNotificationCenter().postNotificationName(NotificationCenter.messagesRead, localInboxMap, null);\n"
+                    "                });\n"
+                    "            }\n"
+                    "            return;\n"
+                    "        }"
+                ),
+            ),
             (
                 "                if (chat != null && chat.ttl > 0) {\n"
                 "                    int serverTime = Math.max(getConnectionsManager().getCurrentTime(), maxDate);\n"
@@ -1834,7 +1954,7 @@ def _patch_pillar3_local_read_watermark(repo_path: str, eol_patch_fn) -> None:
                 "            }\n"
                 "        }\n\n"
                 "        final long monoForumPeerId;\n"
-                "        if (getMessagesStorage().isMonoForum(dialogId)) {\n"
+                "        if (threadId != 0 && isMonoForum(dialogId)) {\n"
                 "            monoForumPeerId = threadId;\n"
                 "        } else {\n"
                 "            monoForumPeerId = 0;\n"
@@ -1869,7 +1989,7 @@ def _patch_pillar3_local_read_watermark(repo_path: str, eol_patch_fn) -> None:
                 "            }\n"
                 "        }\n\n"
                 "        final long monoForumPeerId;\n"
-                "        if (getMessagesStorage().isMonoForum(dialogId)) {\n"
+                "        if (threadId != 0 && isMonoForum(dialogId)) {\n"
                 "            monoForumPeerId = threadId;\n"
                 "        } else {\n"
                 "            monoForumPeerId = 0;\n"

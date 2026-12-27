@@ -1481,18 +1481,25 @@ def _patch_native_saved_tags_symbiosis(repo_path: str, eol_patch_fn) -> None:
     )
 
     # E. MessageObject.java (14: allow >= 3 tags per message in Saved Messages)
+    _mc_rx_path = os.path.join(os.path.dirname(msg_obj), "MessagesController.java")
+    _mc_rx_src = open(_mc_rx_path, "r", encoding="utf-8", errors="ignore").read() if os.path.isfile(_mc_rx_path) else ""
+    _mo_rx_expr = (
+        "MessagesController.getInstance(currentAccount).config.reactionsUserMaxPremium.get()"
+        if "config.reactionsUserMaxPremium.get()" in _mc_rx_src
+        else "MessagesController.getInstance(currentAccount).reactionsUserMaxPremium"
+    )
     _eol_replace(
         msg_obj,
         "        int maxReactionsCount = MessagesController.getInstance(currentAccount).getMaxUserReactionsCount();",
         (
             "        int maxReactionsCount = MessagesController.getInstance(currentAccount).getMaxUserReactionsCount();\n"
             "        if (getDialogId() == UserConfig.getInstance(currentAccount).getClientUserId() && org.colgram.core.ColgramPremiumConfig.isSavedTagsEnabled()) {\n"
-            "            maxReactionsCount = Math.max(maxReactionsCount, Math.max(3, MessagesController.getInstance(currentAccount).reactionsUserMaxPremium));\n"
+            f"            maxReactionsCount = Math.max(maxReactionsCount, Math.max(3, {_mo_rx_expr}));\n"
             "        }"
         ),
         "MessageObject.java allow >=3 tags per Saved Message",
         eol_patch_fn,
-        marker="Math.max(3, MessagesController.getInstance(currentAccount).reactionsUserMaxPremium)",
+        marker=f"Math.max(3, {_mo_rx_expr})",
     )
 
     # F. MessagesStorage.java — hydration (getMessages, putMessagesInternal, searchSavedByTag), prune, and onReactionsUpdate null-past fix
@@ -2754,10 +2761,13 @@ def _patch_premium_plus_features(repo_path: str, eol_patch_fn) -> None:
 
     # 13. TranscribeButton.java — 3-tier local STT fallback without Premium paywall
     transcribe_path = os.path.join(ui, "Components", "TranscribeButton.java")
-    _eol_replace(
+    _upgrade_or_patch(
         transcribe_path,
-        "            if ((premium || canTranscribeTrial(parent.getMessageObject())) && parent.getMessageObject().isSent()) {",
-        "            if ((premium || org.colgram.core.ColgramPremiumConfig.isLocalVoiceTranscribeEnabled() || canTranscribeTrial(parent.getMessageObject())) && parent.getMessageObject().isSent()) {",
+        (
+            "            if ((premium || canTranscribeTrial(parent.getMessageObject())) && parent.getMessageObject().isSent()) {",
+        ),
+        "            if ((premium || canTranscribeTrial(parent.getMessageObject()) || useLocal(parent.getMessageObject())) && parent.getMessageObject().isSent()) {",
+        "            if ((premium || org.colgram.core.ColgramPremiumConfig.isLocalVoiceTranscribeEnabled() || canTranscribeTrial(parent.getMessageObject()) || useLocal(parent.getMessageObject())) && parent.getMessageObject().isSent()) {",
         "TranscribeButton.java onTap loading local STT bypass",
         eol_patch_fn,
         marker="org.colgram.core.ColgramPremiumConfig.isLocalVoiceTranscribeEnabled() || canTranscribeTrial",
@@ -3115,12 +3125,15 @@ def _patch_premium_plus_features(repo_path: str, eol_patch_fn) -> None:
         eol_patch_fn,
         marker="// colgram-premium-dialogs-v1",
     )
-    _eol_replace(
+    _upgrade_or_patch(
         dialogs_path,
-        "        super.onResume();\n        Theme.colgramSyncDrawableTintsIfNeeded();",
+        (
+            "        super.onResume();\n        Theme.colgramSyncDrawableTintsIfNeeded();",
+        ),
+        "        super.onResume();\n        listViewTick();",
         (
             "        super.onResume();\n"
-            "        Theme.colgramSyncDrawableTintsIfNeeded();\n"
+            "        listViewTick();\n"
             "        // colgram-premium-dialogs-resume-archive-v1\n"
             "        if (initialDialogsType == DIALOGS_TYPE_DEFAULT && folderId == 0 && !onlySelect && org.colgram.core.ColgramPremiumConfig.isAutoHideArchiveEnabled() && !SharedConfig.archiveHidden) {\n"
             "            SharedConfig.toggleArchiveHidden();\n"
@@ -3497,13 +3510,41 @@ def _patch_cg27_premium_unlocks_and_forward_folders(repo_path: str, eol_patch_fn
     # =========================================================================
     # 2. Folder Settings Local Overlay (ColgramFolderMetaStore)
     # =========================================================================
-    _eol_replace(
+    _upgrade_or_patch(
         mc_path,
+        (
+            (
+                "    public void lockFiltersInternal() {\n"
+                "        boolean changed = false;\n"
+                "        if (!getUserConfig().isPremium() && dialogFilters.size() - 1 > dialogFiltersLimitDefault) {\n"
+                "            int n = dialogFilters.size() - 1 - dialogFiltersLimitDefault;\n"
+                "            ArrayList<DialogFilter> filtersSortedById = new ArrayList<>(dialogFilters);\n"
+                "            Collections.reverse(filtersSortedById);\n"
+                "            for (int i = 0; i < filtersSortedById.size(); i++) {\n"
+                "                if (i < n) {\n"
+                "                    if (!filtersSortedById.get(i).locked) {\n"
+                "                        changed = true;\n"
+                "                    }\n"
+                "                    filtersSortedById.get(i).locked = true;\n"
+                "                } else {\n"
+                "                    if (filtersSortedById.get(i).locked) {\n"
+                "                        changed = true;\n"
+                "                    }\n"
+                "                    filtersSortedById.get(i).locked = false;\n"
+                "                }\n"
+                "            }\n"
+                "        }\n"
+                "        if (changed) {\n"
+                "            getNotificationCenter().postNotificationName(NotificationCenter.dialogFiltersUpdated);\n"
+                "        }\n"
+                "    }"
+            ),
+        ),
         (
             "    public void lockFiltersInternal() {\n"
             "        boolean changed = false;\n"
-            "        if (!getUserConfig().isPremium() && dialogFilters.size() - 1 > dialogFiltersLimitDefault) {\n"
-            "            int n = dialogFilters.size() - 1 - dialogFiltersLimitDefault;\n"
+            "        if (!getUserConfig().isPremium() && dialogFilters.size() - 1 > config.dialogFiltersLimitDefault.get()) {\n"
+            "            int n = dialogFilters.size() - 1 - config.dialogFiltersLimitDefault.get();\n"
             "            ArrayList<DialogFilter> filtersSortedById = new ArrayList<>(dialogFilters);\n"
             "            Collections.reverse(filtersSortedById);\n"
             "            for (int i = 0; i < filtersSortedById.size(); i++) {\n"
@@ -3678,30 +3719,42 @@ def _patch_cg27_premium_unlocks_and_forward_folders(repo_path: str, eol_patch_fn
         eol_patch_fn,
         marker="items.add(ItemInner.asShadow(LocaleController.getString(R.string.FolderShowTagsInfo)));",
     )
-    _eol_replace(
+    _upgrade_or_patch(
         filters_setup,
         (
-            "            getNotificationCenter().postNotificationName(NotificationCenter.dialogFiltersUpdated);\n"
-            "            getMessagesStorage().saveDialogFiltersOrder();\n"
-            "            TLRPC.TL_messages_updateDialogFiltersOrder req = new TLRPC.TL_messages_updateDialogFiltersOrder();\n"
-            "            ArrayList<MessagesController.DialogFilter> filters = getMessagesController().getDialogFilters();\n"
-            "            for (int a = 0, N = filters.size(); a < N; a++) {\n"
-            "                MessagesController.DialogFilter filter = filters.get(a);\n"
-            "                req.order.add(filter.id);\n"
-            "            }"
+            (
+                "            getNotificationCenter().postNotificationName(NotificationCenter.dialogFiltersUpdated);\n"
+                "            getMessagesStorage().saveDialogFiltersOrder();\n"
+                "            TLRPC.TL_messages_updateDialogFiltersOrder req = new TLRPC.TL_messages_updateDialogFiltersOrder();\n"
+                "            ArrayList<MessagesController.DialogFilter> filters = getMessagesController().getDialogFilters();\n"
+                "            for (int a = 0, N = filters.size(); a < N; a++) {\n"
+                "                MessagesController.DialogFilter filter = filters.get(a);\n"
+                "                req.order.add(filter.id);\n"
+                "            }"
+            ),
         ),
         (
-            "            getNotificationCenter().postNotificationName(NotificationCenter.dialogFiltersUpdated);\n"
-            "            getMessagesStorage().saveDialogFiltersOrder();\n"
-            "            TLRPC.TL_messages_updateDialogFiltersOrder req = new TLRPC.TL_messages_updateDialogFiltersOrder();\n"
-            "            ArrayList<MessagesController.DialogFilter> filters = getMessagesController().getDialogFilters();\n"
-            "            java.util.ArrayList<Integer> colgramOrder = new java.util.ArrayList<>(filters.size());\n"
-            "            for (int a = 0, N = filters.size(); a < N; a++) {\n"
-            "                MessagesController.DialogFilter filter = filters.get(a);\n"
-            "                req.order.add(filter.id);\n"
-            "                colgramOrder.add(filter.isDefault() ? 0 : filter.id);\n"
-            "            }\n"
-            "            org.colgram.core.ColgramFolderMetaStore.setLocalOrder(currentAccount, colgramOrder);"
+            "        getNotificationCenter().postNotificationName(NotificationCenter.dialogFiltersUpdated);\n"
+            "        getMessagesStorage().saveDialogFiltersOrder();\n"
+            "        TLRPC.TL_messages_updateDialogFiltersOrder req = new TLRPC.TL_messages_updateDialogFiltersOrder();\n"
+            "        ArrayList<MessagesController.DialogFilter> filters = getMessagesController().getDialogFilters();\n"
+            "        for (int a = 0, N = filters.size(); a < N; a++) {\n"
+            "            MessagesController.DialogFilter filter = filters.get(a);\n"
+            "            req.order.add(filter.id);\n"
+            "        }"
+        ),
+        (
+            "        getNotificationCenter().postNotificationName(NotificationCenter.dialogFiltersUpdated);\n"
+            "        getMessagesStorage().saveDialogFiltersOrder();\n"
+            "        TLRPC.TL_messages_updateDialogFiltersOrder req = new TLRPC.TL_messages_updateDialogFiltersOrder();\n"
+            "        ArrayList<MessagesController.DialogFilter> filters = getMessagesController().getDialogFilters();\n"
+            "        java.util.ArrayList<Integer> colgramOrder = new java.util.ArrayList<>(filters.size());\n"
+            "        for (int a = 0, N = filters.size(); a < N; a++) {\n"
+            "            MessagesController.DialogFilter filter = filters.get(a);\n"
+            "            req.order.add(filter.id);\n"
+            "            colgramOrder.add(filter.isDefault() ? 0 : filter.id);\n"
+            "        }\n"
+            "        org.colgram.core.ColgramFolderMetaStore.setLocalOrder(currentAccount, colgramOrder);"
         ),
         "FiltersSetupActivity.java CG27 persist local folder order including All Chats",
         eol_patch_fn,
@@ -3744,22 +3797,32 @@ def _patch_cg27_premium_unlocks_and_forward_folders(repo_path: str, eol_patch_fn
         eol_patch_fn,
         marker="ColgramFolderMetaStore.setLocalFolderTagsEnabled(currentAccount, colgramNextTags);",
     )
-    _eol_replace(
+    _upgrade_or_patch(
         filters_setup,
         (
+            (
+                "        if (\n"
+                "            count - 1 >= getMessagesController().dialogFiltersLimitDefault && !getUserConfig().isPremium() ||\n"
+                "            count >= getMessagesController().dialogFiltersLimitPremium\n"
+                "        ) {\n"
+                "            showDialog(new LimitReachedBottomSheet(this, getContext(), LimitReachedBottomSheet.TYPE_FOLDERS, currentAccount, null));\n"
+                "        } else if (navigationLayout != null) {"
+            ),
+        ),
+        (
             "        if (\n"
-            "            count - 1 >= getMessagesController().dialogFiltersLimitDefault && !getUserConfig().isPremium() ||\n"
-            "            count >= getMessagesController().dialogFiltersLimitPremium\n"
+            "            count - 1 >= getMessagesController().config.dialogFiltersLimitDefault.get() && !getUserConfig().isPremium() ||\n"
+            "            count >= getMessagesController().config.dialogFiltersLimitPremium.get()\n"
             "        ) {\n"
             "            showDialog(new LimitReachedBottomSheet(this, getContext(), LimitReachedBottomSheet.TYPE_FOLDERS, currentAccount, null));\n"
             "        } else if (navigationLayout != null) {"
         ),
         (
             "        if (\n"
-            "            count - 1 >= getMessagesController().dialogFiltersLimitDefault && !getUserConfig().isPremium() ||\n"
-            "            count >= getMessagesController().dialogFiltersLimitPremium\n"
+            "            count - 1 >= getMessagesController().config.dialogFiltersLimitDefault.get() && !getUserConfig().isPremium() ||\n"
+            "            count >= getMessagesController().config.dialogFiltersLimitPremium.get()\n"
             "        ) {\n"
-            "            ColgramUiKit.showNotice(this, R.drawable.msg_folders, \"Сервер Telegram ограничивает число папок (\" + getMessagesController().dialogFiltersLimitDefault + \") без подписки Premium.\", false);\n"
+            "            ColgramUiKit.showNotice(this, R.drawable.msg_folders, \"Сервер Telegram ограничивает число папок (\" + getMessagesController().config.dialogFiltersLimitDefault.get() + \") без подписки Premium.\", false);\n"
             "        } else if (navigationLayout != null) {"
         ),
         "FiltersSetupActivity.java CG27 honest notice on server folder limit",
@@ -3914,14 +3977,22 @@ def _patch_cg27_premium_unlocks_and_forward_folders(repo_path: str, eol_patch_fn
         eol_patch_fn,
         marker="ColgramFolderMetaStore.setFilterColor(colgramFilterAcc, filter.id, newFilterColor);",
     )
-    _eol_replace(
+    _upgrade_or_patch(
         filter_create,
         (
+            (
+                "                    cell.setAllowEntities(false);\n"
+                "                    cell.editTextEmoji.getEditText().setEmojiColor(getThemedColor(Theme.key_featuredStickers_addButton));"
+            ),
+        ),
+        (
             "                    cell.setAllowEntities(false);\n"
+            "                    cell.setAllowEmojiSearch(true);\n"
             "                    cell.editTextEmoji.getEditText().setEmojiColor(getThemedColor(Theme.key_featuredStickers_addButton));"
         ),
         (
             "                    cell.setAllowEntities(false);\n"
+            "                    cell.setAllowEmojiSearch(true);\n"
             "                    cell.editTextEmoji.allowEmojisForNonPremium(true);\n"
             "                    cell.editTextEmoji.getEditText().setEmojiColor(getThemedColor(Theme.key_featuredStickers_addButton));"
         ),
@@ -3969,19 +4040,25 @@ def _patch_cg27_premium_unlocks_and_forward_folders(repo_path: str, eol_patch_fn
         eol_patch_fn,
         marker="cell.setCloseAsLock(false);\n                    cell.setSelected(newFilterColor, false);",
     )
-    _eol_replace(
+    _upgrade_or_patch(
         filter_create,
         (
-            "            noTag.setTextColor(FilterCreateActivity.this.getThemedColor(Theme.key_windowBackgroundWhiteGrayText2));\n"
+            (
+                "            noTag.setTextColor(FilterCreateActivity.this.getThemedColor(Theme.key_windowBackgroundWhiteGrayText2));\n"
+                "            noTag.setText(LocaleController.getString(getUserConfig().isPremium() ? R.string.FolderTagNoColor : R.string.FolderTagNoColorPremium));"
+            ),
+        ),
+        (
+            "            ThemeBind.textColor(noTag, Theme.key_windowBackgroundWhiteGrayText2, FilterCreateActivity.this.getResourceProvider());\n"
             "            noTag.setText(LocaleController.getString(getUserConfig().isPremium() ? R.string.FolderTagNoColor : R.string.FolderTagNoColorPremium));"
         ),
         (
-            "            noTag.setTextColor(FilterCreateActivity.this.getThemedColor(Theme.key_windowBackgroundWhiteGrayText2));\n"
+            "            ThemeBind.textColor(noTag, Theme.key_windowBackgroundWhiteGrayText2, FilterCreateActivity.this.getResourceProvider());\n"
             "            noTag.setText(LocaleController.getString(R.string.FolderTagNoColor));"
         ),
         "FilterCreateActivity.java CG27 remove FolderTagNoColorPremium label (ctor)",
         eol_patch_fn,
-        marker="noTag.setTextColor(FilterCreateActivity.this.getThemedColor(Theme.key_windowBackgroundWhiteGrayText2));\n            noTag.setText(LocaleController.getString(R.string.FolderTagNoColor));",
+        marker="ThemeBind.textColor(noTag, Theme.key_windowBackgroundWhiteGrayText2, FilterCreateActivity.this.getResourceProvider());\n            noTag.setText(LocaleController.getString(R.string.FolderTagNoColor));",
     )
     _eol_replace(
         filter_create,
@@ -4101,10 +4178,20 @@ def _patch_cg27_premium_unlocks_and_forward_folders(repo_path: str, eol_patch_fn
     )
 
     users_select = os.path.join(ui, "UsersSelectActivity.java")
-    _eol_replace(
+    _upgrade_or_patch(
         users_select,
         (
-            "                    if (!(object instanceof String) && (!getUserConfig().isPremium() && selectedCount >= MessagesController.getInstance(currentAccount).dialogFiltersChatsLimitDefault) || selectedCount >= MessagesController.getInstance(currentAccount).dialogFiltersChatsLimitPremium) {\n"
+            (
+                "                    if (!(object instanceof String) && (!getUserConfig().isPremium() && selectedCount >= MessagesController.getInstance(currentAccount).dialogFiltersChatsLimitDefault) || selectedCount >= MessagesController.getInstance(currentAccount).dialogFiltersChatsLimitPremium) {\n"
+                "                        LimitReachedBottomSheet limitReachedBottomSheet = new LimitReachedBottomSheet(this, context, LimitReachedBottomSheet.TYPE_CHATS_IN_FOLDER, currentAccount, null);\n"
+                "                        limitReachedBottomSheet.setCurrentValue(selectedCount);\n"
+                "                        showDialog(limitReachedBottomSheet);\n"
+                "                        return;\n"
+                "                    }"
+            ),
+        ),
+        (
+            "                    if (!(object instanceof String) && (!getUserConfig().isPremium() && selectedCount >= MessagesController.getInstance(currentAccount).config.dialogFiltersChatsLimitDefault.get()) || selectedCount >= MessagesController.getInstance(currentAccount).config.dialogFiltersChatsLimitPremium.get()) {\n"
             "                        LimitReachedBottomSheet limitReachedBottomSheet = new LimitReachedBottomSheet(this, context, LimitReachedBottomSheet.TYPE_CHATS_IN_FOLDER, currentAccount, null);\n"
             "                        limitReachedBottomSheet.setCurrentValue(selectedCount);\n"
             "                        showDialog(limitReachedBottomSheet);\n"
@@ -4112,7 +4199,7 @@ def _patch_cg27_premium_unlocks_and_forward_folders(repo_path: str, eol_patch_fn
             "                    }"
         ),
         (
-            "                    if (!(object instanceof String) && (!getUserConfig().isPremium() && selectedCount >= MessagesController.getInstance(currentAccount).dialogFiltersChatsLimitDefault) || selectedCount >= MessagesController.getInstance(currentAccount).dialogFiltersChatsLimitPremium) {\n"
+            "                    if (!(object instanceof String) && (!getUserConfig().isPremium() && selectedCount >= MessagesController.getInstance(currentAccount).config.dialogFiltersChatsLimitDefault.get()) || selectedCount >= MessagesController.getInstance(currentAccount).config.dialogFiltersChatsLimitPremium.get()) {\n"
             "                        ColgramUiKit.showNotice(this, R.drawable.msg_folders, \"Серверный лимит чатов в папке Telegram (\" + selectedCount + \").\", false);\n"
             "                        return;\n"
             "                    }"
