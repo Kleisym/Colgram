@@ -392,7 +392,7 @@ public final class MasqueTelegramNat64 {
         if (origDstPort != PORT_ALT_MTPROTO) {
             return null;
         }
-        if (!isDc2OrDc4Ipv6(pkt, off + 24)) {
+        if (!isTelegramDcIpv6(pkt, off + 24)) {
             return null;
         }
         int tcpHdrLen = ((pkt[tcpOff + 12] >>> 4) & 0x0F) * 4;
@@ -551,11 +551,11 @@ public final class MasqueTelegramNat64 {
     }
 
     /**
-     * Rewrites {@code 5222 -> 443} when {@code dstIpv6} belongs to Telegram DC2 or DC4; leaves all
-     * other ports and destinations unchanged.
+     * Rewrites {@code 5222 -> 443} when {@code dstIpv6} belongs to any official Telegram DC IPv6
+     * prefix; leaves all other ports and destinations unchanged.
      */
     public static int normalizeTelegramDstPort(byte[] dstIpv6, int dstPort) {
-        if (dstPort == PORT_ALT_MTPROTO && isDc2OrDc4Ipv6(dstIpv6)) {
+        if (dstPort == PORT_ALT_MTPROTO && isTelegramDcIpv6(dstIpv6)) {
             return PORT_HTTPS;
         }
         return dstPort;

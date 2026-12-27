@@ -3772,7 +3772,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                 '                database.executeFast("PRAGMA mmap_size = 0").stepThis().dispose();',
                 1,
             )
-        # CG68: 2-strike native SIGBUS cold-start sentinel around cache4.db openDatabase
+        # CG68/CG70: 2-strike native SIGBUS cold-start sentinel around cache4.db openDatabase
         sentinel_anchor = (
             '        if (!cacheFile.exists()) {\n'
             '            createTable = true;\n'
@@ -3780,7 +3780,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             '        try {\n'
             '            database = new SQLiteDatabase(cacheFile.getPath());'
         )
-        sentinel_new = (
+        sentinel_cg68_block = (
             '        // COLGRAM_CG68_DB_OPEN_SENTINEL = 1\n'
             '        final File colgramOpenSentinel = new File(filesDir, "cache4_opening_" + currentAccount + ".flag");\n'
             '        if (openTries == 1 && !createTable && cacheFile.exists()) {\n'
@@ -3816,29 +3816,76 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             '        try {\n'
             '            database = new SQLiteDatabase(cacheFile.getPath());'
         )
-        if "COLGRAM_CG68_DB_OPEN_SENTINEL = 1" not in updated and sentinel_anchor in updated:
-            updated = updated.replace(sentinel_anchor, sentinel_new, 1)
-        sentinel_clear_anchor = (
-            '                } catch (Exception e) {\n'
-            '                    FileLog.e(e);\n'
-            '                    if (e.getMessage() != null && e.getMessage().contains("malformed")) {\n'
-            '                        throw new RuntimeException("malformed");\n'
+        sentinel_new = (
+            '        // COLGRAM_CG68_DB_OPEN_SENTINEL = 1\n'
+            '        // COLGRAM_CG70_DB_OPEN_SENTINEL_V2 = 1\n'
+            '        try { new File(filesDir, "cache4_opening_" + currentAccount + ".flag").delete(); } catch (Throwable ignored) {}\n'
+            '        final File colgramOpenSentinel = new File(filesDir, "cache4_opening_v2_" + currentAccount + ".flag");\n'
+            '        if (openTries == 1 && !createTable && cacheFile != null && cacheFile.exists()) {\n'
+            '            int colgramStrikes = 0;\n'
+            '            try {\n'
+            '                if (colgramOpenSentinel.isFile()) {\n'
+            '                    byte[] sb = new byte[16];\n'
+            '                    try (java.io.FileInputStream fis = new java.io.FileInputStream(colgramOpenSentinel)) {\n'
+            '                        int sr = fis.read(sb);\n'
+            '                        if (sr > 0) {\n'
+            '                            colgramStrikes = Integer.parseInt(new String(sb, 0, sr, java.nio.charset.StandardCharsets.US_ASCII).trim());\n'
+            '                        }\n'
             '                    }\n'
             '                }\n'
+            '            } catch (Throwable ignored) {}\n'
+            '            if (colgramStrikes >= 2) {\n'
+            '                FileLog.e("Colgram CG70: cache4.db open sentinel hit " + colgramStrikes + " strikes; recreating cleanly");\n'
+            '                try { colgramOpenSentinel.delete(); } catch (Throwable ignored) {}\n'
+            '                cleanupInternal(true);\n'
+            '                cacheFile = new File(filesDir, "cache4.db");\n'
+            '                walCacheFile = new File(filesDir, "cache4.db-wal");\n'
+            '                shmCacheFile = new File(filesDir, "cache4.db-shm");\n'
+            '                clearLoadingDialogsOffsets();\n'
+            '                createTable = true;\n'
+            '            } else {\n'
+            '                try {\n'
+            '                    try (java.io.FileOutputStream fos = new java.io.FileOutputStream(colgramOpenSentinel, false)) {\n'
+            '                        fos.write(Integer.toString(colgramStrikes + 1).getBytes(java.nio.charset.StandardCharsets.US_ASCII));\n'
+            '                    }\n'
+            '                } catch (Throwable ignored) {}\n'
+            '            }\n'
+            '        }\n'
+            '        if (cacheFile == null) {\n'
+            '            cacheFile = new File(filesDir, "cache4.db");\n'
+            '            walCacheFile = new File(filesDir, "cache4.db-wal");\n'
+            '            shmCacheFile = new File(filesDir, "cache4.db-shm");\n'
+            '        }\n'
+            '        if (!cacheFile.exists()) {\n'
+            '            createTable = true;\n'
+            '        }\n'
+            '        try {\n'
+            '            database = new SQLiteDatabase(cacheFile.getPath());'
         )
+        if "COLGRAM_CG70_DB_OPEN_SENTINEL_V2 = 1" not in updated:
+            if sentinel_cg68_block in updated:
+                updated = updated.replace(sentinel_cg68_block, sentinel_new, 1)
+            elif sentinel_anchor in updated:
+                updated = updated.replace(sentinel_anchor, sentinel_new, 1)
+        sentinel_clear_anchor = '            databaseCreated = true;\n'
         sentinel_clear_new = (
             sentinel_clear_anchor
-            + '                try { if (colgramOpenSentinel.isFile()) { colgramOpenSentinel.delete(); } } catch (Throwable ignored) {}\n'
+            + '            try { if (colgramOpenSentinel.isFile()) { colgramOpenSentinel.delete(); } } catch (Throwable ignored) {} // colgram-cg70-clear-open-sentinel\n'
         )
-        if "colgramOpenSentinel.delete(); } catch (Throwable ignored) {}" not in updated and sentinel_clear_anchor in updated:
+        if "// colgram-cg70-clear-open-sentinel" not in updated and sentinel_clear_anchor in updated:
             updated = updated.replace(sentinel_clear_anchor, sentinel_clear_new, 1)
+        if (
+            "COLGRAM_CG70_DB_OPEN_SENTINEL_V2 = 1" not in updated
+            or "// colgram-cg70-clear-open-sentinel" not in updated
+        ):
+            raise RuntimeError("MessagesStorage.java CG70 sentinel patch failed to match anchor")
         return updated if updated == norm else updated.replace("\n", eol)
 
     patch_file_fn(
         msgs_storage,
         patch_messages_storage_pragmas,
-        '                database.executeFast("PRAGMA mmap_size = 0").stepThis().dispose();',
-        "MessagesStorage.java SQLite safe WAL/mmap=0/FULL/cache/busy_timeout PRAGMAs + 2-strike open sentinel (CG68)",
+        "// COLGRAM_CG70_DB_OPEN_SENTINEL_V2 = 1",
+        "MessagesStorage.java SQLite safe WAL/mmap=0/FULL/cache/busy_timeout PRAGMAs + 2-strike open sentinel v2 (CG68/CG70)",
     )
 
     # =========================================================================

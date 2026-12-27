@@ -109,9 +109,9 @@ public final class ColgramCg60Nat64Test {
                 {"149.154.167.99", 443, DC4_API_V6, 443, 1220, 1220},
                 {"149.154.167.220", 443, DC4_API_V6, 443, 536, 536},
                 {"91.108.56.161", 443, DC5_V6, 443, 1460, 1220},
-                {"91.108.56.161", 5222, DC5_V6, 5222, 1460, 1220},
+                {"91.108.56.161", 5222, DC5_V6, 443, 1460, 1220},
                 {"149.154.175.59", 443, DC1_V6, 443, 1460, 1220},
-                {"149.154.175.59", 5222, DC1_V6, 5222, 1460, 1220},
+                {"149.154.175.59", 5222, DC1_V6, 443, 1460, 1220},
         };
 
         int sport = 42_000;
@@ -298,18 +298,26 @@ public final class ColgramCg60Nat64Test {
         check(readU16(dc2Restored, 42) == origSport, "Restored IPv6 dstPort must be origSport");
         check(verifyIpv6TcpChecksum(dc2Restored), "Restored IPv6 :443->:5222 packet must have valid RFC 8200 checksum");
 
-        // DC4 IPv6 :5222 also rewrites; DC1 & DC5 IPv6 :5222 stay untouched.
+        // DC1, DC4 & DC5 IPv6 :5222 all rewrite to :443; non-Telegram IPv6 :5222 stays untouched.
         byte[] dc4Out = buildIpv6TcpPacket(TUNNEL_V6, DC4_V6, origSport + 1, 5222, 1L, 0L, FLAG_SYN, null, null);
         byte[] dc4Rewritten = nat.translateOutbound(dc4Out, 0, dc4Out.length);
         check(dc4Rewritten != null && readU16(dc4Rewritten, 42) == 443 && verifyIpv6TcpChecksum(dc4Rewritten),
                 "DC4 IPv6 :5222 must rewrite to :443 with valid checksum");
 
         byte[] dc1Out5222 = buildIpv6TcpPacket(TUNNEL_V6, DC1_V6, origSport + 2, 5222, 1L, 0L, FLAG_SYN, null, null);
+        byte[] dc1Rewritten = nat.translateOutbound(dc1Out5222, 0, dc1Out5222.length);
+        check(dc1Rewritten != null && readU16(dc1Rewritten, 42) == 443 && verifyIpv6TcpChecksum(dc1Rewritten),
+                "DC1 IPv6 :5222 must rewrite to :443 with valid checksum");
+
         byte[] dc5Out5222 = buildIpv6TcpPacket(TUNNEL_V6, DC5_V6, origSport + 3, 5222, 1L, 0L, FLAG_SYN, null, null);
-        check(nat.translateOutbound(dc1Out5222, 0, dc1Out5222.length) == null,
-                "DC1 IPv6 :5222 must remain untouched");
-        check(nat.translateOutbound(dc5Out5222, 0, dc5Out5222.length) == null,
-                "DC5 IPv6 :5222 must remain untouched");
+        byte[] dc5Rewritten = nat.translateOutbound(dc5Out5222, 0, dc5Out5222.length);
+        check(dc5Rewritten != null && readU16(dc5Rewritten, 42) == 443 && verifyIpv6TcpChecksum(dc5Rewritten),
+                "DC5 IPv6 :5222 must rewrite to :443 with valid checksum");
+
+        byte[] nonTgV6 = ipv6("2606:4700:4700::1111");
+        byte[] nonTgOut5222 = buildIpv6TcpPacket(TUNNEL_V6, nonTgV6, origSport + 4, 5222, 1L, 0L, FLAG_SYN, null, null);
+        check(nat.translateOutbound(nonTgOut5222, 0, nonTgOut5222.length) == null,
+                "Non-Telegram IPv6 :5222 must remain untouched");
     }
 
     private static void testNonTelegramAndEdgeCaseRejections() {
@@ -497,10 +505,14 @@ public final class ColgramCg60Nat64Test {
                 "MasqueH2Engine must keep DC2 IPv6 :443");
         check(MasqueH2Engine.normalizeSocksTargetPort(DC2_V6, 80) == 80,
                 "MasqueH2Engine must keep DC2 IPv6 :80");
-        check(MasqueH2Engine.normalizeSocksTargetPort(DC1_V6, 5222) == 5222,
-                "MasqueH2Engine must keep DC1 IPv6 :5222");
-        check(MasqueH2Engine.normalizeSocksTargetPort(DC5_V6, 5222) == 5222,
-                "MasqueH2Engine must keep DC5 IPv6 :5222");
+        check(MasqueH2Engine.normalizeSocksTargetPort(DC1_V6, 5222) == 443,
+                "MasqueH2Engine must rewrite DC1 IPv6 :5222 -> 443");
+        check(MasqueH2Engine.normalizeSocksTargetPort(DC3_V6, 5222) == 443,
+                "MasqueH2Engine must rewrite DC3 IPv6 :5222 -> 443");
+        check(MasqueH2Engine.normalizeSocksTargetPort(DC5_V6, 5222) == 443,
+                "MasqueH2Engine must rewrite DC5 IPv6 :5222 -> 443");
+        check(MasqueH2Engine.normalizeSocksTargetPort(ipv6("2606:4700:4700::1111"), 5222) == 5222,
+                "MasqueH2Engine must keep non-Telegram IPv6 :5222");
         check(MasqueH2Engine.normalizeSocksTargetPort(ipv4("149.154.167.50"), 5222) == 5222,
                 "MasqueH2Engine normalizeSocksTargetPort must leave IPv4 untouched");
 
@@ -510,8 +522,8 @@ public final class ColgramCg60Nat64Test {
 
         String h2Src = readText("colgram-core/src/main/java/org/colgram/core/net/MasqueH2Engine.java");
         check(h2Src.contains("dstPort = normalizeSocksTargetPort(dstIp, dstPort);")
-                        && h2Src.contains("MasqueTelegramNat64.isDc2OrDc4Ipv6(dstIp)"),
-                "MasqueH2Engine must wire DC2/DC4 IPv6 :5222 -> :443 normalization");
+                        && h2Src.contains("MasqueTelegramNat64.isTelegramDcIpv6(dstIp)"),
+                "MasqueH2Engine must wire all-DC Telegram IPv6 :5222 -> :443 normalization");
 
         String vpnSrc = readText("colgram-core/src/main/java/org/colgram/core/ColgramMasqueVpnService.java");
         check(vpnSrc.contains("private final org.colgram.core.net.MasqueTelegramNat64 v2TelegramNat"),

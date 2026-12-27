@@ -28,6 +28,22 @@ class TestCg68OverhaulContracts(unittest.TestCase):
         self.assertIn("PRAGMA synchronous = FULL", att)
         self.assertIn("PRAGMA mmap_size = 0", att)
         self.assertIn("COLGRAM_CG68_DB_OPEN_SENTINEL = 1", att)
+        self.assertIn("COLGRAM_CG70_DB_OPEN_SENTINEL_V2 = 1", att)
+        self.assertIn("cache4_opening_v2_", att)
+        self.assertIn("colgram-cg70-clear-open-sentinel", att)
+        self.assertIn('cacheFile = new File(filesDir, "cache4.db");', att)
+        self.assertIn("CG70 sentinel patch failed to match anchor", att)
+
+        ms_path = REPO / "Telegram-Src" / "TMessagesProj" / "src" / "main" / "java" / "org" / "telegram" / "messenger" / "MessagesStorage.java"
+        if ms_path.is_file():
+            ms = _read(ms_path)
+            self.assertIn("COLGRAM_CG70_DB_OPEN_SENTINEL_V2 = 1", ms)
+            self.assertIn("// colgram-cg70-clear-open-sentinel", ms)
+            self.assertIn("cache4_opening_v2_", ms)
+            sentinel_idx = ms.index("COLGRAM_CG70_DB_OPEN_SENTINEL_V2 = 1")
+            cleanup_idx = ms.index("cleanupInternal(true);", sentinel_idx)
+            exists_idx = ms.index("if (!cacheFile.exists())", cleanup_idx)
+            self.assertIn('cacheFile = new File(filesDir, "cache4.db");', ms[cleanup_idx:exists_idx])
 
         spam = _read(SCRIPTS / "spam_storage_patches.py")
         self.assertIn("PRAGMA wal_checkpoint(PASSIVE)", spam)

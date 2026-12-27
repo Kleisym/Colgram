@@ -3292,7 +3292,7 @@ public final class MasqueH2Engine {
     }
 
     public static int normalizeSocksTargetPort(byte[] dstIp, int dstPort) {
-        if (dstPort == 5222 && MasqueTelegramNat64.isDc2OrDc4Ipv6(dstIp)) {
+        if (dstPort == 5222 && MasqueTelegramNat64.isTelegramDcIpv6(dstIp)) {
             return 443;
         }
         return dstPort;

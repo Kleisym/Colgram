@@ -870,6 +870,7 @@ public final class ColgramMasqueVpnService extends VpnService {
         super.onCreate();
         activeServiceInstance = this;
         try { ColgramConfig.init(getApplicationContext()); } catch (Throwable ignored) {}
+        try { ColgramTelegramDcAddresses.init(getApplicationContext()); } catch (Throwable ignored) {}
         cleanupScheduled.set(false);
         userStopped = false;
         ensureNotificationChannel();
@@ -2236,6 +2237,7 @@ public final class ColgramMasqueVpnService extends VpnService {
         };
         InetAddress ipV4 = InetAddress.getByAddress(v4Bytes);
         byte[] v6Bytes = identity.tunnelIpv6();
+        try { ColgramTelegramDcAddresses.reloadIfStale(getApplicationContext()); } catch (Throwable ignored) {}
         v2TelegramNat.clear();
         v2TelegramNat.setTunnelIpv6(v6Bytes);
         lastV2NatLogMs = 0L;

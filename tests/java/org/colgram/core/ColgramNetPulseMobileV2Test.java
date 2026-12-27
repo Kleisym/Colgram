@@ -449,9 +449,9 @@ public final class ColgramNetPulseMobileV2Test {
         assertIpv4MapsToIpv6("149.154.167.99", "2001:67c:4e8:f004::9");
         assertIpv4MapsToIpv6("149.154.166.110", "2001:67c:4e8:f004::9");
         assertIpv4MapsToIpv6("149.154.175.50", "2001:b28:f23d:f001::a");
-        assertIpv4MapsToIpv6("149.154.175.54", "2001:b28:f23d:f001::e");
+        assertIpv4MapsToIpv6("149.154.175.54", "2001:b28:f23d:f001::b");
         assertIpv4MapsToIpv6("149.154.175.100", "2001:b28:f23d:f003::a");
-        assertIpv4MapsToIpv6("149.154.175.118", "2001:b28:f23d:f003::e");
+        assertIpv4MapsToIpv6("149.154.175.118", "2001:b28:f23d:f003::b");
         assertIpv4MapsToIpv6("149.154.171.5", "2001:b28:f23f:f005::a");
         assertIpv4MapsToIpv6("91.108.56.131", "2001:b28:f23f:f005::b");
         // Non-Telegram IPv4 must NOT be translated.
@@ -486,7 +486,8 @@ public final class ColgramNetPulseMobileV2Test {
         byte[] v6b = MasqueIdentityStore.parseIpv6Bytes("2001:67c:4e8:f002::b");
         byte[] v6Api = MasqueIdentityStore.parseIpv6Bytes("2001:67c:4e8:f004::9");
         byte[] v6Dc4Media = MasqueIdentityStore.parseIpv6Bytes("2001:67c:4e8:f004::b");
-        byte[] v6Dc1Media = MasqueIdentityStore.parseIpv6Bytes("2001:b28:f23d:f001::e");
+        byte[] v6Dc1Media = MasqueIdentityStore.parseIpv6Bytes("2001:b28:f23d:f001::b");
+        byte[] v6Dc1MediaTest = MasqueIdentityStore.parseIpv6Bytes("2001:b28:f23d:f001::e");
         byte[] tunV6 = MasqueIdentityStore.parseIpv6Bytes("2606:4700:110:8a36::2");
 
         // FlowKey equality and collision freedom for IPv6 addresses differing in last byte.
@@ -505,7 +506,9 @@ public final class ColgramNetPulseMobileV2Test {
         check(MasqueH2Engine.isBulkDestination(v6Dc4Media, null, 443),
                 "DC4 IPv6 media (f004::b) must be classified as bulk");
         check(MasqueH2Engine.isBulkDestination(v6Dc1Media, null, 443),
-                "DC1 IPv6 media (f001::e) must be classified as bulk");
+                "DC1 IPv6 media (f001::b) must be classified as bulk");
+        check(MasqueH2Engine.isBulkDestination(v6Dc1MediaTest, null, 443),
+                "DC1 IPv6 media (f001::e) must still be classified as bulk");
         check(!MasqueH2Engine.isBulkDestination(v6a, null, 443),
                 "DC2 IPv6 main (f002::a) must be classified as interactive");
         check(!MasqueH2Engine.isBulkDestination(v6Api, null, 443),

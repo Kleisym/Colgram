@@ -4,6 +4,7 @@ import org.colgram.core.net.MasqueH2Carrier;
 import org.colgram.core.net.MasqueH2Engine;
 import org.colgram.core.net.MasqueIdentityStore;
 import org.colgram.core.net.MasqueTcpFlow;
+import org.colgram.core.net.MasqueTelegramNat64;
 import org.colgram.core.net.MasqueUdpSession;
 
 import java.io.ByteArrayOutputStream;
@@ -55,6 +56,7 @@ public final class ColgramCg69AvatarTransportTest {
             test1DynamicDcOptionsMediaCdnAndIpv6Override();
             test2CarrierSilentRxWatchdogAndIdleBehavior();
             test3EngineReapWedgedBulkFlowsAndStalledSlot1();
+            test4Cg70ProdMediaIpv6DcFilterAndPort5222();
         } finally {
             ColgramTelegramDcAddresses.clearDynamicMapForTest();
             MasqueH2Engine.resetStateForTest();
@@ -125,6 +127,61 @@ public final class ColgramCg69AvatarTransportTest {
                 "clearDynamicMapForTest must reset IPv6 table");
         check(Arrays.equals(expectedDc4Media, MasqueUdpSession.mapTelegramIpv4ToIpv6(new byte[]{(byte) 149, (byte) 154, (byte) 167, 92})),
                 "After clear, cold-start DC4 media .92 maps back to ::b");
+    }
+
+    private static void test4Cg70ProdMediaIpv6DcFilterAndPort5222() {
+        ColgramTelegramDcAddresses.clearDynamicMapForTest();
+        byte[] prodDc1Media = MasqueIdentityStore.parseIpv6Bytes("2001:b28:f23d:f001::b");
+        byte[] prodDc3Media = MasqueIdentityStore.parseIpv6Bytes("2001:b28:f23d:f003::b");
+        check(Arrays.equals(prodDc1Media, MasqueUdpSession.mapTelegramIpv4ToIpv6(new byte[]{(byte) 149, (byte) 154, (byte) 175, 54})),
+                "Cold-start DC1 media .54 must map to production ::b (never test ::e)");
+        check(Arrays.equals(prodDc3Media, MasqueUdpSession.mapTelegramIpv4ToIpv6(new byte[]{(byte) 149, (byte) 154, (byte) 175, 118})),
+                "Cold-start DC3 media .118 must map to production ::b (never test ::e)");
+
+        // Filtered applyDcOptions rejects tcpo_only, non-443, and ::e test-backend IPv6s for primary IPv6,
+        // while keeping IPv4 media_only classification intact.
+        int[] ids = {4, 4, 4, 4, 3};
+        String[] ips = {
+                "2001:67c:4e8:f004::e",
+                "2001:67c:4e8:f004::d",
+                "2001:67c:4e8:f004::c",
+                "2001:67c:4e8:f004::b",
+                "149.154.175.119"
+        };
+        boolean[] mediaOnly = {true, true, true, true, true};
+        boolean[] cdn = {false, false, false, false, false};
+        boolean[] ipv6 = {true, true, true, true, false};
+        boolean[] tcpoOnly = {false, true, false, false, true};
+        int[] ports = {443, 443, 5222, 443, 443};
+
+        check(ColgramTelegramDcAddresses.applyDcOptions(ids, ips, mediaOnly, cdn, ipv6, tcpoOnly, ports),
+                "Filtered applyDcOptions must report changed=true");
+        byte[] expectedDc4Prod = MasqueIdentityStore.parseIpv6Bytes("2001:67c:4e8:f004::b");
+        check(Arrays.equals(expectedDc4Prod, ColgramTelegramDcAddresses.dynamicIpv6ForSignedDc(-4)),
+                "Primary DC4 media IPv6 must skip ::e, tcpo_only, and port!=443 and pick ::b");
+        checkEq(-3, ColgramTelegramDcAddresses.dynamicSignedDcIdForIpv4(149, 154, 175, 119),
+                "tcpo_only IPv4 media_only entry must still classify in DYNAMIC_IPV4_SIGNED_DC");
+
+        // All Telegram DC1..DC5 IPv6s rewrite :5222 -> :443; non-Telegram IPv6 stays :5222.
+        String[] dcs = {
+                "2001:b28:f23d:f001::a",
+                "2001:67c:4e8:f002::a",
+                "2001:b28:f23d:f003::a",
+                "2001:67c:4e8:f004::a",
+                "2001:b28:f23f:f005::a"
+        };
+        for (String dc : dcs) {
+            byte[] ip = MasqueIdentityStore.parseIpv6Bytes(dc);
+            checkEq(443, MasqueTelegramNat64.normalizeTelegramDstPort(ip, 5222),
+                    "MasqueTelegramNat64 must normalize :5222 -> 443 for " + dc);
+            checkEq(443, MasqueH2Engine.normalizeSocksTargetPort(ip, 5222),
+                    "MasqueH2Engine must normalize :5222 -> 443 for " + dc);
+        }
+        byte[] nonTg = MasqueIdentityStore.parseIpv6Bytes("2606:4700:4700::1111");
+        checkEq(5222, MasqueTelegramNat64.normalizeTelegramDstPort(nonTg, 5222),
+                "MasqueTelegramNat64 must leave non-Telegram IPv6 :5222 untouched");
+        checkEq(5222, MasqueH2Engine.normalizeSocksTargetPort(nonTg, 5222),
+                "MasqueH2Engine must leave non-Telegram IPv6 :5222 untouched");
     }
 
     private static void test2CarrierSilentRxWatchdogAndIdleBehavior() throws Exception {

@@ -23,8 +23,11 @@ TARGET_REL_PATHS = (
     "TMessagesProj/src/main/java/org/telegram/messenger/FileLoaderPriorityQueue.java",
     "TMessagesProj/src/main/java/org/telegram/messenger/FileLoader.java",
     "TMessagesProj/src/main/java/org/telegram/messenger/FileLoadOperation.java",
+    "TMessagesProj/src/main/java/org/telegram/messenger/FileRefController.java",
+    "TMessagesProj/src/main/java/org/telegram/messenger/ImageLocation.java",
     "TMessagesProj/src/main/java/org/telegram/messenger/ImageLoader.java",
     "TMessagesProj/src/main/java/org/telegram/messenger/MessagesController.java",
+    "TMessagesProj/src/main/java/org/telegram/tgnet/ConnectionsManager.java",
 )
 
 
@@ -39,10 +42,23 @@ class TestCg69AvatarReliabilityContracts(unittest.TestCase):
         self.assertIn("dynamicIpv6ForSignedDc(", dc_addr)
         self.assertIn("DYNAMIC_IPV4_SIGNED_DC", dc_addr)
         self.assertIn("DYNAMIC_IPV6_BY_SIGNED_DC", dc_addr)
+        self.assertIn("isEligiblePrimaryIpv6(", dc_addr)
+        self.assertIn("reloadIfStale(", dc_addr)
+        self.assertIn("colgram_dc_map_v2.dat", dc_addr)
 
         udp = _read(CORE_DIR / "net" / "MasqueUdpSession.java")
         self.assertIn("ColgramTelegramDcAddresses.dynamicSignedDcIdForIpv4(", udp)
         self.assertIn("ColgramTelegramDcAddresses.dynamicIpv6ForSignedDc(", udp)
+        self.assertIn("0x20, 0x01, 0x0B, 0x28, (byte) 0xF2, 0x3D, (byte) 0xF0, 0x01,\n            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0B", udp)
+        self.assertIn("0x20, 0x01, 0x0B, 0x28, (byte) 0xF2, 0x3D, (byte) 0xF0, 0x03,\n            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0B", udp)
+
+        nat = _read(CORE_DIR / "net" / "MasqueTelegramNat64.java")
+        self.assertIn("if (dstPort == PORT_ALT_MTPROTO && isTelegramDcIpv6(dstIpv6))", nat)
+        self.assertIn("if (!isTelegramDcIpv6(pkt, off + 24))", nat)
+
+        vpn = _read(CORE_DIR / "ColgramMasqueVpnService.java")
+        self.assertIn("ColgramTelegramDcAddresses.init(getApplicationContext())", vpn)
+        self.assertIn("ColgramTelegramDcAddresses.reloadIfStale(getApplicationContext())", vpn)
 
         carrier = _read(CORE_DIR / "net" / "MasqueH2Carrier.java")
         self.assertIn("ACTIVE_RX_SILENCE_PING_MS", carrier)
@@ -98,14 +114,43 @@ class TestCg69AvatarReliabilityContracts(unittest.TestCase):
             flo = _read(work / TARGET_REL_PATHS[2])
             self.assertIn("// colgram-cg69-avatar-small-chunk", flo)
             self.assertIn("&& !isSmallOrThumbOrAvatar)", flo)
+            self.assertIn("// colgram-cg70-dc-accessor", flo)
+            self.assertIn("// colgram-cg70-delete-zero-final", flo)
             self.assertIn("// colgram-cg69-avatar-peer-ref-refresh", flo)
+            self.assertIn("colgram-cg70-peer-ref-errors", flo)
             self.assertIn('"LOCATION_INVALID".equals(error.text)', flo)
             self.assertIn('"PHOTO_ID_INVALID".equals(error.text)', flo)
             self.assertIn('"PEER_ID_INVALID".equals(error.text)', flo)
+            self.assertIn('"VOLUME_LOC_NOT_FOUND".equals(error.text)', flo)
+            self.assertIn('"PHOTO_EXT_INVALID".equals(error.text)', flo)
+            self.assertIn('"USER_ID_INVALID".equals(error.text)', flo)
+            self.assertIn('"CHAT_ID_INVALID".equals(error.text)', flo)
+            self.assertIn('"CHANNEL_PRIVATE".equals(error.text)', flo)
+            self.assertIn('"AUTH_BYTES_INVALID".equals(error.text)', flo)
+            self.assertIn("FileRefController.isFileRefError(error.text)", flo)
             self.assertIn("// colgram-cg69-cleanup-zero-temp", flo)
 
-            il = _read(work / TARGET_REL_PATHS[3])
+            frc = _read(work / TARGET_REL_PATHS[3])
+            for marker in (
+                "// colgram-cg70-chat-forbidden-cleanup",
+                "// colgram-cg70-req-cleanup",
+                "// colgram-cg70-req-end-cleanup",
+                "// colgram-cg70-peer-loc-helpers",
+                "// colgram-cg70-update-ref-peer-cmp",
+                "// colgram-cg70-onreq-vector-peers",
+                "// colgram-cg70-onreq-chats",
+                "// colgram-cg70-cache-ref-peer-cmp",
+                "// colgram-cg70-peer-photo-user-chat",
+            ):
+                self.assertIn(marker, frc, marker)
+
+            iloc = _read(work / TARGET_REL_PATHS[4])
+            self.assertIn("// colgram-cg70-chat-from-message-peer", iloc)
+
+            il = _read(work / TARGET_REL_PATHS[5])
             self.assertIn("// colgram-cg69-peer-avatar-priority", il)
+            self.assertIn("// colgram-cg70-reject-zero-cache-file", il)
+            self.assertIn("// colgram-cg70-retry-fresh-peer", il)
             self.assertIn("FileLoader.PRIORITY_AVATAR", il)
             self.assertIn("COLGRAM_MAX_AVATAR_RETRIES = 3", il)
             self.assertIn("colgramScheduleReconnectAvatarReload", il)
@@ -114,11 +159,17 @@ class TestCg69AvatarReliabilityContracts(unittest.TestCase):
             self.assertIn("colgramAvatarRetryRunnable", il)
             self.assertIn("isAvatarRequest", il)
 
-            mc = _read(work / TARGET_REL_PATHS[4])
+            mc = _read(work / TARGET_REL_PATHS[6])
             self.assertIn("boolean colgramUpdateAvatar = false; // colgram-cg69-put-peer-avatar-notify", mc)
             self.assertIn("boolean colgramUpdateChatAvatar = false; // colgram-cg69-put-peer-avatar-notify", mc)
+            self.assertIn("// colgram-cg70-snapshot-peer-photo", mc)
+            self.assertIn("// colgram-cg70-snapshot-chat-photo", mc)
             self.assertIn("UPDATE_MASK_AVATAR", mc)
             self.assertIn("UPDATE_MASK_CHAT_AVATAR", mc)
+
+            cm = _read(work / TARGET_REL_PATHS[7])
+            self.assertIn("// colgram-cg70-dc-options-filter", cm)
+            self.assertIn("ids, ips, mediaOnly, cdn, ipv6, tcpoOnly, ports", cm)
 
     def test_apply_patches_wires_cg69_module(self):
         ap_src = _read(ROOT / "scripts" / "apply-patches.py")
