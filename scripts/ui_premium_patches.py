@@ -32,15 +32,16 @@ def _upgrade_or_patch(
     eol_patch_fn,
     marker: str = "",
 ) -> None:
-    if os.path.isfile(path):
-        with open(path, "r", encoding="utf-8", errors="ignore", newline="") as fh:
-            norm = fh.read().replace("\r\n", "\n")
-        if (marker and marker in norm) or new in norm:
+    if not os.path.isfile(path):
+        return
+    with open(path, "r", encoding="utf-8", errors="ignore", newline="") as fh:
+        norm = fh.read().replace("\r\n", "\n")
+    if (marker and marker in norm) or new in norm:
+        return
+    for legacy in legacy_variants:
+        if legacy and legacy in norm:
+            eol_patch_fn(path, legacy, new, label)
             return
-        for legacy in legacy_variants:
-            if legacy and legacy in norm:
-                eol_patch_fn(path, legacy, new, label)
-                return
     eol_patch_fn(path, raw_old, new, label)
 
 

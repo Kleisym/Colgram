@@ -379,7 +379,6 @@ BOTTOM_SHEET_LEGACY_FIXTURE = """public class ChatThemeBottomSheet {
             TL_stories.TL_premium_boostsStatus cachedBoostsStatus
     ) {
         ChatAttachAlert chatAttachAlert = new ChatAttachAlert(activity, fragment, false, false, false, resourcesProvider);
-        chatAttachAlert.drawNavigationBar = true;
         chatAttachAlert.setupPhotoPicker(LocaleController.getString(R.string.ChooseBackground));
         chatAttachAlert.colgramEnableVideoWallpapers();
         chatAttachAlert.setDelegate(new ChatAttachAlert.ChatAttachViewDelegate() {
@@ -426,7 +425,6 @@ BOTTOM_SHEET_LEGACY_FIXTURE = """public class ChatThemeBottomSheet {
 
     private void openGalleryForBackground() {
         chatAttachAlert = new ChatAttachAlert(chatActivity.getParentActivity(), chatActivity, false, false, false, chatActivity.getResourceProvider());
-        chatAttachAlert.drawNavigationBar = true;
         chatAttachAlert.setupPhotoPicker(LocaleController.getString(R.string.ChooseBackground));
         chatAttachAlert.colgramEnableVideoWallpapers();
         chatAttachAlert.setDelegate(new ChatAttachAlert.ChatAttachViewDelegate() {

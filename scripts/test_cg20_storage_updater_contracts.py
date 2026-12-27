@@ -300,7 +300,7 @@ class Cg20StorageUpdaterContractsTest(unittest.TestCase):
 
         report = update_upstream.inspect_upstream_status(
             repo_root=str(ROOT),
-            override_remote_tag="release-12.99.0_9999",
+            override_remote_tag="release-13.99.0_9999",
             check_syntax=False,
         )
         self.assertTrue(report["update_available"])
