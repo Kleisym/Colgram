@@ -562,6 +562,7 @@ public class ColgramProxyManager {
     };
     static final int V2_FALLBACK_STICKY_LEVEL = 3;
     static final int V2_PROXY_ERROR_ROTATE_STREAK = 3;
+    static final int V2_BULK_PROXY_ERROR_ROTATE_STREAK = 4;
     static final int V2_PROXY_ERROR_FALLBACK_STREAK = 6;
     static final long V2_PROXY_ERROR_WINDOW_MS = 20_000L;
     static final long V2_EXT_PROXY_STALL_PROBE_COOLDOWN_MS = 10_000L;
@@ -573,8 +574,14 @@ public class ColgramProxyManager {
     private static volatile int v2UpdatingRotateCycles = 0;
     private static volatile long lastV2ExtProxyProbeAtMs = 0L;
     private static volatile long lastV2LocalProxyErrorAtMs = 0L;
+    private static volatile long lastV2BulkProxyErrorAtMs = 0L;
     private static final java.util.concurrent.atomic.AtomicInteger v2LocalProxyErrorStreak =
             new java.util.concurrent.atomic.AtomicInteger(0);
+    private static final java.util.concurrent.atomic.AtomicInteger v2BulkProxyErrorStreak =
+            new java.util.concurrent.atomic.AtomicInteger(0);
+    private static final java.util.concurrent.CopyOnWriteArrayList<Runnable> mediaRecoveryListeners =
+            new java.util.concurrent.CopyOnWriteArrayList<>();
+    private static volatile long lastMediaRecoveryNotifyMs = 0L;
     private static final AtomicBoolean v2V1TransitionInFlight = new AtomicBoolean(false);
 
     static final class V2FallbackPin {
@@ -635,6 +642,8 @@ public class ColgramProxyManager {
         activeV2FallbackFingerprint = "";
         v2LocalProxyErrorStreak.set(0);
         lastV2LocalProxyErrorAtMs = 0L;
+        v2BulkProxyErrorStreak.set(0);
+        lastV2BulkProxyErrorAtMs = 0L;
     }
 
     static boolean shouldRestoreV2FromFallback(String oldFingerprint,
@@ -670,6 +679,31 @@ public class ColgramProxyManager {
         v2UpdatingRecoveryCycles = 0;
         v2UpdatingRotateCycles = 0;
         v2LocalProxyErrorStreak.set(0);
+        v2BulkProxyErrorStreak.set(0);
+        lastV2BulkProxyErrorAtMs = 0L;
+    }
+
+    /** Registers a callback invoked (rate-limited to 1/3s) when media transport recovers. */
+    public static void registerMediaRecoveryListener(Runnable listener) {
+        if (listener != null) {
+            mediaRecoveryListeners.addIfAbsent(listener);
+        }
+    }
+
+    /** Notifies registered listeners that media transport recovered (at most once per 3s). */
+    public static void notifyMediaTransportRecovered() {
+        long now = safeClockMs();
+        long prev = lastMediaRecoveryNotifyMs;
+        if (prev > 0L && now >= prev && (now - prev) < 3_000L) {
+            return;
+        }
+        lastMediaRecoveryNotifyMs = now;
+        for (Runnable listener : mediaRecoveryListeners) {
+            if (listener == null) continue;
+            try {
+                listener.run();
+            } catch (Throwable ignored) {}
+        }
     }
 
     /**
@@ -683,6 +717,31 @@ public class ColgramProxyManager {
         } catch (Throwable ignored) {}
         if (hasMainDcRx) {
             v2LocalProxyErrorStreak.set(0);
+            boolean hasBulkOrSlot1 = false;
+            try {
+                hasBulkOrSlot1 = org.colgram.core.net.MasqueH2Engine.hasActiveBulkOrSlot1();
+            } catch (Throwable ignored) {}
+            if (hasBulkOrSlot1) {
+                long now = safeClockMs();
+                long prev = lastV2BulkProxyErrorAtMs;
+                if (prev > 0L && now >= prev && (now - prev) > V2_PROXY_ERROR_WINDOW_MS) {
+                    v2BulkProxyErrorStreak.set(0);
+                }
+                lastV2BulkProxyErrorAtMs = now;
+                int bStreak = v2BulkProxyErrorStreak.incrementAndGet();
+                if (bStreak >= V2_BULK_PROXY_ERROR_ROTATE_STREAK) {
+                    v2BulkProxyErrorStreak.set(0);
+                    lastV2BulkProxyErrorAtMs = 0L;
+                    try {
+                        org.colgram.core.net.MasqueH2Engine.forceRotateBulkCarrier(
+                                "v2-media-proxy-errors-" + bStreak);
+                    } catch (Throwable ignored) {}
+                    return;
+                }
+            } else {
+                v2BulkProxyErrorStreak.set(0);
+                lastV2BulkProxyErrorAtMs = 0L;
+            }
             try { org.colgram.core.net.MasqueH2Engine.onWakePulse(); } catch (Throwable ignored) {}
             return;
         }

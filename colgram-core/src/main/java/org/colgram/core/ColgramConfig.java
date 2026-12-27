@@ -44,6 +44,7 @@ public class ColgramConfig {
 
     // Ghost Mode
     private static final String KEY_GHOST_READ = "ghost_read_receipts";
+    private static final String KEY_GHOST_AUTO_FLUSH_ON_DISABLE = "ghost_auto_flush_on_disable";
     private static final String KEY_GHOST_TYPING = "ghost_typing_indicator";
     private static final String KEY_GHOST_ONLINE = "ghost_offline_mode";
     private static final String KEY_ALWAYS_ONLINE = "always_online_mode";
@@ -148,6 +149,7 @@ public class ColgramConfig {
     private static volatile boolean autoPinNeverExpire = true;
     private static volatile boolean antiDeleteGroupsChannelsMediaEnabled = false;
     private static volatile boolean ghostReadEnabled = false;
+    private static volatile boolean ghostAutoFlushOnDisableEnabled = false;
     private static volatile boolean ghostTypingEnabled = false;
     private static volatile boolean ghostOnlineEnabled = false;
     private static volatile boolean alwaysOnlineEnabled = false;
@@ -650,6 +652,7 @@ public class ColgramConfig {
             autoPinNeverExpire = true;
             antiDeleteGroupsChannelsMediaEnabled = false;
             ghostReadEnabled = false;
+            ghostAutoFlushOnDisableEnabled = false;
             ghostTypingEnabled = false;
             ghostOnlineEnabled = false;
             alwaysOnlineEnabled = false;
@@ -708,6 +711,7 @@ public class ColgramConfig {
         autoPinNeverExpire = safeGetBoolean(p, KEY_AUTO_PIN_NEVER_EXPIRE, true);
         antiDeleteGroupsChannelsMediaEnabled = safeGetBoolean(p, KEY_ANTI_DELETE_GROUPS_CHANNELS_MEDIA, false);
         ghostReadEnabled = safeGetBoolean(p, KEY_GHOST_READ, false);
+        ghostAutoFlushOnDisableEnabled = safeGetBoolean(p, KEY_GHOST_AUTO_FLUSH_ON_DISABLE, false);
         ghostTypingEnabled = safeGetBoolean(p, KEY_GHOST_TYPING, false);
         ghostOnlineEnabled = safeGetBoolean(p, KEY_GHOST_ONLINE, false);
         alwaysOnlineEnabled = !ghostOnlineEnabled && safeGetBoolean(p, KEY_ALWAYS_ONLINE, false);
@@ -869,6 +873,7 @@ public class ColgramConfig {
                 antiDeleteGroupsChannelsMediaEnabled = safeGetBoolean(p, KEY_ANTI_DELETE_GROUPS_CHANNELS_MEDIA, false);
                 break;
             case KEY_GHOST_READ: ghostReadEnabled = safeGetBoolean(p, KEY_GHOST_READ, false); break;
+            case KEY_GHOST_AUTO_FLUSH_ON_DISABLE: ghostAutoFlushOnDisableEnabled = safeGetBoolean(p, KEY_GHOST_AUTO_FLUSH_ON_DISABLE, false); break;
             case KEY_GHOST_TYPING: ghostTypingEnabled = safeGetBoolean(p, KEY_GHOST_TYPING, false); break;
             case KEY_GHOST_ONLINE:
                 ghostOnlineEnabled = safeGetBoolean(p, KEY_GHOST_ONLINE, false);
@@ -1420,6 +1425,17 @@ public class ColgramConfig {
         ghostReadEnabled = enabled;
         if (prefs != null) {
             persistSync(prefs.edit().putBoolean(KEY_GHOST_READ, enabled));
+        }
+    }
+
+    public static boolean isGhostAutoFlushOnDisableEnabled() {
+        return ghostAutoFlushOnDisableEnabled;
+    }
+
+    public static void setGhostAutoFlushOnDisableEnabled(boolean enabled) {
+        ghostAutoFlushOnDisableEnabled = enabled;
+        if (prefs != null) {
+            persistSync(prefs.edit().putBoolean(KEY_GHOST_AUTO_FLUSH_ON_DISABLE, enabled));
         }
     }
 

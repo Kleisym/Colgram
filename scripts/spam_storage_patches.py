@@ -1652,6 +1652,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             org.colgram.core.ColgramHookHandler.notifyMediaFileDirty();
             if (type == 2) {""",
         "FileLoader.java mark storage dirty on deleteFiles",
+        superseded_marker="colgram-cg74-delete-invalidate-dircache",
     )
     _patch_eol_variants(
         eol_patch_fn,
@@ -1691,6 +1692,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                                         org.colgram.core.ColgramHookHandler.notifyMediaFileDeleted(file.file, colgramDelLen);
                                     }""",
         "AutoDeleteMediaTask.java notify CapEnforcer on time-based delete",
+        superseded_marker="colgram-cg74-keepmedia-ui-essential",
     )
     _patch_eol_variants(
         eol_patch_fn,
@@ -1926,6 +1928,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
 
                         }""",
         "AutoDeleteMediaTask.java fix lastUsageDate <= 0 fallback and protect Vault files",
+        superseded_marker="colgram-cg74-sizelimit-ui-essential",
     )
 
     # 7. CacheControlActivity.java:

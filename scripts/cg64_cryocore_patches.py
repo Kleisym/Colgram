@@ -852,6 +852,97 @@ def _patch_blur3_and_liquid_glass(repo_path: str, eol_patch_fn=None) -> bool:
             marker="COLGRAM_CG64_CRYOCORE_BRN_ALPHA = 1",
             eol_patch_fn=eol_patch_fn,
         )
+    else:
+        bbd_path = os.path.join(
+            repo_path,
+            "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "Components", "blur3",
+            "drawable", "BlurredBackgroundDrawable.java",
+        )
+        if os.path.isfile(bbd_path):
+            changed |= _patch_once(
+                bbd_path,
+                [
+                    "        private LiquidGlassEffect liquidGlassEffect;\n"
+                    "        private boolean invalidated = true;",
+                ],
+                "        // COLGRAM_CG64_CRYOCORE_BRN_SHADOW_CACHE = 1\n"
+                "        private LiquidGlassEffect liquidGlassEffect;\n"
+                "        private boolean invalidated = true;\n"
+                "        private int lastShadowLayerColor;\n"
+                "        private float lastShadowLayerRadius = -1f;\n"
+                "        private float lastShadowLayerDx;\n"
+                "        private float lastShadowLayerDy;",
+                "BlurredBackgroundDrawable.ImplRenderNode shadow cache fields (CG64/13.4.6)",
+                marker="COLGRAM_CG64_CRYOCORE_BRN_SHADOW_CACHE = 1",
+                eol_patch_fn=eol_patch_fn,
+            )
+
+            changed |= _patch_once(
+                bbd_path,
+                [
+                    "        @Override\n"
+                    "        void setAlpha(float alpha) {\n"
+                    "            renderNode.setAlpha(alpha);\n"
+                    "        }",
+                ],
+                "        // COLGRAM_CG64_CRYOCORE_BRN_ALPHA = 1\n"
+                "        @Override\n"
+                "        void setAlpha(float alpha) {\n"
+                "            if (renderNode.getAlpha() == alpha) {\n"
+                "                return;\n"
+                "            }\n"
+                "            renderNode.setAlpha(alpha);\n"
+                "        }",
+                "BlurredBackgroundDrawable.ImplRenderNode skip redundant setAlpha (CG64/13.4.6)",
+                marker="COLGRAM_CG64_CRYOCORE_BRN_ALPHA = 1",
+                eol_patch_fn=eol_patch_fn,
+            )
+
+            changed |= _patch_once(
+                bbd_path,
+                [
+                    "            final int color = Theme.multAlpha(shadowColor, renderNode.getAlpha() * shadowAlpha);\n"
+                    "            if (Color.alpha(color) != 0) {\n"
+                    "                paintShadow.setShadowLayer(shadowLayerRadius, shadowLayerDx, shadowLayerDy, color);\n"
+                    "                boundProps.drawShadows(canvas, paintShadow, inAppKeyboardOptimization);\n"
+                    "            }\n"
+                    "            final int outlineShadow = Theme.multAlpha(outlineShadowColor, renderNode.getAlpha() * shadowAlpha);\n"
+                    "            if (Color.alpha(outlineShadow) != 0) {\n"
+                    "                paintShadow.setShadowLayer(OUTLINE_SHADOW_RADIUS, 0, 0, outlineShadow);\n"
+                    "                boundProps.drawShadows(canvas, paintShadow, inAppKeyboardOptimization);\n"
+                    "            }",
+                ],
+                "            final int color = Theme.multAlpha(shadowColor, renderNode.getAlpha() * shadowAlpha);\n"
+                "            if (Color.alpha(color) != 0) {\n"
+                "                if (lastShadowLayerColor != color\n"
+                "                        || lastShadowLayerRadius != shadowLayerRadius\n"
+                "                        || lastShadowLayerDx != shadowLayerDx\n"
+                "                        || lastShadowLayerDy != shadowLayerDy) {\n"
+                "                    lastShadowLayerColor = color;\n"
+                "                    lastShadowLayerRadius = shadowLayerRadius;\n"
+                "                    lastShadowLayerDx = shadowLayerDx;\n"
+                "                    lastShadowLayerDy = shadowLayerDy;\n"
+                "                    paintShadow.setShadowLayer(shadowLayerRadius, shadowLayerDx, shadowLayerDy, color);\n"
+                "                }\n"
+                "                boundProps.drawShadows(canvas, paintShadow, inAppKeyboardOptimization);\n"
+                "            }\n"
+                "            final int outlineShadow = Theme.multAlpha(outlineShadowColor, renderNode.getAlpha() * shadowAlpha);\n"
+                "            if (Color.alpha(outlineShadow) != 0) {\n"
+                "                if (lastShadowLayerColor != outlineShadow\n"
+                "                        || lastShadowLayerRadius != OUTLINE_SHADOW_RADIUS\n"
+                "                        || lastShadowLayerDx != 0f\n"
+                "                        || lastShadowLayerDy != 0f) {\n"
+                "                    lastShadowLayerColor = outlineShadow;\n"
+                "                    lastShadowLayerRadius = OUTLINE_SHADOW_RADIUS;\n"
+                "                    lastShadowLayerDx = 0f;\n"
+                "                    lastShadowLayerDy = 0f;\n"
+                "                    paintShadow.setShadowLayer(OUTLINE_SHADOW_RADIUS, 0, 0, outlineShadow);\n"
+                "                }\n"
+                "                boundProps.drawShadows(canvas, paintShadow, inAppKeyboardOptimization);\n"
+                "            }",
+                "BlurredBackgroundDrawable.ImplRenderNode cache shadow layer params in draw (CG64/13.4.6)",
+                eol_patch_fn=eol_patch_fn,
+            )
 
     nf_path = os.path.join(
         repo_path,

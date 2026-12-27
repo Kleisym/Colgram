@@ -85,6 +85,7 @@ public final class ColgramStorageCapEnforcer {
     public static final long BATTERY_PHASE_B_YIELD_MS = 25L;
     public static final long UI_CACHE_ASSET_MAX_BYTES = 128L * 1024L;
     public static final long UI_AVATAR_CACHE_MAX_BYTES = 64L * 1024L;
+    private static final long UI_WEBM_STICKER_CACHE_MAX_BYTES = 256L * 1024L;
     public static final double PHASE_C_EMERGENCY_CAP_MULTIPLIER = 1.15d;
 
     public static final class EnforcementReport {
@@ -2159,7 +2160,7 @@ public final class ColgramStorageCapEnforcer {
         return (normPath == null || normPath.isEmpty()) && ColgramStorageOptimizer.isPathActive(file, activePaths);
     }
 
-    /** Protects small custom emojis/stickers (.tgs/.webp <= 128 KB) and Cache avatars/thumbs (.jpg <= 64 KB) from churn. */
+    /** Protects small custom emojis/stickers (.tgs/.webp <= 128 KB, .webm <= 256 KB in cache/stickers/documents) and Cache avatars/thumbs (.jpg <= 64 KB) from churn. */
     public static boolean isUiEssentialCacheAsset(File file) {
         if (file == null || !file.isFile()) return false;
         long len = file.length();
@@ -2167,6 +2168,10 @@ public final class ColgramStorageCapEnforcer {
         String lowerName = file.getName().toLowerCase(Locale.ROOT);
         if ((lowerName.endsWith(".tgs") || lowerName.endsWith(".webp")) && len <= UI_CACHE_ASSET_MAX_BYTES) {
             return true;
+        }
+        if (lowerName.endsWith(".webm") && len <= UI_WEBM_STICKER_CACHE_MAX_BYTES) {
+            String normLower = ColgramStorageIndex.normalizePath(file).toLowerCase(Locale.ROOT);
+            return isWebmStickerCachePath(normLower);
         }
         if ((lowerName.endsWith(".jpg") || lowerName.endsWith(".jpeg")) && len <= UI_AVATAR_CACHE_MAX_BYTES) {
             String normLower = ColgramStorageIndex.normalizePath(file).toLowerCase(Locale.ROOT);
@@ -2180,10 +2185,20 @@ public final class ColgramStorageCapEnforcer {
         if ((lowerName.endsWith(".tgs") || lowerName.endsWith(".webp")) && len <= UI_CACHE_ASSET_MAX_BYTES) {
             return true;
         }
+        if (lowerName.endsWith(".webm") && len <= UI_WEBM_STICKER_CACHE_MAX_BYTES) {
+            return isWebmStickerCachePath(normLower);
+        }
         if ((lowerName.endsWith(".jpg") || lowerName.endsWith(".jpeg")) && len <= UI_AVATAR_CACHE_MAX_BYTES) {
             return normLower != null && normLower.contains("/cache/");
         }
         return false;
+    }
+
+    private static boolean isWebmStickerCachePath(String normLower) {
+        return normLower != null
+                && (normLower.contains("/cache/")
+                        || normLower.contains("/stickers/")
+                        || normLower.contains("/documents/"));
     }
 
     /** Strictly protects user vaults, models, DBs, keys, wallpapers, active files, and <5 min files. */

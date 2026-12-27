@@ -42,6 +42,7 @@ public final class ColgramTelegramDcAddresses {
     /** Dynamic signed DC map learned from live TL_config.dc_options (+1..+5 generic, -1..-5 media_only, 0 CDN). */
     private static final ConcurrentHashMap<String, Integer> DYNAMIC_SIGNED_DC = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Integer, Integer> DYNAMIC_IPV4_SIGNED_DC = new ConcurrentHashMap<>();
+    private static final Set<String> DYNAMIC_CLEAN_IPS = Collections.newSetFromMap(new ConcurrentHashMap<>());
     private static volatile boolean hasDynamicIpv4 = false;
     private static final java.util.concurrent.atomic.AtomicReferenceArray<byte[]> DYNAMIC_IPV6_BY_SIGNED_DC =
             new java.util.concurrent.atomic.AtomicReferenceArray<>(11);
@@ -53,6 +54,18 @@ public final class ColgramTelegramDcAddresses {
 
     /** Built-in cold-start exact IP -> signed DC map, checked before prefix heuristics. */
     private static final Map<String, Integer> COLD_START_SIGNED_DC = buildColdStartSignedDcMap();
+    private static final Set<String> HARDCODED_GENERIC_IPS = buildHardcodedGenericIps();
+
+    private static Set<String> buildHardcodedGenericIps() {
+        Set<String> set = new LinkedHashSet<>();
+        for (String[] row : DC_ADDRESSES) {
+            for (String ip : row) {
+                String norm = normalizeAddress(ip);
+                if (!norm.isEmpty()) set.add(norm);
+            }
+        }
+        return Collections.unmodifiableSet(set);
+    }
 
     private static Map<String, Integer> buildColdStartSignedDcMap() {
         Map<String, Integer> m = new HashMap<>();
@@ -129,6 +142,9 @@ public final class ColgramTelegramDcAddresses {
                 int val = Integer.parseInt(rawVal.trim());
                 if (val >= -5 && val <= 5) {
                     DYNAMIC_SIGNED_DC.put(host, val);
+                    if (val != 0) {
+                        DYNAMIC_CLEAN_IPS.add(host);
+                    }
                     long packed = parseIpv4Packed(host);
                     if (packed >= 0L) {
                         DYNAMIC_IPV4_SIGNED_DC.put((int) packed, val);
@@ -314,8 +330,16 @@ public final class ColgramTelegramDcAddresses {
     public static void updateFromDcOptions(Context context, int[] ids, String[] ips,
                                            boolean[] mediaOnly, boolean[] cdn, boolean[] ipv6,
                                            boolean[] tcpoOnly, int[] ports) {
+        updateFromDcOptions(context, ids, ips, mediaOnly, cdn, ipv6, tcpoOnly, ports, null, null);
+    }
+
+    /** Full overload that also honors {@code hasSecret} and prefers {@code isStatic} primary IPv6s. */
+    public static void updateFromDcOptions(Context context, int[] ids, String[] ips,
+                                           boolean[] mediaOnly, boolean[] cdn, boolean[] ipv6,
+                                           boolean[] tcpoOnly, int[] ports,
+                                           boolean[] hasSecret, boolean[] isStatic) {
         if (context != null) init(context);
-        boolean changed = applyDcOptions(ids, ips, mediaOnly, cdn, ipv6, tcpoOnly, ports);
+        boolean changed = applyDcOptions(ids, ips, mediaOnly, cdn, ipv6, tcpoOnly, ports, hasSecret, isStatic);
         if (changed && context != null) {
             PrefsStore.save(context);
         }
@@ -324,17 +348,27 @@ public final class ColgramTelegramDcAddresses {
     /** Pure-JVM core of {@link #updateFromDcOptions} without Android {@code Context} persistence. */
     public static boolean applyDcOptions(int[] ids, String[] ips,
                                          boolean[] mediaOnly, boolean[] cdn, boolean[] ipv6) {
-        return applyDcOptions(ids, ips, mediaOnly, cdn, ipv6, null, null);
+        return applyDcOptions(ids, ips, mediaOnly, cdn, ipv6, null, null, null, null);
     }
 
     /** Pure-JVM filtered core of {@link #updateFromDcOptions} without Android {@code Context} persistence. */
     public static boolean applyDcOptions(int[] ids, String[] ips,
                                          boolean[] mediaOnly, boolean[] cdn, boolean[] ipv6,
                                          boolean[] tcpoOnly, int[] ports) {
+        return applyDcOptions(ids, ips, mediaOnly, cdn, ipv6, tcpoOnly, ports, null, null);
+    }
+
+    /** Pure-JVM full core of {@link #updateFromDcOptions} honoring {@code hasSecret} and {@code isStatic}. */
+    public static boolean applyDcOptions(int[] ids, String[] ips,
+                                         boolean[] mediaOnly, boolean[] cdn, boolean[] ipv6,
+                                         boolean[] tcpoOnly, int[] ports,
+                                         boolean[] hasSecret, boolean[] isStatic) {
         if (ids == null || ips == null) return false;
         int n = Math.min(ids.length, ips.length);
         boolean changed = false;
         boolean[] updatedV6ThisBatch = new boolean[11];
+        boolean[] updatedV6IsStaticThisBatch = new boolean[11];
+        Set<String> mediaThisBatch = new LinkedHashSet<>();
         for (int i = 0; i < n; i++) {
             String rawIp = ips[i];
             if (rawIp == null || rawIp.isEmpty()) continue;
@@ -344,6 +378,7 @@ public final class ColgramTelegramDcAddresses {
             long packed = parseIpv4Packed(norm);
             if (isCdn) {
                 Integer prev = DYNAMIC_SIGNED_DC.put(norm, 0);
+                DYNAMIC_CLEAN_IPS.remove(norm);
                 if (prev == null || prev != 0) changed = true;
                 if (packed >= 0L) {
                     DYNAMIC_IPV4_SIGNED_DC.put((int) packed, 0);
@@ -354,23 +389,43 @@ public final class ColgramTelegramDcAddresses {
             int dcId = ids[i];
             if (dcId >= 1 && dcId <= 5) {
                 boolean isMedia = mediaOnly != null && i < mediaOnly.length && mediaOnly[i];
+                boolean isTcpo = tcpoOnly != null && i < tcpoOnly.length && tcpoOnly[i];
+                boolean entryHasSecret = hasSecret != null && i < hasSecret.length && hasSecret[i];
+                boolean isEntryStatic = isStatic != null && i < isStatic.length && isStatic[i];
+                boolean isSpecialOnly = isTcpo || entryHasSecret;
                 int signed = isMedia ? -dcId : dcId;
-                Integer prev = DYNAMIC_SIGNED_DC.put(norm, signed);
-                if (prev == null || prev != signed) changed = true;
-                if (packed >= 0L) {
-                    DYNAMIC_IPV4_SIGNED_DC.put((int) packed, signed);
-                    hasDynamicIpv4 = true;
-                } else {
+
+                boolean skipOverwriteForSpecial = isSpecialOnly
+                        && DYNAMIC_SIGNED_DC.containsKey(norm)
+                        && DYNAMIC_CLEAN_IPS.contains(norm);
+                boolean skipOverwriteMediaToGeneric = !isMedia && mediaThisBatch.contains(norm);
+                if (!skipOverwriteForSpecial && !skipOverwriteMediaToGeneric) {
+                    Integer prev = DYNAMIC_SIGNED_DC.put(norm, signed);
+                    if (!isSpecialOnly) {
+                        DYNAMIC_CLEAN_IPS.add(norm);
+                    }
+                    if (isMedia) {
+                        mediaThisBatch.add(norm);
+                    }
+                    if (prev == null || prev != signed) changed = true;
+                    if (packed >= 0L) {
+                        DYNAMIC_IPV4_SIGNED_DC.put((int) packed, signed);
+                        hasDynamicIpv4 = true;
+                    }
+                }
+                if (packed < 0L) {
                     boolean entryIsV6 = (ipv6 != null && i < ipv6.length && ipv6[i]) || norm.indexOf(':') >= 0;
-                    boolean isTcpo = tcpoOnly != null && i < tcpoOnly.length && tcpoOnly[i];
                     int port = (ports != null && i < ports.length) ? ports[i] : 0;
                     int slot = signed + 5;
-                    if (entryIsV6 && !updatedV6ThisBatch[slot] && isEligiblePrimaryIpv6(norm, isTcpo, port)) {
+                    boolean canWriteV6 = !updatedV6ThisBatch[slot]
+                            || (isEntryStatic && !updatedV6IsStaticThisBatch[slot]);
+                    if (entryIsV6 && canWriteV6 && isEligiblePrimaryIpv6(norm, isTcpo, port, entryHasSecret)) {
                         byte[] v6 = parseIpv6Bytes16(norm);
                         if (v6 != null) {
                             String prevV6 = DYNAMIC_PRIMARY_IPV6_TEXT.getAndSet(slot, norm);
                             DYNAMIC_IPV6_BY_SIGNED_DC.set(slot, v6);
                             updatedV6ThisBatch[slot] = true;
+                            updatedV6IsStaticThisBatch[slot] = isEntryStatic;
                             hasDynamicIpv6 = true;
                             if (!norm.equals(prevV6)) changed = true;
                         }
@@ -396,7 +451,11 @@ public final class ColgramTelegramDcAddresses {
     }
 
     private static boolean isEligiblePrimaryIpv6(String norm, boolean isTcpoOnly, int port) {
-        if (isTcpoOnly) return false;
+        return isEligiblePrimaryIpv6(norm, isTcpoOnly, port, false);
+    }
+
+    private static boolean isEligiblePrimaryIpv6(String norm, boolean isTcpoOnly, int port, boolean hasSecret) {
+        if (isTcpoOnly || hasSecret) return false;
         if (port > 0 && port != 443) return false;
         return !isTestBackendIpv6(norm);
     }
@@ -454,6 +513,7 @@ public final class ColgramTelegramDcAddresses {
     static void clearDynamicMapForTest() {
         DYNAMIC_SIGNED_DC.clear();
         DYNAMIC_IPV4_SIGNED_DC.clear();
+        DYNAMIC_CLEAN_IPS.clear();
         hasDynamicIpv4 = false;
         for (int i = 0; i < DYNAMIC_IPV6_BY_SIGNED_DC.length(); i++) {
             DYNAMIC_IPV6_BY_SIGNED_DC.set(i, null);
@@ -513,6 +573,21 @@ public final class ColgramTelegramDcAddresses {
     /** True when {@code host} is a known Telegram {@code media_only} DC endpoint. */
     public static boolean isMediaOnlyHost(String host) {
         return signedDcIdFor(host) < 0;
+    }
+
+    /**
+     * True when {@code host} is strictly mapped to a negative (media-only) signed DC and is NOT
+     * listed as a generic/dual-use main-DC IP in either the dynamic map or hardcoded DC list.
+     */
+    public static boolean isKnownUnambiguousMediaIp(String host) {
+        if (host == null || host.isEmpty()) return false;
+        String norm = normalizeAddress(host);
+        if (norm.isEmpty()) return false;
+        if ("149.154.167.92".equals(norm) || HARDCODED_GENERIC_IPS.contains(norm)) return false;
+        Integer dyn = DYNAMIC_SIGNED_DC.get(norm);
+        if (dyn != null) return dyn < 0;
+        Integer cold = COLD_START_SIGNED_DC.get(norm);
+        return cold != null && cold < 0;
     }
 
     /**

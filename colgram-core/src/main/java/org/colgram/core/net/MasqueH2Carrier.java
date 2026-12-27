@@ -171,6 +171,7 @@ public final class MasqueH2Carrier {
     private volatile long lastPingAckMs = 0L;
     private volatile long pingSentAtMs = 0L;
     private volatile boolean lastKnownForeground = true;
+    private volatile boolean bulkCarrier = false;
     private volatile long lastPingRttMs = -1L;
     private volatile long customPingIntervalMs = 0L;
     private volatile int appliedTcpKeepIdleSec = -1;
@@ -658,7 +659,7 @@ public final class MasqueH2Carrier {
         if (pStart > 0L) {
             if (nowMs >= pStart && (nowMs - pStart) >= PING_TIMEOUT_MS) {
                 int misses = consecutiveMissedPings.incrementAndGet();
-                int missLimit = unrepliedTxSinceMs.get() > 0L ? 1 : PING_MISS_LIMIT;
+                int missLimit = (!bulkCarrier && unrepliedTxSinceMs.get() > 0L) ? 1 : PING_MISS_LIMIT;
                 if (misses >= missLimit) {
                     consecutiveMissedPings.set(0);
                     close("h2-ping-timeout-" + (nowMs - pStart) + "ms-misses-" + misses);
@@ -686,6 +687,14 @@ public final class MasqueH2Carrier {
         if (lastActivity > 0L && nowMs >= lastActivity && (nowMs - lastActivity) >= pingIntervalMs) {
             sendPingAt(nowMs);
         }
+    }
+
+    public void setBulkCarrier(boolean bulk) {
+        this.bulkCarrier = bulk;
+    }
+
+    public boolean isBulkCarrier() {
+        return bulkCarrier;
     }
 
     private long effectivePingIntervalMs(boolean foreground) {
@@ -1441,7 +1450,7 @@ public final class MasqueH2Carrier {
 
             long wndAfter = availWnd - capLen;
             if (wndAfter < 0L) break;
-            if (isBulk && wndAfter < HIGH_PRIO_WINDOW_RESERVE) break;
+            if (isBulk && (!ctrlRing.isEmpty() || !interactiveRing.isEmpty()) && wndAfter < HIGH_PRIO_WINDOW_RESERVE) break;
 
             boolean isPooled = chosen.peekPooled();
             chosen.poll();
@@ -1486,7 +1495,8 @@ public final class MasqueH2Carrier {
         if (!bulkRing.isEmpty()) {
             int len = bulkRing.peekLen();
             long need = 1L + quicVarintSize(len) + len;
-            return (avail - need) >= HIGH_PRIO_WINDOW_RESERVE;
+            boolean hasHighPrio = !ctrlRing.isEmpty() || !interactiveRing.isEmpty();
+            return hasHighPrio ? ((avail - need) >= HIGH_PRIO_WINDOW_RESERVE) : (avail >= need);
         }
         return false;
     }

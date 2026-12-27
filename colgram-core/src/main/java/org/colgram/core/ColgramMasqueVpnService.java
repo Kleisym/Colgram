@@ -89,6 +89,7 @@ public final class ColgramMasqueVpnService extends VpnService {
     private final org.colgram.core.net.MasqueTelegramNat64 v2TelegramNat =
             new org.colgram.core.net.MasqueTelegramNat64();
     private volatile long lastV2NatLogMs;
+    private volatile long lastDcMapReloadMs;
     private volatile java.util.concurrent.atomic.AtomicBoolean activeDialCancelled;
     private volatile java.util.concurrent.atomic.AtomicBoolean activeRaceCancelled;
     private volatile java.util.Set<java.net.Socket> activeRaceSockets;
@@ -527,6 +528,11 @@ public final class ColgramMasqueVpnService extends VpnService {
                 }
                 fail("VPN-интерфейс WARP закрыт системой");
                 return;
+            }
+            long dcNow = android.os.SystemClock.elapsedRealtime();
+            if (lastDcMapReloadMs == 0L || dcNow < lastDcMapReloadMs || (dcNow - lastDcMapReloadMs) >= 60_000L) {
+                lastDcMapReloadMs = dcNow;
+                try { ColgramTelegramDcAddresses.reloadIfStale(getApplicationContext()); } catch (Throwable ignored) {}
             }
             // CG64 [TOP-3]: Avoid per-heartbeat cm.getAllNetworks() Binder scan when physicalCallback
             // is actively tracking topology and confirms a live physical handle.

@@ -4265,9 +4265,10 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         "            while (currentHttpFileLoadTasksCount < colgramHttpFileTaskCap && !httpFileLoadTasks.isEmpty()) {",
         "ImageLoader.java cap HTTP file load tasks to 4 on cellular / 6 on Wi-Fi",
     )
-    eol_patch_fn(
+    _patch_eol_variants(
+        eol_patch_fn,
         image_loader,
-        """                                if (task.cacheImage.type == ImageReceiver.TYPE_THUMB) {
+        ["""                                if (task.cacheImage.type == ImageReceiver.TYPE_THUMB) {
                                     cacheThumbOutQueue.postRunnable(task, task.cacheImage.priority);
                                 } else {
                                     cacheOutQueue.postRunnable(task, task.cacheImage.priority);
@@ -4275,7 +4276,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                             }
                         });
                     }
-                    long currentTime = SystemClock.elapsedRealtime();""",
+                    long currentTime = SystemClock.elapsedRealtime();"""],
         """                                if (task.cacheImage.type == ImageReceiver.TYPE_THUMB) {
                                     cacheThumbOutQueue.postRunnable(task, task.cacheImage.priority);
                                 } else if (task.cacheImage.imageType == FileLoader.IMAGE_TYPE_LOTTIE) {
@@ -4288,14 +4289,16 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                     }
                     long currentTime = SystemClock.elapsedRealtime();""",
         "ImageLoader.java route Lottie load tasks onto dedicated colgramLottieOutQueue",
+        superseded_marker="colgram-cg74-store-running-task-progress",
     )
-    eol_patch_fn(
+    _patch_eol_variants(
+        eol_patch_fn,
         image_loader,
-        """                        if (thumb != 0) {
+        ["""                        if (thumb != 0) {
                             cacheThumbOutQueue.postRunnable(img.cacheTask, img.priority);
                         } else {
                             img.runningTask = cacheOutQueue.postRunnable(img.cacheTask, img.priority);
-                        }""",
+                        }"""],
         """                        if (thumb != 0) {
                             cacheThumbOutQueue.postRunnable(img.cacheTask, img.priority);
                         } else if (img.imageType == FileLoader.IMAGE_TYPE_LOTTIE) {
@@ -4304,17 +4307,19 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                             img.runningTask = cacheOutQueue.postRunnable(img.cacheTask, img.priority);
                         }""",
         "ImageLoader.java route cached Lottie decodes onto dedicated colgramLottieOutQueue",
+        superseded_marker="colgram-cg74-store-running-task-load",
     )
-    eol_patch_fn(
+    _patch_eol_variants(
+        eol_patch_fn,
         image_loader,
-        """                if (task.cacheImage.type == ImageReceiver.TYPE_THUMB) {
+        ["""                if (task.cacheImage.type == ImageReceiver.TYPE_THUMB) {
                     cacheThumbOutQueue.postRunnable(task, task.cacheImage.priority);
                 } else {
                     cacheOutQueue.postRunnable(task, task.cacheImage.priority);
                 }
             }
         });
-    }""",
+    }"""],
         """                if (task.cacheImage.type == ImageReceiver.TYPE_THUMB) {
                     cacheThumbOutQueue.postRunnable(task, task.cacheImage.priority);
                 } else if (task.cacheImage.imageType == FileLoader.IMAGE_TYPE_LOTTIE) {
@@ -4326,6 +4331,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         });
     }""",
         "ImageLoader.java route post-download Lottie decodes onto dedicated colgramLottieOutQueue",
+        superseded_marker="colgram-cg74-store-running-task-loaded",
     )
     eol_patch_fn(
         image_loader,
@@ -5091,6 +5097,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                 }
                 imageReceiver.setImage(mediaLocation, mediaFilter, colgramPreviewLoc, sizedp + "_" + sizedp, thumbLocation, null, thumbDrawable, document.size, null, document, 1);""",
         "AnimatedEmojiDrawable.java skip redundant remote webp thumb download when local placeholder exists",
+        superseded_marker="colgram-cg74-emoji-svgthumb-check",
     )
     _patch_eol_variants(
         eol_patch_fn,

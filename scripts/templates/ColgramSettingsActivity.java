@@ -193,6 +193,7 @@ public class ColgramSettingsActivity extends BaseFragment {
     private int antiReactionsRow;
     private int maxAnonymityRow;
     private int ghostReadRow;
+    private int ghostAutoFlushRow;
     private int ghostTypingRow;
     private int ghostOnlineRow;
     private int alwaysOnlineRow;
@@ -658,6 +659,7 @@ public class ColgramSettingsActivity extends BaseFragment {
         antiReactionsRow = -1;
         maxAnonymityRow = -1;
         ghostReadRow = -1;
+        ghostAutoFlushRow = -1;
         ghostTypingRow = -1;
         ghostOnlineRow = -1;
         alwaysOnlineRow = -1;
@@ -798,6 +800,7 @@ public class ColgramSettingsActivity extends BaseFragment {
             categoryGuideRow = rowCount++;
             maxAnonymityRow = rowCount++;
             ghostReadRow = rowCount++;
+            ghostAutoFlushRow = rowCount++;
             ghostTypingRow = rowCount++;
             ghostOnlineRow = rowCount++;
             alwaysOnlineRow = rowCount++;
@@ -1587,6 +1590,15 @@ public class ColgramSettingsActivity extends BaseFragment {
                 }
                 ColgramQuickBarView.notifyExternalStateChanged();
                 ColgramBottomBarConfig.notifyStateRefreshed();
+            } else if (position == ghostAutoFlushRow) {
+                boolean val = !ColgramConfig.isGhostAutoFlushOnDisableEnabled();
+                ColgramConfig.setGhostAutoFlushOnDisableEnabled(val);
+                if (val && !ColgramConfig.isGhostReadEnabled()) {
+                    ColgramQuickBarView.flushPendingLocalReadsAllAccounts();
+                }
+                if (view instanceof TextCheckCell) {
+                    ((TextCheckCell) view).setChecked(val);
+                }
             } else if (position == ghostTypingRow) {
                 boolean val = !ColgramConfig.isGhostTypingEnabled();
                 ColgramConfig.setGhostTypingEnabled(val);
@@ -3613,7 +3625,7 @@ public class ColgramSettingsActivity extends BaseFragment {
             int position = holder.getAdapterPosition();
             return position == cloakEnabledRow || position == cloakModelRow || position == sessionHygieneRow ||
                    position == antiDeleteRow || position == antiDeleteSelfRow || position == antiDeleteHighlightRow || position == antiDeleteWipeRow || position == preserveMediaRow || position == antiDeleteMaxMediaRow || position == antiDeleteGroupsChannelsMediaRow || position == autoPinNeverExpireRow || position == editHistoryRow || position == autoHidePhoneRow || position == saveOneTimeMediaRow || position == hideScreenshotNotifyRow || position == forwardNoQuoteRow || position == showMessageSecondsRow || position == showMessageIdRow ||
-                   position == quickBarRow || position == bottomBarRow || position == colgramNotificationsRow || position == antiReactionsRow || position == maxAnonymityRow || position == ghostReadRow || position == ghostTypingRow || position == ghostOnlineRow || position == alwaysOnlineRow || position == observedLastSeenRow || position == presenceWatchlistRow || position == stealthStoriesRow || position == hidePhoneLocalRow || position == contactSyncOptInRow || position == bypassFlagSecureRow || position == confirmCallsRow || position == confirmStickersRow || position == confirmLinksRow ||
+                   position == quickBarRow || position == bottomBarRow || position == colgramNotificationsRow || position == antiReactionsRow || position == maxAnonymityRow || position == ghostReadRow || position == ghostAutoFlushRow || position == ghostTypingRow || position == ghostOnlineRow || position == alwaysOnlineRow || position == observedLastSeenRow || position == presenceWatchlistRow || position == stealthStoriesRow || position == hidePhoneLocalRow || position == contactSyncOptInRow || position == bypassFlagSecureRow || position == confirmCallsRow || position == confirmStickersRow || position == confirmLinksRow ||
                    position == dohRow || position == builtinProxyRow || position == proxyBrowserRow || position == currentProxyRow || position == ipv6BypassRow || position == dcRemapRow || position == excludeStockTgFromVpnRow || position == filterOtherTgAppsRow ||
                    position == ownProxyRow || position == proxyStatusRow || position == relayUrlRow || position == autoProxyRow ||
                    position == sandboxStorageRow || position == accountVaultRow || position == accountExportImportRow || position == liveWallpaperRow || position == menuEffectsRow || position == alwaysBackgroundRow || position == pinnedBgNotificationRow || position == batteryAutostartRow || position == batteryExemptionStatusRow || position == settingsBackupRow ||
@@ -4006,6 +4018,12 @@ public class ColgramSettingsActivity extends BaseFragment {
                     } else if (position == ghostReadRow) {
                         ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_VIOLET, R.drawable.msg_secret);
                         checkCell.setTextAndCheck("Не отправлять отчет о прочтении", ColgramConfig.isGhostReadEnabled(), true);
+                    } else if (position == ghostAutoFlushRow) {
+                        ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_VIOLET, R.drawable.msg_check_s);
+                        checkCell.setColgramWrapTitle(true);
+                        checkCell.setTextAndValueAndCheck("Отправлять прочтения при выходе из невидимки",
+                                "Если выкл., чаты, прочитанные в невидимке, останутся непрочитанными на сервере и в обычном Telegram",
+                                ColgramConfig.isGhostAutoFlushOnDisableEnabled(), true, true);
                     } else if (position == ghostTypingRow) {
                         ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_INDIGO, R.drawable.msg_edit);
                         checkCell.setColgramWrapTitle(true);

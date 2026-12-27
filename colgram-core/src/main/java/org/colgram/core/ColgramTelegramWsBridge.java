@@ -625,6 +625,9 @@ public final class ColgramTelegramWsBridge {
     private static final AtomicBoolean refreshInFlight = new AtomicBoolean(false);
     private static final AtomicInteger spoofSniCursor = new AtomicInteger(0);
     private static final Map<String, List<String>> perHostIps = new ConcurrentHashMap<>();
+    private static final Set<String> singleHostRefreshInFlight =
+            Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private static final Map<String, Long> singleHostRefreshLastAtMs = new ConcurrentHashMap<>();
     private static final Map<String, Long> deprioritizedUntil = new ConcurrentHashMap<>();
     private static final Map<String, Integer> endpointFailStrikes = new ConcurrentHashMap<>();
     private static final Map<String, Long> endpointFailWindowStartMs = new ConcurrentHashMap<>();
@@ -1738,6 +1741,8 @@ public final class ColgramTelegramWsBridge {
         cellularSniCursor = 0;
         spoofSniCursor.set(0);
         perHostIps.clear();
+        singleHostRefreshInFlight.clear();
+        singleHostRefreshLastAtMs.clear();
         clearCooldowns();
         if (runWarmup) {
             warmUp();
@@ -5134,6 +5139,15 @@ public final class ColgramTelegramWsBridge {
         int bucket = bucketFor(dcId, media);
         List<EdgeEndpoint> candidates = buildCandidateEndpoints(dcId, lastWorkingByDc.get(bucket), perHostIps,
                 activeDeprioritizedKeys(monoNow), media, isIncludeIpv6Current());
+        boolean isCell = cellularNetwork || ColgramDpiBypass.isCellularNetwork();
+        int normDc = Obfuscated2FrameSplitter.normalizeDcId(dcId);
+        if (media && isCell && normDc >= 1 && normDc <= 5) {
+            String mediaHost = "kws" + normDc + "-1.web.telegram.org";
+            List<String> cachedMediaIps = perHostIps.get(mediaHost);
+            if (cachedMediaIps == null || cachedMediaIps.isEmpty()) {
+                triggerSingleHostDnsRefreshAsync(mediaHost);
+            }
+        }
         boolean skipBgBulkRefresh = shouldSkipBackgroundCellularBulkDnsRefresh(
                 isForegroundActiveForPrewarm(),
                 ColgramDpiBypass.isCellularNetwork(),
@@ -5229,6 +5243,25 @@ public final class ColgramTelegramWsBridge {
                     if (!skipped.contains(ep.key())) ordered.putIfAbsent(ep.key(), ep);
                 }
             }
+            // When kws{dc}-1 has no cached DNS entry yet, also pair cached kws{dc} IPs with Host: kws{dc}-1
+            // so cellular avatars/stickers never stall waiting for single-host DoH resolution.
+            if (media && normDc >= 1 && normDc <= 5) {
+                String mediaHost = "kws" + normDc + "-1.web.telegram.org";
+                List<String> mediaIps = hostIps.get(mediaHost);
+                if (mediaIps == null || mediaIps.isEmpty()) {
+                    String mainHost = "kws" + normDc + ".web.telegram.org";
+                    List<String> mainIps = hostIps.get(mainHost);
+                    if (mainIps != null) {
+                        for (String ip : mainIps) {
+                            if (ip == null || ip.isEmpty() || "149.154.167.99".equals(ip)) continue;
+                            if (!includeIpv6 && ip.indexOf(':') >= 0) continue;
+                            if (DEFAULT_EDGE_IP.equals(ip) && (!allowShared220 || !isSharedEdgeSniForDc(mediaHost, normDc))) continue;
+                            EdgeEndpoint ep = new EdgeEndpoint(ip, mediaHost);
+                            if (!skipped.contains(ep.key())) ordered.putIfAbsent(ep.key(), ep);
+                        }
+                    }
+                }
+            }
         }
 
         // Live-verified official Telegram WebSocket edge IPv4 (+ IPv6 only when includeIpv6) per DC.
@@ -5319,6 +5352,49 @@ public final class ColgramTelegramWsBridge {
             nextDnsRefreshAllowedAt = now + backoffMs;
         }
         refreshInFlight.set(false);
+    }
+
+    private static void triggerSingleHostDnsRefreshAsync(final String host) {
+        if (host == null || host.isEmpty()) return;
+        long now = System.currentTimeMillis();
+        Long last = singleHostRefreshLastAtMs.get(host);
+        if (last != null && now >= last && (now - last) < DNS_RETRY_BACKOFF_MS) return;
+        if (!singleHostRefreshInFlight.add(host)) return;
+        singleHostRefreshLastAtMs.put(host, now);
+        try {
+            DNS_REFRESH_POOL.execute(() -> {
+                try {
+                    InetAddress[] addrs = ColgramDohResolver.resolveWithIpv6(host);
+                    if (addrs == null || addrs.length == 0) {
+                        addrs = ColgramDohResolver.resolveOrSystem(host);
+                    }
+                    if (addrs != null) {
+                        List<String> v4 = new ArrayList<>();
+                        List<String> v6 = new ArrayList<>();
+                        for (InetAddress a : addrs) {
+                            if (a == null || a.getAddress() == null) continue;
+                            String ip = a.getHostAddress();
+                            if (a.getAddress().length == 4) {
+                                if (!v4.contains(ip)) v4.add(ip);
+                            } else if (a.getAddress().length == 16) {
+                                if (!v6.contains(ip)) v6.add(ip);
+                            }
+                        }
+                        List<String> combined = new ArrayList<>(v4.size() + v6.size());
+                        combined.addAll(v4);
+                        combined.addAll(v6);
+                        if (!combined.isEmpty()) {
+                            perHostIps.put(host, Collections.unmodifiableList(combined));
+                        }
+                    }
+                } catch (Throwable ignored) {
+                } finally {
+                    singleHostRefreshInFlight.remove(host);
+                }
+            });
+        } catch (Throwable rejected) {
+            singleHostRefreshInFlight.remove(host);
+        }
     }
 
     private static void refreshResolvedIps() {

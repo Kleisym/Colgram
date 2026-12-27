@@ -1443,11 +1443,20 @@ def _patch_pillar3_local_read_watermark(repo_path: str, eol_patch_fn) -> None:
                 eol_patch_fn,
                 marker="// colgram-cg64-lru-inv-putmsg",
             )
-        if "// colgram-cg64-lru-inv-read" not in _ms_norm and "                    database.executeFast(String.format(Locale.US, \"UPDATE messages_v2 SET read_state = read_state | 1 WHERE uid = %d AND mid > 0 AND mid <= %d AND read_state IN(0,2) AND out = 0\", key, messageId)).stepThis().dispose();" in _ms_norm:
+        if "// colgram-cg64-lru-inv-read" not in _ms_norm and ("// colgram-cg64-unread-clamp-lru" in _ms_norm or "private final LongSparseIntArray dialogIsForumTyped = new LongSparseIntArray();" in _ms_norm):
+            _read_inv_variants = (
+                "                    database.executeFast(String.format(Locale.US, \"UPDATE messages_v2\" + unreadIndexedBy + \" SET read_state = read_state | 1 WHERE uid = %d AND mid > 0 AND mid <= %d AND read_state IN(0,2) AND out = 0\", key, messageId)).stepThis().dispose();",
+                "                    database.executeFast(String.format(Locale.US, \"UPDATE messages_v2 SET read_state = read_state | 1 WHERE uid = %d AND mid > 0 AND mid <= %d AND read_state IN(0,2) AND out = 0\", key, messageId)).stepThis().dispose();",
+            )
+            _read_inv_old = next((v for v in _read_inv_variants if v in _ms_norm), None)
+            if _read_inv_old is None:
+                raise RuntimeError(
+                    f"read_symbiosis_patches: missing anchor for colgram-cg64-lru-inv-read in {ms_path}"
+                )
             _eol_replace(
                 ms_path,
-                "                    database.executeFast(String.format(Locale.US, \"UPDATE messages_v2 SET read_state = read_state | 1 WHERE uid = %d AND mid > 0 AND mid <= %d AND read_state IN(0,2) AND out = 0\", key, messageId)).stepThis().dispose();",
-                "                    database.executeFast(String.format(Locale.US, \"UPDATE messages_v2 SET read_state = read_state | 1 WHERE uid = %d AND mid > 0 AND mid <= %d AND read_state IN(0,2) AND out = 0\", key, messageId)).stepThis().dispose();\n                    colgramInvalidateClampedUnread(key); // colgram-cg64-lru-inv-read",
+                _read_inv_old,
+                _read_inv_old + "\n                    colgramInvalidateClampedUnread(key); // colgram-cg64-lru-inv-read",
                 "MessagesStorage.markMessagesAsReadInternal invalidate clampedUnread LRU on inbox read update (CG64)",
                 eol_patch_fn,
                 marker="// colgram-cg64-lru-inv-read",

@@ -332,9 +332,6 @@ def _patch_connections_and_presence(repo_path: str, eol_patch_fn) -> None:
             "                    });\n"
             "                }\n"
             "            } else {\n"
-            "                if (ignoreSetOnline) {\n"
-            "                    ignoreSetOnline = false;\n"
-            "                }\n"
             "                if (!ignoreSetOnline && getConnectionsManager().getPauseTime() == 0 && ApplicationLoader.isScreenOn && !ApplicationLoader.mainInterfacePausedStageQueue) {\n"
             "                    if (ApplicationLoader.mainInterfacePausedStageQueueTime != 0 && Math.abs(ApplicationLoader.mainInterfacePausedStageQueueTime - System.currentTimeMillis()) > 1000) {\n"
             "                        if (statusSettingState != 1 && (lastStatusUpdateTime == 0 || Math.abs(System.currentTimeMillis() - lastStatusUpdateTime) >= 55000 || offlineSent)) {\n"
@@ -401,9 +398,6 @@ def _patch_connections_and_presence(repo_path: str, eol_patch_fn) -> None:
             "                    });\n"
             "                }\n"
             "            } else {\n"
-            "                if (ignoreSetOnline) {\n"
-            "                    ignoreSetOnline = false;\n"
-            "                }\n"
             "                if (colgramAlwaysOnline) {\n"
             "                    colgramEnsureAlwaysOnlineTick();\n"
             "                } else {\n"
@@ -2845,6 +2839,7 @@ def _patch_media_edit_history_and_symbiosis(repo_path: str, eol_patch_fn) -> Non
         mc_path,
         "                        getMessagesStorage().setDialogUnread(did, update.unread);\n                        TLRPC.Dialog dialog = dialogs_dict.get(did);",
         (
+            "                        // Colgram S5: clear local read store on cross-device Mark-as-Unread\n"
             "                        if (update.unread && did != 0L) {\n"
             "                            org.colgram.core.ColgramLocalReadStore.clearDialog(ApplicationLoader.applicationContext, currentAccount, did);\n"
             "                        }\n"
@@ -2853,7 +2848,7 @@ def _patch_media_edit_history_and_symbiosis(repo_path: str, eol_patch_fn) -> Non
         ),
         "MessagesController.java S5 clear ColgramLocalReadStore on cross-device Mark-as-Unread",
         eol_patch_fn,
-        marker="org.colgram.core.ColgramLocalReadStore.clearDialog(ApplicationLoader.applicationContext, currentAccount, did);",
+        marker="// Colgram S5: clear local read store on cross-device Mark-as-Unread",
     )
 
     # S7b: Voluntary channel/group leave on another device (chat.left && !chat.kicked) syncs cleanly instead of ghost-retaining

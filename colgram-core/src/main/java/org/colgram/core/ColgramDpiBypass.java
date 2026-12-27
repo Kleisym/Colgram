@@ -4543,7 +4543,11 @@ public class ColgramDpiBypass {
             // HANDSHAKE_SLOTS remain strictly reserved for Main-DC / Push reconnects!
             boolean isPriorityMainDcOrPush = !proxyHop && isTelegramTarget && !isMedia;
             if (call == null && !isPriorityMainDcOrPush) {
-                if (!NON_MAIN_HANDSHAKE_SLOTS.tryAcquire(500L, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                long hsWaitMs = (unifiedTelegram && isMedia)
+                        ? Math.min(1_200L, remainingDialBudgetMs(clientDeadlineMs, safeElapsedRealtime()))
+                        : 500L;
+                if (hsWaitMs <= 0L
+                        || !NON_MAIN_HANDSHAKE_SLOTS.tryAcquire(hsWaitMs, java.util.concurrent.TimeUnit.MILLISECONDS)) {
                     out.write(new byte[]{0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0});
                     out.flush();
                     closeQuietly(client);
@@ -4661,9 +4665,14 @@ public class ColgramDpiBypass {
                     } else if (parallelWsFuture != null && !peekViaL3) {
                         long waitRem = Math.min(ColgramTelegramWsBridge.maxDialWallMs(),
                                 remainingDialBudgetMs(clientDeadlineMs, safeElapsedRealtime()));
+                        boolean parallelTimedOut = false;
                         if (waitRem > 0L) {
                             try {
                                 slowWs = parallelWsFuture.get(waitRem, java.util.concurrent.TimeUnit.MILLISECONDS);
+                            } catch (java.util.concurrent.TimeoutException te) {
+                                parallelTimedOut = true;
+                                discardSpeculativeWsFuture(parallelWsFuture);
+                                parallelWsFuture = null;
                             } catch (Throwable ignored) {
                                 discardSpeculativeWsFuture(parallelWsFuture);
                                 parallelWsFuture = null;
@@ -4677,9 +4686,13 @@ public class ColgramDpiBypass {
                             slowWs = null;
                             discardSpeculativeWsFuture(parallelWsFuture);
                             parallelWsFuture = null;
-                            // CG50 P0-3: Do NOT immediately re-call dialSignedDc on the exact same
-                            // predictedSignedDc after parallelWsFuture already failed/timed out!
-                            if (predictedSignedDc == 0 && hasRemainingDialBudget(clientDeadlineMs)) {
+                            // CG50 P0-3: Fast-fail skips retry on same predictedSignedDc; on TimeoutException
+                            // allow ONE fresh WSS retry if >= 1.5s budget remains before raw TCP fallback.
+                            if (parallelTimedOut && predictedSignedDc != 0
+                                    && remainingDialBudgetMs(clientDeadlineMs, safeElapsedRealtime()) >= 1_500L) {
+                                slowWs = ColgramTelegramWsBridge.dialFreshForDc(
+                                        predictedSignedDc, peekProt, peekFdProt, peekUseProtVpn, clientDeadlineMs);
+                            } else if (predictedSignedDc == 0 && hasRemainingDialBudget(clientDeadlineMs)) {
                                 slowWs = ColgramTelegramWsBridge.dialProtected(
                                         destHost, destPort, peekProt, peekFdProt, isMedia, peekUseProtVpn, clientDeadlineMs);
                             }
@@ -4725,7 +4738,9 @@ public class ColgramDpiBypass {
                 }
                 if (peek.length >= 64 && !looksLikeTlsPrefixOrClientHello(peek)) {
                     int clientRawDc = ColgramTelegramWsBridge.extractRawDcFromObfuscated2(peek, peek.length);
-                    int effectiveSignedDc = ColgramTelegramDcAddresses.resolveEffectiveSignedDc(destHost, clientRawDc);
+                    int effectiveSignedDc = ColgramTelegramDcAddresses.isKnownUnambiguousMediaIp(destHost)
+                            ? predictedSignedDc
+                            : ColgramTelegramDcAddresses.resolveEffectiveSignedDc(destHost, clientRawDc);
                     boolean effectiveMedia = effectiveSignedDc < 0;
                     int effectiveNormDc = Math.abs(effectiveSignedDc);
                     boolean canHotEffective = !peekViaL3 && effectiveNormDc > 0
@@ -4733,6 +4748,7 @@ public class ColgramDpiBypass {
                                     effectiveNormDc, effectiveMedia, sysWideCall, peekUseProtVpn);
                     ColgramTelegramWsBridge.WsSession peekWs = null;
                     boolean parallelFailedSameDc = false;
+                    boolean parallelTimedOutSameDc = false;
                     if (!peekViaL3 && !canHotEffective && parallelWsFuture != null
                             && effectiveSignedDc == predictedSignedDc) {
                         long waitRem = Math.min(ColgramTelegramWsBridge.maxDialWallMs(),
@@ -4740,6 +4756,10 @@ public class ColgramDpiBypass {
                         if (waitRem > 0L) {
                             try {
                                 peekWs = parallelWsFuture.get(waitRem, java.util.concurrent.TimeUnit.MILLISECONDS);
+                            } catch (java.util.concurrent.TimeoutException te) {
+                                parallelTimedOutSameDc = true;
+                                discardSpeculativeWsFuture(parallelWsFuture);
+                                parallelWsFuture = null;
                             } catch (Throwable ignored) {
                                 discardSpeculativeWsFuture(parallelWsFuture);
                                 parallelWsFuture = null;
@@ -4753,7 +4773,7 @@ public class ColgramDpiBypass {
                             peekWs = null;
                             discardSpeculativeWsFuture(parallelWsFuture);
                             parallelWsFuture = null;
-                            parallelFailedSameDc = true;
+                            parallelFailedSameDc = !parallelTimedOutSameDc;
                         } else {
                             parallelWsFuture = null;
                         }
@@ -4761,8 +4781,12 @@ public class ColgramDpiBypass {
                         discardSpeculativeWsFuture(parallelWsFuture);
                         parallelWsFuture = null;
                     }
-                    // CG50 P0-3: Skip re-calling dialSignedDc when parallelWsFuture already failed on the same effectiveSignedDc!
-                    if (peekWs == null && !parallelFailedSameDc && hasRemainingDialBudget(clientDeadlineMs)) {
+                    // CG50 P0-3: Skip re-calling dialSignedDc when parallelWsFuture fast-failed on the same
+                    // effectiveSignedDc; allow ONE fresh WSS retry on TimeoutException with >= 1.5s remaining.
+                    boolean allowTimeoutRetry = parallelTimedOutSameDc
+                            && remainingDialBudgetMs(clientDeadlineMs, safeElapsedRealtime()) >= 1_500L;
+                    if (peekWs == null && (!parallelFailedSameDc || allowTimeoutRetry)
+                            && (allowTimeoutRetry || (!parallelTimedOutSameDc && hasRemainingDialBudget(clientDeadlineMs)))) {
                         if (effectiveMedia && !canHotEffective && !peekViaL3) {
                             long slotWaitMs = Math.min(BULK_MEDIA_DIAL_WAIT_MS,
                                     remainingDialBudgetMs(clientDeadlineMs, safeElapsedRealtime()));
@@ -4781,7 +4805,10 @@ public class ColgramDpiBypass {
                             }
                         }
                         try {
-                            if (hasRemainingDialBudget(clientDeadlineMs)) {
+                            if (allowTimeoutRetry) {
+                                peekWs = ColgramTelegramWsBridge.dialFreshForDc(
+                                        effectiveSignedDc, peekProt, peekFdProt, peekUseProtVpn, clientDeadlineMs);
+                            } else if (hasRemainingDialBudget(clientDeadlineMs)) {
                                 peekWs = peekViaL3
                                         ? dialWssViaL3RelayCascade(destHost, destPort, effectiveMedia, peekProt, clientDeadlineMs)
                                         : ColgramTelegramWsBridge.dialSignedDc(

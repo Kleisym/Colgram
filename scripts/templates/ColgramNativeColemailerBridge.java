@@ -5375,6 +5375,7 @@ public final class ColgramNativeColemailerBridge {
         ColgramShieldConfig.init(ApplicationLoader.applicationContext);
         boolean autoClearOn = ColgramShieldConfig.isAntiPingAutoClearServerMentionsEnabled();
         boolean ghostOn = ColgramHookHandler.shouldPreventReadReceipt(dialogId);
+        boolean ghostOfflineOn = ColgramHookHandler.shouldStayOffline();
         // Always persist suppressed mention IDs locally even when Ghost Read is OFF.
         for (int i = 0, n = ids.size(); i < n; i++) {
             Integer id = ids.get(i);
@@ -5383,9 +5384,26 @@ public final class ColgramNativeColemailerBridge {
                         ApplicationLoader.applicationContext, account, dialogId, id);
             }
         }
-        if (!explicitUserAction && ghostOn && !autoClearOn) return;
+        if (!explicitUserAction && (ghostOn || ghostOfflineOn)) {
+            final MessagesStorage msLocal = MessagesStorage.getInstance(account);
+            if (msLocal != null) {
+                try {
+                    for (int i = 0, n = ids.size(); i < n; i++) {
+                        Integer id = ids.get(i);
+                        if (id == null || id <= 0) continue;
+                        msLocal.markMentionMessageAsRead(dialogId, id, dialogId);
+                    }
+                } catch (Throwable tr) {
+                    logAntiPingError("mark_local_mention", tr);
+                }
+            }
+            if (autoClearOn) {
+                logAntiPingDebug("suppressed auto-clear mention RPC under Ghost Mode did=" + dialogId + " ids=" + ids.size());
+            }
+            return;
+        }
         final List<Integer> idsCopy = new ArrayList<>(ids);
-        final boolean allowInGhost = explicitUserAction || autoClearOn;
+        final boolean allowInGhost = explicitUserAction;
         Runnable dispatch = () -> {
             MessagesController mc = MessagesController.getInstance(account);
             if (mc == null) return;
@@ -5455,6 +5473,9 @@ public final class ColgramNativeColemailerBridge {
             };
 
             Runnable send = () -> {
+                if (!explicitUserAction && (ColgramHookHandler.shouldPreventReadReceipt(dialogId) || ColgramHookHandler.shouldStayOffline())) {
+                    return;
+                }
                 if (isChannel && inputChannel != null) {
                     TLRPC.TL_channels_readMessageContents req = new TLRPC.TL_channels_readMessageContents();
                     req.channel = inputChannel;

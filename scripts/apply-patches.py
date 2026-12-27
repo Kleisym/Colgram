@@ -531,38 +531,12 @@ def inject_hooks(repo_path):
         "MessagesController Ghost Typing Suppression (String)"
     )
 
-    # 6f. MessagesController.java -> Ghost mode: actually keep the account offline.
-    #
-    # THIS PATCH WAS MISSING, and its absence is the whole reason "invisibility works
-    # badly". ColgramGhostMode.shouldStayOffline() has existed from the start but NOTHING
-    # called it — the hook was dead code. Read-receipt and typing suppression do not help
-    # at all if the account still broadcasts presence.
-    #
-    # Telegram's real online signal is the account.updateStatus RPC: `offline = false` is
-    # what flips you to "online" for every contact. It is sent on screen-on / app
-    # foreground and re-sent at most every 55 seconds, so a user who looks invisible in
-    # the UI is in fact broadcasting presence the entire time.
-    #
-    # There is no setOnline() helper, so the correct lever is the `ignoreSetOnline` flag
-    # that already guards this whole block (line 10527): it is exactly the "do not touch
-    # presence right now" switch Telegram uses itself. With ghost-online ON we set it
-    # before the check, so neither the `offline = false` nor the `offline = true` branch
-    # runs and the account keeps whatever state it last had — nobody sees us come online.
-    # When OFF, behaviour is verbatim upstream.
-    patch_file(
-        messages_controller,
-        """        if (getUserConfig().isClientActivated()) {
-            if (!ignoreSetOnline && getConnectionsManager().getPauseTime() == 0 && ApplicationLoader.isScreenOn && !ApplicationLoader.mainInterfacePausedStageQueue) {""",
-        """        if (getUserConfig().isClientActivated()) {
-            if (org.colgram.core.ColgramHookHandler.shouldStayOffline()) {
-                // Ghost mode: never announce presence. ignoreSetOnline is the same latch
-                // Telegram uses internally to suppress the updateStatus RPC entirely, so
-                // neither the online nor the offline branch below will run.
-                ignoreSetOnline = true;
-            }
-            if (!ignoreSetOnline && getConnectionsManager().getPauseTime() == 0 && ApplicationLoader.isScreenOn && !ApplicationLoader.mainInterfacePausedStageQueue) {""",
-        "MessagesController Ghost Online Suppression"
-    )
+    # 6f. MessagesController.java -> Ghost mode online suppression:
+    # Do NOT set `ignoreSetOnline = true;` here — upstream VoIP owns `ignoreSetOnline`,
+    # and setting it blocks ChatActivity.updateMessagesVisiblePart() from calling
+    # markDialogAsRead() under Ghost Mode (CG74 P0 fix). Ghost Offline is enforced
+    # directly via ColgramHookHandler.shouldStayOffline() in updateTimerProc() and
+    # ConnectionsManager.colgramShouldDropFirewallRequest().
 
     # 6b. MessagesController.java -> Anti-Delete at the REAL removal site.
     #
@@ -22168,7 +22142,6 @@ def inject_cg47_ghost_hardening_patches(repo_path):
         new_timer_ghost = (
             "                // colgram-cg47-timer-ghost-unified\n"
             "                // colgram-cg68-ghost-no-uncond-offline\n"
-            "                ignoreSetOnline = true;\n"
             "                if (statusSettingState != 2 && colgramPendingGhostOfflineResend) {\n"
             "                    sendColgramGhostOfflineNow();\n"
             "                }"
@@ -22205,7 +22178,6 @@ def inject_cg47_ghost_hardening_patches(repo_path):
             "        if (!getUserConfig().isClientActivated() || !org.colgram.core.ColgramHookHandler.shouldStayOffline()) {\n"
             "            return;\n"
             "        }\n"
-            "        ignoreSetOnline = true;\n"
             "        if (!colgramPendingGhostOfflineResend) {\n"
             "            return;\n"
             "        }\n"
@@ -24589,6 +24561,10 @@ def main():
     inject_cg71_presence_power_patches(target_repo, eol_patch_fn=_patch_file_eol)
     from cg72_pin_reorder_ui_patches import apply as inject_cg72_pin_reorder_ui_patches
     inject_cg72_pin_reorder_ui_patches(target_repo, eol_patch_fn=_patch_file_eol)
+    from cg74_media_reliability_patches import apply as inject_cg74_media_reliability_patches
+    inject_cg74_media_reliability_patches(target_repo, eol_patch_fn=_patch_file_eol)
+    from cg74_ghost_read_patches import apply as inject_cg74_ghost_read_patches
+    inject_cg74_ghost_read_patches(target_repo, eol_patch_fn=_patch_file_eol)
     _cg65_mc_superseded = (
         ("MessagesController.getChannelDifference seed observed presence & pre-filter mentions before UI dispatch (CG30)", "COLGRAM_CG65_ANTIPING_CHDIFF_CHATS = 1"),
         ("MessagesController.getDifference seed observed presence & pre-filter mentions before UI dispatch (CG30)", "COLGRAM_CG65_ANTIPING_DIFF_CHATS_CALL = 1"),

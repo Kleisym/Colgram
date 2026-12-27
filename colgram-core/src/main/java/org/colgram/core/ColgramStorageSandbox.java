@@ -30,6 +30,8 @@ public class ColgramStorageSandbox {
 
     private static volatile File sandboxRoot;
     private static volatile File cacheRoot;
+    private static volatile boolean rootResolved;
+    private static volatile String resolvedConfigKey;
     private static final java.util.concurrent.ConcurrentHashMap<Integer, File> sandboxedDirCache =
             new java.util.concurrent.ConcurrentHashMap<>();
     private static volatile File sandboxedDirCacheRoot;
@@ -51,62 +53,85 @@ public class ColgramStorageSandbox {
         cachedShadowPreviewsFilesDir = null;
     }
 
-    public static void init(Context context) {
-        if (context == null) return;
-        final Context appCtx = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+    private static boolean isExternalStorageMounted(File externalBase) {
+        if (externalBase == null) return false;
+        try {
+            String state = android.os.Build.VERSION.SDK_INT >= 21
+                    ? Environment.getExternalStorageState(externalBase)
+                    : Environment.getExternalStorageState();
+            return state == null || Environment.MEDIA_MOUNTED.equals(state);
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
 
-        // Deterministic, single-root binding on the calling thread: never flip mid-startup
-        // to public Environment.DIRECTORY_DOCUMENTS (which caused split-brain paths and leaked
-        // cached media into Android's MediaStore / Gallery).
-        final String rawName = ColgramConfig.getCustomStorageDir();
-        final String name = (rawName == null || rawName.trim().isEmpty()) ? "Colgram" : rawName.trim();
-        final boolean sandboxOn = ColgramConfig.isSandboxStorageEnabled();
+    private static File resolveEffectiveRootLocked(Context appCtx, boolean sandboxOn, String name) {
         File externalBase = null;
         try {
             externalBase = appCtx.getExternalFilesDir(null);
         } catch (Throwable ignored) {}
-
-        File baseDir = externalBase != null ? externalBase : appCtx.getFilesDir();
-        final File candidateRoot = sandboxOn
-                ? (baseDir != null ? new File(baseDir, name) : null)
-                : baseDir;
-        final File resolvedRoot = candidateRoot;
-        final File resolvedCache = resolvedRoot != null
-                ? new File(resolvedRoot, "Cache")
-                : new File(appCtx.getCacheDir(), "Colgram");
-
-        synchronized (ColgramStorageSandbox.class) {
-            invalidateResolvedDirCaches();
-            sandboxRoot = resolvedRoot;
-            cacheRoot = resolvedCache;
-            sandboxedDirCacheRoot = resolvedRoot;
+        File externalCandidate = externalBase != null
+                ? (sandboxOn ? new File(externalBase, name) : externalBase)
+                : null;
+        if (externalCandidate != null
+                && isExternalStorageMounted(externalBase)
+                && canUseRootFast(externalCandidate)) {
+            return externalCandidate;
         }
 
-        // Run write-probe fallback, .nomedia creation & MediaScanner silencing strictly off the UI thread.
+        File internalBase = null;
+        try {
+            internalBase = appCtx.getFilesDir();
+        } catch (Throwable ignored) {}
+        File internalCandidate = internalBase != null
+                ? (sandboxOn ? new File(internalBase, name) : internalBase)
+                : null;
+        if (internalCandidate != null && canUseRootFast(internalCandidate)) {
+            return internalCandidate;
+        }
+        return internalCandidate != null ? internalCandidate : externalCandidate;
+    }
+
+    public static void init(Context context) {
+        if (context == null) return;
+        final Context appCtx = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+
+        // Deterministic, single-root binding resolved once under lock before any caller receives a path:
+        // never flip mid-startup between external storage and internal filesDir, and never fall back
+        // to public Environment.DIRECTORY_DOCUMENTS (which leaked cached media into MediaStore).
+        final String rawName = ColgramConfig.getCustomStorageDir();
+        final String name = (rawName == null || rawName.trim().isEmpty()) ? "Colgram" : rawName.trim();
+        final boolean sandboxOn = ColgramConfig.isSandboxStorageEnabled();
+        final String configKey = (sandboxOn ? "1:" : "0:") + name;
+
+        final File effectiveRoot;
+        final File effectiveCache;
+        synchronized (ColgramStorageSandbox.class) {
+            if (rootResolved && sandboxRoot != null && cacheRoot != null && configKey.equals(resolvedConfigKey)) {
+                return;
+            }
+            effectiveRoot = resolveEffectiveRootLocked(appCtx, sandboxOn, name);
+            effectiveCache = effectiveRoot != null
+                    ? new File(effectiveRoot, "Cache")
+                    : new File(appCtx.getCacheDir(), "Colgram");
+            boolean changed = !samePath(sandboxRoot, effectiveRoot) || !samePath(cacheRoot, effectiveCache);
+            if (changed) {
+                invalidateResolvedDirCaches();
+            }
+            sandboxRoot = effectiveRoot;
+            cacheRoot = effectiveCache;
+            sandboxedDirCacheRoot = effectiveRoot;
+            resolvedConfigKey = configKey;
+            rootResolved = effectiveRoot != null && effectiveCache != null;
+        }
+
+        // Run .nomedia creation, storage index init & MediaScanner silencing strictly off the UI thread.
+        // Background setup must never mutate sandboxRoot or cacheRoot after publication.
         Thread t = new Thread(() -> {
             try {
                 android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
             } catch (Throwable ignored) {}
             try {
-                File effectiveRoot = resolvedRoot;
-                File effectiveCache = resolvedCache;
-                if (effectiveRoot != null && !canUseRootFast(effectiveRoot)) {
-                    File internalFallback = sandboxOn
-                            ? new File(appCtx.getFilesDir(), name)
-                            : appCtx.getFilesDir();
-                    if (internalFallback != null && canUseRootFast(internalFallback)) {
-                        effectiveRoot = internalFallback;
-                        effectiveCache = new File(effectiveRoot, "Cache");
-                        synchronized (ColgramStorageSandbox.class) {
-                            if (sandboxRoot == resolvedRoot) {
-                                invalidateResolvedDirCaches();
-                                sandboxRoot = effectiveRoot;
-                                cacheRoot = effectiveCache;
-                                sandboxedDirCacheRoot = effectiveRoot;
-                            }
-                        }
-                    }
-                }
                 ensureDirWithNoMedia(effectiveRoot);
                 ensureDirWithNoMedia(effectiveCache);
                 if (effectiveCache != null && cacheRoot == effectiveCache) {
@@ -125,6 +150,12 @@ public class ColgramStorageSandbox {
         }, "colgram-sandbox-init");
         t.setDaemon(true);
         t.start();
+    }
+
+    private static boolean samePath(File a, File b) {
+        if (a == b) return true;
+        if (a == null || b == null) return false;
+        return a.getAbsolutePath().equals(b.getAbsolutePath());
     }
 
     /** Cached background root readiness check; only writes a probe file if the directory had to be created. */
@@ -292,17 +323,20 @@ public class ColgramStorageSandbox {
     }
 
     public static File getSandboxRootDir(Context context) {
-        if (sandboxRoot == null && context != null) {
+        File root = sandboxRoot;
+        if (root == null && context != null) {
             init(context);
+            root = sandboxRoot;
         }
-        return sandboxRoot;
+        return root;
     }
 
     public static File getCacheRootDir(Context context) {
-        if (cacheRoot == null && context != null) {
-            init(context);
-        }
         File c = cacheRoot;
+        if (c == null && context != null) {
+            init(context);
+            c = cacheRoot;
+        }
         if (c != null && ensuredCacheRootFile != c) {
             ensureDirWithNoMedia(c);
             if (cacheRoot == c) {
@@ -485,8 +519,9 @@ public class ColgramStorageSandbox {
             String canonicalPath = new File(path).getCanonicalPath();
             boolean inRoot = canonicalPath.equals(canonicalRoot)
                     || canonicalPath.startsWith(canonicalRoot + File.separator);
-            if (cacheRoot == null) return inRoot;
-            String canonicalCache = cacheRoot.getCanonicalPath();
+            File c = cacheRoot;
+            if (c == null) return inRoot;
+            String canonicalCache = c.getCanonicalPath();
             return inRoot || canonicalPath.equals(canonicalCache)
                     || canonicalPath.startsWith(canonicalCache + File.separator);
         } catch (Exception e) {
