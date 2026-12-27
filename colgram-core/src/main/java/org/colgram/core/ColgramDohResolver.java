@@ -77,6 +77,12 @@ public final class ColgramDohResolver {
     private static final int TRAFFIC_TAG_DOH = 0x4347_0200;
     private static final long DOMESTIC_UDP_COOLDOWN_MS = 300_000L;
     private static volatile long domesticUdpBlockedUntil = 0L;
+    private static final long GOOGLE_ECS_BACKOFF_MS = 5L * 60_000L;
+    private static final long GOOGLE_ECS_SLOW_MARGIN_MS = 250L;
+    private static final int GOOGLE_ECS_SLOW_STREAK_LIMIT = 2;
+    private static volatile long googleEcsBackoffUntilMs = 0L;
+    private static final java.util.concurrent.atomic.AtomicInteger googleEcsSlowOrFailStreak =
+            new java.util.concurrent.atomic.AtomicInteger(0);
     private static volatile Boolean activePhysicalNetworkIpv6 = null;
 
     interface DomesticUdpProbe {
@@ -927,6 +933,8 @@ public final class ColgramDohResolver {
         clearConnectionPool();
         swrLastRefreshAt.clear();
         domesticUdpBlockedUntil = 0L;
+        googleEcsBackoffUntilMs = 0L;
+        googleEcsSlowOrFailStreak.set(0);
         lastCriticalPrefetchAt = 0L;
         lastResolver = null;
         lastWorkingEndpoint = null;
@@ -1257,6 +1265,36 @@ public final class ColgramDohResolver {
         return buildHealthyCandidates(null, System.currentTimeMillis(), true, prefersEcsDns(hostname));
     }
 
+    static boolean isGoogleEcsBackedOff(long nowMs) {
+        return nowMs < googleEcsBackoffUntilMs;
+    }
+
+    static long googleEcsBackoffUntilForTest() {
+        return googleEcsBackoffUntilMs;
+    }
+
+    static void resetGoogleEcsBackoffForTest() {
+        googleEcsBackoffUntilMs = 0L;
+        googleEcsSlowOrFailStreak.set(0);
+    }
+
+    static void recordGoogleEcsFastWin() {
+        googleEcsSlowOrFailStreak.set(0);
+        googleEcsBackoffUntilMs = 0L;
+    }
+
+    static void recordGoogleEcsFailure(long nowMs) {
+        googleEcsSlowOrFailStreak.set(0);
+        googleEcsBackoffUntilMs = nowMs + GOOGLE_ECS_BACKOFF_MS;
+    }
+
+    static void recordGoogleEcsSlowLoss(long nowMs) {
+        if (googleEcsSlowOrFailStreak.incrementAndGet() >= GOOGLE_ECS_SLOW_STREAK_LIMIT) {
+            googleEcsSlowOrFailStreak.set(0);
+            googleEcsBackoffUntilMs = nowMs + GOOGLE_ECS_BACKOFF_MS;
+        }
+    }
+
     /**
      * Forwards a raw RFC 1035 wire-format DNS query through resilient multi-provider DoH/DoT (with
      * Google ECS prioritization for YouTube/GoogleVideo/Discord Media, pinned fastest server +
@@ -1270,17 +1308,19 @@ public final class ColgramDohResolver {
         long now = System.currentTimeMillis();
         String queryHost = extractQueryHostname(wireQuery);
         boolean preferGoogleEcs = prefersEcsDns(queryHost);
+        boolean useGoogleEcs = preferGoogleEcs && !isGoogleEcsBackedOff(now);
         boolean isProtected = (sockProtector != null || fdProtector != null
                 || ColgramDpiBypass.activeSystemDpiVpn() != null);
         boolean allowIpv6 = hasRoutableIpv6ForCurrentSocket(isProtected);
 
-        // 1. Fast path: try the pinned last-working DoH/DoT provider first (<150ms typical),
-        //    but never short-circuit ECS-sensitive media/video hosts onto a non-ECS resolver!
+        // 1. Fast path: try the pinned last-working DoH/DoT provider first (<150ms typical).
+        //    When Google ECS is backed off (slow/failed), Shorts rr*.googlevideo.com lookups
+        //    hit the warm pooled pinned DoH socket directly with zero wasted TLS handshakes.
         Endpoint pinned = lastWorkingEndpoint;
         Endpoint pinnedTried = null;
         if (pinned != null && !isCut(pinned.key(), now)
                 && (allowIpv6 || pinned.ip.indexOf(':') < 0)
-                && (!preferGoogleEcs || "google".equals(pinned.providerGroup))) {
+                && (!useGoogleEcs || "google".equals(pinned.providerGroup))) {
             pinnedTried = pinned;
             try {
                 long fastDeadline = System.currentTimeMillis() + (cellularNetwork ? 2000L : 1400L);
@@ -1298,7 +1338,7 @@ public final class ColgramDohResolver {
         }
 
         // 2. Concurrent waves across healthy providers (RU Comss/Yandex Wave-0 on strict L3, then Google ECS / 3-way diverse)
-        List<Endpoint> remaining = buildHealthyCandidates(pinnedTried, now, false, preferGoogleEcs, allowIpv6);
+        List<Endpoint> remaining = buildHealthyCandidates(pinnedTried, now, false, useGoogleEcs, allowIpv6);
         java.util.Set<String> triedKeys = new java.util.HashSet<>();
         if (pinnedTried != null) triedKeys.add(pinnedTried.key());
 
@@ -1323,7 +1363,7 @@ public final class ColgramDohResolver {
         int waveWidth = computeDohWaveWidth(cellularNetwork, powerThrottled, inFg);
         int maxWaves = computeDohMaxWaves(powerThrottled, inFg);
 
-        if (preferGoogleEcs) {
+        if (useGoogleEcs) {
             List<Endpoint> ecsWave = extractGoogleWave(remaining, waveWidth);
             // CG68: Never stall 1.6-2.2s on Google-only ECS when RU ISPs throttle 8.8.8.8 —
             // include fastest non-Google backup alongside Google ECS with tight 850ms/1150ms preference window.
@@ -1337,7 +1377,7 @@ public final class ColgramDohResolver {
                     remaining.remove(pinned);
                 }
                 byte[] ecsReply = raceEndpointsWave(ecsWave, wireQuery, sockProtector, fdProtector,
-                        cellularNetwork ? 1150L : 850L, 0);
+                        cellularNetwork ? 1150L : 850L, 0, true);
                 if (ecsReply != null && ecsReply.length >= 12) {
                     return ecsReply;
                 }
@@ -1498,24 +1538,39 @@ public final class ColgramDohResolver {
                                             final SocketProtector sockProtector,
                                             final ColgramNativeDesync.FdProtector fdProtector,
                                             final long deadlineMs, final int requireQtype) {
+        return raceEndpointsWave(wave, wireQuery, sockProtector, fdProtector, deadlineMs, requireQtype, false);
+    }
+
+    private static byte[] raceEndpointsWave(final List<Endpoint> wave, final byte[] wireQuery,
+                                            final SocketProtector sockProtector,
+                                            final ColgramNativeDesync.FdProtector fdProtector,
+                                            final long deadlineMs, final int requireQtype,
+                                            final boolean trackGoogleEcs) {
         if (wave == null || wave.isEmpty()) return null;
         final long deadlineAt = System.currentTimeMillis() + deadlineMs;
         if (wave.size() == 1) {
             Endpoint ep = wave.get(0);
+            boolean epIsGoogle = "google".equals(ep.providerGroup);
             try {
                 byte[] reply = queryWire(ep, wireQuery, sockProtector, fdProtector, deadlineAt, null);
                 if (reply != null && reply.length >= 12) {
                     cutUntil.remove(ep.key());
                     lastWorkingEndpoint = ep;
                     lastResolver = ep.key();
+                    if (trackGoogleEcs && epIsGoogle) recordGoogleEcsFastWin();
                     return reply;
                 }
             } catch (Throwable ignored) {}
             markCut(ep.key(), System.currentTimeMillis());
+            if (trackGoogleEcs && epIsGoogle) recordGoogleEcsFailure(System.currentTimeMillis());
             return null;
         }
 
         final java.util.concurrent.atomic.AtomicReference<byte[]> winner = new java.util.concurrent.atomic.AtomicReference<>();
+        final java.util.concurrent.atomic.AtomicReference<Endpoint> winnerEp = new java.util.concurrent.atomic.AtomicReference<>();
+        final java.util.concurrent.atomic.AtomicLong winnerAtMs = new java.util.concurrent.atomic.AtomicLong(0L);
+        final java.util.concurrent.atomic.AtomicBoolean googleWon = new java.util.concurrent.atomic.AtomicBoolean(false);
+        final java.util.concurrent.atomic.AtomicBoolean slowLossRecorded = new java.util.concurrent.atomic.AtomicBoolean(false);
         final java.util.concurrent.atomic.AtomicReference<byte[]> emptyValidReply = new java.util.concurrent.atomic.AtomicReference<>();
         final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
         final java.util.concurrent.atomic.AtomicInteger remaining = new java.util.concurrent.atomic.AtomicInteger(wave.size());
@@ -1523,11 +1578,16 @@ public final class ColgramDohResolver {
                 java.util.Collections.synchronizedList(new ArrayList<java.net.Socket>(wave.size()));
 
         for (final Endpoint ep : wave) {
+            final boolean epIsGoogle = "google".equals(ep.providerGroup);
             try {
                 DOH_RACE_POOL.execute(() -> {
                     try {
-                        if (winner.get() != null) return;
-                        byte[] reply = queryWire(ep, wireQuery, sockProtector, fdProtector, deadlineAt, activeSockets);
+                        if (winner.get() != null && !(trackGoogleEcs && epIsGoogle)) return;
+                        // Keep Google sockets outside activeSockets during ECS tracking so a fast pinned win
+                        // returns immediately without aborting Google's latency/failure measurement (bounded by deadlineAt).
+                        java.util.List<java.net.Socket> cancelList = (trackGoogleEcs && epIsGoogle) ? null : activeSockets;
+                        byte[] reply = queryWire(ep, wireQuery, sockProtector, fdProtector, deadlineAt, cancelList);
+                        long doneAt = System.currentTimeMillis();
                         if (reply != null && reply.length >= 12) {
                             cutUntil.remove(ep.key());
                             boolean acceptable = true;
@@ -1538,9 +1598,27 @@ public final class ColgramDohResolver {
                             }
                             if (acceptable) {
                                 if (winner.compareAndSet(null, reply)) {
+                                    winnerEp.set(ep);
+                                    winnerAtMs.set(doneAt);
                                     lastWorkingEndpoint = ep;
                                     lastResolver = ep.key();
+                                    if (trackGoogleEcs && epIsGoogle) {
+                                        googleWon.set(true);
+                                        recordGoogleEcsFastWin();
+                                    }
                                     latch.countDown();
+                                } else if (trackGoogleEcs && epIsGoogle && !googleWon.get()) {
+                                    Endpoint winEp = winnerEp.get();
+                                    if (winEp != null && !"google".equals(winEp.providerGroup)) {
+                                        long winAt = winnerAtMs.get();
+                                        if (winAt > 0L && (doneAt - winAt) > GOOGLE_ECS_SLOW_MARGIN_MS) {
+                                            if (slowLossRecorded.compareAndSet(false, true)) {
+                                                recordGoogleEcsSlowLoss(doneAt);
+                                            }
+                                        } else {
+                                            googleEcsSlowOrFailStreak.set(0);
+                                        }
+                                    }
                                 }
                                 return;
                             }
@@ -1548,10 +1626,17 @@ public final class ColgramDohResolver {
                             emptyValidReply.compareAndSet(null, reply);
                             return;
                         }
-                        markCut(ep.key(), System.currentTimeMillis());
+                        markCut(ep.key(), doneAt);
+                        if (trackGoogleEcs && epIsGoogle && !googleWon.get()) {
+                            recordGoogleEcsFailure(doneAt);
+                        }
                     } catch (Throwable ignored) {
+                        long failAt = System.currentTimeMillis();
                         if (winner.get() == null) {
-                            markCut(ep.key(), System.currentTimeMillis());
+                            markCut(ep.key(), failAt);
+                        }
+                        if (trackGoogleEcs && epIsGoogle && !googleWon.get()) {
+                            recordGoogleEcsFailure(failAt);
                         }
                     } finally {
                         if (remaining.decrementAndGet() == 0) {

@@ -87,7 +87,7 @@ public final class MasqueIdentityStore {
     private static final long CERT_REFRESH_MARGIN_MS = 10L * 60_000L;
     private static final int MAX_HTTP_BODY_BYTES = 262_144;
     private static final int API_RACE_WAVE_SIZE = 3;
-    private static final long[] API_RACE_STAGGER_MS = {0L, 150L, 300L};
+    private static final long[] API_RACE_STAGGER_MS = {0L, 0L, 0L};
 
     public static final String[] CF_API_IPS = {
             "8.47.69.0", "8.6.112.0", "162.159.143.174", "172.66.3.170",
@@ -198,6 +198,34 @@ public final class MasqueIdentityStore {
                 this.liveCert = minted;
                 return minted;
             }
+        }
+    }
+
+    /**
+     * Fast check indicating whether a cached MASQUE identity exists in memory or preferences,
+     * without parsing keys or minting X.509 certificates.
+     */
+    public static boolean hasCachedIdentity(Context ctx) {
+        if (cachedIdentity != null) {
+            return true;
+        }
+        if (ctx == null) {
+            return false;
+        }
+        return hasIdentityKeysInPrefs(ctx, PREFS_MASQUE)
+                || hasIdentityKeysInPrefs(ctx, PREFS_LEGACY);
+    }
+
+    private static boolean hasIdentityKeysInPrefs(Context ctx, String prefsName) {
+        try {
+            SharedPreferences prefs = ctx.getSharedPreferences(prefsName, Context.MODE_PRIVATE);
+            if (prefs == null) return false;
+            return !isBlank(org.colgram.core.ColgramConfig.safeGetString(prefs, KEY_H2_PRIV_B64, null))
+                    && !isBlank(org.colgram.core.ColgramConfig.safeGetString(prefs, KEY_H2_PUB_B64, null))
+                    && !isBlank(org.colgram.core.ColgramConfig.safeGetString(prefs, KEY_H2_PEER_SPKI_B64, null))
+                    && !isBlank(org.colgram.core.ColgramConfig.safeGetString(prefs, KEY_H2_TUNNEL_V4, null));
+        } catch (Throwable ignored) {
+            return false;
         }
     }
 
@@ -485,9 +513,10 @@ public final class MasqueIdentityStore {
                 + "\"tunnel_type\":\"wireguard\""
                 + "}";
 
-        String regResp = callCloudflareApi(
+        ApiCallResult regResult = callCloudflareApiWithWinner(
                 "enrol-post", "POST", "/v0a4471/reg", null, regBody,
-                deadlineNs, protect, cancelled, activeSockets, allowParallelWave);
+                deadlineNs, protect, cancelled, activeSockets, allowParallelWave, null, null);
+        String regResp = regResult.body;
         if (isCancelled(cancelled)) {
             throw new IOException("phase=cancelled WARP MASQUE enrolment cancelled after POST");
         }
@@ -508,9 +537,11 @@ public final class MasqueIdentityStore {
                 + "\"key_type\":\"secp256r1\","
                 + "\"tunnel_type\":\"masque\""
                 + "}";
-        String patchResp = callCloudflareApi(
+        ApiCallResult patchResult = callCloudflareApiWithWinner(
                 "enrol-patch", "PATCH", "/v0a4471/reg/" + accountId, token, patchBody,
-                deadlineNs, protect, cancelled, activeSockets, allowParallelWave);
+                deadlineNs, protect, cancelled, activeSockets, allowParallelWave,
+                regResult.ip, regResult.mode);
+        String patchResp = patchResult.body;
 
         String v4Str = extractInterfaceIpv4(patchResp);
         Integer parsedIp = parseIpv4HostOrder(v4Str);
@@ -551,10 +582,25 @@ public final class MasqueIdentityStore {
                 tunnelIpv6, v6Str);
     }
 
-    private static List<String> buildApiIpOrder() {
-        List<String> order = new ArrayList<>(CF_API_IPS.length + 1);
+    private static final class ApiCallResult {
+        final String body;
+        final String ip;
+        final MasqueTlsDialer.TlsMode mode;
+
+        ApiCallResult(String body, String ip, MasqueTlsDialer.TlsMode mode) {
+            this.body = body;
+            this.ip = ip;
+            this.mode = mode;
+        }
+    }
+
+    private static List<String> buildApiIpOrder(String preferredIp) {
+        List<String> order = new ArrayList<>(CF_API_IPS.length + 2);
+        if (!isBlank(preferredIp)) {
+            order.add(preferredIp.trim());
+        }
         String last = lastWorkingCfApiIp;
-        if (!isBlank(last)) {
+        if (!isBlank(last) && !order.contains(last.trim())) {
             order.add(last.trim());
         }
         for (String ip : CF_API_IPS) {
@@ -567,11 +613,18 @@ public final class MasqueIdentityStore {
 
     private static List<MasqueTlsDialer.TlsMode> buildApiModesForLane(String ip,
                                                                     ProtectSocket protect,
-                                                                    int laneIdx) {
+                                                                    int laneIdx,
+                                                                    String preferredIp,
+                                                                    MasqueTlsDialer.TlsMode preferredMode) {
         List<MasqueTlsDialer.TlsMode> modes = new ArrayList<>(3);
-        MasqueTlsDialer.TlsMode remembered = lastWorkingCfApiMode;
+        MasqueTlsDialer.TlsMode remembered = (preferredMode != null && ip.equals(preferredIp))
+                ? preferredMode
+                : lastWorkingCfApiMode;
+        String rememberedIp = (preferredIp != null && ip.equals(preferredIp))
+                ? preferredIp
+                : lastWorkingCfApiIp;
         boolean nativeOk = (protect == null || protect.supportsFdProtect()) && isNativeDesyncAvailable();
-        if (laneIdx == 0 && remembered != null && ip.equals(lastWorkingCfApiIp)) {
+        if (laneIdx == 0 && remembered != null && ip.equals(rememberedIp)) {
             if (remembered != MasqueTlsDialer.TlsMode.NATIVE_OOB_SPLIT || nativeOk) {
                 modes.add(remembered);
             }
@@ -621,19 +674,48 @@ public final class MasqueIdentityStore {
         sockets.clear();
     }
 
-    private static String callCloudflareApi(final String phase,
-                                            final String method,
-                                            final String path,
-                                            final String bearerToken,
-                                            final String jsonBody,
-                                            final long deadlineNs,
-                                            final ProtectSocket protect,
-                                            final AtomicBoolean cancelled,
-                                            final Set<Socket> activeSockets,
-                                            final boolean allowParallelWave) throws IOException {
-        final List<String> ips = buildApiIpOrder();
+    private static ApiCallResult callCloudflareApiWithWinner(final String phase,
+                                                             final String method,
+                                                             final String path,
+                                                             final String bearerToken,
+                                                             final String jsonBody,
+                                                             final long deadlineNs,
+                                                             final ProtectSocket protect,
+                                                             final AtomicBoolean cancelled,
+                                                             final Set<Socket> activeSockets,
+                                                             final boolean allowParallelWave,
+                                                             final String preferredIp,
+                                                             final MasqueTlsDialer.TlsMode preferredMode) throws IOException {
+        final List<String> ips = buildApiIpOrder(preferredIp);
         final byte[] bodyBytes = jsonBody.getBytes(StandardCharsets.UTF_8);
         final AtomicReference<IOException> lastErrRef = new AtomicReference<>(null);
+        // Reuse the winning (ip, tlsMode) from POST /v0a4471/reg directly for PATCH before racing fallbacks.
+        if (!isBlank(preferredIp) && preferredMode != null) {
+            long remDirectMs = remainingMs(deadlineNs);
+            boolean nativeOk = (protect == null || protect.supportsFdProtect()) && isNativeDesyncAvailable();
+            if (remDirectMs >= MIN_ATTEMPT_BUDGET_MS
+                    && !isCancelled(cancelled)
+                    && (preferredMode != MasqueTlsDialer.TlsMode.NATIVE_OOB_SPLIT || nativeOk)) {
+                int directMs = (int) Math.max(MIN_ATTEMPT_BUDGET_MS,
+                        Math.min(remDirectMs, PER_ATTEMPT_CAP_MS));
+                boolean[] tcpConnected = new boolean[]{false};
+                try {
+                    String resp = callCloudflareApiSingleAttempt(
+                            phase, preferredIp, method, path, bearerToken, bodyBytes,
+                            directMs, preferredMode, protect, cancelled, null,
+                            null, activeSockets, tcpConnected);
+                    lastWorkingCfApiIp = preferredIp;
+                    lastWorkingCfApiMode = preferredMode;
+                    return new ApiCallResult(resp, preferredIp, preferredMode);
+                } catch (IOException ex) {
+                    IOException wrapped = new IOException("phase=" + phase + " api=" + preferredIp + ":" + CF_API_PORT
+                            + " mode=" + preferredMode + " (" + ex.getClass().getSimpleName()
+                            + ": " + ex.getMessage() + ")", ex);
+                    lastErrRef.set(wrapped);
+                    safeLogW(wrapped.getMessage());
+                }
+            }
+        }
         final int maxLanesPerWave = allowParallelWave ? API_RACE_WAVE_SIZE : 1;
 
         for (int waveStart = 0; waveStart < ips.size(); waveStart += maxLanesPerWave) {
@@ -650,7 +732,7 @@ public final class MasqueIdentityStore {
             final int laneCount = waveEnd - waveStart;
             final AtomicBoolean waveCancelled = new AtomicBoolean(false);
             final CountDownLatch waveCancelLatch = new CountDownLatch(1);
-            final AtomicReference<String> winnerResp = new AtomicReference<>(null);
+            final AtomicReference<ApiCallResult> winnerResp = new AtomicReference<>(null);
             final Set<Socket> waveSockets = Collections.newSetFromMap(new ConcurrentHashMap<Socket, Boolean>());
             final CountDownLatch waveDone = new CountDownLatch(laneCount);
             final Thread[] lanes = new Thread[laneCount];
@@ -659,7 +741,8 @@ public final class MasqueIdentityStore {
                 final int laneIdx = lane;
                 final String ip = ips.get(waveStart + lane);
                 final long staggerMs = API_RACE_STAGGER_MS[Math.min(laneIdx, API_RACE_STAGGER_MS.length - 1)];
-                final List<MasqueTlsDialer.TlsMode> modes = buildApiModesForLane(ip, protect, laneIdx);
+                final List<MasqueTlsDialer.TlsMode> modes = buildApiModesForLane(
+                        ip, protect, laneIdx, preferredIp, preferredMode);
                 Thread t = new Thread(() -> {
                     try {
                         if (staggerMs > 0L) {
@@ -694,7 +777,7 @@ public final class MasqueIdentityStore {
                                         phase, ip, method, path, bearerToken, bodyBytes,
                                         perTryMs, mode, protect, cancelled, waveCancelled,
                                         waveSockets, activeSockets, tcpConnected);
-                                if (winnerResp.compareAndSet(null, resp)) {
+                                if (winnerResp.compareAndSet(null, new ApiCallResult(resp, ip, mode))) {
                                     waveCancelled.set(true);
                                     waveCancelLatch.countDown();
                                     lastWorkingCfApiIp = ip;
@@ -768,7 +851,7 @@ public final class MasqueIdentityStore {
                 closeSocketsQuietly(waveSockets);
             }
 
-            String won = winnerResp.get();
+            ApiCallResult won = winnerResp.get();
             if (won != null) {
                 return won;
             }

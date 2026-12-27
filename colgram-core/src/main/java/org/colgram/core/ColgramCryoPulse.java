@@ -151,6 +151,14 @@ public final class ColgramCryoPulse {
     private static final String ACTION_DEVICE_LIGHT_IDLE_MODE_CHANGED =
             "android.os.action.DEVICE_LIGHT_IDLE_MODE_CHANGED";
 
+    private static boolean readInitialAppForegroundSafe() {
+        try {
+            return ColgramUiBridge.isAppInForeground();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     private static final CryoSnapshot DEFAULT_SNAPSHOT = new CryoSnapshot(
             CryoTier.T0_ACTIVE_COOL,
             false,
@@ -164,7 +172,7 @@ public final class ColgramCryoPulse {
             false,
             false,
             true,
-            true,
+            readInitialAppForegroundSafe(),
             true,
             true,
             false,

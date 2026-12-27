@@ -466,6 +466,16 @@ public final class ColgramNativeDesync {
                 // CG68: Make native kernel desync Post-Quantum ML-KEM aware so DISORDER/FAKE_TTL/MULTI_SPLIT
                 // split inside <=1280B MTU records and cover the SNI record on Android 14+ Chrome/YouTube.
                 boolean isPq = ColgramDpiBypass.isPostQuantumOrPskClientHello(work, work.length);
+                int origSldMid = -1;
+                if (isPq) {
+                    int origRecEnd = ColgramTlsMimic.expectedClientHelloLength(work, work.length);
+                    if (origRecEnd > 0 && origRecEnd <= work.length) {
+                        int[] origSni = ColgramTlsMimic.findTlsSniSpan(work, origRecEnd);
+                        if (origSni != null) {
+                            origSldMid = ColgramTlsMimic.findSldMidpoint(work, origSni[0], origSni[1]);
+                        }
+                    }
+                }
                 byte[][] recs = isPq
                         ? ColgramDpiBypass.splitPostQuantumAndPskTlsRecords(work, work.length)
                         : (sniPlusOne
@@ -482,7 +492,20 @@ public final class ColgramNativeDesync {
                     }
                     work = combined;
                     split1 = recs[0].length;
-                    if (isPq && recs.length >= 3 && split1 < 110) {
+                    if (isPq && recs.length >= 4 && origSldMid > 1800) {
+                        // Align split1 directly to the record boundary inside the SNI so send_tail_split
+                        // never merges both SNI halves into a single TCP segment on late-SNI PQ/PSK hellos.
+                        int handshakePos = 5;
+                        int acc = 0;
+                        for (int r = 0; r < recs.length - 1; r++) {
+                            acc += recs[r].length;
+                            handshakePos += recs[r].length - 5;
+                            if (handshakePos >= origSldMid) {
+                                split1 = acc;
+                                break;
+                            }
+                        }
+                    } else if (isPq && recs.length >= 3 && split1 < 110) {
                         int acc = 0;
                         for (int r = 0; r < recs.length - 1; r++) {
                             acc += recs[r].length;

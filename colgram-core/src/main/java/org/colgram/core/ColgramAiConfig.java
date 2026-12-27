@@ -51,6 +51,10 @@ public final class ColgramAiConfig {
     private static final String KEY_VOICE_SPEECH_RATE = "voice_speech_rate";
     private static final String KEY_VOICE_PITCH = "voice_pitch";
     private static final String KEY_EMBEDDED_CORE_REV = "embedded_core_rev";
+    private static final String KEY_NEXUS_SAM_DRAFT = "nexus_sam_draft_enabled";
+    private static final String KEY_NEXUS_DISK_VAULT = "nexus_disk_vault_enabled";
+    private static final String KEY_NEXUS_GUARD = "nexus_guard_enabled";
+    private static final String KEY_LONG_TERM_MEMORY = "long_term_memory_enabled";
     private static final String DEFAULT_MODEL_ID = "koliti-core-ultra";
 
     private ColgramAiConfig() {}
@@ -215,11 +219,11 @@ public final class ColgramAiConfig {
 
     public static float getTemperature(Context ctx) {
         int pct = ctx == null ? 65 : ColgramConfig.safeGetInt(prefs(ctx), KEY_TEMPERATURE_PCT, 65);
-        return Math.max(0.10f, Math.min(0.95f, pct / 100.0f));
+        return Math.max(0.15f, Math.min(1.10f, pct / 100.0f));
     }
 
     public static void setTemperaturePct(Context ctx, int pct) {
-        if (ctx != null) prefs(ctx).edit().putInt(KEY_TEMPERATURE_PCT, Math.max(0, Math.min(100, pct))).apply();
+        if (ctx != null) prefs(ctx).edit().putInt(KEY_TEMPERATURE_PCT, Math.max(15, Math.min(110, pct))).apply();
     }
 
     public static boolean isVoiceOverEnabled(Context ctx) {
@@ -380,5 +384,37 @@ public final class ColgramAiConfig {
 
     public static void setEmbeddedCoreRevision(Context ctx, int rev) {
         if (ctx != null) prefs(ctx).edit().putInt(KEY_EMBEDDED_CORE_REV, rev).apply();
+    }
+
+    public static boolean isNexusSamDraftEnabled(Context ctx) {
+        return ctx == null || ColgramConfig.safeGetBoolean(prefs(ctx), KEY_NEXUS_SAM_DRAFT, true);
+    }
+
+    public static void setNexusSamDraftEnabled(Context ctx, boolean enabled) {
+        if (ctx != null) prefs(ctx).edit().putBoolean(KEY_NEXUS_SAM_DRAFT, enabled).apply();
+    }
+
+    public static boolean isNexusDiskVaultEnabled(Context ctx) {
+        return ctx == null || ColgramConfig.safeGetBoolean(prefs(ctx), KEY_NEXUS_DISK_VAULT, true);
+    }
+
+    public static void setNexusDiskVaultEnabled(Context ctx, boolean enabled) {
+        if (ctx != null) prefs(ctx).edit().putBoolean(KEY_NEXUS_DISK_VAULT, enabled).apply();
+    }
+
+    public static boolean isNexusGuardEnabled(Context ctx) {
+        return ctx == null || ColgramConfig.safeGetBoolean(prefs(ctx), KEY_NEXUS_GUARD, true);
+    }
+
+    public static void setNexusGuardEnabled(Context ctx, boolean enabled) {
+        if (ctx != null) prefs(ctx).edit().putBoolean(KEY_NEXUS_GUARD, enabled).apply();
+    }
+
+    public static boolean isLongTermMemoryEnabled(Context ctx) {
+        return ctx == null || ColgramConfig.safeGetBoolean(prefs(ctx), KEY_LONG_TERM_MEMORY, true);
+    }
+
+    public static void setLongTermMemoryEnabled(Context ctx, boolean enabled) {
+        if (ctx != null) prefs(ctx).edit().putBoolean(KEY_LONG_TERM_MEMORY, enabled).apply();
     }
 }

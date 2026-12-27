@@ -84,6 +84,7 @@ public final class ColgramWarpTunnel {
     /** Non-fatal failover state: WARP was blocked/dropped so polymorphic WSS/DPI bypass keeps Telegram online. */
     private static volatile boolean failoverBypassActive;
     private static volatile boolean autoRecoverWanted;
+    private static volatile boolean pendingForegroundWarpRestore;
     private static volatile String failoverNotice;
     private static volatile long lastAutoRecoverAttemptAtMs;
     private static final java.util.concurrent.atomic.AtomicBoolean autoRecoverInFlight =
@@ -104,6 +105,10 @@ public final class ColgramWarpTunnel {
 
     public static boolean isAutoRecoverWanted() {
         return autoRecoverWanted && !isUp();
+    }
+
+    public static boolean isPendingForegroundWarpRestore() {
+        return pendingForegroundWarpRestore && !isUp();
     }
 
     public static String failoverStatus() {
@@ -206,6 +211,7 @@ public final class ColgramWarpTunnel {
             if (ColgramConfig.isWarpEnabled()) hadState = true;
         } catch (Throwable ignored) {}
         autoRecoverWanted = false;
+        pendingForegroundWarpRestore = false;
         if (!hadState) {
             return;
         }
@@ -234,6 +240,7 @@ public final class ColgramWarpTunnel {
     static void resetFailoverStateForTest() {
         failoverBypassActive = false;
         autoRecoverWanted = false;
+        pendingForegroundWarpRestore = false;
         failoverNotice = null;
         lastAutoRecoverAttemptAtMs = 0L;
         autoRecoverInFlight.set(false);
@@ -271,6 +278,7 @@ public final class ColgramWarpTunnel {
         rotating = false;
         lastFailure = reason;
         failoverBypassActive = true;
+        pendingForegroundWarpRestore = false;
         failoverNotice = buildFailoverStatusMessage(reason);
         try {
             if (ctx != null) {
@@ -320,6 +328,49 @@ public final class ColgramWarpTunnel {
         }
     }
 
+    /**
+     * Non-destructive transient bypass used when Android 12-16 restricts starting the WARP
+     * VpnService from a background boot context (ForegroundServiceStartNotAllowedException).
+     * Engages the local NetPulse V2 route in RAM and arms foreground recovery WITHOUT clearing
+     * persisted {@code warp_enabled = true} on disk.
+     */
+    public static void engageTransientBootBypass(Context ctx) {
+        engageTransientBootBypass(ctx, "Запуск WARP в фоне ограничен Android; восстановление при открытии");
+    }
+
+    public static void engageTransientBootBypass(Context ctx, String reason) {
+        boolean hadMasque = masqueSession;
+        up = false;
+        connected = false;
+        masqueSession = false;
+        rotating = false;
+        lastFailure = reason;
+        failoverBypassActive = true;
+        pendingForegroundWarpRestore = true;
+        autoRecoverWanted = true;
+        failoverNotice = buildFailoverStatusMessage(reason);
+        if (hadMasque || ColgramWarpMasqueTunnel.isStartingOrReconnecting() || ColgramWarpMasqueTunnel.isUp()) {
+            try {
+                ColgramWarpMasqueTunnel.cancelPendingStart();
+            } catch (Throwable ignored) {}
+        }
+        try {
+            if (!ColgramDpiBypass.wasExplicitlyStopped() && !ColgramDpiBypass.isBound()) {
+                ColgramDpiBypass.startImmediately();
+            }
+            ColgramDpiBypass.clearConnectionFailureBackoff();
+            ColgramDpiBypass.clearTransientCooldowns();
+        } catch (Throwable ignored) {}
+        if (ctx != null) {
+            final Context app = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+            try {
+                ColgramProxyManager.onOverlayTransportChanged(app, ColgramRouteEpoch.snapshot());
+                ColgramProxyManager.ensureLocalBaseRoute(app);
+                ColgramProxyManager.notifyProxySettingsChanged();
+            } catch (Throwable ignored) {}
+        }
+    }
+
     static void onBackgroundWarpDropped(Context ctx, String reason, boolean enableAutoRecover) {
         try {
             Log.w(TAG, "WARP dropped in background (" + reason + "); engaging zero-crash WSS/DPI bypass failover");
@@ -344,6 +395,7 @@ public final class ColgramWarpTunnel {
         if (ColgramConfig.isWarpEnabled()
                 && !isUp()
                 && !isReconnecting()
+                && !pendingForegroundWarpRestore
                 && !ColgramRouteControl.WARP_GATE.isPending()
                 && !ColgramWarpMasqueTunnel.isStartingOrReconnecting()
                 && !autoRecoverInFlight.get()) {
@@ -364,14 +416,17 @@ public final class ColgramWarpTunnel {
         } else {
             verifyLiveState(ctx);
         }
+        if (ctx != null && pendingForegroundWarpRestore && ColgramUiBridge.isAppInForeground()) {
+            onNetworkAvailableForAutoRecovery(ctx);
+        }
     }
 
     /** Attempts silent background WARP recovery on a new network if previous attempt failed over to bypass. */
     public static void onNetworkAvailableForAutoRecovery(Context ctx) {
         if (ctx == null) return;
         final long now = safeElapsedMs();
-        if (!shouldAttemptAutoRecovery(autoRecoverWanted, isUp(), ColgramUiBridge.isAppInForeground(),
-                lastAutoRecoverAttemptAtMs, now)) {
+        if (!shouldAttemptAutoRecovery(autoRecoverWanted || pendingForegroundWarpRestore, isUp(),
+                ColgramUiBridge.isAppInForeground(), lastAutoRecoverAttemptAtMs, now)) {
             return;
         }
         final Context app = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
@@ -379,6 +434,7 @@ public final class ColgramWarpTunnel {
                 || hasExternalVpnSafe(app)
                 || hasExternalSystemVpnSafe(app)) {
             autoRecoverWanted = false;
+            pendingForegroundWarpRestore = false;
             return;
         }
         if (!autoRecoverInFlight.compareAndSet(false, true)) return;
@@ -386,7 +442,11 @@ public final class ColgramWarpTunnel {
         final long epoch = ColgramRouteEpoch.snapshot();
         Thread t = new Thread(() -> {
             try {
-                if (!ColgramRouteEpoch.isCurrent(epoch) || !autoRecoverWanted || isUp()) return;
+                if (!ColgramRouteEpoch.isCurrent(epoch)
+                        || !(autoRecoverWanted || pendingForegroundWarpRestore)
+                        || isUp()) {
+                    return;
+                }
                 if (isVpnPermissionRevokedSafe(app)
                         || hasExternalVpnSafe(app)
                         || hasExternalSystemVpnSafe(app)) {
@@ -836,6 +896,7 @@ public final class ColgramWarpTunnel {
             lastFailure = null;
             failoverBypassActive = false;
             autoRecoverWanted = false;
+            pendingForegroundWarpRestore = false;
             failoverNotice = null;
             ColgramProxyManager.onOverlayTransportChanged(ctx, routeEpoch);
             Log.i(TAG, "WARP up over MASQUE, verdict " + ColgramWarpMasqueTunnel.trace());
@@ -1005,6 +1066,7 @@ public final class ColgramWarpTunnel {
         rotating = false;
         failoverBypassActive = false;
         autoRecoverWanted = false;
+        pendingForegroundWarpRestore = false;
         failoverNotice = null;
         // Single clean MASQUE teardown: marks own WARP stopping, un-suspends MasqueH2Engine,
         // clears device_wide pref, and dispatches ACTION_STOP at most once.
@@ -1201,6 +1263,7 @@ public final class ColgramWarpTunnel {
         lastFailure = null;
         failoverBypassActive = false;
         autoRecoverWanted = false;
+        pendingForegroundWarpRestore = false;
         failoverNotice = null;
     }
 

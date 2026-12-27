@@ -810,7 +810,17 @@ public final class ColgramNetPulseMobileV2Test {
         for (Field f : new Field[]{runningF, onlineF, fgF, slot0F, stepF, failMsF, nextMsF, lastEdgeF, lastModeF, fastTimerF}) {
             f.setAccessible(true);
         }
-        checkEq(500L, fastTimerF.getLong(null), "FAST_TIMER_MS must be relaxed to 500ms");
+        checkEq(125L, fastTimerF.getLong(null), "FAST_TIMER_MS must be 125ms");
+        check(!MasqueH2Engine.isBulkDestination(new byte[]{1, 1, 1, 1}, null, 443),
+                "Unknown :443 destination must default to interactive (not TX_PRIO_BULK)");
+        check(!MasqueIdentityStore.hasCachedIdentity(null),
+                "hasCachedIdentity(null) must be false when no identity is cached");
+        Field cellularF = MasqueH2Engine.class.getDeclaredField("cellular");
+        cellularF.setAccessible(true);
+        MasqueH2Engine.seedInitialTransport(true);
+        check(cellularF.getBoolean(eng), "seedInitialTransport(true) must set cellular=true");
+        MasqueH2Engine.seedInitialTransport(false);
+        check(!cellularF.getBoolean(eng), "seedInitialTransport(false) must set cellular=false");
 
         // Verify SNI-required edges never get NO_SNI, and preferNativeOob puts NATIVE_OOB_SPLIT ahead of NO_SNI.
         Method orderedEdgeM = MasqueH2Engine.class.getDeclaredMethod(

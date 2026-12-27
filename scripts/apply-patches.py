@@ -23868,7 +23868,7 @@ def strip_settings_activity_list_animation(repo_path):
 
 
 def ensure_buildvars_proguard_keep(repo_path):
-    """Ensure R8 keeps BuildVars.BUILD_VERSION_STRING without appending a duplicate single-line rule."""
+    """Ensure R8 keeps BuildVars.BUILD_VERSION_STRING and CG73 reflected boot/sync members idempotently."""
     rules_path = os.path.join(repo_path, "TMessagesProj", "proguard-rules.pro")
     if not os.path.isfile(rules_path):
         return
@@ -23882,18 +23882,49 @@ def ensure_buildvars_proguard_keep(repo_path):
         "    public static java.lang.String BUILD_VERSION_STRING;\n"
         "}"
     )
+    changed = False
     if multi_line_rule in norm:
         # Remove any redundant single-line BuildVars duplicate appended by older patcher runs.
         cleaned = re.sub(r"\n*" + re.escape(single_line_dup) + r"[ \t]*", "", norm).rstrip("\n") + "\n"
-        updated = cleaned.replace("\n", eol)
-        if write_text_if_changed(rules_path, updated, encoding="utf-8", newline=""):
+        if cleaned != norm:
+            norm = cleaned
+            changed = True
             print(" [+] Removed duplicate single-line BuildVars rule from TMessagesProj/proguard-rules.pro")
-        return
-    if "org.telegram.messenger.BuildVars" in norm and "public static java.lang.String BUILD_VERSION_STRING;" in norm:
-        return
-    updated = (norm.rstrip("\n") + "\n" + multi_line_rule + "\n").replace("\n", eol)
-    if write_text_if_changed(rules_path, updated, encoding="utf-8", newline=""):
+    elif not ("org.telegram.messenger.BuildVars" in norm and "public static java.lang.String BUILD_VERSION_STRING;" in norm):
+        norm = norm.rstrip("\n") + "\n" + multi_line_rule + "\n"
+        changed = True
         print(" [+] Added BuildVars.BUILD_VERSION_STRING R8 keep rule to TMessagesProj/proguard-rules.pro")
+
+    cg73_marker = "# Colgram CG73 reflected background boot & sync targets"
+    cg73_keep_block = (
+        f"{cg73_marker}\n"
+        "-keepclassmembers class org.telegram.messenger.ApplicationLoader {\n"
+        "    private static volatile boolean applicationInited;\n"
+        "    public static void postInitApplication();\n"
+        "}\n"
+        "-keepclassmembers class org.telegram.messenger.UserConfig {\n"
+        "    public static org.telegram.messenger.UserConfig getInstance(int);\n"
+        "    public boolean isConfigLoaded();\n"
+        "    public void loadConfig();\n"
+        "    public boolean isClientActivated();\n"
+        "    public org.telegram.tgnet.TLRPC$User getCurrentUser();\n"
+        "}\n"
+        "-keepclassmembers class org.telegram.messenger.MessagesController {\n"
+        "    public static org.telegram.messenger.MessagesController getInstance(int);\n"
+        "    public void getDifference();\n"
+        "}\n"
+        "-keepclassmembers class org.telegram.messenger.Utilities {\n"
+        "    public static volatile org.telegram.messenger.DispatchQueue2 stageQueue;\n"
+        "}"
+    )
+    if cg73_marker not in norm:
+        norm = norm.rstrip("\n") + "\n" + cg73_keep_block + "\n"
+        changed = True
+        print(" [+] Added CG73 reflected boot/sync -keepclassmembers rules to TMessagesProj/proguard-rules.pro")
+
+    if changed:
+        updated = norm.replace("\n", eol)
+        write_text_if_changed(rules_path, updated, encoding="utf-8", newline="")
 
 
 def inject_cg50_fg_perf_patches(repo_path):

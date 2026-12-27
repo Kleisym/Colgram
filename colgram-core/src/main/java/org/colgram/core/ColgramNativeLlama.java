@@ -51,7 +51,67 @@ public final class ColgramNativeLlama {
         }
     }
 
+    /**
+     * Safely configures the native NEXUS v31 acceleration engines (Suffix Automaton drafter,
+     * DegenerationGuard, and compressed zero-RAM disk KV context vault).
+     */
+    public static void configureNexusSafe(
+            String vaultDir,
+            boolean samEnabled,
+            boolean guardEnabled,
+            boolean diskVaultEnabled,
+            int maxVaultMb
+    ) {
+        if (!libraryLoaded) {
+            return;
+        }
+        try {
+            nativeConfigureNexus(
+                    vaultDir == null ? "" : vaultDir,
+                    samEnabled,
+                    guardEnabled,
+                    diskVaultEnabled,
+                    Math.max(0, maxVaultMb)
+            );
+        } catch (Throwable ignored) {}
+    }
+
+    /** Safely clears all persisted NEXUS disk context vault files. */
+    public static void clearNexusVaultSafe() {
+        if (!libraryLoaded) {
+            return;
+        }
+        try {
+            nativeClearNexusVault();
+        } catch (Throwable ignored) {}
+    }
+
+    /** Safely queries compact native NEXUS v31 telemetry (ISA, SAM accept ratio, guard triggers, vault hits/size). */
+    public static String getNexusStatsSafe() {
+        if (!libraryLoaded) {
+            return "NEXUS offline";
+        }
+        try {
+            String stats = nativeGetNexusStats();
+            return stats != null ? stats : "";
+        } catch (Throwable t) {
+            return "NEXUS unavailable";
+        }
+    }
+
     public static native String nativeGetSystemInfo();
+
+    public static native void nativeConfigureNexus(
+            String vaultDir,
+            boolean samEnabled,
+            boolean guardEnabled,
+            boolean diskVaultEnabled,
+            int maxVaultMb
+    );
+
+    public static native void nativeClearNexusVault();
+
+    public static native String nativeGetNexusStats();
 
     public static native int nativeInit(
             String modelPath,
@@ -98,6 +158,33 @@ public final class ColgramNativeLlama {
             float temperature,
             float topP,
             int repeatPenalty100,
+            boolean enableThinking,
+            TokenCallback callback
+    );
+
+    /**
+     * Extended generation entrypoint supporting per-session NEXUS disk KV vaulting,
+     * dynamic reasoning budgets, and fine-grained sampling parameters (min_p, top_k,
+     * presence penalty, DRY multiplier). Pass negative values for {@code thinkSoftLimit},
+     * {@code thinkHardLimit}, {@code topK}, {@code minP}, {@code presencePenalty}, or
+     * {@code dryMultiplier} to use engine defaults.
+     */
+    public static native int nativeGenerateEx(
+            String sessionId,
+            String systemPrompt,
+            String[] historyPairs,
+            String userPrompt,
+            String[] imagePaths,
+            int maxTokens,
+            int thinkSoftLimit,
+            int thinkHardLimit,
+            float temperature,
+            float topP,
+            float minP,
+            int topK,
+            int repeatPenalty100,
+            float presencePenalty,
+            float dryMultiplier,
             boolean enableThinking,
             TokenCallback callback
     );

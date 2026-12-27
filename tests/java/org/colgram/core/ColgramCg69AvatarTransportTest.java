@@ -228,10 +228,11 @@ public final class ColgramCg69AvatarTransportTest {
 
             // Arm unrepliedTxSinceMs = t0, keep advancing lastTxMs as if TX retries are ongoing.
             markUnreplied.invoke(carrier, t0);
-            lastTxF.setLong(carrier, t0 + 11_900L);
-            long remBefore = ((Long) nextDelayM.invoke(carrier, t0 + 10_000L, true, true)).longValue();
-            check(remBefore <= 2_100L && remBefore >= 1_900L,
-                    "nextWatchdogDelayMs must track ACTIVE_RX_SILENCE_PING_MS (~2000ms left), got=" + remBefore);
+            long probeAt = t0 + Math.max(0L, MasqueH2Carrier.ACTIVE_RX_SILENCE_PING_MS - 1_500L);
+            lastTxF.setLong(carrier, t0 + MasqueH2Carrier.ACTIVE_RX_SILENCE_PING_MS - 100L);
+            long remBefore = ((Long) nextDelayM.invoke(carrier, probeAt, true, true)).longValue();
+            check(remBefore <= 1_600L && remBefore >= 1_400L,
+                    "nextWatchdogDelayMs must track ACTIVE_RX_SILENCE_PING_MS (~1500ms left), got=" + remBefore);
 
             carrier.checkWatchdog(t0 + MasqueH2Carrier.ACTIVE_RX_SILENCE_PING_MS - 1L, true, true, true);
             check(!carrier.hasPendingPing(), "Must not send silent-RX PING before threshold");

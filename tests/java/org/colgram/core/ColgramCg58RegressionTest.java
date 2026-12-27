@@ -621,17 +621,22 @@ public final class ColgramCg58RegressionTest {
         check(waveSizeF.getInt(null) == 3,
                 "MasqueIdentityStore.API_RACE_WAVE_SIZE must be 3, got " + waveSizeF.getInt(null));
         long[] stagger = (long[]) staggerF.get(null);
-        check(stagger != null && stagger.length == 3 && stagger[0] == 0L && stagger[1] == 150L && stagger[2] == 300L,
-                "MasqueIdentityStore.API_RACE_STAGGER_MS must be {0, 150, 300}");
+        check(stagger != null && stagger.length == 3 && stagger[0] == 0L && stagger[1] == 0L && stagger[2] == 0L,
+                "MasqueIdentityStore.API_RACE_STAGGER_MS must be {0, 0, 0} for parallel DPI-resistant enrolment");
 
         // Behavioral: buildApiModesForLane produces distinct lead modes per lane without duplicates.
         Method laneModesM = MasqueIdentityStore.class.getDeclaredMethod(
-                "buildApiModesForLane", String.class, MasqueIdentityStore.ProtectSocket.class, int.class);
+                "buildApiModesForLane",
+                String.class,
+                MasqueIdentityStore.ProtectSocket.class,
+                int.class,
+                String.class,
+                MasqueTlsDialer.TlsMode.class);
         laneModesM.setAccessible(true);
         @SuppressWarnings("unchecked")
-        List<MasqueTlsDialer.TlsMode> lane0 = (List<MasqueTlsDialer.TlsMode>) laneModesM.invoke(null, "8.47.69.0", null, 0);
+        List<MasqueTlsDialer.TlsMode> lane0 = (List<MasqueTlsDialer.TlsMode>) laneModesM.invoke(null, "8.47.69.0", null, 0, null, null);
         @SuppressWarnings("unchecked")
-        List<MasqueTlsDialer.TlsMode> lane1 = (List<MasqueTlsDialer.TlsMode>) laneModesM.invoke(null, "8.6.112.0", null, 1);
+        List<MasqueTlsDialer.TlsMode> lane1 = (List<MasqueTlsDialer.TlsMode>) laneModesM.invoke(null, "8.6.112.0", null, 1, null, null);
         check(!lane0.isEmpty() && lane0.get(0) == MasqueTlsDialer.TlsMode.PLAIN,
                 "lane 0 must lead with PLAIN");
         check(!lane1.isEmpty() && lane1.get(0) == MasqueTlsDialer.TlsMode.RECORD_SPLIT,
@@ -669,7 +674,7 @@ public final class ColgramCg58RegressionTest {
                 "readIdentityFromPrefs must NOT call raw prefs.getString");
 
         String apiBlock = sliceBetween(idSrc,
-                "private static String callCloudflareApi(",
+                "private static ApiCallResult callCloudflareApiWithWinner(",
                 "private static String callCloudflareApiSingleAttempt(");
         check(apiBlock.contains("maxLanesPerWave = allowParallelWave ? API_RACE_WAVE_SIZE : 1")
                         && apiBlock.contains("waveStart += maxLanesPerWave")

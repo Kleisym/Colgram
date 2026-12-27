@@ -2219,7 +2219,8 @@ class Cg26FixLocksTest(unittest.TestCase):
 
         fg = _read(CORE / "ColgramForegroundService.java")
         self.assertIn("shouldKeepBackgroundAlive(", fg)
-        self.assertNotIn("kickActiveHumanAccounts(true, true)", fg)
+        self.assertEqual(fg.count("kickActiveHumanAccounts(true, true)"), 2)
+        self.assertIn("if (!isServiceRunning() && !tgConnectedFast)", fg)
 
         boot = _read(CORE / "ColgramBootJobService.java")
         self.assertIn("shouldSkipBackgroundJob(", boot)
@@ -2753,7 +2754,7 @@ class Cg29FixLocksTest(unittest.TestCase):
 
         dpi = _read(CORE / "ColgramDpiBypass.java")
         for sym in (
-            "ACTIVE_KEEPALIVE_IDLE_SEC = 55;",
+            "ACTIVE_KEEPALIVE_IDLE_SEC = 28;",
             "ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 45_000;",
             "WIFI_KEEPALIVE_USER_TIMEOUT_MS = 45_000;",
             "LIVE_MAIN_DC_RX_FRESHNESS_MS = 45_000L;",
@@ -2904,7 +2905,7 @@ class Cg30FixLocksTest(unittest.TestCase):
             "MAX_SYSTEM_WIDE_WORKER_THREADS = 384;",
             "CATALOG_BYPASS_PASSIVE_CAP = 6;",
             "CATALOG_BYPASS_MANUAL_CAP = 12;",
-            "ACTIVE_KEEPALIVE_IDLE_SEC = 55;",
+            "ACTIVE_KEEPALIVE_IDLE_SEC = 28;",
             "ECO_KEEPALIVE_IDLE_SEC = 90;",
             "DOZE_KEEPALIVE_IDLE_SEC = 150;",
             "resolveHandoffHeaderDc(",

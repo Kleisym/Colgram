@@ -122,9 +122,32 @@ class TestCg71PresencePowerCiContracts(unittest.TestCase):
 
         h2 = _read(CORE / "net" / "MasqueH2Carrier.java")
         self.assertIn("maybePiggybackKeepalivePing(", h2)
-        self.assertIn("PING_INTERVAL_FG_MS = 45_000L;", h2)
+        self.assertIn("PING_INTERVAL_FG_MS = 25_000L;", h2)
         self.assertIn("PING_INTERVAL_BG_MS = 55_000L;", h2)
         self.assertIn("PING_INTERVAL_SCREEN_OFF_MS = 90_000L;", h2)
+        self.assertIn("ACTIVE_RX_SILENCE_PING_MS = 3_500L;", h2)
+        self.assertIn("PING_TIMEOUT_MS = 3_500L;", h2)
+
+        eng = _read(CORE / "net" / "MasqueH2Engine.java")
+        self.assertIn("seedInitialTransport(", eng)
+        self.assertIn("safeIsAppInForeground()", eng)
+        self.assertNotIn("return dstPort == 80 || dstPort == 443;", eng)
+        self.assertIn("FAST_TIMER_MS = 125L;", eng)
+
+        cpm = _read(CORE / "ColgramProxyManager.java")
+        self.assertIn("&& !isNetPulseV2()", cpm)
+
+        patch010 = _read(REPO / "patches" / "010-colgram-13.4.6-consolidated.patch")
+        self.assertIn("colgram-cg647-v2-proxy-err-escalate", patch010)
+        self.assertIn("onV2LocalProxyError()", patch010)
+        self.assertEqual(0, (REPO / "patches" / "010-colgram-13.4.6-consolidated.patch").read_bytes().count(b"\r"))
+
+        bbp = _read(SCRIPTS / "bypass_bg_patches.py")
+        self.assertIn("colgram-cg647-v2-proxy-err-escalate", bbp)
+        self.assertIn("onV2LocalProxyError()", bbp)
+
+        cg71 = _read(SCRIPTS / "cg71_presence_power_patches.py")
+        self.assertIn("? 20_000L : 50_000L;", cg71)
 
         tcp = _read(CORE / "net" / "MasqueTcpFlow.java")
         self.assertIn("IDLE_REAP_MS = 600_000L;", tcp)

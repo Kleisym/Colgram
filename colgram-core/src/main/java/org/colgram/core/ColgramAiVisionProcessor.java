@@ -33,9 +33,9 @@ import java.util.zip.ZipInputStream;
  * Unified Attachment Processor for Koliti:
  * - Images (JPG/PNG/WEBP/HEIC/HEIF/AVIF/GIF/BMP): API 28+ ImageDecoder + 8-state EXIF matrix
  *   fallback on API 24-27, solid white-canvas alpha compositing (prevents pitch-black transparent PNGs),
- *   and crisp 560px downscaling for fast mobile ViT inference.
+ *   and crisp 768px downscaling for sharper mobile ViT OCR and scene understanding.
  * - Videos (MP4/MOV/MKV/WEBM/3GP/AVI): 2x2 timestamped storyboard grid.
- * - PDFs: Built-in PdfRenderer renders pages 1-2 onto white canvas (max 768px edge) for Vision OCR.
+ * - PDFs: Built-in PdfRenderer renders pages 1-4 onto white canvas (max 768px edge) for Vision OCR.
  * - Text / Code / Configs & DOCX / ODT: Bounded UTF-8 reader and ZipInputStream XML extractor (4500-char cap).
  */
 public final class ColgramAiVisionProcessor {
@@ -101,8 +101,8 @@ public final class ColgramAiVisionProcessor {
     public static final int MAX_DOC_TEXT_CHARS = 4500;
     private static final int MAX_RAW_TEXT_BYTES = 96 * 1024;
     private static final int MAX_XML_ENTRY_BYTES = 512 * 1024;
-    private static final int MAX_PDF_PAGES = 2;
-    private static final int IMAGE_MAX_EDGE = 560;
+    private static final int MAX_PDF_PAGES = 4;
+    private static final int IMAGE_MAX_EDGE = 768;
     private static final int PDF_MAX_EDGE = 768;
 
     private static final AtomicInteger IMG_SEQ = new AtomicInteger(1);

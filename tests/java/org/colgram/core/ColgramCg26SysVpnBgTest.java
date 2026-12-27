@@ -65,12 +65,16 @@ public final class ColgramCg26SysVpnBgTest {
             check(r0.optInt("port") == 53 && "hijack-dns".equals(r0.optString("action")),
                     "rule 0 must hijack port 53 DNS");
             JSONObject r1 = rules.getJSONObject(1);
-            check("sniff".equals(r1.optString("action")),
-                    "rule 1 must sniff protocol/SNI (CG68)");
+            check("udp".equals(r1.optString("network")) && r1.optInt("port") == 443
+                            && "reject".equals(r1.optString("action"))
+                            && "default".equals(r1.optString("method"))
+                            && r1.optBoolean("no_drop"),
+                    "rule 1 must reject udp/443 QUIC with method=default and no_drop=true before sniff");
             JSONObject r2 = rules.getJSONObject(2);
-            check("udp".equals(r2.optString("network")) && r2.optInt("port") == 443
-                            && "reject".equals(r2.optString("action")),
-                    "rule 2 must reject udp/443 QUIC");
+            check("tcp".equals(r2.optString("network"))
+                            && "sniff".equals(r2.optString("action"))
+                            && "100ms".equals(r2.optString("timeout")),
+                    "rule 2 must scope sniff strictly to tcp with 100ms timeout");
             JSONObject r3 = rules.getJSONObject(3);
             check(r3.optBoolean("ip_is_private") && "direct".equals(r3.optString("outbound")),
                     "rule 3 must route private IPs direct");
@@ -90,12 +94,13 @@ public final class ColgramCg26SysVpnBgTest {
             check(fn > 0, "forSystemDpiSocks 7-arg definition present");
             String body = src.substring(fn, Math.min(src.length(), fn + 4500));
             int iDns = body.indexOf(".put(\"port\", 53).put(\"action\", \"hijack-dns\")");
-            int iSniff = body.indexOf(".put(\"action\", \"sniff\")");
             int iQuic = body.indexOf(".put(\"network\", \"udp\").put(\"port\", 443).put(\"action\", \"reject\")");
+            int iNoDrop = body.indexOf(".put(\"method\", \"default\").put(\"no_drop\", true)");
+            int iSniff = body.indexOf(".put(\"network\", \"tcp\").put(\"action\", \"sniff\").put(\"timeout\", \"100ms\")");
             int iPriv = body.indexOf(".put(\"ip_is_private\", true).put(\"outbound\", \"direct\")");
             int iUdp = body.indexOf(".put(\"network\", \"udp\").put(\"outbound\", \"direct\")");
-            check(iDns > 0 && iSniff > iDns && iQuic > iSniff && iPriv > iQuic && iUdp > iPriv,
-                    "forSystemDpiSocks orders DNS hijack -> sniff -> QUIC reject -> private direct -> generic UDP direct");
+            check(iDns > 0 && iQuic > iDns && iNoDrop > iQuic && iSniff > iNoDrop && iPriv > iSniff && iUdp > iPriv,
+                    "forSystemDpiSocks orders DNS hijack -> QUIC reject (no_drop) -> TCP sniff (100ms) -> private direct -> generic UDP direct");
         }
     }
 
@@ -165,8 +170,8 @@ public final class ColgramCg26SysVpnBgTest {
         check(ColgramDpiBypass.DIAL_GROUPS_TELEGRAM_RESERVED >= 12,
                 "At least 12 DIAL_GROUPS permits must be reserved for Colgram / Telegram");
         check(ColgramDpiBypass.DIAL_GROUPS_TOTAL == 28, "DIAL_GROUPS_TOTAL remains 28");
-        check(ColgramDpiBypass.SYSTEM_WIDE_NON_TG_HANDSHAKE_CAP == 24,
-                "Non-Telegram system-wide handshake semaphore capped at 24 (reserves 8 TG slots)");
+        check(ColgramDpiBypass.SYSTEM_WIDE_NON_TG_HANDSHAKE_CAP == 48,
+                "Non-Telegram system-wide handshake semaphore capped at 48 (reserves 16 TG slots out of 64)");
 
         // Verify isSessionListenerAlive checks call.vpn != null and !call.closed even when generation == -1L
         Class<?> clClass = Class.forName("org.colgram.core.ColgramDpiBypass$CallListener");
@@ -409,7 +414,7 @@ public final class ColgramCg26SysVpnBgTest {
 
     private static void testCgnatKeepalivesAndBackgroundPolicies() {
         check(Arrays.equals(ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_ACTIVE),
-                new int[]{55, 10, 3, 45_000}), "Cellular ACTIVE keepalive is (55, 10, 3, 45_000)");
+                new int[]{28, 10, 3, 45_000}), "Cellular ACTIVE keepalive is (28, 10, 3, 45_000)");
         check(Arrays.equals(ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_ECO),
                 new int[]{90, 15, 3, 45_000}), "Cellular ECO keepalive is (90, 15, 3, 45_000)");
         check(Arrays.equals(ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_DOZE),

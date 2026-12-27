@@ -213,7 +213,7 @@ public final class ColgramCg46HardeningTest {
         checkEq(32, ColgramDpiBypass.handshakeSlotsCapForTest(), "CG50: HANDSHAKE_SLOTS==32");
         checkEq(96, ColgramDpiBypass.maxDialRaceThreadsForTest(), "dialRacePool=96");
         checkEq(8, ColgramDpiBypass.maxL3ProbeThreadsForTest(), "l3ProbePool=8");
-        checkEq(24, ColgramDpiBypass.SYSTEM_WIDE_NON_TG_HANDSHAKE_CAP, "non-TG hs cap reserves 8 TG slots");
+        checkEq(48, ColgramDpiBypass.SYSTEM_WIDE_NON_TG_HANDSHAKE_CAP, "non-TG hs cap reserves 16 TG slots out of 64");
         checkEq(32, ColgramDpiBypass.SYSTEM_WIDE_TELEGRAM_RESERVED_CLIENTS, "CallListener reserves 32 TG client slots");
         checkEq(40, ColgramDpiBypass.AMBIGUOUS_HOST_PEEK_TIMEOUT_MS, "fast initial peek stays 40ms");
         checkEq(150, ColgramDpiBypass.AMBIGUOUS_HOST_FIRST_BYTE_TIMEOUT_MS, "first-byte cellular peek cap=150ms");

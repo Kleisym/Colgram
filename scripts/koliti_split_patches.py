@@ -178,6 +178,7 @@ _KOLITI_CORE_CLASS_FILES = (
     "ColgramAiChatStore.java",
     "ColgramAiContextEngine.java",
     "ColgramAiEngine.java",
+    "ColgramAiMemoryStore.java",
     "ColgramAiModelManager.java",
     "ColgramAiModels.java",
     "ColgramAiVisionProcessor.java",

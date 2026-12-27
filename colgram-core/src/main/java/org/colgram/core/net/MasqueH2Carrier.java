@@ -47,13 +47,13 @@ public final class MasqueH2Carrier {
     public static final long WRITE_STALL_MS = 8_000L;
     public static final long SEND_WINDOW_STALL_MS = 12_000L;
     // CryoRadio adaptive H2 PING tiers (always <= TCP_KEEPIDLE - 15s; lean yet below CGNAT/TSPU drop)
-    public static final long PING_INTERVAL_FG_MS = 45_000L;
+    public static final long PING_INTERVAL_FG_MS = 25_000L;
     public static final long PING_INTERVAL_BG_MS = 55_000L;
     public static final long PING_INTERVAL_SCREEN_OFF_MS = 90_000L;
     public static final long PING_INTERVAL_DOZE_MS = 180_000L;
-    public static final long PING_TIMEOUT_MS = 8_000L;
+    public static final long PING_TIMEOUT_MS = 3_500L;
     public static final int PING_MISS_LIMIT = 2;
-    public static final long ACTIVE_RX_SILENCE_PING_MS = 12_000L;
+    public static final long ACTIVE_RX_SILENCE_PING_MS = 3_500L;
     public static final long ZERO_RX_PROBE_AFTER_MS = 2_500L;
     public static final long ZERO_RX_PING_TIMEOUT_MS = 3_500L;
 
@@ -651,14 +651,15 @@ public final class MasqueH2Carrier {
                     && (nowMs - txStart) >= ZERO_RX_PROBE_AFTER_MS
                     && zeroRxPingSent.compareAndSet(false, true)) {
                 sendPingAt(nowMs);
-                return;
             }
+            return;
         }
 
         if (pStart > 0L) {
             if (nowMs >= pStart && (nowMs - pStart) >= PING_TIMEOUT_MS) {
                 int misses = consecutiveMissedPings.incrementAndGet();
-                if (misses >= PING_MISS_LIMIT) {
+                int missLimit = unrepliedTxSinceMs.get() > 0L ? 1 : PING_MISS_LIMIT;
+                if (misses >= missLimit) {
                     consecutiveMissedPings.set(0);
                     close("h2-ping-timeout-" + (nowMs - pStart) + "ms-misses-" + misses);
                     return;

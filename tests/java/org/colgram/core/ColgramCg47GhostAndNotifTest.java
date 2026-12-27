@@ -159,6 +159,7 @@ public final class ColgramCg47GhostAndNotifTest {
     public static void main(String[] args) throws Exception {
         try {
             testPinnedNotificationPolicyAndText();
+            testCg73BootSurvivalAndTransientWarpBypass();
             testConfigGhostSyncCommitAndQuickGhost();
             testConfigInitFailureIsRetryable();
             testLocalReadStoreColdStartBufferingAndReplay();
@@ -168,40 +169,68 @@ public final class ColgramCg47GhostAndNotifTest {
             ColgramConfig.resetForTest();
             ColgramLocalReadStore.resetForTests();
             ColgramForegroundService.resetStateForTest();
+            ColgramWarpTunnel.resetFailoverStateForTest();
         }
     }
 
     private static void testPinnedNotificationPolicyAndText() {
         ColgramConfig.resetForTest();
-        check(!ColgramConfig.isPinnedBackgroundNotificationEnabled(),
-                "pinned_bg_notification_enabled must default to false");
+        check(ColgramConfig.isPinnedBackgroundNotificationEnabled(),
+                "CG73: pinned_bg_notification_enabled must default to true");
 
         Map<String, Object> backing = new ConcurrentHashMap<>();
         AtomicInteger commits = new AtomicInteger();
         AtomicInteger applies = new AtomicInteger();
         SharedPreferences sp = createMapPrefs(backing, commits, applies);
         ColgramConfig.migrateAndLoadForTest(sp);
-        check(!ColgramConfig.isPinnedBackgroundNotificationEnabled(),
-                "empty prefs must keep pinned_bg_notification_enabled=false");
-
-        ColgramConfig.setPinnedBackgroundNotificationEnabled(true);
         check(ColgramConfig.isPinnedBackgroundNotificationEnabled(),
-                "setPinnedBackgroundNotificationEnabled(true) updates cache");
+                "CG73: empty prefs must default pinned_bg_notification_enabled=true");
+        checkEq(Boolean.TRUE, backing.get("pinned_bg_notif_cg73_migrated"),
+                "CG73 migration flag persisted");
         checkEq(Boolean.TRUE, backing.get("pinned_bg_notification_enabled"),
-                "pinned_bg_notification_enabled persisted to SharedPreferences");
-        check(commits.get() >= 1, "pinned_bg_notification_enabled persists synchronously via commit()");
-
-        ColgramConfig.resetForTest();
-        ColgramConfig.migrateAndLoadForTest(sp);
-        check(ColgramConfig.isPinnedBackgroundNotificationEnabled(),
-                "pinned_bg_notification_enabled=true survives reload");
+                "CG73 migration enables pinned_bg_notification_enabled once");
 
         ColgramConfig.setPinnedBackgroundNotificationEnabled(false);
         check(!ColgramConfig.isPinnedBackgroundNotificationEnabled(),
                 "setPinnedBackgroundNotificationEnabled(false) clears cache");
         checkEq(Boolean.FALSE, backing.get("pinned_bg_notification_enabled"),
                 "pinned_bg_notification_enabled=false persisted");
+        check(commits.get() >= 1, "pinned_bg_notification_enabled persists synchronously via commit()");
 
+        ColgramConfig.resetForTest();
+        ColgramConfig.migrateAndLoadForTest(sp);
+        check(!ColgramConfig.isPinnedBackgroundNotificationEnabled(),
+                "CG73: explicit pinned_bg_notification_enabled=false survives reload after migration");
+
+        ColgramConfig.setPinnedBackgroundNotificationEnabled(true);
+        check(ColgramConfig.isPinnedBackgroundNotificationEnabled(),
+                "setPinnedBackgroundNotificationEnabled(true) updates cache");
+        checkEq(Boolean.TRUE, backing.get("pinned_bg_notification_enabled"),
+                "pinned_bg_notification_enabled=true persisted to SharedPreferences");
+
+        // Pre-CG73 prefs: always_background=true and pinned=false migrates once to true
+        ColgramConfig.resetForTest();
+        Map<String, Object> preCg73 = new ConcurrentHashMap<>();
+        preCg73.put("always_background_enabled", Boolean.TRUE);
+        preCg73.put("pinned_bg_notification_enabled", Boolean.FALSE);
+        SharedPreferences preCg73Sp = createMapPrefs(preCg73, new AtomicInteger(), new AtomicInteger());
+        ColgramConfig.migrateAndLoadForTest(preCg73Sp);
+        check(ColgramConfig.isPinnedBackgroundNotificationEnabled(),
+                "CG73: pre-migration alwaysBg=true & pinned=false upgrades once to true");
+        checkEq(Boolean.TRUE, preCg73.get("pinned_bg_notif_cg73_migrated"),
+                "CG73 migration marker set on upgrade");
+
+        // Pre-CG73 prefs: always_background=false and pinned=false keeps false
+        ColgramConfig.resetForTest();
+        Map<String, Object> preCg73BgOff = new ConcurrentHashMap<>();
+        preCg73BgOff.put("always_background_enabled", Boolean.FALSE);
+        preCg73BgOff.put("pinned_bg_notification_enabled", Boolean.FALSE);
+        SharedPreferences preCg73BgOffSp = createMapPrefs(preCg73BgOff, new AtomicInteger(), new AtomicInteger());
+        ColgramConfig.migrateAndLoadForTest(preCg73BgOffSp);
+        check(!ColgramConfig.isPinnedBackgroundNotificationEnabled(),
+                "CG73: pre-migration alwaysBg=false & pinned=false stays false");
+
+        // Legacy 3-arg compatibility
         check(!ColgramForegroundService.shouldRunPinnedForegroundService(false, false, false),
                 "Normal human account with no bots/broadcast/opt-in must NOT pin FGS notification");
         check(ColgramForegroundService.shouldRunPinnedForegroundService(true, false, false),
@@ -210,6 +239,19 @@ public final class ColgramCg47GhostAndNotifTest {
                 "Active broadcast must keep FGS pinned");
         check(ColgramForegroundService.shouldRunPinnedForegroundService(false, false, true),
                 "Explicit opt-in must keep FGS pinned");
+
+        // CG73 4-arg policy: (alwaysBg && pinnedOptIn) || hasBots || hasActiveBroadcast
+        check(ColgramForegroundService.shouldRunPinnedForegroundService(true, false, false, true),
+                "4-arg: alwaysBg && pinnedOptIn starts FGS");
+        check(!ColgramForegroundService.shouldRunPinnedForegroundService(false, false, false, true),
+                "4-arg: alwaysBg=false suppresses human-only FGS even if pinnedOptIn=true");
+        check(!ColgramForegroundService.shouldRunPinnedForegroundService(true, false, false, false),
+                "4-arg: explicit pinnedOptIn=false suppresses human-only FGS");
+        check(ColgramForegroundService.shouldRunPinnedForegroundService(false, true, false, false),
+                "4-arg: bot accounts always pin FGS");
+        check(ColgramForegroundService.shouldRunPinnedForegroundService(false, false, true, false),
+                "4-arg: active broadcast always pins FGS");
+
         check(ColgramForegroundService.shouldKeepBackgroundAlive(true, false),
                 "Legacy shouldKeepBackgroundAlive(true, false) remains true");
         check(!ColgramForegroundService.shouldKeepBackgroundAlive(false, false),
@@ -221,6 +263,61 @@ public final class ColgramCg47GhostAndNotifTest {
         check(!botText.contains("Тихий эко-фон 24/7"), "Bot text removes old useless label");
         check(!optInText.contains("Тихий эко-фон 24/7"), "Opt-in text removes old useless label");
         check(optInText.contains("удержание"), "Opt-in text is honest minimal status: " + optInText);
+    }
+
+    private static void testCg73BootSurvivalAndTransientWarpBypass() {
+        // SmartPulse 10-arg: FGS absent + alwaysBg=true must NEVER choose non-waking ZERO_WAKE
+        ColgramForegroundService.SmartPulsePlan noFgsPlan =
+                ColgramForegroundService.computeSmartPulsePlan(
+                        true, false, false, true, 0L, 0, 5, false, false, false);
+        check(noFgsPlan.wakeup && noFgsPlan.allowWhileIdle,
+                "CG73: !fgsRunning && alwaysBg must use ELAPSED_REALTIME_WAKEUP with setAndAllowWhileIdle");
+        check(!ColgramForegroundService.SMART_PULSE_MODE_ZERO_WAKE.equals(noFgsPlan.mode),
+                "CG73: !fgsRunning && alwaysBg must NEVER choose ZERO_WAKE");
+        checkEq(20L * 60_000L, noFgsPlan.intervalMs,
+                "CG73: !fgsRunning && alwaysBg uses 20m wake cadence");
+
+        // No-exempt fallback interval: 20m when FGS is absent + alwaysBg=true; 6h when healthy & FGS running
+        checkEq(20L * 60_000L,
+                ColgramBootJobService.computeNoExemptFallbackIntervalMs(0, false, false, true, false),
+                "CG73: no-exempt fallback uses 20m when !fgsRunning && alwaysBg");
+        checkEq(6L * 60L * 60_000L,
+                ColgramBootJobService.computeNoExemptFallbackIntervalMs(0, false, false, true, true),
+                "CG73: no-exempt fallback keeps 6h healthy cadence when FGS is running");
+        checkEq(6L * 60L * 60_000L,
+                ColgramBootJobService.computeNoExemptFallbackIntervalMs(0, false, false),
+                "Legacy 3-arg computeNoExemptFallbackIntervalMs keeps 6h");
+
+        // Non-destructive transient boot bypass preserves warp_enabled=true on disk
+        ColgramConfig.resetForTest();
+        ColgramWarpTunnel.resetFailoverStateForTest();
+        Map<String, Object> backing = new ConcurrentHashMap<>();
+        backing.put("warp_enabled", Boolean.TRUE);
+        SharedPreferences sp = createMapPrefs(backing, new AtomicInteger(), new AtomicInteger());
+        ColgramConfig.migrateAndLoadForTest(sp);
+        check(ColgramConfig.isWarpEnabled(), "warp_enabled starts true");
+        try {
+            ColgramDpiBypass.stop();
+            ColgramWarpTunnel.engageTransientBootBypass(null);
+            check(!ColgramWarpTunnel.isUp(), "WARP reports down during transient boot bypass");
+            check(ColgramWarpTunnel.isFailoverBypassActive(), "Transient boot bypass marks failover active");
+            check(ColgramWarpTunnel.isPendingForegroundWarpRestore(),
+                    "Transient boot bypass arms pendingForegroundWarpRestore");
+            check(ColgramWarpTunnel.isAutoRecoverWanted(),
+                    "Transient boot bypass arms autoRecoverWanted");
+            check(ColgramConfig.isWarpEnabled(),
+                    "Transient boot bypass preserves in-memory warp_enabled=true");
+            checkEq(Boolean.TRUE, backing.get("warp_enabled"),
+                    "Transient boot bypass preserves persisted warp_enabled=true on disk");
+
+            ColgramWarpTunnel.verifyLiveState(null);
+            check(ColgramConfig.isWarpEnabled(),
+                    "verifyLiveState must NOT clear warp_enabled while pendingForegroundWarpRestore=true");
+            checkEq(Boolean.TRUE, backing.get("warp_enabled"),
+                    "verifyLiveState keeps persisted warp_enabled=true on disk");
+        } finally {
+            ColgramWarpTunnel.resetFailoverStateForTest();
+        }
     }
 
     private static void testConfigGhostSyncCommitAndQuickGhost() {

@@ -58,11 +58,38 @@ set(GGML_LLAMAFILE ON CACHE BOOL "" FORCE)
 
 add_subdirectory("${LLAMA_SRC}" build-llama)
 
+add_library(nexus_core STATIC
+    nexus/nexus_guard.cpp
+    nexus/nexus_nexter.cpp
+    nexus/nexus_kv_kernels.cpp
+    nexus/nexus_quant_kernels.cpp
+    nexus/nexus_xplane.cpp
+)
+
+target_include_directories(nexus_core PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/nexus"
+)
+
+target_compile_features(nexus_core PUBLIC cxx_std_20)
+target_compile_definitions(nexus_core PRIVATE NEXUS_BUILD_DLL)
+set_target_properties(nexus_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+if(ANDROID_ABI STREQUAL "arm64-v8a")
+    target_compile_options(nexus_core PRIVATE -O3 -DNDEBUG -march=armv8.2-a+dotprod+fp16)
+elseif(ANDROID_ABI STREQUAL "x86_64")
+    target_compile_options(nexus_core PRIVATE -O3 -DNDEBUG -msse4.2 -mavx -mavx2 -mfma -mf16c -mbmi2)
+else()
+    target_compile_options(nexus_core PRIVATE -O3 -DNDEBUG)
+endif()
+
 add_library(colgram_llama SHARED
     colgram_llama_jni.cpp
 )
 
+target_compile_features(colgram_llama PRIVATE cxx_std_20)
+
 target_include_directories(colgram_llama PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/nexus"
     "${LLAMA_SRC}/include"
     "${LLAMA_SRC}/common"
     "${LLAMA_SRC}/tools/mtmd"
@@ -70,6 +97,7 @@ target_include_directories(colgram_llama PRIVATE
 )
 
 target_link_libraries(colgram_llama PRIVATE
+    nexus_core
     llama
     llama-common
     mtmd
@@ -77,10 +105,12 @@ target_link_libraries(colgram_llama PRIVATE
     log
 )
 
+target_link_options(colgram_llama PRIVATE -Wl,-z,max-page-size=16384)
+
 if(ANDROID_ABI STREQUAL "arm64-v8a")
-    target_compile_options(colgram_llama PRIVATE -O3 -march=armv8.2-a+dotprod+fp16)
+    target_compile_options(colgram_llama PRIVATE -O3 -DNDEBUG -march=armv8.2-a+dotprod+fp16)
 elseif(ANDROID_ABI STREQUAL "x86_64")
-    target_compile_options(colgram_llama PRIVATE -O3 -msse4.2 -mavx -mavx2 -mfma -mf16c -mbmi2)
+    target_compile_options(colgram_llama PRIVATE -O3 -DNDEBUG -msse4.2 -mavx -mavx2 -mfma -mf16c -mbmi2)
 else()
-    target_compile_options(colgram_llama PRIVATE -O3)
+    target_compile_options(colgram_llama PRIVATE -O3 -DNDEBUG)
 endif()

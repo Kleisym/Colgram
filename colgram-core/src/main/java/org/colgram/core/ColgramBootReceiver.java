@@ -46,10 +46,46 @@ public class ColgramBootReceiver extends BroadcastReceiver {
             Log.i(TAG, "deferring " + action + " until CE storage unlocks (USER_UNLOCKED)");
             return;
         }
-        Log.i(TAG, "received " + action + " - scheduling the boot bridge job");
+        Log.i(TAG, "received " + action + " - bootstrapping background services and boot bridge job");
+        try {
+            ColgramConfig.init(app);
+        } catch (Throwable t) {
+            Log.w(TAG, "ColgramConfig init failed on boot: " + t);
+        }
 
-        // A running job is a background-start exemption on modern Android; hand off to
-        // ColgramBootJobService instead of calling startForegroundService() from the receiver.
+        boolean keepAliveNeeded = false;
+        try {
+            keepAliveNeeded = ColgramConfig.isAlwaysBackgroundEnabled()
+                    || ColgramForegroundService.hasConfiguredBotTokens(app)
+                    || ColgramColemailerEngine.isBackgroundBroadcastActive();
+        } catch (Throwable t) {
+            Log.w(TAG, "boot keepalive policy check failed: " + t);
+        }
+
+        if (keepAliveNeeded) {
+            try {
+                ColgramForegroundService.startFromBootReceiver(app, action);
+            } catch (Throwable t) {
+                Log.w(TAG, "direct boot FGS start failed; falling back to boot bridge job: " + t);
+            }
+            try {
+                if (ColgramConfig.isWarpEnabled()
+                        && !ColgramWarpMasqueTunnel.hasRevokedMarker(app)
+                        && !ColgramWarpMasqueTunnel.hasAuthoritativeExternalVpn(app)
+                        && android.net.VpnService.prepare(app) == null) {
+                    ColgramMasqueVpnService.start(
+                            app,
+                            ColgramWarpMasqueTunnel.localAddress(app),
+                            ColgramWarpMasqueTunnel.effectiveEdgeForDial(app));
+                }
+            } catch (Throwable t) {
+                // Never flip warp_enabled=false on a background boot restriction.
+                Log.w(TAG, "boot WARP restore deferred: " + t);
+            }
+        }
+
+        // Belt-and-suspenders: keep ColgramBootJobService scheduled so recovery runs even if
+        // OEM restrictions or a transient error blocked the direct boot FGS start.
         try {
             ColgramBootJobService.schedule(app);
         } catch (Throwable t) {

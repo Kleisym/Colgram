@@ -1,0 +1,589 @@
+package org.colgram.core;
+
+import android.content.Context;
+
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.zip.GZIPInputStream;
+import java.util.zip.GZIPOutputStream;
+
+/**
+ * Persistent long-term structured user memory for Koliti AI ({@code koliti_user_memory_v1.json.gz}).
+ * Stores up to 64 compact facts across categories ({@code profile}, {@code preference},
+ * {@code project}, {@code contact}, {@code fact}) with BM25 + recency retrieval and automatic
+ * RU/EN explicit cue extraction. Pure Java serialization (zero org.json dependency).
+ */
+public final class ColgramAiMemoryStore {
+
+    public static final String FILE_NAME = "koliti_user_memory_v1.json.gz";
+    public static final int MAX_FACTS = 64;
+    private static final int MAX_FACT_LEN = 240;
+
+    public static final class MemoryFact {
+        public final String category;
+        public final String text;
+        public final long timestampMs;
+
+        public MemoryFact(String category, String text, long timestampMs) {
+            this.category = normalizeCategory(category);
+            this.text = text == null ? "" : text.trim();
+            this.timestampMs = timestampMs;
+        }
+    }
+
+    private static final Object LOCK = new Object();
+    private static final List<MemoryFact> FACTS = new ArrayList<>();
+    private static File storeFile;
+    private static boolean loaded;
+
+    private static final Pattern TOKEN_PAT = Pattern.compile("[\\p{L}\\p{Nd}_]+");
+    private static final Pattern RU_NAME = Pattern.compile(
+            "(?iu)(?:^|[,.;!?\\s])меня\\s+зовут\\s+([\\p{L}][\\p{L}\\-]{1,30}(?:\\s+[\\p{L}][\\p{L}\\-]{1,30})?)");
+    private static final Pattern EN_NAME = Pattern.compile(
+            "(?iu)(?:^|[,.;!?\\s])my\\s+name\\s+is\\s+([A-Za-z][A-Za-z\\-]{1,30}(?:\\s+[A-Za-z][A-Za-z\\-]{1,30})?)");
+    private static final Pattern RU_REMEMBER = Pattern.compile(
+            "(?iu)(?:^|[,.;!?\\s])(?:запомни|не\\s+забудь)(?:\\s*,?\\s*что|\\s*[:\\-])?\\s+([^\\n!?]{4,220})");
+    private static final Pattern EN_REMEMBER = Pattern.compile(
+            "(?iu)(?:^|[,.;!?\\s])remember(?:\\s*,?\\s*that|\\s*[:\\-])?\\s+([^\\n!?]{4,220})");
+
+    private ColgramAiMemoryStore() {}
+
+    public static void init(File dir) {
+        if (dir == null) return;
+        synchronized (LOCK) {
+            if (!dir.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                dir.mkdirs();
+            }
+            File target = new File(dir, FILE_NAME);
+            if (loaded && storeFile != null && storeFile.equals(target)) {
+                return;
+            }
+            storeFile = target;
+            loadLocked();
+            loaded = true;
+        }
+    }
+
+    private static void ensureLoaded(Context ctx) {
+        synchronized (LOCK) {
+            if (loaded && storeFile != null) {
+                return;
+            }
+            if (ctx != null) {
+                Context app = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+                File dir = app.getFilesDir();
+                if (dir != null) {
+                    init(dir);
+                    return;
+                }
+            }
+            loaded = true;
+        }
+    }
+
+    /** Clears in-memory state and file binding for isolated JVM unit tests. */
+    public static void resetForTest() {
+        synchronized (LOCK) {
+            FACTS.clear();
+            storeFile = null;
+            loaded = false;
+        }
+    }
+
+    public static String normalizeCategory(String raw) {
+        if (raw == null) return "fact";
+        String l = raw.trim().toLowerCase(Locale.ROOT);
+        switch (l) {
+            case "profile":
+            case "preference":
+            case "project":
+            case "contact":
+            case "fact":
+                return l;
+            default:
+                return "fact";
+        }
+    }
+
+    public static boolean rememberFact(Context ctx, String fact, String category) {
+        ensureLoaded(ctx);
+        String clean = sanitizeFact(fact);
+        if (clean.length() < 3) return false;
+        String cat = (category == null || category.trim().isEmpty())
+                ? inferCategory(clean)
+                : normalizeCategory(category);
+        long now = System.currentTimeMillis();
+        synchronized (LOCK) {
+            String norm = normalizeText(clean);
+            // Replace previous user name profile entry cleanly instead of stacking stale names.
+            boolean isRuName = clean.toLowerCase(Locale.ROOT).startsWith("имя пользователя:");
+            boolean isEnName = clean.toLowerCase(Locale.ROOT).startsWith("user name:");
+            for (int i = FACTS.size() - 1; i >= 0; i--) {
+                MemoryFact existing = FACTS.get(i);
+                String exNorm = normalizeText(existing.text);
+                String exLow = existing.text.toLowerCase(Locale.ROOT);
+                if (exNorm.equals(norm)
+                        || (isRuName && (exLow.startsWith("имя пользователя:") || exLow.startsWith("user name:")))
+                        || (isEnName && (exLow.startsWith("user name:") || exLow.startsWith("имя пользователя:")))) {
+                    FACTS.remove(i);
+                }
+            }
+            FACTS.add(new MemoryFact(cat, clean, now));
+            while (FACTS.size() > MAX_FACTS) {
+                // Evict oldest non-profile fact first to preserve user identity.
+                int evictIdx = 0;
+                for (int i = 0; i < FACTS.size(); i++) {
+                    if (!"profile".equals(FACTS.get(i).category)) {
+                        evictIdx = i;
+                        break;
+                    }
+                }
+                FACTS.remove(evictIdx);
+            }
+            saveLocked();
+        }
+        return true;
+    }
+
+    public static int forgetMatching(Context ctx, String query) {
+        ensureLoaded(ctx);
+        if (query == null || query.trim().isEmpty()) return 0;
+        String qNorm = normalizeText(query);
+        List<String> qTerms = tokenize(query);
+        int removed = 0;
+        synchronized (LOCK) {
+            for (int i = FACTS.size() - 1; i >= 0; i--) {
+                MemoryFact f = FACTS.get(i);
+                String fNorm = normalizeText(f.text);
+                boolean hit = !qNorm.isEmpty() && fNorm.contains(qNorm);
+                if (!hit && !qTerms.isEmpty()) {
+                    List<String> fTerms = tokenize(f.text);
+                    int matched = 0;
+                    for (String qt : qTerms) {
+                        for (String ft : fTerms) {
+                            if (ft.equals(qt) || (qt.length() >= 4 && ft.startsWith(qt))) {
+                                matched++;
+                                break;
+                            }
+                        }
+                    }
+                    hit = matched > 0 && matched >= Math.max(1, (qTerms.size() + 1) / 2);
+                }
+                if (hit) {
+                    FACTS.remove(i);
+                    removed++;
+                }
+            }
+            if (removed > 0) {
+                saveLocked();
+            }
+        }
+        return removed;
+    }
+
+    /**
+     * Retrieves relevant facts formatted as compact bullet lines using BM25 + recency,
+     * always prioritizing core {@code profile} entries within {@code maxChars}.
+     */
+    public static String retrieveRelevantFacts(Context ctx, String query, int maxFacts, int maxChars) {
+        ensureLoaded(ctx);
+        int limitFacts = Math.max(1, maxFacts);
+        int limitChars = Math.max(64, maxChars);
+        List<MemoryFact> snapshot;
+        synchronized (LOCK) {
+            if (FACTS.isEmpty()) return "";
+            snapshot = new ArrayList<>(FACTS);
+        }
+
+        int n = snapshot.size();
+        List<String> qTerms = tokenize(query);
+        List<List<String>> docTokens = new ArrayList<>(n);
+        Map<String, Integer> df = new HashMap<>();
+        double avgLen = 0.0;
+        for (int i = 0; i < n; i++) {
+            MemoryFact f = snapshot.get(i);
+            List<String> toks = tokenize(f.category + " " + f.text);
+            docTokens.add(toks);
+            avgLen += toks.size();
+            if (!qTerms.isEmpty()) {
+                Set<String> seen = new LinkedHashSet<>(toks);
+                for (String qt : qTerms) {
+                    if (seen.contains(qt)) {
+                        df.put(qt, df.getOrDefault(qt, 0) + 1);
+                    }
+                }
+            }
+        }
+        avgLen = Math.max(1.0, avgLen / Math.max(1, n));
+
+        final double k1 = 1.4;
+        final double b = 0.70;
+        final double[] scores = new double[n];
+        for (int i = 0; i < n; i++) {
+            MemoryFact f = snapshot.get(i);
+            double bm25 = 0.0;
+            List<String> toks = docTokens.get(i);
+            if (!qTerms.isEmpty() && !toks.isEmpty()) {
+                Map<String, Integer> tf = new HashMap<>();
+                for (String t : toks) {
+                    tf.put(t, tf.getOrDefault(t, 0) + 1);
+                }
+                for (String qt : qTerms) {
+                    int freq = tf.getOrDefault(qt, 0);
+                    if (freq == 0) continue;
+                    int docFreq = df.getOrDefault(qt, 0);
+                    double idf = Math.log(1.0 + (n - docFreq + 0.5) / (docFreq + 0.5));
+                    double denom = freq + k1 * (1.0 - b + b * (toks.size() / avgLen));
+                    bm25 += idf * ((freq * (k1 + 1.0)) / denom);
+                }
+            }
+            double recency = ((double) (i + 1)) / n;
+            double profileBoost = "profile".equals(f.category) ? 1.25 : ("preference".equals(f.category) ? 0.35 : 0.0);
+            scores[i] = bm25 + profileBoost + recency * 0.65;
+        }
+
+        List<Integer> order = new ArrayList<>(n);
+        for (int i = 0; i < n; i++) order.add(i);
+        Collections.sort(order, new Comparator<Integer>() {
+            @Override
+            public int compare(Integer a, Integer bIdx) {
+                return Double.compare(scores[bIdx], scores[a]);
+            }
+        });
+
+        StringBuilder sb = new StringBuilder();
+        int picked = 0;
+        for (int idx : order) {
+            if (picked >= limitFacts) break;
+            MemoryFact f = snapshot.get(idx);
+            String line = "- [" + f.category + "] " + f.text;
+            int cost = line.length() + (sb.length() > 0 ? 1 : 0);
+            if (sb.length() + cost > limitChars) {
+                if (sb.length() == 0) {
+                    int take = Math.max(12, limitChars - 1);
+                    sb.append(line.substring(0, Math.min(line.length(), take))).append('…');
+                    picked++;
+                }
+                continue;
+            }
+            if (sb.length() > 0) sb.append('\n');
+            sb.append(line);
+            picked++;
+        }
+        return sb.toString().trim();
+    }
+
+    public static List<MemoryFact> listFacts(Context ctx) {
+        ensureLoaded(ctx);
+        synchronized (LOCK) {
+            return new ArrayList<>(FACTS);
+        }
+    }
+
+    public static void clearAll(Context ctx) {
+        ensureLoaded(ctx);
+        synchronized (LOCK) {
+            FACTS.clear();
+            if (storeFile != null && storeFile.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                storeFile.delete();
+            }
+        }
+    }
+
+    public static int getCount(Context ctx) {
+        ensureLoaded(ctx);
+        synchronized (LOCK) {
+            return FACTS.size();
+        }
+    }
+
+    /**
+     * Scans a user message for explicit RU/EN memory cues ("меня зовут ...", "запомни, что ...",
+     * "remember that ...", "my name is ...") and captures them automatically.
+     * Returns the saved fact text, or {@code null} if no explicit cue matched.
+     */
+    public static String captureExplicitCue(Context ctx, String userMessage) {
+        if (userMessage == null || userMessage.trim().length() < 5) return null;
+        String msg = userMessage.trim();
+        String low = msg.toLowerCase(Locale.ROOT);
+        // Never capture questions asking about memory or forgetting commands.
+        if (low.startsWith("как меня") || low.startsWith("забудь") || low.startsWith("forget ")
+                || low.startsWith("что ты помнишь") || low.startsWith("what do you remember")) {
+            return null;
+        }
+
+        Matcher ruName = RU_NAME.matcher(msg);
+        if (ruName.find()) {
+            String name = cleanCuePayload(ruName.group(1));
+            if (isValidCapturedName(name)) {
+                String fact = "Имя пользователя: " + name;
+                rememberFact(ctx, fact, "profile");
+                return fact;
+            }
+        }
+        Matcher enName = EN_NAME.matcher(msg);
+        if (enName.find()) {
+            String name = cleanCuePayload(enName.group(1));
+            if (isValidCapturedName(name)) {
+                String fact = "User name: " + name;
+                rememberFact(ctx, fact, "profile");
+                return fact;
+            }
+        }
+        Matcher ruRem = RU_REMEMBER.matcher(msg);
+        if (ruRem.find()) {
+            String body = cleanCuePayload(ruRem.group(1));
+            if (body.length() >= 4 && !body.endsWith("?")) {
+                rememberFact(ctx, body, inferCategory(body));
+                return body;
+            }
+        }
+        Matcher enRem = EN_REMEMBER.matcher(msg);
+        if (enRem.find()) {
+            String body = cleanCuePayload(enRem.group(1));
+            if (body.length() >= 4 && !body.endsWith("?")) {
+                rememberFact(ctx, body, inferCategory(body));
+                return body;
+            }
+        }
+        return null;
+    }
+
+    private static boolean isValidCapturedName(String name) {
+        if (name == null || name.length() < 2 || name.length() > 40) return false;
+        String l = name.toLowerCase(Locale.ROOT);
+        return !"как".equals(l) && !"что".equals(l) && !"не".equals(l) && !"li".equals(l);
+    }
+
+    private static String cleanCuePayload(String raw) {
+        if (raw == null) return "";
+        String s = raw.replace('\n', ' ').replace('\r', ' ').replaceAll("\\s+", " ").trim();
+        while (s.endsWith(".") || s.endsWith(",") || s.endsWith(";") || s.endsWith(":")) {
+            s = s.substring(0, s.length() - 1).trim();
+        }
+        if ((s.startsWith("«") && s.endsWith("»")) || (s.startsWith("\"") && s.endsWith("\""))) {
+            if (s.length() > 2) s = s.substring(1, s.length() - 1).trim();
+        }
+        return sanitizeFact(s);
+    }
+
+    private static String sanitizeFact(String raw) {
+        if (raw == null) return "";
+        String s = raw.replace('\r', ' ').replace('\n', ' ').replaceAll("\\s+", " ").trim();
+        if (s.length() > MAX_FACT_LEN) {
+            s = s.substring(0, MAX_FACT_LEN - 1).trim() + "…";
+        }
+        return s;
+    }
+
+    private static String inferCategory(String fact) {
+        String l = fact.toLowerCase(Locale.ROOT);
+        if (containsAny(l, "имя ", "зовут ", "живу ", "мой город", "мне ", "лет", "user name", "i live", "i am ")) {
+            return "profile";
+        }
+        if (containsAny(l, "люблю", "предпочитаю", "не люблю", "нравится", "хочу получать", "prefer", "like ", "hate ")) {
+            return "preference";
+        }
+        if (containsAny(l, "проект", "репозитор", "приложен", "работаю над", "код ", "colgram", "project", "app ", "repo")) {
+            return "project";
+        }
+        if (containsAny(l, "друг", "подруг", "жена", "муж", "брат", "сестр", "мама", "папа", "коллег", "босс", "contact", "friend", "boss", "wife")) {
+            return "contact";
+        }
+        return "fact";
+    }
+
+    private static boolean containsAny(String haystack, String... needles) {
+        for (String n : needles) {
+            if (haystack.contains(n)) return true;
+        }
+        return false;
+    }
+
+    private static String normalizeText(String s) {
+        if (s == null) return "";
+        return s.toLowerCase(Locale.ROOT).replaceAll("[^\\p{L}\\p{Nd}]+", " ").trim();
+    }
+
+    private static List<String> tokenize(String text) {
+        if (text == null || text.isEmpty()) return Collections.emptyList();
+        List<String> out = new ArrayList<>();
+        Matcher m = TOKEN_PAT.matcher(text.toLowerCase(Locale.ROOT));
+        while (m.find()) {
+            String tok = m.group();
+            if (tok.length() >= 2) {
+                out.add(tok);
+            }
+        }
+        return out;
+    }
+
+    private static void saveLocked() {
+        if (storeFile == null) return;
+        File parent = storeFile.getParentFile();
+        if (parent != null && !parent.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            parent.mkdirs();
+        }
+        StringBuilder json = new StringBuilder(Math.max(128, FACTS.size() * 96));
+        json.append('[');
+        for (int i = 0; i < FACTS.size(); i++) {
+            MemoryFact f = FACTS.get(i);
+            if (i > 0) json.append(',');
+            json.append("{\"c\":\"").append(jsonEscape(f.category))
+                    .append("\",\"t\":\"").append(jsonEscape(f.text))
+                    .append("\",\"ts\":").append(f.timestampMs).append('}');
+        }
+        json.append(']');
+
+        File tmp = new File(storeFile.getParentFile(), storeFile.getName() + ".tmp");
+        try {
+            try (FileOutputStream fos = new FileOutputStream(tmp);
+                 GZIPOutputStream gzos = new GZIPOutputStream(new BufferedOutputStream(fos))) {
+                gzos.write(json.toString().getBytes(StandardCharsets.UTF_8));
+                gzos.finish();
+            }
+            if (storeFile.exists() && !tmp.renameTo(storeFile)) {
+                //noinspection ResultOfMethodCallIgnored
+                storeFile.delete();
+                if (!tmp.renameTo(storeFile)) {
+                    // Fallback copy if rename fails across filesystems
+                    try (FileInputStream fis = new FileInputStream(tmp);
+                         FileOutputStream fos = new FileOutputStream(storeFile)) {
+                        byte[] buf = new byte[4096];
+                        int r;
+                        while ((r = fis.read(buf)) != -1) fos.write(buf, 0, r);
+                    }
+                    //noinspection ResultOfMethodCallIgnored
+                    tmp.delete();
+                }
+            } else if (!storeFile.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                tmp.renameTo(storeFile);
+            }
+        } catch (Throwable ignored) {
+            if (tmp.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                tmp.delete();
+            }
+        }
+    }
+
+    private static final Pattern JSON_OBJ_PAT = Pattern.compile("\\{([^{}]*)\\}");
+    private static final Pattern JSON_STR_C = Pattern.compile("\"c\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"");
+    private static final Pattern JSON_STR_T = Pattern.compile("\"t\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"");
+    private static final Pattern JSON_NUM_TS = Pattern.compile("\"ts\"\\s*:\\s*([0-9]+)");
+
+    private static void loadLocked() {
+        FACTS.clear();
+        if (storeFile == null || !storeFile.isFile() || storeFile.length() == 0L) {
+            return;
+        }
+        try (FileInputStream fis = new FileInputStream(storeFile);
+             GZIPInputStream gzis = new GZIPInputStream(new BufferedInputStream(fis));
+             ByteArrayOutputStream baos = new ByteArrayOutputStream(1024)) {
+            byte[] buf = new byte[4096];
+            int total = 0;
+            int n;
+            while ((n = gzis.read(buf)) != -1) {
+                total += n;
+                if (total > 256 * 1024) break;
+                baos.write(buf, 0, n);
+            }
+            String json = new String(baos.toByteArray(), StandardCharsets.UTF_8);
+            Matcher objM = JSON_OBJ_PAT.matcher(json);
+            while (objM.find() && FACTS.size() < MAX_FACTS) {
+                String body = objM.group(1);
+                Matcher mc = JSON_STR_C.matcher(body);
+                Matcher mt = JSON_STR_T.matcher(body);
+                Matcher mts = JSON_NUM_TS.matcher(body);
+                if (!mt.find()) continue;
+                String cat = mc.find() ? jsonUnescape(mc.group(1)) : "fact";
+                String text = sanitizeFact(jsonUnescape(mt.group(1)));
+                long ts = 0L;
+                if (mts.find()) {
+                    try { ts = Long.parseLong(mts.group(1)); } catch (NumberFormatException ignored) {}
+                }
+                if (!text.isEmpty()) {
+                    FACTS.add(new MemoryFact(cat, text, ts));
+                }
+            }
+        } catch (Throwable ignored) {
+            FACTS.clear();
+        }
+    }
+
+    private static String jsonEscape(String s) {
+        if (s == null || s.isEmpty()) return "";
+        StringBuilder out = new StringBuilder(s.length() + 8);
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            switch (c) {
+                case '"': out.append("\\\""); break;
+                case '\\': out.append("\\\\"); break;
+                case '\n': out.append("\\n"); break;
+                case '\r': out.append("\\r"); break;
+                case '\t': out.append("\\t"); break;
+                default:
+                    if (c < 0x20) {
+                        out.append(String.format(Locale.US, "\\u%04x", (int) c));
+                    } else {
+                        out.append(c);
+                    }
+                    break;
+            }
+        }
+        return out.toString();
+    }
+
+    private static String jsonUnescape(String s) {
+        if (s == null || s.isEmpty()) return "";
+        StringBuilder out = new StringBuilder(s.length());
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '\\' && i + 1 < s.length()) {
+                char nxt = s.charAt(i + 1);
+                switch (nxt) {
+                    case '"': out.append('"'); i++; break;
+                    case '\\': out.append('\\'); i++; break;
+                    case '/': out.append('/'); i++; break;
+                    case 'n': out.append('\n'); i++; break;
+                    case 'r': out.append('\r'); i++; break;
+                    case 't': out.append('\t'); i++; break;
+                    case 'u':
+                        if (i + 5 < s.length()) {
+                            try {
+                                out.append((char) Integer.parseInt(s.substring(i + 2, i + 6), 16));
+                                i += 5;
+                                break;
+                            } catch (NumberFormatException ignored) {}
+                        }
+                        out.append(c);
+                        break;
+                    default: out.append(nxt); i++; break;
+                }
+            } else {
+                out.append(c);
+            }
+        }
+        return out.toString();
+    }
+}

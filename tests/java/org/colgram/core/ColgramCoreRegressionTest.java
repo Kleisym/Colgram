@@ -233,17 +233,19 @@ public final class ColgramCoreRegressionTest {
         check(prep.split1 > 100 && prep.split1 < prep.payload.length, "valid native split1 offset");
         check(prep.fakePayload != null && prep.fakePayload.length <= prep.split1, "valid decoy fake payload");
 
-        int[] cellPlan = ColgramDpiBypass.buildReplayPlan("youtube.com", true, true, 9);
-        check(cellPlan.length == 9
-                        && cellPlan[0] == ColgramDpiBypass.STRATEGY_NATIVE_MULTI_SPLIT_TLSREC
-                        && cellPlan[1] == ColgramDpiBypass.STRATEGY_TLS_2REC_SNI
-                        && cellPlan[2] == ColgramDpiBypass.STRATEGY_PLAIN_TLS,
-                "cellular Wave 1 prioritizes carrier-safe multi-split + 2-rec TLS SNI + plain-TLS fallback (0 OOB in Wave 1)");
-        int[] wifiPlan = ColgramDpiBypass.buildReplayPlan("youtube.com", false, true, 6);
-        check(wifiPlan.length == 6 && wifiPlan[0] == ColgramDpiBypass.STRATEGY_SPLIT_1
+        int[] cellPlan = ColgramDpiBypass.buildReplayPlan("youtube.com", true, true, 12);
+        check(cellPlan.length == 12
+                        && cellPlan[0] == ColgramDpiBypass.STRATEGY_NATIVE_DISORDER_TLSREC
+                        && cellPlan[1] == ColgramDpiBypass.STRATEGY_NATIVE_OOB1_ONLY_TLSREC
+                        && cellPlan[2] == ColgramDpiBypass.STRATEGY_NATIVE_FAKE_TTL5_TLSREC
+                        && cellPlan[3] == ColgramDpiBypass.STRATEGY_NATIVE_OOB_DISORDER_TLSREC
+                        && cellPlan[4] == ColgramDpiBypass.STRATEGY_NATIVE_FAKE_TTL3_TLSREC,
+                "YouTube/googlevideo cellular plan prioritizes TSPU-defeating lanes ahead of weak splits & FAKE_TTL8");
+        int[] wifiPlan = ColgramDpiBypass.buildReplayPlan("example.com", false, true, 10);
+        check(wifiPlan.length == 10 && wifiPlan[0] == ColgramDpiBypass.STRATEGY_SPLIT_1
                         && wifiPlan[1] == ColgramDpiBypass.STRATEGY_NATIVE_MULTI_SPLIT_TLSREC
                         && wifiPlan[2] == ColgramDpiBypass.STRATEGY_TLS_2REC_SNI,
-                "Wi-Fi Wave 1 starts with carrier-safe split, multi-split, and 2-record TLS split");
+                "Wi-Fi Wave 1 for generic hosts starts with carrier-safe split, multi-split, and 2-record TLS split");
         check(ColgramDpiBypass.mssClampForStrategy(ColgramDpiBypass.STRATEGY_NATIVE_MSS64_OOB1_TLSREC) == 88
                         && ColgramDpiBypass.mssClampForStrategy(ColgramDpiBypass.STRATEGY_NATIVE_MSS_CLAMP_TLSREC) == 88
                         && ColgramDpiBypass.mssClampForStrategy(ColgramDpiBypass.STRATEGY_NATIVE_MULTI_SPLIT_TLSREC) == 0

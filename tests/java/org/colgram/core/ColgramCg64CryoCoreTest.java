@@ -149,7 +149,7 @@ public final class ColgramCg64CryoCoreTest {
             check(tcpIdleSec >= (h2PingMs / 1_000L) + 15L,
                     "Invariant tcpIdleSec >= h2PingMs/1000 + 15 failed: idle=" + tcpIdleSec + " pingMs=" + h2PingMs);
         }
-        checkEq(45_000L, MasqueH2Engine.computeCryoRadioKeepaliveTier(true, true, false, false)[4], "FG H2 PING 45s");
+        checkEq(25_000L, MasqueH2Engine.computeCryoRadioKeepaliveTier(true, true, false, false)[4], "FG H2 PING 25s");
         checkEq(55_000L, MasqueH2Engine.computeCryoRadioKeepaliveTier(false, true, false, false)[4], "BG H2 PING 55s");
         checkEq(90_000L, MasqueH2Engine.computeCryoRadioKeepaliveTier(false, false, false, false)[4], "Screen-OFF H2 PING 90s");
         checkEq(180_000L, MasqueH2Engine.computeCryoRadioKeepaliveTier(false, false, true, false)[4], "Doze H2 PING 180s");

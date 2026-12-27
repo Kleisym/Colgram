@@ -80,6 +80,7 @@ public final class ColgramAiEngine {
         public final List<String> fallbackChatMediaPaths;
         public final String dialogDirectory;
         public final ToolExecutor toolExecutor;
+        public final String sessionId;
 
         public Request(
                 String userQuery,
@@ -92,7 +93,7 @@ public final class ColgramAiEngine {
         ) {
             this(userQuery, mode, activeChatTitle, "", activeChatMessages, crossChatMessages,
                     mediaPaths, forceWebSearch,
-                    activeChatMessages != null && !activeChatMessages.isEmpty(), false, null, "", null);
+                    activeChatMessages != null && !activeChatMessages.isEmpty(), false, null, "", null, "");
         }
 
         public Request(
@@ -107,7 +108,7 @@ public final class ColgramAiEngine {
                 List<String> fallbackChatMediaPaths
         ) {
             this(userQuery, mode, activeChatTitle, "", activeChatMessages, crossChatMessages,
-                    mediaPaths, forceWebSearch, hasActiveChat, false, fallbackChatMediaPaths, "", null);
+                    mediaPaths, forceWebSearch, hasActiveChat, false, fallbackChatMediaPaths, "", null, "");
         }
 
         public Request(
@@ -123,7 +124,7 @@ public final class ColgramAiEngine {
                 List<String> fallbackChatMediaPaths
         ) {
             this(userQuery, mode, activeChatTitle, activeChatMeta, activeChatMessages, crossChatMessages,
-                    mediaPaths, forceWebSearch, hasActiveChat, false, fallbackChatMediaPaths, "", null);
+                    mediaPaths, forceWebSearch, hasActiveChat, false, fallbackChatMediaPaths, "", null, "");
         }
 
         public Request(
@@ -140,7 +141,7 @@ public final class ColgramAiEngine {
                 List<String> fallbackChatMediaPaths
         ) {
             this(userQuery, mode, activeChatTitle, activeChatMeta, activeChatMessages, crossChatMessages,
-                    mediaPaths, forceWebSearch, hasActiveChat, forceAttachChatContext, fallbackChatMediaPaths, "", null);
+                    mediaPaths, forceWebSearch, hasActiveChat, forceAttachChatContext, fallbackChatMediaPaths, "", null, "");
         }
 
         public Request(
@@ -158,6 +159,27 @@ public final class ColgramAiEngine {
                 String dialogDirectory,
                 ToolExecutor toolExecutor
         ) {
+            this(userQuery, mode, activeChatTitle, activeChatMeta, activeChatMessages, crossChatMessages,
+                    mediaPaths, forceWebSearch, hasActiveChat, forceAttachChatContext, fallbackChatMediaPaths,
+                    dialogDirectory, toolExecutor, "");
+        }
+
+        public Request(
+                String userQuery,
+                ColgramAiContextEngine.AssistantMode mode,
+                String activeChatTitle,
+                String activeChatMeta,
+                List<ColgramAiContextEngine.ChatSnippet> activeChatMessages,
+                List<ColgramAiContextEngine.ChatSnippet> crossChatMessages,
+                List<String> mediaPaths,
+                boolean forceWebSearch,
+                boolean hasActiveChat,
+                boolean forceAttachChatContext,
+                List<String> fallbackChatMediaPaths,
+                String dialogDirectory,
+                ToolExecutor toolExecutor,
+                String sessionId
+        ) {
             this.userQuery = userQuery == null ? "" : userQuery.trim();
             this.mode = mode == null ? ColgramAiContextEngine.AssistantMode.AUTO : mode;
             this.activeChatTitle = activeChatTitle == null ? "" : activeChatTitle;
@@ -171,6 +193,7 @@ public final class ColgramAiEngine {
             this.fallbackChatMediaPaths = fallbackChatMediaPaths;
             this.dialogDirectory = dialogDirectory == null ? "" : dialogDirectory.trim();
             this.toolExecutor = toolExecutor;
+            this.sessionId = sessionId == null ? "" : sessionId.trim();
         }
     }
 
@@ -316,6 +339,22 @@ public final class ColgramAiEngine {
         }
     }
 
+    public String getNexusStatusSummary() {
+        return ColgramNativeLlama.getNexusStatsSafe();
+    }
+
+    private void configureNativeNexus(Context ctx) {
+        if (ctx == null || !ColgramNativeLlama.isLoaded()) return;
+        java.io.File vaultDir = new java.io.File(ctx.getCacheDir(), "nexus_kv_vault");
+        ColgramNativeLlama.configureNexusSafe(
+                vaultDir.getAbsolutePath(),
+                ColgramAiConfig.isNexusSamDraftEnabled(ctx),
+                ColgramAiConfig.isNexusGuardEnabled(ctx),
+                ColgramAiConfig.isNexusDiskVaultEnabled(ctx),
+                64
+        );
+    }
+
     private int initNativeModelWithFallback(
             Context ctx,
             ColgramAiModelManager.ResolvedModelPaths paths,
@@ -325,11 +364,12 @@ public final class ColgramAiEngine {
             int kvBits,
             boolean flash
     ) {
+        int rc;
         if (paths.directApkFd) {
             try (AssetFileDescriptor afd = ColgramAiModelManager.openEmbeddedCoreFd(ctx)) {
                 if (afd != null && afd.getParcelFileDescriptor() != null) {
                     try {
-                        int rc = ColgramNativeLlama.nativeInitFromFd(
+                        rc = ColgramNativeLlama.nativeInitFromFd(
                                 afd.getParcelFileDescriptor().getFd(),
                                 afd.getStartOffset(),
                                 afd.getLength(),
@@ -341,6 +381,7 @@ public final class ColgramAiEngine {
                         );
                         if (rc == 0) {
                             ColgramAiModelManager.onDirectApkFdInitSucceeded(ctx);
+                            configureNativeNexus(ctx);
                             return 0;
                         }
                         if (rc != -1 && rc != -2 && rc != -4) {
@@ -361,9 +402,17 @@ public final class ColgramAiEngine {
             if (!extracted.isReady() || extracted.directApkFd) {
                 return -1;
             }
-            return ColgramNativeLlama.nativeInit(extracted.modelPath, mmprojArg, ctxBudget, threads, kvBits, flash);
+            rc = ColgramNativeLlama.nativeInit(extracted.modelPath, mmprojArg, ctxBudget, threads, kvBits, flash);
+            if (rc == 0) {
+                configureNativeNexus(ctx);
+            }
+            return rc;
         }
-        return ColgramNativeLlama.nativeInit(paths.modelPath, mmprojArg, ctxBudget, threads, kvBits, flash);
+        rc = ColgramNativeLlama.nativeInit(paths.modelPath, mmprojArg, ctxBudget, threads, kvBits, flash);
+        if (rc == 0) {
+            configureNativeNexus(ctx);
+        }
+        return rc;
     }
 
     /**
@@ -407,7 +456,7 @@ public final class ColgramAiEngine {
                 }
                 if (!busy.get() && modelLoaded) {
                     String baseSys = ColgramAiContextEngine.buildSystemPrompt(
-                            ColgramAiContextEngine.AssistantMode.CHAT, false, false, false);
+                            ColgramAiContextEngine.AssistantMode.CHAT, false, false, true);
                     try {
                         ColgramNativeLlama.nativeWarmUpPrompt(baseSys);
                     } catch (Throwable ignored) {}
@@ -627,16 +676,16 @@ public final class ColgramAiEngine {
             }
         }
         int ctxBudget = resolveEffectiveContext(ctx, totalRamMb, processedImagePaths.size(), docBlock.length());
-        int maxChatChars = Math.min(1800, Math.max(900, (ctxBudget * 2) / 3));
+        int maxChatChars = Math.min(3600, Math.max(1200, (ctxBudget * 3) / 4));
 
         boolean includeActiveChat = (plan.shouldUseActiveChatContext || req.forceAttachChatContext)
                 && plan.resolvedMode != ColgramAiContextEngine.AssistantMode.PLUGIN;
         List<ColgramAiContextEngine.ChatSnippet> activePicked = includeActiveChat
-                ? ColgramAiContextEngine.selectRelevantContext(req.activeChatMessages, req.userQuery, 18, maxChatChars)
+                ? ColgramAiContextEngine.selectRelevantContext(req.activeChatMessages, req.userQuery, 30, maxChatChars)
                 : new ArrayList<>();
         boolean wantCross = plan.shouldIncludeCrossChat && ColgramAiConfig.isCrossChatRagEnabled(ctx);
         List<ColgramAiContextEngine.ChatSnippet> crossPicked = wantCross
-                ? ColgramAiContextEngine.selectRelevantContext(req.crossChatMessages, req.userQuery, 8, 900)
+                ? ColgramAiContextEngine.selectRelevantContext(req.crossChatMessages, req.userQuery, 14, 1800)
                 : new ArrayList<>();
 
         StringBuilder activeSb = new StringBuilder();
@@ -658,7 +707,7 @@ public final class ColgramAiEngine {
         if (verifiedMath != null) {
             webSb.append("Точный математический расчёт: ").append(verifiedMath).append('\n');
         }
-        String fetchedWeb = ColgramAiWebSearch.formatHitsForPrompt(webHits);
+        String fetchedWeb = ColgramAiWebSearch.formatHitsForPrompt(webHits, 2400);
         if (!fetchedWeb.isEmpty()) {
             webSb.append(fetchedWeb);
         }
@@ -698,6 +747,8 @@ public final class ColgramAiEngine {
         String currentStepPrompt;
         String[] imgArr;
         int baseMaxTokens;
+        int thinkSoftLimit = -1;
+        int thinkHardLimit = -1;
         float baseTemp;
         boolean strictGrounded;
         boolean baseNativeThinking;
@@ -705,6 +756,7 @@ public final class ColgramAiEngine {
         boolean allowTools;
         boolean includeDirectory;
         boolean remoteTargetOverride;
+        String sessionId = "";
         ColgramAiAgentTools.NaturalSendIntent naturalSend;
         final List<String> agentLoopHistory = new ArrayList<>();
         final List<String> verifiedConfirmations = new ArrayList<>();
@@ -729,7 +781,10 @@ public final class ColgramAiEngine {
                 && targetBaseKey.equals(loadedModelKey)
                 && loadedCtxBudget >= ctxBudget
                 && (!needsVision || loadedWithVision);
-        if (alreadySatisfied) return true;
+        if (alreadySatisfied) {
+            configureNativeNexus(ctx);
+            return true;
+        }
 
         postFor(reqId, () -> listener.onStage(needsVision ? "Подключаю модуль Vision…" : "Запуск Koliti Core…"));
         String mmprojArg = (needsVision && paths.hasVision()) ? paths.mmprojPath : "";
@@ -793,9 +848,16 @@ public final class ColgramAiEngine {
 
         boolean isSongAsk = !st.remoteTargetOverride && !effectiveLocalDraft
                 && ColgramKolitiVoice.isSingSongRequest(req.userQuery);
-        st.allowTools = isSongAsk || ColgramAiAgentTools.queryAllowsToolCalls(
-                req.userQuery, st.remoteTargetOverride, st.includeDirectory);
-        st.sysPrompt = ColgramAiContextEngine.buildSystemPrompt(plan.resolvedMode, hasChatCtx, hasWebCtx, st.allowTools);
+        // Keep system prompt + tool guide byte-identical in standard chat mode so KV prefix stays 100% cached.
+        boolean standardChatMode = plan.resolvedMode != ColgramAiContextEngine.AssistantMode.PLUGIN;
+        st.allowTools = standardChatMode;
+        st.sessionId = req.sessionId != null ? req.sessionId : "";
+        st.sysPrompt = ColgramAiContextEngine.buildSystemPrompt(plan.resolvedMode, hasChatCtx, hasWebCtx, standardChatMode);
+        String memoryBlock = "";
+        if (ColgramAiConfig.isLongTermMemoryEnabled(ctx)) {
+            ColgramAiMemoryStore.captureExplicitCue(ctx, req.userQuery);
+            memoryBlock = ColgramAiMemoryStore.retrieveRelevantFacts(ctx, req.userQuery, 8, 640);
+        }
         String effectiveQuery = req.userQuery;
         if (st.remoteTargetOverride) {
             String toolVerb = st.naturalSend.sendNow ? "SEND_TO_CHAT" : "DRAFT_TO_CHAT";
@@ -816,7 +878,7 @@ public final class ColgramAiEngine {
 
         st.currentStepPrompt = ColgramAiContextEngine.buildUserPrompt(
                 effectiveQuery, req.activeChatTitle, activeBlock, crossBlock, webBlock,
-                dirForPrompt, docBlock, processedImagePaths.size(), hasVideoGrid, null);
+                dirForPrompt, docBlock, memoryBlock, processedImagePaths.size(), hasVideoGrid, null);
 
         String[] baseHistoryPairs = plan.resolvedMode == ColgramAiContextEngine.AssistantMode.PLUGIN
                 ? null
@@ -845,13 +907,18 @@ public final class ColgramAiEngine {
         st.imgArr = processedImagePaths.isEmpty() ? null : processedImagePaths.toArray(new String[0]);
 
         int reasoningTier = ColgramAiContextEngine.classifyReasoningTier(req.userQuery);
-        int thinkingBudget = reasoningTier <= 1 ? 384 : 512;
-        int fastBudget = isSongAsk ? 192
-                : ((!processedImagePaths.isEmpty() || hasDocCtx) ? 448 : (reasoningTier == 0 ? 192 : 256));
-        st.baseMaxTokens = effectiveLocalDraft ? 192
-                : (st.remoteTargetOverride ? 256
+        int thinkingBudget = reasoningTier <= 1 ? 960 : 1280;
+        if (st.baseNativeThinking) {
+            st.thinkSoftLimit = reasoningTier <= 1 ? 110 : 160;
+            st.thinkHardLimit = reasoningTier <= 1 ? 190 : 260;
+        }
+        int fastBudget = isSongAsk ? 384
+                : ((!processedImagePaths.isEmpty() || hasDocCtx) ? 768
+                : (reasoningTier == 0 ? 384 : (reasoningTier == 1 ? 640 : 1024)));
+        st.baseMaxTokens = effectiveLocalDraft ? 256
+                : (st.remoteTargetOverride ? 384
                 : (st.baseNativeThinking ? thinkingBudget
-                : (plan.resolvedMode == ColgramAiContextEngine.AssistantMode.PLUGIN ? 768 : fastBudget)));
+                : (plan.resolvedMode == ColgramAiContextEngine.AssistantMode.PLUGIN ? 1280 : fastBudget)));
         st.baseTemp = ColgramAiConfig.getTemperature(ctx);
         st.strictGrounded = hasChatCtx || hasWebCtx || hasDocCtx || st.includeDirectory || st.remoteTargetOverride
                 || plan.resolvedMode == ColgramAiContextEngine.AssistantMode.PLUGIN
@@ -876,21 +943,24 @@ public final class ColgramAiEngine {
 
         float temp;
         float topP;
+        float clampedUserTemp = Math.max(0.15f, Math.min(1.10f, st.baseTemp));
         if (useThinkingThisStep) {
-            temp = st.strictGrounded ? 0.45f : 0.60f;
+            temp = st.strictGrounded ? Math.min(clampedUserTemp, 0.55f) : clampedUserTemp;
             topP = 0.95f;
         } else if (st.strictGrounded || step > 0) {
-            temp = 0.35f;
+            temp = Math.min(clampedUserTemp, 0.40f);
             topP = 0.85f;
         } else {
-            temp = Math.max(0.55f, Math.min(0.70f, st.baseTemp));
-            topP = 0.85f;
+            temp = clampedUserTemp;
+            topP = 0.88f;
         }
+        int softLim = useThinkingThisStep ? st.thinkSoftLimit : -1;
+        int hardLim = useThinkingThisStep ? st.thinkHardLimit : -1;
 
         final boolean[] streamedVisibleThisStep = {false};
         String stepRaw = runNativeGenerationStep(
-                reqId, st.sysPrompt, stepHistory, st.currentStepPrompt, stepImgs,
-                stepMaxTokens, temp, topP, 100, useThinkingThisStep, st.showThinking,
+                reqId, st.sessionId, st.sysPrompt, stepHistory, st.currentStepPrompt, stepImgs,
+                stepMaxTokens, softLim, hardLim, temp, topP, 100, useThinkingThisStep, st.showThinking,
                 listener, streamedVisibleThisStep);
         if (cancelled.get() || requestSeq.get() != reqId) {
             if (requestSeq.get() == reqId) {
@@ -917,9 +987,9 @@ public final class ColgramAiEngine {
         String stepText = ColgramAiContextEngine.stripThinkingTags(stepRaw, st.showThinking, useThinkingThisStep);
         if (step == 0 && stepText.isEmpty() && useThinkingThisStep && !cancelled.get()) {
             String retryRaw = runNativeGenerationStep(
-                    reqId, st.sysPrompt, stepHistory, st.currentStepPrompt, stepImgs,
-                    256, st.strictGrounded ? 0.35f : 0.62f, 0.85f, 100, false, st.showThinking,
-                    listener, streamedVisibleThisStep);
+                    reqId, st.sessionId, st.sysPrompt, stepHistory, st.currentStepPrompt, stepImgs,
+                    640, -1, -1, st.strictGrounded ? Math.min(clampedUserTemp, 0.40f) : clampedUserTemp,
+                    0.88f, 100, false, st.showThinking, listener, streamedVisibleThisStep);
             if (!cancelled.get() && retryRaw != null) {
                 stepText = ColgramAiContextEngine.stripThinkingTags(retryRaw, st.showThinking, false);
             }
@@ -929,9 +999,9 @@ public final class ColgramAiEngine {
                 ColgramNativeLlama.nativeClearMemory();
             } catch (Throwable ignored) {}
             String retryRaw = runNativeGenerationStep(
-                    reqId, st.sysPrompt, null, st.currentStepPrompt, stepImgs,
-                    256, 0.68f, 0.88f, 100, false, st.showThinking,
-                    listener, streamedVisibleThisStep);
+                    reqId, st.sessionId, st.sysPrompt, null, st.currentStepPrompt, stepImgs,
+                    640, -1, -1, Math.max(0.65f, Math.min(1.05f, clampedUserTemp + 0.08f)),
+                    0.90f, 100, false, st.showThinking, listener, streamedVisibleThisStep);
             if (!cancelled.get() && retryRaw != null) {
                 String retried = ColgramAiContextEngine.stripThinkingTags(retryRaw, st.showThinking, false);
                 if (!retried.isEmpty()) stepText = retried;
@@ -971,9 +1041,6 @@ public final class ColgramAiEngine {
             for (String ta : toolActions) {
                 if (cancelled.get()) break;
                 if (ColgramAiAgentTools.isQueryToolAction(ta)) {
-                    if (step == 0 && streamedVisibleThisStep[0] && visibleProse.length() >= 48 && !st.includeDirectory && !plan.shouldSearchWeb) {
-                        continue;
-                    }
                     ToolResult qRes = executeQueryOrActionTool(ctx, req, ta, listener, reqId);
                     if (qRes != null && !qRes.observation.isEmpty()) {
                         if (observationsForNextTurn.length() > 0) observationsForNextTurn.append('\n');
@@ -1169,11 +1236,14 @@ public final class ColgramAiEngine {
 
     private String runNativeGenerationStep(
             final long reqId,
+            String sessionId,
             String sysPrompt,
             String[] historyPairs,
             String userPrompt,
             String[] imgArr,
             int maxTokens,
+            int thinkSoftLimit,
+            int thinkHardLimit,
             float temp,
             float topP,
             int repPen100,
@@ -1187,7 +1257,7 @@ public final class ColgramAiEngine {
         final boolean[] announcedThinking = {false};
         final boolean[] announcedAnswering = {false};
         final int[] scanState = {0, -1, 0, 0}; // [lastScanLen, thinkClosedEnd, sawOpenThink, sawAngleAfterClose]
-        final int[] toolState = {0, 0}; // [lastToolScanLen, sawDoubleBracket]
+        final int[] toolState = {0, 0}; // [lastToolScanLen, sawToolMarker]
         final AtomicReference<StreamDelta> pendingDelta = new AtomicReference<>();
         final AtomicBoolean drainScheduled = new AtomicBoolean(false);
         final Runnable drainUiTask = () -> {
@@ -1199,15 +1269,24 @@ public final class ColgramAiEngine {
             }
         };
 
-        int genRc = ColgramNativeLlama.nativeGenerateWithHistory(
+        float minP = useNativeThinking ? 0.02f : 0.04f;
+        float presencePenalty = useNativeThinking ? 0.15f : 0.25f;
+        int genRc = ColgramNativeLlama.nativeGenerateEx(
+                sessionId,
                 sysPrompt,
                 historyPairs,
                 userPrompt,
                 imgArr,
                 maxTokens,
+                thinkSoftLimit,
+                thinkHardLimit,
                 temp,
                 topP,
+                minP,
+                20,
                 repPen100,
+                presencePenalty,
+                0.25f,
                 useNativeThinking,
                 piece -> {
                     if (cancelled.get() || requestSeq.get() != reqId) return false;
@@ -1276,8 +1355,11 @@ public final class ColgramAiEngine {
                             toolState[0] = 0;
                             toolState[1] = 0;
                         }
-                        int toolScanFrom = Math.max(0, toolState[0] - 4);
-                        if (toolState[1] == 0 && baseVisible.indexOf("[[", Math.min(toolScanFrom, baseVisible.length())) >= 0) {
+                        int toolScanFrom = Math.max(0, toolState[0] - 12);
+                        int safeFrom = Math.min(toolScanFrom, baseVisible.length());
+                        if (toolState[1] == 0
+                                && (baseVisible.indexOf("[[", safeFrom) >= 0
+                                || baseVisible.indexOf("<tool_call", safeFrom) >= 0)) {
                             toolState[1] = 1;
                         }
                         toolState[0] = baseVisible.length();
@@ -1288,9 +1370,14 @@ public final class ColgramAiEngine {
                         } else if (baseVisible.length() > 256) {
                             int tailIdx = baseVisible.length() - 256;
                             int open = baseVisible.lastIndexOf("[[");
-                            visible = (open >= tailIdx && open >= baseVisible.length() - 24 && baseVisible.indexOf("]]", open) < 0)
-                                    ? baseVisible.substring(0, open).trim()
-                                    : baseVisible;
+                            int xmlOpen = baseVisible.lastIndexOf("<tool_call");
+                            if (open >= tailIdx && open >= baseVisible.length() - 24 && baseVisible.indexOf("]]", open) < 0) {
+                                visible = baseVisible.substring(0, open).trim();
+                            } else if (xmlOpen >= tailIdx && xmlOpen >= baseVisible.length() - 64 && baseVisible.indexOf("</tool_call>", xmlOpen) < 0) {
+                                visible = baseVisible.substring(0, xmlOpen).trim();
+                            } else {
+                                visible = baseVisible;
+                            }
                         } else {
                             visible = baseVisible;
                         }
@@ -1347,9 +1434,40 @@ public final class ColgramAiEngine {
             if (!hits.isEmpty()) {
                 postFor(reqId, () -> listener.onWebHits(hits));
             }
-            String formatted = ColgramAiWebSearch.formatHitsForPrompt(hits);
+            String formatted = ColgramAiWebSearch.formatHitsForPrompt(hits, 2400);
             return new ToolResult(!formatted.isEmpty(), true, false, "WEB_SEARCH", "",
                     formatted.isEmpty() ? "Ничего релевантного в сети не найдено." : formatted);
+        }
+        if (ta.startsWith("FETCH_URL:")) {
+            String url = ta.substring("FETCH_URL:".length()).trim();
+            if (url.isEmpty()) return null;
+            postFor(reqId, () -> listener.onStage("Читаю страницу…"));
+            String summary = ColgramAiWebSearch.fetchUrlReadableSummary(url, 2400);
+            return new ToolResult(!summary.isEmpty(), true, false, "FETCH_URL", "",
+                    summary.isEmpty() ? "Не удалось безопасно прочитать указанный URL." : summary);
+        }
+        if (ta.startsWith("REMEMBER_FACT:")) {
+            if (!ColgramAiConfig.isLongTermMemoryEnabled(ctx)) {
+                return new ToolResult(false, false, false, "REMEMBER_FACT", "", "Долгосрочная память отключена в настройках.");
+            }
+            String payload = ta.substring("REMEMBER_FACT:".length()).trim();
+            int sep = payload.indexOf('|');
+            String fact = (sep > 0 ? payload.substring(0, sep) : payload).trim();
+            String cat = (sep > 0 && sep + 1 < payload.length()) ? payload.substring(sep + 1).trim() : "fact";
+            boolean ok = ColgramAiMemoryStore.rememberFact(ctx, fact, cat);
+            return new ToolResult(ok, false, false, "REMEMBER_FACT", "",
+                    ok ? ("Запомнил: «" + fact + "»") : "Не удалось сохранить факт.");
+        }
+        if (ta.startsWith("FORGET_FACT:")) {
+            String query = ta.substring("FORGET_FACT:".length()).trim();
+            int removed = ColgramAiMemoryStore.forgetMatching(ctx, query);
+            return new ToolResult(removed > 0, false, false, "FORGET_FACT", "",
+                    removed > 0 ? ("Удалено из памяти: " + removed) : ("Подходящих фактов по «" + query + "» не найдено."));
+        }
+        if (ta.startsWith("SEARCH_MESSAGES:")) {
+            String p = ta.substring("SEARCH_MESSAGES:".length());
+            String qTxt = p.contains("|") ? p.substring(0, p.indexOf('|')).trim() : p.trim();
+            postFor(reqId, () -> listener.onStage("Ищу в сообщениях: " + qTxt + "…"));
         }
         if ("GET_SETTINGS".equals(ta)) {
             return new ToolResult(true, true, false, "GET_SETTINGS", "",

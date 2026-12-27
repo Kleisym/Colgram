@@ -36,7 +36,7 @@ public final class ColgramCg29FixesTest {
 
     private static void testResilientKeepaliveAndMainDcStallGuard() throws Exception {
         int[] active = ColgramDpiBypass.activeKeepaliveParamsForTest();
-        check(active[0] == 55, "ACTIVE_KEEPALIVE_IDLE_SEC should be 55s, got " + active[0]);
+        check(active[0] == 28, "ACTIVE_KEEPALIVE_IDLE_SEC should be 28s, got " + active[0]);
         check(active[1] == 10, "ACTIVE_KEEPALIVE_INTVL_SEC should be 10s, got " + active[1]);
         check(active[2] == 3, "ACTIVE_KEEPALIVE_CNT should be 3, got " + active[2]);
         check(active[3] == 45_000, "ACTIVE_KEEPALIVE_USER_TIMEOUT_MS should be 45000ms, got " + active[3]);

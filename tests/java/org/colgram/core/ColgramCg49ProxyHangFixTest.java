@@ -359,8 +359,8 @@ public final class ColgramCg49ProxyHangFixTest {
                 "CG65: Main-DC ECO keepalive idle must be <= 90s");
         check(ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_DOZE, true)[0] == 150,
                 "CG65: Main-DC Doze keepalive idle is 150s");
-        checkEq(55, ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_ACTIVE, true)[0],
-                "Main-DC ACTIVE keepalive is 55s");
+        checkEq(28, ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_ACTIVE, true)[0],
+                "Main-DC ACTIVE keepalive is 28s");
 
         // Verify every `currentActiveProxy = null;` site in ColgramProxyManager resets lastAppliedLocalDpiPort = -1;
         Path pmPath = Paths.get("colgram-core", "src", "main", "java", "org", "colgram", "core",

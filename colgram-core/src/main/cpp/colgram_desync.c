@@ -424,6 +424,44 @@ static int send_tail_split(DesyncConn *conn, const uint8_t *buf, size_t start,
     return send_all(conn, buf + start, total - start, 0);
 }
 
+/*
+ * Splits the post-drop tail [start, total) into at least 3 distinct TCP segments (using cut2 /
+ * SLD midpoint and tail midpoint when remaining length >= 3) so the server emits 3 DupACKs and
+ * triggers immediate 1-RTT Linux Fast Retransmit instead of waiting 200-1000ms for TCP RTO.
+ */
+static int send_tail_3seg(DesyncConn *conn, const uint8_t *buf, size_t start,
+                          size_t cut2, size_t total, int cellular) {
+    if (start >= total) return 0;
+    size_t rem = total - start;
+    if (rem < 3) {
+        return send_all(conn, buf + start, rem, 0);
+    }
+    size_t p1;
+    size_t p2;
+    if (cut2 > start && cut2 < total) {
+        if (total - cut2 >= 2) {
+            p1 = cut2;
+            p2 = cut2 + (total - cut2) / 2;
+        } else {
+            p1 = start + (cut2 - start) / 2;
+            p2 = cut2;
+        }
+    } else {
+        p1 = start + rem / 3;
+        p2 = p1 + (total - p1) / 2;
+    }
+    int rc = send_all(conn, buf + start, p1 - start, 0);
+    if (rc == 0) {
+        usleep((useconds_t)jitter_delay_us(cellular));
+        rc = send_all(conn, buf + p1, p2 - p1, 0);
+    }
+    if (rc == 0) {
+        usleep((useconds_t)jitter_delay_us(cellular));
+        rc = send_all(conn, buf + p2, total - p2, 0);
+    }
+    return rc;
+}
+
 static int send_segmented_step(DesyncConn *conn, const uint8_t *buf, size_t *pos,
                                size_t target, size_t limit, int cellular) {
     if (target <= *pos || target >= limit) return 0;
@@ -628,7 +666,7 @@ static int open_fake_backing_fd(const char *tmp_dir) {
  */
 static int send_fake_with_ttl(DesyncConn *conn,
                               const uint8_t *real_buf, size_t real_len,
-                              size_t fake_len, int fake_ttl,
+                              size_t fake_len, size_t cut2, int fake_ttl,
                               const uint8_t *fake_buf, size_t fake_buf_len,
                               const char *tmp_dir, int cellular, int disorder_tail) {
     if (fake_buf == NULL || fake_buf_len < 16 || fake_len < 16 || fake_len >= real_len) {
@@ -699,10 +737,10 @@ static int send_fake_with_ttl(DesyncConn *conn,
         int rc = send_all(conn, real_buf + fake_len, mid, 0);
         if (rc == 0) wait_tx_pushed(conn, 2, cellular);
         set_ttl(conn->fd, conn->family, conn->default_ttl);
-        if (rc == 0) rc = send_all(conn, real_buf + fake_len + mid, tail_len - mid, 0);
+        if (rc == 0) rc = send_tail_3seg(conn, real_buf, fake_len + mid, cut2, real_len, cellular);
         return rc;
     }
-    return send_all(conn, real_buf + fake_len, tail_len, 0);
+    return send_tail_3seg(conn, real_buf, fake_len, cut2, real_len, cellular);
 }
 
 static int parse_ip_sockaddr(const char *ip_str, int port,
@@ -1256,7 +1294,7 @@ Java_org_colgram_core_ColgramNativeDesync_nativeSendDesync(JNIEnv *env, jclass c
         int ttl = (fakeTtl >= 1 && fakeTtl <= MAX_SAFE_FAKE_TTL)
                 ? (int)fakeTtl
                 : (fakeTtl > MAX_SAFE_FAKE_TTL ? MAX_SAFE_FAKE_TTL : 3);
-        rc = send_fake_with_ttl(conn, buf, total, cut, ttl, fake_buf, fake_buf_len, tmp_dir,
+        rc = send_fake_with_ttl(conn, buf, total, cut, cut2, ttl, fake_buf, fake_buf_len, tmp_dir,
                                 is_cell, mode == MODE_FAKE_TTL_DISORDER);
         if (rc == -10) {
             mode = MODE_MULTI_SPLIT_SNI;
@@ -1288,7 +1326,7 @@ Java_org_colgram_core_ColgramNativeDesync_nativeSendDesync(JNIEnv *env, jclass c
                     rc = send_all(conn, buf + 1, cut - 1, 0);
                     if (rc == 0) usleep((useconds_t)jitter_delay_us(is_cell));
                 }
-                if (rc == 0) rc = send_tail_split(conn, buf, cut, cut2, total, is_cell);
+                if (rc == 0) rc = send_tail_3seg(conn, buf, cut, cut2, total, is_cell);
             } else {
                 rc = send_all(conn, buf, 1, 0);
                 if (rc == 0 && cut > 1) {
@@ -1297,7 +1335,7 @@ Java_org_colgram_core_ColgramNativeDesync_nativeSendDesync(JNIEnv *env, jclass c
                 }
                 if (rc == 0) {
                     usleep((useconds_t)jitter_delay_us(is_cell));
-                    rc = send_tail_split(conn, buf, cut, cut2, total, is_cell);
+                    rc = send_tail_3seg(conn, buf, cut, cut2, total, is_cell);
                 }
             }
         } else if (mode == MODE_OOB_BYTE1_DISORDER) {

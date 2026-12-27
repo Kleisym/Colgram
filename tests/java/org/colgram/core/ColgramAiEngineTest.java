@@ -89,7 +89,10 @@ public final class ColgramAiEngineTest {
             throw new AssertionError("Redirect target resolution failed: " + e.getMessage(), e);
         }
 
-        check(ColgramAiModels.recommendContextForTotalRamMb(8192L) == 2048, "Default fast text context must be 2048");
+        check(ColgramAiModels.recommendContextForTotalRamMb(3000L) == 2048, "RAM <3.5GB -> 2048 ctx");
+        check(ColgramAiModels.recommendContextForTotalRamMb(4096L) == 4096, "RAM 4GB -> 4096 ctx");
+        check(ColgramAiModels.recommendContextForTotalRamMb(6144L) == 6144, "RAM 6GB -> 6144 ctx");
+        check(ColgramAiModels.recommendContextForTotalRamMb(8192L) == 8192, "RAM >=7.5GB -> 8192 ctx");
         check(ColgramAiModels.recommendContextForVision(8192L) == 3072, "Vision context must expand cleanly to 3072");
         check(ColgramAiModels.recommendContextForFreeRamMb(1100L) == 3072, "Free RAM <4GB -> 3072 ctx");
         check(ColgramAiModels.recommendContextForFreeRamMb(4200L) == 6144, "Free RAM ~4.2GB -> 6144 ctx");
@@ -443,8 +446,8 @@ public final class ColgramAiEngineTest {
         check(ColgramAiWebSearch.looksLikeFinanceQuery("курс btc"), "Real BTC query missed");
         check(ColgramAiWebSearch.looksLikeFinanceQuery("переведи $100 в рубли"), "Real $100 query missed");
 
-        // Turbo fast-by-default: normal chat, questions, explanations & code stream immediately WITHOUT hidden <think> burn;
-        // deep thinking activates ONLY on explicit deep-reasoning / proof requests!
+        // Turbo fast-by-default: greetings, simple explanations & boilerplate code stream immediately;
+        // deep thinking activates on explicit triggers AND complex Tier-2 multi-step math/debugging/algorithmic puzzles!
         check(!ColgramAiContextEngine.shouldUseAdaptiveThinking("ку", null, false), "Greeting should stay instant");
         check(!ColgramAiContextEngine.shouldUseAdaptiveThinking("че ?", null, false), "Short casual check should stay instant");
         check(!ColgramAiContextEngine.shouldUseAdaptiveThinking("объясни простыми словами как работает нейронная сеть", null, false),
@@ -455,6 +458,14 @@ public final class ColgramAiEngineTest {
                 "Explicit proof request should enable deep thinking");
         check(ColgramAiContextEngine.shouldUseAdaptiveThinking("подумай и пошагово реши уравнение x^2 - 5x + 6 = 0", null, false),
                 "Explicit step-by-step deep reasoning request should enable thinking");
+        check(ColgramAiContextEngine.shouldUseAdaptiveThinking(
+                        "Найди все корни квадратного уравнения x^2 - 7x + 12 = 0 и проверь подстановкой в исходную систему",
+                        null, false),
+                "Complex Tier-2 multi-step math problem should enable adaptive thinking");
+        check(ColgramAiContextEngine.shouldUseAdaptiveThinking(
+                        "Помоги найти баг и race condition в многопоточном кеше на Java с утечкой памяти",
+                        null, false),
+                "Complex Tier-2 debugging problem should enable adaptive thinking");
 
         // Poisoned currency history cleanup: repeating "82.08 RUB (на 20.11.2026)." must NEVER bleed into "ку" or normal questions!
         List<ColgramAiContextEngine.ConversationTurn> poisoned = new ArrayList<>();
@@ -462,11 +473,23 @@ public final class ColgramAiEngineTest {
         poisoned.add(new ColgramAiContextEngine.ConversationTurn("ку", "82.08 RUB (на 20.11.2026)."));
         poisoned.add(new ColgramAiContextEngine.ConversationTurn("че ?", "82.08 RUB (на 20.11.2026)."));
         check(ColgramAiContextEngine.buildCleanHistoryPairs(poisoned, "ку") == null,
-                "Greeting after FX turns must wipe unrelated FX history");
+                "All-FX poisoned history must still be dropped on greeting");
         check(ColgramAiContextEngine.buildCleanHistoryPairs(poisoned, "объясни как работает квантовый компьютер") == null,
                 "Non-finance question must not inherit pure numeric FX answers");
         check(ColgramAiContextEngine.isParrotRepeatOfHistory("82.08 RUB (на 20.11.2026).", "че ?", poisoned),
                 "Parrot detector must catch verbatim repetition of previous turn");
+
+        // Clean history MUST be retained on casual greetings ("привет", "ты тут", "ок") and expanded up to 10 turns / 3200 chars.
+        List<ColgramAiContextEngine.ConversationTurn> cleanMulti = new ArrayList<>();
+        for (int i = 0; i < 12; i++) {
+            cleanMulti.add(new ColgramAiContextEngine.ConversationTurn("Вопрос " + i, "Ответ номер " + i + " ".repeat(60)));
+        }
+        String[] greetKept = ColgramAiContextEngine.buildCleanHistoryPairs(cleanMulti, "привет");
+        check(greetKept != null && greetKept.length == 20,
+                "Clean history must stay intact on greeting (capped at 10 turns = 20 slots), got: "
+                        + (greetKept == null ? -1 : greetKept.length));
+        String[] okKept = ColgramAiContextEngine.buildCleanHistoryPairs(cleanMulti, "ок");
+        check(okKept != null && okKept.length == 20, "Clean history must stay intact on 'ок'");
 
         // Regression: natural Russian compound command "перейти в чат избранное и там написать слово привет"
         // MUST strip meta-noun "слово" and "и там", NEVER paste literal `слово "привет"` or hijack as bare OPEN_SAVED!
@@ -964,6 +987,127 @@ public final class ColgramAiEngineTest {
         }
     }
 
+    private static void testNexusAndIntelligenceUpgrades() {
+        // 1. Long-term persistent memory store (gzip JSON, BM25 + recency, auto-capture RU/EN, eviction)
+        try {
+            java.io.File tmpMemDir = java.nio.file.Files.createTempDirectory("koliti_mem_test_").toFile();
+            ColgramAiMemoryStore.resetForTest();
+            ColgramAiMemoryStore.init(tmpMemDir);
+
+            String capRu = ColgramAiMemoryStore.captureExplicitCue(null, "Привет, меня зовут Алексей");
+            check(capRu != null && capRu.contains("Алексей"), "RU name cue capture failed: " + capRu);
+            String capFact = ColgramAiMemoryStore.captureExplicitCue(null, "запомни, что я пишу проект Colgram на Java и C++");
+            check(capFact != null && capFact.contains("Colgram"), "RU remember cue capture failed: " + capFact);
+            String capEn = ColgramAiMemoryStore.captureExplicitCue(null, "remember that I prefer concise Python code");
+            check(capEn != null && capEn.contains("Python"), "EN remember cue capture failed: " + capEn);
+            check(ColgramAiMemoryStore.getCount(null) == 3, "Expected 3 captured memory facts");
+
+            // Persistence round-trip
+            ColgramAiMemoryStore.resetForTest();
+            ColgramAiMemoryStore.init(tmpMemDir);
+            check(ColgramAiMemoryStore.getCount(null) == 3, "Memory store did not persist across reload");
+            check(new java.io.File(tmpMemDir, ColgramAiMemoryStore.FILE_NAME).isFile(), "Expected gzip memory file");
+
+            // BM25 + profile priority retrieval
+            String retrieved = ColgramAiMemoryStore.retrieveRelevantFacts(null, "помоги с кодом Colgram", 2, 400);
+            check(retrieved.contains("Colgram") && retrieved.contains("Алексей"),
+                    "Expected BM25 match + profile boost: " + retrieved);
+
+            // Forget matching & eviction cap
+            int removed = ColgramAiMemoryStore.forgetMatching(null, "Python");
+            check(removed == 1 && ColgramAiMemoryStore.getCount(null) == 2, "forgetMatching failed: " + removed);
+            for (int i = 0; i < 70; i++) {
+                ColgramAiMemoryStore.rememberFact(null, "Временный факт номер " + i, "fact");
+            }
+            check(ColgramAiMemoryStore.getCount(null) == ColgramAiMemoryStore.MAX_FACTS,
+                    "Memory cap exceeded MAX_FACTS");
+            String afterEvict = ColgramAiMemoryStore.retrieveRelevantFacts(null, "имя", 3, 400);
+            check(afterEvict.contains("Алексей"), "Profile fact should be preserved during FIFO eviction");
+            ColgramAiMemoryStore.clearAll(null);
+            check(ColgramAiMemoryStore.getCount(null) == 0, "clearAll must empty memory");
+            ColgramAiMemoryStore.resetForTest();
+        } catch (Exception e) {
+            throw new AssertionError("ColgramAiMemoryStore test failed: " + e.getMessage(), e);
+        }
+
+        // 2. Expanded 2-arg formatHitsForPrompt(hits, 2400) + SSRF URL guard
+        List<ColgramAiWebSearch.SearchHit> wideHits = new ArrayList<>();
+        for (int i = 0; i < 6; i++) {
+            ColgramAiWebSearch.SearchHit h = new ColgramAiWebSearch.SearchHit(
+                    "Источник " + i, "https://example.org/" + i,
+                    "Содержательный абзац про архитектуру нейросетей и оптимизацию ".repeat(14), "Bing Web");
+            wideHits.add(h);
+        }
+        String widePrompt = ColgramAiWebSearch.formatHitsForPrompt(wideHits, 2400);
+        check(widePrompt.length() > 800 && widePrompt.length() <= 2400,
+                "2-arg formatHitsForPrompt(hits, 2400) out of range: " + widePrompt.length());
+        check(!ColgramAiWebSearch.isSafePublicHttpUrl("http://127.0.0.1:8080/secret"), "Loopback must be blocked");
+        check(!ColgramAiWebSearch.isSafePublicHttpUrl("http://localhost/admin"), "localhost must be blocked");
+        check(!ColgramAiWebSearch.isSafePublicHttpUrl("http://169.254.169.254/latest/meta-data/"), "Metadata IP must be blocked");
+        check(!ColgramAiWebSearch.isSafePublicHttpUrl("http://192.168.1.1/"), "RFC1918 must be blocked");
+        check(!ColgramAiWebSearch.isSafePublicHttpUrl("http://10.0.0.5/"), "10/8 must be blocked");
+        check(!ColgramAiWebSearch.isSafePublicHttpUrl("http://100.64.0.1/"), "CGNAT must be blocked");
+        check(!ColgramAiWebSearch.isSafePublicHttpUrl("file:///etc/passwd"), "file:// scheme must be blocked");
+
+        // 3. Qwen3.5 native <tool_call> parsing + new tools + streaming tail strip
+        String nativeReply = "Сейчас запомню и поищу!\n"
+                + "<tool_call><function=REMEMBER_FACT><parameter=fact>Люблю эспрессо</parameter><parameter=category>preference</parameter></function></tool_call>\n"
+                + "<tool_call><function=FORGET_FACT><parameter=query>старый адрес</parameter></function></tool_call>\n"
+                + "<tool_call><function=FETCH_URL><parameter=url>https://example.org/doc</parameter></function></tool_call>\n"
+                + "<tool_call><function=SEARCH_MESSAGES><parameter=query>порт 8443</parameter><parameter=target>Dev Team</parameter></function></tool_call>";
+        List<String> parsedNative = ColgramAiAgentTools.extractToolActions(nativeReply);
+        check(parsedNative.size() == 4
+                        && "REMEMBER_FACT:Люблю эспрессо|preference".equals(parsedNative.get(0))
+                        && "FORGET_FACT:старый адрес".equals(parsedNative.get(1))
+                        && "FETCH_URL:https://example.org/doc".equals(parsedNative.get(2))
+                        && "SEARCH_MESSAGES:порт 8443|Dev Team".equals(parsedNative.get(3)),
+                "Native Qwen3.5 <tool_call> parsing failed: " + parsedNative);
+        check(ColgramAiAgentTools.isQueryToolAction(parsedNative.get(2)), "FETCH_URL must be query tool");
+        check(ColgramAiAgentTools.isQueryToolAction(parsedNative.get(3)), "SEARCH_MESSAGES must be query tool");
+        check(!ColgramAiAgentTools.isQueryToolAction(parsedNative.get(0)), "REMEMBER_FACT must be action tool");
+        check("Сейчас запомню и поищу!".equals(ColgramAiAgentTools.stripToolTags(nativeReply)),
+                "stripToolTags failed to strip native <tool_call> blocks");
+        check("Готово".equals(ColgramAiAgentTools.stripStreamingToolTail("Готово <tool_call><function=FETCH_")),
+                "stripStreamingToolTail leaked partial <tool_call>");
+
+        // Verify system prompt with tool guide lists new tools
+        String fullSys = ColgramAiContextEngine.buildSystemPrompt(ColgramAiContextEngine.AssistantMode.CHAT, false, false, true);
+        check(fullSys.contains("REMEMBER_FACT") && fullSys.contains("FORGET_FACT")
+                        && fullSys.contains("FETCH_URL") && fullSys.contains("SEARCH_MESSAGES"),
+                "Tool guide missing new CG73 tools");
+
+        // 4. Enriched ChatSnippet formatting (timestamp + replyTo + forwardedFrom + 360-char clip)
+        List<ColgramAiContextEngine.ChatSnippet> richSnips = new ArrayList<>();
+        richSnips.add(new ColgramAiContextEngine.ChatSnippet(
+                42L, "Команда", "Иван", 1700000000, "Д".repeat(420), false, "",
+                "Анна", "Когда релиз?", "Новости разработки"));
+        List<ColgramAiContextEngine.ChatSnippet> pickedRich =
+                ColgramAiContextEngine.selectRelevantContext(richSnips, "релиз", 5, 1200);
+        check(pickedRich.size() == 1 && pickedRich.get(0).text.length() <= 360 && pickedRich.get(0).text.length() > 300,
+                "Expected 360-char clip, got: " + (pickedRich.isEmpty() ? -1 : pickedRich.get(0).text.length()));
+        String fmtRich = ColgramAiContextEngine.formatChatContext(pickedRich, false);
+        check(fmtRich.contains("переслано от Новости разработки")
+                        && fmtRich.contains("ответ на Анна")
+                        && fmtRich.contains("Когда релиз?")
+                        && fmtRich.matches("^\\[\\d{2}:\\d{2}\\].*"),
+                "Enriched ChatSnippet formatting mismatch: " + fmtRich);
+
+        // 5. Draft & open-knowledge routing fixes
+        ColgramAiContextEngine.IntentPlan pHelpDraft = ColgramAiContextEngine.planAutonomousIntent(
+                "помоги ответить ему вежливо", ColgramAiContextEngine.AssistantMode.AUTO, false, true, true);
+        check(pHelpDraft.shouldDraftIntoInput, "'помоги ответить' should route to draft");
+        ColgramAiContextEngine.IntentPlan pWhoWon = ColgramAiContextEngine.planAutonomousIntent(
+                "кто выиграл вчерашний матч", ColgramAiContextEngine.AssistantMode.AUTO, false, false, true);
+        check(pWhoWon.shouldSearchWeb, "'кто выиграл' should trigger web search");
+        ColgramAiContextEngine.IntentPlan pCodeRef = ColgramAiContextEngine.planAutonomousIntent(
+                "как передать ссылку в функцию на c++", ColgramAiContextEngine.AssistantMode.AUTO, false, false, true);
+        check(!pCodeRef.shouldSearchWeb, "Coding query about C++ references ('ссылка') must NOT trigger web search");
+        String memPrompt = ColgramAiContextEngine.buildUserPrompt(
+                "привет", "", "", "", "", "", "", "- [profile] Имя пользователя: Алексей", 0, false, null);
+        check(memPrompt.contains("Память о пользователе") && memPrompt.contains("Алексей") && memPrompt.contains("[Сейчас:"),
+                "buildUserPrompt must include timestamp & memoryBlock: " + memPrompt);
+    }
+
     public static void main(String[] args) {
         testCatalogAndBudget();
         testBm25BigContextRetrieval();
@@ -973,6 +1117,7 @@ public final class ColgramAiEngineTest {
         testAutonomousPlannerAndSynthesizer();
         testKolitiVoiceLogic();
         testResumableModelDownloadEngine();
+        testNexusAndIntelligenceUpgrades();
         System.out.println("ColgramAiEngineTest: PASS");
     }
 

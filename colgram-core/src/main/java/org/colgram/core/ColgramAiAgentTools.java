@@ -65,6 +65,9 @@ public final class ColgramAiAgentTools {
 
     private static final Pattern PYTHON_FENCE = Pattern.compile("```(?:python|py)?\\s*\\n([\\s\\S]+?)```", Pattern.CASE_INSENSITIVE);
     private static final Pattern TOOL_TAG = Pattern.compile("\\[\\[\\s*TOOL\\s*:\\s*([A-Z0-9_]+)(?:\\s*[|:]\\s*([^\\]]*))?\\s*\\]\\]", Pattern.CASE_INSENSITIVE);
+    private static final Pattern NATIVE_TOOL_CALL_BLOCK = Pattern.compile("(?is)<tool_call>\\s*(.*?)\\s*</tool_call>");
+    private static final Pattern NATIVE_FUNCTION_TAG = Pattern.compile("(?is)<function\\s*=\\s*([A-Za-z0-9_]+)\\s*>(.*?)</function>");
+    private static final Pattern NATIVE_PARAM_TAG = Pattern.compile("(?is)<parameter\\s*=\\s*([A-Za-z0-9_]+)\\s*>(.*?)</parameter>");
 
     private ColgramAiAgentTools() {}
 
@@ -547,7 +550,11 @@ public final class ColgramAiAgentTools {
                 "консол", "файл", "строк", "массив", "памяти");
     }
 
-    /** Extracts all structured [[TOOL:NAME|ARG]] tags emitted by Koliti Core Ultra and normalizes them. */
+    /**
+     * Extracts all structured tool calls emitted by Koliti Core Ultra — supporting BOTH legacy
+     * {@code [[TOOL:NAME|ARG]]} tags AND Qwen3.5 native
+     * {@code <tool_call><function=NAME><parameter=...>...</parameter></function></tool_call>} blocks.
+     */
     public static List<String> extractToolActions(String modelReply) {
         List<String> out = new ArrayList<>();
         if (modelReply == null || modelReply.isEmpty()) return out;
@@ -561,7 +568,93 @@ public final class ColgramAiAgentTools {
                 out.add(normalized);
             }
         }
+        Matcher nm = NATIVE_TOOL_CALL_BLOCK.matcher(modelReply);
+        while (nm.find()) {
+            String body = nm.group(1) != null ? nm.group(1) : "";
+            Matcher fm = NATIVE_FUNCTION_TAG.matcher(body);
+            while (fm.find()) {
+                String fnName = fm.group(1) != null ? fm.group(1).trim().toUpperCase(Locale.ROOT) : "";
+                String fnBody = fm.group(2) != null ? fm.group(2) : "";
+                if (fnName.isEmpty()) continue;
+                String arg = buildArgFromNativeParams(fnName, fnBody);
+                String normalized = normalizeToolAction(fnName, arg);
+                if (!normalized.isEmpty()) {
+                    out.add(normalized);
+                }
+            }
+        }
         return out;
+    }
+
+    private static String buildArgFromNativeParams(String fnName, String fnBody) {
+        java.util.LinkedHashMap<String, String> params = new java.util.LinkedHashMap<>();
+        Matcher pm = NATIVE_PARAM_TAG.matcher(fnBody);
+        while (pm.find()) {
+            String k = pm.group(1) != null ? pm.group(1).trim().toLowerCase(Locale.ROOT) : "";
+            String v = pm.group(2) != null ? pm.group(2).trim() : "";
+            if (!k.isEmpty()) {
+                params.put(k, v);
+            }
+        }
+        if (params.isEmpty()) {
+            return fnBody.trim();
+        }
+        if ("SEND_TO_CHAT".equals(fnName) || "DRAFT_TO_CHAT".equals(fnName)) {
+            String target = firstParam(params, "target", "chat", "recipient", "to", "name");
+            String text = firstParam(params, "text", "message", "body", "content");
+            return (!target.isEmpty() && !text.isEmpty()) ? (target + "|" + text) : joinParamValues(params);
+        }
+        if ("READ_CHAT".equals(fnName)) {
+            String target = firstParam(params, "target", "chat", "name", "dialog");
+            String limit = firstParam(params, "limit", "count", "n");
+            return target.isEmpty() ? joinParamValues(params) : (limit.isEmpty() ? target : (target + "|" + limit));
+        }
+        if ("SEARCH_MESSAGES".equals(fnName)) {
+            String query = firstParam(params, "query", "q", "text", "keyword");
+            String target = firstParam(params, "target", "chat", "name");
+            return query.isEmpty() ? joinParamValues(params) : (target.isEmpty() ? query : (query + "|" + target));
+        }
+        if ("REMEMBER_FACT".equals(fnName)) {
+            String fact = firstParam(params, "fact", "text", "memory", "content", "value");
+            String cat = firstParam(params, "category", "type", "cat");
+            return fact.isEmpty() ? joinParamValues(params) : (cat.isEmpty() ? fact : (fact + "|" + cat));
+        }
+        if ("FORGET_FACT".equals(fnName)) {
+            String query = firstParam(params, "query", "fact", "text", "q");
+            return query.isEmpty() ? joinParamValues(params) : query;
+        }
+        if ("FETCH_URL".equals(fnName)) {
+            String url = firstParam(params, "url", "link", "href");
+            return url.isEmpty() ? joinParamValues(params) : url;
+        }
+        if ("WEB_SEARCH".equals(fnName)) {
+            String query = firstParam(params, "query", "q", "text");
+            return query.isEmpty() ? joinParamValues(params) : query;
+        }
+        if ("SET_SETTING".equals(fnName)) {
+            String key = firstParam(params, "key", "setting", "name");
+            String val = firstParam(params, "value", "val", "enabled", "state");
+            return (!key.isEmpty() && !val.isEmpty()) ? (key + "=" + val) : joinParamValues(params);
+        }
+        return joinParamValues(params);
+    }
+
+    private static String firstParam(java.util.Map<String, String> map, String... keys) {
+        for (String k : keys) {
+            String v = map.get(k);
+            if (v != null && !v.isEmpty()) return v;
+        }
+        return "";
+    }
+
+    private static String joinParamValues(java.util.Map<String, String> map) {
+        StringBuilder sb = new StringBuilder();
+        for (String v : map.values()) {
+            if (v == null || v.isEmpty()) continue;
+            if (sb.length() > 0) sb.append('|');
+            sb.append(v);
+        }
+        return sb.toString();
     }
 
     private static String normalizeToolAction(String name, String arg) {
@@ -602,6 +695,28 @@ public final class ColgramAiAgentTools {
             }
             return target.isEmpty() ? "" : ("READ_CHAT:" + target + "|" + limit);
         }
+        if ("SEARCH_MESSAGES".equals(name) && !arg.isEmpty()) {
+            int sep = arg.indexOf('|');
+            String query = (sep > 0 ? arg.substring(0, sep) : arg).trim();
+            String target = (sep > 0 && sep + 1 < arg.length()) ? cleanChatTarget(arg.substring(sep + 1)) : "";
+            if (query.isEmpty()) return "";
+            return target.isEmpty() ? ("SEARCH_MESSAGES:" + query) : ("SEARCH_MESSAGES:" + query + "|" + target);
+        }
+        if ("REMEMBER_FACT".equals(name) && !arg.isEmpty()) {
+            int sep = arg.indexOf('|');
+            String fact = (sep > 0 ? arg.substring(0, sep) : arg).trim();
+            String cat = (sep > 0 && sep + 1 < arg.length()) ? arg.substring(sep + 1).trim() : "fact";
+            if (fact.isEmpty()) return "";
+            return "REMEMBER_FACT:" + fact + "|" + cat;
+        }
+        if ("FORGET_FACT".equals(name) && !arg.isEmpty()) {
+            String query = arg.trim();
+            return query.isEmpty() ? "" : ("FORGET_FACT:" + query);
+        }
+        if ("FETCH_URL".equals(name) && !arg.isEmpty()) {
+            String url = arg.trim();
+            return url.isEmpty() ? "" : ("FETCH_URL:" + url);
+        }
         if ("LIST_CHATS".equals(name)) {
             return "LIST_CHATS";
         }
@@ -626,9 +741,11 @@ public final class ColgramAiAgentTools {
     public static boolean isQueryToolAction(String normalizedAction) {
         if (normalizedAction == null || normalizedAction.isEmpty()) return false;
         return normalizedAction.startsWith("READ_CHAT:")
+                || normalizedAction.startsWith("SEARCH_MESSAGES:")
                 || "LIST_CHATS".equals(normalizedAction)
                 || "GET_SETTINGS".equals(normalizedAction)
-                || normalizedAction.startsWith("WEB_SEARCH:");
+                || normalizedAction.startsWith("WEB_SEARCH:")
+                || normalizedAction.startsWith("FETCH_URL:");
     }
 
     /**
@@ -1069,28 +1186,35 @@ public final class ColgramAiAgentTools {
         if (l.length() < 4) return false;
         return containsAny(l,
                 "чат", "диалог", "сообщени", "переписк", "избранн", "лс ", "контакт", "канал", "напиши ", "отправ",
-                "прочитай", "посмотри что", "кто писал", "список чатов",
+                "прочитай", "посмотри что", "кто писал", "список чатов", "найди в чат", "поищи в чат", "где писали", "когда писали",
                 "настройк", "тему", "тема ", "темную", "тёмную", "светлую", "кибер", "невидимк", "антиудал", "анти-удал",
                 "антиспам", "прокси", "обход", "warp", "защитник", "почт", "плагин", "обои", "открой ", "включи ", "выключи ",
                 "найди в инет", "найди в сети", "загугли", "поищи ", "погода", "новости", "курс ", "сколько стоит",
-                "open ", "send ", "message ", "search ", "theme", "settings", "proxy");
+                "запомни", "не забудь", "забудь", "меня зовут", "http://", "https://",
+                "remember", "forget", "open ", "send ", "message ", "search ", "theme", "settings", "proxy");
     }
 
-    /** Removes raw [[TOOL:...]] control tags (and incomplete streaming prefixes) from user-visible text. */
+    /** Removes raw [[TOOL:...]] and native {@code <tool_call>...</tool_call>} tags from user-visible text. */
     public static String stripToolTags(String modelReply) {
         if (modelReply == null || modelReply.isEmpty()) return "";
         String cleaned = TOOL_TAG.matcher(modelReply).replaceAll("");
+        cleaned = NATIVE_TOOL_CALL_BLOCK.matcher(cleaned).replaceAll("");
         cleaned = cleaned.replaceAll("\\[\\[\\s*TOOL[^\\]]*$", "");
+        cleaned = cleaned.replaceAll("(?is)<tool_call[\\s\\S]*$", "");
         return cleaned.replaceAll("\\n{3,}", "\n\n").trim();
     }
 
-    /** Strips partial trailing `[[`, `[[T`, `[[TOOL...` while streaming so raw tags never flicker. */
+    /** Strips partial trailing `[[`, `[[TOOL...`, or `<tool_call...` while streaming so raw tags never flicker. */
     public static String stripStreamingToolTail(String visible) {
         if (visible == null || visible.isEmpty()) return "";
         String out = stripToolTags(visible);
         int open = out.lastIndexOf("[[");
         if (open >= 0 && open >= out.length() - 24 && out.indexOf("]]", open) < 0) {
             out = out.substring(0, open).trim();
+        }
+        int xmlOpen = out.toLowerCase(Locale.ROOT).lastIndexOf("<tool_call");
+        if (xmlOpen >= 0 && xmlOpen >= out.length() - 64 && out.toLowerCase(Locale.ROOT).indexOf("</tool_call>", xmlOpen) < 0) {
+            out = out.substring(0, xmlOpen).trim();
         }
         return out;
     }

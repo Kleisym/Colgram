@@ -251,7 +251,7 @@ public final class ColgramCg18SysVpnTest {
             JSONObject v4Root = new JSONObject(v4Json);
             JSONObject v4Tun = v4Root.getJSONArray("inbounds").getJSONObject(0);
             check("colgram0".equals(v4Tun.getString("interface_name")), "system TUN interface_name is colgram0");
-            check(v4Tun.getInt("mtu") == 1280, "system TUN MTU is 1280");
+            check(v4Tun.getInt("mtu") == 4096, "system IPv4-only gVisor TUN MTU is 4096");
             check(v4Tun.getBoolean("strict_route"), "system TUN strict_route is true");
             check(toStringSet(v4Tun.getJSONArray("route_exclude_address")).equals(v4Excl),
                     "forSystemDpiSocks IPv4 JSON carries route_exclude_address");

@@ -24,6 +24,7 @@ import androidx.recyclerview.widget.RecyclerView;
 
 import org.colgram.core.ColgramAiConfig;
 import org.colgram.core.ColgramAiEngine;
+import org.colgram.core.ColgramAiMemoryStore;
 import org.colgram.core.ColgramAiModelManager;
 import org.colgram.core.ColgramAiModels;
 import org.colgram.core.ColgramNativeLlama;
@@ -93,6 +94,14 @@ public class ColgramAiActivity extends BaseFragment {
     private int kvQuantRow;
     private int flashAttnRow;
     private int threadsRow;
+    private int sectionNexusRow;
+    private int nexusStatsRow;
+    private int nexusSamRow;
+    private int nexusVaultRow;
+    private int nexusGuardRow;
+    private int longTermMemRow;
+    private int clearNexusVaultRow;
+    private int clearMemoryRow;
     private int sectionAdvancedRow;
     private int importGgufRow;
     private int importMmprojRow;
@@ -158,6 +167,14 @@ public class ColgramAiActivity extends BaseFragment {
         kvQuantRow = rowCount++;
         flashAttnRow = rowCount++;
         threadsRow = rowCount++;
+        sectionNexusRow = rowCount++;
+        nexusStatsRow = rowCount++;
+        nexusSamRow = rowCount++;
+        nexusVaultRow = rowCount++;
+        nexusGuardRow = rowCount++;
+        longTermMemRow = rowCount++;
+        clearNexusVaultRow = rowCount++;
+        clearMemoryRow = rowCount++;
         sectionAdvancedRow = rowCount++;
         importGgufRow = rowCount++;
         importMmprojRow = rowCount++;
@@ -302,6 +319,87 @@ public class ColgramAiActivity extends BaseFragment {
             boolean next = !ColgramAiConfig.isFlashAttentionEnabled(ctx);
             ColgramAiConfig.setFlashAttentionEnabled(ctx, next);
             if (view instanceof TextCheckCell) ((TextCheckCell) view).setChecked(next);
+            return;
+        }
+        if (position == nexusStatsRow) {
+            refreshRow(nexusStatsRow);
+            ColgramUiKit.showNotice(this, R.drawable.msg_speed, ColgramAiEngine.getInstance().getNexusStatusSummary(), false);
+            return;
+        }
+        if (position == nexusSamRow) {
+            boolean next = !ColgramAiConfig.isNexusSamDraftEnabled(ctx);
+            ColgramAiConfig.setNexusSamDraftEnabled(ctx, next);
+            if (view instanceof TextCheckCell) ((TextCheckCell) view).setChecked(next);
+            refreshRow(nexusStatsRow);
+            return;
+        }
+        if (position == nexusVaultRow) {
+            boolean next = !ColgramAiConfig.isNexusDiskVaultEnabled(ctx);
+            ColgramAiConfig.setNexusDiskVaultEnabled(ctx, next);
+            if (view instanceof TextCheckCell) ((TextCheckCell) view).setChecked(next);
+            refreshRow(nexusStatsRow);
+            return;
+        }
+        if (position == nexusGuardRow) {
+            boolean next = !ColgramAiConfig.isNexusGuardEnabled(ctx);
+            ColgramAiConfig.setNexusGuardEnabled(ctx, next);
+            if (view instanceof TextCheckCell) ((TextCheckCell) view).setChecked(next);
+            refreshRow(nexusStatsRow);
+            return;
+        }
+        if (position == longTermMemRow) {
+            boolean next = !ColgramAiConfig.isLongTermMemoryEnabled(ctx);
+            ColgramAiConfig.setLongTermMemoryEnabled(ctx, next);
+            if (view instanceof TextCheckCell) ((TextCheckCell) view).setChecked(next);
+            return;
+        }
+        if (position == clearNexusVaultRow) {
+            ColgramUiKit.showConfirmSheet(
+                    getParentActivity(),
+                    getResourceProvider(),
+                    R.drawable.msg_delete,
+                    "Очистить Disk Context Vault?",
+                    "Удалит все сжатые KV-снимки сессий с диска. Следующий ответ пересчитает префикс с нуля.",
+                    "Очистить",
+                    true,
+                    () -> {
+                        ColgramNativeLlama.clearNexusVaultSafe();
+                        File vaultDir = new File(ctx.getCacheDir(), "nexus_kv_vault");
+                        if (vaultDir.isDirectory()) {
+                            File[] files = vaultDir.listFiles();
+                            if (files != null) {
+                                for (File f : files) {
+                                    //noinspection ResultOfMethodCallIgnored
+                                    f.delete();
+                                }
+                            }
+                        }
+                        ColgramUiKit.showNotice(this, R.drawable.msg_check_s, "Disk Context Vault очищен", false);
+                        refreshRow(nexusStatsRow);
+                    },
+                    "Отмена",
+                    null
+            );
+            return;
+        }
+        if (position == clearMemoryRow) {
+            int count = ColgramAiMemoryStore.getCount(ctx);
+            ColgramUiKit.showConfirmSheet(
+                    getParentActivity(),
+                    getResourceProvider(),
+                    R.drawable.msg_delete,
+                    "Очистить долгосрочную память?",
+                    "Будут удалены все сохранённые факты о вас (" + count + "). Это действие нельзя отменить.",
+                    "Очистить",
+                    true,
+                    () -> {
+                        ColgramAiMemoryStore.clearAll(ctx);
+                        ColgramUiKit.showNotice(this, R.drawable.msg_check_s, "Долгосрочная память очищена", false);
+                        refreshRow(clearMemoryRow);
+                    },
+                    "Отмена",
+                    null
+            );
             return;
         }
         if (position == ctxSizeRow) {
@@ -1207,16 +1305,20 @@ public class ColgramAiActivity extends BaseFragment {
         public boolean isEnabled(RecyclerView.ViewHolder holder) {
             int pos = holder.getAdapterPosition();
             return pos != heroRow && pos != coreCardRow && pos != coreInfoRow
-                    && pos != sectionVoiceRow && pos != sectionRuntimeRow && pos != sectionAdvancedRow && pos != footerShadowRow;
+                    && pos != sectionVoiceRow && pos != sectionRuntimeRow
+                    && pos != sectionNexusRow && pos != sectionAdvancedRow && pos != footerShadowRow;
         }
 
         @Override
         public int getItemViewType(int position) {
             if (position == heroRow) return 0;
             if (position == coreCardRow) return 6;
-            if (position == sectionVoiceRow || position == sectionRuntimeRow || position == sectionAdvancedRow) return 1;
+            if (position == sectionVoiceRow || position == sectionRuntimeRow
+                    || position == sectionNexusRow || position == sectionAdvancedRow) return 1;
             if (position == voiceOverToggleRow || position == orbToggleRow || position == webSearchRow || position == crossChatRow
-                    || position == thinkingRow || position == flashAttnRow) return 2;
+                    || position == thinkingRow || position == flashAttnRow
+                    || position == nexusSamRow || position == nexusVaultRow
+                    || position == nexusGuardRow || position == longTermMemRow) return 2;
             if (position == coreInfoRow) return 4;
             if (position == footerShadowRow) return 5;
             return 3;
@@ -1285,6 +1387,9 @@ public class ColgramAiActivity extends BaseFragment {
                 } else if (position == sectionRuntimeRow) {
                     h.setText("Поведение и производительность");
                     ColgramMenuChrome.styleHeader(h, ColgramMenuChrome.COLOR_CRIMSON, 0xFFFB7185);
+                } else if (position == sectionNexusRow) {
+                    h.setText("NEXUS v31 Engine");
+                    ColgramMenuChrome.styleHeader(h, ColgramMenuChrome.COLOR_EMERALD, 0xFF34D399);
                 } else {
                     h.setText("Ручное подключение локальной модели");
                     ColgramMenuChrome.styleHeader(h, ColgramMenuChrome.COLOR_SLATE, 0xFF94A3B8);
@@ -1309,6 +1414,18 @@ public class ColgramAiActivity extends BaseFragment {
                 } else if (position == flashAttnRow) {
                     ColgramMenuChrome.applyCheckIcon(c, ColgramMenuChrome.COLOR_AMBER, R.drawable.msg_speed);
                     c.setTextAndValueAndCheck("FlashAttention + Zero-Copy mmap", "Ускоряет большой контекст и снижает нагрев", ColgramAiConfig.isFlashAttentionEnabled(mContext), true, true);
+                } else if (position == nexusSamRow) {
+                    ColgramMenuChrome.applyCheckIcon(c, ColgramMenuChrome.COLOR_EMERALD, R.drawable.msg_speed_fast);
+                    c.setTextAndValueAndCheck("SAM Speculative Drafting", "Спекулятивное ускорение без потери точности (KL=0)", ColgramAiConfig.isNexusSamDraftEnabled(mContext), true, true);
+                } else if (position == nexusVaultRow) {
+                    ColgramMenuChrome.applyCheckIcon(c, ColgramMenuChrome.COLOR_BLUE, R.drawable.msg_folders);
+                    c.setTextAndValueAndCheck("Disk Context Vault (0 B RAM)", "Сжатый кэш сессий на диске с автоочисткой LRU (64 МБ)", ColgramAiConfig.isNexusDiskVaultEnabled(mContext), true, true);
+                } else if (position == nexusGuardRow) {
+                    ColgramMenuChrome.applyCheckIcon(c, ColgramMenuChrome.COLOR_AMBER, R.drawable.msg_info);
+                    c.setTextAndValueAndCheck("DegenerationGuard", "Остановка зацикливания, пустых таблиц и NaN-логитов", ColgramAiConfig.isNexusGuardEnabled(mContext), true, true);
+                } else if (position == longTermMemRow) {
+                    ColgramMenuChrome.applyCheckIcon(c, ColgramMenuChrome.COLOR_INDIGO, R.drawable.msg_bot);
+                    c.setTextAndValueAndCheck("Долгосрочная память", "Запоминает имя, проекты и предпочтения между чатами", ColgramAiConfig.isLongTermMemoryEnabled(mContext), true, true);
                 }
             } else if (type == 3) {
                 TextDetailSettingsCell d = (TextDetailSettingsCell) holder.itemView;
@@ -1348,6 +1465,13 @@ public class ColgramAiActivity extends BaseFragment {
                 } else if (position == threadsRow) {
                     int th = ColgramAiConfig.getThreadsOverride(mContext);
                     ColgramMenuChrome.applyDetailIcon(d, "Потоки CPU", th == 0 ? "Авто (быстрые big-ядра)" : th + " потока", R.drawable.msg_settings, ColgramMenuChrome.COLOR_AMBER, false);
+                } else if (position == nexusStatsRow) {
+                    ColgramMenuChrome.applyDetailIcon(d, "Телеметрия NEXUS v31", ColgramAiEngine.getInstance().getNexusStatusSummary(), R.drawable.msg_speed, ColgramMenuChrome.COLOR_EMERALD, true);
+                } else if (position == clearNexusVaultRow) {
+                    ColgramMenuChrome.applyDetailIcon(d, "Очистить Disk Context Vault", "Удалить сжатые KV-снимки сессий с диска", R.drawable.msg_delete, ColgramMenuChrome.COLOR_SLATE, true);
+                } else if (position == clearMemoryRow) {
+                    int memCount = ColgramAiMemoryStore.getCount(mContext);
+                    ColgramMenuChrome.applyDetailIcon(d, "Очистить долгосрочную память", "Сохранено фактов: " + memCount, R.drawable.msg_clear, ColgramMenuChrome.COLOR_ROSE, false);
                 } else if (position == importGgufRow) {
                     String custom = ColgramAiConfig.getCustomModelPath(mContext);
                     ColgramMenuChrome.applyDetailIcon(d, "Подключить свой файл модели", TextUtils.isEmpty(custom) ? ("По умолчанию: " + ColgramAiModels.primary().title) : new File(custom).getName(), R.drawable.msg_download, ColgramMenuChrome.COLOR_SLATE, true);

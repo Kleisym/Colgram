@@ -5839,12 +5839,23 @@ index 56b762c..ba03cd0 100644
          Utilities.globalQueue.postRunnable(() -> {
              boolean networkOnline = ApplicationLoader.isNetworkOnline();
              Utilities.stageQueue.postRunnable(() -> {
-@@ -940,10 +1062,35 @@ public class ConnectionsManager extends BaseController {
+@@ -940,10 +1062,46 @@ public class ConnectionsManager extends BaseController {
      }
  
      public static void onProxyError() {
 -        AndroidUtilities.runOnUIThread(() -> NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.needShowAlert, 3));
 +        if (ColgramGuestProxyService.inProbeProcess()) return;
++        // colgram-cg51-netpulse-v2-proxy-err
++        // colgram-cg63-v2-local-only-proxy-err
++        // colgram-cg647-v2-proxy-err-escalate
++        if (org.colgram.core.ColgramProxyManager.isV2LocalLoopbackRouteActive()) {
++            try {
++                org.colgram.core.ColgramProxyManager.onV2LocalProxyError();
++            } catch (Throwable ignore) {
++
++            }
++            return;
++        }
 +        // Colgram: the native layer reports a proxy connection failure here, which is the
 +        // only signal that actually travelled the whole proxy path. Record it against the
 +        // applied entry, then rotate immediately instead of waiting for the health check.
@@ -5876,7 +5887,7 @@ index 56b762c..ba03cd0 100644
          AndroidUtilities.runOnUIThread(() -> {
              ResolvedDomain resolvedDomain = dnsCache.get(hostName);
              if (resolvedDomain != null && SystemClock.elapsedRealtime() - resolvedDomain.ttl < 5 * 60 * 1000) {
-@@ -967,6 +1114,7 @@ public class ConnectionsManager extends BaseController {
+@@ -967,6 +1125,7 @@ public class ConnectionsManager extends BaseController {
      }
  
      public static void onBytesReceived(int amount, int networkType, final int currentAccount) {
@@ -5884,7 +5895,7 @@ index 56b762c..ba03cd0 100644
          try {
              StatsController.getInstance(currentAccount).incrementReceivedBytesCount(networkType, StatsController.TYPE_TOTAL, amount);
          } catch (Exception e) {
-@@ -975,11 +1123,35 @@ public class ConnectionsManager extends BaseController {
+@@ -975,11 +1134,35 @@ public class ConnectionsManager extends BaseController {
      }
  
      public static void onUpdateConfig(long address, final int currentAccount) {
@@ -5920,7 +5931,7 @@ index 56b762c..ba03cd0 100644
                  Utilities.stageQueue.postRunnable(() -> AccountInstance.getInstance(currentAccount).getMessagesController().updateConfig(message));
              }
          } catch (Exception e) {
-@@ -988,9 +1160,12 @@ public class ConnectionsManager extends BaseController {
+@@ -988,9 +1171,12 @@ public class ConnectionsManager extends BaseController {
      }
  
      public static void onInternalPushReceived(final int currentAccount) {
@@ -5933,7 +5944,7 @@ index 56b762c..ba03cd0 100644
      public static void setProxySettings(boolean enabled, ProxySettings settings) {
          String address = "";
          int port = 0;
-@@ -1018,6 +1193,20 @@ public class ConnectionsManager extends BaseController {
+@@ -1018,6 +1204,20 @@ public class ConnectionsManager extends BaseController {
              WebProxyTransport.stop();
          }
  
@@ -5954,7 +5965,7 @@ index 56b762c..ba03cd0 100644
          for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
              if (enabled && settings != null && settings.isValid()) {
                  native_setProxySettings(a, address, port, username, password, secret);
-@@ -1026,7 +1215,8 @@ public class ConnectionsManager extends BaseController {
+@@ -1026,7 +1226,8 @@ public class ConnectionsManager extends BaseController {
              }
              AccountInstance accountInstance = AccountInstance.getInstance(a);
              if (accountInstance.getUserConfig().isClientActivated()) {
@@ -5964,7 +5975,7 @@ index 56b762c..ba03cd0 100644
              }
          }
      }
-@@ -1164,6 +1354,12 @@ public class ConnectionsManager extends BaseController {
+@@ -1164,6 +1365,12 @@ public class ConnectionsManager extends BaseController {
                  }
              }
              if (hasIpv6) {
@@ -5977,7 +5988,7 @@ index 56b762c..ba03cd0 100644
                  if (forceTryIpV6) {
                      return USE_IPV6_ONLY;
                  }
-@@ -1199,12 +1395,27 @@ public class ConnectionsManager extends BaseController {
+@@ -1199,12 +1406,27 @@ public class ConnectionsManager extends BaseController {
          }
  
          protected ResolvedDomain doInBackground(Void... voids) {
@@ -6006,7 +6017,7 @@ index 56b762c..ba03cd0 100644
                  httpConnection.addRequestProperty("User-Agent", "Mozilla/5.0 (iPhone; CPU iPhone OS 10_0 like Mac OS X) AppleWebKit/602.1.38 (KHTML, like Gecko) Version/10.0 Mobile/14A5297c Safari/602.1");
                  httpConnection.addRequestProperty("Host", "dns.google.com");
                  httpConnection.setConnectTimeout(1000);
-@@ -1257,7 +1468,7 @@ public class ConnectionsManager extends BaseController {
+@@ -1257,7 +1479,7 @@ public class ConnectionsManager extends BaseController {
  
                  }
              }
@@ -6015,7 +6026,7 @@ index 56b762c..ba03cd0 100644
                  try {
                      InetAddress address = InetAddress.getByName(currentHostName);
                      ArrayList<String> addresses = new ArrayList<>(1);
-@@ -1296,6 +1507,42 @@ public class ConnectionsManager extends BaseController {
+@@ -1296,6 +1518,42 @@ public class ConnectionsManager extends BaseController {
              currentAccount = instance;
          }
  
@@ -6058,7 +6069,7 @@ index 56b762c..ba03cd0 100644
          protected NativeByteBuffer doInBackground(Void... voids) {
              ByteArrayOutputStream outbuf = null;
              InputStream httpConnectionStream = null;
-@@ -1308,11 +1555,8 @@ public class ConnectionsManager extends BaseController {
+@@ -1308,11 +1566,8 @@ public class ConnectionsManager extends BaseController {
                  for (int a = 0; a < len; a++) {
                      padding.append(characters.charAt(Utilities.random.nextInt(characters.length())));
                  }
@@ -6072,7 +6083,7 @@ index 56b762c..ba03cd0 100644
                  httpConnection.connect();
                  httpConnectionStream = httpConnection.getInputStream();
                  responseDate = (int) (httpConnection.getDate() / 1000);
-@@ -1428,12 +1672,9 @@ public class ConnectionsManager extends BaseController {
+@@ -1428,12 +1683,9 @@ public class ConnectionsManager extends BaseController {
                  for (int a = 0; a < len; a++) {
                      padding.append(characters.charAt(Utilities.random.nextInt(characters.length())));
                  }
@@ -6087,7 +6098,7 @@ index 56b762c..ba03cd0 100644
                  httpConnection.connect();
                  httpConnectionStream = httpConnection.getInputStream();
                  responseDate = (int) (httpConnection.getDate() / 1000);
-@@ -1525,6 +1766,7 @@ public class ConnectionsManager extends BaseController {
+@@ -1525,6 +1777,7 @@ public class ConnectionsManager extends BaseController {
      public static long lastPremiumFloodWaitShown = 0;
      @Keep
      public static void onPremiumFloodWait(final int currentAccount, final int requestToken, boolean isUpload) {
@@ -6095,7 +6106,7 @@ index 56b762c..ba03cd0 100644
          AndroidUtilities.runOnUIThread(() -> {
              if (UserConfig.selectedAccount != currentAccount) {
                  return;
-@@ -1554,6 +1796,7 @@ public class ConnectionsManager extends BaseController {
+@@ -1554,6 +1807,7 @@ public class ConnectionsManager extends BaseController {
  
      @Keep
      public static void onIntegrityCheckClassic(final int currentAccount, final int requestToken, final String project, final String nonce) {
@@ -6103,7 +6114,7 @@ index 56b762c..ba03cd0 100644
          AndroidUtilities.runOnUIThread(() -> {
              long start = System.currentTimeMillis();
              FileLog.d("account"+currentAccount+": server requests integrity classic check with project = "+project+" nonce = " + nonce);
-@@ -1593,6 +1836,7 @@ public class ConnectionsManager extends BaseController {
+@@ -1593,6 +1847,7 @@ public class ConnectionsManager extends BaseController {
  
      @Keep
      public static void onCaptchaCheck(final int currentAccount, final int requestToken, final int generation, final String action, final String key_id) {

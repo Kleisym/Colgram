@@ -315,7 +315,10 @@ public final class ColgramAiChatBridge {
                         m.messageOwner.date,
                         text,
                         m.isOutOwner(),
-                        mediaKind
+                        mediaKind,
+                        resolveReplySender(mc, m),
+                        resolveReplyText(m),
+                        resolveForwardedFrom(mc, m.messageOwner)
                 ));
             }
         }
@@ -377,9 +380,12 @@ public final class ColgramAiChatBridge {
                             String kind = describeTlMediaKind(msg);
                             if (text.isEmpty() && kind.isEmpty()) continue;
                             String sender = out ? "Вы" : resolveTlSenderName(mc, msg, chatTitle);
+                            String replySender = resolveTlReplySender(mc, msg);
+                            String fwdFrom = resolveForwardedFrom(mc, msg);
                             synchronized (byMid) {
                                 byMid.put(mid, new ColgramAiContextEngine.ChatSnippet(
-                                        dialogId, chatTitle, sender, dateSec > 0 ? dateSec : msg.date, text, out, kind));
+                                        dialogId, chatTitle, sender, dateSec > 0 ? dateSec : msg.date,
+                                        text, out, kind, replySender, "", fwdFrom));
                             }
                         } catch (Throwable ignored) {
                         } finally {
@@ -445,6 +451,48 @@ public final class ColgramAiChatBridge {
             }
         }
         return TextUtils.isEmpty(fallbackTitle) ? "Канал" : fallbackTitle;
+    }
+
+    private static String resolveReplySender(MessagesController mc, MessageObject m) {
+        if (m == null) return "";
+        if (m.replyMessageObject != null && m.replyMessageObject.messageOwner != null) {
+            return resolveSenderName(mc, m.replyMessageObject);
+        }
+        return resolveTlReplySender(mc, m.messageOwner);
+    }
+
+    private static String resolveReplyText(MessageObject m) {
+        if (m == null || m.replyMessageObject == null) return "";
+        String t = extractMessageText(m.replyMessageObject).replace('\n', ' ').trim();
+        if (t.length() > 100) t = t.substring(0, 97) + "…";
+        return t;
+    }
+
+    private static String resolveTlReplySender(MessagesController mc, TLRPC.Message msg) {
+        if (msg == null || msg.reply_to == null || msg.reply_to.reply_from == null) return "";
+        return resolveFwdHeaderName(mc, msg.reply_to.reply_from);
+    }
+
+    private static String resolveForwardedFrom(MessagesController mc, TLRPC.Message msg) {
+        if (msg == null || msg.fwd_from == null) return "";
+        return resolveFwdHeaderName(mc, msg.fwd_from);
+    }
+
+    private static String resolveFwdHeaderName(MessagesController mc, TLRPC.MessageFwdHeader fwd) {
+        if (fwd == null) return "";
+        if (!TextUtils.isEmpty(fwd.from_name)) {
+            return fwd.from_name.trim();
+        }
+        if (mc != null && fwd.from_id != null) {
+            if (fwd.from_id.user_id != 0) {
+                TLRPC.User u = mc.getUser(fwd.from_id.user_id);
+                if (u != null) return UserObject.getUserName(u);
+            } else if (fwd.from_id.channel_id != 0) {
+                TLRPC.Chat c = mc.getChat(fwd.from_id.channel_id);
+                if (c != null && !TextUtils.isEmpty(c.title)) return c.title;
+            }
+        }
+        return "";
     }
 
     private static String loadSingleMessageText(ChatActivity chat, int account, long dialogId, int mid) {
@@ -759,6 +807,95 @@ public final class ColgramAiChatBridge {
     }
 
     /**
+     * Searches cached SQLite {@code messages_v2} messages by keyword (optionally scoped to a target dialog)
+     * for Koliti's ReAct {@code [[TOOL:SEARCH_MESSAGES|запрос|имя]]} observation step.
+     */
+    public static ColgramAiEngine.ToolResult searchMessagesInDb(int account, String rawQuery, String targetQuery) {
+        final String query = rawQuery == null ? "" : rawQuery.trim();
+        if (query.isEmpty()) {
+            return new ColgramAiEngine.ToolResult(false, true, false, "SEARCH_MESSAGES", "",
+                    "Пустой поисковый запрос.");
+        }
+        final String qLow = query.toLowerCase(java.util.Locale.ROOT);
+        final long filterDid = !TextUtils.isEmpty(targetQuery) ? resolveTargetDialogId(account, targetQuery) : 0L;
+        if (!TextUtils.isEmpty(targetQuery) && filterDid == 0L) {
+            return new ColgramAiEngine.ToolResult(false, true, false, "SEARCH_MESSAGES", "",
+                    "Чат «" + targetQuery + "» не найден.");
+        }
+        final MessagesStorage storage = MessagesStorage.getInstance(account);
+        final MessagesController mc = MessagesController.getInstance(account);
+        if (storage == null || storage.getStorageQueue() == null) {
+            return new ColgramAiEngine.ToolResult(false, true, false, "SEARCH_MESSAGES", "",
+                    "Локальная база сообщений недоступна.");
+        }
+        final List<ColgramAiContextEngine.ChatSnippet> hits = new ArrayList<>();
+        final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+        final int maxHits = 15;
+        final int maxScan = filterDid != 0L ? 450 : 900;
+        Runnable task = () -> {
+            SQLiteCursor cursor = null;
+            try {
+                SQLiteDatabase db = storage.getDatabase();
+                if (db == null) return;
+                String sql = filterDid != 0L
+                        ? ("SELECT uid, data, date, out FROM messages_v2 WHERE uid = " + filterDid
+                                + " ORDER BY date DESC, mid DESC LIMIT " + maxScan)
+                        : ("SELECT uid, data, date, out FROM messages_v2 ORDER BY date DESC, mid DESC LIMIT " + maxScan);
+                cursor = db.queryFinalized(sql);
+                while (cursor.next() && hits.size() < maxHits) {
+                    long uid = cursor.longValue(0);
+                    NativeByteBuffer data = cursor.byteBufferValue(1);
+                    int dateSec = cursor.intValue(2);
+                    boolean out = cursor.intValue(3) != 0;
+                    if (data == null) continue;
+                    try {
+                        TLRPC.Message msg = TLRPC.Message.TLdeserialize(data, data.readInt32(false), false);
+                        if (msg == null || msg.action != null || TextUtils.isEmpty(msg.message)) continue;
+                        String text = msg.message.trim();
+                        if (!text.toLowerCase(java.util.Locale.ROOT).contains(qLow)) continue;
+                        String chatTitle = resolveDialogTitle(mc, uid);
+                        String sender = out ? "Вы" : resolveTlSenderName(mc, msg, chatTitle);
+                        hits.add(new ColgramAiContextEngine.ChatSnippet(
+                                uid, chatTitle, sender, dateSec > 0 ? dateSec : msg.date,
+                                text, out, describeTlMediaKind(msg),
+                                resolveTlReplySender(mc, msg), "", resolveForwardedFrom(mc, msg)));
+                    } catch (Throwable ignored) {
+                    } finally {
+                        data.reuse();
+                    }
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                if (cursor != null) cursor.dispose();
+                latch.countDown();
+            }
+        };
+        if (Thread.currentThread() == storage.getStorageQueue()) {
+            task.run();
+        } else {
+            storage.getStorageQueue().postRunnable(task);
+            try {
+                latch.await(2200L, java.util.concurrent.TimeUnit.MILLISECONDS);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        if (hits.isEmpty()) {
+            return new ColgramAiEngine.ToolResult(true, true, false, "SEARCH_MESSAGES",
+                    filterDid != 0L ? resolveDialogTitle(mc, filterDid) : "",
+                    "Сообщений с «" + query + "» в кэше не найдено.");
+        }
+        Collections.sort(hits, (a, b) -> Integer.compare(a.dateSec, b.dateSec));
+        String formatted = ColgramAiContextEngine.formatChatContext(hits, filterDid == 0L);
+        if (formatted.length() > 1600) {
+            formatted = formatted.substring(formatted.length() - 1600);
+        }
+        String resolvedTarget = filterDid != 0L ? resolveDialogTitle(mc, filterDid) : "";
+        return new ColgramAiEngine.ToolResult(true, true, false, "SEARCH_MESSAGES", resolvedTarget,
+                "Найдено " + hits.size() + " сообщений по запросу «" + query + "»:\n" + formatted);
+    }
+
+    /**
      * Structured synchronous tool executor for Koliti's ReAct Agent Loop.
      * Always returns an honest ToolResult with verified delivery status & canonical resolved target.
      */
@@ -779,6 +916,13 @@ public final class ColgramAiChatBridge {
                 String dir = collectDialogDirectorySummary(account, activeId, 26);
                 return new ColgramAiEngine.ToolResult(true, true, false, "LIST_CHATS", "",
                         dir.isEmpty() ? "Список чатов пока пуст." : dir);
+            }
+            if (actionId.startsWith("SEARCH_MESSAGES:")) {
+                String payload = actionId.substring("SEARCH_MESSAGES:".length());
+                int sep = payload.indexOf('|');
+                String q = sep > 0 ? payload.substring(0, sep).trim() : payload.trim();
+                String target = (sep > 0 && sep + 1 < payload.length()) ? payload.substring(sep + 1).trim() : "";
+                return searchMessagesInDb(account, q, target);
             }
             if (actionId.startsWith("READ_CHAT:")) {
                 String payload = actionId.substring("READ_CHAT:".length());

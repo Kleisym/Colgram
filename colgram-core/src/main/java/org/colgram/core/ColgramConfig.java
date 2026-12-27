@@ -40,6 +40,7 @@ public class ColgramConfig {
     // Always-On Background & OTA Throttle (declared here for init/load clarity)
     private static final String KEY_ALWAYS_BACKGROUND = "always_background_enabled";
     private static final String KEY_PINNED_BG_NOTIFICATION = "pinned_bg_notification_enabled";
+    private static final String KEY_PINNED_BG_NOTIF_CG73_MIGRATED = "pinned_bg_notif_cg73_migrated";
 
     // Ghost Mode
     private static final String KEY_GHOST_READ = "ghost_read_receipts";
@@ -243,7 +244,7 @@ public class ColgramConfig {
     private static volatile boolean singularStorageV5NeedsInitialVacuum = false;
     private static volatile boolean autoCompressStorageEnabled = true;
     private static volatile boolean alwaysBackgroundEnabled = true;
-    private static volatile boolean pinnedBackgroundNotificationEnabled = false;
+    private static volatile boolean pinnedBackgroundNotificationEnabled = true;
     private static volatile long lastAutoUpdateCheckMs = 0L;
     private static volatile boolean showMessageSecondsEnabled = false;
     private static volatile boolean showMessageIdEnabled = true;
@@ -593,6 +594,18 @@ public class ColgramConfig {
             }
             v3CloakEd.apply();
         }
+        // One-time CG73 migration: default pinned background notification ON when always-background
+        // is enabled so Android 12-16 keepalive works reliably out of the box. Explicit subsequent
+        // opt-outs (setPinnedBackgroundNotificationEnabled(false)) are honored permanently.
+        if (!safeGetBoolean(sp, KEY_PINNED_BG_NOTIF_CG73_MIGRATED, false)) {
+            SharedPreferences.Editor pbnEd = sp.edit();
+            pbnEd.putBoolean(KEY_PINNED_BG_NOTIF_CG73_MIGRATED, true);
+            boolean alwaysBgNow = safeGetBoolean(sp, KEY_ALWAYS_BACKGROUND, true);
+            if (!sp.contains(KEY_PINNED_BG_NOTIFICATION) || alwaysBgNow) {
+                pbnEd.putBoolean(KEY_PINNED_BG_NOTIFICATION, true);
+            }
+            pbnEd.apply();
+        }
     }
 
     /** Pure-JVM test helper executing startup migrations and loading volatile caches from a SharedPreferences double. */
@@ -667,7 +680,7 @@ public class ColgramConfig {
             singularStorageV5NeedsInitialVacuum = false;
             autoCompressStorageEnabled = true;
             alwaysBackgroundEnabled = true;
-            pinnedBackgroundNotificationEnabled = false;
+            pinnedBackgroundNotificationEnabled = true;
             systemDpiVpnEnabled = false;
             netPulseMobileV2Enabled = true;
             customMasqueEdge = "";
@@ -770,7 +783,7 @@ public class ColgramConfig {
         explicitUncappedLocalV5 = safeGetBoolean(p, KEY_EXPLICIT_UNCAPPED_LOCAL_V5, false);
         autoCompressStorageEnabled = safeGetBoolean(p, "auto_compress_storage_enabled", true);
         alwaysBackgroundEnabled = safeGetBoolean(p, KEY_ALWAYS_BACKGROUND, true);
-        pinnedBackgroundNotificationEnabled = safeGetBoolean(p, KEY_PINNED_BG_NOTIFICATION, false);
+        pinnedBackgroundNotificationEnabled = safeGetBoolean(p, KEY_PINNED_BG_NOTIFICATION, true);
         lastAutoUpdateCheckMs = safeGetLong(p, KEY_LAST_UPDATE_CHECK_MS, 0L);
         showMessageSecondsEnabled = safeGetBoolean(p, KEY_SHOW_MESSAGE_SECONDS, false);
         showMessageIdEnabled = safeGetBoolean(p, KEY_SHOW_MESSAGE_ID, true);
@@ -865,7 +878,7 @@ public class ColgramConfig {
                 alwaysOnlineEnabled = !ghostOnlineEnabled && safeGetBoolean(p, KEY_ALWAYS_ONLINE, false);
                 break;
             case KEY_PINNED_BG_NOTIFICATION:
-                pinnedBackgroundNotificationEnabled = safeGetBoolean(p, KEY_PINNED_BG_NOTIFICATION, false);
+                pinnedBackgroundNotificationEnabled = safeGetBoolean(p, KEY_PINNED_BG_NOTIFICATION, true);
                 break;
             case KEY_OBSERVED_LAST_SEEN:
                 observedLastSeenEnabled = safeGetBoolean(p, KEY_OBSERVED_LAST_SEEN, true);
@@ -3017,7 +3030,9 @@ public class ColgramConfig {
     public static void setPinnedBackgroundNotificationEnabled(boolean enabled) {
         pinnedBackgroundNotificationEnabled = enabled;
         if (prefs != null) {
-            persistSync(prefs.edit().putBoolean(KEY_PINNED_BG_NOTIFICATION, enabled));
+            persistSync(prefs.edit()
+                    .putBoolean(KEY_PINNED_BG_NOTIFICATION, enabled)
+                    .putBoolean(KEY_PINNED_BG_NOTIF_CG73_MIGRATED, true));
         }
         Context ctx = appContextRef;
         if (ctx != null) {

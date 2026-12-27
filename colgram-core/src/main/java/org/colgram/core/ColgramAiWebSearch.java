@@ -945,22 +945,130 @@ public final class ColgramAiWebSearch {
     }
 
     public static String formatHitsForPrompt(List<SearchHit> hits) {
+        return formatHitsForPrompt(hits, 610);
+    }
+
+    public static String formatHitsForPrompt(List<SearchHit> hits, int maxTotalChars) {
         if (hits == null || hits.isEmpty()) return "";
-        final int maxTotalChars = 610;
+        final int cap = Math.max(120, maxTotalChars);
+        final int perHitCap = cap > 1000 ? 750 : 300;
         StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < hits.size() && sb.length() < maxTotalChars; i++) {
+        for (int i = 0; i < hits.size() && sb.length() < cap; i++) {
             SearchHit h = hits.get(i);
             if (h == null) continue;
             String body = !h.pageExcerpt.isEmpty() ? h.pageExcerpt : h.snippet;
             if (body.isEmpty()) body = h.title;
-            int remaining = maxTotalChars - sb.length();
+            int remaining = cap - sb.length();
             if (remaining < 48) break;
-            if (body.length() > Math.min(300, remaining - 24)) {
-                body = body.substring(0, Math.max(24, Math.min(300, remaining - 27))).trim() + "…";
+            int prefixLen = h.title.length() + 4;
+            int maxBody = Math.min(perHitCap, remaining - prefixLen - 2);
+            if (maxBody < 24) {
+                maxBody = Math.min(perHitCap, remaining - 24);
             }
-            sb.append("- ").append(h.title).append(": ").append(body).append('\n');
+            if (maxBody < 16) break;
+            if (body.length() > maxBody) {
+                body = body.substring(0, Math.max(16, maxBody - 1)).trim() + "…";
+            }
+            String line = "- " + h.title + ": " + body;
+            if (sb.length() + (sb.length() > 0 ? 1 : 0) + line.length() > cap) {
+                int avail = cap - sb.length() - (sb.length() > 0 ? 1 : 0);
+                if (avail < 24) break;
+                line = line.substring(0, avail - 1).trim() + "…";
+            }
+            if (sb.length() > 0) sb.append('\n');
+            sb.append(line);
         }
         return sb.toString().trim();
+    }
+
+    /**
+     * Fetches a public HTTP(S) webpage and returns a clean readable text summary.
+     * Blocks private, loopback, link-local, site-local, multicast, CGNAT, and metadata IPs (SSRF protection)
+     * across both the initial URL and every redirect hop.
+     */
+    public static String fetchUrlReadableSummary(String rawUrl, int maxChars) {
+        if (rawUrl == null || rawUrl.trim().isEmpty()) return "";
+        String url = rawUrl.trim();
+        if (!isSafePublicHttpUrl(url)) {
+            return "";
+        }
+        int cap = Math.max(200, Math.min(4000, maxChars));
+        String html = fetchTextBoundedSafe(url, null, true);
+        if (html == null || html.isEmpty()) {
+            return "";
+        }
+        return extractCleanPageText(html, cap);
+    }
+
+    public static boolean isSafePublicHttpUrl(String rawUrl) {
+        if (rawUrl == null || rawUrl.trim().isEmpty()) return false;
+        try {
+            URL url = new URL(rawUrl.trim());
+            String proto = url.getProtocol();
+            if (!"https".equalsIgnoreCase(proto) && !"http".equalsIgnoreCase(proto)) {
+                return false;
+            }
+            String host = url.getHost();
+            if (host == null || host.trim().isEmpty()) return false;
+            String hLow = host.trim().toLowerCase(Locale.ROOT);
+            if ("localhost".equals(hLow) || hLow.endsWith(".localhost")
+                    || hLow.endsWith(".local") || hLow.endsWith(".internal")
+                    || hLow.endsWith(".home.arpa")) {
+                return false;
+            }
+            if (isDisallowedIpLiteral(hLow)) {
+                return false;
+            }
+            InetAddress[] addrs = InetAddress.getAllByName(hLow);
+            if (addrs == null || addrs.length == 0) return false;
+            for (InetAddress addr : addrs) {
+                if (!isPublicRoutableAddress(addr)) {
+                    return false;
+                }
+            }
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    static boolean isDisallowedIpLiteral(String host) {
+        String h = host.startsWith("[") && host.endsWith("]")
+                ? host.substring(1, host.length() - 1) : host;
+        if ("0.0.0.0".equals(h) || "::1".equals(h) || "::".equals(h)) {
+            return true;
+        }
+        return false;
+    }
+
+    private static boolean isPublicRoutableAddress(InetAddress addr) {
+        if (addr == null) return false;
+        if (addr.isAnyLocalAddress()
+                || addr.isLoopbackAddress()
+                || addr.isLinkLocalAddress()
+                || addr.isSiteLocalAddress()
+                || addr.isMulticastAddress()) {
+            return false;
+        }
+        byte[] raw = addr.getAddress();
+        if (raw == null) return false;
+        if (raw.length == 4) {
+            int b0 = raw[0] & 0xFF;
+            int b1 = raw[1] & 0xFF;
+            if (b0 == 0 || b0 == 10 || b0 == 127) return false;
+            if (b0 == 100 && b1 >= 64 && b1 <= 127) return false; // CGNAT 100.64.0.0/10
+            if (b0 == 169 && b1 == 254) return false;             // link-local / cloud metadata
+            if (b0 == 172 && b1 >= 16 && b1 <= 31) return false;  // RFC1918
+            if (b0 == 192 && b1 == 168) return false;             // RFC1918
+            if (b0 == 198 && (b1 == 18 || b1 == 19)) return false; // benchmarking
+            if (b0 >= 224) return false;                          // multicast / reserved
+        } else if (raw.length == 16) {
+            int b0 = raw[0] & 0xFF;
+            int b1 = raw[1] & 0xFF;
+            if ((b0 & 0xFE) == 0xFC) return false;                // IPv6 ULA fc00::/7
+            if (b0 == 0xFE && (b1 & 0xC0) == 0x80) return false;  // IPv6 link-local fe80::/10
+        }
+        return true;
     }
 
     private static void addAllUnique(Map<String, SearchHit> map, List<SearchHit> items) {
@@ -1012,11 +1120,38 @@ public final class ColgramAiWebSearch {
         return body;
     }
 
+    private static String fetchTextBoundedSafe(String url, SearchCtx ctx, boolean enforcePublicSsrf) {
+        if (url == null || url.isEmpty()) return "";
+        if ((ctx != null && ctx.cancelled.get()) || Thread.currentThread().isInterrupted()) {
+            return "";
+        }
+        Proxy proxy = null;
+        try {
+            proxy = ColgramHttp.pickRelayProxy();
+        } catch (Throwable ignored) {}
+        String body = fetchTextBoundedOnce(url, proxy, ctx, enforcePublicSsrf);
+        if (body.isEmpty()
+                && proxy != null
+                && (ctx == null || !ctx.cancelled.get())
+                && !Thread.currentThread().isInterrupted()
+                && ColgramLocalTranslator.shouldAllowNoProxyFallback()) {
+            body = fetchTextBoundedOnce(url, Proxy.NO_PROXY, ctx, enforcePublicSsrf);
+        }
+        return body;
+    }
+
     private static String fetchTextBoundedOnce(String startUrl, Proxy proxy, SearchCtx ctx) {
+        return fetchTextBoundedOnce(startUrl, proxy, ctx, false);
+    }
+
+    private static String fetchTextBoundedOnce(String startUrl, Proxy proxy, SearchCtx ctx, boolean enforcePublicSsrf) {
         String currentUrl = startUrl;
         Proxy effectiveProxy = proxy != null ? proxy : Proxy.NO_PROXY;
         for (int hop = 0; hop <= 3; hop++) {
             if ((ctx != null && ctx.cancelled.get()) || Thread.currentThread().isInterrupted()) {
+                return "";
+            }
+            if (enforcePublicSsrf && !isSafePublicHttpUrl(currentUrl)) {
                 return "";
             }
             HttpURLConnection conn = null;

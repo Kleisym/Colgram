@@ -190,16 +190,23 @@ public class ColgramHookHandler {
                                 ColgramWarpTunnel.bringUp(appContext, restoreEpoch);
                             } catch (Throwable t) {
                                 try {
-                                    final boolean allowAutoRecover =
-                                            !ColgramWarpTunnel.isRevokeOrExternalVpnReason(t.getMessage());
-                                    ColgramRouteEpoch.runIfCurrent(restoreEpoch, () -> {
-                                        ColgramWarpTunnel.engageBypassFailover(
-                                                appContext, t.getMessage(), allowAutoRecover);
-                                    });
+                                    if (!ColgramUiBridge.isAppInForeground() && isFgsStartNotAllowedError(t)) {
+                                        ColgramRouteEpoch.runIfCurrent(restoreEpoch, () -> {
+                                            ColgramWarpTunnel.engageTransientBootBypass(appContext, t.getMessage());
+                                        });
+                                        android.util.Log.w("ColgramHookHandler", "WARP restore deferred until foreground (warp_enabled preserved): " + t.getMessage());
+                                    } else {
+                                        final boolean allowAutoRecover =
+                                                !ColgramWarpTunnel.isRevokeOrExternalVpnReason(t.getMessage());
+                                        ColgramRouteEpoch.runIfCurrent(restoreEpoch, () -> {
+                                            ColgramWarpTunnel.engageBypassFailover(
+                                                    appContext, t.getMessage(), allowAutoRecover);
+                                        });
+                                        android.util.Log.w("ColgramHookHandler", "WARP restore failed (bypass failover active): " + t.getMessage());
+                                    }
                                 } catch (Throwable failoverErr) {
                                     android.util.Log.w("ColgramHookHandler", "WARP failover engagement failed", failoverErr);
                                 }
-                                android.util.Log.w("ColgramHookHandler", "WARP restore failed (bypass failover active): " + t.getMessage());
                             }
                         } catch (Throwable outer) {
                             android.util.Log.w("ColgramHookHandler", "WARP restore thread error", outer);
@@ -215,6 +222,31 @@ public class ColgramHookHandler {
         } catch (Throwable t) {
             android.util.Log.w("ColgramHookHandler", "WARP restore launch failed", t);
         }
+    }
+
+    private static boolean isFgsStartNotAllowedError(Throwable err) {
+        for (Throwable cur = err; cur != null; cur = cur.getCause()) {
+            if (android.os.Build.VERSION.SDK_INT >= 31
+                    && cur instanceof android.app.ForegroundServiceStartNotAllowedException) {
+                return true;
+            }
+            String clsName = cur.getClass().getSimpleName();
+            if (clsName != null && clsName.contains("ForegroundServiceStartNotAllowed")) {
+                return true;
+            }
+            if (cur instanceof SecurityException || cur instanceof IllegalStateException) {
+                String msg = cur.getMessage();
+                if (msg != null) {
+                    String low = msg.toLowerCase(java.util.Locale.ROOT);
+                    if (low.contains("foregroundservicestartnotallowed")
+                            || low.contains("not allowed")
+                            || low.contains("ограничен android")) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
     }
 
     /**

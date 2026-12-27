@@ -1,5 +1,8 @@
 #include <android/log.h>
+#include <dirent.h>
 #include <jni.h>
+#include <sys/stat.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -9,11 +12,15 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <fstream>
+#include <iomanip>
 #include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <type_traits>
+#include <unordered_map>
 #include <vector>
 
 #include "chat.h"
@@ -22,6 +29,7 @@
 #include "llama.h"
 #include "mtmd-helper.h"
 #include "mtmd.h"
+#include "nexus_c_api.h"
 #include "sampling.h"
 
 #define TAG "ColgramLlamaJNI"
@@ -58,6 +66,311 @@ struct PrefixSnapshot {
     }
 };
 
+// ============================================================================
+// NEXUS Engine 1: Exact Online Suffix Automaton (SAM) Draft Accelerator (C++20)
+// Port of nexus/core/sam_drafter.py — O(1) amortized extend, LZ77 cyclic
+// extension, endpos + prev_endpos tracking, lossless KL == 0 verification.
+// ============================================================================
+class NexusSamDrafter {
+public:
+    explicit NexusSamDrafter(size_t max_tokens = 16384u) : max_tokens_(max_tokens) {
+        reset();
+    }
+
+    void reset() {
+        tokens_.clear();
+        states_.clear();
+        states_.emplace_back();
+        last_ = 0;
+    }
+
+    void extend_token(llama_token tok) {
+        rollover_if_needed();
+        append_single(tok);
+    }
+
+    void extend_many(const llama_tokens & toks) {
+        for (llama_token t : toks) {
+            extend_token(t);
+        }
+    }
+
+    llama_tokens propose(const llama_tokens & suffix, size_t max_len = 6u, size_t min_match = 2u) const {
+        const size_t n = tokens_.size();
+        const size_t mm = std::max<size_t>(1u, min_match);
+        if (max_len == 0u || n < mm + 1u || suffix.empty()) {
+            return {};
+        }
+
+        const size_t tail_len = std::min<size_t>(suffix.size(), 16u);
+        const size_t tail_off = suffix.size() - tail_len;
+        size_t best_match_len = 0u;
+        int best_endpos = -1;
+
+        for (size_t start = 0u; start < tail_len; ++start) {
+            const size_t span_len = tail_len - start;
+            if (span_len < mm || span_len <= best_match_len) {
+                break;
+            }
+            int st = 0;
+            bool ok = true;
+            for (size_t k = start; k < tail_len; ++k) {
+                auto it = states_[static_cast<size_t>(st)].next_map.find(suffix[tail_off + k]);
+                if (it == states_[static_cast<size_t>(st)].next_map.end()) {
+                    ok = false;
+                    break;
+                }
+                st = it->second;
+            }
+            if (ok) {
+                const State & st_obj = states_[static_cast<size_t>(st)];
+                int ep = -1;
+                if (st_obj.endpos >= 0 && static_cast<size_t>(st_obj.endpos) + 1u < n) {
+                    ep = st_obj.endpos;
+                } else if (st_obj.prev_endpos >= 0 && static_cast<size_t>(st_obj.prev_endpos) + 1u < n) {
+                    ep = st_obj.prev_endpos;
+                }
+                if (ep >= 0) {
+                    best_match_len = span_len;
+                    best_endpos = ep;
+                    break;
+                }
+                int lnk = st_obj.link;
+                while (lnk > 0 && static_cast<size_t>(states_[static_cast<size_t>(lnk)].length) >= mm) {
+                    const State & st_l = states_[static_cast<size_t>(lnk)];
+                    int ep2 = -1;
+                    if (st_l.endpos >= 0 && static_cast<size_t>(st_l.endpos) + 1u < n) {
+                        ep2 = st_l.endpos;
+                    } else if (st_l.prev_endpos >= 0 && static_cast<size_t>(st_l.prev_endpos) + 1u < n) {
+                        ep2 = st_l.prev_endpos;
+                    }
+                    if (ep2 >= 0) {
+                        best_match_len = static_cast<size_t>(st_l.length);
+                        best_endpos = ep2;
+                        break;
+                    }
+                    lnk = st_l.link;
+                }
+                if (best_endpos >= 0) {
+                    break;
+                }
+            }
+        }
+
+        if (best_endpos < 0) {
+            return {};
+        }
+
+        const size_t ep_sz = static_cast<size_t>(best_endpos);
+        const size_t cont_end = std::min(n, ep_sz + 1u + max_len);
+        llama_tokens cont;
+        cont.reserve(max_len);
+        for (size_t i = ep_sz + 1u; i < cont_end; ++i) {
+            cont.push_back(tokens_[i]);
+        }
+
+        const size_t period = (n - 1u) - ep_sz;
+        if (best_match_len >= 2u
+                && period > 0u
+                && period < max_len
+                && cont.size() == period
+                && ep_sz + 1u >= best_match_len
+                && n >= best_match_len
+                && tail_len >= best_match_len) {
+            bool match_tail = true;
+            for (size_t k = 0u; k < best_match_len; ++k) {
+                const llama_token tail_tok = suffix[suffix.size() - best_match_len + k];
+                if (tokens_[n - best_match_len + k] != tail_tok
+                        || tokens_[ep_sz + 1u - best_match_len + k] != tail_tok) {
+                    match_tail = false;
+                    break;
+                }
+            }
+            if (match_tail) {
+                while (cont.size() < max_len) {
+                    cont.push_back(cont[cont.size() - period]);
+                }
+            }
+        }
+        return cont;
+    }
+
+    llama_tokens propose_with_fallback(const llama_tokens & suffix, size_t max_len = 6u) const {
+        llama_tokens out = propose(suffix, max_len, 2u);
+        if (!out.empty()) {
+            return out;
+        }
+        return propose(suffix, max_len, 1u);
+    }
+
+private:
+    struct State {
+        int length = 0;
+        int link = -1;
+        int endpos = -1;
+        int prev_endpos = -1;
+        std::unordered_map<llama_token, int> next_map;
+    };
+
+    void rollover_if_needed() {
+        if (max_tokens_ == 0u || tokens_.size() < max_tokens_) {
+            return;
+        }
+        const size_t keep = std::min(tokens_.size() - 1u, std::max<size_t>(16u, max_tokens_ / 2u));
+        if (keep == 0u) {
+            reset();
+            return;
+        }
+        llama_tokens tail(tokens_.end() - static_cast<ptrdiff_t>(keep), tokens_.end());
+        reset();
+        for (llama_token t : tail) {
+            append_single(t);
+        }
+    }
+
+    void append_single(llama_token tok) {
+        const int pos = static_cast<int>(tokens_.size());
+        tokens_.push_back(tok);
+        const int cur = static_cast<int>(states_.size());
+        State cur_st;
+        cur_st.length = states_[static_cast<size_t>(last_)].length + 1;
+        cur_st.link = 0;
+        cur_st.endpos = pos;
+        states_.push_back(std::move(cur_st));
+
+        int p = last_;
+        while (p != -1 && states_[static_cast<size_t>(p)].next_map.find(tok) == states_[static_cast<size_t>(p)].next_map.end()) {
+            states_[static_cast<size_t>(p)].next_map[tok] = cur;
+            p = states_[static_cast<size_t>(p)].link;
+        }
+        if (p == -1) {
+            states_[static_cast<size_t>(cur)].link = 0;
+        } else {
+            const int q = states_[static_cast<size_t>(p)].next_map[tok];
+            if (states_[static_cast<size_t>(p)].length + 1 == states_[static_cast<size_t>(q)].length) {
+                states_[static_cast<size_t>(cur)].link = q;
+            } else {
+                const int clone = static_cast<int>(states_.size());
+                State clone_st;
+                {
+                    const State & q_st = states_[static_cast<size_t>(q)];
+                    clone_st.length = states_[static_cast<size_t>(p)].length + 1;
+                    clone_st.link = q_st.link;
+                    clone_st.endpos = q_st.endpos;
+                    clone_st.prev_endpos = q_st.prev_endpos;
+                    clone_st.next_map = q_st.next_map;
+                }
+                states_.push_back(std::move(clone_st));
+                while (p != -1) {
+                    auto it = states_[static_cast<size_t>(p)].next_map.find(tok);
+                    if (it == states_[static_cast<size_t>(p)].next_map.end() || it->second != q) {
+                        break;
+                    }
+                    it->second = clone;
+                    p = states_[static_cast<size_t>(p)].link;
+                }
+                states_[static_cast<size_t>(q)].link = clone;
+                states_[static_cast<size_t>(cur)].link = clone;
+            }
+        }
+        last_ = cur;
+
+        int s = states_[static_cast<size_t>(cur)].link;
+        int steps = 0;
+        while (s > 0 && steps < 16) {
+            State & st_s = states_[static_cast<size_t>(s)];
+            if (st_s.endpos != pos) {
+                st_s.prev_endpos = st_s.endpos;
+                st_s.endpos = pos;
+            }
+            s = st_s.link;
+            ++steps;
+        }
+    }
+
+    size_t max_tokens_ = 16384u;
+    llama_tokens tokens_;
+    std::vector<State> states_;
+    int last_ = 0;
+};
+
+// ============================================================================
+// NEXUS Engine 3: Zero-RAM Compressed Disk Context Vault (NXKV container)
+// ============================================================================
+constexpr uint32_t kNxkvVersion = 1u;
+constexpr uint32_t kNxkvCodecRaw = 0u;
+constexpr uint32_t kNxkvCodecZexpCompact = 11u;
+
+struct NxkvHeader {
+    char magic[4];
+    uint32_t version;
+    uint64_t model_hash;
+    uint32_t n_ctx;
+    uint32_t kv_type;
+    uint32_t codec;
+    uint32_t reserved;
+    uint64_t raw_bytes;
+    uint64_t comp_bytes;
+    uint32_t crc32;
+    uint32_t token_count;
+};
+static_assert(sizeof(NxkvHeader) == 56u, "NxkvHeader layout must stay packed 56B");
+static_assert(std::is_trivially_copyable_v<NxkvHeader>, "NxkvHeader must be trivially copyable");
+
+uint64_t fnv1a_64(const void * data, size_t len, uint64_t seed = 14695981039346656037ULL) noexcept {
+    const uint8_t * bytes = static_cast<const uint8_t *>(data);
+    uint64_t h = seed;
+    for (size_t i = 0; i < len; ++i) {
+        h ^= static_cast<uint64_t>(bytes[i]);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+std::string fnv1a_hex(const std::string & s) {
+    std::ostringstream os;
+    os << std::hex << std::setfill('0') << std::setw(16) << fnv1a_64(s.data(), s.size());
+    return os.str();
+}
+
+uint32_t compute_crc32_ieee(const uint8_t * data, size_t len) {
+    static uint32_t table[256];
+    static std::once_flag once;
+    std::call_once(once, []() {
+        for (uint32_t i = 0u; i < 256u; ++i) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; ++k) {
+                c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+            }
+            table[i] = c;
+        }
+    });
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; ++i) {
+        crc = table[(crc ^ data[i]) & 0xFFu] ^ (crc >> 8);
+    }
+    return crc ^ 0xFFFFFFFFu;
+}
+
+bool ensure_dir_recursive(const std::string & dirPath) {
+    if (dirPath.empty()) return false;
+    struct stat st{};
+    if (::stat(dirPath.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+        return true;
+    }
+    std::string cur;
+    cur.reserve(dirPath.size());
+    for (size_t i = 0; i < dirPath.size(); ++i) {
+        const char ch = dirPath[i];
+        cur.push_back(ch);
+        if (ch == '/' && cur.size() > 1) {
+            ::mkdir(cur.c_str(), 0700);
+        }
+    }
+    if (::mkdir(dirPath.c_str(), 0700) == 0) return true;
+    return ::stat(dirPath.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+
 std::mutex g_engine_mutex;
 std::mutex g_error_mutex;
 std::atomic<bool> g_cancel{false};
@@ -70,11 +383,16 @@ mtmd_context * g_mtmd = nullptr;
 ggml_threadpool_t g_tp_decode = nullptr;
 ggml_threadpool_t g_tp_batch = nullptr;
 common_chat_templates_ptr g_tmpls;
+NexusGuardHandle * g_nexus_guard = nullptr;
 
 int g_n_ctx = 2048;
 int g_n_batch = 512;
 int g_n_threads = 2;
 int g_n_threads_batch = 4;
+uint32_t g_n_rs_seq = 0;
+int g_kv_quant_bits = 8;
+uint64_t g_model_hash = 0;
+std::string g_model_id_hint;
 CpuTopology g_topology;
 bool g_has_vision = false;
 std::string g_mmproj_path;
@@ -82,6 +400,23 @@ std::chrono::steady_clock::time_point g_last_vision_use{};
 bool g_vision_used_once = false;
 constexpr int64_t kVisionIdleReleaseSec = 60;
 enum llama_flash_attn_type g_flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+
+// NEXUS v31 runtime configuration & telemetry
+std::string g_nexus_vault_dir;
+bool g_nexus_sam_enabled = true;
+bool g_nexus_guard_enabled = true;
+bool g_nexus_disk_vault_enabled = true;
+uint64_t g_nexus_max_vault_bytes = 64ULL * 1024ULL * 1024ULL;
+uint64_t g_sam_drafted_tokens = 0;
+uint64_t g_sam_accepted_tokens = 0;
+uint64_t g_nexus_guard_triggers = 0;
+uint64_t g_vault_hits = 0;
+uint64_t g_vault_saves = 0;
+uint64_t g_vault_bytes_on_disk = 0;
+float g_vault_last_entropy_raw = 0.0f;
+float g_vault_last_entropy_delta = 0.0f;
+uint64_t g_vault_last_raw_bytes = 0;
+uint64_t g_vault_last_comp_bytes = 0;
 
 llama_tokens g_cached_tokens;
 PrefixSnapshot g_sys_snapshot;
@@ -465,6 +800,10 @@ void maybe_release_idle_mtmd_locked() {
 
 void unload_locked() {
     release_mtmd_locked("unload");
+    if (g_nexus_guard) {
+        nexus_guard_free(g_nexus_guard);
+        g_nexus_guard = nullptr;
+    }
     g_tmpls.reset();
     if (g_ctx) {
         llama_detach_threadpool(g_ctx);
@@ -487,12 +826,15 @@ void unload_locked() {
         std::fclose(g_model_fp);
         g_model_fp = nullptr;
     }
+    g_n_rs_seq = 0;
     g_has_vision = false;
     g_mmproj_path.clear();
     g_cached_tokens.clear();
     g_sys_snapshot.clear();
     g_turn_snapshot.clear();
     g_model_desc.clear();
+    g_model_id_hint.clear();
+    g_model_hash = 0;
 }
 
 bool ensure_mtmd_loaded_locked() {
@@ -508,7 +850,7 @@ bool ensure_mtmd_loaded_locked() {
     vparams.flash_attn_type = g_flash_attn_type;
     vparams.warmup = false;
     vparams.image_min_tokens = 48;
-    vparams.image_max_tokens = 256; // snappy mobile ViT token budget (~2x faster Vision prefill)
+    vparams.image_max_tokens = 384; // sharper OCR/UI readability with fast mobile ViT prefill
 
     auto mem = mtmd_get_memory_usage(g_mmproj_path.c_str(), vparams);
     const int n_ubatch = static_cast<int>(llama_n_ubatch(g_ctx));
@@ -690,6 +1032,294 @@ bool restore_snapshot_locked(llama_memory_t mem, const PrefixSnapshot & snap) {
     return true;
 }
 
+std::string vault_file_path(const std::string & vaultKey) {
+    return g_nexus_vault_dir + "/kv_" + vaultKey + ".nxkv";
+}
+
+void prune_vault_lru_locked() {
+    if (g_nexus_vault_dir.empty()) {
+        g_vault_bytes_on_disk = 0;
+        return;
+    }
+    DIR * dp = ::opendir(g_nexus_vault_dir.c_str());
+    if (!dp) {
+        g_vault_bytes_on_disk = 0;
+        return;
+    }
+    struct VaultEntry {
+        std::string path;
+        uint64_t size = 0;
+        time_t mtime = 0;
+    };
+    std::vector<VaultEntry> entries;
+    uint64_t totalBytes = 0;
+    const time_t nowSec = ::time(nullptr);
+    struct dirent * ent = nullptr;
+    while ((ent = ::readdir(dp)) != nullptr) {
+        const std::string name(ent->d_name);
+        if (name == "." || name == "..") continue;
+        const std::string full = g_nexus_vault_dir + "/" + name;
+        struct stat st{};
+        if (::stat(full.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        if (name.size() > 4 && name.compare(name.size() - 4, 4, ".tmp") == 0) {
+            if (nowSec > st.st_mtime && (nowSec - st.st_mtime) > 60) {
+                ::unlink(full.c_str());
+            }
+            continue;
+        }
+        if (name.rfind("kv_", 0) == 0 && name.size() > 5 && name.compare(name.size() - 5, 5, ".nxkv") == 0) {
+            const uint64_t fsz = static_cast<uint64_t>(std::max<off_t>(0, st.st_size));
+            entries.push_back({full, fsz, st.st_mtime});
+            totalBytes += fsz;
+        }
+    }
+    ::closedir(dp);
+
+    if (totalBytes > g_nexus_max_vault_bytes) {
+        std::sort(entries.begin(), entries.end(), [](const VaultEntry & a, const VaultEntry & b) {
+            return a.mtime < b.mtime;
+        });
+        for (const auto & e : entries) {
+            if (totalBytes <= g_nexus_max_vault_bytes) break;
+            if (::unlink(e.path.c_str()) == 0) {
+                totalBytes = (totalBytes > e.size) ? (totalBytes - e.size) : 0;
+            }
+        }
+    }
+    g_vault_bytes_on_disk = totalBytes;
+}
+
+void clear_vault_locked() {
+    if (g_nexus_vault_dir.empty()) {
+        g_vault_bytes_on_disk = 0;
+        return;
+    }
+    DIR * dp = ::opendir(g_nexus_vault_dir.c_str());
+    if (!dp) {
+        g_vault_bytes_on_disk = 0;
+        return;
+    }
+    struct dirent * ent = nullptr;
+    while ((ent = ::readdir(dp)) != nullptr) {
+        const std::string name(ent->d_name);
+        if (name == "." || name == "..") continue;
+        if (name.rfind("kv_", 0) == 0 || (name.size() > 4 && name.compare(name.size() - 4, 4, ".tmp") == 0)) {
+            const std::string full = g_nexus_vault_dir + "/" + name;
+            ::unlink(full.c_str());
+        }
+    }
+    ::closedir(dp);
+    g_vault_bytes_on_disk = 0;
+    g_vault_last_raw_bytes = 0;
+    g_vault_last_comp_bytes = 0;
+}
+
+bool save_state_to_vault_locked(const std::string & vaultKey, const llama_tokens & tokens, size_t prefixLen) {
+    if (!g_nexus_disk_vault_enabled || g_nexus_vault_dir.empty() || !g_ctx || prefixLen == 0 || prefixLen > tokens.size()) {
+        return false;
+    }
+    if (g_nexus_max_vault_bytes < 1024ULL * 1024ULL) {
+        return false;
+    }
+    if (!ensure_dir_recursive(g_nexus_vault_dir)) {
+        return false;
+    }
+    const size_t maxVaultItemBytes = std::min<size_t>(128ULL * 1024ULL * 1024ULL, static_cast<size_t>(g_nexus_max_vault_bytes));
+    const size_t stateSize = llama_state_seq_get_size(g_ctx, 0);
+    if (stateSize == 0 || stateSize > maxVaultItemBytes) {
+        return false;
+    }
+
+    std::vector<uint8_t> rawBuf(stateSize);
+    const size_t written = llama_state_seq_get_data(g_ctx, rawBuf.data(), rawBuf.size(), 0);
+    if (written == 0) {
+        return false;
+    }
+    rawBuf.resize(written);
+
+    float hRaw = 0.0f, hDelta = 0.0f;
+    int32_t bestStride = 1;
+    nexus_entropy_probe_bytes(rawBuf.data(), rawBuf.size(), &hRaw, &hDelta, &bestStride);
+    g_vault_last_entropy_raw = hRaw;
+    g_vault_last_entropy_delta = hDelta;
+
+    const uint64_t u16Count = (static_cast<uint64_t>(rawBuf.size()) + 1ULL) / 2ULL;
+    std::vector<uint16_t> u16Buf(static_cast<size_t>(u16Count), 0u);
+    std::memcpy(u16Buf.data(), rawBuf.data(), rawBuf.size());
+
+    const uint64_t dstCap = 32ULL + u16Count * 2ULL + 4096ULL;
+    std::vector<uint8_t> compBuf(static_cast<size_t>(dstCap));
+    uint64_t outBytes = 0;
+    const int64_t encRc = nexus_zexp_compact_encode_bf16(
+            u16Buf.data(), u16Count, compBuf.data(), dstCap, &outBytes);
+    u16Buf.clear();
+    u16Buf.shrink_to_fit();
+
+    uint32_t codec = kNxkvCodecRaw;
+    const uint8_t * payloadPtr = rawBuf.data();
+    uint64_t payloadBytes = static_cast<uint64_t>(rawBuf.size());
+    if (encRc > 0 && static_cast<uint64_t>(encRc) < payloadBytes) {
+        codec = kNxkvCodecZexpCompact;
+        payloadPtr = compBuf.data();
+        payloadBytes = static_cast<uint64_t>(encRc);
+    }
+
+    NxkvHeader hdr{};
+    std::memcpy(hdr.magic, "NXKV", 4);
+    hdr.version = kNxkvVersion;
+    hdr.model_hash = g_model_hash;
+    hdr.n_ctx = static_cast<uint32_t>(g_n_ctx);
+    hdr.kv_type = static_cast<uint32_t>(g_kv_quant_bits);
+    hdr.codec = codec;
+    hdr.reserved = 0u;
+    hdr.raw_bytes = static_cast<uint64_t>(rawBuf.size());
+    hdr.comp_bytes = payloadBytes;
+    hdr.crc32 = compute_crc32_ieee(payloadPtr, static_cast<size_t>(payloadBytes));
+    hdr.token_count = static_cast<uint32_t>(prefixLen);
+
+    const std::string finalPath = vault_file_path(vaultKey);
+    const std::string tmpPath = finalPath + ".tmp";
+    std::FILE * fp = std::fopen(tmpPath.c_str(), "wb");
+    if (!fp) {
+        return false;
+    }
+    bool writeOk = std::fwrite(&hdr, sizeof(hdr), 1, fp) == 1
+            && std::fwrite(tokens.data(), sizeof(llama_token), prefixLen, fp) == prefixLen
+            && (payloadBytes == 0 || std::fwrite(payloadPtr, 1, static_cast<size_t>(payloadBytes), fp) == static_cast<size_t>(payloadBytes));
+    if (writeOk) {
+        std::fflush(fp);
+        ::fsync(fileno(fp));
+    }
+    const int closeRc = std::fclose(fp);
+    if (!writeOk || closeRc != 0) {
+        ::unlink(tmpPath.c_str());
+        return false;
+    }
+    if (::rename(tmpPath.c_str(), finalPath.c_str()) != 0) {
+        ::unlink(tmpPath.c_str());
+        return false;
+    }
+
+    g_vault_saves++;
+    g_vault_last_raw_bytes = hdr.raw_bytes;
+    g_vault_last_comp_bytes = hdr.comp_bytes;
+    prune_vault_lru_locked();
+    LOGI("NEXUS vault saved key=%s tok=%zu raw=%lluKB comp=%lluKB codec=%u H=%.2f/%.2f",
+         vaultKey.c_str(), prefixLen,
+         static_cast<unsigned long long>(hdr.raw_bytes / 1024ULL),
+         static_cast<unsigned long long>(hdr.comp_bytes / 1024ULL),
+         codec, hRaw, hDelta);
+    return true;
+}
+
+size_t try_restore_state_from_vault_locked(
+        llama_memory_t mem,
+        const std::string & vaultKey,
+        const llama_tokens & promptTokens) {
+    if (!g_nexus_disk_vault_enabled || g_nexus_vault_dir.empty() || !g_ctx || promptTokens.empty()) {
+        return 0;
+    }
+    const std::string path = vault_file_path(vaultKey);
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+        return 0;
+    }
+    const uint64_t fileSize = static_cast<uint64_t>(std::max<off_t>(0, st.st_size));
+    if (fileSize < sizeof(NxkvHeader)) {
+        return 0;
+    }
+    std::FILE * fp = std::fopen(path.c_str(), "rb");
+    if (!fp) {
+        return 0;
+    }
+    NxkvHeader hdr{};
+    if (std::fread(&hdr, sizeof(hdr), 1, fp) != 1) {
+        std::fclose(fp);
+        return 0;
+    }
+    const bool hdrValid = std::memcmp(hdr.magic, "NXKV", 4) == 0
+            && hdr.version == kNxkvVersion
+            && hdr.model_hash == g_model_hash
+            && hdr.n_ctx == static_cast<uint32_t>(g_n_ctx)
+            && hdr.kv_type == static_cast<uint32_t>(g_kv_quant_bits)
+            && (hdr.codec == kNxkvCodecRaw || hdr.codec == kNxkvCodecZexpCompact)
+            && hdr.token_count > 0u
+            && hdr.token_count < promptTokens.size()
+            && hdr.raw_bytes > 0ULL
+            && hdr.raw_bytes <= (192ULL * 1024ULL * 1024ULL)
+            && hdr.comp_bytes > 0ULL;
+    const uint64_t expectedFileSize = sizeof(NxkvHeader)
+            + static_cast<uint64_t>(hdr.token_count) * sizeof(llama_token)
+            + hdr.comp_bytes;
+    if (!hdrValid || expectedFileSize != fileSize) {
+        std::fclose(fp);
+        return 0;
+    }
+
+    llama_tokens savedTokens(hdr.token_count);
+    if (std::fread(savedTokens.data(), sizeof(llama_token), hdr.token_count, fp) != hdr.token_count) {
+        std::fclose(fp);
+        return 0;
+    }
+    // Reject non-matching session prefixes before reading/decompressing payload bytes.
+    if (!std::equal(savedTokens.begin(), savedTokens.end(), promptTokens.begin())) {
+        std::fclose(fp);
+        return 0;
+    }
+
+    std::vector<uint8_t> compBuf(static_cast<size_t>(hdr.comp_bytes));
+    if (std::fread(compBuf.data(), 1, compBuf.size(), fp) != compBuf.size()) {
+        std::fclose(fp);
+        return 0;
+    }
+    std::fclose(fp);
+
+    if (compute_crc32_ieee(compBuf.data(), compBuf.size()) != hdr.crc32) {
+        LOGW("NEXUS vault CRC32 mismatch key=%s; discarding corrupt entry", vaultKey.c_str());
+        ::unlink(path.c_str());
+        return 0;
+    }
+
+    std::vector<uint8_t> rawBuf;
+    const uint8_t * statePtr = nullptr;
+    if (hdr.codec == kNxkvCodecRaw) {
+        if (hdr.comp_bytes != hdr.raw_bytes) return 0;
+        statePtr = compBuf.data();
+    } else {
+        const uint64_t u16Count = (hdr.raw_bytes + 1ULL) / 2ULL;
+        std::vector<uint16_t> u16Dst(static_cast<size_t>(u16Count));
+        uint64_t outElems = 0;
+        const int32_t decRc = nexus_zexp_compact_decode_bf16(
+                compBuf.data(), static_cast<uint64_t>(compBuf.size()),
+                u16Dst.data(), u16Count, &outElems, 1);
+        if (decRc != 0 || outElems != u16Count) {
+            LOGW("NEXUS vault ZEXP decode failed key=%s rc=%d", vaultKey.c_str(), decRc);
+            return 0;
+        }
+        compBuf.clear();
+        compBuf.shrink_to_fit();
+        rawBuf.resize(static_cast<size_t>(hdr.raw_bytes));
+        std::memcpy(rawBuf.data(), u16Dst.data(), static_cast<size_t>(hdr.raw_bytes));
+        statePtr = rawBuf.data();
+    }
+
+    llama_memory_clear(mem, true);
+    const size_t read = llama_state_seq_set_data(g_ctx, statePtr, static_cast<size_t>(hdr.raw_bytes), 0);
+    if (read == 0) {
+        llama_memory_clear(mem, true);
+        return 0;
+    }
+    ::utimes(path.c_str(), nullptr);
+    g_cached_tokens = savedTokens;
+    g_vault_hits++;
+    LOGI("NEXUS vault hit key=%s tok=%zu raw=%lluKB comp=%lluKB codec=%u",
+         vaultKey.c_str(), savedTokens.size(),
+         static_cast<unsigned long long>(hdr.raw_bytes / 1024ULL),
+         static_cast<unsigned long long>(hdr.comp_bytes / 1024ULL),
+         hdr.codec);
+    return savedTokens.size();
+}
+
 } // namespace
 
 extern "C" {
@@ -758,6 +1388,9 @@ static jint finish_model_init_locked(
     cparams.abort_callback = colgram_abort_cb;
     cparams.abort_callback_data = nullptr;
     cparams.no_perf = true;
+    const uint64_t ramMb = get_total_ram_mb();
+    cparams.n_rs_seq = (ramMb >= 4000ULL) ? 6u : ((ramMb >= 3000ULL) ? 4u : 0u);
+    g_kv_quant_bits = (kvQuantBits == 4 || kvQuantBits == 16) ? static_cast<int>(kvQuantBits) : 8;
 
     g_ctx = llama_init_from_model(g_model, cparams);
     if (!g_ctx) {
@@ -765,6 +1398,11 @@ static jint finish_model_init_locked(
         unload_locked();
         return -3;
     }
+    g_n_rs_seq = llama_n_rs_seq(g_ctx);
+    if (g_nexus_guard) {
+        nexus_guard_free(g_nexus_guard);
+    }
+    g_nexus_guard = nexus_guard_create(6, 5, 4, 28, 4);
 
     // Create persistent native ggml threadpools:
     // - g_tp_decode: strictly pinned 1-to-1 to big performance cores at HIGH priority (zero A55 barrier stalls!)
@@ -811,6 +1449,14 @@ static jint finish_model_init_locked(
     llama_model_desc(g_model, desc, sizeof(desc));
     g_model_desc = desc;
 
+    const uint64_t mSize = llama_model_size(g_model);
+    const uint64_t mParams = llama_model_n_params(g_model);
+    uint64_t h = fnv1a_64(g_model_id_hint.data(), g_model_id_hint.size());
+    h = fnv1a_64(g_model_desc.data(), g_model_desc.size(), h);
+    h = fnv1a_64(&mSize, sizeof(mSize), h);
+    h = fnv1a_64(&mParams, sizeof(mParams), h);
+    g_model_hash = h;
+
     // Lazy-load Vision mmproj on first photo/video turn so text turns initialize fast & stay light on RAM.
     g_mmproj_path = mmprojPath;
     g_has_vision = !mmprojPath.empty();
@@ -821,11 +1467,11 @@ static jint finish_model_init_locked(
         bigList << g_topology.big_cores[i];
     }
     const double loadMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tLoad0).count();
-    LOGI("Initialized model=%s ctx=%d batch=%d/%d decode_thr=%d batch_thr=%d big=[%s] pin=%d src=%s kv=Q%d flash=%d vision=%d(lazy) load_ms=%.1f",
-         g_model_desc.c_str(), g_n_ctx, g_n_batch, static_cast<int>(cparams.n_ubatch),
+    LOGI("Initialized model=%s ctx=%d batch=%d/%d rs_seq=%u decode_thr=%d batch_thr=%d big=[%s] pin=%d src=%s kv=Q%d flash=%d vision=%d(lazy) isa=%s load_ms=%.1f",
+         g_model_desc.c_str(), g_n_ctx, g_n_batch, static_cast<int>(cparams.n_ubatch), g_n_rs_seq,
          g_n_threads, g_n_threads_batch, bigList.str().c_str(), g_topology.pin_decode_big ? 1 : 0,
-         g_topology.source.c_str(), (kvQuantBits == 4 || kvQuantBits == 16) ? (int) kvQuantBits : 8,
-         flashAttn ? 1 : 0, g_has_vision ? 1 : 0, loadMs);
+         g_topology.source.c_str(), g_kv_quant_bits,
+         flashAttn ? 1 : 0, g_has_vision ? 1 : 0, nexus_isa_name(), loadMs);
     return 0;
 }
 
@@ -859,6 +1505,7 @@ static jint native_init_impl(
         set_last_error("Failed to load GGUF model: " + modelPath);
         return -2;
     }
+    g_model_id_hint = modelPath;
 
     return finish_model_init_locked(mmprojPath, nCtx, nThreads, kvQuantBits, flashAttn, tLoad0);
 }
@@ -920,8 +1567,93 @@ static jint native_init_from_fd_impl(
         set_last_error("Failed to load GGUF model directly from APK asset descriptor");
         return -2;
     }
+    g_model_id_hint = "fd:" + std::to_string(static_cast<long long>(offset)) + ":" + std::to_string(static_cast<long long>(length));
 
     return finish_model_init_locked(mmprojPath, nCtx, nThreads, kvQuantBits, flashAttn, tLoad0);
+}
+
+JNIEXPORT void JNICALL
+Java_org_colgram_core_ColgramNativeLlama_nativeConfigureNexus(
+        JNIEnv * env,
+        jclass /*clazz*/,
+        jstring jVaultDir,
+        jboolean samEnabled,
+        jboolean guardEnabled,
+        jboolean diskVaultEnabled,
+        jint maxVaultMb) {
+    try {
+        std::lock_guard<std::mutex> lock(g_engine_mutex);
+        g_nexus_vault_dir = jstring_to_std(env, jVaultDir);
+        g_nexus_sam_enabled = samEnabled ? true : false;
+        g_nexus_guard_enabled = guardEnabled ? true : false;
+        g_nexus_disk_vault_enabled = diskVaultEnabled ? true : false;
+        const int clampedMb = std::clamp<int>(static_cast<int>(maxVaultMb), 0, 512);
+        g_nexus_max_vault_bytes = static_cast<uint64_t>(clampedMb) * 1024ULL * 1024ULL;
+        if (g_nexus_disk_vault_enabled && !g_nexus_vault_dir.empty()) {
+            ensure_dir_recursive(g_nexus_vault_dir);
+            prune_vault_lru_locked();
+        }
+        if (g_nexus_disk_vault_enabled) {
+            // Keep zero uncompressed turn snapshots in RAM when disk vault is active.
+            g_turn_snapshot.clear();
+        }
+        LOGI("NEXUS configured: isa=%s sam=%d guard=%d vault=%d max=%dMB dir=%s",
+             nexus_isa_name(),
+             g_nexus_sam_enabled ? 1 : 0,
+             g_nexus_guard_enabled ? 1 : 0,
+             g_nexus_disk_vault_enabled ? 1 : 0,
+             clampedMb,
+             g_nexus_vault_dir.c_str());
+    } catch (const std::exception & e) {
+        set_last_error(std::string("nativeConfigureNexus exception: ") + e.what());
+    } catch (...) {
+        set_last_error("nativeConfigureNexus unknown exception");
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_org_colgram_core_ColgramNativeLlama_nativeClearNexusVault(JNIEnv * /*env*/, jclass /*clazz*/) {
+    try {
+        std::lock_guard<std::mutex> lock(g_engine_mutex);
+        clear_vault_locked();
+        g_turn_snapshot.clear();
+        LOGI("NEXUS disk context vault cleared");
+    } catch (const std::exception & e) {
+        set_last_error(std::string("nativeClearNexusVault exception: ") + e.what());
+    } catch (...) {
+        set_last_error("nativeClearNexusVault unknown exception");
+    }
+}
+
+JNIEXPORT jstring JNICALL
+Java_org_colgram_core_ColgramNativeLlama_nativeGetNexusStats(JNIEnv * env, jclass /*clazz*/) {
+    try {
+        std::lock_guard<std::mutex> lock(g_engine_mutex);
+        const double samPct = (g_sam_drafted_tokens > 0ULL)
+                ? (100.0 * static_cast<double>(g_sam_accepted_tokens) / static_cast<double>(g_sam_drafted_tokens))
+                : 0.0;
+        const double vaultMb = static_cast<double>(g_vault_bytes_on_disk) / (1024.0 * 1024.0);
+        std::ostringstream ss;
+        ss << std::fixed << std::setprecision(1)
+           << "ISA=" << nexus_isa_name()
+           << " | SAM=" << (g_nexus_sam_enabled ? "1" : "0")
+           << " " << g_sam_accepted_tokens << "/" << g_sam_drafted_tokens
+           << " (" << samPct << "%)"
+           << " | Guard=" << (g_nexus_guard_enabled ? "1" : "0")
+           << " trig=" << g_nexus_guard_triggers
+           << " | Vault=" << (g_nexus_disk_vault_enabled ? "1" : "0")
+           << " hits=" << g_vault_hits
+           << " saves=" << g_vault_saves
+           << " " << vaultMb << "MB"
+           << " | rs=" << g_n_rs_seq;
+        return utf8_to_jstring(env, ss.str());
+    } catch (const std::exception & e) {
+        set_last_error(std::string("nativeGetNexusStats exception: ") + e.what());
+        return utf8_to_jstring(env, "");
+    } catch (...) {
+        set_last_error("nativeGetNexusStats unknown exception");
+        return utf8_to_jstring(env, "");
+    }
 }
 
 JNIEXPORT jint JNICALL
@@ -1003,6 +1735,10 @@ static jint native_warmup_impl(JNIEnv * env, jstring jSystemPrompt) {
     }
     g_cached_tokens = sysTokens;
     save_snapshot_locked(g_sys_snapshot, sysTokens, sysTokens.size());
+    if (g_nexus_disk_vault_enabled && !g_nexus_vault_dir.empty()) {
+        const std::string sysKey = "sys_" + fnv1a_hex(sysPrefix);
+        save_state_to_vault_locked(sysKey, sysTokens, sysTokens.size());
+    }
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     LOGI("Warm-up prefilled static system prompt: %zu tok in %.1f ms (snap=%zu KB)",
          sysTokens.size(), ms, g_sys_snapshot.state.size() / 1024);
@@ -1052,14 +1788,21 @@ Java_org_colgram_core_ColgramNativeLlama_nativeGetModelInfo(JNIEnv * env, jclass
 
 static jint generate_internal(
         JNIEnv * env,
+        jstring jSessionId,
         jstring jSystemPrompt,
         jobjectArray jHistoryPairs,
         jstring jUserPrompt,
         jobjectArray jImagePaths,
         jint maxTokens,
+        jint thinkSoftOverride,
+        jint thinkHardOverride,
         jfloat temperature,
         jfloat topP,
+        jfloat minPOverride,
+        jint topKOverride,
         jint repeatPenalty100,
+        jfloat presencePenaltyOverride,
+        jfloat dryMultiplierOverride,
         jboolean enableThinking,
         jobject jCallback) {
     std::lock_guard<std::mutex> lock(g_engine_mutex);
@@ -1087,6 +1830,8 @@ static jint generate_internal(
         }
     }
 
+    const std::string sessionId = jstring_to_std(env, jSessionId);
+    const std::string sessionVaultKey = sessionId.empty() ? "default" : ("s_" + fnv1a_hex(sessionId));
     const std::string systemPrompt = jstring_to_std(env, jSystemPrompt);
     std::string userPrompt = jstring_to_std(env, jUserPrompt);
 
@@ -1170,6 +1915,8 @@ static jint generate_internal(
     size_t evaluatedDeltaTokens = 0;
     llama_memory_t mem = llama_get_memory(g_ctx);
     const bool hadVision = !rawBitmaps.empty();
+    llama_tokens promptTokens;
+    std::string sysPrefStr;
 
     if (hadVision) {
         g_last_vision_use = std::chrono::steady_clock::now();
@@ -1222,7 +1969,10 @@ static jint generate_internal(
     } else {
         maybe_release_idle_mtmd_locked();
         mediaGuard.clear();
-        llama_tokens promptTokens = common_tokenize(g_ctx, formattedPrompt, true, true);
+        promptTokens = common_tokenize(g_ctx, formattedPrompt, true, true);
+        if (!systemPrompt.empty()) {
+            sysPrefStr = extract_prefix_before_user_turn(systemPrompt, {});
+        }
         const int maxPromptTokens = std::max(128, g_n_ctx - std::min(static_cast<int>(maxTokens), g_n_ctx / 2) - 16);
         bool promptTrimmed = false;
         if (static_cast<int>(promptTokens.size()) > maxPromptTokens) {
@@ -1262,11 +2012,19 @@ static jint generate_internal(
                 stateReady = true;
             }
         }
-        // Fast path 3: Exact Hybrid KV+SSM snapshot restore (eliminates full re-prefill on Qwen3.5
-        // multi-turn conversations where Jinja strips <think></think> from prior assistant turns!).
+        // Fast path 3: NEXUS Zero-RAM Compressed Disk Context Vault (eliminates full re-prefill
+        // across session switches and 90s idle unloads with 0 B turn snapshot RAM).
+        if (!stateReady && g_nexus_disk_vault_enabled && !g_nexus_vault_dir.empty()) {
+            const size_t restored = try_restore_state_from_vault_locked(mem, sessionVaultKey, promptTokens);
+            if (restored > 0) {
+                reusedPrefixTokens = restored;
+                stateReady = true;
+            }
+        }
+        // Fast path 4: In-RAM fallback snapshots (turn snapshot only used when disk vault disabled).
         if (!stateReady) {
             const PrefixSnapshot * bestSnap = nullptr;
-            if (g_turn_snapshot.matches_strict_prefix(promptTokens)) {
+            if (!g_nexus_disk_vault_enabled && g_turn_snapshot.matches_strict_prefix(promptTokens)) {
                 bestSnap = &g_turn_snapshot;
             }
             if (g_sys_snapshot.matches_strict_prefix(promptTokens)) {
@@ -1277,6 +2035,15 @@ static jint generate_internal(
             if (bestSnap != nullptr && restore_snapshot_locked(mem, *bestSnap)) {
                 reusedPrefixTokens = bestSnap->tokens.size();
                 g_cached_tokens = bestSnap->tokens;
+                stateReady = true;
+            }
+        }
+        // Fast path 5: System prompt snapshot from disk vault after cold unload.
+        if (!stateReady && g_nexus_disk_vault_enabled && !g_nexus_vault_dir.empty() && !sysPrefStr.empty()) {
+            const std::string sysKey = "sys_" + fnv1a_hex(sysPrefStr);
+            const size_t restoredSys = try_restore_state_from_vault_locked(mem, sysKey, promptTokens);
+            if (restoredSys > 0) {
+                reusedPrefixTokens = restoredSys;
                 stateReady = true;
             }
         }
@@ -1291,11 +2058,10 @@ static jint generate_internal(
         size_t sysBoundary = 0;
         size_t histBoundary = 0;
         if (!promptTrimmed) {
-            if (!systemPrompt.empty()) {
-                const std::string sysPref = extract_prefix_before_user_turn(systemPrompt, {});
-                sysBoundary = compute_matching_prefix_len(promptTokens, sysPref);
+            if (!sysPrefStr.empty()) {
+                sysBoundary = compute_matching_prefix_len(promptTokens, sysPrefStr);
             }
-            if (!historyTurns.empty() && get_total_ram_mb() >= 4000ULL) {
+            if (!historyTurns.empty() && get_total_ram_mb() >= 3000ULL) {
                 const std::string histPref = extract_prefix_before_user_turn(systemPrompt, historyTurns);
                 histBoundary = compute_matching_prefix_len(promptTokens, histPref);
             }
@@ -1314,9 +2080,13 @@ static jint generate_internal(
             }
             curPos = sysBoundary;
             save_snapshot_locked(g_sys_snapshot, promptTokens, sysBoundary);
+            if (g_nexus_disk_vault_enabled && !g_nexus_vault_dir.empty() && !sysPrefStr.empty()) {
+                const std::string sysKey = "sys_" + fnv1a_hex(sysPrefStr);
+                save_state_to_vault_locked(sysKey, promptTokens, sysBoundary);
+            }
         }
 
-        // Checkpoint B: evaluate & snapshot multi-turn history prefix so Turn N+1 reuses Turns 1..N in ~2ms!
+        // Checkpoint B: evaluate & persist clean multi-turn history prefix (0 B kept in RAM when vault active!).
         if (histBoundary > curPos && histBoundary < promptTokens.size()) {
             if (!decode_tokens(g_ctx, batch, promptTokens, curPos, histBoundary - curPos,
                                static_cast<llama_pos>(curPos), g_n_batch, false)) {
@@ -1325,7 +2095,12 @@ static jint generate_internal(
                 return g_cancel.load() ? -99 : -6;
             }
             curPos = histBoundary;
-            save_snapshot_locked(g_turn_snapshot, promptTokens, histBoundary);
+            if (g_nexus_disk_vault_enabled && !g_nexus_vault_dir.empty()) {
+                save_state_to_vault_locked(sessionVaultKey, promptTokens, histBoundary);
+                g_turn_snapshot.clear();
+            } else {
+                save_snapshot_locked(g_turn_snapshot, promptTokens, histBoundary);
+            }
         }
 
         // Final delta: evaluate remaining user turn + assistant open tokens with logits on the last token.
@@ -1350,15 +2125,21 @@ static jint generate_internal(
     common_params_sampling sparams;
     sparams.temp = std::max(0.0f, static_cast<float>(temperature));
     sparams.top_p = std::clamp(static_cast<float>(topP), 0.1f, 1.0f);
-    sparams.top_k = 20;
-    sparams.min_p = thinkingOn ? 0.02f : 0.04f;
+    sparams.top_k = (topKOverride > 0) ? std::clamp<int>(static_cast<int>(topKOverride), 1, 200) : 20;
+    sparams.min_p = (minPOverride >= 0.0f)
+            ? std::clamp(static_cast<float>(minPOverride), 0.0f, 0.5f)
+            : (thinkingOn ? 0.02f : 0.04f);
     sparams.penalty_repeat = (repeatPenalty100 > 100)
             ? std::clamp(static_cast<float>(repeatPenalty100) / 100.0f, 1.0f, 1.08f)
             : 1.0f;
     sparams.penalty_freq = 0.0f;
-    sparams.penalty_present = thinkingOn ? 0.15f : 0.25f;
+    sparams.penalty_present = (presencePenaltyOverride >= 0.0f)
+            ? std::clamp(static_cast<float>(presencePenaltyOverride), 0.0f, 1.5f)
+            : (thinkingOn ? 0.15f : 0.25f);
     sparams.penalty_last_n = 128;
-    sparams.dry_multiplier = 0.25f;
+    sparams.dry_multiplier = (dryMultiplierOverride >= 0.0f)
+            ? std::clamp(static_cast<float>(dryMultiplierOverride), 0.0f, 1.5f)
+            : 0.25f;
     sparams.dry_base = 1.75f;
     sparams.dry_allowed_length = 5;
     sparams.dry_penalty_last_n = 256;
@@ -1368,19 +2149,31 @@ static jint generate_internal(
         return -7;
     }
 
+    if (g_nexus_guard_enabled && g_nexus_guard) {
+        nexus_guard_reset(g_nexus_guard, 0);
+    }
+
     const llama_vocab * vocab = llama_model_get_vocab(g_model);
     common_batch genBatch(g_ctx);
     const int budget = std::min(static_cast<int>(maxTokens), std::max(64, g_n_ctx - static_cast<int>(n_past) - 8));
 
     // Compact bounded thinking closure when explicit deep reasoning is enabled (never stalls for 30s+).
     bool sawThinkClose = !thinkingOn;
-    const int thinkSoftLimit = (budget <= 420) ? 56 : ((budget <= 680) ? 96 : 140);
-    const int thinkHardLimit = (budget <= 420) ? 84 : ((budget <= 680) ? 140 : 200);
+    const int thinkSoftLimit = (thinkSoftOverride > 0)
+            ? static_cast<int>(thinkSoftOverride)
+            : ((budget <= 420) ? 56 : ((budget <= 680) ? 96 : 140));
+    const int thinkHardLimit = (thinkHardOverride > 0)
+            ? std::max(thinkSoftLimit, static_cast<int>(thinkHardOverride))
+            : ((budget <= 420) ? 84 : ((budget <= 680) ? 140 : 200));
 
     std::string pendingUtf8;
     std::string tailWindow;
+    std::string lastPiece;
     int generatedCount = 0;
+    int turnSamDrafted = 0;
+    int turnSamAccepted = 0;
     bool abortedByCallback = false;
+    bool stopDueToGuard = false;
     bool recordedFirstVisible = false;
     auto tFirstVisible = tPrefillEnd;
 
@@ -1405,31 +2198,43 @@ static jint generate_internal(
         return true;
     };
 
-    for (int i = 0; i < budget; ++i) {
-        if (g_cancel.load(std::memory_order_relaxed) || n_past >= g_n_ctx - 2) {
-            break;
-        }
-
-        const llama_token tok = common_sampler_sample(sampler, g_ctx, -1);
-        common_sampler_accept(sampler, tok, true);
-
+    auto process_accepted_token = [&](llama_token tok) -> bool {
         if (llama_vocab_is_eog(vocab, tok)) {
-            break;
+            return false;
         }
-
         std::string piece = common_token_to_piece(g_ctx, tok, false);
         if (piece.empty()) {
             const std::string sp = common_token_to_piece(g_ctx, tok, true);
             if (sp == "</think>" || sp == "<think>") {
                 piece = sp;
             } else if (sp == "<|im_end|>" || sp == "<|endoftext|>" || sp == "<|eot_id|>" || sp == "<|im_start|>") {
-                break;
+                return false;
             }
         }
         if (piece == "<|im_end|>" || piece == "<|endoftext|>" || piece == "<|eot_id|>" || piece == "<|im_start|>") {
-            break;
+            return false;
         }
 
+        // NEXUS Engine 2: Native C++20 DegenerationGuard (stops repetition/whitespace/table collapse cleanly).
+        if (g_nexus_guard_enabled && g_nexus_guard) {
+            NexusGuardResult gr{};
+            nexus_guard_observe_one(
+                    g_nexus_guard,
+                    static_cast<int64_t>(tok),
+                    1,
+                    reinterpret_cast<const uint8_t *>(piece.data()),
+                    static_cast<uint32_t>(piece.size()),
+                    &gr);
+            if (!gr.ok) {
+                ++g_nexus_guard_triggers;
+                stopDueToGuard = true;
+                LOGI("NEXUS DegenerationGuard triggered reason=%d detail_a=%lld",
+                     gr.reason_code, static_cast<long long>(gr.detail_a));
+                return false;
+            }
+        }
+
+        lastPiece = piece;
         pendingUtf8 += piece;
         tailWindow += piece;
         if (tailWindow.size() > 64) {
@@ -1445,7 +2250,7 @@ static jint generate_internal(
             if (safeUtf8 > 0) {
                 emit_chunk(beforeStop.substr(0, safeUtf8));
             }
-            break;
+            return false;
         }
 
         if (!sawThinkClose && tailWindow.find("</think>") != std::string::npos) {
@@ -1459,59 +2264,237 @@ static jint generate_internal(
             const std::string emit = pendingUtf8.substr(0, ready);
             pendingUtf8.erase(0, ready);
             if (!emit_chunk(emit)) {
-                break;
+                return false;
             }
         }
 
         generatedCount++;
+        return true;
+    };
 
+    // NEXUS Engine 1: Online Suffix Automaton (SAM) speculative drafter (lossless KL == 0 verification).
+    bool samActiveThisTurn = g_nexus_sam_enabled && g_n_rs_seq > 0u && !hadVision;
+    bool samDisableLogged = false;
+    NexusSamDrafter sam(16384u);
+    llama_tokens recentTokens;
+    auto push_recent_token = [&](llama_token t) {
+        sam.extend_token(t);
+        recentTokens.push_back(t);
+        if (recentTokens.size() > 16u) {
+            recentTokens.erase(recentTokens.begin());
+        }
+    };
+    if (samActiveThisTurn) {
+        sam.extend_many(promptTokens);
+        const size_t tailKeep = std::min<size_t>(promptTokens.size(), 16u);
+        if (tailKeep > 0u) {
+            recentTokens.assign(promptTokens.end() - static_cast<ptrdiff_t>(tailKeep), promptTokens.end());
+        }
+    }
+
+    auto rollback_or_disable_sam = [&](llama_pos keepEndPos) -> bool {
+        if (llama_memory_seq_rm(mem, 0, keepEndPos, -1)) {
+            n_past = keepEndPos;
+            return true;
+        }
+        samActiveThisTurn = false;
+        if (!samDisableLogged) {
+            samDisableLogged = true;
+            LOGW("NexusSamDrafter: llama_memory_seq_rm returned false; disabling SAM and resyncing context");
+        }
+        llama_memory_clear(mem, true);
+        if (!g_cached_tokens.empty()) {
+            if (!decode_tokens(g_ctx, genBatch, g_cached_tokens, 0, g_cached_tokens.size(), 0, g_n_batch, false)) {
+                g_cached_tokens.clear();
+                return false;
+            }
+        }
+        n_past = static_cast<llama_pos>(g_cached_tokens.size());
+        return true;
+    };
+
+    bool hasPendingTok = false;
+    llama_token pendingTok = LLAMA_TOKEN_NULL;
+    bool decodeFailed = false;
+
+    while (generatedCount < budget) {
+        if (g_cancel.load(std::memory_order_relaxed) || n_past >= g_n_ctx - 2) {
+            break;
+        }
+
+        llama_token tok = LLAMA_TOKEN_NULL;
+        if (hasPendingTok) {
+            tok = pendingTok;
+            hasPendingTok = false;
+        } else {
+            if (generatedCount == 0 && g_nexus_guard_enabled) {
+                const float * firstLogits = llama_get_logits_ith(g_ctx, -1);
+                const int32_t nVocab = llama_vocab_n_tokens(vocab);
+                if (firstLogits && nVocab > 0) {
+                    NexusGuardResult gr{};
+                    nexus_guard_check_logits_f32(firstLogits, 1u, static_cast<uint32_t>(nVocab), &gr);
+                    if (!gr.ok) {
+                        ++g_nexus_guard_triggers;
+                        stopDueToGuard = true;
+                        set_last_error("DegenerationGuard detected invalid logits (code=" + std::to_string(gr.reason_code) + ")");
+                        LOGW("NEXUS DegenerationGuard first-token logits failed reason=%d", gr.reason_code);
+                        break;
+                    }
+                }
+            }
+            tok = common_sampler_sample(sampler, g_ctx, -1);
+            common_sampler_accept(sampler, tok, true);
+        }
+
+        if (!process_accepted_token(tok)) {
+            break;
+        }
+        if (generatedCount >= budget || n_past >= g_n_ctx - 2 || g_cancel.load(std::memory_order_relaxed)) {
+            break;
+        }
+
+        bool wantThinkClose = false;
+        if (!sawThinkClose && generatedCount >= thinkSoftLimit) {
+            const bool midTag = ends_with(tailWindow, "<") || ends_with(tailWindow, "</")
+                    || ends_with(tailWindow, "</t") || ends_with(tailWindow, "</th")
+                    || ends_with(tailWindow, "</thi") || ends_with(tailWindow, "</thin")
+                    || ends_with(tailWindow, "</think");
+            const bool goodBoundary = lastPiece.find('\n') != std::string::npos || lastPiece.find('.') != std::string::npos;
+            wantThinkClose = !midTag && (goodBoundary || generatedCount >= thinkHardLimit);
+        }
+
+        // Speculative SAM batch verification: evaluate [tok, d_0, ..., d_{k-1}] in ONE llama_process() call.
+        bool extendedSamForTok = false;
+        if (!wantThinkClose && samActiveThisTurn && (n_past + 8 < g_n_ctx)) {
+            push_recent_token(tok);
+            extendedSamForTok = true;
+            int maxDraft = std::min<int>(6, static_cast<int>(g_n_rs_seq));
+            maxDraft = std::min(maxDraft, budget - generatedCount);
+            maxDraft = std::min(maxDraft, g_n_ctx - static_cast<int>(n_past) - 4);
+            maxDraft = std::min(maxDraft, std::max(0, g_n_batch - 1));
+            if (!sawThinkClose) {
+                maxDraft = std::min(maxDraft, std::max(0, thinkSoftLimit - generatedCount));
+            }
+            if (maxDraft >= 1) {
+                const llama_tokens draft = sam.propose_with_fallback(recentTokens, static_cast<size_t>(maxDraft));
+                if (!draft.empty()) {
+                    const llama_pos nPastBefore = n_past;
+                    genBatch.clear();
+                    genBatch.add(tok, nPastBefore, 0, true);
+                    for (size_t j = 0; j < draft.size(); ++j) {
+                        genBatch.add(draft[j], nPastBefore + 1 + static_cast<llama_pos>(j), 0, true);
+                    }
+                    if (llama_process(g_ctx, LLAMA_PROCESS_TYPE_DECODE, genBatch.get()) != 0) {
+                        set_last_error(g_cancel.load() ? "Cancelled" : "Speculative decode step failed");
+                        g_cached_tokens.clear();
+                        llama_memory_clear(mem, true);
+                        decodeFailed = true;
+                        break;
+                    }
+                    if (!hadVision) {
+                        g_cached_tokens.push_back(tok);
+                    }
+                    g_sam_drafted_tokens += static_cast<uint64_t>(draft.size());
+                    turnSamDrafted += static_cast<int>(draft.size());
+
+                    const std::vector<llama_token> verified = common_sampler_sample_and_accept_n(sampler, g_ctx, draft);
+                    if (verified.empty()) {
+                        if (!rollback_or_disable_sam(nPastBefore + 1)) {
+                            decodeFailed = true;
+                        }
+                        break;
+                    }
+                    const size_t acceptedDraft = verified.size() - 1u;
+                    g_sam_accepted_tokens += static_cast<uint64_t>(acceptedDraft);
+                    turnSamAccepted += static_cast<int>(acceptedDraft);
+
+                    bool stoppedInDraft = false;
+                    size_t keptDraft = 0u;
+                    for (size_t j = 0; j < acceptedDraft; ++j) {
+                        const llama_token dt = draft[j];
+                        if (!hadVision) {
+                            g_cached_tokens.push_back(dt);
+                        }
+                        push_recent_token(dt);
+                        ++keptDraft;
+                        if (!process_accepted_token(dt)) {
+                            stoppedInDraft = true;
+                            break;
+                        }
+                        if (generatedCount >= budget) {
+                            stoppedInDraft = true;
+                            break;
+                        }
+                    }
+
+                    if (keptDraft < draft.size()) {
+                        if (!rollback_or_disable_sam(nPastBefore + 1 + static_cast<llama_pos>(keptDraft))) {
+                            decodeFailed = true;
+                            break;
+                        }
+                    } else {
+                        n_past = nPastBefore + 1 + static_cast<llama_pos>(draft.size());
+                    }
+
+                    if (stoppedInDraft) {
+                        break;
+                    }
+                    pendingTok = verified.back();
+                    hasPendingTok = true;
+                    continue;
+                }
+            }
+        }
+
+        // Standard single-token decode path.
         genBatch.clear();
         genBatch.add(tok, n_past++, 0, true);
         if (llama_process(g_ctx, LLAMA_PROCESS_TYPE_DECODE, genBatch.get()) != 0) {
             set_last_error(g_cancel.load() ? "Cancelled" : "Decode step failed");
             g_cached_tokens.clear();
             llama_memory_clear(mem, true);
+            decodeFailed = true;
             break;
         }
         if (!hadVision) {
             g_cached_tokens.push_back(tok);
+            if (samActiveThisTurn && !extendedSamForTok) {
+                push_recent_token(tok);
+            }
         }
 
         // Bounded thinking closure: inject Qwen3.5's exact </think> transition so final answer begins cleanly.
-        if (!sawThinkClose && generatedCount >= thinkSoftLimit) {
-            const bool midTag = ends_with(tailWindow, "<") || ends_with(tailWindow, "</")
-                    || ends_with(tailWindow, "</t") || ends_with(tailWindow, "</th")
-                    || ends_with(tailWindow, "</thi") || ends_with(tailWindow, "</thin")
-                    || ends_with(tailWindow, "</think");
-            const bool goodBoundary = piece.find('\n') != std::string::npos || piece.find('.') != std::string::npos;
-            if (!midTag && (goodBoundary || generatedCount >= thinkHardLimit)) {
-                const std::string closeTag = "\n</think>\n\n";
-                llama_tokens closeToks = common_tokenize(g_ctx, closeTag, false, true);
-                if (!closeToks.empty() && n_past + static_cast<llama_pos>(closeToks.size()) < g_n_ctx - 4) {
-                    if (!decode_tokens(g_ctx, genBatch, closeToks, 0, closeToks.size(), n_past, g_n_batch, true)) {
-                        g_cached_tokens.clear();
-                        llama_memory_clear(mem, true);
-                        break;
-                    }
-                    for (llama_token ct : closeToks) {
-                        common_sampler_accept(sampler, ct, true);
-                        if (!hadVision) {
-                            g_cached_tokens.push_back(ct);
+        if (wantThinkClose) {
+            const std::string closeTag = "\n</think>\n\n";
+            llama_tokens closeToks = common_tokenize(g_ctx, closeTag, false, true);
+            if (!closeToks.empty() && n_past + static_cast<llama_pos>(closeToks.size()) < g_n_ctx - 4) {
+                if (!decode_tokens(g_ctx, genBatch, closeToks, 0, closeToks.size(), n_past, g_n_batch, true)) {
+                    g_cached_tokens.clear();
+                    llama_memory_clear(mem, true);
+                    decodeFailed = true;
+                    break;
+                }
+                for (llama_token ct : closeToks) {
+                    common_sampler_accept(sampler, ct, true);
+                    if (!hadVision) {
+                        g_cached_tokens.push_back(ct);
+                        if (samActiveThisTurn) {
+                            push_recent_token(ct);
                         }
                     }
-                    n_past += static_cast<llama_pos>(closeToks.size());
-                    generatedCount += static_cast<int>(closeToks.size());
-                    tailWindow += closeTag;
-                    sawThinkClose = true;
-                    if (!emit_chunk(closeTag)) {
-                        break;
-                    }
+                }
+                n_past += static_cast<llama_pos>(closeToks.size());
+                generatedCount += static_cast<int>(closeToks.size());
+                tailWindow += closeTag;
+                sawThinkClose = true;
+                if (!emit_chunk(closeTag)) {
+                    break;
                 }
             }
         }
     }
 
-    if (!pendingUtf8.empty() && !abortedByCallback && !g_cancel.load(std::memory_order_relaxed)) {
+    if (!pendingUtf8.empty() && !abortedByCallback && !stopDueToGuard && !decodeFailed && !g_cancel.load(std::memory_order_relaxed)) {
         size_t stopPos = std::string::npos;
         if (contains_stop_tag(pendingUtf8, &stopPos)) {
             pendingUtf8.resize(stopPos);
@@ -1538,12 +2521,19 @@ static jint generate_internal(
        << " | prefill " << prefillMs << "ms"
        << " | ttft " << ttftMs << "ms"
        << " | gen " << generatedCount << " tok (" << tps << " tok/s)";
+    if (turnSamDrafted > 0) {
+        ts << " | sam " << turnSamAccepted << "/" << turnSamDrafted;
+    }
+    if (stopDueToGuard) {
+        ts << " | guard";
+    }
     {
         std::lock_guard<std::mutex> errLock(g_error_mutex);
         g_last_timings = ts.str();
     }
-    LOGI("Generate done: prompt_eval_ms=%.1f ttft_ms=%.1f eval_tok_per_s=%.2f kv_reused_tokens=%zu prompt_delta_tokens=%zu gen_tokens=%d decode_thr=%d batch_thr=%d",
-         prefillMs, ttftMs, tps, reusedPrefixTokens, evaluatedDeltaTokens, generatedCount, g_n_threads, g_n_threads_batch);
+    LOGI("Generate done: prompt_eval_ms=%.1f ttft_ms=%.1f eval_tok_per_s=%.2f kv_reused_tokens=%zu prompt_delta_tokens=%zu gen_tokens=%d sam=%d/%d guard_stop=%d decode_thr=%d batch_thr=%d",
+         prefillMs, ttftMs, tps, reusedPrefixTokens, evaluatedDeltaTokens, generatedCount,
+         turnSamAccepted, turnSamDrafted, stopDueToGuard ? 1 : 0, g_n_threads, g_n_threads_batch);
 
     return (g_cancel.load() || abortedByCallback) ? 1 : 0;
 }
@@ -1562,8 +2552,9 @@ Java_org_colgram_core_ColgramNativeLlama_nativeGenerate(
         jboolean enableThinking,
         jobject jCallback) {
     try {
-        return generate_internal(env, jSystemPrompt, nullptr, jUserPrompt, jImagePaths,
-                                 maxTokens, temperature, topP, repeatPenalty100, enableThinking, jCallback);
+        return generate_internal(env, nullptr, jSystemPrompt, nullptr, jUserPrompt, jImagePaths,
+                                 maxTokens, -1, -1, temperature, topP, -1.0f, -1,
+                                 repeatPenalty100, -1.0f, -1.0f, enableThinking, jCallback);
     } catch (const std::exception & e) {
         set_last_error(std::string("nativeGenerate exception: ") + e.what());
         return -99;
@@ -1588,13 +2579,48 @@ Java_org_colgram_core_ColgramNativeLlama_nativeGenerateWithHistory(
         jboolean enableThinking,
         jobject jCallback) {
     try {
-        return generate_internal(env, jSystemPrompt, jHistoryPairs, jUserPrompt, jImagePaths,
-                                 maxTokens, temperature, topP, repeatPenalty100, enableThinking, jCallback);
+        return generate_internal(env, nullptr, jSystemPrompt, jHistoryPairs, jUserPrompt, jImagePaths,
+                                 maxTokens, -1, -1, temperature, topP, -1.0f, -1,
+                                 repeatPenalty100, -1.0f, -1.0f, enableThinking, jCallback);
     } catch (const std::exception & e) {
         set_last_error(std::string("nativeGenerateWithHistory exception: ") + e.what());
         return -99;
     } catch (...) {
         set_last_error("nativeGenerateWithHistory unknown exception");
+        return -99;
+    }
+}
+
+JNIEXPORT jint JNICALL
+Java_org_colgram_core_ColgramNativeLlama_nativeGenerateEx(
+        JNIEnv * env,
+        jclass /*clazz*/,
+        jstring jSessionId,
+        jstring jSystemPrompt,
+        jobjectArray jHistoryPairs,
+        jstring jUserPrompt,
+        jobjectArray jImagePaths,
+        jint maxTokens,
+        jint thinkSoftLimit,
+        jint thinkHardLimit,
+        jfloat temperature,
+        jfloat topP,
+        jfloat minP,
+        jint topK,
+        jint repeatPenalty100,
+        jfloat presencePenalty,
+        jfloat dryMultiplier,
+        jboolean enableThinking,
+        jobject jCallback) {
+    try {
+        return generate_internal(env, jSessionId, jSystemPrompt, jHistoryPairs, jUserPrompt, jImagePaths,
+                                 maxTokens, thinkSoftLimit, thinkHardLimit, temperature, topP, minP, topK,
+                                 repeatPenalty100, presencePenalty, dryMultiplier, enableThinking, jCallback);
+    } catch (const std::exception & e) {
+        set_last_error(std::string("nativeGenerateEx exception: ") + e.what());
+        return -99;
+    } catch (...) {
+        set_last_error("nativeGenerateEx unknown exception");
         return -99;
     }
 }

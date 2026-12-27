@@ -1099,7 +1099,7 @@ def apply(repo_path: str, eol_patch_fn: Optional[Callable] = None) -> None:
         "                android.content.Context colgramCmCtx = org.telegram.messenger.ApplicationLoader.applicationContext;\n"
         "                long colgramGraceMs = (colgramCmCtx != null\n"
         "                        && !org.colgram.core.ColgramPowerGuard.isScreenInteractive(colgramCmCtx)\n"
-        "                        && !org.colgram.core.ColgramPowerGuard.isCharging(colgramCmCtx)) ? 5_000L : 50_000L;\n"
+        "                        && !org.colgram.core.ColgramPowerGuard.isCharging(colgramCmCtx)) ? 20_000L : 50_000L;\n"
         "                org.telegram.messenger.AndroidUtilities.runOnUIThread(colgramGracePauseRunnable, colgramGraceMs);",
         "ConnectionsManager cut unplugged screen-off grace hold 50s -> 5s (CG71)",
         "// COLGRAM_CG71_UNPLUGGED_SCREENOFF_GRACE = 1",

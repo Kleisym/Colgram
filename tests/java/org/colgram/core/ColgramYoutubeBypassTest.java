@@ -411,6 +411,76 @@ public final class ColgramYoutubeBypassTest {
         check(!ColgramDpiBypass.isWsCapableForSession(true, false, false),
                 "call-only SOCKS tunnel does not wrap traffic in WSS");
 
+        // 7. Track 3: VIDEO_STREAM_STALL_DOMAINS isolation, late-SNI split1 alignment, YouTube ladder,
+        //    weak-strategy throttle escalation, and Google ECS DoH backoff
+        check(ColgramDpiBypass.isVideoStreamStallDomain("googlevideo.com"), "googlevideo.com in VIDEO_STREAM_STALL_DOMAINS");
+        check(ColgramDpiBypass.isVideoStreamStallDomain("rr2---sn-4g5ednsd.googlevideo.com"), "subdomain googlevideo.com in VIDEO_STREAM_STALL_DOMAINS");
+        check(!ColgramDpiBypass.isVideoStreamStallDomain("ytimg.com"), "ytimg.com MUST NOT be in VIDEO_STREAM_STALL_DOMAINS");
+        check(!ColgramDpiBypass.isVideoStreamStallDomain("ggpht.com"), "ggpht.com MUST NOT be in VIDEO_STREAM_STALL_DOMAINS");
+        check(!ColgramDpiBypass.isVideoStreamStallDomain("youtube.com"), "youtube.com MUST NOT be in VIDEO_STREAM_STALL_DOMAINS");
+        check(ColgramDpiBypass.isStreamingOrVoiceDomain("youtubei.googleapis.com"), "youtubei.googleapis.com excluded from MSS=88");
+        check(ColgramDpiBypass.isStreamingOrVoiceDomain("play.googleapis.com"), "play.googleapis.com excluded from MSS=88");
+
+        byte[] lateYtHello = buildClientHello(ytCdn, 1850);
+        int[] lateSni = ColgramTlsMimic.findTlsSniSpan(lateYtHello, lateYtHello.length);
+        check(lateSni != null && ColgramTlsMimic.findSldMidpoint(lateYtHello, lateSni[0], lateSni[1]) > 1800,
+                "synthetic late-SNI PQ ClientHello has sldMid > 1800");
+        ColgramNativeDesync.PreparedDesync latePrep =
+                ColgramNativeDesync.prepareTlsOrRawPayload(lateYtHello, 0, lateYtHello.length, true, true, false, 0);
+        check(latePrep.split1 > 1800 && latePrep.split1 + 5 < latePrep.payload.length
+                        && latePrep.payload[latePrep.split1] == 0x16
+                        && latePrep.payload[latePrep.split1 + 1] == 0x03,
+                "late-SNI PQ ClientHello aligns split1 to the TLS record boundary inside SNI");
+        String leftWire = new String(latePrep.payload, 0, latePrep.split1, StandardCharsets.ISO_8859_1);
+        String rightWire = new String(latePrep.payload, latePrep.split1,
+                latePrep.payload.length - latePrep.split1, StandardCharsets.ISO_8859_1);
+        check(!leftWire.contains("googlevideo.com") && !rightWire.contains("googlevideo.com"),
+                "late-SNI split1 severs googlevideo.com across left/right halves");
+
+        ColgramDpiBypass.resetStrategyStateForTest(true, ColgramDpiBypass.STRATEGY_NATIVE_MULTI_SPLIT_TLSREC);
+        try {
+            int[] gvPlan = ColgramDpiBypass.buildReplayPlan("googlevideo.com", true, true, 12);
+            check(gvPlan[0] == ColgramDpiBypass.STRATEGY_NATIVE_DISORDER_TLSREC
+                            && gvPlan[1] == ColgramDpiBypass.STRATEGY_NATIVE_OOB1_ONLY_TLSREC
+                            && gvPlan[2] == ColgramDpiBypass.STRATEGY_NATIVE_FAKE_TTL5_TLSREC
+                            && gvPlan[3] == ColgramDpiBypass.STRATEGY_NATIVE_OOB_DISORDER_TLSREC
+                            && gvPlan[4] == ColgramDpiBypass.STRATEGY_NATIVE_FAKE_TTL3_TLSREC,
+                    "googlevideo.com plan prioritizes TSPU-defeating lanes ahead of weak splits & FAKE_TTL8");
+            check(ColgramDpiBypass.isWeakThrottleSusceptibleStrategy(ColgramDpiBypass.STRATEGY_PLAIN_TLS)
+                            && ColgramDpiBypass.isWeakThrottleSusceptibleStrategy(ColgramDpiBypass.STRATEGY_SPLIT_1)
+                            && ColgramDpiBypass.isWeakThrottleSusceptibleStrategy(ColgramDpiBypass.STRATEGY_NATIVE_MULTI_SPLIT_TLSREC)
+                            && !ColgramDpiBypass.isWeakThrottleSusceptibleStrategy(ColgramDpiBypass.STRATEGY_NATIVE_DISORDER_TLSREC),
+                    "weak throttle-susceptible strategy classification");
+            ColgramDpiBypass.reportHostStrategyResult("googlevideo.com", ColgramDpiBypass.STRATEGY_PLAIN_TLS, true, false);
+            int[] preEsc = ColgramDpiBypass.buildReplayPlan("googlevideo.com", true, true, 6);
+            check(preEsc[0] == ColgramDpiBypass.STRATEGY_PLAIN_TLS,
+                    "pre-escalation confirmed weak strategy starts at plan[0]");
+            ColgramDpiBypass.demoteAndEscalateVideoStrategy(
+                    "googlevideo.com", "rr5.googlevideo.com", ColgramDpiBypass.STRATEGY_PLAIN_TLS, -1L);
+            int[] escPlan = ColgramDpiBypass.buildReplayPlanForSni("googlevideo.com", "rr5.googlevideo.com", true, true, 6);
+            check(escPlan[0] == ColgramDpiBypass.STRATEGY_NATIVE_DISORDER_TLSREC,
+                    "demoteAndEscalateVideoStrategy escalates throttled weak strategy to DISORDER_TLSREC");
+        } finally {
+            ColgramDpiBypass.resetStrategyStateForTest(false, ColgramDpiBypass.STRATEGY_SPLIT_1);
+        }
+
+        ColgramDohResolver.resetGoogleEcsBackoffForTest();
+        try {
+            long t0 = 1_000_000L;
+            check(!ColgramDohResolver.isGoogleEcsBackedOff(t0), "Google ECS starts un-backed-off");
+            ColgramDohResolver.recordGoogleEcsSlowLoss(t0);
+            check(!ColgramDohResolver.isGoogleEcsBackedOff(t0 + 10L), "single slow loss does not back off yet");
+            ColgramDohResolver.recordGoogleEcsSlowLoss(t0 + 20L);
+            check(ColgramDohResolver.isGoogleEcsBackedOff(t0 + 30_000L), "two consecutive slow losses back off Google ECS for 5m");
+            check(!ColgramDohResolver.isGoogleEcsBackedOff(t0 + 5L * 60_000L + 100L), "Google ECS backoff expires after 5m");
+            ColgramDohResolver.recordGoogleEcsFailure(t0 + 100L);
+            check(ColgramDohResolver.isGoogleEcsBackedOff(t0 + 60_000L), "TCP/TLS failure immediately backs off Google ECS for 5m");
+            ColgramDohResolver.recordGoogleEcsFastWin();
+            check(!ColgramDohResolver.isGoogleEcsBackedOff(t0 + 60_000L), "fast Google ECS win clears backoff");
+        } finally {
+            ColgramDohResolver.resetGoogleEcsBackoffForTest();
+        }
+
         System.out.println("ColgramYoutubeBypassTest: " + checks + " checks PASS");
     }
 }

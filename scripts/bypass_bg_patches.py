@@ -1599,6 +1599,168 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
     private volatile int connectionState;""",
         "ConnectionsManager.java volatile state fields for direct instant send",
     )
+    # CG72: Always-run idempotent guard for ConnectionsManager.onProxyError() V2 hook
+    # (runs even when consolidated_applied == True and upgrades obsolete reportProxyFailure/switchToNextProxy bodies).
+    _patch_eol_variants(
+        eol_patch_fn,
+        conn_mgr,
+        [
+            """    public static void onProxyError() {
+        if (ColgramGuestProxyService.inProbeProcess()) return;
+        // Colgram: the native layer reports a proxy connection failure here, which is the
+        // only signal that actually travelled the whole proxy path. Record it against the
+        // applied entry, then rotate immediately instead of waiting for the health check.
+        try {
+            org.colgram.core.ColgramProxyManager.reportProxyFailure();
+        } catch (Throwable ignore) {
+
+        }
+        try {
+            org.colgram.core.ColgramProxyManager.switchToNextProxy();
+        } catch (Throwable ignore) {
+
+        }
+        // The stock alert is his to see only when the proxy was his choice. A transport the
+        // bypass picked - and is already replacing - must not pop a dialog on top of the
+        // rotation that is fixing it.
+        AndroidUtilities.runOnUIThread(() -> {
+            if (org.colgram.core.ColgramProxyManager.shouldShowProxyAlert()) {
+                NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.needShowAlert, 3);
+            }
+        });
+    }""",
+            """    public static void onProxyError() {
+        if (ColgramGuestProxyService.inProbeProcess()) return;
+        // colgram-cg51-netpulse-v2-proxy-err
+        // colgram-cg63-v2-local-only-proxy-err
+        if (org.colgram.core.ColgramProxyManager.isV2LocalLoopbackRouteActive()) {
+            try {
+                org.colgram.core.net.MasqueH2Engine.onWakePulse();
+            } catch (Throwable ignore) {
+
+            }
+            return;
+        }
+        // Colgram: the native layer reports a proxy connection failure here, which is the
+        // only signal that actually travelled the whole proxy path. Record it against the
+        // applied entry, then rotate immediately instead of waiting for the health check.
+        try {
+            org.colgram.core.ColgramProxyManager.reportProxyFailure();
+        } catch (Throwable ignore) {
+
+        }
+        try {
+            org.colgram.core.ColgramProxyManager.switchToNextProxy();
+        } catch (Throwable ignore) {
+
+        }
+        // The stock alert is his to see only when the proxy was his choice. A transport the
+        // bypass picked - and is already replacing - must not pop a dialog on top of the
+        // rotation that is fixing it.
+        AndroidUtilities.runOnUIThread(() -> {
+            if (org.colgram.core.ColgramProxyManager.shouldShowProxyAlert()) {
+                NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.needShowAlert, 3);
+            }
+        });
+    }""",
+            """    public static void onProxyError() {
+        if (ColgramGuestProxyService.inProbeProcess()) return;
+        // colgram-cg51-netpulse-v2-proxy-err
+        if (org.colgram.core.ColgramConfig.isNetPulseMobileV2Enabled()) {
+            try {
+                org.colgram.core.net.MasqueH2Engine.onWakePulse();
+            } catch (Throwable ignore) {
+
+            }
+            return;
+        }
+        // Colgram: the native layer reports a proxy connection failure here, which is the
+        // only signal that actually travelled the whole proxy path. Record it against the
+        // applied entry, then rotate immediately instead of waiting for the health check.
+        try {
+            org.colgram.core.ColgramProxyManager.reportProxyFailure();
+        } catch (Throwable ignore) {
+
+        }
+        try {
+            org.colgram.core.ColgramProxyManager.switchToNextProxy();
+        } catch (Throwable ignore) {
+
+        }
+        // The stock alert is his to see only when the proxy was his choice. A transport the
+        // bypass picked - and is already replacing - must not pop a dialog on top of the
+        // rotation that is fixing it.
+        AndroidUtilities.runOnUIThread(() -> {
+            if (org.colgram.core.ColgramProxyManager.shouldShowProxyAlert()) {
+                NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.needShowAlert, 3);
+            }
+        });
+    }""",
+            """    public static void onProxyError() {
+        // Colgram: the native layer reports a proxy connection failure here, which is the
+        // only signal that actually travelled the whole proxy path. Record it against the
+        // applied entry, then rotate immediately instead of waiting for the health check.
+        try {
+            org.colgram.core.ColgramProxyManager.reportProxyFailure();
+        } catch (Throwable ignore) {
+
+        }
+        try {
+            org.colgram.core.ColgramProxyManager.switchToNextProxy();
+        } catch (Throwable ignore) {
+
+        }
+        // The stock alert is his to see only when the proxy was his choice. A transport the
+        // bypass picked - and is already replacing - must not pop a dialog on top of the
+        // rotation that is fixing it.
+        AndroidUtilities.runOnUIThread(() -> {
+            if (org.colgram.core.ColgramProxyManager.shouldShowProxyAlert()) {
+                NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.needShowAlert, 3);
+            }
+        });
+    }""",
+            """    public static void onProxyError() {
+        AndroidUtilities.runOnUIThread(() -> NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.needShowAlert, 3));
+    }""",
+        ],
+        """    public static void onProxyError() {
+        if (ColgramGuestProxyService.inProbeProcess()) return;
+        // colgram-cg51-netpulse-v2-proxy-err
+        // colgram-cg63-v2-local-only-proxy-err
+        // colgram-cg647-v2-proxy-err-escalate
+        if (org.colgram.core.ColgramProxyManager.isV2LocalLoopbackRouteActive()) {
+            try {
+                org.colgram.core.ColgramProxyManager.onV2LocalProxyError();
+            } catch (Throwable ignore) {
+
+            }
+            return;
+        }
+        // Colgram: the native layer reports a proxy connection failure here, which is the
+        // only signal that actually travelled the whole proxy path. Record it against the
+        // applied entry, then rotate immediately instead of waiting for the health check.
+        try {
+            org.colgram.core.ColgramProxyManager.reportProxyFailure();
+        } catch (Throwable ignore) {
+
+        }
+        try {
+            org.colgram.core.ColgramProxyManager.switchToNextProxy();
+        } catch (Throwable ignore) {
+
+        }
+        // The stock alert is his to see only when the proxy was his choice. A transport the
+        // bypass picked - and is already replacing - must not pop a dialog on top of the
+        // rotation that is fixing it.
+        AndroidUtilities.runOnUIThread(() -> {
+            if (org.colgram.core.ColgramProxyManager.shouldShowProxyAlert()) {
+                NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.needShowAlert, 3);
+            }
+        });
+    }""",
+        "ConnectionsManager.java onProxyError V2 local-only escalation hook (CG64.7/CG72)",
+        superseded_marker="// colgram-cg647-v2-proxy-err-escalate",
+    )
     _patch_eol_variants(
         eol_patch_fn,
         conn_mgr,

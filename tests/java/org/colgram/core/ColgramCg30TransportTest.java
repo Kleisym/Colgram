@@ -323,8 +323,8 @@ public final class ColgramCg30TransportTest {
         int[] active = ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_ACTIVE);
         int[] eco = ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_ECO);
         int[] doze = ColgramDpiBypass.keepaliveParamsForMode(true, ColgramDpiBypass.KEEPALIVE_MODE_DOZE);
-        check(active[0] == 55 && active[1] == 10 && active[2] == 3 && active[3] == 45_000,
-                "Cellular ACTIVE keepalive must be 55/10/3/45000, got " + Arrays.toString(active));
+        check(active[0] == 28 && active[1] == 10 && active[2] == 3 && active[3] == 45_000,
+                "Cellular ACTIVE keepalive must be 28/10/3/45000, got " + Arrays.toString(active));
         check(eco[0] == 90 && eco[3] == 45_000, "Cellular ECO keepalive must be 90s / 45000ms");
         check(doze[0] == 150 && doze[3] == 45_000, "Cellular DOZE keepalive must be 150s / 45000ms");
 

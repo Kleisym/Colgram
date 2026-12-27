@@ -408,17 +408,17 @@ public final class ColgramCg33BypassVpnTest {
             if (cellLadder[i] == ColgramDpiBypass.STRATEGY_PLAIN_TLS) cellPlainIdx = i;
             if (cellLadder[i] == ColgramDpiBypass.STRATEGY_NATIVE_OOB1_ONLY_TLSREC) cellOobIdx = i;
         }
-        check(cellPlainIdx >= 0 && cellPlainIdx < 9,
-                "CELLULAR_LADDER must include STRATEGY_PLAIN_TLS within cellular maxAttempts=9, idx=" + cellPlainIdx);
-        check(cellOobIdx >= 3,
-                "STRATEGY_NATIVE_OOB1_ONLY_TLSREC must be moved OUT of Wave 1 cellular (idx >= 3), got " + cellOobIdx);
+        check(cellPlainIdx == cellLadder.length - 1,
+                "CELLULAR_LADDER must move STRATEGY_PLAIN_TLS to the END, idx=" + cellPlainIdx);
+        check(cellOobIdx >= 3 && cellOobIdx < 12,
+                "STRATEGY_NATIVE_OOB1_ONLY_TLSREC must stay out of Wave 1 cellular and within maxAttempts=12, got " + cellOobIdx);
 
         int wifiPlainIdx = -1;
         for (int i = 0; i < wifiLadder.length; i++) {
             if (wifiLadder[i] == ColgramDpiBypass.STRATEGY_PLAIN_TLS) wifiPlainIdx = i;
         }
-        check(wifiPlainIdx >= 0 && wifiPlainIdx < 6,
-                "WIFI_LADDER must include STRATEGY_PLAIN_TLS within Wi-Fi maxAttempts=6, idx=" + wifiPlainIdx);
+        check(wifiPlainIdx == wifiLadder.length - 1,
+                "WIFI_LADDER must move STRATEGY_PLAIN_TLS to the END, idx=" + wifiPlainIdx);
 
         boolean javaHasPlain = false;
         for (int s : javaLadder) {

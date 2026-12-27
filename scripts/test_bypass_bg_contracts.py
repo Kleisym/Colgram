@@ -355,7 +355,8 @@ class CoreBypassAndBackgroundContractsTest(unittest.TestCase):
         self.assertIn("ColgramBuildFlags.KOLITI_ENABLED", trim)
         doze = extract_method(fgs, "public static void handleDozeKeepalivePulse(Context context)")
         self.assertIn("ColgramDpiBypass.reapStaleSessions(30_000L, 0L)", doze)
-        self.assertNotIn("kickActiveHumanAccounts(true, true)", doze)
+        self.assertEqual(doze.count("kickActiveHumanAccounts(true, true)"), 1)
+        self.assertIn("if (!isServiceRunning() && !tgConnectedFast)", doze)
         self.assertIn("DOZE_PULSE_HOLD_MS", doze)
 
         c_src = read_text(CPP / "colgram_desync.c")

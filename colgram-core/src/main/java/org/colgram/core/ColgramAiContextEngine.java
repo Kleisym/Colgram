@@ -93,6 +93,9 @@ public final class ColgramAiContextEngine {
         public final String text;
         public final boolean outgoing;
         public final String mediaKind;
+        public final String replyToSender;
+        public final String replyToText;
+        public final String forwardedFrom;
 
         public ChatSnippet(
                 long dialogId,
@@ -103,6 +106,21 @@ public final class ColgramAiContextEngine {
                 boolean outgoing,
                 String mediaKind
         ) {
+            this(dialogId, chatTitle, sender, dateSec, text, outgoing, mediaKind, "", "", "");
+        }
+
+        public ChatSnippet(
+                long dialogId,
+                String chatTitle,
+                String sender,
+                int dateSec,
+                String text,
+                boolean outgoing,
+                String mediaKind,
+                String replyToSender,
+                String replyToText,
+                String forwardedFrom
+        ) {
             this.dialogId = dialogId;
             this.chatTitle = chatTitle == null ? "" : chatTitle.trim();
             this.sender = sender == null ? "" : sender.trim();
@@ -110,6 +128,9 @@ public final class ColgramAiContextEngine {
             this.text = text == null ? "" : text.trim();
             this.outgoing = outgoing;
             this.mediaKind = mediaKind == null ? "" : mediaKind.trim();
+            this.replyToSender = replyToSender == null ? "" : replyToSender.trim();
+            this.replyToText = replyToText == null ? "" : replyToText.trim();
+            this.forwardedFrom = forwardedFrom == null ? "" : forwardedFrom.trim();
         }
     }
 
@@ -267,6 +288,7 @@ public final class ColgramAiContextEngine {
         return containsAny(l,
                 "напиши ему", "напиши ей", "напиши ответ", "ответь", "составь ответ",
                 "составь сообщение", "сформулируй", "придумай ответ", "предложи ответ",
+                "помоги ответить", "что ему написать", "что ей написать", "ответь за меня", "подскажи ответ",
                 "подготовь сообщение", "подготовь текст", "перепиши для отправки", "вставь",
                 "впиши", "в поле ввода", "введи в чат",
                 "скажи ему", "скажи ей", "отпишись", "сделай ответ", "вежливый отказ",
@@ -295,12 +317,13 @@ public final class ColgramAiContextEngine {
     /**
      * Filters conversation history before sending to the neural model:
      * - Drops consecutive duplicate/parrot assistant replies so poisoned sessions heal immediately
-     * - Resets history on fresh greetings ("ку", "привет") and drops unrelated pure numeric FX replies
+     * - Drops unrelated pure numeric FX replies when the current query is not finance-related
+     * - Retains clean conversation continuity (up to 10 turns / 3,200 chars, 700 chars per assistant turn)
+     *   even on casual greetings like "привет", "ты тут", or "ок".
      */
     public static String[] buildCleanHistoryPairs(List<ConversationTurn> history, String currentQuery) {
         if (history == null || history.isEmpty()) return null;
         boolean curIsFinance = ColgramAiWebSearch.looksLikeFinanceQuery(currentQuery);
-        boolean curIsGreeting = isCasualGreetingOrTopicReset(currentQuery);
 
         List<ConversationTurn> clean = new ArrayList<>();
         String prevNormReply = "";
@@ -317,15 +340,32 @@ public final class ColgramAiContextEngine {
             }
             clean.add(t);
         }
-        if (clean.isEmpty() || curIsGreeting) return null;
-        int from = Math.max(0, clean.size() - 4);
-        int count = clean.size() - from;
-        String[] pairs = new String[count * 2];
-        for (int i = 0; i < count; i++) {
-            ConversationTurn t = clean.get(from + i);
+        if (clean.isEmpty()) return null;
+
+        final int maxTurns = 10;
+        final int maxTotalChars = 3200;
+        final int maxAssistantChars = 700;
+        List<ConversationTurn> picked = new ArrayList<>(Math.min(maxTurns, clean.size()));
+        int totalChars = 0;
+        for (int i = clean.size() - 1; i >= 0 && picked.size() < maxTurns; i--) {
+            ConversationTurn t = clean.get(i);
+            String u = t.userQuery;
+            String a = t.assistantReply.length() > maxAssistantChars
+                    ? t.assistantReply.substring(0, maxAssistantChars - 1) + "…"
+                    : t.assistantReply;
+            int cost = u.length() + a.length();
+            if (!picked.isEmpty() && totalChars + cost > maxTotalChars) {
+                break;
+            }
+            totalChars += cost;
+            picked.add(new ConversationTurn(u, a));
+        }
+        Collections.reverse(picked);
+        String[] pairs = new String[picked.size() * 2];
+        for (int i = 0; i < picked.size(); i++) {
+            ConversationTurn t = picked.get(i);
             pairs[i * 2] = t.userQuery;
-            String a = t.assistantReply;
-            pairs[i * 2 + 1] = a.length() > 320 ? a.substring(0, 317) + "…" : a;
+            pairs[i * 2 + 1] = t.assistantReply;
         }
         return pairs;
     }
@@ -353,11 +393,10 @@ public final class ColgramAiContextEngine {
     }
 
     /**
-     * Decides when Qwen3.5 should engage explicit chain-of-thought reasoning (<think>...</think>).
-     * Normal chat, everyday questions, coding, summaries, drafts, and greetings stay in instant
-     * Turbo mode (prefilled empty think block -> visible Russian tokens stream immediately!).
-     * Deep thinking activates ONLY when the user explicitly requests deep reasoning or formal proofs
-     * (or toggles Deep Thinking ON in Koliti Studio).
+     * Decides when Qwen3.5 should engage explicit chain-of-thought reasoning ({@code <think>...</think>}).
+     * Greetings, reactions, jokes, songs, drafts, and actions stay instant ({@code false}).
+     * Thinking activates on explicit triggers ("подумай", "докажи", "пошагово") AND complex
+     * Tier-2 multi-step math, debugging, or algorithmic puzzle tasks.
      */
     public static boolean shouldUseAdaptiveThinking(String query, IntentPlan plan, boolean hasMedia) {
         if (query == null || query.trim().isEmpty()) return false;
@@ -373,10 +412,23 @@ public final class ColgramAiContextEngine {
         if (containsAny(l, "анекдот", "шутк", "спой", "песн", "песенк")) {
             return false;
         }
-        return containsAny(l,
+        if (containsAny(l,
                 "подумай", "глубоко проанализ", "глубокий анализ", "глубоко разбер",
-                "докажи", "доказательств", "пошагово реши", "распиши по шагам",
-                "step by step", "think deeply", "deep reasoning", "chain of thought", "prove that");
+                "докажи", "доказательств", "пошагово", "распиши по шагам",
+                "step by step", "think deeply", "deep reasoning", "chain of thought", "prove that")) {
+            return true;
+        }
+        if (classifyReasoningTier(trimmed) == 2 && containsAny(l,
+                "уравнен", "интеграл", "производн", "вероятност", "комбинатор", "теорем", "систем",
+                "реши задач", "найди корн", "олимпиад", "головолом", "логическ",
+                "баг", "ошибк", "почини", "отлад", "исключен", "утечк", "deadlock", "race condition",
+                "stacktrace", "traceback", "nullpointer", "segfault", "сложност", "o(n",
+                "динамическое программир", "граф", "дейкстр", "алгоритмическ",
+                "debug", "equation", "integral", "derivative", "probability", "puzzle", "dp problem",
+                "time complexity", "shortest path", "multi-step")) {
+            return true;
+        }
+        return false;
     }
 
     private static boolean looksLikeOpenKnowledgeQuestion(String l, boolean hasActiveChat) {
@@ -384,13 +436,17 @@ public final class ColgramAiContextEngine {
         if (isCasualGreetingOrTopicReset(l)) {
             return false;
         }
+        boolean looksLikeCoding = containsAny(l,
+                "напиши код", "код на ", "python", "java", "c++", "rust", "kotlin", "javascript",
+                "typescript", "sql", "html", "css", "указател", "reference", "pointer", "массив",
+                "функци", "класс ", "объект", "компил", "алгоритм");
         // Casual chat, coding, creative writing & pure math go directly to local Koliti Core Ultra!
         if (containsAny(l,
                 "привет", "здравствуй", "хай", "здаров", "доброе утро", "добрый день", "добрый вечер",
                 "hello", "hi ", "hey", "как дела", "кто ты", "ты кто", "что ты умеешь", "что умеешь",
                 "спасибо", "благодарю", "пока", "ок", "ладно", "круто", "молодец", "спой", "песн",
-                "напиши код", "код на ", "python", "java", "c++", "javascript", "реши ", "придумай",
-                "анекдот", "шутк", "стих", "сказк", "перепиши", "улучши текст", "исправь ошиб")) {
+                "реши ", "придумай", "анекдот", "шутк", "стих", "сказк", "перепиши", "улучши текст", "исправь ошиб")
+                || looksLikeCoding) {
             return false;
         }
         if (containsAny(l, "чаты", "диалог", "сообщени", "кто писал", "сводка")) {
@@ -399,12 +455,15 @@ public final class ColgramAiContextEngine {
         if (ColgramAiWebSearch.looksLikeFinanceQuery(l)) {
             return true;
         }
-        // Only trigger automatic live web search for genuine live/current-event/price/release queries
-        // (general encyclopedic questions go straight to clean Qwen3.5-2B UD-Q4_K_XL with zero network latency!)
-        return containsAny(l,
+        // Only trigger automatic live web search for genuine live/current-event/price/release queries.
+        if (containsAny(l,
                 "погода", "новости", "что нового в мире", "главные события", "актуальн",
                 "в 2026", "в 2025", "сегодня в мире", "кто сейчас президент", "когда выйдет", "когда вышел",
-                "сколько стоит", "дата выхода", "википед", "ссылк");
+                "кто выиграл", "последняя версия", "что случилось", "курс ", "цена ",
+                "сколько стоит", "дата выхода", "википед")) {
+            return true;
+        }
+        return l.contains("ссылк") && !containsAny(l, "память", "ссылка в", "ссылку в", "переменн", "null", "ref");
     }
 
     private static boolean containsAny(String haystack, String... needles) {
@@ -503,28 +562,49 @@ public final class ColgramAiContextEngine {
         for (int idx : sortedChrono) {
             ChatSnippet s = allSnippets.get(idx);
             String body = s.text;
-            if (body.length() > 240) {
-                body = body.substring(0, 237) + "…";
+            if (body.length() > 360) {
+                body = body.substring(0, 357) + "…";
             }
-            int cost = body.length() + s.sender.length() + s.chatTitle.length() + 18;
+            String replyClip = s.replyToText;
+            if (replyClip.length() > 100) {
+                replyClip = replyClip.substring(0, 97) + "…";
+            }
+            int cost = body.length() + s.sender.length() + s.chatTitle.length()
+                    + s.replyToSender.length() + replyClip.length() + s.forwardedFrom.length() + 26;
             if (usedChars + cost > limitChars && !out.isEmpty()) {
                 continue;
             }
             usedChars += cost;
-            out.add(new ChatSnippet(s.dialogId, s.chatTitle, s.sender, s.dateSec, body, s.outgoing, s.mediaKind));
+            out.add(new ChatSnippet(
+                    s.dialogId, s.chatTitle, s.sender, s.dateSec, body, s.outgoing, s.mediaKind,
+                    s.replyToSender, replyClip, s.forwardedFrom));
         }
         return out;
     }
 
     public static String formatChatContext(List<ChatSnippet> snippets, boolean multiChat) {
         if (snippets == null || snippets.isEmpty()) return "";
+        java.text.SimpleDateFormat timeFmt = new java.text.SimpleDateFormat("HH:mm", Locale.US);
         StringBuilder sb = new StringBuilder();
         for (ChatSnippet s : snippets) {
+            if (s.dateSec > 0) {
+                sb.append('[').append(timeFmt.format(new java.util.Date(s.dateSec * 1000L))).append("] ");
+            }
             if (multiChat && !s.chatTitle.isEmpty()) {
                 sb.append('[').append(s.chatTitle).append("] ");
             }
             String who = s.outgoing ? "Вы" : (s.sender.isEmpty() ? "Собеседник" : s.sender);
-            sb.append(who).append(": ");
+            sb.append(who);
+            if (!s.forwardedFrom.isEmpty()) {
+                sb.append(" (переслано от ").append(s.forwardedFrom).append(')');
+            }
+            if (!s.replyToSender.isEmpty() || !s.replyToText.isEmpty()) {
+                sb.append(" (ответ");
+                if (!s.replyToSender.isEmpty()) sb.append(" на ").append(s.replyToSender);
+                if (!s.replyToText.isEmpty()) sb.append(": «").append(s.replyToText).append('»');
+                sb.append(')');
+            }
+            sb.append(": ");
             if (!s.mediaKind.isEmpty()) {
                 sb.append('(').append(s.mediaKind).append(") ");
             }
@@ -545,18 +625,20 @@ public final class ColgramAiContextEngine {
         if (mode == AssistantMode.PLUGIN) {
             return "Ты — Koliti, опытный Python-архитектор плагинов Colgram.\n" + ColgramAiAgentTools.pluginAuthoringGuide();
         }
-        // Crisp, ultra-compact persona (~85 tokens, static across modes for instant KV+SSM prefix reuse):
+        // Stable byte-identical persona across standard chat turns for 100% KV+SSM prefix reuse.
         String base = "Ты — Koliti, умный и живой ИИ-ассистент в Colgram. "
-                + "Отвечай грамотно, кратко и по сути на языке пользователя, без воды. "
-                + "В коде и расчётах будь точен; не выдумывай неизвестные факты. "
-                + "Формулы пиши в LaTeX ($...$). "
-                + "Для черновика сообщения верни ТОЛЬКО готовый текст.";
+                + "Отвечай на языке пользователя: кратко на простое, подробно, с примерами — на сложное и техническое. "
+                + "Будь точен в коде и расчётах; LaTeX ($...$) — только для формул. "
+                + "Честно признавай неуверенность. "
+                + "Для черновика верни ТОЛЬКО готовый текст.";
         if (!includeToolGuide) {
             return base;
         }
         return base + "\nДля действий в Colgram добавь в конец тег: "
                 + "[[TOOL:SEND_TO_CHAT|имя|текст]], [[TOOL:DRAFT_TO_CHAT|имя|текст]], [[TOOL:READ_CHAT|имя|12]], "
-                + "[[TOOL:LIST_CHATS]], [[TOOL:OPEN_CHAT|имя]], [[TOOL:WEB_SEARCH|запрос]], [[TOOL:GET_SETTINGS]], "
+                + "[[TOOL:SEARCH_MESSAGES|запрос|имя]], [[TOOL:LIST_CHATS]], [[TOOL:OPEN_CHAT|имя]], "
+                + "[[TOOL:WEB_SEARCH|запрос]], [[TOOL:FETCH_URL|url]], "
+                + "[[TOOL:REMEMBER_FACT|факт|категория]], [[TOOL:FORGET_FACT|запрос]], [[TOOL:GET_SETTINGS]], "
                 + "[[TOOL:OPEN_SCREEN|экран]], [[TOOL:SET_THEME|DARK/LIGHT/CYBER_ON/CYBER_OFF]], [[TOOL:SET_SETTING|ключ=1/0]], [[TOOL:SING_SONG]].";
     }
 
@@ -861,29 +943,44 @@ public final class ColgramAiContextEngine {
             boolean videoGridMode,
             List<ConversationTurn> history
     ) {
+        return buildUserPrompt(userQuery, activeChatTitle, activeChatContext, crossChatContext,
+                webContext, dialogDirectory, attachedDocContext, "", attachedFramesCount, videoGridMode, history);
+    }
+
+    public static String buildUserPrompt(
+            String userQuery,
+            String activeChatTitle,
+            String activeChatContext,
+            String crossChatContext,
+            String webContext,
+            String dialogDirectory,
+            String attachedDocContext,
+            String memoryBlock,
+            int attachedFramesCount,
+            boolean videoGridMode,
+            List<ConversationTurn> history
+    ) {
         String cleanQuery = userQuery == null ? "" : userQuery.trim();
-        String qLow = cleanQuery.toLowerCase(Locale.ROOT);
-        boolean asksCurrentDate = containsAny(qLow,
-                "какая сегодня дата", "какое сегодня число", "какой сегодня день", "какой сейчас год",
-                "what date is", "what day is today", "today's date");
+        String nowStamp = new java.text.SimpleDateFormat("dd.MM.yyyy HH:mm", Locale.US).format(new java.util.Date());
         String effectiveWeb = webContext == null ? "" : webContext;
-        if (asksCurrentDate && !effectiveWeb.contains(ColgramAiWebSearch.currentDateRu())) {
-            effectiveWeb = ("Текущая дата: " + ColgramAiWebSearch.currentDateRu() + "\n" + effectiveWeb).trim();
-        }
         String dirBlock = dialogDirectory == null ? "" : dialogDirectory.trim();
         String docBlock = attachedDocContext == null ? "" : attachedDocContext.trim();
+        String memBlock = memoryBlock == null ? "" : memoryBlock.trim();
         boolean hasExtra = (activeChatContext != null && !activeChatContext.isEmpty())
                 || (crossChatContext != null && !crossChatContext.isEmpty())
                 || !effectiveWeb.isEmpty()
                 || !dirBlock.isEmpty()
                 || !docBlock.isEmpty()
+                || !memBlock.isEmpty()
                 || attachedFramesCount > 0
                 || (history != null && !history.isEmpty());
-        // For clean conversational turns (with native multi-turn ChatML in C++), pass the raw user message directly!
-        if (!hasExtra) {
-            return cleanQuery;
-        }
         StringBuilder sb = new StringBuilder();
+        // Current timestamp always lives in user metadata (never system prompt) to preserve 100% KV prefix caching.
+        sb.append("[Сейчас: ").append(nowStamp).append("]\n");
+        if (!hasExtra) {
+            sb.append(cleanQuery);
+            return sb.toString();
+        }
         if (history != null && !history.isEmpty()) {
             sb.append("### Предыдущие реплики:\n");
             int from = Math.max(0, history.size() - 4);
@@ -898,6 +995,9 @@ public final class ColgramAiContextEngine {
                 }
             }
             sb.append('\n');
+        }
+        if (!memBlock.isEmpty()) {
+            sb.append("### Память о пользователе:\n").append(memBlock).append("\n\n");
         }
         if (!dirBlock.isEmpty()) {
             sb.append("### Доступные чаты Telegram:\n").append(dirBlock).append("\n\n");

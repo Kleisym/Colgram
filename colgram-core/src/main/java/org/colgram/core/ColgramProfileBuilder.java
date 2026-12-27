@@ -838,18 +838,16 @@ public final class ColgramProfileBuilder {
                 finalDnsTag = "sys-dns-adguard";
             }
             JSONArray rules = new JSONArray()
-                    .put(new JSONObject().put("port", 53).put("action", "hijack-dns"))
-                    // CG68: Sniff TLS/HTTP domain before routing so domain_suffix rules match reliably.
-                    .put(new JSONObject().put("action", "sniff"));
+                    .put(new JSONObject().put("port", 53).put("action", "hijack-dns"));
             appendTelegramVoipUdpRules(rules);
-            // Force instant QUIC HTTP/3 -> TCP TLS fallback (crucial for YouTube/Instagram/Discord on TSPU)
-            rules.put(new JSONObject().put("network", "udp").put("port", 443).put("action", "reject"))
-                    // Keep private/LAN traffic working cleanly even on Android < 13 where Builder.excludeRoute is unavailable.
+            // Reject QUIC before sniff (no_drop avoids 50/30s silent blackhole & 300ms UDP stalls).
+            rules.put(new JSONObject().put("network", "udp").put("port", 443).put("action", "reject")
+                            .put("method", "default").put("no_drop", true))
+                    .put(new JSONObject().put("network", "tcp").put("action", "sniff").put("timeout", "100ms"))
                     .put(new JSONObject().put("ip_is_private", true).put("outbound", "direct"));
             appendTelegramTcpBridgeRules(rules);
-            // Route remaining non-53/non-443 generic UDP directly so idle app UDP never pins CallListener SOCKS5 slots.
+            // Generic UDP goes direct so idle app UDP never pins CallListener SOCKS5 slots.
             rules.put(new JSONObject().put("network", "udp").put("outbound", "direct"));
-            // RFC 2544 benchmark range has zero overlap with RFC 1918 / 172.16.0.0/12 exclude CIDRs.
             JSONArray tunAddrs = new JSONArray().put("198.18.0.1/30");
             JSONArray routeAddrs = new JSONArray().put("0.0.0.0/0");
             if (enableIpv6) {
@@ -860,11 +858,8 @@ public final class ColgramProfileBuilder {
             for (String cidr : systemDpiRouteExcludeCidrs(enableIpv6)) {
                 routeExcludeAddrs.put(cidr);
             }
-            // Keep MTU 1280 when IPv6 is enabled (satisfies RFC 8200 minimum MTU and 464XLAT/LTE PMTU safety);
-            // raise to 1400 on IPv4-only / Wi-Fi profiles to cut TUN packet overhead.
-            // stack="gvisor" terminates TCP & UDP 100% in userspace inside the TUN fd so excluding
-            // org.colgram.messenger via addDisallowedApplication() never blackholes kernel TCP SYN-ACKs.
-            int tunMtu = enableIpv6 ? 1280 : 1400;
+            // MTU 1280 for IPv6 (RFC 8200 / 464XLAT); 4096 for IPv4-only gVisor TUN.
+            int tunMtu = enableIpv6 ? 1280 : 4096;
             JSONObject sysTun = new JSONObject()
                     .put("type", "tun")
                     .put("tag", "tun-in")

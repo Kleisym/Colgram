@@ -1060,6 +1060,8 @@ public class ColgramProxyManager {
     }
     private static final java.util.concurrent.atomic.AtomicBoolean masqueConnectedListenerRegistered =
             new java.util.concurrent.atomic.AtomicBoolean(false);
+    private static final java.util.concurrent.atomic.AtomicBoolean v2ConnectedOnceThisLaunch =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
     private static final long V2_HANDOVER_RESUME_DEBOUNCE_MS = 250L;
     private static final long V2_CONNECTED_RESUME_DEBOUNCE_MS = 150L;
     private static final Object v2ResumeLock = new Object();
@@ -1069,8 +1071,12 @@ public class ColgramProxyManager {
     private static void ensureMasqueConnectedListenerRegistered() {
         if (!masqueConnectedListenerRegistered.compareAndSet(false, true)) return;
         try {
-            org.colgram.core.net.MasqueH2Engine.setOnConnectedListener(
-                    () -> scheduleV2TgnetSoftResume("masque-connected", V2_CONNECTED_RESUME_DEBOUNCE_MS));
+            org.colgram.core.net.MasqueH2Engine.setOnConnectedListener(() -> {
+                long delayMs = v2ConnectedOnceThisLaunch.compareAndSet(false, true)
+                        ? 0L
+                        : V2_CONNECTED_RESUME_DEBOUNCE_MS;
+                scheduleV2TgnetSoftResume("masque-connected", delayMs);
+            });
         } catch (Throwable ignored) {
             masqueConnectedListenerRegistered.set(false);
         }
@@ -1091,10 +1097,10 @@ public class ColgramProxyManager {
                     v2ResumeFuture = null;
                 }
                 String r = pendingV2ResumeReason;
-                executor.execute(() -> tgnetSoftResume(r.isEmpty() ? "v2-resume" : r));
+                startupBootstrapExecutor.execute(() -> tgnetSoftResume(r.isEmpty() ? "v2-resume" : r));
             };
             if (waitMs == 0L) {
-                executor.execute(task);
+                startupBootstrapExecutor.execute(task);
             } else {
                 v2ResumeFuture = scheduler.schedule(task, waitMs, TimeUnit.MILLISECONDS);
             }
@@ -1441,6 +1447,7 @@ public class ColgramProxyManager {
             try { ColgramTelegramDcAddresses.init(appContext); } catch (Throwable t) { Log.e(TAG, "V2 DcAddresses init failed", t); }
             boolean coldThirdPartyVpn = false;
             Network coldPhysNet = null;
+            android.net.NetworkCapabilities coldPhysCaps = null;
             long coldPhysHandle = 0L;
             try {
                 if (android.os.Build.VERSION.SDK_INT >= 23 && appContext != null) {
@@ -1455,6 +1462,7 @@ public class ColgramProxyManager {
                                 && !ac.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)
                                 && ac.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
                             coldPhysNet = activeNet;
+                            coldPhysCaps = ac;
                             coldPhysHandle = networkHandleOf(activeNet);
                         }
                     }
@@ -1465,6 +1473,7 @@ public class ColgramProxyManager {
                             || (shouldDetachLocalBaseForOverlay(appContext) && hasThirdPartyVpn(appContext)))) {
                 coldThirdPartyVpn = true;
             }
+            final boolean seededCellular = ColgramDpiBypass.isCellularNetwork();
             if (coldThirdPartyVpn) {
                 NetworkCallbackBridge.seedThirdPartyVpnState(true);
                 lastSystemVpnResult = true;
@@ -1476,10 +1485,16 @@ public class ColgramProxyManager {
             } else {
                 try { org.colgram.core.net.MasqueH2Engine.setSuspendedForExternalVpn(false); } catch (Throwable ignored) {}
                 if (coldPhysNet != null) {
+                    lastActiveNetworkHandle = coldPhysHandle;
+                    int coldTransport = classifyTransport(coldPhysCaps);
+                    if (coldTransport != TRANSPORT_NONE) {
+                        lastConfirmedTransport = coldTransport;
+                    }
                     try {
                         org.colgram.core.net.MasqueTlsDialer.setActivePhysicalNetwork(coldPhysNet, coldPhysHandle);
                     } catch (Throwable ignored) {}
                 }
+                try { org.colgram.core.net.MasqueH2Engine.seedInitialTransport(seededCellular); } catch (Throwable ignored) {}
                 try { ColgramDpiBypass.startImmediately(); } catch (Throwable t) { Log.e(TAG, "V2 startImmediately failed", t); }
             }
             try {
@@ -1508,7 +1523,7 @@ public class ColgramProxyManager {
             }
             ensureMasqueConnectedListenerRegistered();
             ensureV2OverlayWatchdogRunning();
-            if (!coldThirdPartyVpn) {
+            if (!coldThirdPartyVpn && ColgramDpiBypass.isCellularNetwork() != seededCellular) {
                 try {
                     org.colgram.core.net.MasqueH2Engine.onNetworkChanged(
                             !defaultNetworkLost, ColgramDpiBypass.isCellularNetwork(), false);
@@ -2517,6 +2532,9 @@ public class ColgramProxyManager {
                                 org.colgram.core.net.MasqueTlsDialer.setActivePhysicalNetwork(network, handle);
                             }
                             reconcileLocalBaseRouteAfterOverlayChange(appContext);
+                            if (firstStartup && !handleChanged && !crossTransport && !wasLost) {
+                                return;
+                            }
                             boolean topologyChanged = handleChanged || crossTransport || linkChanged || wasLost;
                             org.colgram.core.net.MasqueH2Engine.onNetworkChanged(
                                     true,
@@ -2759,11 +2777,16 @@ public class ColgramProxyManager {
                             restoreV2FromRuntimeFallbackIfNeeded("network-caps-topology", capsTopologyFp, false);
                         }
                         if (isNetPulseV2()) {
+                            boolean firstStartup = !initialNetworkSeen;
                             initialNetworkSeen = true;
                             defaultNetworkLost = false;
                             lastActiveNetworkHandle = handle;
                             clearOwnWarpVpnStoppingIfNoVpnActive(manager);
                             org.colgram.core.net.MasqueTlsDialer.setActivePhysicalNetwork(network, handle);
+                            if (firstStartup && !handleChanged && !crossTransport && !wasLost) {
+                                reconcileLocalBaseRouteAfterOverlayChange(appContext);
+                                return;
+                            }
                             if (crossTransport || handleChanged || wasLost) {
                                 resetV2UpdatingWatchdogState();
                                 ColgramDpiBypass.setCellularNetwork(cellular);
@@ -8287,7 +8310,7 @@ public static void reportProxyFailure() {
             // is - and the user gets told instead of watching a spinner.
             active.nativeFailures++;
             if (ColgramDpiBypass.isBound() && !ColgramDpiBypass.isStrictL3WhitelistDetected()
-                    && !ColgramDpiBypass.isOverlayVpnActive()) {
+                    && !ColgramDpiBypass.isOverlayVpnActive() && !isNetPulseV2()) {
                 ColgramTelegramWsBridge.warmUp();
             }
             if (active.nativeFailures == 3) {
@@ -13522,7 +13545,8 @@ public static void reportProxyFailure() {
             // Preserve in-memory SharedConfig.proxyList runtime availability/ping fields instead
             // of forcing proxyListLoaded=false (which cleared all ProxyInfo verdicts to red Unavailable).
             scClass.getDeclaredMethod("loadProxyList").invoke(null);
-            removeInternalLoopbackProxies(scClass);
+            int removedLoopback = removeInternalLoopbackProxies(scClass);
+            boolean currentWasCleared = false;
 
             Object settings = buildProxyListSettings(proxy);
             if (settings != null) {
@@ -13545,10 +13569,20 @@ public static void reportProxyFailure() {
             } else if (isInternalLoopbackEndpoint(proxy)) {
                 Field current = scClass.getDeclaredField("currentProxy");
                 current.setAccessible(true);
-                current.set(null, null);
+                if (current.get(null) != null) {
+                    current.set(null, null);
+                    currentWasCleared = true;
+                }
             }
             hydrateExistingStockRuntimeStatus(getSelectableProxies());
-            scClass.getDeclaredMethod("saveProxyList").invoke(null);
+            boolean skipLoopbackSave = isInternalLoopbackEndpoint(proxy)
+                    && proxy.effectivePort() == org.colgram.core.net.MasqueH2Engine.DEFAULT_LOCAL_PORT
+                    && removedLoopback == 0
+                    && !currentWasCleared
+                    && (!isTgAppInitedSafe() || isMainconfigLoopbackEnabled(appContext, proxy.effectivePort()));
+            if (!skipLoopbackSave) {
+                scClass.getDeclaredMethod("saveProxyList").invoke(null);
+            }
             if (isInternalLoopbackEndpoint(proxy) || proxy == dcRemapItem) {
                 disableStockRotation(appContext);
             } else {
@@ -13556,6 +13590,28 @@ public static void reportProxyFailure() {
             }
         } catch (Throwable t) {
             Log.e(TAG, "SharedConfig proxy state error", t);
+        }
+    }
+
+    private static boolean isTgAppInitedSafe() {
+        try {
+            ensureTgReflection();
+            if (tgAlApplicationInited == null) return false;
+            return tgAlApplicationInited.getBoolean(null);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static boolean isMainconfigLoopbackEnabled(Context ctx, int port) {
+        if (ctx == null) return false;
+        try {
+            SharedPreferences prefs = ctx.getSharedPreferences("mainconfig", Context.MODE_PRIVATE);
+            return safePrefBoolean(prefs, "proxy_enabled", false)
+                    && "127.0.0.1".equals(safePrefString(prefs, "proxy_ip", ""))
+                    && safePrefInt(prefs, "proxy_port", 0) == port;
+        } catch (Throwable ignored) {
+            return false;
         }
     }
 

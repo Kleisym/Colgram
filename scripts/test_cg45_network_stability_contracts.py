@@ -61,7 +61,7 @@ class Cg45NetworkStabilityContractsTest(unittest.TestCase):
     def test_u2_ru_lte_cgnat_keepalives_and_watchdog_responsiveness(self):
         dpi = _read(CORE / "ColgramDpiBypass.java")
         for sym in (
-            "ACTIVE_KEEPALIVE_IDLE_SEC = 55;",
+            "ACTIVE_KEEPALIVE_IDLE_SEC = 28;",
             "ACTIVE_KEEPALIVE_INTVL_SEC = 10;",
             "ACTIVE_KEEPALIVE_CNT = 3;",
             "ACTIVE_KEEPALIVE_USER_TIMEOUT_MS = 45_000;",

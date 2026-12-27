@@ -240,11 +240,13 @@ public final class ColgramAiModels {
     }
 
     /**
-     * Compact, fast mobile context budget for text chat (2048 tokens) so KV cache & scratch buffers
-     * stay tiny and never evict mmap'd GGUF weights from the OS page cache. Expands to 3072 only for Vision.
+     * Scales text context window to device RAM while preserving page-cache headroom for mmap'd weights.
      */
     public static int recommendContextForTotalRamMb(long totalRamMb) {
-        return 2048;
+        if (totalRamMb < 3500L) return 2048;
+        if (totalRamMb < 5500L) return 4096;
+        if (totalRamMb < 7500L) return 6144;
+        return 8192;
     }
 
     /** Expanded context budget used only when Vision image/video tokens are attached. */

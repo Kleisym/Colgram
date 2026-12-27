@@ -1249,9 +1249,10 @@ public final class ColgramAiSheet {
                 : (parentFragment != null ? parentFragment.getCurrentAccount() : UserConfig.selectedAccount);
         long dialogId = chatActivity != null ? chatActivity.getDialogId() : 0L;
         boolean linkThisChat = chatActivity != null && attachActiveChatContext;
+        final String activeSessionId = activeSession != null ? activeSession.id : "";
 
-        // Lightweight pre-plan (<0.05ms in-memory) so normal chat prompts do ZERO UI-thread SQLite queries,
-        // ZERO 45-dialog scans, and ZERO disk stat calls before launching inference!
+        // Lightweight pre-plan (<0.05ms in-memory) so non-linked free chats do ZERO extra queries.
+        // When the user explicitly linked the current Telegram chat, ALWAYS attach its context!
         ColgramAiContextEngine.IntentPlan prePlan = ColgramAiContextEngine.planAutonomousIntent(
                 query,
                 ColgramAiContextEngine.AssistantMode.AUTO,
@@ -1259,15 +1260,14 @@ public final class ColgramAiSheet {
                 linkThisChat,
                 false
         );
-        boolean needActiveChat = linkThisChat && (prePlan.shouldUseActiveChatContext
-                || prePlan.shouldDraftIntoInput);
+        boolean needActiveChat = linkThisChat;
         boolean needCrossChat = prePlan.shouldIncludeCrossChat && ColgramAiConfig.isCrossChatRagEnabled(act);
         boolean needDialogDir = ColgramAiAgentTools.queryNeedsDialogDirectory(query, "")
                 || queryContainsPronounRef(query);
 
         String title = needActiveChat ? ColgramAiChatBridge.resolveContextTitle(parentFragment, chatActivity) : "";
         String activeMeta = needActiveChat ? ColgramAiChatBridge.collectActiveChatMetadata(chatActivity) : "";
-        List<ColgramAiContextEngine.ChatSnippet> activeSnippets = needActiveChat
+        List<ColgramAiContextEngine.ChatSnippet> activeSnippetsMem = needActiveChat
                 ? ColgramAiChatBridge.collectActiveChatSnippets(chatActivity, 60, false)
                 : new ArrayList<>();
         List<ColgramAiContextEngine.ChatSnippet> crossSnippets = needCrossChat
@@ -1333,23 +1333,7 @@ public final class ColgramAiSheet {
                     : new ColgramAiEngine.ToolResult(false, false, false, normalizedAction, "", "Таймаут выполнения инструмента.");
         };
 
-        ColgramAiEngine.Request req = new ColgramAiEngine.Request(
-                query,
-                ColgramAiContextEngine.AssistantMode.AUTO,
-                title,
-                activeMeta,
-                activeSnippets,
-                crossSnippets,
-                mediaCopy,
-                false,
-                linkThisChat,
-                false,
-                recentMedia,
-                dialogDirectory,
-                toolExecutor
-        );
-
-        ColgramAiEngine.getInstance().runRequest(act, req, new ColgramAiEngine.ResponseListener() {
+        final ColgramAiEngine.ResponseListener responseListener = new ColgramAiEngine.ResponseListener() {
             @Override
             public void onPlanResolved(ColgramAiContextEngine.IntentPlan plan) {
                 if (cleanedUp.get() || activeRequestSeq != myReqSeq) return;
@@ -1564,7 +1548,55 @@ public final class ColgramAiSheet {
                 statusLine.setText(message);
                 answerViewRef[0].setText(message);
             }
-        });
+        };
+
+        // Run SQLite messages_v2 backfill strictly off the UI thread whenever the current chat is linked.
+        if (needActiveChat && activeSnippetsMem.size() < 12) {
+            final ChatActivity chatRef = chatActivity;
+            org.telegram.messenger.Utilities.globalQueue.postRunnable(() -> {
+                if (cleanedUp.get() || activeRequestSeq != myReqSeq) return;
+                List<ColgramAiContextEngine.ChatSnippet> hydrated =
+                        ColgramAiChatBridge.collectActiveChatSnippets(chatRef, 60, true);
+                final List<ColgramAiContextEngine.ChatSnippet> finalSnippets =
+                        (hydrated != null && !hydrated.isEmpty()) ? hydrated : activeSnippetsMem;
+                if (cleanedUp.get() || activeRequestSeq != myReqSeq) return;
+                ColgramAiEngine.Request req = new ColgramAiEngine.Request(
+                        query,
+                        ColgramAiContextEngine.AssistantMode.AUTO,
+                        title,
+                        activeMeta,
+                        finalSnippets,
+                        crossSnippets,
+                        mediaCopy,
+                        false,
+                        linkThisChat,
+                        linkThisChat,
+                        recentMedia,
+                        dialogDirectory,
+                        toolExecutor,
+                        activeSessionId
+                );
+                ColgramAiEngine.getInstance().runRequest(act, req, responseListener);
+            });
+        } else {
+            ColgramAiEngine.Request req = new ColgramAiEngine.Request(
+                    query,
+                    ColgramAiContextEngine.AssistantMode.AUTO,
+                    title,
+                    activeMeta,
+                    activeSnippetsMem,
+                    crossSnippets,
+                    mediaCopy,
+                    false,
+                    linkThisChat,
+                    linkThisChat,
+                    recentMedia,
+                    dialogDirectory,
+                    toolExecutor,
+                    activeSessionId
+            );
+            ColgramAiEngine.getInstance().runRequest(act, req, responseListener);
+        }
     }
 
     private static boolean hasMarkdownOrMathMarkers(String s) {
@@ -3793,6 +3825,10 @@ public final class ColgramAiSheet {
         addInfoSpecRow(specCard, "Автосон RAM", sleepLabel, true);
         addInfoSpecRow(specCard, "Режим контекста", ctxLabel, true);
         addInfoSpecRow(specCard, "Язык диалога", "ru".equalsIgnoreCase(detectedUserLang) ? "Русский (RU)" : "English (EN)", true);
+        String nexusStats = ColgramAiEngine.getInstance().getNexusStatusSummary();
+        if (!TextUtils.isEmpty(nexusStats)) {
+            addInfoSpecRow(specCard, "NEXUS v31", nexusStats, true);
+        }
         addInfoSpecRow(specCard, "Движок CPU", nativeCpu, false);
         box.addView(specCard, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 14));
 
