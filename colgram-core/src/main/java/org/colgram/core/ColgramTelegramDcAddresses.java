@@ -39,6 +39,11 @@ public final class ColgramTelegramDcAddresses {
 
     /** Dynamic signed DC map learned from live TL_config.dc_options (+1..+5 generic, -1..-5 media_only, 0 CDN). */
     private static final ConcurrentHashMap<String, Integer> DYNAMIC_SIGNED_DC = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Integer, Integer> DYNAMIC_IPV4_SIGNED_DC = new ConcurrentHashMap<>();
+    private static volatile boolean hasDynamicIpv4 = false;
+    private static final java.util.concurrent.atomic.AtomicReferenceArray<byte[]> DYNAMIC_IPV6_BY_SIGNED_DC =
+            new java.util.concurrent.atomic.AtomicReferenceArray<>(11);
+    private static volatile boolean hasDynamicIpv6 = false;
     private static final AtomicBoolean prefsLoaded = new AtomicBoolean(false);
 
     /** Built-in cold-start exact IP -> signed DC map, checked before prefix heuristics. */
@@ -122,6 +127,17 @@ public final class ColgramTelegramDcAddresses {
                         int val = Integer.parseInt(line.substring(sep + 1).trim());
                         if (val >= -5 && val <= 5) {
                             DYNAMIC_SIGNED_DC.putIfAbsent(host, val);
+                            long packed = parseIpv4Packed(host);
+                            if (packed >= 0L) {
+                                DYNAMIC_IPV4_SIGNED_DC.putIfAbsent((int) packed, val);
+                                hasDynamicIpv4 = true;
+                            } else if (val != 0 && host.indexOf(':') >= 0) {
+                                byte[] v6 = parseIpv6Bytes16(host);
+                                if (v6 != null) {
+                                    DYNAMIC_IPV6_BY_SIGNED_DC.compareAndSet(val + 5, null, v6);
+                                    hasDynamicIpv6 = true;
+                                }
+                            }
                         }
                     } catch (NumberFormatException ignored) {
                     }
@@ -177,15 +193,21 @@ public final class ColgramTelegramDcAddresses {
         if (ids == null || ips == null) return false;
         int n = Math.min(ids.length, ips.length);
         boolean changed = false;
+        boolean[] updatedV6ThisBatch = new boolean[11];
         for (int i = 0; i < n; i++) {
             String rawIp = ips[i];
             if (rawIp == null || rawIp.isEmpty()) continue;
             String norm = normalizeAddress(rawIp);
             if (norm.isEmpty()) continue;
             boolean isCdn = cdn != null && i < cdn.length && cdn[i];
+            long packed = parseIpv4Packed(norm);
             if (isCdn) {
                 Integer prev = DYNAMIC_SIGNED_DC.put(norm, 0);
                 if (prev == null || prev != 0) changed = true;
+                if (packed >= 0L) {
+                    DYNAMIC_IPV4_SIGNED_DC.put((int) packed, 0);
+                    hasDynamicIpv4 = true;
+                }
                 continue;
             }
             int dcId = ids[i];
@@ -194,13 +216,84 @@ public final class ColgramTelegramDcAddresses {
                 int signed = isMedia ? -dcId : dcId;
                 Integer prev = DYNAMIC_SIGNED_DC.put(norm, signed);
                 if (prev == null || prev != signed) changed = true;
+                if (packed >= 0L) {
+                    DYNAMIC_IPV4_SIGNED_DC.put((int) packed, signed);
+                    hasDynamicIpv4 = true;
+                } else {
+                    boolean entryIsV6 = (ipv6 != null && i < ipv6.length && ipv6[i]) || norm.indexOf(':') >= 0;
+                    int slot = signed + 5;
+                    if (entryIsV6 && !updatedV6ThisBatch[slot]) {
+                        byte[] v6 = parseIpv6Bytes16(norm);
+                        if (v6 != null) {
+                            DYNAMIC_IPV6_BY_SIGNED_DC.set(slot, v6);
+                            updatedV6ThisBatch[slot] = true;
+                            hasDynamicIpv6 = true;
+                        }
+                    }
+                }
             }
         }
         return changed;
     }
 
+    /** Zero-allocation lookup of live {@code TL_config} signed DC for an IPv4 address ({@code Integer.MIN_VALUE} if absent). */
+    public static int dynamicSignedDcIdForIpv4(int a, int b, int c, int d) {
+        if (!hasDynamicIpv4) return Integer.MIN_VALUE;
+        int packed = ((a & 0xFF) << 24) | ((b & 0xFF) << 16) | ((c & 0xFF) << 8) | (d & 0xFF);
+        Integer v = DYNAMIC_IPV4_SIGNED_DC.get(packed);
+        return v != null ? v : Integer.MIN_VALUE;
+    }
+
+    /** Zero-allocation lookup of primary live {@code TL_config} 16-byte IPv6 address for signed DC ({@code -5..-1, +1..+5}). */
+    public static byte[] dynamicIpv6ForSignedDc(int signedDc) {
+        if (!hasDynamicIpv6 || signedDc == 0 || signedDc < -5 || signedDc > 5) return null;
+        return DYNAMIC_IPV6_BY_SIGNED_DC.get(signedDc + 5);
+    }
+
+    private static long parseIpv4Packed(String host) {
+        if (host == null || host.isEmpty() || host.indexOf(':') >= 0) return -1L;
+        int octet = 0;
+        int digits = 0;
+        int dots = 0;
+        long packed = 0L;
+        for (int i = 0; i < host.length(); i++) {
+            char ch = host.charAt(i);
+            if (ch >= '0' && ch <= '9') {
+                octet = octet * 10 + (ch - '0');
+                digits++;
+                if (digits > 3 || octet > 255) return -1L;
+            } else if (ch == '.') {
+                if (digits == 0 || dots >= 3) return -1L;
+                packed = (packed << 8) | octet;
+                octet = 0;
+                digits = 0;
+                dots++;
+            } else {
+                return -1L;
+            }
+        }
+        if (dots != 3 || digits == 0) return -1L;
+        return ((packed << 8) | octet) & 0xFFFFFFFFL;
+    }
+
+    private static byte[] parseIpv6Bytes16(String norm) {
+        if (norm == null || norm.indexOf(':') < 0 || !isIpv6LiteralChars(norm)) return null;
+        try {
+            byte[] raw = InetAddress.getByName(norm).getAddress();
+            return (raw != null && raw.length == 16) ? raw : null;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
     static void clearDynamicMapForTest() {
         DYNAMIC_SIGNED_DC.clear();
+        DYNAMIC_IPV4_SIGNED_DC.clear();
+        hasDynamicIpv4 = false;
+        for (int i = 0; i < DYNAMIC_IPV6_BY_SIGNED_DC.length(); i++) {
+            DYNAMIC_IPV6_BY_SIGNED_DC.set(i, null);
+        }
+        hasDynamicIpv6 = false;
         prefsLoaded.set(false);
     }
 

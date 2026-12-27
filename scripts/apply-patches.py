@@ -23917,6 +23917,8 @@ def main():
                     print(f" [=] Already patched (CG64 screen-on cryocore): {_cg64_screen_on_miss}")
     from cg65_antiping_patches import apply as inject_cg65_antiping_patches
     inject_cg65_antiping_patches(target_repo, eol_patch_fn=_patch_file_eol)
+    from cg69_avatar_reliability_patches import apply as inject_cg69_avatar_reliability_patches
+    inject_cg69_avatar_reliability_patches(target_repo, eol_patch_fn=_patch_file_eol)
     _cg65_mc_superseded = (
         ("MessagesController.getChannelDifference seed observed presence & pre-filter mentions before UI dispatch (CG30)", "COLGRAM_CG65_ANTIPING_CHDIFF_CHATS = 1"),
         ("MessagesController.getDifference seed observed presence & pre-filter mentions before UI dispatch (CG30)", "COLGRAM_CG65_ANTIPING_DIFF_CHATS_CALL = 1"),

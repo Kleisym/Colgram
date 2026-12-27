@@ -389,13 +389,26 @@ public final class MasqueUdpSession {
      * Callers MUST NOT mutate the returned byte array.
      */
     static byte[] mapTelegramIpv4ToIpv6Shared(int a, int b, int c, int d) {
-        // Must check Telegram Web/Bot API IPv4 endpoints (incl. shared DC2/DC4 /apiws .220) BEFORE DC lookup.
-        if (a == 149 && b == 154 && ((c == 167 && (d == 99 || d == 220)) || (c == 166 && d == 110))) {
-            return TG_V6_DC4_API;
+        int dynSigned = ColgramTelegramDcAddresses.dynamicSignedDcIdForIpv4(a, b, c, d);
+        if (dynSigned == 0) {
+            return null; // Live TL_config CDN IPv4: never rewrite to DC main/media
         }
-        int signedDc = signedTelegramDcIdFast(a, b, c, d);
+        int signedDc;
+        if (dynSigned != Integer.MIN_VALUE) {
+            signedDc = dynSigned;
+        } else {
+            // Must check Telegram Web/Bot API IPv4 endpoints (incl. shared DC2/DC4 /apiws .220) BEFORE DC lookup.
+            if (a == 149 && b == 154 && ((c == 167 && (d == 99 || d == 220)) || (c == 166 && d == 110))) {
+                return TG_V6_DC4_API;
+            }
+            signedDc = signedTelegramDcIdFast(a, b, c, d);
+        }
         if (signedDc == 0) {
             return null;
+        }
+        byte[] dynV6 = ColgramTelegramDcAddresses.dynamicIpv6ForSignedDc(signedDc);
+        if (dynV6 != null && dynV6.length == 16) {
+            return dynV6;
         }
         switch (signedDc) {
             case 1:  return TG_V6_DC1_MAIN;

@@ -3613,6 +3613,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
     public final static int PRIORITY_VALUE_NORMAL_UP = PRIORITY_VALUE_NORMAL + 1;
     public final static int PRIORITY_VALUE_LOW = 0;""",
         "FileLoaderPriorityQueue.java define PRIORITY_VALUE_NORMAL_UP",
+        superseded_marker="PRIORITY_VALUE_AVATAR",
     )
     _patch_eol_variants(
         eol_patch_fn,
@@ -3991,6 +3992,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                                             ? Math.max(FileLoader.PRIORITY_NORMAL_UP, imageReceiver.getFileLoadingPriority())
                                             : imageReceiver.getFileLoadingPriority());""",
                 "ImageLoader.java keep avatars/custom emojis strictly above generic <=256KB message photos",
+                superseded_marker="// colgram-cg69-peer-avatar-priority",
             )
 
     if os.path.exists(image_loader):

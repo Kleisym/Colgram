@@ -53,6 +53,7 @@ public final class MasqueH2Carrier {
     public static final long PING_INTERVAL_DOZE_MS = 180_000L;
     public static final long PING_TIMEOUT_MS = 8_000L;
     public static final int PING_MISS_LIMIT = 2;
+    public static final long ACTIVE_RX_SILENCE_PING_MS = 12_000L;
     public static final long ZERO_RX_PROBE_AFTER_MS = 2_500L;
     public static final long ZERO_RX_PING_TIMEOUT_MS = 3_500L;
 
@@ -161,6 +162,7 @@ public final class MasqueH2Carrier {
     private final AtomicLong lastVerifiedMainDcRxMs = new AtomicLong(0L);
     private final AtomicLong postOpenRxFrames = new AtomicLong(0L);
     private final AtomicLong firstTxAtMs = new AtomicLong(0L);
+    private final AtomicLong unrepliedTxSinceMs = new AtomicLong(0L);
     private final AtomicBoolean zeroRxPingSent = new AtomicBoolean(false);
     private volatile long writeInFlightSinceMs = 0L;
     private volatile long lastRxMs;
@@ -664,6 +666,14 @@ public final class MasqueH2Carrier {
             return;
         }
 
+        long unrepliedSince = unrepliedTxSinceMs.get();
+        if (hasActiveFlows && unrepliedSince > 0L
+                && nowMs >= unrepliedSince
+                && (nowMs - unrepliedSince) >= ACTIVE_RX_SILENCE_PING_MS) {
+            sendPingAt(nowMs);
+            return;
+        }
+
         if (!allowIdlePing) {
             return;
         }
@@ -725,6 +735,14 @@ public final class MasqueH2Carrier {
             long rem = (nowMs >= pStart) ? (PING_TIMEOUT_MS - (nowMs - pStart)) : PING_TIMEOUT_MS;
             minDelay = Math.min(minDelay, Math.max(100L, rem));
             return minDelay;
+        }
+
+        long unrepliedSince = unrepliedTxSinceMs.get();
+        if (unrepliedSince > 0L) {
+            long rem = (nowMs >= unrepliedSince)
+                    ? (ACTIVE_RX_SILENCE_PING_MS - (nowMs - unrepliedSince))
+                    : ACTIVE_RX_SILENCE_PING_MS;
+            minDelay = Math.min(minDelay, Math.max(100L, rem));
         }
 
         if (!allowIdlePing) {
@@ -910,10 +928,19 @@ public final class MasqueH2Carrier {
         closeTransportInternal();
     }
 
+    void markUnrepliedTxSinceForTest(long tsMs) {
+        unrepliedTxSinceMs.set(tsMs);
+    }
+
+    long getUnrepliedTxSinceMs() {
+        return unrepliedTxSinceMs.get();
+    }
+
     private void closeTransportInternal() {
         open.set(false);
         writeInFlightSinceMs = 0L;
         peerWindowStalledSinceMs = 0L;
+        unrepliedTxSinceMs.set(0L);
         pingSentAtMs = 0L;
         consecutiveMissedPings.set(0);
         synchronized (txLock) {
@@ -1168,6 +1195,7 @@ public final class MasqueH2Carrier {
             while (open.get()) {
                 int batchPos = 0;
                 boolean hasUrgentTx = false;
+                boolean wroteDataFrame = false;
                 boolean moreQueuedAfterPack = false;
 
                 synchronized (txLock) {
@@ -1259,6 +1287,7 @@ public final class MasqueH2Carrier {
                         }
                         int added = packCoalescedDataFrameLocked(batchBuf, batchPos);
                         if (added <= 0) break;
+                        wroteDataFrame = true;
                         batchPos += added;
                         // Interleave any newly arrived H2 control frames
                         while (!h2CtrlQueue.isEmpty()) {
@@ -1302,6 +1331,9 @@ public final class MasqueH2Carrier {
                     txBytes.addAndGet(batchPos);
                     long doneMs = monotonicMs();
                     lastTxMs = doneMs;
+                    if (wroteDataFrame) {
+                        unrepliedTxSinceMs.compareAndSet(0L, doneMs);
+                    }
                     if (firstTxAtMs.get() == 0L) {
                         firstTxAtMs.compareAndSet(0L, doneMs);
                     }
@@ -1437,6 +1469,7 @@ public final class MasqueH2Carrier {
 
                 long now = monotonicMs();
                 lastRxMs = now;
+                unrepliedTxSinceMs.set(0L);
                 postOpenRxFrames.incrementAndGet();
                 if (type == 0x6 && (flags & 0x01) != 0) {
                     long sentAt = pingSentAtMs;

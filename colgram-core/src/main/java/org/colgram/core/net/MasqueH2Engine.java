@@ -136,6 +136,7 @@ public final class MasqueH2Engine {
     private static final long FLOW_HANDSHAKE_TIMEOUT_MS = 4_000L;
     private static final long CARRIER_WAIT_TIMEOUT_MS = 4_500L;
     private static final long UNREACHABLE_CARRIER_WAIT_MS = 400L;
+    static final long BULK_WEDGED_SILENT_RX_MS = 20_000L;
     private static final long V6_UPGRADE_BACKOFF_MS = 10_000L;
     private static final long V6_UPGRADE_PROMPT_BACKOFF_MS = 5_000L;
     private static final long PIN_MISMATCH_NEG_CACHE_TTL_MS = 8L * 60_000L;
@@ -1365,6 +1366,57 @@ public final class MasqueH2Engine {
         if (reaped > 0) {
             safeLog("reapWedgedInteractiveFlows reaped=" + reaped + " silentMs=" + silentMs
                     + " remaining=" + tcpFlows.size());
+        }
+        return reaped;
+    }
+
+    int reapWedgedBulkFlowsAt(long nowMs, long silentMs) {
+        if (silentMs <= 0L) return 0;
+        MasqueH2Carrier c1 = slot1;
+        int reaped = 0;
+        int reapedOnSlot1 = 0;
+        boolean hasHealthyFlowOnSlot1 = false;
+        for (Map.Entry<MasqueTcpFlow.FlowKey, MasqueTcpFlow> e : tcpFlows.entrySet()) {
+            MasqueTcpFlow f = e.getValue();
+            if (f == null || !f.isOpen()) continue;
+            if (!f.isBulk()) {
+                if (c1 != null && f.getCarrier() == c1) {
+                    hasHealthyFlowOnSlot1 = true;
+                }
+                continue;
+            }
+            if (f.isWedgedSilentRxAt(nowMs, silentMs)) {
+                MasqueH2Carrier fc = f.getCarrier();
+                f.abort("wedged-bulk-silent-rx");
+                tcpFlows.remove(e.getKey(), f);
+                reaped++;
+                if (c1 != null && fc == c1) {
+                    reapedOnSlot1++;
+                }
+            } else if (c1 != null && f.getCarrier() == c1) {
+                hasHealthyFlowOnSlot1 = true;
+            }
+        }
+        MasqueH2Carrier stalledSlot1 = null;
+        if (reapedOnSlot1 > 0 && !hasHealthyFlowOnSlot1 && c1 != null && c1 != slot0
+                && c1.isOpen() && isCarrierOpen(slot0)) {
+            synchronized (stateLock) {
+                if (slot1 == c1 && !hasFlowsOnCarrier(c1)) {
+                    slot1 = null;
+                    slot1HealthVerified = false;
+                    slot1ClosedBulkIdleAtMs = 0L;
+                    stalledSlot1 = c1;
+                }
+            }
+        }
+        if (stalledSlot1 != null) {
+            stalledSlot1.close("bulk-carrier-stalled");
+            safeLog("reapWedgedBulkFlows closed stalled slot1 edge=" + stalledSlot1.getEdgeIp()
+                    + " reapedOnSlot1=" + reapedOnSlot1);
+        }
+        if (reaped > 0) {
+            safeLog("reapWedgedBulkFlows reaped=" + reaped + " onSlot1=" + reapedOnSlot1
+                    + " silentMs=" + silentMs + " remaining=" + tcpFlows.size());
         }
         return reaped;
     }
@@ -3295,6 +3347,14 @@ public final class MasqueH2Engine {
             MasqueH2Carrier fc = f.getCarrier();
             if (fc == c0) hasSlot0Flow = true;
             else if (fc == c1) hasSlot1Flow = true;
+        }
+
+        if (fgActive && hasAnyBulkFlow()) {
+            if (reapWedgedBulkFlowsAt(now, BULK_WEDGED_SILENT_RX_MS) > 0) {
+                c1 = slot1;
+                hasSlot1Flow = hasFlowsOnCarrier(c1);
+                hasSlot0Flow = hasFlowsOnCarrier(c0);
+            }
         }
 
         long minUdpDelayMs = MasqueUdpSession.reapIdleRelaysAndNextDelayMs(now);
