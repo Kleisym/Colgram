@@ -7927,7 +7927,7 @@ def _patch_cg46_connections_manager(repo_path: str, eol_patch_fn=None) -> bool:
             "        if (!colgramFgsAlive && !colgramConnected) {\n"
             "            KeepAliveJob.startJob();\n"
             "        }\n"
-            "        final boolean colgramUsesLocalLoopback = org.colgram.core.ColgramDpiBypass.isActive()\n"
+            "        final boolean colgramUsesLocalLoopback = org.colgram.core.ColgramDpiBypass.isBound()\n"
             "                || org.colgram.core.net.MasqueH2Engine.isRunning();\n"
             "        boolean colgramHealthy = colgramConnected\n"
             "                && (!colgramUsesLocalLoopback || org.colgram.core.ColgramDpiBypass.hasRecentMainDcOrPushRxWithin(6_000L));\n"

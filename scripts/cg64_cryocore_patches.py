@@ -1569,6 +1569,7 @@ def _patch_dialog_stories_cell_overlay(repo_path: str, eol_patch_fn=None) -> boo
     changed |= _patch_once(
         path,
         [
+            "    private int clipTop;\n"
             "    // COLGRAM_CG64_CRYOCORE_DSC_OVERLAY_FIELDS = 1\n"
             "    private int colgramLastSubtitleMaxW = -1;\n"
             "    private int colgramLastTitleMaxW = -1;",
@@ -1584,7 +1585,9 @@ def _patch_dialog_stories_cell_overlay(repo_path: str, eol_patch_fn=None) -> boo
         "    private boolean colgramPendingHasOverlay = false;\n"
         "    private int colgramPendingOverlayTextId = 0;\n"
         "    private boolean colgramOverlayLayoutPosted = false;\n"
-        "    private final Runnable colgramOverlayLayoutRunnable = () -> {\n"
+        "    private final Runnable colgramOverlayLayoutRunnable = this::colgramApplyDeferredOverlayLayout;\n"
+        "\n"
+        "    private void colgramApplyDeferredOverlayLayout() {\n"
         "        colgramOverlayLayoutPosted = false;\n"
         "        if (getWidth() <= 0 || titleView == null) {\n"
         "            return;\n"
@@ -1616,7 +1619,7 @@ def _patch_dialog_stories_cell_overlay(repo_path: str, eol_patch_fn=None) -> boo
         "                    subtitleOverlayContainer.getMeasuredWidth(),\n"
         "                    subtitleOverlayContainer.getMeasuredHeight());\n"
         "        }\n"
-        "    };",
+        "    }",
         "DialogStoriesCell overlay width cache fields (CG64.5/CG68)",
         marker="COLGRAM_CG68_DSC_NO_DRAW_MUTATE = 1",
         eol_patch_fn=eol_patch_fn,

@@ -894,9 +894,10 @@ public class ColgramQuickBarView extends FrameLayout {
         LinearLayout footerBtns = new LinearLayout(act);
         footerBtns.setOrientation(LinearLayout.HORIZONTAL);
 
-        TextView hideBtn = ColgramUiKit.makeSecondaryButton(act, pal, "Скрыть");
+        TextView hideBtn = ColgramUiKit.makeCtaButton(
+                act, pal, "Скрыть",
+                pal.cardSurface, dark ? 0xFFFDA4AF : Theme.getColor(Theme.key_text_RedRegular), true, pal.borderSubtle);
         hideBtn.setMinHeight(dp(44));
-        hideBtn.setTextColor(dark ? 0xFFFDA4AF : Theme.getColor(Theme.key_text_RedRegular));
         hideBtn.setOnClickListener(v -> {
             ColgramConfig.setQuickBarEnabled(false);
             if (onVisibilityChangeRequested != null) onVisibilityChangeRequested.run();

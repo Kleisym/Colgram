@@ -14850,6 +14850,7 @@ _SUPERSEDED_PERF_MARKERS = {
         "// colgram-cg50-blur-state-hash",
     ),
     "DialogsActivity.java perf #1b": "// colgram-cg50-blur-state-hash",
+    "DialogsActivity.java perf #5": "// colgram-premium-dialogs-resume-archive-v1",
     "ApplicationLoader.java perf #1 (defer BootJobService and Updater)": (
         "ColgramOptimizer.scheduleAfterStartup(",
         "// colgram-cg44-ota-cellular-thermal-defer",

@@ -882,6 +882,7 @@ class UiPremiumContractsTests(unittest.TestCase):
             (ui / "DialogsActivity.java").write_text(
                 "    private int initialDialogsType;\n"
                 "        if (initialDialogsType == DIALOGS_TYPE_DEFAULT) {\n            askAboutContacts =\n"
+                "        super.onResume();\n"
                 "        Theme.colgramSyncDrawableTintsIfNeeded();\n"
                 "                if (filterTabsView.isLocked(filterTabsView.getCurrentTabId())) {\n"
                 "                    filterTabsView.selectFirstTab();\n"
@@ -1275,6 +1276,7 @@ class UiPremiumContractsTests(unittest.TestCase):
                     "    private boolean colgramAppliedDefaultFolder;\n"
                     "        // colgram-premium-dialogs-v1\n"
                     "        ColgramPremiumConfig.isAutoHideArchiveEnabled() && !SharedConfig.archiveHidden;\n"
+                    "        super.onResume();\n"
                     "        Theme.colgramSyncDrawableTintsIfNeeded();\n"
                     "                if (!colgramAppliedDefaultFolder && folderId == 0 && communityId == 0 && !onlySelect && initialDialogsType == DIALOGS_TYPE_DEFAULT) {\n"
                     "                    colgramAppliedDefaultFolder = true;\n"

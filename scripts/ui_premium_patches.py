@@ -3117,8 +3117,9 @@ def _patch_premium_plus_features(repo_path: str, eol_patch_fn) -> None:
     )
     _eol_replace(
         dialogs_path,
-        "        Theme.colgramSyncDrawableTintsIfNeeded();",
+        "        super.onResume();\n        Theme.colgramSyncDrawableTintsIfNeeded();",
         (
+            "        super.onResume();\n"
             "        Theme.colgramSyncDrawableTintsIfNeeded();\n"
             "        // colgram-premium-dialogs-resume-archive-v1\n"
             "        if (initialDialogsType == DIALOGS_TYPE_DEFAULT && folderId == 0 && !onlySelect && org.colgram.core.ColgramPremiumConfig.isAutoHideArchiveEnabled() && !SharedConfig.archiveHidden) {\n"

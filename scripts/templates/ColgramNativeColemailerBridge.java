@@ -5447,8 +5447,8 @@ public final class ColgramNativeColemailerBridge {
                     final TLRPC.TL_messages_affectedMessages am = (TLRPC.TL_messages_affectedMessages) response;
                     if (am.pts > 0) {
                         Utilities.stageQueue.postRunnable(() -> {
-                            MessagesController mc = MessagesController.getInstance(account);
-                            if (mc != null) mc.processNewDifferenceParams(-1, am.pts, -1, am.pts_count);
+                            MessagesController colgramMc = MessagesController.getInstance(account);
+                            if (colgramMc != null) colgramMc.processNewDifferenceParams(-1, am.pts, -1, am.pts_count);
                         });
                     }
                 }
