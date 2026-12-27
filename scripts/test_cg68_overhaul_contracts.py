@@ -25,7 +25,8 @@ class TestCg68OverhaulContracts(unittest.TestCase):
 
     def test_02_archive_and_sqlite_crash_hardening_markers(self):
         att = _read(SCRIPTS / "attach_del_perf_patches.py")
-        self.assertIn("PRAGMA synchronous = FULL", att)
+        self.assertIn("PRAGMA synchronous = NORMAL", att)
+        self.assertIn("PRAGMA wal_autocheckpoint = 2000", att)
         self.assertIn("PRAGMA mmap_size = 0", att)
         self.assertIn("COLGRAM_CG68_DB_OPEN_SENTINEL = 1", att)
         self.assertIn("COLGRAM_CG70_DB_OPEN_SENTINEL_V2 = 1", att)

@@ -531,9 +531,9 @@ public final class ColgramCg60Nat64Test {
         check(vpnSrc.contains("v2TelegramNat.setTunnelIpv6(v6Bytes);")
                         && vpnSrc.contains("v2TelegramNat.setTunnelIpv6(upgraded.tunnelIpv6());"),
                 "ColgramMasqueVpnService must set v2TelegramNat tunnel IPv6 at bootstrap and async v6 upgrade");
-        check(vpnSrc.contains("v2TelegramNat.translateOutbound(buffer, 0, read)")
-                        && vpnSrc.contains("v2TelegramNat.translateInbound(pkt, offset, length)"),
-                "ColgramMasqueVpnService must wire outbound & inbound NAT64 in WARP V2 data path");
+        check(vpnSrc.contains("v2TelegramNat.translateOutboundInto(buffer, 0, read, natOutBuf)")
+                        && vpnSrc.contains("v2TelegramNat.translateInboundInto(pkt, offset, length, natInScratch)"),
+                "ColgramMasqueVpnService must wire zero-alloc outbound & inbound NAT64 in WARP V2 data path");
         check(vpnSrc.contains("WARP V2 NAT64 Telegram DC:"),
                 "ColgramMasqueVpnService must emit rate-limited NAT64 Telegram DC SYN log");
         int clearCalls = countOccurrences(vpnSrc, "v2TelegramNat.clear();");

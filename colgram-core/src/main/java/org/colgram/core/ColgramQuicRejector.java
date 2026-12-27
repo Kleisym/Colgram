@@ -172,6 +172,34 @@ public final class ColgramQuicRejector {
         return null;
     }
 
+    /**
+     * Zero-allocation variant of {@link #buildSyntheticTunRejectPacket(byte[], int)}.
+     *
+     * @return written byte length into {@code outBuf}, or {@code 0} when packet is passed through.
+     */
+    public static int buildSyntheticTunRejectPacketInto(byte[] outboundIp, int len, byte[] outBuf) {
+        if (outboundIp == null || outBuf == null || len < 28 || len > outboundIp.length) return 0;
+        int ver = (outboundIp[0] >>> 4) & 0x0F;
+        if (ver == 4) {
+            int ihl = (outboundIp[0] & 0x0F) * 4;
+            if (ihl < 20 || ihl + 8 > len || (outboundIp[9] & 0xFF) != 17) return 0;
+            int dstPort = ((outboundIp[ihl + 2] & 0xFF) << 8) | (outboundIp[ihl + 3] & 0xFF);
+            if (dstPort != QUIC_PORT || isTelegramDcIpv4(outboundIp, 16)) return 0;
+            if (isStunPacket(outboundIp, ihl + 8, len - (ihl + 8))) return 0;
+        } else if (ver == 6 && len >= 48) {
+            if ((outboundIp[6] & 0xFF) != 17) return 0;
+            int dstPort = ((outboundIp[42] & 0xFF) << 8) | (outboundIp[43] & 0xFF);
+            if (dstPort != QUIC_PORT || isTelegramDcIpv6(outboundIp, 24)) return 0;
+            if (isStunPacket(outboundIp, 48, len - 48)) return 0;
+        } else {
+            return 0;
+        }
+        byte[] reject = buildSyntheticTunRejectPacket(outboundIp, len);
+        if (reject == null || reject.length > outBuf.length) return 0;
+        System.arraycopy(reject, 0, outBuf, 0, reject.length);
+        return reject.length;
+    }
+
     private static byte[] buildIpv4Reject(byte[] pkt, int len) {
         int ihl = (pkt[0] & 0x0F) * 4;
         if (ihl < 20 || ihl + 8 > len) return null;

@@ -119,12 +119,31 @@ public final class MasqueTelegramNat64 {
         }
         int ver = (pkt[off] >>> 4) & 0x0F;
         if (ver == 4) {
-            return translateOutboundIpv4(pkt, off, len);
+            return translateOutboundIpv4(pkt, off, len, null);
         }
         if (ver == 6) {
-            return translateOutboundIpv6(pkt, off, len);
+            return translateOutboundIpv6(pkt, off, len, null);
         }
         return null;
+    }
+
+    /**
+     * Zero-allocation variant of {@link #translateOutbound(byte[], int, int)}.
+     *
+     * @return translated byte length written into {@code outBuf}, or {@code 0} when untouched.
+     */
+    public int translateOutboundInto(byte[] pkt, int off, int len, byte[] outBuf) {
+        if (pkt == null || outBuf == null || off < 0 || len < 40 || off + len > pkt.length) {
+            return 0;
+        }
+        int ver = (pkt[off] >>> 4) & 0x0F;
+        if (ver == 4) {
+            return translateOutboundIpv4Into(pkt, off, len, outBuf);
+        }
+        if (ver == 6) {
+            return translateOutboundIpv6Into(pkt, off, len, outBuf);
+        }
+        return 0;
     }
 
     /**
@@ -135,6 +154,25 @@ public final class MasqueTelegramNat64 {
      * non-matching packets.
      */
     public byte[] translateInbound(byte[] pkt, int off, int len) {
+        return translateInboundInternal(pkt, off, len, null) == null ? null : lastInboundAlloc.get();
+    }
+
+    private final ThreadLocal<byte[]> lastInboundAlloc = new ThreadLocal<>();
+
+    /**
+     * Zero-allocation variant of {@link #translateInbound(byte[], int, int)}.
+     *
+     * @return translated byte length written into {@code outBuf}, or {@code 0} when untouched.
+     */
+    public int translateInboundInto(byte[] pkt, int off, int len, byte[] outBuf) {
+        if (outBuf == null) {
+            return 0;
+        }
+        Integer n = translateInboundInternal(pkt, off, len, outBuf);
+        return n != null ? n.intValue() : 0;
+    }
+
+    private Integer translateInboundInternal(byte[] pkt, int off, int len, byte[] outBuf) {
         if (pkt == null || off < 0 || len < 60 || off + len > pkt.length) {
             return null;
         }
@@ -192,22 +230,27 @@ public final class MasqueTelegramNat64 {
         }
 
         if (ipv6PortRewrite) {
-            byte[] out = new byte[40 + payloadLen];
-            System.arraycopy(pkt, off, out, 0, 40 + payloadLen);
+            int outLen = 40 + payloadLen;
+            if (outBuf != null && outBuf.length < outLen) {
+                return null;
+            }
+            byte[] out = outBuf != null ? outBuf : new byte[outLen];
+            System.arraycopy(pkt, off, out, 0, outLen);
             writeUint16(out, 40, origDstPort);
             writeUint16(out, 42, origSrcPort);
             out[40 + 16] = 0;
             out[40 + 17] = 0;
             int tcpSum = tcpChecksum(out, 8, out, 24, 16, out, 40, payloadLen);
             writeUint16(out, 40 + 16, tcpSum);
-            return out;
+            if (outBuf == null) lastInboundAlloc.set(out);
+            return outLen;
         }
 
         int totalLen = 20 + payloadLen;
-        if (totalLen > 65_535) {
+        if (totalLen > 65_535 || (outBuf != null && outBuf.length < totalLen)) {
             return null;
         }
-        byte[] out = new byte[totalLen];
+        byte[] out = outBuf != null ? outBuf : new byte[totalLen];
         int ipId = nextIpId.getAndIncrement() & 0xFFFF;
         out[0] = 0x45; // IPv4, IHL=5 (20 bytes)
         out[1] = 0x00;
@@ -234,10 +277,23 @@ public final class MasqueTelegramNat64 {
         out[20 + 17] = 0;
         int tcpSum = tcpChecksum(out, 12, out, 16, 4, out, 20, payloadLen);
         writeUint16(out, 20 + 16, tcpSum);
-        return out;
+        if (outBuf == null) lastInboundAlloc.set(out);
+        return totalLen;
     }
 
-    private byte[] translateOutboundIpv4(byte[] pkt, int off, int len) {
+    private final ThreadLocal<byte[]> lastOutboundAlloc = new ThreadLocal<>();
+
+    private int translateOutboundIpv4Into(byte[] pkt, int off, int len, byte[] outBuf) {
+        byte[] r = translateOutboundIpv4(pkt, off, len, outBuf);
+        return r != null ? (outBuf != null ? (40 + readUint16(outBuf, 4)) : r.length) : 0;
+    }
+
+    private int translateOutboundIpv6Into(byte[] pkt, int off, int len, byte[] outBuf) {
+        byte[] r = translateOutboundIpv6(pkt, off, len, outBuf);
+        return r != null ? (outBuf != null ? (40 + readUint16(outBuf, 4)) : r.length) : 0;
+    }
+
+    private byte[] translateOutboundIpv4(byte[] pkt, int off, int len, byte[] outBuf) {
         int ihl = (pkt[off] & 0x0F) * 4;
         if (ihl < 20 || len < ihl + 20) {
             return null;
@@ -353,7 +409,11 @@ public final class MasqueTelegramNat64 {
             outSrcV6 = entry.localTunnelV6;
         }
 
-        byte[] out = new byte[40 + tcpLen];
+        int outLen = 40 + tcpLen;
+        if (outBuf != null && outBuf.length < outLen) {
+            return null;
+        }
+        byte[] out = outBuf != null ? outBuf : new byte[outLen];
         out[0] = 0x60; // IPv6, TC=0, FlowLabel=0
         out[1] = 0x00;
         out[2] = 0x00;
@@ -376,7 +436,7 @@ public final class MasqueTelegramNat64 {
         return out;
     }
 
-    private byte[] translateOutboundIpv6(byte[] pkt, int off, int len) {
+    private byte[] translateOutboundIpv6(byte[] pkt, int off, int len, byte[] outBuf) {
         if (len < 60) {
             return null;
         }
@@ -452,8 +512,12 @@ public final class MasqueTelegramNat64 {
             outSrcPort = entry.mappedSrcPort;
         }
 
-        byte[] out = new byte[40 + payloadLen];
-        System.arraycopy(pkt, off, out, 0, 40 + payloadLen);
+        int outLen = 40 + payloadLen;
+        if (outBuf != null && outBuf.length < outLen) {
+            return null;
+        }
+        byte[] out = outBuf != null ? outBuf : new byte[outLen];
+        System.arraycopy(pkt, off, out, 0, outLen);
         writeUint16(out, 40, outSrcPort);
         writeUint16(out, 42, PORT_HTTPS);
         out[40 + 16] = 0;

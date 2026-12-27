@@ -253,13 +253,13 @@ final class ColgramLocalDnsProxy implements Closeable {
                 socket.receive(pkt);
                 final int len = pkt.getLength();
                 if (len < 12) continue;
-                final byte[] query = Arrays.copyOf(buf, len);
                 final InetAddress clientAddr = pkt.getAddress();
                 final int clientPort = pkt.getPort();
-                final Question q = parseQuestion(query);
-                if (tryReplyFast(query, q, clientAddr, clientPort)) {
+                final Question q = parseQuestion(buf, len);
+                if (tryReplyFastInPlace(buf, len, q, clientAddr, clientPort)) {
                     continue;
                 }
+                final byte[] query = Arrays.copyOf(buf, len);
                 if (!inflight.tryAcquire()) {
                     sendReply(buildServFailReply(query), clientAddr, clientPort);
                     continue;
@@ -285,9 +285,9 @@ final class ColgramLocalDnsProxy implements Closeable {
         }
     }
 
-    private boolean tryReplyFast(byte[] query, Question q, InetAddress clientAddr, int clientPort) {
+    private boolean tryReplyFastInPlace(byte[] buf, int len, Question q, InetAddress clientAddr, int clientPort) {
         if (q != null && (q.qtype == 65 || q.qtype == 64 || (isEffectiveIpv4Only() && q.qtype == 28))) {
-            sendReply(buildEmptyNoErrorReply(query), clientAddr, clientPort);
+            sendReply(buildEmptyNoErrorReply(Arrays.copyOf(buf, len)), clientAddr, clientPort);
             return true;
         }
         String key = q != null ? (q.name + "|" + q.qtype) : null;
@@ -305,18 +305,22 @@ final class ColgramLocalDnsProxy implements Closeable {
                     }
                     long now = System.currentTimeMillis();
                     if (now < hit.expiresAt) {
-                        sendCachedReplyZeroAlloc(cached, query[0], query[1], clientAddr, clientPort);
+                        sendCachedReplyZeroAlloc(cached, buf[0], buf[1], clientAddr, clientPort);
                         return true;
                     }
                     if (now < hit.staleUntil) {
-                        sendCachedReplyZeroAlloc(cached, query[0], query[1], clientAddr, clientPort);
-                        triggerBackgroundRefresh(key, q, query.clone());
+                        sendCachedReplyZeroAlloc(cached, buf[0], buf[1], clientAddr, clientPort);
+                        triggerBackgroundRefresh(key, q, Arrays.copyOf(buf, len));
                         return true;
                     }
                 }
             }
         }
         return false;
+    }
+
+    private boolean tryReplyFast(byte[] query, Question q, InetAddress clientAddr, int clientPort) {
+        return tryReplyFastInPlace(query, query != null ? query.length : 0, q, clientAddr, clientPort);
     }
 
     private void sendCachedReplyZeroAlloc(byte[] cachedReply, byte id0, byte id1,
@@ -1034,21 +1038,25 @@ final class ColgramLocalDnsProxy implements Closeable {
     }
 
     static Question parseQuestion(byte[] msg) {
-        if (msg == null || msg.length < 17) return null;
+        return parseQuestion(msg, msg != null ? msg.length : 0);
+    }
+
+    static Question parseQuestion(byte[] msg, int len) {
+        if (msg == null || len < 17 || len > msg.length) return null;
         int qdCount = ((msg[4] & 0xFF) << 8) | (msg[5] & 0xFF);
         if (qdCount < 1) return null;
         int pos = 12;
         StringBuilder name = new StringBuilder(64);
-        while (pos < msg.length) {
+        while (pos < len) {
             int labelLen = msg[pos++] & 0xFF;
             if (labelLen == 0) break;
-            if ((labelLen & 0xC0) != 0 || pos + labelLen > msg.length) return null;
+            if ((labelLen & 0xC0) != 0 || pos + labelLen > len) return null;
             if (name.length() > 0) name.append('.');
             for (int i = 0; i < labelLen; i++) {
                 name.append((char) (msg[pos++] & 0xFF));
             }
         }
-        if (pos + 4 > msg.length) return null;
+        if (pos + 4 > len) return null;
         int qtype = ((msg[pos] & 0xFF) << 8) | (msg[pos + 1] & 0xFF);
         return new Question(name.toString().toLowerCase(Locale.ROOT), qtype);
     }

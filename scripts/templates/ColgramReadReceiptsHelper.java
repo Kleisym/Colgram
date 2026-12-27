@@ -373,6 +373,12 @@ public final class ColgramReadReceiptsHelper {
                 int date = 0;
                 if (obj instanceof TLRPC.TL_readParticipantDate) {
                     TLRPC.TL_readParticipantDate pd = (TLRPC.TL_readParticipantDate) obj;
+                    if (pd.user_id > 0L && pd.date > 0) {
+                        ColgramPresenceMonitorEngine.dispatchObservedWithVipAlert(
+                                currentAccount, pd.user_id, pd.date,
+                                ConnectionsManager.colgramPeekCurrentTime(currentAccount),
+                                org.colgram.core.ColgramPresenceWatchlistStore.SRC_GROUP_READ, 0);
+                    }
                     peerId = pd.user_id;
                     date = pd.date;
                 } else if (obj instanceof Long) {
@@ -593,6 +599,12 @@ public final class ColgramReadReceiptsHelper {
                 }
             } else if (res instanceof TLRPC.TL_outboxReadDate) {
                 TLRPC.TL_outboxReadDate r = (TLRPC.TL_outboxReadDate) res;
+                if (r.date > 0 && dialogId > 0L) {
+                    ColgramPresenceMonitorEngine.dispatchObservedWithVipAlert(
+                            currentAccount, dialogId, r.date,
+                            ConnectionsManager.colgramPeekCurrentTime(currentAccount),
+                            org.colgram.core.ColgramPresenceWatchlistStore.SRC_READ_OUTBOX, 0);
+                }
                 out = new PrivateSeenResult(PrivateSeenResult.STATUS_OK, r.date, null, now);
                 prunePrivateCacheIfNeeded(now);
                 PRIVATE_CACHE.put(key, out);

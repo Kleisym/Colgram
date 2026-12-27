@@ -170,6 +170,7 @@ public final class MasqueH2Carrier {
     private volatile long lastTxMs;
     private volatile long lastPingAckMs = 0L;
     private volatile long pingSentAtMs = 0L;
+    private volatile boolean lastKnownForeground = true;
     private volatile long lastPingRttMs = -1L;
     private volatile long customPingIntervalMs = 0L;
     private volatile int appliedTcpKeepIdleSec = -1;
@@ -602,6 +603,7 @@ public final class MasqueH2Carrier {
     }
 
     public void checkWatchdog(long nowMs, boolean foreground, boolean hasActiveFlows, boolean allowIdlePing) {
+        this.lastKnownForeground = foreground;
         if (!open.get()) return;
 
         long wStart = writeInFlightSinceMs;
@@ -969,19 +971,46 @@ public final class MasqueH2Carrier {
         try { out.close(); } catch (Throwable ignored) {}
     }
 
+    /**
+     * Piggybacks an H2 PING into an active TX radio burst when idle RX has crossed 2/3 of the
+     * adaptive keepalive interval, avoiding a separate modem wake 15s later.
+     */
+    boolean maybePiggybackKeepalivePing(long nowMs, boolean foreground) {
+        if (!open.get() || pingSentAtMs > 0L) {
+            return false;
+        }
+        long thresholdMs = (effectivePingIntervalMs(foreground) * 2L) / 3L;
+        if (thresholdMs <= 0L) {
+            return false;
+        }
+        long lastRx = lastRxMs;
+        if (lastRx <= 0L || nowMs < lastRx || (nowMs - lastRx) < thresholdMs) {
+            return false;
+        }
+        long lastAck = lastPingAckMs;
+        if (lastAck > 0L && nowMs >= lastAck && (nowMs - lastAck) < thresholdMs) {
+            return false;
+        }
+        return true;
+    }
+
+    private static void writePingFrameInto(byte[] dst, int off, long tsMs) {
+        long t = Math.max(0L, tsMs);
+        writeH2FrameHeader(dst, off, 8, 0x6, 0x0, 0);
+        dst[off + 9] = PING_MAGIC_0;
+        dst[off + 10] = PING_MAGIC_1;
+        dst[off + 11] = (byte) ((t >>> 40) & 0xffL);
+        dst[off + 12] = (byte) ((t >>> 32) & 0xffL);
+        dst[off + 13] = (byte) ((t >>> 24) & 0xffL);
+        dst[off + 14] = (byte) ((t >>> 16) & 0xffL);
+        dst[off + 15] = (byte) ((t >>> 8) & 0xffL);
+        dst[off + 16] = (byte) (t & 0xffL);
+    }
+
     private void sendPingAt(long tsMs) {
         if (!open.get()) return;
-        long t = Math.max(0L, tsMs);
         byte[] frame = new byte[17];
-        writeH2FrameHeader(frame, 0, 8, 0x6, 0x0, 0);
-        frame[9] = PING_MAGIC_0;
-        frame[10] = PING_MAGIC_1;
-        frame[11] = (byte) ((t >>> 40) & 0xffL);
-        frame[12] = (byte) ((t >>> 32) & 0xffL);
-        frame[13] = (byte) ((t >>> 24) & 0xffL);
-        frame[14] = (byte) ((t >>> 16) & 0xffL);
-        frame[15] = (byte) ((t >>> 8) & 0xffL);
-        frame[16] = (byte) (t & 0xffL);
+        writePingFrameInto(frame, 0, tsMs);
         pingSentAtMs = tsMs;
         enqueuePrebuiltH2ControlFrame(frame);
     }
@@ -1322,6 +1351,12 @@ public final class MasqueH2Carrier {
                 }
 
                 long writeStartMs = monotonicMs();
+                if (wroteDataFrame && batchPos + 17 <= batchBuf.length
+                        && maybePiggybackKeepalivePing(writeStartMs, lastKnownForeground)) {
+                    writePingFrameInto(batchBuf, batchPos, writeStartMs);
+                    batchPos += 17;
+                    pingSentAtMs = writeStartMs;
+                }
                 writeInFlightSinceMs = writeStartMs;
                 try {
                     out.write(batchBuf, 0, batchPos);

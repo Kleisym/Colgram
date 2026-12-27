@@ -309,7 +309,7 @@ class KolitiSplitContractsTest(unittest.TestCase):
         self.assertIn("Colgram-${{ env.UPSTREAM_TAG }}.apk", yml)
         self.assertIn("Colgram-${{ env.UPSTREAM_TAG }}-Koliti.apk", yml)
         self.assertIn(
-            "if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')",
+            "if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call' || (github.event_name == 'push' && github.ref == 'refs/heads/main')",
             yml,
         )
         self.assertNotIn("github.event_name == 'schedule'", yml)

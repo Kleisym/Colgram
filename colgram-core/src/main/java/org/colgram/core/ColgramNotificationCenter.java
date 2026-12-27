@@ -454,6 +454,71 @@ public final class ColgramNotificationCenter {
     }
 
     /**
+     * Posts a per-user VIP presence alert. Bypasses global {@code masterEnabled == false} because
+     * the user explicitly opted in per person inside their profile, while still honoring active-chat
+     * suppression, quiet hours, passcode/secret redaction, and Android notification permissions.
+     */
+    public static void notifyVipPresence(
+            int account,
+            long userId,
+            String userName,
+            byte source,
+            int eventSec,
+            int durationSec) {
+        try {
+            if (userId <= 0L) return;
+            Context ctx = appContext;
+            if (ctx == null) return;
+            int resolvedAccount = normalizeAccount(account);
+            if (isActiveDialogMatch(resolvedAccount, userId)) {
+                return;
+            }
+            if (!areAndroidNotificationsEnabled(ctx) || !hasPostNotificationsPermission(ctx)) {
+                return;
+            }
+            int hourOfDay = Calendar.getInstance().get(Calendar.HOUR_OF_DAY);
+            boolean inQuiet = ColgramNotificationPrefs.isInQuietHours(
+                    hourOfDay,
+                    ColgramNotificationPrefs.isQuietHoursEnabled(),
+                    ColgramNotificationPrefs.getQuietStartHour(),
+                    ColgramNotificationPrefs.getQuietEndHour());
+            if (inQuiet && ColgramNotificationPrefs.isQuietSuppressCompletely()) {
+                return;
+            }
+            int effectiveStyle = inQuiet
+                    ? ColgramNotificationPrefs.STYLE_SILENT
+                    : ColgramNotificationPrefs.getDisplayStyle();
+            boolean effectiveSound = !inQuiet
+                    && effectiveStyle != ColgramNotificationPrefs.STYLE_SILENT
+                    && ColgramNotificationPrefs.isSoundEnabled();
+            int effectiveVib = (!inQuiet && effectiveStyle != ColgramNotificationPrefs.STYLE_SILENT)
+                    ? ColgramNotificationPrefs.getVibrationMode()
+                    : ColgramNotificationPrefs.VIBRATION_OFF;
+
+            String cleanName = cleanText(userName);
+            String title = cleanName.isEmpty() ? "Контакт в сети" : cleanName;
+            String body = ColgramPresenceWatchlistStore.labelForSource(source, durationSec, true);
+            boolean appLocked = isAppPasscodeLocked();
+            String[] safePair = redactForPrivacy(userId, title, body, appLocked);
+
+            int notificationId = EVENT_NOTIFICATION_ID_BASE
+                    + Math.floorMod(NEXT_ID_SEQ.getAndIncrement(), EVENT_NOTIFICATION_ID_SPAN);
+            postNotification(
+                    ctx,
+                    notificationId,
+                    resolvedAccount,
+                    userId,
+                    safePair[0],
+                    safePair[1],
+                    effectiveStyle,
+                    effectiveSound,
+                    effectiveVib,
+                    appLocked);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /**
      * Immediately posts a preview notification using the user's current style, sound, vibration,
      * lockscreen privacy, preview, and grouping settings (bypassing master, quiet hours, and cooldown).
      * Returns {@code true} if delivered to Android's NotificationManager.

@@ -391,7 +391,7 @@ class CiWorkflowAndLocalScriptsTest(unittest.TestCase):
             "2147483648",
             "Colgram-${{ env.UPSTREAM_TAG }}.apk",
             "Colgram-${{ env.UPSTREAM_TAG }}-Koliti.apk",
-            "if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')",
+            "if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call' || (github.event_name == 'push' && github.ref == 'refs/heads/main')",
             "telegram_version:",
             "APP_VERSION_NAME=",
             "verify-privacy.py",

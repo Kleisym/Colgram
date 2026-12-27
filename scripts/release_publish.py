@@ -23,6 +23,7 @@ import urllib.request
 
 DEFAULT_REPO = "Kleisym/Colgram"
 DEFAULT_MODELS_TAG = "koliti-models-v3"
+DEFAULT_NATIVE_BUNDLES_TAG = "telegram-native-bundles"
 VOICE_PACK_NAME = "koliti-voice-pack-v3.tar.gz"
 DEFAULT_BYPASS_PC_DIST = Path(r"F:\brom\BypassPC\dist")
 
@@ -275,7 +276,7 @@ def is_remote_manifest_safe_to_prune(remote_apk_url: str, keep_tag: str, delete_
 
 
 def _prune_legacy_releases_and_tags(repo: str, keep_tag: str, token: str, dry_run: bool, require_safe: bool) -> int:
-    keep = {keep_tag, DEFAULT_MODELS_TAG}
+    keep = {keep_tag, DEFAULT_MODELS_TAG, DEFAULT_NATIVE_BUNDLES_TAG}
     all_releases = _gh_paginated(f"https://api.github.com/repos/{repo}/releases", token)
     all_tags = _gh_paginated(f"https://api.github.com/repos/{repo}/tags", token)
     to_remove_releases = legacy_tags_to_delete(all_releases, keep)

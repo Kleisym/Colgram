@@ -3727,7 +3727,8 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         )
         open_new = (
             open_old + "\n"
-            '            database.executeFast("PRAGMA synchronous = FULL").stepThis().dispose();\n'
+            '            database.executeFast("PRAGMA wal_autocheckpoint = 2000").stepThis().dispose();\n'
+            '            database.executeFast("PRAGMA synchronous = NORMAL").stepThis().dispose();\n'
             '            database.executeFast("PRAGMA mmap_size = 0").stepThis().dispose();\n'
             '            database.executeFast("PRAGMA cache_size = -16384").stepThis().dispose();\n'
             '            database.executeFast("PRAGMA busy_timeout = 5000").stepThis().dispose();'
@@ -3740,7 +3741,8 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         )
         rec_new = (
             rec_old + "\n"
-            '                database.executeFast("PRAGMA synchronous = FULL").stepThis().dispose();\n'
+            '                database.executeFast("PRAGMA wal_autocheckpoint = 2000").stepThis().dispose();\n'
+            '                database.executeFast("PRAGMA synchronous = NORMAL").stepThis().dispose();\n'
             '                database.executeFast("PRAGMA mmap_size = 0").stepThis().dispose();\n'
             '                database.executeFast("PRAGMA cache_size = -16384").stepThis().dispose();\n'
             '                database.executeFast("PRAGMA busy_timeout = 5000").stepThis().dispose();'
@@ -3749,18 +3751,43 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         if open_new not in updated and open_old in updated:
             updated = updated.replace(open_old, open_new, 1)
         elif (
+            '            database.executeFast("PRAGMA synchronous = FULL").stepThis().dispose();\n'
+            '            database.executeFast("PRAGMA mmap_size = 0").stepThis().dispose();'
+        ) in updated:
+            updated = updated.replace(
+                '            database.executeFast("PRAGMA synchronous = FULL").stepThis().dispose();\n'
+                '            database.executeFast("PRAGMA mmap_size = 0").stepThis().dispose();',
+                '            database.executeFast("PRAGMA wal_autocheckpoint = 2000").stepThis().dispose();\n'
+                '            database.executeFast("PRAGMA synchronous = NORMAL").stepThis().dispose();\n'
+                '            database.executeFast("PRAGMA mmap_size = 0").stepThis().dispose();',
+                1,
+            )
+        elif (
             '            database.executeFast("PRAGMA synchronous = NORMAL").stepThis().dispose();\n'
             '            database.executeFast("PRAGMA mmap_size = 67108864").stepThis().dispose();'
         ) in updated:
             updated = updated.replace(
                 '            database.executeFast("PRAGMA synchronous = NORMAL").stepThis().dispose();\n'
                 '            database.executeFast("PRAGMA mmap_size = 67108864").stepThis().dispose();',
-                '            database.executeFast("PRAGMA synchronous = FULL").stepThis().dispose();\n'
+                '            database.executeFast("PRAGMA wal_autocheckpoint = 2000").stepThis().dispose();\n'
+                '            database.executeFast("PRAGMA synchronous = NORMAL").stepThis().dispose();\n'
                 '            database.executeFast("PRAGMA mmap_size = 0").stepThis().dispose();',
                 1,
             )
         if rec_new not in updated and rec_old in updated:
             updated = updated.replace(rec_old, rec_new, 1)
+        elif (
+            '                database.executeFast("PRAGMA synchronous = FULL").stepThis().dispose();\n'
+            '                database.executeFast("PRAGMA mmap_size = 0").stepThis().dispose();'
+        ) in updated:
+            updated = updated.replace(
+                '                database.executeFast("PRAGMA synchronous = FULL").stepThis().dispose();\n'
+                '                database.executeFast("PRAGMA mmap_size = 0").stepThis().dispose();',
+                '                database.executeFast("PRAGMA wal_autocheckpoint = 2000").stepThis().dispose();\n'
+                '                database.executeFast("PRAGMA synchronous = NORMAL").stepThis().dispose();\n'
+                '                database.executeFast("PRAGMA mmap_size = 0").stepThis().dispose();',
+                1,
+            )
         elif (
             '                database.executeFast("PRAGMA synchronous = NORMAL").stepThis().dispose();\n'
             '                database.executeFast("PRAGMA mmap_size = 67108864").stepThis().dispose();'
@@ -3768,7 +3795,8 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             updated = updated.replace(
                 '                database.executeFast("PRAGMA synchronous = NORMAL").stepThis().dispose();\n'
                 '                database.executeFast("PRAGMA mmap_size = 67108864").stepThis().dispose();',
-                '                database.executeFast("PRAGMA synchronous = FULL").stepThis().dispose();\n'
+                '                database.executeFast("PRAGMA wal_autocheckpoint = 2000").stepThis().dispose();\n'
+                '                database.executeFast("PRAGMA synchronous = NORMAL").stepThis().dispose();\n'
                 '                database.executeFast("PRAGMA mmap_size = 0").stepThis().dispose();',
                 1,
             )
@@ -3884,8 +3912,8 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
     patch_file_fn(
         msgs_storage,
         patch_messages_storage_pragmas,
-        "// COLGRAM_CG70_DB_OPEN_SENTINEL_V2 = 1",
-        "MessagesStorage.java SQLite safe WAL/mmap=0/FULL/cache/busy_timeout PRAGMAs + 2-strike open sentinel v2 (CG68/CG70)",
+        'database.executeFast("PRAGMA wal_autocheckpoint = 2000")',
+        "MessagesStorage.java SQLite safe WAL/mmap=0/NORMAL/wal_autocheckpoint=2000/cache/busy_timeout PRAGMAs + 2-strike open sentinel v2 (CG68/CG70/CG71)",
     )
 
     # =========================================================================

@@ -2996,7 +2996,7 @@ def inject_hooks(repo_path):
         template_dir = os.path.join(os.path.dirname(__file__), "templates")
         ui_dest_dir = os.path.join(repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui")
         os.makedirs(ui_dest_dir, exist_ok=True)
-        for name in ["ColgramUiKit.java", "ColgramMenuChrome.java", "ColgramAeroStyler.java", "ColgramAdaptiveHz.java", "ColgramGlobalOrbController.java", "ColgramAiOrbView.java", "ColgramAiChatBridge.java", "ColgramAiSheet.java", "ColgramAiActivity.java", "ColgramSettingsActivity.java", "ColgramPreLoginCloakSheet.java", "ColgramLoginPayHelper.java", "ColgramDefenderActivity.java", "ColgramCallRoutes.java", "ColgramBrowserRoutes.java", "ColgramPluginsActivity.java", "ColgramTempMailActivity.java", "ColgramVersionsActivity.java", "ColgramEditHistorySheet.java", "ColgramAntiSpamActivity.java", "ColgramFloatWindowManager.java", "ColgramFilesActivity.java", "ColgramAutoReplyActivity.java", "ColgramAccountSwitcherHelper.java", "ColgramVideoWallpaperView.java", "ColgramDesignStudioActivity.java", "ColgramGlobalSearchView.java", "ColgramQuickBarView.java", "ColgramBottomBarConfig.java", "ColgramBottomBarController.java", "ColgramNewsFeedActivity.java", "ColgramBroadcastActivity.java", "ColgramNotificationsActivity.java", "ColgramMessageSeenSheet.java", "ColgramPremiumActivity.java", "ColgramNativeTagsBridge.java", "ColgramReadReceiptsHelper.java", "ColgramPostButtonsBridge.java", "ColgramPostButtonsSheet.java", "ColgramLocalProfileHelper.java", "ColgramLocalProfileActivity.java", "ColgramFakeChatListActivity.java", "ColgramFakeChatActivity.java", "ColgramAntiReactionsHelper.java", "ColgramGuideStageView.java", "ColgramGuideSheet.java", "ColgramSpotlightOverlay.java"]:
+        for name in ["ColgramUiKit.java", "ColgramMenuChrome.java", "ColgramAeroStyler.java", "ColgramAdaptiveHz.java", "ColgramGlobalOrbController.java", "ColgramAiOrbView.java", "ColgramAiChatBridge.java", "ColgramAiSheet.java", "ColgramAiActivity.java", "ColgramSettingsActivity.java", "ColgramPreLoginCloakSheet.java", "ColgramLoginPayHelper.java", "ColgramDefenderActivity.java", "ColgramCallRoutes.java", "ColgramBrowserRoutes.java", "ColgramPluginsActivity.java", "ColgramTempMailActivity.java", "ColgramVersionsActivity.java", "ColgramEditHistorySheet.java", "ColgramAntiSpamActivity.java", "ColgramFloatWindowManager.java", "ColgramFilesActivity.java", "ColgramAutoReplyActivity.java", "ColgramAccountSwitcherHelper.java", "ColgramVideoWallpaperView.java", "ColgramDesignStudioActivity.java", "ColgramGlobalSearchView.java", "ColgramQuickBarView.java", "ColgramBottomBarConfig.java", "ColgramBottomBarController.java", "ColgramNewsFeedActivity.java", "ColgramBroadcastActivity.java", "ColgramNotificationsActivity.java", "ColgramMessageSeenSheet.java", "ColgramPremiumActivity.java", "ColgramNativeTagsBridge.java", "ColgramReadReceiptsHelper.java", "ColgramPresenceMonitorEngine.java", "ColgramPresenceMonitorSheet.java", "ColgramPostButtonsBridge.java", "ColgramPostButtonsSheet.java", "ColgramLocalProfileHelper.java", "ColgramLocalProfileActivity.java", "ColgramFakeChatListActivity.java", "ColgramFakeChatActivity.java", "ColgramAntiReactionsHelper.java", "ColgramGuideStageView.java", "ColgramGuideSheet.java", "ColgramSpotlightOverlay.java"]:
             src_t = os.path.join(template_dir, name)
             dst_t = os.path.join(ui_dest_dir, name)
             if os.path.exists(src_t):
@@ -8598,6 +8598,8 @@ def sync_colgram_extra_templates_and_assets(repo_path, root_dir, koliti_enabled=
         "ColgramGuideStageView.java",
         "ColgramGuideSheet.java",
         "ColgramSpotlightOverlay.java",
+        "ColgramPresenceMonitorEngine.java",
+        "ColgramPresenceMonitorSheet.java",
     ):
         if not koliti_enabled and name in koliti_stubbed_ui:
             continue
@@ -23919,6 +23921,8 @@ def main():
     inject_cg65_antiping_patches(target_repo, eol_patch_fn=_patch_file_eol)
     from cg69_avatar_reliability_patches import apply as inject_cg69_avatar_reliability_patches
     inject_cg69_avatar_reliability_patches(target_repo, eol_patch_fn=_patch_file_eol)
+    from cg71_presence_power_patches import apply as inject_cg71_presence_power_patches
+    inject_cg71_presence_power_patches(target_repo, eol_patch_fn=_patch_file_eol)
     _cg65_mc_superseded = (
         ("MessagesController.getChannelDifference seed observed presence & pre-filter mentions before UI dispatch (CG30)", "COLGRAM_CG65_ANTIPING_CHDIFF_CHATS = 1"),
         ("MessagesController.getDifference seed observed presence & pre-filter mentions before UI dispatch (CG30)", "COLGRAM_CG65_ANTIPING_DIFF_CHATS_CALL = 1"),

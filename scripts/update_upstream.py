@@ -567,6 +567,29 @@ def inspect_upstream_status(
     return report
 
 
+def parse_gitmodules_submodules(tg_repo: str) -> List[str]:
+    """Parse safe submodule paths from a Telegram checkout's .gitmodules file."""
+    gitmodules = os.path.join(tg_repo, ".gitmodules")
+    if not os.path.isfile(gitmodules):
+        return []
+    paths: List[str] = []
+    seen = set()
+    with open(gitmodules, "r", encoding="utf-8", errors="ignore") as fh:
+        for line in fh:
+            m = re.match(r"^\s*path\s*=\s*(.+?)\s*$", line)
+            if not m:
+                continue
+            rel = m.group(1).replace("\\", "/").strip()
+            if not rel or rel.startswith("/") or ".." in rel.split("/"):
+                continue
+            if not re.match(r"^[A-Za-z0-9._/\-]+$", rel):
+                continue
+            if rel not in seen:
+                seen.add(rel)
+                paths.append(rel)
+    return paths
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Check DrKLO/Telegram upstream releases for Colgram")
     parser.add_argument("--repo-root", default=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -574,6 +597,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--upstream-repo", default=DEFAULT_UPSTREAM_REPO)
     parser.add_argument("--remote-tag", default=None, help="Override remote tag (offline check)")
     parser.add_argument("--resolve-ref", default=None, help="Resolve a tag/version/SHA into a checkoutable ref")
+    parser.add_argument("--parse-submodules", default=None, help="Parse .gitmodules submodule paths from a Telegram checkout")
     parser.add_argument("--check", action="store_true", help="Also run colgram-check.py --syntax --core")
     parser.add_argument(
         "--scan-gates",
@@ -588,6 +612,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--json", action="store_true", help="Print structured JSON output")
     parser.add_argument("--markdown-out", default=None, help="Write Markdown summary report to path")
     args = parser.parse_args(argv)
+
+    if args.parse_submodules is not None:
+        submodules = parse_gitmodules_submodules(args.parse_submodules)
+        if args.json:
+            print(json.dumps(submodules))
+        else:
+            print(" ".join(submodules))
+        return 0
 
     if args.resolve_ref is not None:
         resolved = resolve_upstream_ref(args.resolve_ref, repo=args.upstream_repo)

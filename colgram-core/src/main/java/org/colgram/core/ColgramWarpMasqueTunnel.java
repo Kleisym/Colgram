@@ -3181,8 +3181,8 @@ private static volatile String udpRelay;
                     if (f == null) continue;
                     long dl = f.nextTimerDeadlineMs(now);
                     if (dl != Long.MIN_VALUE) {
-                        long rem = Math.max(BRIDGE_TIMER_TICK_MS,
-                                Math.min(BRIDGE_TIMER_MAX_FLOW_DELAY_MS, dl - now));
+                        // CG71: unclamp idle flow timer so quiet flows sleep until their real deadline
+                        long rem = Math.max(BRIDGE_TIMER_TICK_MS, dl - now);
                         if (rem < best) best = rem;
                     }
                 }
@@ -4317,7 +4317,33 @@ private static volatile String udpRelay;
                     if (b0.isOpen() && b0.hasSurvivedStabilityAt(now)) {
                         confirmCarrierHealth(b0, true);
                     }
-                    b0.checkWatchdogAt(now);
+                    // CG71: tear down idle bulkCarrier off-lock with zero reconnect churn (60s FG / 15s BG)
+                    boolean bulkHasFlows = false;
+                    if (!tcpFlows.isEmpty()) {
+                        for (MasqueTcpFlow f : tcpFlows.values()) {
+                            if (f != null && f.carrier == b0 && !f.isClosed()) {
+                                bulkHasFlows = true;
+                                break;
+                            }
+                        }
+                    }
+                    long bulkIdleLimitMs = isScreenInteractiveNow() ? 60_000L : 15_000L;
+                    long bulkLastRx = b0.lastRxFrameAtMs();
+                    if (!bulkHasFlows && bulkLastRx > 0L && now >= bulkLastRx && (now - bulkLastRx) >= bulkIdleLimitMs) {
+                        H2Carrier idleBulk = null;
+                        synchronized (carrierLock) {
+                            if (bulkCarrier == b0) {
+                                bulkCarrierEpoch.incrementAndGet();
+                                idleBulk = bulkCarrier;
+                                bulkCarrier = null;
+                            }
+                        }
+                        if (idleBulk != null) {
+                            idleBulk.forceCloseOnStall("idle-bulk-teardown");
+                        }
+                    } else {
+                        b0.checkWatchdogAt(now);
+                    }
                 }
                 if (!tcpFlows.isEmpty()) {
                     for (MasqueTcpFlow f : tcpFlows.values()) {

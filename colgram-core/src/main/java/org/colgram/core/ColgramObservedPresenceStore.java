@@ -30,6 +30,7 @@ public final class ColgramObservedPresenceStore {
     public static final int MAX_FUTURE_SKEW_SEC = 120;
     public static final int JUST_NOW_WINDOW_SEC = 90;
     public static final int RELATIVE_MINUTES_WINDOW_SEC = 3600;
+    public static final int RECENTLY_FRESHNESS_MAX_AGE_SEC = 7 * 86400;
     /** Legacy constant retained for binary/test compatibility; runtime persistence uses 60s/120s adaptive coalescing with >=5s minimum burst window. */
     public static final long PERSIST_DEBOUNCE_MS = 30_000L;
     public static final long MIN_COALESCE_WINDOW_MS = 5_000L;
@@ -38,6 +39,7 @@ public final class ColgramObservedPresenceStore {
 
     private static final Object STORE_LOCK = new Object();
     private static final ConcurrentHashMap<Long, Integer> FAST_CACHE = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Long, Byte> LAST_SOURCE = new ConcurrentHashMap<>();
     private static final LinkedHashMap<Long, Integer> LRU_ORDER =
             new LinkedHashMap<>(256, 0.75f, true);
     private static final ScheduledExecutorService PERSIST_EXECUTOR = createIdleExpiringPersistExecutor();
@@ -96,6 +98,16 @@ public final class ColgramObservedPresenceStore {
      * iff the user's stored timestamp strictly advanced (useful for triggering UI status refresh).
      */
     public static boolean recordObservedActivityIfNewer(Context ctx, long userId, int unixSec, int nowSec) {
+        return recordObservedActivityWithSource(
+                ctx, userId, unixSec, nowSec, ColgramPresenceWatchlistStore.SRC_UNKNOWN);
+    }
+
+    /**
+     * Source-tagged observed activity recorder. Keeps O(1) lock-free reads and forwards to
+     * {@link ColgramPresenceWatchlistStore} only when {@code userId} is on the VIP watchlist.
+     */
+    public static boolean recordObservedActivityWithSource(
+            Context ctx, long userId, int unixSec, int nowSec, byte source) {
         if (userId <= 0L || unixSec <= 0) {
             return false;
         }
@@ -103,8 +115,18 @@ public final class ColgramObservedPresenceStore {
             return false;
         }
         ensureLoaded(ctx);
+        if (source != ColgramPresenceWatchlistStore.SRC_UNKNOWN
+                && ColgramPresenceWatchlistStore.isVip(userId)) {
+            ColgramPresenceWatchlistStore.onObservedEvent(ctx, userId, unixSec, nowSec, source, 0);
+        }
         Integer curFast = FAST_CACHE.get(userId);
         if (curFast != null && curFast >= unixSec) {
+            if (curFast == unixSec && source != ColgramPresenceWatchlistStore.SRC_UNKNOWN) {
+                Byte prevSrc = LAST_SOURCE.get(userId);
+                if (prevSrc == null || prevSrc == ColgramPresenceWatchlistStore.SRC_UNKNOWN) {
+                    LAST_SOURCE.put(userId, source);
+                }
+            }
             return false;
         }
         synchronized (STORE_LOCK) {
@@ -115,6 +137,9 @@ public final class ColgramObservedPresenceStore {
             }
             LRU_ORDER.put(userId, unixSec);
             FAST_CACHE.put(userId, unixSec);
+            if (source != ColgramPresenceWatchlistStore.SRC_UNKNOWN) {
+                LAST_SOURCE.put(userId, source);
+            }
             while (LRU_ORDER.size() > MAX_ENTRIES) {
                 Iterator<Map.Entry<Long, Integer>> it = LRU_ORDER.entrySet().iterator();
                 if (!it.hasNext()) {
@@ -123,6 +148,7 @@ public final class ColgramObservedPresenceStore {
                 Map.Entry<Long, Integer> eldest = it.next();
                 it.remove();
                 FAST_CACHE.remove(eldest.getKey());
+                LAST_SOURCE.remove(eldest.getKey());
             }
             dirtyPendingPersist = true;
             if (ctx != null) {
@@ -172,6 +198,27 @@ public final class ColgramObservedPresenceStore {
         if (snapshot != null) {
             writeSnapshotSafe(targetCtx, snapshot);
         }
+    }
+
+    /** Returns the latest recorded {@link ColgramPresenceWatchlistStore} source byte for {@code userId}. */
+    public static byte getObservedLastSource(long userId) {
+        if (userId <= 0L) return ColgramPresenceWatchlistStore.SRC_UNKNOWN;
+        Byte src = LAST_SOURCE.get(userId);
+        return src != null ? src.byteValue() : ColgramPresenceWatchlistStore.SRC_UNKNOWN;
+    }
+
+    /**
+     * Freshness guard for compact list/subtitle rendering: prevents ancient (>7d) SQLite backfill
+     * timestamps from overwriting Telegram's guaranteed {@code <=3d} {@code TL_userStatusRecently}.
+     */
+    public static boolean isObservedFreshForStatus(int statusExpires, int observedSec, int nowSec) {
+        if (observedSec <= 0) return false;
+        if ((statusExpires == -100 || statusExpires == -1000)
+                && nowSec > 0
+                && (nowSec - observedSec) > RECENTLY_FRESHNESS_MAX_AGE_SEC) {
+            return false;
+        }
+        return true;
     }
 
     /**
@@ -297,6 +344,7 @@ public final class ColgramObservedPresenceStore {
             pendingPersistContext = null;
             LRU_ORDER.clear();
             FAST_CACHE.clear();
+            LAST_SOURCE.clear();
             loadedFromPrefs = false;
             testPrefsOverride = null;
             lastPersistElapsedMs = 0L;
@@ -374,6 +422,7 @@ public final class ColgramObservedPresenceStore {
             Map.Entry<Long, Integer> eldest = it.next();
             it.remove();
             FAST_CACHE.remove(eldest.getKey());
+            LAST_SOURCE.remove(eldest.getKey());
         }
     }
 

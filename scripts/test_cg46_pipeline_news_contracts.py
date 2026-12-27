@@ -172,7 +172,8 @@ class Cg46PipelineNewsContractsTest(unittest.TestCase):
         self.assertEqual(ms.count('PRAGMA secure_delete = OFF'), 2)
         self.assertIn("// colgram-cg46-fast-sqlite-wal", ms)
         self.assertIn("PRAGMA journal_mode = WAL", ms)
-        self.assertIn("PRAGMA synchronous = FULL", ms)
+        self.assertIn("PRAGMA synchronous = NORMAL", ms)
+        self.assertIn("PRAGMA wal_autocheckpoint = 2000", ms)
         self.assertIn("// colgram-cg46-fast-spam-prefilter", ms)
 
         nc = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/messenger/NotificationsController.java")

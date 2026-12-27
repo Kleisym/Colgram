@@ -47,6 +47,7 @@ public final class MasqueTcpFlow {
     public static final int DELAYED_ACK_SEG_THRESHOLD = 4;
     public static final long DELAYED_ACK_TIMEOUT_MS = 25L;
     public static final long IDLE_REAP_MS = 600_000L;
+    public static final long TELEGRAM_PUSH_IDLE_REAP_MS = 1_800_000L;
     public static final long HALF_CLOSED_REAP_MS = 20_000L;
     public static final long ORPHAN_HANDSHAKE_TTL_MS = 15_000L;
 
@@ -197,6 +198,7 @@ public final class MasqueTcpFlow {
     private final int srcPort;
     private final int dstPort;
     private final boolean bulk;
+    private final long idleReapMs;
     private final FlowKey flowKeyObj;
     private final long flowKey;
     private final FlowListener listener;
@@ -281,6 +283,12 @@ public final class MasqueTcpFlow {
         this.srcPort = srcPort & 0xFFFF;
         this.dstPort = dstPort & 0xFFFF;
         this.bulk = bulk;
+        this.idleReapMs = (!this.bulk
+                && (this.ipv6
+                    ? MasqueTelegramNat64.isTelegramDcIpv6(this.dstIp, 0)
+                    : MasqueTelegramNat64.isTelegramDcIpv4(this.dstIp, 0)))
+                ? TELEGRAM_PUSH_IDLE_REAP_MS
+                : IDLE_REAP_MS;
         this.flowKeyObj = new FlowKey(this.dstIp, 0, this.dstIp.length, this.dstPort, this.srcPort);
         this.flowKey = this.ipv6
                 ? (((long) this.flowKeyObj.hashCode() << 32)
@@ -742,7 +750,7 @@ public final class MasqueTcpFlow {
                     long rem = (createdAtMs + ORPHAN_HANDSHAKE_TTL_MS) - nowMs;
                     nextDelayMs = Math.max(75L, rem);
                 }
-            } else if ((nowMs >= lastActivityMs && (nowMs - lastActivityMs) >= IDLE_REAP_MS)
+            } else if ((nowMs >= lastActivityMs && (nowMs - lastActivityMs) >= idleReapMs)
                     || ((finSent || rxEof) && halfClosedSinceMs > 0L
                     && nowMs >= halfClosedSinceMs && (nowMs - halfClosedSinceMs) >= HALF_CLOSED_REAP_MS)) {
                 closeReason = (finSent || rxEof) ? "half-closed-timeout" : "idle-timeout";
@@ -801,7 +809,7 @@ public final class MasqueTcpFlow {
                 }
                 if (!removeFlow) {
                     fastNeeded = !txUnacked.isEmpty() || pendingAckSegs > 0;
-                    long idleRem = Math.max(1_000L, (lastActivityMs + IDLE_REAP_MS) - nowMs);
+                    long idleRem = Math.max(1_000L, (lastActivityMs + idleReapMs) - nowMs);
                     nextDelayMs = idleRem;
                     if ((finSent || rxEof) && halfClosedSinceMs > 0L) {
                         long hcRem = Math.max(250L, (halfClosedSinceMs + HALF_CLOSED_REAP_MS) - nowMs);

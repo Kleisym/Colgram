@@ -260,8 +260,12 @@ class Cg24SyncAuthContractsTest(unittest.TestCase):
             self.assertIn("// Colgram S4: durable retry queue across >1.5s reconnect gaps", mc)
             self.assertIn("ColgramLocalReadStore.clearDialog(ApplicationLoader.applicationContext, currentAccount, did);", mc)
             self.assertIn("(chat.kicked || chat instanceof TLRPC.TL_channelForbidden)", mc)
-            # MF-1b Observed Last Seen hooks in MessagesController & LocaleController
-            self.assertGreaterEqual(mc.count("ColgramObservedPresenceStore.recordObservedActivity("), 7)
+            # MF-1b / CG71 Observed Last Seen hooks in MessagesController & LocaleController
+            self.assertGreaterEqual(
+                mc.count("ColgramObservedPresenceStore.recordObservedActivity(")
+                + mc.count("ColgramPresenceMonitorEngine.dispatchObservedWithVipAlert("),
+                7,
+            )
             lc = snap1["TMessagesProj/src/main/java/org/telegram/messenger/LocaleController.java"].decode("utf-8")
             self.assertIn("ColgramConfig.isObservedLastSeenEnabled()", lc)
             self.assertIn("ColgramObservedPresenceStore.isHiddenStatus(user.status.expires)", lc)

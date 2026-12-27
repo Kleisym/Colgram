@@ -197,6 +197,7 @@ public class ColgramSettingsActivity extends BaseFragment {
     private int ghostOnlineRow;
     private int alwaysOnlineRow;
     private int observedLastSeenRow = -1;
+    private int presenceWatchlistRow = -1;
     private int stealthStoriesRow;
     private int hidePhoneLocalRow;
     private int contactSyncOptInRow;
@@ -661,6 +662,7 @@ public class ColgramSettingsActivity extends BaseFragment {
         ghostOnlineRow = -1;
         alwaysOnlineRow = -1;
         observedLastSeenRow = -1;
+        presenceWatchlistRow = -1;
         stealthStoriesRow = -1;
         hidePhoneLocalRow = -1;
         contactSyncOptInRow = -1;
@@ -800,6 +802,7 @@ public class ColgramSettingsActivity extends BaseFragment {
             ghostOnlineRow = rowCount++;
             alwaysOnlineRow = rowCount++;
             observedLastSeenRow = rowCount++;
+            presenceWatchlistRow = rowCount++;
             stealthStoriesRow = rowCount++;
             antiDeleteRow = rowCount++;
             antiDeleteSelfRow = rowCount++;
@@ -1633,6 +1636,9 @@ public class ColgramSettingsActivity extends BaseFragment {
                 org.telegram.messenger.NotificationCenter.getInstance(currentAccount).postNotificationName(
                         org.telegram.messenger.NotificationCenter.updateInterfaces,
                         org.telegram.messenger.MessagesController.UPDATE_MASK_STATUS);
+            } else if (position == presenceWatchlistRow) {
+                ColgramPresenceMonitorSheet.showWatchlistManager(this, currentAccount);
+                return;
             } else if (position == stealthStoriesRow) {
                 boolean val = !ColgramConfig.isStealthStoriesEnabled();
                 ColgramConfig.setStealthStoriesEnabled(val);
@@ -3607,7 +3613,7 @@ public class ColgramSettingsActivity extends BaseFragment {
             int position = holder.getAdapterPosition();
             return position == cloakEnabledRow || position == cloakModelRow || position == sessionHygieneRow ||
                    position == antiDeleteRow || position == antiDeleteSelfRow || position == antiDeleteHighlightRow || position == antiDeleteWipeRow || position == preserveMediaRow || position == antiDeleteMaxMediaRow || position == antiDeleteGroupsChannelsMediaRow || position == autoPinNeverExpireRow || position == editHistoryRow || position == autoHidePhoneRow || position == saveOneTimeMediaRow || position == hideScreenshotNotifyRow || position == forwardNoQuoteRow || position == showMessageSecondsRow || position == showMessageIdRow ||
-                   position == quickBarRow || position == bottomBarRow || position == colgramNotificationsRow || position == antiReactionsRow || position == maxAnonymityRow || position == ghostReadRow || position == ghostTypingRow || position == ghostOnlineRow || position == alwaysOnlineRow || position == observedLastSeenRow || position == stealthStoriesRow || position == hidePhoneLocalRow || position == contactSyncOptInRow || position == bypassFlagSecureRow || position == confirmCallsRow || position == confirmStickersRow || position == confirmLinksRow ||
+                   position == quickBarRow || position == bottomBarRow || position == colgramNotificationsRow || position == antiReactionsRow || position == maxAnonymityRow || position == ghostReadRow || position == ghostTypingRow || position == ghostOnlineRow || position == alwaysOnlineRow || position == observedLastSeenRow || position == presenceWatchlistRow || position == stealthStoriesRow || position == hidePhoneLocalRow || position == contactSyncOptInRow || position == bypassFlagSecureRow || position == confirmCallsRow || position == confirmStickersRow || position == confirmLinksRow ||
                    position == dohRow || position == builtinProxyRow || position == proxyBrowserRow || position == currentProxyRow || position == ipv6BypassRow || position == dcRemapRow || position == excludeStockTgFromVpnRow || position == filterOtherTgAppsRow ||
                    position == ownProxyRow || position == proxyStatusRow || position == relayUrlRow || position == autoProxyRow ||
                    position == sandboxStorageRow || position == accountVaultRow || position == accountExportImportRow || position == liveWallpaperRow || position == menuEffectsRow || position == alwaysBackgroundRow || position == pinnedBgNotificationRow || position == batteryAutostartRow || position == batteryExemptionStatusRow || position == settingsBackupRow ||
@@ -3678,7 +3684,7 @@ public class ColgramSettingsActivity extends BaseFragment {
             } else if (position == accountVaultRow || position == accountExportImportRow
                     || position == batteryAutostartRow
                     || position == postButtonsRow
-                    || position == antiSpamRow || position == colemailerBroadcastRow || position == tempMailRow || position == versionsRow) {
+                    || position == antiSpamRow || position == colemailerBroadcastRow || position == tempMailRow || position == versionsRow || position == presenceWatchlistRow) {
                 return 2; // TextSettingsCell
             } else if (position == specialSectionRow || position == vaultSectionRow ||
                        position == chatUiSectionRow || position == newsSectionRow || position == appearanceSectionRow ||
@@ -4200,6 +4206,10 @@ public class ColgramSettingsActivity extends BaseFragment {
                         ColgramMenuChrome.applySettingIcon(settingsCell, R.drawable.msg_download, ColgramMenuChrome.COLOR_EMERALD);
                         settingsCell.setTextAndValue("Версии и обновления Colgram",
                                 "открыть", false);
+                    } else if (position == presenceWatchlistRow) {
+                        ColgramMenuChrome.applySettingIcon(settingsCell, R.drawable.msg_online, ColgramMenuChrome.COLOR_INDIGO);
+                        settingsCell.setTextAndValue("Отслеживаемые контакты",
+                                org.colgram.core.ColgramPresenceWatchlistStore.getVipCount() + "/" + org.colgram.core.ColgramPresenceWatchlistStore.MAX_VIP_USERS, true);
                     } else if (position == postButtonsRow) {
                         ColgramMenuChrome.applySettingIcon(settingsCell, R.drawable.msg_bots, ColgramMenuChrome.COLOR_VIOLET);
                         ColgramPostButtonsStore.BotRecord bot = ColgramPostButtonsStore.getGlobalBot(getContext());

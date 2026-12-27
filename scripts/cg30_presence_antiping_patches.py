@@ -75,6 +75,7 @@ def _patch_eol_variants(
     label: str,
     patch_file_eol=None,
     marker: str = "",
+    superseded_marker: str | None = None,
 ) -> bool:
     """Apply an EOL-preserving, 2-pass idempotent replacement matching any known anchor variant."""
     if not os.path.isfile(path):
@@ -82,7 +83,8 @@ def _patch_eol_variants(
     norm, eol = _read_norm(path)
     new_norm = replacement.replace("\r\n", "\n")
     marker_norm = marker.replace("\r\n", "\n") if marker else ""
-    if (marker_norm and marker_norm in norm) or (new_norm and new_norm in norm):
+    sup_norm = superseded_marker.replace("\r\n", "\n") if superseded_marker else ""
+    if (sup_norm and sup_norm in norm) or (marker_norm and marker_norm in norm) or (new_norm and new_norm in norm):
         return False
     for anchor in anchors:
         old_norm = anchor.replace("\r\n", "\n")
@@ -682,13 +684,14 @@ def _patch_messages_controller(repo_path: str, patch_file_eol=None) -> None:
             "                        interfaceUpdateMask |= UPDATE_MASK_STATUS;\n"
             "                    }\n"
             "                    if (message.reactions != null && colgramRecordObservedFromReactions(message.reactions)) {\n"
+            "                        // colgram-cg30-newmsg-obs-status\n"
             "                        interfaceUpdateMask |= UPDATE_MASK_STATUS;\n"
             "                    }\n"
             "                }"
         ),
         "MessagesController TL_updateNewMessage refresh status & record message reactions (CG30)",
         patch_file_eol=patch_file_eol,
-        marker="if (message.reactions != null && colgramRecordObservedFromReactions(message.reactions)) {",
+        marker="// colgram-cg30-newmsg-obs-status",
     )
 
     # 2i. TL_updateEditMessage / TL_updateEditChannelMessage: refresh status on observed edit
@@ -760,6 +763,7 @@ def _patch_messages_controller(repo_path: str, patch_file_eol=None) -> None:
         "MessagesController TL_updateEditMessage refresh status on observed edit (CG30)",
         patch_file_eol=patch_file_eol,
         marker="ApplicationLoader.applicationContext, colgramEditAuthorId, colgramEditObsSec,\n                                    colgramSafeCurrentTimeSec());\n                            interfaceUpdateMask |= UPDATE_MASK_STATUS;",
+        superseded_marker="// COLGRAM_CG71_EDITMSG_DISPATCH = 1",
     )
 
     # 2j. TL_updateMessageReactions: record real-time reacting user timestamps

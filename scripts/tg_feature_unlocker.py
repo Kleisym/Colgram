@@ -99,6 +99,12 @@ APP_CONFIG_CASE_RE = re.compile(r'\bcase\s+"([A-Za-z0-9_.-]+)"\s*:')
 APP_GLOBAL_OF_RE = re.compile(
     r'\b([A-Za-z_]\w*)\s*=\s*of(Boolean|Int|Long|Double|String|Time)\s*\(\s*"([A-Za-z0-9_.-]+)"\s*,\s*([^;]+?)\s*\)\s*;'
 )
+# Telegram 13.4.x+ AppGlobalConfig switched from ofX(...) to ConfigX.builder().name("...").build(...)
+APP_GLOBAL_BUILDER_RE = re.compile(
+    r'\b([A-Za-z_]\w*)\s*=\s*Config(Boolean|Int|Long|Double|String|Time)\.builder\(\)'
+    r'[^;]*?\.name\(\s*"([A-Za-z0-9_.-]+)"\s*\)([^;]*?);'
+)
+APP_GLOBAL_DEFAULT_VALUE_RE = re.compile(r"\.defaultValue\(\s*([^)]+?)\s*\)")
 FEATURE_KEY_HINT_RE = re.compile(
     r"(?:enabled|available|allowed|disabled|blocked|hide|display|posting|tab|feed|news|post|"
     r"search|limit|premium|promo|upsell|beta|experimental|passkey|edited|rich|recommend|similar)",
@@ -473,6 +479,27 @@ def scan_telegram_source(telegram_src: str) -> Dict[str, Any]:
         if is_app_global_config:
             for m in APP_GLOBAL_OF_RE.finditer(clean_text):
                 field_name, value_type, key, default_expr = m.group(1), m.group(2), m.group(3), " ".join(m.group(4).split())
+                line_no = clean_text.count("\n", 0, m.start()) + 1
+                raw_line = raw_lines[line_no - 1] if line_no - 1 < len(raw_lines) else ""
+                markers = UNLOCK_MARKER_RE.findall(raw_line)
+                _add_or_merge_gate(
+                    gates_by_id,
+                    rel_path=rel_path,
+                    symbol_or_key=key,
+                    gate_kind="app_config_key",
+                    line=line_no,
+                    unlocked_by=markers,
+                    extra={
+                        "source": f"AppGlobalConfig.{field_name}",
+                        "value_type": value_type,
+                        "default_value": default_expr,
+                        "feature_flag_hint": bool(FEATURE_KEY_HINT_RE.search(key)),
+                    },
+                )
+            for m in APP_GLOBAL_BUILDER_RE.finditer(clean_text):
+                field_name, value_type, key, tail = m.group(1), m.group(2), m.group(3), m.group(4)
+                dm = APP_GLOBAL_DEFAULT_VALUE_RE.search(tail)
+                default_expr = " ".join(dm.group(1).split()) if dm else ""
                 line_no = clean_text.count("\n", 0, m.start()) + 1
                 raw_line = raw_lines[line_no - 1] if line_no - 1 < len(raw_lines) else ""
                 markers = UNLOCK_MARKER_RE.findall(raw_line)

@@ -2127,19 +2127,20 @@ public final class ColgramMasqueVpnService extends VpnService {
         final int finalCustomPort = customPort;
         final org.colgram.core.net.MasqueH2Carrier.PacketHandler handlerBridge =
                 new org.colgram.core.net.MasqueH2Carrier.PacketHandler() {
+                    private final byte[] natInScratch = new byte[32767];
                     @Override
                     public void onInboundIpPacket(org.colgram.core.net.MasqueH2Carrier carrier,
                                                   byte[] pkt, int offset, int length) {
                         if (!running || v2Carrier != carrier || pkt == null || length < 20) return;
-                        byte[] natIn = v2TelegramNat.translateInbound(pkt, offset, length);
-                        byte[] writeBuf = (natIn != null) ? natIn : pkt;
-                        int writeOff = (natIn != null) ? 0 : offset;
-                        int writeLen = (natIn != null) ? natIn.length : length;
                         java.io.IOException writeError = null;
                         synchronized (v2TunWriteLock) {
                             if (!running || v2Carrier != carrier) return;
                             java.io.FileOutputStream out = v2TunOut;
                             if (out == null) return;
+                            int natInLen = v2TelegramNat.translateInboundInto(pkt, offset, length, natInScratch);
+                            byte[] writeBuf = (natInLen > 0) ? natInScratch : pkt;
+                            int writeOff = (natInLen > 0) ? 0 : offset;
+                            int writeLen = (natInLen > 0) ? natInLen : length;
                             try {
                                 out.write(writeBuf, writeOff, writeLen);
                                 repliesWritten++;
@@ -2453,6 +2454,8 @@ public final class ColgramMasqueVpnService extends VpnService {
         });
         try (FileInputStream in = new FileInputStream(descriptor.getFileDescriptor())) {
             byte[] buffer = new byte[32767];
+            byte[] quicRejectBuf = new byte[2048];
+            byte[] natOutBuf = new byte[32767];
             int idleReads = 0;
             while (running && current(attempt) && opened.isOpen()) {
                 int read = in.read(buffer);
@@ -2466,15 +2469,15 @@ public final class ColgramMasqueVpnService extends VpnService {
                 if (!shouldForwardV2TunPacket(buffer, read)) {
                     continue;
                 }
-                byte[] quicReject = ColgramQuicRejector.buildSyntheticTunRejectPacket(buffer, read);
-                if (quicReject != null) {
+                int quicRejectLen = ColgramQuicRejector.buildSyntheticTunRejectPacketInto(buffer, read, quicRejectBuf);
+                if (quicRejectLen > 0) {
                     java.io.IOException rejectWriteError = null;
                     boolean rejected = false;
                     synchronized (v2TunWriteLock) {
                         FileOutputStream out = v2TunOut;
                         if (out != null) {
                             try {
-                                out.write(quicReject);
+                                out.write(quicRejectBuf, 0, quicRejectLen);
                                 syntheticRejects++;
                                 rejected = true;
                             } catch (java.io.IOException ioe) {
@@ -2488,20 +2491,21 @@ public final class ColgramMasqueVpnService extends VpnService {
                     }
                     if (rejected) continue;
                 }
-                byte[] natOut = v2TelegramNat.translateOutbound(buffer, 0, read);
-                if (natOut != null) {
-                    if (org.colgram.core.net.MasqueTelegramNat64.isTcpSyn(natOut, 0, natOut.length)) {
+                int natOutLen = v2TelegramNat.translateOutboundInto(buffer, 0, read, natOutBuf);
+                if (natOutLen > 0) {
+                    if (org.colgram.core.net.MasqueTelegramNat64.isTcpSyn(natOutBuf, 0, natOutLen)) {
                         long nowMs = android.os.SystemClock.elapsedRealtime();
                         long prevMs = lastV2NatLogMs;
                         if (prevMs == 0L || nowMs < prevMs || (nowMs - prevMs) >= 30_000L) {
                             lastV2NatLogMs = nowMs;
+                            byte[] natDesc = java.util.Arrays.copyOf(natOutBuf, natOutLen);
                             Log.i(TAG, "WARP V2 NAT64 Telegram DC: "
                                     + org.colgram.core.net.MasqueTelegramNat64.describeTranslation(
-                                            buffer, 0, read, natOut));
+                                            buffer, 0, read, natDesc));
                         }
                     }
-                    int prio = classifyTunPacketPriority(natOut, natOut.length);
-                    if (opened.enqueueOwnedIpPacket(natOut, prio)) {
+                    int prio = classifyTunPacketPriority(natOutBuf, natOutLen);
+                    if (opened.tryEnqueueIpPacket(natOutBuf, 0, natOutLen, prio)) {
                         packetsHandled++;
                     }
                 } else {

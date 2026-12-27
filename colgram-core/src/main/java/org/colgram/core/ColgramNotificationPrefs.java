@@ -25,6 +25,7 @@ public final class ColgramNotificationPrefs {
     public static final int CAT_COLEMAILER = 5;
     public static final int CAT_STORAGE = 6;
     public static final int CAT_OTA = 7;
+    public static final int CAT_VIP_PRESENCE = 8;
 
     public static final int TOTAL_CATEGORIES = 7;
 

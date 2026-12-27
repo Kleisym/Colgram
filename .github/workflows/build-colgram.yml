@@ -5,9 +5,25 @@ on:
     branches: [ main ]
     tags: [ 'v*' ]
     paths-ignore:
-      - 'config/telegram-native.json'
       - 'README.md'
       - 'docs/**'
+  workflow_call:
+    inputs:
+      telegram_version:
+        description: 'Telegram Upstream Tag or Branch (default: pinned / latest)'
+        required: false
+        default: 'latest'
+        type: string
+      release_label:
+        description: 'Optional label appended to the release name (e.g. "Auto")'
+        required: false
+        default: ''
+        type: string
+      checkout_ref:
+        description: 'Optional git ref to check out (defaults to github.sha)'
+        required: false
+        default: ''
+        type: string
   workflow_dispatch:
     inputs:
       telegram_version:
@@ -26,7 +42,7 @@ permissions:
 
 concurrency:
   group: colgram-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') && github.event_name != 'workflow_dispatch' }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') && github.event_name != 'workflow_dispatch' && github.event_name != 'workflow_call' }}
 
 jobs:
   host-verify:
@@ -40,6 +56,8 @@ jobs:
     steps:
       - name: Checkout Colgram Mod Repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.checkout_ref || github.sha }}
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -229,7 +247,8 @@ jobs:
             scripts/test_theme_repairs.py \
             scripts/test_ui_premium_contracts.py \
             scripts/test_cg37_updater_sync_contracts.py \
-            scripts/test_cg46_boot_conflict_contracts.py
+            scripts/test_cg46_boot_conflict_contracts.py \
+            scripts/test_cg71_presence_power_ci_contracts.py
 
       - name: Run Host JVM Verification
         run: |
@@ -255,6 +274,8 @@ jobs:
 
       - name: Checkout Colgram Mod Repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.checkout_ref || github.sha }}
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -316,7 +337,7 @@ jobs:
               fi
             fi
             git -C "$PRISTINE" config core.autocrlf false
-            git -C "$PRISTINE" submodule update --init --depth 1 TMessagesProj_Modules/media TMessagesProj/lib/jlatexmath
+            git -C "$PRISTINE" submodule update --init --depth 1 TMessagesProj_Modules/media TMessagesProj/lib/jlatexmath || git -C "$PRISTINE" submodule update --init --depth 1 TMessagesProj_Modules/media TMessagesProj_Modules/jlatexmath
           else
             echo "Restored pristine Telegram-Src from cache ($PRISTINE)"
           fi
@@ -498,6 +519,8 @@ jobs:
 
       - name: Checkout Colgram Mod Repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.checkout_ref || github.sha }}
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -565,7 +588,7 @@ jobs:
               fi
             fi
             git -C "$PRISTINE" config core.autocrlf false
-            git -C "$PRISTINE" submodule update --init --depth 1 TMessagesProj_Modules/media TMessagesProj/lib/jlatexmath
+            git -C "$PRISTINE" submodule update --init --depth 1 TMessagesProj_Modules/media TMessagesProj/lib/jlatexmath || git -C "$PRISTINE" submodule update --init --depth 1 TMessagesProj_Modules/media TMessagesProj_Modules/jlatexmath
           else
             echo "Restored pristine Telegram-Src from cache ($PRISTINE)"
           fi
@@ -789,7 +812,7 @@ jobs:
   publish-release:
     name: Publish Dual-APK GitHub Release
     needs: [build-main, build-koliti]
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     env:
       UPSTREAM_TAG: ${{ needs.build-main.outputs.upstream_tag }}
@@ -799,6 +822,7 @@ jobs:
       - name: Checkout Companion Media
         uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.checkout_ref || github.sha }}
           sparse-checkout: |
             docs/media/colgram-release.mp4
           sparse-checkout-cone-mode: false

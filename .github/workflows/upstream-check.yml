@@ -10,6 +10,25 @@ on:
         required: false
         default: 'true'
         type: string
+      auto_promote:
+        description: 'Automatically promote telegram-native.json and invoke build-colgram.yml when native bundle & validation pass'
+        required: false
+        default: 'true'
+        type: string
+      force_recheck:
+        description: 'Run native harvest and validation even if the upstream tag matches the pinned version'
+        required: false
+        default: 'false'
+        type: string
+      allow_ndk_fallback:
+        description: 'Allow Tier-2 NDK 4-ABI native build fallback when official Telegram APK is unavailable or mismatched'
+        required: false
+        default: 'false'
+        type: string
+
+concurrency:
+  group: colgram-upstream-check
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -20,6 +39,16 @@ jobs:
   check-upstream:
     name: Check DrKLO/Telegram & Dry-Run Patches
     runs-on: ubuntu-latest
+    outputs:
+      update_available: ${{ steps.check.outputs.update_available }}
+      should_proceed: ${{ steps.check.outputs.should_proceed }}
+      remote_tag: ${{ steps.check.outputs.remote_tag }}
+      remote_sha: ${{ steps.dryrun.outputs.resolved_sha || steps.check.outputs.remote_sha }}
+      remote_is_tag: ${{ steps.check.outputs.remote_is_tag }}
+      local_version: ${{ steps.check.outputs.local_version }}
+      dry_run_ok: ${{ steps.dryrun.outputs.dry_run_ok || 'false' }}
+      jni_compatible: ${{ steps.dryrun.outputs.jni_compatible || 'false' }}
+      required_jni_descriptor: ${{ steps.dryrun.outputs.required_jni_descriptor || '' }}
     steps:
       - name: Checkout Colgram
         uses: actions/checkout@v4
@@ -38,10 +67,13 @@ jobs:
           set -euo pipefail
           python3 scripts/update_upstream.py --json --markdown-out /tmp/upstream_report.md > /tmp/upstream_report.json
           cat /tmp/upstream_report.json
-          python3 - <<'PY' >> "$GITHUB_OUTPUT"
-          import json
+          python3 - "${{ inputs.force_recheck || 'false' }}" <<'PY' >> "$GITHUB_OUTPUT"
+          import json, sys
+          force = sys.argv[1].lower() == "true"
           r = json.load(open('/tmp/upstream_report.json', encoding='utf-8'))
-          print(f"update_available={'true' if r.get('update_available') else 'false'}")
+          upd = bool(r.get('update_available'))
+          print(f"update_available={'true' if upd else 'false'}")
+          print(f"should_proceed={'true' if (upd or force) else 'false'}")
           print(f"remote_tag={r.get('remote_tag') or ''}")
           print(f"remote_sha={r.get('remote_commit') or ''}")
           print(f"remote_is_tag={'true' if r.get('remote_is_git_tag') else 'false'}")
@@ -52,7 +84,7 @@ jobs:
 
       - name: Dry-Run Colgram Patches Against Newer Upstream Release
         id: dryrun
-        if: steps.check.outputs.update_available == 'true' && (steps.check.outputs.remote_tag != '' || steps.check.outputs.remote_sha != '')
+        if: steps.check.outputs.should_proceed == 'true' && (steps.check.outputs.remote_tag != '' || steps.check.outputs.remote_sha != '')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -96,9 +128,17 @@ jobs:
             exit 0
           fi
           git -C "$DRY_DIR" config core.autocrlf false
-          git -C "$DRY_DIR" submodule update --init --depth 1 TMessagesProj_Modules/media TMessagesProj/lib/jlatexmath || true
+          SUBMODS=$(python3 scripts/update_upstream.py --parse-submodules "$DRY_DIR" || true)
+          if [ -n "$SUBMODS" ]; then
+            # shellcheck disable=SC2086
+            git -C "$DRY_DIR" submodule update --init --depth 1 $SUBMODS || true
+          else
+            git -C "$DRY_DIR" submodule update --init --depth 1 TMessagesProj_Modules/media TMessagesProj/lib/jlatexmath || true
+          fi
           DRY_SHA=$(git -C "$DRY_DIR" rev-parse HEAD)
           echo "resolved_sha=${DRY_SHA}" >> "$GITHUB_OUTPUT"
+          REQ_JNI=$(python3 scripts/native_bootstrap.py --print-jni "$DRY_DIR" 2>/dev/null || echo "")
+          echo "required_jni_descriptor=${REQ_JNI}" >> "$GITHUB_OUTPUT"
 
           set +e
           python3 scripts/native_bootstrap.py --check-jni "$DRY_DIR" > /tmp/dryrun_jni.log 2>&1
@@ -151,8 +191,10 @@ jobs:
           SHA="${{ steps.dryrun.outputs.resolved_sha || steps.check.outputs.remote_sha }}"
           DRY_OK="${{ steps.dryrun.outputs.dry_run_ok || 'false' }}"
           JNI_OK="${{ steps.dryrun.outputs.jni_compatible || 'unknown' }}"
+          STATE_MARKER="<!-- upstream-state: tag=${TAG} sha=${SHA:-unknown} dry=${DRY_OK} jni=${JNI_OK} -->"
           TITLE="[Upstream] DrKLO/Telegram ${TAG} available (base ${LOCAL})"
           {
+            echo "$STATE_MARKER"
             echo "## Upstream Telegram Update Detected"
             echo ""
             echo "- **Current pinned base:** \`${LOCAL}\`"
@@ -179,9 +221,14 @@ jobs:
             fi
           } > /tmp/issue_body.md
 
-          EXISTING=$(gh issue list --repo "${{ github.repository }}" --state open --search "[Upstream] DrKLO/Telegram in:title" --json number,title --jq '.[0].number // empty' || true)
+          EXISTING=$(gh issue list --repo "${{ github.repository }}" --state open --search "[Upstream] DrKLO/Telegram in:title" --json number,body --jq '.[0].number // empty' || true)
           if [ -n "$EXISTING" ]; then
-            gh issue edit "$EXISTING" --repo "${{ github.repository }}" --title "$TITLE" --body-file /tmp/issue_body.md || true
+            OLD_BODY=$(gh issue view "$EXISTING" --repo "${{ github.repository }}" --json body --jq '.body // ""' || true)
+            if printf '%s' "$OLD_BODY" | grep -Fq "$STATE_MARKER"; then
+              echo "Issue #${EXISTING} already matches ${STATE_MARKER}; skipping duplicate update."
+            else
+              gh issue edit "$EXISTING" --repo "${{ github.repository }}" --title "$TITLE" --body-file /tmp/issue_body.md || true
+            fi
           else
             gh issue create --repo "${{ github.repository }}" --title "$TITLE" --body-file /tmp/issue_body.md || true
           fi
@@ -207,8 +254,6 @@ jobs:
           current_ver = str(data.get("telegram_version") or "")
           apk_url = str(data.get("apk_url") or "")
           entries = data.get("entries") or {}
-          # Never overwrite telegram_version/telegram_commit while apk_url/apk_sha256/entries
-          # still pin native libtmessages.*.so hashes from a different upstream version.
           if current_ver == ver or (ver in apk_url and entries):
               data["telegram_version"] = ver
               data["telegram_commit"] = sha
@@ -238,7 +283,7 @@ jobs:
           PR_NOTE="Updated \`config/telegram-native.json\` directly."
           if [ "$NATIVE_SYNC_OK" != "true" ]; then
             CHANGED_FILE="config/upstream-pending.json"
-            PR_NOTE="Recorded verified target in \`config/upstream-pending.json\` while keeping \`config/telegram-native.json\` pinned until native \`libtmessages.49.so\` hashes are regenerated for \`${TAG}\`."
+            PR_NOTE="Recorded verified target in \`config/upstream-pending.json\` while keeping \`config/telegram-native.json\` pinned until native libraries are regenerated for \`${TAG}\`."
           fi
 
           if [ -z "$(git status --porcelain "$CHANGED_FILE")" ]; then
@@ -273,3 +318,216 @@ jobs:
               --title "chore(upstream): update Telegram base to ${TAG}" \
               --body-file /tmp/pr_body.md || true
           fi
+
+  acquire-native-bundle:
+    name: Acquire & Verify 4-ABI Native Bundle
+    needs: [check-upstream]
+    if: needs.check-upstream.outputs.should_proceed == 'true' && needs.check-upstream.outputs.remote_sha != ''
+    runs-on: ubuntu-latest
+    outputs:
+      bundle_ready: ${{ steps.harvest.outputs.bundle_ready || 'false' }}
+      bundle_url: ${{ steps.harvest.outputs.bundle_url || '' }}
+      bundle_tier: ${{ steps.harvest.outputs.bundle_tier || 'none' }}
+    steps:
+      - name: Checkout Colgram
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Set up JDK 17 (for apksigner/aapt2 cert check)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Tier 1 Official Telegram APK Harvest & Repack
+        id: harvest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OFFICIAL_CERT_SHA256: "49c1522548ebacd46ce322b6fd47f6092bb745d0f88082145caf35e14dcc38e1"
+        run: |
+          set -euo pipefail
+          TAG="${{ needs.check-upstream.outputs.remote_tag }}"
+          SHA="${{ needs.check-upstream.outputs.remote_sha }}"
+          REQ_JNI="${{ needs.check-upstream.outputs.required_jni_descriptor }}"
+          VER=$(python3 -c "import re,sys; m=re.search(r'(\d+(?:\.\d+)+)', sys.argv[1]); print(m.group(1) if m else sys.argv[1])" "$TAG")
+          SHA12="${SHA:0:12}"
+          BUNDLE_NAME="telegram-native-${VER}-${SHA12}.zip"
+          BUNDLE_TAG="telegram-native-bundles"
+          mkdir -p /tmp/native-harvest
+          APK="/tmp/native-harvest/telegram-official.apk"
+          BUNDLE="/tmp/native-harvest/${BUNDLE_NAME}"
+
+          echo "Downloading official Telegram APK for ${VER}..."
+          TIER1_OK=0
+          if curl -fsSL --retry 3 -A "Colgram-Native-Harvest" -o "$APK" "https://telegram.org/dl/android/apk"; then
+            BT_DIR=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -maxdepth 1 -mindepth 1 -type d 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$BT_DIR" ] && [ -x "$BT_DIR/apksigner" ] && [ -x "$BT_DIR/aapt2" ]; then
+              CERT_HEX=$("$BT_DIR/apksigner" verify --print-certs "$APK" | awk -F': ' '/Signer #1 certificate SHA-256 digest/{print tolower($2); exit}' || true)
+              APK_VER=$("$BT_DIR/aapt2" dump badging "$APK" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p" | head -n 1 || true)
+              echo "Official APK versionName=${APK_VER:-unknown}, cert=${CERT_HEX:-unknown}"
+              if [ "$CERT_HEX" != "$OFFICIAL_CERT_SHA256" ]; then
+                echo "::warning::Official APK certificate mismatch (${CERT_HEX:-empty}); rejecting Tier 1."
+              elif [ -n "$APK_VER" ] && [ "${APK_VER%%-*}" != "$VER" ]; then
+                echo "::warning::Official APK version ${APK_VER} does not yet match target ${VER}."
+              else
+                if python3 scripts/native_bootstrap.py --verify-archive "$APK" --version "$VER" ${REQ_JNI:+--jni-descriptor "$REQ_JNI"} > /tmp/native-harvest/verify.json; then
+                  python3 scripts/native_bootstrap.py --repack-bundle "$APK" "$BUNDLE" > /tmp/native-harvest/repack.json
+                  TIER1_OK=1
+                else
+                  echo "::warning::Official APK failed ELF/JNI verification against ${REQ_JNI}."
+                fi
+              fi
+            fi
+          else
+            echo "::warning::Failed to download https://telegram.org/dl/android/apk"
+          fi
+
+          if [ "$TIER1_OK" -eq 1 ]; then
+            if ! gh release view "$BUNDLE_TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+              gh release create "$BUNDLE_TAG" --repo "${{ github.repository }}" --prerelease \
+                --title "Telegram Native Library Bundles" \
+                --notes "Persistent verified 4-ABI native bundles (libtmessages.*.so + libtwidget.so) harvested for Colgram."
+            fi
+            gh release upload "$BUNDLE_TAG" "$BUNDLE" --repo "${{ github.repository }}" --clobber
+            BUNDLE_URL="https://github.com/${{ github.repository }}/releases/download/${BUNDLE_TAG}/${BUNDLE_NAME}"
+            python3 scripts/native_bootstrap.py --generate-manifest "$BUNDLE" \
+              --version "$VER" --commit "$SHA" --apk-url "$BUNDLE_URL" \
+              --jni-descriptor "${REQ_JNI:-}" --out /tmp/native-harvest/telegram-native.json
+            echo "bundle_ready=true" >> "$GITHUB_OUTPUT"
+            echo "bundle_url=${BUNDLE_URL}" >> "$GITHUB_OUTPUT"
+            echo "bundle_tier=official-apk" >> "$GITHUB_OUTPUT"
+            cat /tmp/native-harvest/telegram-native.json >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "bundle_ready=false" >> "$GITHUB_OUTPUT"
+            echo "bundle_tier=none" >> "$GITHUB_OUTPUT"
+            echo "Tier-1 official APK harvest did not produce a matching verified bundle for ${VER} (allow_ndk_fallback=${{ inputs.allow_ndk_fallback || 'false' }})." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload Candidate Native Manifest Artifact
+        if: steps.harvest.outputs.bundle_ready == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: candidate-native-manifest
+          path: /tmp/native-harvest/telegram-native.json
+          retention-days: 14
+
+  validate-candidate:
+    name: Dual-Flavor Patch, Test & Main Compile Validation
+    needs: [check-upstream, acquire-native-bundle]
+    if: needs.check-upstream.outputs.should_proceed == 'true' && needs.check-upstream.outputs.dry_run_ok == 'true' && needs.acquire-native-bundle.outputs.bundle_ready == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      validated_ok: ${{ steps.gate.outputs.validated_ok || 'false' }}
+    steps:
+      - name: Checkout Colgram
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Download Candidate Native Manifest
+        uses: actions/download-artifact@v4
+        with:
+          name: candidate-native-manifest
+          path: /tmp/candidate
+
+      - name: Dual-Flavor 2-Pass Patch & Privacy Validation
+        id: gate
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/validate-logs
+          SHA="${{ needs.check-upstream.outputs.remote_sha }}"
+          cp /tmp/candidate/telegram-native.json config/telegram-native.json
+          PASS_OK=true
+          for FLAVOR in "--no-koliti" "--koliti"; do
+            DIR="/tmp/tg-val-${FLAVOR#--}"
+            rm -rf "$DIR"
+            mkdir -p "$DIR"
+            git -C "$DIR" init -q
+            git -C "$DIR" config core.autocrlf false
+            git -C "$DIR" remote add origin https://github.com/DrKLO/Telegram.git
+            git -C "$DIR" fetch --depth 1 origin "$SHA"
+            git -C "$DIR" checkout --detach FETCH_HEAD
+            SUBMODS=$(python3 scripts/update_upstream.py --parse-submodules "$DIR" || true)
+            if [ -n "$SUBMODS" ]; then
+              # shellcheck disable=SC2086
+              git -C "$DIR" submodule update --init --depth 1 $SUBMODS || true
+            fi
+            python3 scripts/native_bootstrap.py "$DIR" > "/tmp/validate-logs/native-${FLAVOR#--}.log" 2>&1 || PASS_OK=false
+            python3 scripts/apply-patches.py "$DIR" "$FLAVOR" > "/tmp/validate-logs/p1-${FLAVOR#--}.log" 2>&1 || PASS_OK=false
+            python3 scripts/apply-patches.py "$DIR" "$FLAVOR" > "/tmp/validate-logs/p2-${FLAVOR#--}.log" 2>&1 || PASS_OK=false
+            python3 scripts/verify-privacy.py --strict "$DIR/colgram-core" > "/tmp/validate-logs/privacy-${FLAVOR#--}.log" 2>&1 || PASS_OK=false
+          done
+          python3 scripts/test_native_bootstrap.py >> /tmp/validate-logs/tests.log 2>&1 || PASS_OK=false
+          python3 scripts/test_cg37_updater_sync_contracts.py >> /tmp/validate-logs/tests.log 2>&1 || PASS_OK=false
+          python3 scripts/test_cg71_presence_power_ci_contracts.py >> /tmp/validate-logs/tests.log 2>&1 || PASS_OK=false
+          echo "validated_ok=${PASS_OK}" >> "$GITHUB_OUTPUT"
+          [ "$PASS_OK" = "true" ]
+
+      - name: Upload Validation Logs on Failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: upstream-validation-logs
+          path: /tmp/validate-logs
+          retention-days: 14
+
+  promote-manifest:
+    name: Promote Verified telegram-native.json
+    needs: [check-upstream, acquire-native-bundle, validate-candidate]
+    if: inputs.auto_promote != 'false' && needs.check-upstream.outputs.update_available == 'true' && needs.acquire-native-bundle.outputs.bundle_ready == 'true' && needs.validate-candidate.outputs.validated_ok == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      promoted_version: ${{ steps.commit.outputs.promoted_version }}
+    steps:
+      - name: Checkout Colgram
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Download Candidate Native Manifest
+        uses: actions/download-artifact@v4
+        with:
+          name: candidate-native-manifest
+          path: /tmp/candidate
+
+      - name: Commit & Push Verified Manifest to main
+        id: commit
+        run: |
+          set -euo pipefail
+          cp /tmp/candidate/telegram-native.json config/telegram-native.json
+          VER=$(python3 -c "import json; print(json.load(open('config/telegram-native.json'))['telegram_version'])")
+          echo "promoted_version=${VER}" >> "$GITHUB_OUTPUT"
+          if [ -z "$(git status --porcelain config/telegram-native.json)" ]; then
+            echo "config/telegram-native.json already matches ${VER}"
+            exit 0
+          fi
+          git config user.name "colgram-upstream-bot"
+          git config user.email "colgram-upstream-bot@users.noreply.github.com"
+          git add config/telegram-native.json
+          git commit -m "chore(upstream): auto-promote verified Telegram ${VER} native manifest"
+          git push origin main
+
+  auto-release:
+    name: Build & Publish Auto-Updated Release
+    needs: [check-upstream, promote-manifest]
+    if: needs.promote-manifest.result == 'success' && needs.promote-manifest.outputs.promoted_version != ''
+    uses: ./.github/workflows/build-colgram.yml
+    with:
+      telegram_version: ${{ needs.promote-manifest.outputs.promoted_version }}
+      release_label: 'Auto'
+      checkout_ref: 'main'
+    secrets: inherit
