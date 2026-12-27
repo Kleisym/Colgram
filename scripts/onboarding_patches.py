@@ -240,10 +240,27 @@ def patch_intro_branding_and_menu(content):
     content = _replace_intro_block(content, "    public class EGLThread extends DispatchQueue {", "")
     if "    private int getNativeIntroPage() {" in content:
         content = _replace_intro_block(content, "    private int getNativeIntroPage() {", "")
-    for field in ("    private EGLThread eglThread;\n", "    private long currentDate;\n"):
+    if "    private void reloadGlTextures() {" in content:
+        content = _replace_intro_block(content, "    private void reloadGlTextures() {", "")
+    for field in ("    private EGLThread eglThread;\n", "    private long currentDate;\n", "    private int glTexturesColor;\n"):
         content = content.replace(field, "", 1)
+    content = content.replace("        glTexturesColor = Theme.getColor(Theme.key_windowBackgroundWhite);\n", "", 1)
+    if "    private final Runnable reloadGlTexturesRunnable = new Runnable() {" in content:
+        _r_start = content.find("    private final Runnable reloadGlTexturesRunnable = new Runnable() {")
+        _r_end = _intro_block_end(content, _r_start)
+        if content[_r_end:_r_end + 1] == ";":
+            _r_end += 1
+        if content[_r_end:_r_end + 1] == "\n":
+            _r_end += 1
+        content = content[:_r_start] + content[_r_end:]
     if "            if (eglThread != null) {" in content:
         content = _replace_intro_block(content, "            if (eglThread != null) {", "")
+    if "            if (eglThread != null && glTexturesColor != Theme.getColor(Theme.key_windowBackgroundWhite)) {" in content:
+        content = _replace_intro_block(content, "            if (eglThread != null && glTexturesColor != Theme.getColor(Theme.key_windowBackgroundWhite)) {", "")
+    if "            if (logoDrawable != null && logoColor != lastLogoColor) {" in content:
+        content = _replace_intro_block(content, "            if (logoDrawable != null && logoColor != lastLogoColor) {", "")
+        content = content.replace("            final int logoColor = Theme.multAlpha(getThemedColor(Theme.key_actionBarDefaultTitle), 0.9f);\n", "", 1)
+        content = content.replace(", lastLogoColor", "", 1)
     content = content.replace("} else Intro.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite));", "}", 1)
     content = _replace_once(content, "    private void updateColors(boolean fromTheme) {",
         "    private void updateColors(boolean fromTheme) {\n        if (colgramIntroArt != null) {\n            colgramIntroArt.invalidate();\n        }", "intro live theme invalidation")

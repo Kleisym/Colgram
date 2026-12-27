@@ -347,7 +347,7 @@ class Cg30PresenceAntiPingContractsTest(unittest.TestCase):
         # Apply only the consolidated patch hunks touching our staged files
         include_args = [f"--include={rel}" for rel in PATCH_TARGETS]
         ap = subprocess.run(
-            ["git", "-C", str(stage), "apply", "--whitespace=nowarn", *include_args, str(CONSOLIDATED_PATCH)],
+            ["git", "-C", str(stage), "apply", "--ignore-whitespace", "--whitespace=nowarn", *include_args, str(CONSOLIDATED_PATCH)],
             capture_output=True,
             text=True,
             errors="replace",

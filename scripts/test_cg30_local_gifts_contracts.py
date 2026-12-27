@@ -341,7 +341,8 @@ class Cg30LocalGiftsContractsTest(unittest.TestCase):
             "Конвертация в звёзды недоступна для локального подарка",
             "showHint(LocaleController.formatString(R.string.Gift2RarityHint",
             "if (gift == null || gift.crafted || org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(gift)) return false;",
-            "topView.setGift(gift, !colgramIsDraftPreview && isMineWithActions(currentAccount, owner_id), !colgramIsLocal && isMineWithActions(currentAccount, host_id), !colgramIsDraftPreview && isWorn(currentAccount, getUniqueGift()), !colgramIsLocal && getLink() != null, rolling);",
+            "topView.setInWallet(!colgramIsLocal && withActions && walletCollectible == null && sitsInBuiltInWallet(gift));",
+            "topView.setGift(gift, withActions && !colgramIsDraftPreview && isMineWithActions(currentAccount, owner_id), withActions && !colgramIsLocal && isMineWithActions(currentAccount, host_id), !colgramIsDraftPreview && isWorn(currentAccount, getUniqueGift()), !colgramIsLocal && getLink() != null, rolling);",
         ):
             self.assertIn(tok, sgs, f"[{mode_name}] StarGiftSheet missing {tok}")
 

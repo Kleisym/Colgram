@@ -1131,15 +1131,7 @@ public final class ColgramAeroStyler {
             reorderCachedKeyBorder = 0x2EFFFFFF;
             reorderCachedKeyIcon = 0xFFD0D6E2;
         } else {
-            int accent = curAccent != 0 ? (0xFF000000 | curAccent)
-                    : Theme.getColor(Theme.key_featuredStickers_addButton, rp);
-            if ((accent >>> 24) < 0xE0) {
-                accent = Theme.getColor(Theme.key_windowBackgroundWhiteBlueText4, rp);
-            }
-            if ((accent >>> 24) < 0xE0) {
-                accent = dark ? 0xFF5EA8FF : 0xFF2481CC;
-            }
-            reorderCachedKeyAccent = 0xFF000000 | accent;
+            reorderCachedKeyAccent = Palette.resolveThemeAccent(rp, dark, cyber, curAccent);
             reorderCachedKeySurface = dark
                     ? blendArgb(0xFF000000 | curBg, 0xFFFFFFFF, 0.11f)
                     : blendArgb(0xFF000000 | curBg, 0xFF000000, 0.055f);

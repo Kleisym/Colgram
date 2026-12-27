@@ -21,9 +21,34 @@ def _replace_exact_once(source, anchor, replacement, detail):
     return source.replace(anchor, replacement, 1)
 
 
+def _patch_story_hint_theme_refresh(source):
+    old_refresh = (
+        "            if (storyHint != null) {\n"
+        "                storyHint.setBgColor(getThemedColor(Theme.key_undo_background));\n"
+        "            }\n"
+        "            if (storyPremiumHint != null) {\n"
+        "                storyPremiumHint.setBgColor(getThemedColor(Theme.key_undo_background));\n"
+        "            }"
+    )
+    new_refresh = (
+        "            if (storyHint != null || storyPremiumHint != null) {\n"
+        "                final org.colgram.core.ColgramThemePolicy.HintPalette hintColors = colgramStoryHintColors();\n"
+        "                if (storyHint != null) {\n"
+        "                    storyHint.setBgColor(hintColors.background).setTextColor(hintColors.text);\n"
+        "                }\n"
+        "                if (storyPremiumHint != null) {\n"
+        "                    storyPremiumHint.setBgColor(hintColors.background).setTextColor(hintColors.text);\n"
+        "                }\n"
+        "            }"
+    )
+    if old_refresh in source:
+        return source.replace(old_refresh, new_refresh, 1)
+    return source
+
+
 def patch_story_hints(source):
     if STORY_HINT_MARKER in source:
-        return source
+        return _patch_story_hint_theme_refresh(source)
 
     regular_init = "                storyHint = new HintView2(context, HintView2.DIRECTION_RIGHT)"
     source = _replace_once(
@@ -68,7 +93,7 @@ def patch_story_hints(source):
             f"regular show ({len(indent)} spaces)",
         )
     method = "    private void updateStoriesPosting() {"
-    return _replace_once(
+    source = _replace_once(
         source, method,
         f"""    {STORY_HINT_MARKER}
     private org.colgram.core.ColgramThemePolicy.HintPalette colgramStoryHintColors() {{
@@ -85,6 +110,7 @@ def patch_story_hints(source):
 
 {method}""", "palette helper",
     )
+    return _patch_story_hint_theme_refresh(source)
 
 
 def _patch_video_wallpaper_view_source(source):

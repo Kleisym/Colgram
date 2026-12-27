@@ -171,6 +171,11 @@ class Cg24SyncAuthContractsTest(unittest.TestCase):
             "TMessagesProj/src/main/java/org/telegram/ui/Cells/DialogCell.java",
             "TMessagesProj/src/main/java/org/telegram/ui/Cells/ChatMessageCell.java",
         )
+        tg13_rsp_optional = (
+            "TMessagesProj/src/main/java/org/telegram/ui/Cells/ChatMessageTransitionParams.java",
+            "TMessagesProj/src/main/java/org/telegram/ui/Cells/ChatMessageAccessibilityNodeProvider.java",
+        )
+        extra_rsp_rels = extra_rsp_rels + tuple(r for r in tg13_rsp_optional if (TG_SRC / r).is_file())
         all_rels = tuple(dict.fromkeys(self.UPSTREAM_PATCH_RELS + extra_rsp_rels))
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -234,6 +239,18 @@ class Cg24SyncAuthContractsTest(unittest.TestCase):
             ):
                 self.assertIn(read_rpc, cm)
             self.assertIn("ColgramHookHandler.shouldStayAlwaysOnline()", cm)
+
+            trans_rel = "TMessagesProj/src/main/java/org/telegram/ui/Cells/ChatMessageTransitionParams.java"
+            a11y_rel = "TMessagesProj/src/main/java/org/telegram/ui/Cells/ChatMessageAccessibilityNodeProvider.java"
+            if trans_rel in snap1:
+                self.assertIn("isOutboxMessageRead(", snap1[trans_rel].decode("utf-8"))
+            else:
+                self.assertIn(
+                    "isOutboxMessageRead(",
+                    snap1["TMessagesProj/src/main/java/org/telegram/ui/Cells/ChatMessageCell.java"].decode("utf-8"),
+                )
+            if a11y_rel in snap1:
+                self.assertEqual(2, snap1[a11y_rel].decode("utf-8").count("isOutboxMessageRead("))
 
             mc = snap1["TMessagesProj/src/main/java/org/telegram/messenger/MessagesController.java"].decode("utf-8")
             self.assertIn("colgramFlushPendingLocalReadsIfGhostOff()", mc)

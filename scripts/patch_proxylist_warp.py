@@ -184,8 +184,14 @@ def add_connection_settings(s):
             raise ValueError("Connection Settings anchor is missing or ambiguous: " + old.splitlines()[0])
         s = s.replace(old, new, 1)
 
-    replace("        actionBar.setTitle(getString(R.string.ProxySettings));",
-            f"        {marker}\n        actionBar.setTitle(ColgramSubscriptionControls.label(\"Настройки подключения\", \"Connection Settings\"));")
+    title_anchor = "        simpleActionBar.setTitle(getString(R.string.ProxySettings));"
+    if title_anchor in s:
+        title_bar = "simpleActionBar"
+    else:
+        title_anchor = "        actionBar.setTitle(getString(R.string.ProxySettings));"
+        title_bar = "actionBar"
+    replace(title_anchor,
+            f"        {marker}\n        {title_bar}.setTitle(ColgramSubscriptionControls.label(\"Настройки подключения\", \"Connection Settings\"));")
     for old in ('''        final SharedPreferences preferences = MessagesController.getGlobalMainSettings();
         useProxySettings = (preferences.getBoolean("proxy_enabled", false) && !SharedConfig.proxyList.isEmpty())
                 || org.colgram.core.ColgramProxyManager.hasActiveRouteForUi();''', '''        final SharedPreferences preferences = MessagesController.getGlobalMainSettings();

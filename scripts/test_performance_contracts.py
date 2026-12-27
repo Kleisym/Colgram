@@ -350,8 +350,16 @@ class ThemeCacheAndDialogsAdapterContractsTest(unittest.TestCase):
         self.assertIn("committedRegularHeightCells", adapter)
 
         act = read_text(UI / "DialogsActivity.java")
-        self.assertIn("colgramBlurredLastFrame", act)
-        self.assertIn("!contentView.blurBehindViews.isEmpty()", act)
+        if "blurBehindViews" in act:
+            self.assertIn("colgramBlurredLastFrame", act)
+            self.assertIn("!contentView.blurBehindViews.isEmpty()", act)
+        else:
+            # TG 13.4.6 migrated DialogsActivity blur invalidation to GlassEngine.invalidateBlurCaptures.
+            self.assertIn("// COLGRAM_CG71_DIALOGS_BLUR_FLING_PACE = 1", act)
+            self.assertIn("colgramLastBlur3InvalidateMs", act)
+            self.assertIn("ColgramOptimizer.getRecommendedDecorativeFpsIntervalMs(", act)
+            self.assertIn("RecyclerView.SCROLL_STATE_SETTLING", act)
+            self.assertIn("if (colgramDlgFlinging && colgramMinIntervalMs < 33L)", act)
         self.assertIn("Theme.colgramSyncDrawableTintsIfNeeded()", act)
 
     def test_chat_cell_aero_power_guard_and_wallpaper_caches(self):
@@ -447,7 +455,7 @@ class TurboMessagingAndPushContractsTest(unittest.TestCase):
     def test_connections_manager_instant_wake_push_keepalive_and_jni_abi(self):
         cm = read_text(ROOT / "Telegram-Src/TMessagesProj/src/main/java/org/telegram/tgnet/ConnectionsManager.java")
         self.assertIn(
-            "public static native void native_sendRequest(int currentAccount, long object, int flags, int datacenterId, int connectionType, boolean immediate, int requestToken);",
+            "public static native void native_sendRequest(int currentAccount, long object, int flags, int datacenterId, int connectionType, boolean immediate, int requestToken, int downloadSize);",
             cm,
         )
         push_fn = extract_method(cm, "public boolean isPushConnectionEnabled()")
@@ -623,9 +631,7 @@ class StartupSqliteAndPriorityOptimizationContractsTest(unittest.TestCase):
             "        }\n\n"
             "        @Override\n"
             "        protected void dispatchDraw(Canvas canvas) {\n"
-            "            if (Build.VERSION.SDK_INT >= 31 && scrollableViewNoiseSuppressor != null) {\n"
-            "                blur3_InvalidateBlur();\n"
-            "            }\n\n"
+            "            glassEngine.invalidate();\n"
             "            if (invalidateScrollY && (rightSlidingDialogContainer == null || !rightSlidingDialogContainer.hasFragment()) && progressToActionMode == 0) {\n"
             "        }\n"
             "        @Override\n"
@@ -649,7 +655,8 @@ class StartupSqliteAndPriorityOptimizationContractsTest(unittest.TestCase):
                     mod._patch_file_eol(str(dlg), target, replacement, label)
             self.assertEqual(mod.PATCH_MISSES, [])
             out = dlg.read_text(encoding="utf-8")
-            self.assertIn("colgramLastBlurInvalidateMs = nowMs;", out)
+            self.assertIn("Theme.colgramSyncDrawableTintsIfNeeded();", out)
+            self.assertIn("glassEngine.invalidate();", out)
             self.assertIn("colgramLastBlurInvalidateMs = 0L;", out)
 
 

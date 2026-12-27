@@ -298,7 +298,14 @@ class Cg12FixLocksTest(unittest.TestCase):
 
             dc = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/ui/Cells/DialogCell.java")
             self.assertIn("isOutboxMessageRead(", dc)
-            self.assertIn("isOutboxMessageRead(", cmc)
+            trans_path = TG_SRC / "TMessagesProj/src/main/java/org/telegram/ui/Cells/ChatMessageTransitionParams.java"
+            a11y_path = TG_SRC / "TMessagesProj/src/main/java/org/telegram/ui/Cells/ChatMessageAccessibilityNodeProvider.java"
+            if trans_path.is_file():
+                self.assertIn("isOutboxMessageRead(", _read(trans_path))
+            else:
+                self.assertIn("isOutboxMessageRead(", cmc)
+            if a11y_path.is_file():
+                self.assertEqual(2, _read(a11y_path).count("isOutboxMessageRead("))
 
             ms = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/messenger/MessagesStorage.java")
             mc = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/messenger/MessagesController.java")
@@ -1204,7 +1211,16 @@ class Cg18FixLocksTest(unittest.TestCase):
             ):
                 self.assertIn(sym, la, sym)
             self.assertNotIn("private TLRPC.TL_auth_sentCode nextCodeAuth;", la)
-            self.assertNotIn("(TLRPC.TL_auth_sentCode) response", la)
+            sent_code_casts = la.count("(TLRPC.TL_auth_sentCode) response")
+            if sent_code_casts:
+                self.assertEqual(1, sent_code_casts)
+                self.assertIn(
+                    "if (response instanceof TLRPC.TL_auth_sentCode) {\n"
+                    "                        nextCodeAuth = (TLRPC.TL_auth_sentCode) response;",
+                    la.replace("\r\n", "\n"),
+                )
+                self.assertIn("} else if (response instanceof TLRPC.TL_auth_sentCodePaymentRequired) {", la)
+            self.assertIn("nextCodeAuth = (TLRPC.auth_SentCode) response;", la)
             self.assertNotIn("support_email_email", la)
 
             pfa = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/ui/PaymentFormActivity.java")
@@ -2425,7 +2441,14 @@ class Cg27FixLocksTest(unittest.TestCase):
             self.assertIn("public static final int TABS_COUNT = 6;", mta)
             self.assertIn("private static final int POSITION_SETTINGS = 3;", mta)
             self.assertIn("private static final int POSITION_CALLS = 4;", mta)
-            self.assertNotIn("POSITION_CALLS_OR_SETTINGS", mta)
+            mta_code_refs = [
+                ln.strip()
+                for ln in mta.splitlines()
+                if "POSITION_CALLS_OR_SETTINGS" in ln
+                and not ln.lstrip().startswith(("*", "//"))
+                and ln.strip() != "private static final int POSITION_CALLS_OR_SETTINGS = POSITION_SETTINGS;"
+            ]
+            self.assertEqual([], mta_code_refs, f"Executable references to POSITION_CALLS_OR_SETTINGS remain: {mta_code_refs}")
 
             da = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/ui/DialogsActivity.java")
             for sym in (

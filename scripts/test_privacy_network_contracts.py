@@ -145,7 +145,18 @@ class PrivacyNetworkContractTests(unittest.TestCase):
         self.assertIn("ColgramBrowserRoutes.applyToWebView(webView);", profile)
 
         settings = (UI / "SettingsActivity.java").read_text(encoding="utf-8")
-        self.assertIn("ColgramBrowserRoutes.applyToWebView(webView);", settings)
+        if "new WebView(" in settings:
+            self.assertIn("ColgramBrowserRoutes.applyToWebView(webView);", settings)
+
+        # TG 13.4.6 moved cache-clearing WebView creation to DebugSettingsActivity: transient clearHistory+destroy only.
+        debug_settings = (UI / "DebugSettingsActivity.java").read_text(encoding="utf-8")
+        self.assertEqual(debug_settings.count("new WebView("), 1)
+        clear_block = debug_settings.split("case ID_CLEAR_WEBVIEW_CACHE:", 1)[1].split("break;", 1)[0]
+        self.assertIn("webView.clearHistory();", clear_block)
+        self.assertIn("webView.destroy();", clear_block)
+        self.assertNotIn("loadUrl(", clear_block)
+        self.assertNotIn("loadData(", clear_block)
+        self.assertNotIn("loadDataWithBaseURL(", clear_block)
 
         fg_service = (
             Path(__file__).resolve().parent.parent

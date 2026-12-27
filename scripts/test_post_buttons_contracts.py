@@ -170,7 +170,12 @@ class PostButtonsContractsTests(unittest.TestCase):
             )[0]
             self.assertIn("slowModeButton != null", badge_fn)
             self.assertLess(badge_fn.index("slowModeButton != null"), badge_fn.index("checkSendButton(false)"))
-            set_dlg_fn = enter.split("public void setDialogId(long id, int account)", 1)[1][:4000]
+            set_dlg_fn = enter.split("public void setDialogId(long id, int account)", 1)[1]
+            set_dlg_fn = (
+                set_dlg_fn.split("sendPlainEnabled = true;", 1)[0]
+                if "sendPlainEnabled = true;" in set_dlg_fn
+                else set_dlg_fn[:6500]
+            )
             self.assertIn("currentAccount = account;", set_dlg_fn)
             self.assertIn("// colgram-post-buttons-set-dialog", set_dlg_fn)
             self.assertLess(

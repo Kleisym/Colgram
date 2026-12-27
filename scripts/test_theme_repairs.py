@@ -49,13 +49,13 @@ class ThemeRepairsTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "story hint"):
             patch_story_hints("public class Unexpected {}")
 
-    def assert_paired_colors(self, source):
+    def assert_paired_colors(self, source, expected_pairs=2):
         patched = patch_story_hints(source)
         self.assertEqual(patched, patch_story_hints(patched))
         self.assertEqual(1, patched.count("COLGRAM_STORY_HINT_PALETTE = 1"))
         self.assertEqual(1, patched.count("ColgramThemePolicy.forStoryHint("))
-        self.assertEqual(2, patched.count(".setBgColor(hintColors.background)"))
-        self.assertEqual(2, patched.count(".setTextColor(hintColors.text)"))
+        self.assertEqual(expected_pairs, patched.count(".setBgColor(hintColors.background)"))
+        self.assertEqual(expected_pairs, patched.count(".setTextColor(hintColors.text)"))
         self.assertIn("AndroidUtilities.replaceSingleLinkBold(", patched)
         self.assertIn("hintColors.link, () -> {", patched)
         self.assertNotIn(".setBgColor(getThemedColor(Theme.key_undo_background))", patched)
@@ -64,7 +64,7 @@ class ThemeRepairsTest(unittest.TestCase):
         self.assertIn("StoryRecorder.cameraBtnSpan(context)", patched)
 
     def test_both_hints_and_premium_link_keep_their_paired_colors(self):
-        self.assert_paired_colors(FIXTURE)
+        self.assert_paired_colors(FIXTURE, expected_pairs=2)
 
     def test_pinned_upstream_and_existing_sources_converge(self):
         repo = ROOT / "Telegram-Src"
@@ -74,7 +74,7 @@ class ThemeRepairsTest(unittest.TestCase):
         existing = (repo / REL).read_text(encoding="utf-8")
         for source in (pristine, existing):
             with self.subTest(source_len=len(source)):
-                self.assert_paired_colors(source)
+                self.assert_paired_colors(source, expected_pairs=4)
 
 
 VIDEO_VIEW_LEGACY_FIXTURE = """package org.telegram.ui;

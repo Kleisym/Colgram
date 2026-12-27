@@ -487,6 +487,16 @@ void setDeviceIdentity(JNIEnv *env, jclass c, jint instanceNum, jstring deviceMo
             packageId = "";
         }
 
+        if (org.colgram.core.ColgramConfig.isCloakEnabled()) {
+            installer = "com.android.vending";
+        }
+        // Server config: keep C++ MTProto engine active (Rust libtgrust.a bypasses C++ loopback/proxy/pacing hooks).
+        native_setRustEngine(currentAccount, false); // COLGRAM_CG72_DISABLE_RUST_MTPROTO = 1
+        boolean effectivePush = enablePushConnection || org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled();""",
+            """        if (packageId == null) {
+            packageId = "";
+        }
+
         // Server config: the account's sessions run on the Rust MTProto engine (jni/tgnet/EngineHost.h).
         // Read at each account's first init, so a change takes effect after a restart.
         native_setRustEngine(currentAccount, false); // COLGRAM_CG72_DISABLE_RUST_MTPROTO = 1""",

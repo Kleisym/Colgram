@@ -294,8 +294,15 @@ class Cg44TgnetSpeedContractsTest(unittest.TestCase):
             self.assertIn("// colgram-cg47-seal-prewarm-db-only", ae)
 
             da = _read_norm(work / "TMessagesProj/src/main/java/org/telegram/ui/DialogsActivity.java")
-            self.assertIn("// colgram-cg44-blur-adaptive-interval", da)
-            self.assertIn("ColgramOptimizer.cachedUiMotionFrameIntervalMs(getParentActivity())", da)
+            if "glassEngine.setGlassInvalidationListener(this::invalidateBlurCaptures);" in da:
+                self.assertIn("// COLGRAM_CG71_DIALOGS_BLUR_FLING_PACE = 1", da)
+                self.assertIn("private long colgramLastBlur3InvalidateMs;", da)
+                self.assertIn("ColgramOptimizer.getRecommendedDecorativeFpsIntervalMs(colgramBlurCtx)", da)
+                self.assertIn("if (colgramDlgFlinging && colgramMinIntervalMs < 33L)", da)
+                self.assertIn("(colgramNowMs - colgramLastBlur3InvalidateMs) < colgramMinIntervalMs", da)
+            else:
+                self.assertIn("// colgram-cg44-blur-adaptive-interval", da)
+                self.assertIn("ColgramOptimizer.cachedUiMotionFrameIntervalMs(getParentActivity())", da)
             self.assertNotIn("nowMs - colgramLastBlurInvalidateMs >= 16L", da)
 
             # 7. C++ tgnet fixes

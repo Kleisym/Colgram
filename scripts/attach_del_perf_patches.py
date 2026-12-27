@@ -3395,7 +3395,13 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
     if os.path.isfile(theme_java):
         with open(theme_java, "r", encoding="utf-8", errors="ignore") as _tf:
             _theme_src = _tf.read().replace("\r\n", "\n")
-            _theme_has_needs_guard = "boolean colgramNeedsGuard = !provider.colgramReturnsGuardedColor();" in _theme_src
+            _theme_has_needs_guard = (
+                "boolean colgramNeedsGuard = !provider.colgramReturnsGuardedColor();" in _theme_src
+                or (
+                    "boolean colgramNeedsGuard = !colgramProviderAlreadyGuarded;" in _theme_src
+                    and "provider.colgramDelegatesToGlobalTheme()" in _theme_src
+                )
+            )
             _theme_has_compact_provider = "if (provider.isCompactMode()) {" in _theme_src
     if _theme_has_needs_guard:
         print(" [=] Already patched: Theme.java short-circuit global ThemeDelegate and avoid double colgramGuard")
@@ -3415,8 +3421,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                 "        if (org.colgram.core.ColgramConfig.isCyberThemeEnabled()) {",
                 "Theme.java guard null provider before cyber override (CG72)",
             )
-        eol_patch_fn(
-            theme_java,
+        _theme_compact_target = (
             "    public static int getColor(int key, ResourcesProvider provider) {\n"
             "        if (provider == null) {\n"
             "            return getColor(key);\n"
@@ -3449,7 +3454,43 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             "            return colgramGuard(key, resolved, provider);\n"
             "        }\n"
             "        return getColor(key);\n"
-            "    }",
+            "    }"
+        )
+        _theme_compact_flat_target = (
+            "    public static int getColor(int key, ResourcesProvider provider) {\n"
+            "        if (provider == null) {\n"
+            "            return getColor(key);\n"
+            "        }\n"
+            "        if (org.colgram.core.ColgramConfig.isCyberThemeEnabled()) {\n"
+            "            // Delegate to the shared palette so this path and the\n"
+            "            // getColor(key, isDefault, ignoreAnimation) wrapper cannot disagree.\n"
+            "            int colgramCyberColor = colgramCyberOverride(key);\n"
+            "            if (colgramCyberColor != 0) {\n"
+            "                return colgramGuard(key, colgramCyberColor, provider);\n"
+            "            }\n"
+            "        }\n"
+            "        if (provider.isCompactMode()) {\n"
+            "            final Integer compactColor = getCompactColor(key, provider);\n"
+            "            if (compactColor != null) {\n"
+            "                return colgramGuard(key, compactColor, provider);\n"
+            "            }\n"
+            "        }\n"
+            "        int resolved = provider.getColor(key);\n"
+            "        if (resolved == 0 && (provider.isDark() || colgramHasDarkSurface())) {\n"
+            "            if (colgramNightHasKey(key)) {\n"
+            "                resolved = colgramNightColor(key);\n"
+            "            } else if (colgramIsReadableKey(key)) {\n"
+            "                resolved = 0xffffffff;\n"
+            "            } else if (colgramLooksLikeBackground(key)) {\n"
+            "                resolved = colgramNightColor(key_windowBackgroundWhite);\n"
+            "            }\n"
+            "        }\n"
+            "        return colgramGuard(key, resolved, provider);\n"
+            "    }"
+        )
+        eol_patch_fn(
+            theme_java,
+            _theme_compact_flat_target if _theme_compact_flat_target in _theme_src else _theme_compact_target,
             "    public static int getColor(int key, ResourcesProvider provider) {\n"
             "        if (provider == null || provider.colgramDelegatesToGlobalTheme()) {\n"
             "            return getColor(key);\n"

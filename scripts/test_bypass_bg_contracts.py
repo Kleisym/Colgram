@@ -484,7 +484,16 @@ class BypassBgPatchesDryRunTest(unittest.TestCase):
             self.assertIn("AndroidUtilities.runOnUIThread(() -> colgramDialogsRetryPending.put(folderId, false));", mc)
             self.assertIn("colgramDialogsRetryPending.put(folderId, true);", mc)
             self.assertIn("NotificationCenter.didUpdateConnectionState", mc)
-            self.assertIn("if (false && collectDeviceStats && !loggedDeviceStats)", mc)
+            if "public void logDeviceStats()" in mc:
+                self.assertIn("if (false && collectDeviceStats && !loggedDeviceStats)", mc)
+            else:
+                # TG 13.4.6+ deleted logDeviceStats() outright from MessagesController.java.
+                self.assertNotIn("logDeviceStats(", mc)
+                self.assertNotIn("TL_help_saveAppLog", mc)
+            dcv_path = tmp_path / "TMessagesProj/src/main/java/org/telegram/ui/Stories/recorder/DualCameraView.java"
+            if dcv_path.is_file():
+                dcv = read_text(dcv_path)
+                self.assertIn("if (false && MessagesController.getInstance(UserConfig.selectedAccount).", dcv)
             self.assertGreaterEqual(mc.count('"BOT_METHOD_INVALID".equals(error.text)'), 3)
             self.assertIn('"CHAT_ADMIN_REQUIRED".equals(error.text)', mc)
             self.assertGreaterEqual(mc.count("NotificationCenter.loadingMessagesFailed"), 6)
@@ -845,6 +854,44 @@ public class ImageLoader {
             maxDownloadRequests = 12;
             maxDownloadRequestsBig = 12;
             maxDownloadRequestsAnimation = Math.max(maxDownloadRequestsAnimation, 12);"""
+            flo_cg47_hol_params_1346 = """        boolean isSmallOrThumbOrAvatar = !allowDisordererFileSave
+                || location instanceof TLRPC.TL_inputPeerPhotoFileLocation
+                || location instanceof TLRPC.TL_inputStickerSetThumb
+                || location instanceof TLRPC.TL_inputPhotoFileLocation
+                || totalBytesCount <= 0
+                || totalBytesCount < 256 * 1024;
+        boolean colgramWifi = ApplicationLoader.isConnectedToWiFi();
+        boolean colgramIsLargeStream = !isSmallOrThumbOrAvatar && totalBytesCount > 1024L * 1024L;
+        if (boost && org.colgram.core.ColgramTrafficSaver.shouldSuppressSpeedBoost(
+                isPreloadVideoOperation, colgramNetType == StatsController.TYPE_WIFI, priority <= FileLoader.PRIORITY_LOW)) {
+            boost = false;
+        }
+        boolean experimental = preloadPrefixSize > 0 || MessagesController.getInstance(currentAccount).config.getfileExperimentalParams.get();
+        boolean bigOrStory = isStory || totalBytesCount >= bigFileSizeFrom;
+        if (boost && !forceSmallChunk) {
+            if (isSmallOrThumbOrAvatar) {
+                downloadChunkSize = 1024 * 32;
+                downloadChunkSizeBig = 1024 * 128;
+                maxDownloadRequests = 2;
+                maxDownloadRequestsBig = 2;
+                maxDownloadRequestsAnimation = 2;
+            } else if (colgramWifi) {
+                downloadChunkSize = 1024 * 128;
+                downloadChunkSizeBig = colgramIsLargeStream ? 1024 * 512 : 1024 * 128;
+                maxDownloadRequests = colgramIsLargeStream ? 6 : 4;
+                maxDownloadRequestsBig = colgramIsLargeStream ? 6 : 4;
+                maxDownloadRequestsAnimation = colgramIsLargeStream ? 6 : 4;
+            } else {
+                boolean colgramSmartOrUltra = org.colgram.core.ColgramTrafficSaver.isSmartOrUltraSaverActive(ApplicationLoader.applicationContext);
+                boolean colgramFastCellStream = colgramIsLargeStream && !ApplicationLoader.isConnectionSlow()
+                        && priority > FileLoader.PRIORITY_LOW && !colgramSmartOrUltra;
+                downloadChunkSize = 1024 * 64;
+                downloadChunkSizeBig = colgramFastCellStream ? 1024 * 256 : 1024 * 128;
+                int colgramCellReqs = colgramFastCellStream ? 6 : (colgramSmartOrUltra ? 2 : 3);
+                maxDownloadRequests = colgramCellReqs;
+                maxDownloadRequestsBig = colgramCellReqs;
+                maxDownloadRequestsAnimation = colgramCellReqs;
+            }"""
             flo_cg47_hol_params = """        boolean isSmallOrThumbOrAvatar = !allowDisordererFileSave
                 || location instanceof TLRPC.TL_inputPeerPhotoFileLocation
                 || location instanceof TLRPC.TL_inputStickerSetThumb
@@ -878,23 +925,45 @@ public class ImageLoader {
                 maxDownloadRequestsAnimation = colgramCellReqs;
             }"""
             matched_flo = (
-                flo_cg47_hol_params if flo_cg47_hol_params in flo_src
+                flo_cg47_hol_params_1346 if flo_cg47_hol_params_1346 in flo_src
                 else (
-                    flo_cg46_hol_params if flo_cg46_hol_params in flo_src
+                    flo_cg47_hol_params if flo_cg47_hol_params in flo_src
                     else (
-                        flo_cg46_params if flo_cg46_params in flo_src
+                        flo_cg46_hol_params if flo_cg46_hol_params in flo_src
                         else (
-                            flo_cg30_params if flo_cg30_params in flo_src
+                            flo_cg46_params if flo_cg46_params in flo_src
                             else (
-                                flo_cg27_params if flo_cg27_params in flo_src
-                                else (flo_new_params if flo_new_params in flo_src else flo_old_params)
+                                flo_cg30_params if flo_cg30_params in flo_src
+                                else (
+                                    flo_cg27_params if flo_cg27_params in flo_src
+                                    else (flo_new_params if flo_new_params in flo_src else flo_old_params)
+                                )
                             )
                         )
                     )
                 )
             )
             self.assertIn(matched_flo, flo_src)
-            flo_src = flo_src.replace(matched_flo, flo_010_params, 1)
+            replacement_flo = flo_010_params
+            if matched_flo == flo_cg47_hol_params_1346:
+                # Exact 010-colgram-13.4.6-consolidated.patch FileLoadOperation.updateParams() hunk
+                replacement_flo = (
+                    "        boolean experimental = preloadPrefixSize > 0 || MessagesController.getInstance(currentAccount).config.getfileExperimentalParams.get();\n"
+                    "        boolean bigOrStory = isStory || totalBytesCount >= bigFileSizeFrom;\n"
+                    "        if ((experimental || (boost && bigOrStory)) && !forceSmallChunk) {\n"
+                    "            downloadChunkSizeBig = 1024 * 512;\n"
+                    "            maxDownloadRequests = boost ? 6 : 8;\n"
+                    "            maxDownloadRequestsBig = boost ? 6 : 8;\n"
+                    "            if (boost) {\n"
+                    "                maxDownloadRequestsAnimation = Math.max(maxDownloadRequestsAnimation, 6);\n"
+                    "            }\n"
+                    "        } else if (boost && !forceSmallChunk) {\n"
+                    "            downloadChunkSizeBig = 1024 * 128;\n"
+                    "            maxDownloadRequests = 6;\n"
+                    "            maxDownloadRequestsBig = 6;\n"
+                    "            maxDownloadRequestsAnimation = Math.max(maxDownloadRequestsAnimation, 6);"
+                )
+            flo_src = flo_src.replace(matched_flo, replacement_flo, 1)
             flo_src = flo_src.replace("req.cdn_supported = colgramIsCdnAllowed();", "req.cdn_supported = true;", 1)
             flo_src = flo_src.replace("req.cdn_supported = !org.colgram.core.ColgramDpiBypass.isBound();", "req.cdn_supported = true;", 1)
             flo_path.write_text(flo_src, encoding="utf-8", newline="\n")

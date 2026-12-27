@@ -737,8 +737,10 @@ def _patch_chat_activity_enter_view(repo_path: str, eol_patch_fn) -> None:
     )
     if os.path.isfile(enter):
         with open(enter, "r", encoding="utf-8", errors="ignore", newline="") as fh:
-            enter_norm = fh.read().replace("\r\n", "\n")
+            enter_raw = fh.read()
+        enter_norm = enter_raw.replace("\r\n", "\n")
     else:
+        enter_raw = ""
         enter_norm = ""
     if cg28_set_dialog in enter_norm:
         pass
@@ -753,22 +755,50 @@ def _patch_chat_activity_enter_view(repo_path: str, eol_patch_fn) -> None:
             marker="// colgram-post-buttons-set-dialog",
         )
     else:
-        _eol_replace(
-            enter,
-            (
-                "    public void setDialogId(long id, int account) {\n"
-                "        dialog_id = id;"
-            ),
-            (
-                "    public void setDialogId(long id, int account) {\n"
-                "        dialog_id = id;\n"
-                "        // colgram-post-buttons-set-dialog\n"
-                "        colgramUpdatePostButtonsBadge();"
-            ),
-            "ChatActivityEnterView.java sync badge in setDialogId",
-            eol_patch_fn,
-            marker="// colgram-post-buttons-set-dialog",
-        )
+        # TG 13.4.6+: observer list inside setDialogId changed (updateAiAlways + addWeakObserver).
+        # Always place the badge refresh AFTER the currentAccount/accountInstance switch block.
+        sd_sig = "    public void setDialogId(long id, int account) {"
+        sd_start = enter_norm.find(sd_sig)
+        sd_end = enter_norm.find("\n        sendPlainEnabled = true;", sd_start) if sd_start >= 0 else -1
+        if sd_start >= 0 and sd_end > sd_start:
+            sd_body = enter_norm[sd_start:sd_end]
+            acct_pos = sd_body.find("currentAccount = account;")
+            marker_str = "        // colgram-post-buttons-set-dialog\n        colgramUpdatePostButtonsBadge();"
+            marker_pos = sd_body.find("// colgram-post-buttons-set-dialog")
+            if acct_pos >= 0 and marker_pos > acct_pos:
+                pass
+            elif acct_pos >= 0:
+                cleaned_body = sd_body.replace("\n" + marker_str, "")
+                # Insert right after the closing `}` of `if (currentAccount != account) { ... }`
+                if cleaned_body.rstrip().endswith("}"):
+                    updated_body = cleaned_body.rstrip() + "\n        // colgram-post-buttons-set-dialog\n        colgramUpdatePostButtonsBadge();\n"
+                    new_norm = enter_norm[:sd_start] + updated_body + enter_norm[sd_end:]
+                    eol = "\r\n" if "\r\n" in enter_raw else "\n"
+                    out = new_norm.replace("\n", eol) if eol == "\r\n" else new_norm
+                    with open(enter, "w", encoding="utf-8", newline="") as fh:
+                        fh.write(out)
+                    print(" [+] ChatActivityEnterView.java sync badge in setDialogId (post-switch)")
+                else:
+                    raise RuntimeError("post_buttons_patches: unexpected setDialogId block end before sendPlainEnabled")
+            else:
+                raise RuntimeError("post_buttons_patches: missing currentAccount = account; in setDialogId")
+        else:
+            _eol_replace(
+                enter,
+                (
+                    "    public void setDialogId(long id, int account) {\n"
+                    "        dialog_id = id;"
+                ),
+                (
+                    "    public void setDialogId(long id, int account) {\n"
+                    "        dialog_id = id;\n"
+                    "        // colgram-post-buttons-set-dialog\n"
+                    "        colgramUpdatePostButtonsBadge();"
+                ),
+                "ChatActivityEnterView.java sync badge in setDialogId",
+                eol_patch_fn,
+                marker="// colgram-post-buttons-set-dialog",
+            )
 
     # 4b. Defer clearing messageEditText on normal Send until async Mode B / staged-media dispatch succeeds
     _eol_replace(

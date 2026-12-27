@@ -340,8 +340,8 @@ class Cg30ArchivePinContractsTest(unittest.TestCase):
 
         # --- Fix 8: Custom folder pins (FilterCreateActivity, MessagesController, DialogsAdapter) ---
         self.assertNotIn("int serverPinCap = fragment.getUserConfig().isPremium() ? 10 : 5;", fc)
-        self.assertIn("messagesController.dialogFiltersPinnedLimitPremium", fc)
-        self.assertIn("messagesController.dialogFiltersPinnedLimitDefault", fc)
+        self.assertIn("messagesController.config.dialogFiltersPinnedLimitPremium.get()", fc)
+        self.assertIn("messagesController.config.dialogFiltersPinnedLimitDefault.get()", fc)
         self.assertIn("messagesController.colgramGetServerFolderPinCap()", fc)
 
         set_folder_fn = _extract_method(mc, "public void colgramSetFolderPinned(int filterId, LongSparseIntArray pinnedDialogs)")
@@ -460,6 +460,11 @@ class Cg30ArchivePinContractsTest(unittest.TestCase):
                     markers = (marker,) if isinstance(marker, str) else marker
                     cur = full_path.read_text(encoding="utf-8", errors="ignore").replace("\r\n", "\n")
                     if any(m in cur for m in markers):
+                        continue
+                if label in ("DialogsActivity.java perf #1b", "DialogsActivity.java perf #2") and full_path.is_file():
+                    da_cur = full_path.read_text(encoding="utf-8", errors="ignore").replace("\r\n", "\n")
+                    needed = "public void invalidateBlur()" if label.endswith("#1b") else "contentView.updateBlurContent()"
+                    if needed not in da_cur and "glassEngine.invalidate();" in da_cur:
                         continue
                 eol_p2(str(full_path), target, replacement, label)
             cg24.apply(str(tmp_repo), None, eol_p2)

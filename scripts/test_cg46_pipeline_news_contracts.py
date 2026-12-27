@@ -314,7 +314,7 @@ class Cg46PipelineNewsContractsTest(unittest.TestCase):
 
     def test_06_cellular_media_avatar_decode_concurrency(self):
         flo = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/messenger/FileLoadOperation.java")
-        flo_blk = _extract_block(flo, "boolean colgramWifi = ApplicationLoader.isConnectedToWiFi();", 3200)
+        flo_blk = _extract_block(flo, "boolean colgramWifi = ApplicationLoader.isConnectedToWiFi();", 4200)
         self.assertNotIn("maxDownloadRequests = isSmallOrThumbOrAvatar ? 2 : 3;", flo_blk)
         self.assertIn("if (isSmallOrThumbOrAvatar)", flo_blk)
         self.assertIn("maxDownloadRequests = 2;", flo_blk)

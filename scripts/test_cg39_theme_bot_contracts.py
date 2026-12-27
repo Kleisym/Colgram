@@ -145,7 +145,7 @@ class TestCg39ThemeBotContracts(unittest.TestCase):
                 "public void updateColors()",
                 "public void setResourcesProvider(Theme.ResourcesProvider resourcesProvider)",
                 "ColgramThemePolicy.resolvePressedAccent(bgColor, rawPressed)",
-                "Theme.createSimpleSelectorRoundRectDrawable(AndroidUtilities.dp(16), Color.TRANSPARENT, pressedColor)",
+                "Theme.createSimpleSelectorRoundRectDrawable(AndroidUtilities.dp(16), Color.TRANSPARENT, backgroundRippleColor = pressedColor)",
                 "protected void onAttachedToWindow()",
             ):
                 self.assertIn(req, bot_src, f"BotCommandsMenuView.java missing {req}")

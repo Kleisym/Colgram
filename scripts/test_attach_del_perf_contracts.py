@@ -367,7 +367,14 @@ class TrackBContractsTest(unittest.TestCase):
             self.assertIn("public static boolean colgramCanUseUiColorCache()", theme_text)
             self.assertIn("default boolean colgramDelegatesToGlobalTheme()", theme_text)
             self.assertIn("if (provider == null || provider.colgramDelegatesToGlobalTheme())", theme_text)
-            self.assertIn("boolean colgramNeedsGuard = !provider.colgramReturnsGuardedColor();", theme_text)
+            self.assertTrue(
+                "boolean colgramNeedsGuard = !provider.colgramReturnsGuardedColor();" in theme_text
+                or (
+                    "boolean colgramProviderAlreadyGuarded = provider.colgramReturnsGuardedColor();" in theme_text
+                    and "boolean colgramNeedsGuard = !colgramProviderAlreadyGuarded;" in theme_text
+                ),
+                "Theme.java must avoid double colgramGuard",
+            )
 
             chat_full = patched_text("TMessagesProj/src/main/java/org/telegram/ui/ChatActivity.java")
             self.assertIn("private SparseIntArray colgramGuardedColorCache;", chat_full)
@@ -377,7 +384,14 @@ class TrackBContractsTest(unittest.TestCase):
             self.assertIn("chatListView.getRecycledViewPool().setMaxRecycledViews(0, 24);", chat_full)
             self.assertIn("chatLayoutManager.setInitialPrefetchItemCount(6);", chat_full)
             self.assertIn("private long colgramLastChatBlurMs;", chat_full)
-            self.assertIn("if (!immediate && nowMs - colgramLastChatBlurMs < 16L)", chat_full)
+            self.assertTrue(
+                "if (!immediate && nowMs - colgramLastChatBlurMs < 16L)" in chat_full
+                or (
+                    "Math.max(33L, colgramBlurIntervalMs)" in chat_full
+                    and "if (!immediate && colgramEffectiveChatBlurMs > 16L && nowMs - colgramLastChatBlurMs < colgramEffectiveChatBlurMs)" in chat_full
+                ),
+                "ChatActivity.java must throttle non-immediate blur invalidations",
+            )
             self.assertIn("colgramLastChatBlurMs = 0L;", chat_full)
             self.assertIn("private ColgramVideoWallpaperView colgramEnsureVideoWallpaperView()", chat_full)
             self.assertIn("colgramVideoWallpaperView = null;", chat_full)
@@ -405,12 +419,15 @@ class TrackBContractsTest(unittest.TestCase):
             afd_text = patched_text("TMessagesProj/src/main/java/org/telegram/ui/Components/AnimatedFileDrawable.java")
             self.assertIn("THREAD_PRIORITY_BACKGROUND", afd_text)
             il_text = patched_text("TMessagesProj/src/main/java/org/telegram/messenger/ImageLoader.java")
-            self.assertIn('new DispatchQueue("thumbGeneratingQueue", true, android.os.Process.THREAD_PRIORITY_BACKGROUND)', il_text)
-            self.assertIn('new DispatchQueue("imageLoadQueue", true, android.os.Process.THREAD_PRIORITY_BACKGROUND)', il_text)
+            il_dq = "DispatchQueue2" if "DispatchQueue2 thumbGeneratingQueue" in il_text else "DispatchQueue"
+            self.assertIn(f'new {il_dq}("thumbGeneratingQueue", true, android.os.Process.THREAD_PRIORITY_BACKGROUND)', il_text)
+            self.assertIn(f'new {il_dq}("imageLoadQueue", true, android.os.Process.THREAD_PRIORITY_BACKGROUND)', il_text)
             self.assertIn("maxSize = unlimited ? 56 : 44;", il_text)
-            self.assertIn('new DispatchQueue("fileUploadQueue", true, android.os.Process.THREAD_PRIORITY_BACKGROUND)', fl_text)
+            fl_dq = "DispatchQueue2" if "DispatchQueue2 fileLoaderQueue" in fl_text else "DispatchQueue"
+            self.assertIn(f'new {fl_dq}("fileUploadQueue", true, android.os.Process.THREAD_PRIORITY_BACKGROUND)', fl_text)
             util_text = patched_text("TMessagesProj/src/main/java/org/telegram/messenger/Utilities.java")
-            self.assertIn('stageQueue = new DispatchQueue("stageQueue");', util_text)
+            ut_dq = "DispatchQueue2" if "DispatchQueue2 stageQueue" in util_text else "DispatchQueue"
+            self.assertIn(f'stageQueue = new {ut_dq}("stageQueue");', util_text)
             self.assertEqual(util_text.count("THREAD_PRIORITY_BACKGROUND"), 6)
 
             changed.clear()

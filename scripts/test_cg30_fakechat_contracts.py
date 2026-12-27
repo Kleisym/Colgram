@@ -198,7 +198,7 @@ class TestCg30FakeChatContracts(unittest.TestCase):
             "int firstMessageIdx = -1;",
             "cur.firstInChat = (i == firstMessageIdx);",
             "a.fakeMessage.fwdFromUserId != b.fakeMessage.fwdFromUserId",
-            "BlurredBackgroundSourceRenderNode",
+            "GlassSourceRenderNode",
             "DownscaleScrollableNoiseSuppressor",
             "class FakeChatHeaderContainer extends FrameLayout",
             "startVoiceRecordingForHold()",

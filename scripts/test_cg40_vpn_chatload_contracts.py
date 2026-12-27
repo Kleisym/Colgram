@@ -171,11 +171,28 @@ class TestCg40VpnAndChatloadContracts(unittest.TestCase):
             self.assertIn("boolean colgramNoRecentMainDcRx6s = !colgramHasRecentMainRx6s;", t9_window)
             self.assertIn("colgramExitShimmerCap();", t9_window)
 
-            # 4. ChatActivity:22504 showProgressView(false) guarded by !colgramDeferEmptyView (hoisted cleanly, no duplicate declaration)
-            self.assertIn("// colgram-cg40-defer-progress-guard\n        boolean colgramDeferEmptyView = false;", ca_text)
-            self.assertIn("} else if (!colgramDeferEmptyView) {\n            // colgram-cg40-guard-show-progress-false\n            showProgressView(false);", ca_text)
+            # 4. ChatActivity showProgressView(false) guarded by !colgramDeferEmptyView (hoisted cleanly, no duplicate declaration)
+            import re as _re
+            if "final boolean waitForMoreMessages = isCache && load_type != 1" in ca_text:
+                self.assertIn(
+                    "// colgram-cg40-defer-progress-guard\n        boolean colgramDeferEmptyView = waitForMoreMessages;",
+                    ca_text,
+                )
+                self.assertIn(
+                    "} else if (!waitForMoreMessages && !colgramDeferEmptyView) {\n            // colgram-cg40-guard-show-progress-false\n            showProgressView(false);",
+                    ca_text,
+                )
+            else:
+                self.assertIn(
+                    "// colgram-cg40-defer-progress-guard\n        boolean colgramDeferEmptyView = false;",
+                    ca_text,
+                )
+                self.assertIn(
+                    "} else if (!colgramDeferEmptyView) {\n            // colgram-cg40-guard-show-progress-false\n            showProgressView(false);",
+                    ca_text,
+                )
             self.assertEqual(
-                ca_text.count("boolean colgramDeferEmptyView = false;"),
+                len(_re.findall(r"\bboolean colgramDeferEmptyView\s*=", ca_text)),
                 1,
                 "colgramDeferEmptyView must be declared exactly once in outer scope (no shadowing)",
             )

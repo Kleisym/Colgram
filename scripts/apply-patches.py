@@ -8520,13 +8520,19 @@ def inject_bypass_boot_and_manifest_hotfixes(repo_path):
             tp_loop = cpp_src.find("do {", tp_start)
             if tp_loop > tp_start:
                 tp_slice = cpp_src[tp_start:tp_loop]
-                target_push = "    if (networkManager->currentUserId != 0 && networkManager->pushConnectionEnabled) {"
                 if "networkManager->checkPendingTasks();" not in tp_slice:
-                    fixed_slice = tp_slice.replace(
-                        target_push,
-                        f"    networkManager->checkPendingTasks();{eol}{target_push}",
-                        1,
-                    )
+                    fixed_slice = tp_slice
+                    for target_push in (
+                        "    if (networkManager->currentUserId != 0 && networkManager->pushConnectionEnabled && !networkManager->engineMode) {",
+                        "    if (networkManager->currentUserId != 0 && networkManager->pushConnectionEnabled) {",
+                    ):
+                        if target_push in tp_slice:
+                            fixed_slice = tp_slice.replace(
+                                target_push,
+                                f"    networkManager->checkPendingTasks();{eol}{target_push}",
+                                1,
+                            )
+                            break
                     if fixed_slice != tp_slice:
                         with open(conn_cpp, "w", encoding="utf-8", newline="") as cf:
                             cf.write(cpp_src[:tp_start] + fixed_slice + cpp_src[tp_loop:])
@@ -16745,6 +16751,93 @@ def inject_cg42_tgnet_chatload_patches(repo_path):
                 with open(flo_path, "r", encoding="utf-8", errors="ignore", newline="") as f:
                     flo_orig = f.read()
                 flo_norm = flo_orig.replace("\r\n", "\n")
+        if "if (isSmallOrThumbOrAvatar)" not in flo_norm:
+            _flo_hol_tier_repl = (
+                "        if (boost && !forceSmallChunk) {\n"
+                "            if (isSmallOrThumbOrAvatar) {\n"
+                "                downloadChunkSize = 1024 * 32;\n"
+                "                downloadChunkSizeBig = 1024 * 128;\n"
+                "                maxDownloadRequests = 2;\n"
+                "                maxDownloadRequestsBig = 2;\n"
+                "                maxDownloadRequestsAnimation = 2;\n"
+                "            } else if (colgramWifi) {\n"
+                "                downloadChunkSize = 1024 * 128;\n"
+                "                downloadChunkSizeBig = colgramIsLargeStream ? 1024 * 512 : 1024 * 128;\n"
+                "                maxDownloadRequests = colgramIsLargeStream ? 6 : 4;\n"
+                "                maxDownloadRequestsBig = colgramIsLargeStream ? 6 : 4;\n"
+                "                maxDownloadRequestsAnimation = colgramIsLargeStream ? 6 : 4;\n"
+                "            } else {\n"
+                "                boolean colgramSmartOrUltra = org.colgram.core.ColgramTrafficSaver.isSmartOrUltraSaverActive(ApplicationLoader.applicationContext);\n"
+                "                boolean colgramFastCellStream = colgramIsLargeStream && !ApplicationLoader.isConnectionSlow()\n"
+                "                        && priority > FileLoader.PRIORITY_LOW && !colgramSmartOrUltra;\n"
+                "                downloadChunkSize = 1024 * 64;\n"
+                "                downloadChunkSizeBig = colgramFastCellStream ? 1024 * 256 : 1024 * 128;\n"
+                "                int colgramCellReqs = colgramFastCellStream ? 6 : (colgramSmartOrUltra ? 2 : 3);\n"
+                "                maxDownloadRequests = colgramCellReqs;\n"
+                "                maxDownloadRequestsBig = colgramCellReqs;\n"
+                "                maxDownloadRequestsAnimation = colgramCellReqs;\n"
+                "            }\n"
+                "        } else if (experimental && !forceSmallChunk && ApplicationLoader.isConnectedToWiFi()) {\n"
+                "            downloadChunkSize = 1024 * 32;\n"
+                "            downloadChunkSizeBig = 1024 * 512;\n"
+                "            maxDownloadRequests = 8;\n"
+                "            maxDownloadRequestsBig = 8;"
+            )
+            for _flo_134_branch in (
+                (
+                    "        if (((experimental && ApplicationLoader.isConnectedToWiFi()) || (boost && bigOrStory)) && !forceSmallChunk) {\n"
+                    "            downloadChunkSizeBig = 1024 * 512;\n"
+                    "            maxDownloadRequests = boost ? 6 : 8;\n"
+                    "            maxDownloadRequestsBig = boost ? 6 : 8;\n"
+                    "            if (boost) {\n"
+                    "                maxDownloadRequestsAnimation = Math.max(maxDownloadRequestsAnimation, 6);\n"
+                    "            }\n"
+                    "        } else if (boost && !forceSmallChunk) {\n"
+                    "            downloadChunkSizeBig = 1024 * 128;\n"
+                    "            maxDownloadRequests = 6;\n"
+                    "            maxDownloadRequestsBig = 6;\n"
+                    "            maxDownloadRequestsAnimation = Math.max(maxDownloadRequestsAnimation, 6);"
+                ),
+                (
+                    "        if ((experimental || (boost && bigOrStory)) && !forceSmallChunk) {\n"
+                    "            downloadChunkSizeBig = 1024 * 512;\n"
+                    "            maxDownloadRequests = boost ? 6 : 8;\n"
+                    "            maxDownloadRequestsBig = boost ? 6 : 8;\n"
+                    "            if (boost) {\n"
+                    "                maxDownloadRequestsAnimation = Math.max(maxDownloadRequestsAnimation, 6);\n"
+                    "            }\n"
+                    "        } else if (boost && !forceSmallChunk) {\n"
+                    "            downloadChunkSizeBig = 1024 * 128;\n"
+                    "            maxDownloadRequests = 6;\n"
+                    "            maxDownloadRequestsBig = 6;\n"
+                    "            maxDownloadRequestsAnimation = Math.max(maxDownloadRequestsAnimation, 6);"
+                ),
+            ):
+                if _flo_134_branch in flo_norm:
+                    if "boolean isSmallOrThumbOrAvatar =" not in flo_norm:
+                        flo_norm = flo_norm.replace(_flo_134_branch, _flo_var_decl + _flo_hol_tier_repl, 1)
+                    else:
+                        flo_norm = flo_norm.replace(_flo_134_branch, _flo_hol_tier_repl, 1)
+                    _is_story_old = (
+                        "        if (isStory) {\n"
+                        "            // On slow connections the first part of a visible story arrives sooner when parts are small.\n"
+                        "            downloadChunkSizeBig = 1024 * 128;\n"
+                        "            maxDownloadRequestsBig = 8;\n"
+                        "        }"
+                    )
+                    if _is_story_old in flo_norm:
+                        flo_norm = flo_norm.replace(
+                            _is_story_old,
+                            "        if (isStory && !isSmallOrThumbOrAvatar && colgramWifi) {\n"
+                            "            // On slow connections the first part of a visible story arrives sooner when parts are small.\n"
+                            "            downloadChunkSizeBig = 1024 * 128;\n"
+                            "            maxDownloadRequestsBig = 8;\n"
+                            "        }",
+                            1,
+                        )
+                    write_text_if_changed(flo_path, flo_norm.replace("\n", flo_eol))
+                    print(" [+] Upgraded FileLoadOperation.updateParams TG 13.4.6 branch to HOL-safe tiered depth (CG72)")
+                    break
         stale_cg24_dup = (
             "        if (boost && !forceSmallChunk && !colgramWifi && priority > FileLoader.PRIORITY_LOW && !isPreloadVideoOperation) {\n"
             "            downloadChunkSize = isSmallOrThumbOrAvatar\n"
@@ -16875,7 +16968,11 @@ def inject_cg42_tgnet_chatload_patches(repo_path):
             if updated != flo_norm:
                 write_text_if_changed(flo_path, updated.replace("\n", flo_eol))
                 print(" [+] Upgraded FileLoadOperation CG46/CG47 cellular chunk gate (2x128KB on Smart/Ultra or LOW priority)")
-            if "boolean colgramWifi = ApplicationLoader.isConnectedToWiFi();" in updated and "boolean isSmallOrThumbOrAvatar =" in updated:
+            if (
+                "boolean colgramWifi = ApplicationLoader.isConnectedToWiFi();" in updated
+                and "boolean isSmallOrThumbOrAvatar =" in updated
+                and "if (isSmallOrThumbOrAvatar)" in updated
+            ):
                 PATCH_MISSES[:] = [
                     m for m in PATCH_MISSES
                     if m not in (
@@ -16926,7 +17023,11 @@ def inject_cg42_tgnet_chatload_patches(repo_path):
                     break
             with open(flo_path, "r", encoding="utf-8", errors="ignore") as _f:
                 _flo_after = _f.read()
-            if "boolean colgramWifi = ApplicationLoader.isConnectedToWiFi();" in _flo_after and "boolean isSmallOrThumbOrAvatar =" in _flo_after:
+            if (
+                "boolean colgramWifi = ApplicationLoader.isConnectedToWiFi();" in _flo_after
+                and "boolean isSmallOrThumbOrAvatar =" in _flo_after
+                and "if (isSmallOrThumbOrAvatar)" in _flo_after
+            ):
                 PATCH_MISSES[:] = [
                     m for m in PATCH_MISSES
                     if m not in (

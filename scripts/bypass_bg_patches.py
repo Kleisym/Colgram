@@ -2057,6 +2057,15 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         if (org.colgram.core.ColgramConfig.isCloakEnabled()) {
             installer = "com.android.vending";
         }
+        // Server config: keep C++ MTProto engine active (Rust libtgrust.a bypasses C++ loopback/proxy/pacing hooks).
+        native_setRustEngine(currentAccount, false); // COLGRAM_CG72_DISABLE_RUST_MTPROTO = 1""",
+            """        if (packageId == null) {
+            packageId = "";
+        }
+
+        if (org.colgram.core.ColgramConfig.isCloakEnabled()) {
+            installer = "com.android.vending";
+        }
         boolean effectivePush = enablePushConnection || org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled();""",
             """        if (packageId == null) {
             packageId = "";
@@ -3273,11 +3282,132 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
     file_load_op = os.path.join(
         repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "FileLoadOperation.java"
     )
-    _patch_eol_variants(
-        eol_patch_fn,
-        file_load_op,
-        [
-            """        boolean isSmallOrThumbOrAvatar = !allowDisordererFileSave
+    _flo_norm_cur = ""
+    if os.path.isfile(file_load_op):
+        with open(file_load_op, "r", encoding="utf-8", errors="ignore") as _flo_f:
+            _flo_norm_cur = _flo_f.read().replace("\r\n", "\n")
+    _flo_cg47_superseded = (
+        (
+            "// colgram-cg47-smart-cell-chunk-gate",
+            "int colgramCellReqs = colgramFastCellStream ? 6 : (colgramSmartOrUltra ? 2 : 3);",
+        )
+        if (
+            "if (isSmallOrThumbOrAvatar)" in _flo_norm_cur
+            and (
+                "// colgram-cg47-smart-cell-chunk-gate" in _flo_norm_cur
+                or (
+                    "int colgramCellReqs = colgramFastCellStream ? 6 : (colgramSmartOrUltra ? 2 : 3);" in _flo_norm_cur
+                    and "} else if (experimental && !forceSmallChunk && ApplicationLoader.isConnectedToWiFi()) {" in _flo_norm_cur
+                )
+            )
+        )
+        else ""
+    )
+    _flo_134_hol_repl = """        boolean isSmallOrThumbOrAvatar = !allowDisordererFileSave
+                || location instanceof TLRPC.TL_inputPeerPhotoFileLocation
+                || location instanceof TLRPC.TL_inputStickerSetThumb
+                || location instanceof TLRPC.TL_inputPhotoFileLocation
+                || totalBytesCount <= 0
+                || totalBytesCount < 256 * 1024;
+        boolean colgramWifi = ApplicationLoader.isConnectedToWiFi();
+        boolean colgramIsLargeStream = !isSmallOrThumbOrAvatar && totalBytesCount > 1024L * 1024L;
+        boolean experimental = preloadPrefixSize > 0 || MessagesController.getInstance(currentAccount).config.getfileExperimentalParams.get();
+        boolean bigOrStory = isStory || totalBytesCount >= bigFileSizeFrom;
+        if (boost && !forceSmallChunk) {
+            if (isSmallOrThumbOrAvatar) {
+                downloadChunkSize = 1024 * 32;
+                downloadChunkSizeBig = 1024 * 128;
+                maxDownloadRequests = 2;
+                maxDownloadRequestsBig = 2;
+                maxDownloadRequestsAnimation = 2;
+            } else if (colgramWifi) {
+                downloadChunkSize = 1024 * 128;
+                downloadChunkSizeBig = colgramIsLargeStream ? 1024 * 512 : 1024 * 128;
+                maxDownloadRequests = colgramIsLargeStream ? 6 : 4;
+                maxDownloadRequestsBig = colgramIsLargeStream ? 6 : 4;
+                maxDownloadRequestsAnimation = colgramIsLargeStream ? 6 : 4;
+            } else {
+                boolean colgramSmartOrUltra = org.colgram.core.ColgramTrafficSaver.isSmartOrUltraSaverActive(ApplicationLoader.applicationContext);
+                boolean colgramFastCellStream = colgramIsLargeStream && !ApplicationLoader.isConnectionSlow()
+                        && priority > FileLoader.PRIORITY_LOW && !colgramSmartOrUltra;
+                downloadChunkSize = 1024 * 64;
+                downloadChunkSizeBig = colgramFastCellStream ? 1024 * 256 : 1024 * 128;
+                int colgramCellReqs = colgramFastCellStream ? 6 : (colgramSmartOrUltra ? 2 : 3);
+                maxDownloadRequests = colgramCellReqs;
+                maxDownloadRequestsBig = colgramCellReqs;
+                maxDownloadRequestsAnimation = colgramCellReqs;
+            }
+        } else if (experimental && !forceSmallChunk && ApplicationLoader.isConnectedToWiFi()) {
+            downloadChunkSize = 1024 * 32;
+            downloadChunkSizeBig = 1024 * 512;
+            maxDownloadRequests = 8;
+            maxDownloadRequestsBig = 8;"""
+    _flo_134_anchors = [
+        """        boolean isSmallOrThumbOrAvatar = !allowDisordererFileSave
+                || location instanceof TLRPC.TL_inputPeerPhotoFileLocation
+                || location instanceof TLRPC.TL_inputStickerSetThumb
+                || location instanceof TLRPC.TL_inputPhotoFileLocation
+                || totalBytesCount <= 0
+                || totalBytesCount < 256 * 1024;
+        boolean colgramWifi = ApplicationLoader.isConnectedToWiFi();
+        boolean colgramIsLargeStream = !isSmallOrThumbOrAvatar && totalBytesCount > 1024L * 1024L;
+        boolean experimental = preloadPrefixSize > 0 || MessagesController.getInstance(currentAccount).config.getfileExperimentalParams.get();
+        boolean bigOrStory = isStory || totalBytesCount >= bigFileSizeFrom;
+        if (((experimental && ApplicationLoader.isConnectedToWiFi()) || (boost && bigOrStory)) && !forceSmallChunk) {
+            downloadChunkSizeBig = 1024 * 512;
+            maxDownloadRequests = boost ? 6 : 8;
+            maxDownloadRequestsBig = boost ? 6 : 8;
+            if (boost) {
+                maxDownloadRequestsAnimation = Math.max(maxDownloadRequestsAnimation, 6);
+            }
+        } else if (boost && !forceSmallChunk) {
+            downloadChunkSizeBig = 1024 * 128;
+            maxDownloadRequests = 6;
+            maxDownloadRequestsBig = 6;
+            maxDownloadRequestsAnimation = Math.max(maxDownloadRequestsAnimation, 6);""",
+        """        boolean experimental = preloadPrefixSize > 0 || MessagesController.getInstance(currentAccount).config.getfileExperimentalParams.get();
+        boolean bigOrStory = isStory || totalBytesCount >= bigFileSizeFrom;
+        if (((experimental && ApplicationLoader.isConnectedToWiFi()) || (boost && bigOrStory)) && !forceSmallChunk) {
+            downloadChunkSizeBig = 1024 * 512;
+            maxDownloadRequests = boost ? 6 : 8;
+            maxDownloadRequestsBig = boost ? 6 : 8;
+            if (boost) {
+                maxDownloadRequestsAnimation = Math.max(maxDownloadRequestsAnimation, 6);
+            }
+        } else if (boost && !forceSmallChunk) {
+            downloadChunkSizeBig = 1024 * 128;
+            maxDownloadRequests = 6;
+            maxDownloadRequestsBig = 6;
+            maxDownloadRequestsAnimation = Math.max(maxDownloadRequestsAnimation, 6);""",
+        """        boolean experimental = preloadPrefixSize > 0 || MessagesController.getInstance(currentAccount).config.getfileExperimentalParams.get();
+        boolean bigOrStory = isStory || totalBytesCount >= bigFileSizeFrom;
+        if ((experimental || (boost && bigOrStory)) && !forceSmallChunk) {
+            downloadChunkSizeBig = 1024 * 512;
+            maxDownloadRequests = boost ? 6 : 8;
+            maxDownloadRequestsBig = boost ? 6 : 8;
+            if (boost) {
+                maxDownloadRequestsAnimation = Math.max(maxDownloadRequestsAnimation, 6);
+            }
+        } else if (boost && !forceSmallChunk) {
+            downloadChunkSizeBig = 1024 * 128;
+            maxDownloadRequests = 6;
+            maxDownloadRequestsBig = 6;
+            maxDownloadRequestsAnimation = Math.max(maxDownloadRequestsAnimation, 6);""",
+    ]
+    if "if (isSmallOrThumbOrAvatar)" not in _flo_norm_cur and any(a in _flo_norm_cur for a in _flo_134_anchors):
+        _patch_eol_variants(
+            eol_patch_fn,
+            file_load_op,
+            _flo_134_anchors,
+            _flo_134_hol_repl,
+            "FileLoadOperation.java HOL-safe tiered depth (small/avatar/thumb 2x32KB, active >1MB streams 6, other 3/4)",
+        )
+    else:
+        _patch_eol_variants(
+            eol_patch_fn,
+            file_load_op,
+            [
+                """        boolean isSmallOrThumbOrAvatar = !allowDisordererFileSave
                 || location instanceof TLRPC.TL_inputPeerPhotoFileLocation
                 || location instanceof TLRPC.TL_inputStickerSetThumb
                 || location instanceof TLRPC.TL_inputPhotoFileLocation
@@ -3289,7 +3419,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             maxDownloadRequests = 4;
             maxDownloadRequestsBig = 6;
             maxDownloadRequestsAnimation = Math.max(maxDownloadRequestsAnimation, 6);""",
-            """        boolean isAvatarOrSmall = location instanceof TLRPC.TL_inputPeerPhotoFileLocation
+                """        boolean isAvatarOrSmall = location instanceof TLRPC.TL_inputPeerPhotoFileLocation
                 || (totalBytesCount > 0 && totalBytesCount <= 256 * 1024);
         if (boost && !forceSmallChunk) {
             downloadChunkSize = (isAvatarOrSmall && (totalBytesCount <= 0 || totalBytesCount > 64 * 1024))
@@ -3298,7 +3428,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             maxDownloadRequests = 12;
             maxDownloadRequestsBig = 12;
             maxDownloadRequestsAnimation = Math.max(maxDownloadRequestsAnimation, 12);""",
-            """        boolean isSmallOrThumbOrAvatar = !allowDisordererFileSave
+                """        boolean isSmallOrThumbOrAvatar = !allowDisordererFileSave
                 || location instanceof TLRPC.TL_inputPeerPhotoFileLocation
                 || location instanceof TLRPC.TL_inputStickerSetThumb
                 || location instanceof TLRPC.TL_inputPhotoFileLocation
@@ -3310,7 +3440,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             maxDownloadRequests = 4;
             maxDownloadRequestsBig = 4;
             maxDownloadRequestsAnimation = Math.max(maxDownloadRequestsAnimation, 6);""",
-            """        boolean isSmallOrThumbOrAvatar = !allowDisordererFileSave
+                """        boolean isSmallOrThumbOrAvatar = !allowDisordererFileSave
                 || location instanceof TLRPC.TL_inputPeerPhotoFileLocation
                 || location instanceof TLRPC.TL_inputStickerSetThumb
                 || location instanceof TLRPC.TL_inputPhotoFileLocation
@@ -3322,7 +3452,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             maxDownloadRequests = 6;
             maxDownloadRequestsBig = 6;
             maxDownloadRequestsAnimation = Math.max(maxDownloadRequestsAnimation, 6);""",
-            """        boolean isSmallOrThumbOrAvatar = !allowDisordererFileSave
+                """        boolean isSmallOrThumbOrAvatar = !allowDisordererFileSave
                 || location instanceof TLRPC.TL_inputPeerPhotoFileLocation
                 || location instanceof TLRPC.TL_inputStickerSetThumb
                 || location instanceof TLRPC.TL_inputPhotoFileLocation
@@ -3334,7 +3464,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             maxDownloadRequests = 4;
             maxDownloadRequestsBig = 4;
             maxDownloadRequestsAnimation = 4;""",
-            """        boolean isSmallOrThumbOrAvatar = !allowDisordererFileSave
+                """        boolean isSmallOrThumbOrAvatar = !allowDisordererFileSave
                 || location instanceof TLRPC.TL_inputPeerPhotoFileLocation
                 || location instanceof TLRPC.TL_inputStickerSetThumb
                 || location instanceof TLRPC.TL_inputPhotoFileLocation
@@ -3348,7 +3478,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             maxDownloadRequests = 8;
             maxDownloadRequestsBig = 8;
             maxDownloadRequestsAnimation = 8;""",
-        """        boolean isSmallOrThumbOrAvatar = !allowDisordererFileSave
+                """        boolean isSmallOrThumbOrAvatar = !allowDisordererFileSave
                 || location instanceof TLRPC.TL_inputPeerPhotoFileLocation
                 || location instanceof TLRPC.TL_inputStickerSetThumb
                 || location instanceof TLRPC.TL_inputPhotoFileLocation
@@ -3373,7 +3503,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                 maxDownloadRequestsBig = 4;
                 maxDownloadRequestsAnimation = 4;
             }""",
-        """        boolean isSmallOrThumbOrAvatar = !allowDisordererFileSave
+                """        boolean isSmallOrThumbOrAvatar = !allowDisordererFileSave
                 || location instanceof TLRPC.TL_inputPeerPhotoFileLocation
                 || location instanceof TLRPC.TL_inputStickerSetThumb
                 || location instanceof TLRPC.TL_inputPhotoFileLocation
@@ -3398,8 +3528,8 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                 maxDownloadRequestsBig = 6;
                 maxDownloadRequestsAnimation = 6;
             }""",
-        ],
-        """        boolean isSmallOrThumbOrAvatar = !allowDisordererFileSave
+            ],
+            """        boolean isSmallOrThumbOrAvatar = !allowDisordererFileSave
                 || location instanceof TLRPC.TL_inputPeerPhotoFileLocation
                 || location instanceof TLRPC.TL_inputStickerSetThumb
                 || location instanceof TLRPC.TL_inputPhotoFileLocation
@@ -3431,9 +3561,27 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                 maxDownloadRequestsBig = colgramCellReqs;
                 maxDownloadRequestsAnimation = colgramCellReqs;
             }""",
-        "FileLoadOperation.java HOL-safe tiered depth (small/avatar/thumb 2x32KB, active >1MB streams 6, other 3/4)",
-        superseded_marker="// colgram-cg47-smart-cell-chunk-gate",
-    )
+            "FileLoadOperation.java HOL-safe tiered depth (small/avatar/thumb 2x32KB, active >1MB streams 6, other 3/4)",
+            superseded_marker=_flo_cg47_superseded,
+        )
+    if "if (isStory) {" in _flo_norm_cur:
+        _patch_eol_variants(
+            eol_patch_fn,
+            file_load_op,
+            [
+                """        if (isStory) {
+            // On slow connections the first part of a visible story arrives sooner when parts are small.
+            downloadChunkSizeBig = 1024 * 128;
+            maxDownloadRequestsBig = 8;
+        }"""
+            ],
+            """        if (isStory && !isSmallOrThumbOrAvatar && colgramWifi) {
+            // On slow connections the first part of a visible story arrives sooner when parts are small.
+            downloadChunkSizeBig = 1024 * 128;
+            maxDownloadRequestsBig = 8;
+        }""",
+            "FileLoadOperation.java keep isStory 8-request override off small/cellular ops (CG72)",
+        )
     eol_patch_fn(
         file_load_op,
         """                removePart(notRequestedBytesRanges, requestInfo.offset, requestInfo.offset + requestInfo.chunkSize);

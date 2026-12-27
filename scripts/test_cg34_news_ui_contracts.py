@@ -5,7 +5,7 @@ CG34 News Feed ("Новости") native Telegram redesign contract tests.
 Verifies:
 1. Pure uniform EOL (CRLF on Windows matching CG24 NewsFeed policy) and fast javac syntax check.
 2. Native Telegram Blur3 / Liquid Glass integration (getGlassSource, DownscaleScrollableNoiseSuppressor,
-   BlurredBackgroundSourceRenderNode, ViewGroupPartRenderer, actionBar.setDrawBlurBackground,
+   GlassSourceRenderNode, ViewGroupPartRenderer, actionBar.setDrawBlurBackground,
    actionBar.setAdaptiveBackground).
 3. Balanced per-channel SQLite query (no global WHERE uid IN single-channel starvation),
    round-robin network refresh, and endless scroll pagination.
@@ -73,13 +73,13 @@ class TestCg34NewsUiContracts(unittest.TestCase):
     def test_02_liquid_glass_blur3_and_actionbar_parity(self):
         src = NEWS_FILE.read_text(encoding="utf-8")
         for sym in (
-            "public BlurredBackgroundSourceRenderNode getGlassSource()",
+            "public GlassSourceRenderNode getGlassSource()",
             "DownscaleScrollableNoiseSuppressor",
-            "BlurredBackgroundSourceRenderNode",
+            "GlassSourceRenderNode",
             "ViewGroupPartRenderer",
             "SizeNotifierFrameLayout",
             "blur3_InvalidateBlur()",
-            "actionBar.setDrawBlurBackground(rootContainer);",
+            "actionBar.setDrawBlurBackground((canvas, y, rectTmp, blurScrimPaint) -> {",
             "actionBar.setAdaptiveBackground(listView);",
             "drawBlurRect(",
         ):

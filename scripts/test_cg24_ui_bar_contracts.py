@@ -309,7 +309,7 @@ class Cg24UiBarStorageContractsTest(unittest.TestCase):
             self.assertIn("getRestrictBackgroundStatus()", dc)
 
             sc = snap1[rel_files[8]].decode("utf-8").replace("\r\n", "\n")
-            self.assertIn("loadFile(storyItem.media.getDocument(), storyItem, FileLoader.PRIORITY_LOW, 1, true);", sc)
+            self.assertIn("loadFile(getStoryVideoDocument(currentAccount, storyItem), storyItem, FileLoader.PRIORITY_LOW, 1, true);", sc)
 
             flo = snap1[rel_files[9]].decode("utf-8").replace("\r\n", "\n")
             upd = _extract_method(flo, "private void updateParams()")
