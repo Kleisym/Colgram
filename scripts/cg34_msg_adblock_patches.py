@@ -343,6 +343,31 @@ def _patch_messages_controller(repo_path: str, eol_patch_fn=None) -> None:
         [
             (
                 "    private void colgramClampDialogLocalRead(TLRPC.Dialog d) {\n"
+                "        if (d == null || DialogObject.isEncryptedDialog(d.id) || DialogObject.isFolderDialogId(d.id)) {\n"
+                "            return;\n"
+                "        }\n"
+                "        int localMax = org.colgram.core.ColgramLocalReadStore.getLocalReadMax(ApplicationLoader.applicationContext, currentAccount, d.id);\n"
+                "        if (localMax <= 0) {\n"
+                "            return;\n"
+                "        }\n"
+                "        if (d.read_inbox_max_id >= localMax) {\n"
+                "            org.colgram.core.ColgramLocalReadStore.clearIfCaughtUp(ApplicationLoader.applicationContext, currentAccount, d.id, d.read_inbox_max_id);\n"
+                "            return;\n"
+                "        }\n"
+                "        if (!org.colgram.core.ColgramConfig.isGhostReadEnabled()) {\n"
+                "            colgramFlushPendingLocalReadsIfGhostOff();\n"
+                "            return;\n"
+                "        }\n"
+                "        d.read_inbox_max_id = localMax;\n"
+                "        if (d.top_message <= localMax) {\n"
+                "            d.unread_count = 0;\n"
+                "        } else {\n"
+                "            d.unread_count = Math.min(d.unread_count, Math.max(0, d.top_message - localMax));\n"
+                "        }\n"
+                "    }"
+            ),
+            (
+                "    private void colgramClampDialogLocalRead(TLRPC.Dialog d) {\n"
                 "        if (d == null || DialogObject.isEncryptedDialog(d.id)) {\n"
                 "            return;\n"
                 "        }\n"
@@ -369,7 +394,7 @@ def _patch_messages_controller(repo_path: str, eol_patch_fn=None) -> None:
         ],
         (
             "    private void colgramClampDialogLocalRead(TLRPC.Dialog d) {\n"
-            "        if (d == null || DialogObject.isEncryptedDialog(d.id)) {\n"
+            "        if (d == null || DialogObject.isEncryptedDialog(d.id) || DialogObject.isFolderDialogId(d.id)) {\n"
             "            return;\n"
             "        }\n"
             "        // colgram-cg34-clamp-dialog-mentions\n"
@@ -405,6 +430,27 @@ def _patch_messages_controller(repo_path: str, eol_patch_fn=None) -> None:
         "MessagesController.colgramClampDialogLocalRead clamp unread_mentions_count & guard negative top_message (CG34)",
         eol_patch_fn=eol_patch_fn,
         marker="// colgram-cg34-clamp-dialog-mentions",
+    )
+
+    # CG68: Ensure already-patched trees also carry the archive-folder guard inside colgramClampDialogLocalRead.
+    _patch_eol_variants(
+        path,
+        [
+            (
+                "    private void colgramClampDialogLocalRead(TLRPC.Dialog d) {\n"
+                "        if (d == null || DialogObject.isEncryptedDialog(d.id)) {"
+            ),
+        ],
+        (
+            "    private void colgramClampDialogLocalRead(TLRPC.Dialog d) {\n"
+            "        if (d == null || DialogObject.isEncryptedDialog(d.id) || DialogObject.isFolderDialogId(d.id)) {"
+        ),
+        "MessagesController.colgramClampDialogLocalRead add folder-dialog guard (CG68)",
+        eol_patch_fn=eol_patch_fn,
+        marker=(
+            "    private void colgramClampDialogLocalRead(TLRPC.Dialog d) {\n"
+            "        if (d == null || DialogObject.isEncryptedDialog(d.id) || DialogObject.isFolderDialogId(d.id)) {"
+        ),
     )
 
     # 3. Clear persisted proxy_dialog / promoDialogId on startup when Ad Blocker is enabled
