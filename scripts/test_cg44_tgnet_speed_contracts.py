@@ -245,7 +245,8 @@ class Cg44TgnetSpeedContractsTest(unittest.TestCase):
             self.assertIn("// colgram-cg44-async-send-read-max", sm)
             self.assertIn("// colgram-cg44-async-send-read-max-upd", sm)
             self.assertIn("// colgram-cg44-unordered-no-invoke-after", sm)
-            self.assertIn("msgObj.isAnyKindOfSticker()", sm)
+            self.assertIn("// colgram-cg68-keep-invoke-after-edits-stickers", sm)
+            self.assertIn("req instanceof TLRPC.TL_messages_sendReaction", sm)
 
             ms = _read_norm(work / "TMessagesProj/src/main/java/org/telegram/messenger/MessagesStorage.java")
             self.assertIn("// colgram-cg44-skip-outgoing-spam-plugins", ms)

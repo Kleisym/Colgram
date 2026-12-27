@@ -138,27 +138,19 @@ class TestCg40KolitiTourContracts(unittest.TestCase):
             self.assertNotIn("colgram_brand_logo", txt, f"{name} must never substitute colgram_brand_logo")
         self.assertNotIn("colgram_brand_logo", overlay, "ColgramSpotlightOverlay must never use colgram_brand_logo")
 
-        # Shared REAL Professor Koliti renderer API & visual layers in ColgramGuideStageView
+        # Clean CG68 Koliti avatar renderer & centered mini-phone preview (no mortarboard/tassel/maroon disc/flaring rod)
         for sym in (
             "private static volatile Bitmap cachedRealKolitiBitmap;",
             "static void ensureRealKolitiBitmap(Context ctx)",
             "static void drawRealProfessorKoliti(",
             "R.drawable.koliti_avatar",
-            "0xFF232834",
-            "0xFF262D3B",
-            "0xFFF5B72F",
-            "0xFF5C2B14",
-            "0xFFD4A238",
-            "0xFFE0AC62",
-            "0xFF231F24",
-            "0xFFFFB800",
-            "0xFFFF8C00",
-            "tasselPath",
-            "tasselSwing",
+            "drawCompactFocusCursor(",
+            "MAX_IDLE_CYCLES = 2",
+            "onWindowFocusChanged(",
             "STAGE_H = 220f",
-            "PHONE_SCALE = 0.78f",
-            "PHONE_TX = 56f",
-            "PHONE_TY = 4f",
+            "PHONE_SCALE = 0.92f",
+            "PHONE_TX = 12.8f",
+            "PHONE_TY = 16.2f",
             "AndroidUtilities.dp(224)",
             "SCENE_DESIGN_STUDIO = 1201",
             "SCENE_DESIGN_SELECTION = 1202",
@@ -170,6 +162,9 @@ class TestCg40KolitiTourContracts(unittest.TestCase):
             "case SCENE_DESIGN_CLEAN_MODE:",
         ):
             self.assertIn(sym, stage, f"ColgramGuideStageView missing {sym}")
+        self.assertNotIn("ValueAnimator.INFINITE", stage)
+        self.assertNotIn("0xFF4A0000", stage)
+        self.assertNotIn("0xFF5C2B14", stage)
 
         # ZERO cat-eared white robot remnants anywhere in ColgramGuideStageView
         for forbidden_robot in (
@@ -203,19 +198,19 @@ class TestCg40KolitiTourContracts(unittest.TestCase):
             "public static final int TAG_GUIDE_KEY = 0x636f6c67;",
             "private static final int SCRIM_COLOR = 0xA8000000;",
             "Path.FillType.EVEN_ODD",
-            "KOLITI_RADIUS_DP = 30f",
-            "KOLITI_CLEARANCE_DP = 56f",
+            "KOLITI_RADIUS_DP = 16f",
+            "KOLITI_CLEARANCE_DP = 10f",
             "MAX_SCROLL_SCAN_ATTEMPTS = 8",
             "TRANSITION_RETRY_MS = 220L",
             "public final String kolitiSpeech;",
             "public final String tip;",
             "public final int stepAccent;",
+            "R.drawable.koliti_avatar",
             "ColgramGuideStageView.ensureRealKolitiBitmap(",
-            "ColgramGuideStageView.drawRealProfessorKoliti(",
-            "computeKolitiAnchor(",
+            "drawCompactCutoutChevron(",
             "resolveCutoutEdgeTarget(",
             "stepBackward()",
-            '"Шаг "',
+            '"Колити · шаг "',
             '"Назад"',
             '"Пропустить"',
             '"Далее"',
@@ -225,9 +220,10 @@ class TestCg40KolitiTourContracts(unittest.TestCase):
             "!TextUtils.isEmpty(step.targetTag) || !TextUtils.isEmpty(step.rowTextHint)",
         ):
             self.assertIn(sym, overlay, f"ColgramSpotlightOverlay missing {sym}")
+        self.assertNotIn("ValueAnimator.INFINITE", overlay)
 
         on_draw = _extract_method_body(overlay, "protected void onDraw(Canvas canvas)")
-        self.assertIn("ColgramGuideStageView.drawRealProfessorKoliti(", on_draw)
+        self.assertIn("drawCompactCutoutChevron(", on_draw)
         for alloc in ("new Paint(", "new RectF(", "new Path(", "new LinearGradient(", "BitmapFactory.decode"):
             self.assertNotIn(alloc, on_draw, f"ColgramSpotlightOverlay.onDraw must not allocate/decode: {alloc}")
 
@@ -243,7 +239,7 @@ class TestCg40KolitiTourContracts(unittest.TestCase):
             "LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, 224)",
             "screenH * 0.72f",
             "R.drawable.koliti_avatar",
-            '"Гид от Колити"',
+            '"Интерактивные подсказки"',
             '"Пройдено "',
             '"Все"',
             '"Сеть и VPN"',

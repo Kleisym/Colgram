@@ -114,7 +114,7 @@ public class ColgramFloatWindowManager {
     private static final int STEP_WIDTH_DP = 48;
     private static final int STEP_HEIGHT_DP = 72;
 
-    private static final ArrayList<FloatWindow> windows = new ArrayList<>();
+    private static final java.util.concurrent.CopyOnWriteArrayList<FloatWindow> windows = new java.util.concurrent.CopyOnWriteArrayList<>();
     private static int nextId = 1;
     private static int nextSlot = 0;
 

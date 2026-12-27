@@ -3890,7 +3890,8 @@ public class ColgramProxyManager {
     private static volatile long localWatchScheduledPeriodSec = 0L;
 
     private static void ensureLocalWatchSchedulerRunning() {
-        if (isNetPulseV2()) return;
+        // CG68: Keep lightweight System-DPI reaper/hygiene alive even when NetPulse V2 is active.
+        if (isNetPulseV2() && !ColgramDpiBypass.hasActiveSystemDpiListener()) return;
         final boolean foreground = ColgramUiBridge.isAppInForeground();
         final boolean screenOn = appContext == null || ColgramPowerGuard.isScreenInteractive(appContext);
         final long periodSec = computeLocalWatchEffectivePeriodSec(appContext, foreground, screenOn);
@@ -3912,6 +3913,14 @@ public class ColgramProxyManager {
                 // Event-driven 127.0.0.1:9876 bypass stays alive 24/7 (even in background);
                 // offload blocking I/O onto executor so scheduler threads never stall.
                 if (isNetPulseV2()) {
+                    if (ColgramDpiBypass.hasActiveSystemDpiListener()) {
+                        executor.execute(() -> {
+                            try {
+                                ColgramDpiBypass.reapStaleSystemWideSessions();
+                                ColgramDpiBypass.performPeriodicUptimeHygiene();
+                            } catch (Throwable ignored) {}
+                        });
+                    }
                     return;
                 }
                 final boolean inFg = ColgramUiBridge.isAppInForeground();
@@ -7641,6 +7650,8 @@ public class ColgramProxyManager {
     private static void prewarmWifiSocksRelaysAsync() {
         if (ColgramDpiBypass.isStrictL3WhitelistDetected() || !ColgramUiBridge.isAppInForeground()) return;
         if (!ColgramConfig.isAutoProxyEnabled() && isTelegramConnected()) return;
+        if (ColgramTrafficSaver.isStrictDataSaverActive()) return;
+        if (ColgramPowerGuard.isPowerSaveMode(appContext) || ColgramPowerGuard.isCoolLockActive(appContext)) return;
         if (countRememberedRelays() >= MAX_REMEMBERED_RELAYS) return;
         if (!prewarmingWifiRelays.compareAndSet(false, true)) return;
         executor.execute(() -> {
@@ -7653,7 +7664,8 @@ public class ColgramProxyManager {
                         if (p.socksConnectOk || p.socksGreetedOk || p.pingMs == -2 || p.tcpMs == -2) continue;
                         if (isRelayDead(p.address, p.port)) continue;
                         candidates.add(p);
-                        if (candidates.size() >= 48) break;
+                        // CG68: Cap prewarm batch to 16 sockets to avoid burst CPU/battery spikes.
+                        if (candidates.size() >= 16) break;
                     }
                 }
                 if (candidates.isEmpty()) return;
@@ -9890,18 +9902,23 @@ public static void reportProxyFailure() {
         }
     }
 
+    private static final Pattern PROXY_LINK_LIST_RE = Pattern.compile(
+            "(?:tg://|https?://t\\.me/|https?://telegram\\.me/)(proxy|socks)\\?[^\\s\"'<>]+",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern BARE_PROXY_PARAM_RE = Pattern.compile(
+            "server=([^&\\s]+)&port=(\\d+)&secret=([^&\\s]+)");
+
     /** t.me/proxy and tg://socks links, in any parameter order. Web endpoints remain manual. */
     private static int fetchProxiesLinkList(String sourceUrl, String body, int limit) {
         List<ProxyItem> candidates = new ArrayList<>();
         if (body == null || body.isEmpty()) return 0;
-        Matcher link = Pattern.compile("(?:tg://|https?://t\\.me/|https?://telegram\\.me/)(proxy|socks)\\?[^\\s\"'<>]+",
-                Pattern.CASE_INSENSITIVE).matcher(body);
+        Matcher link = PROXY_LINK_LIST_RE.matcher(body);
         while (link.find()) {
             ProxyItem candidate = proxyFromLink(link.group().replace("&#38;", "&").replace("&amp;", "&"), link.group(1));
             if (candidate != null) candidates.add(candidate);
         }
         if (candidates.isEmpty()) {
-            Matcher bare = Pattern.compile("server=([^&\\s]+)&port=(\\d+)&secret=([^&\\s]+)").matcher(body);
+            Matcher bare = BARE_PROXY_PARAM_RE.matcher(body);
             while (bare.find()) {
                 ProxyItem candidate = proxyFromLink("tg://proxy?" + bare.group(), "proxy");
                 if (candidate != null) candidates.add(candidate);

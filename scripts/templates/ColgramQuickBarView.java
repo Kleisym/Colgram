@@ -575,7 +575,10 @@ public class ColgramQuickBarView extends FrameLayout {
             return org.colgram.core.ColgramDesignConfig.getKolitiDisplayName();
         }
         if ("ghost".equals(def.id)) {
-            return active ? "Невидимка ВКЛ" : "Невидимка";
+            if (!active) {
+                return "Невидимка";
+            }
+            return ColgramConfig.isGhostOnlineActive() ? "Невидимка ВКЛ" : "Невидимка (частично)";
         }
         if (ColgramBuildFlags.KOLITI_ENABLED && "voice".equals(def.id)) {
             return active ? "Озвучка ВКЛ" : "Озвучка";
@@ -891,22 +894,9 @@ public class ColgramQuickBarView extends FrameLayout {
         LinearLayout footerBtns = new LinearLayout(act);
         footerBtns.setOrientation(LinearLayout.HORIZONTAL);
 
-        TextView hideBtn = new TextView(act);
-        hideBtn.setText("Скрыть");
-        hideBtn.setGravity(Gravity.CENTER);
+        TextView hideBtn = ColgramUiKit.makeSecondaryButton(act, pal, "Скрыть");
         hideBtn.setMinHeight(dp(44));
-        hideBtn.setPadding(dp(10), dp(8), dp(10), dp(8));
-        hideBtn.setMaxLines(2);
-        hideBtn.setEllipsize(TextUtils.TruncateAt.END);
-        hideBtn.setTextColor(dark ? 0xFFFDA4AF : 0xFFE11D48);
-        hideBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13.5f);
-        hideBtn.setTypeface(AndroidUtilities.bold());
-        GradientDrawable hideBg = new GradientDrawable();
-        hideBg.setCornerRadius(dp(14));
-        hideBg.setColor(dark ? 0x22E11D48 : 0x14E11D48);
-        hideBg.setStroke(dp(1), 0x44E11D48);
-        hideBtn.setBackground(hideBg);
-        ColgramMenuChrome.attachSpringPress(hideBtn);
+        hideBtn.setTextColor(dark ? 0xFFFDA4AF : Theme.getColor(Theme.key_text_RedRegular));
         hideBtn.setOnClickListener(v -> {
             ColgramConfig.setQuickBarEnabled(false);
             if (onVisibilityChangeRequested != null) onVisibilityChangeRequested.run();
@@ -915,22 +905,11 @@ public class ColgramQuickBarView extends FrameLayout {
         });
         footerBtns.addView(hideBtn, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 0.9f, 0, 0, 8, 0));
 
-        ColgramAeroStyler.Palette savePal = ColgramAeroStyler.Palette.resolve();
-        TextView saveBtn = new TextView(act);
-        saveBtn.setText("Сохранить");
-        saveBtn.setGravity(Gravity.CENTER);
+        ColgramAeroStyler.Palette savePal = pal;
+        TextView saveBtn = ColgramUiKit.makeCtaButton(
+                act, savePal, "Сохранить",
+                savePal.accentPrimary, ColgramThemePolicy.contrastInkOn(savePal.accentPrimary), false, 0);
         saveBtn.setMinHeight(dp(44));
-        saveBtn.setPadding(dp(10), dp(8), dp(10), dp(8));
-        saveBtn.setMaxLines(2);
-        saveBtn.setEllipsize(TextUtils.TruncateAt.END);
-        saveBtn.setTextColor(ColgramThemePolicy.contrastInkOn(savePal.accentPrimary));
-        saveBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14f);
-        saveBtn.setTypeface(AndroidUtilities.bold());
-        GradientDrawable saveBg = new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
-                new int[]{savePal.accentPrimary, savePal.accentSecondary});
-        saveBg.setCornerRadius(dp(14));
-        saveBtn.setBackground(saveBg);
-        ColgramMenuChrome.attachSpringPress(saveBtn);
         saveBtn.setOnClickListener(v -> {
             ArrayList<String> selected = new ArrayList<>();
             for (int i = 0; i < ALL_ACTIONS.length; i++) {

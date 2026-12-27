@@ -543,6 +543,34 @@ public final class ColgramAiChatBridge {
         return paths;
     }
 
+    /** Safely snapshots MessagesController.getAllDialogs() on the UI thread to prevent CME/IOOB from worker threads. */
+    private static ArrayList<TLRPC.Dialog> snapshotDialogs(final MessagesController mc) {
+        if (mc == null) return new ArrayList<>();
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            ArrayList<TLRPC.Dialog> live = mc.getAllDialogs();
+            return live != null ? new ArrayList<>(live) : new ArrayList<>();
+        }
+        final ArrayList<TLRPC.Dialog> copy = new ArrayList<>();
+        final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+        AndroidUtilities.runOnUIThread(() -> {
+            try {
+                ArrayList<TLRPC.Dialog> live = mc.getAllDialogs();
+                if (live != null) {
+                    copy.addAll(live);
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                latch.countDown();
+            }
+        });
+        try {
+            latch.await(1200L, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        }
+        return copy;
+    }
+
     /**
      * Collects recent messages across ALL dialogs (both in-memory dialogMessage and top dialog summary).
      */
@@ -551,8 +579,8 @@ public final class ColgramAiChatBridge {
         MessagesController mc = MessagesController.getInstance(account);
         if (mc == null) return result;
 
-        ArrayList<TLRPC.Dialog> dialogs = mc.getAllDialogs();
-        if (dialogs != null) {
+        ArrayList<TLRPC.Dialog> dialogs = snapshotDialogs(mc);
+        if (!dialogs.isEmpty()) {
             int limitDialogs = Math.min(dialogs.size(), 45);
             for (int i = 0; i < limitDialogs && result.size() < maxSnippets; i++) {
                 TLRPC.Dialog d = dialogs.get(i);
@@ -595,8 +623,8 @@ public final class ColgramAiChatBridge {
         int count = 0;
         int cap = Math.max(8, Math.min(30, maxDialogs));
 
-        ArrayList<TLRPC.Dialog> dialogs = mc.getAllDialogs();
-        if (dialogs != null) {
+        ArrayList<TLRPC.Dialog> dialogs = snapshotDialogs(mc);
+        if (!dialogs.isEmpty()) {
             for (int i = 0; i < dialogs.size() && count < cap; i++) {
                 TLRPC.Dialog d = dialogs.get(i);
                 if (d == null
@@ -713,10 +741,10 @@ public final class ColgramAiChatBridge {
     private static String listShortDialogNames(int account, int maxNames) {
         MessagesController mc = MessagesController.getInstance(account);
         if (mc == null) return "Избранное";
-        ArrayList<TLRPC.Dialog> dialogs = mc.getAllDialogs();
+        ArrayList<TLRPC.Dialog> dialogs = snapshotDialogs(mc);
         StringBuilder sb = new StringBuilder();
         int count = 0;
-        if (dialogs != null) {
+        if (!dialogs.isEmpty()) {
             for (int i = 0; i < dialogs.size() && count < maxNames; i++) {
                 TLRPC.Dialog d = dialogs.get(i);
                 if (d == null) continue;
@@ -1155,8 +1183,8 @@ public final class ColgramAiChatBridge {
         java.util.HashSet<Long> scored = new java.util.HashSet<>();
 
         // 1. Score all active/recent dialogs (private, bots, groups, channels) with exact + translit + fuzzy matcher
-        ArrayList<TLRPC.Dialog> dialogs = mc.getAllDialogs();
-        if (dialogs != null) {
+        ArrayList<TLRPC.Dialog> dialogs = snapshotDialogs(mc);
+        if (!dialogs.isEmpty()) {
             for (int i = 0; i < dialogs.size(); i++) {
                 TLRPC.Dialog d = dialogs.get(i);
                 if (d == null || d.id == 0L) continue;

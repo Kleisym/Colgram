@@ -479,6 +479,24 @@ def _patch_messages_storage(repo_path: str, eol_patch_fn=None) -> bool:
         eol_patch_fn=eol_patch_fn,
     )
 
+    changed |= _patch_once(
+        path,
+        [
+            "                            topic.unread_mentions_count = cursor.intValue(5);",
+        ],
+        "                            topic.unread_mentions_count = cursor.intValue(5);\n"
+        "                            // COLGRAM_CG68_ANTIPING_LOAD_TOPICS_CLAMP = 1\n"
+        "                            if (topic.unread_mentions_count > 0\n"
+        "                                    && org.colgram.core.ColgramLocalReadStore.hasLocalMentionState(ApplicationLoader.applicationContext, currentAccount, dialogId)) {\n"
+        "                                topic.unread_mentions_count = org.colgram.core.ColgramLocalReadStore.clampServerUnreadMentionsCount(\n"
+        "                                        ApplicationLoader.applicationContext, currentAccount, dialogId,\n"
+        "                                        topic.unread_mentions_count, topic.top_message, -1, true);\n"
+        "                            }",
+        "MessagesStorage.loadTopics clamp unread_mentions_count (CG68)",
+        marker="COLGRAM_CG68_ANTIPING_LOAD_TOPICS_CLAMP = 1",
+        eol_patch_fn=eol_patch_fn,
+    )
+
     return changed
 
 
@@ -768,6 +786,26 @@ def _patch_messages_controller(repo_path: str, eol_patch_fn=None) -> bool:
         eol_patch_fn=eol_patch_fn,
     )
 
+    changed |= _patch_once(
+        path,
+        [
+            "                    // COLGRAM_CG65_ANTIPING_PROCESS_UPDATE_PREFILTER = 1\n"
+            "                    if (!message.out && !message.post && message.dialog_id < 0L) {\n"
+            "                        ColgramNativeColemailerBridge.preFilterIncomingMessagesWithChats(\n"
+            "                                currentAccount, java.util.Collections.singletonList(message), chatsDict);\n"
+            "                    }",
+        ],
+        "                    // COLGRAM_CG65_ANTIPING_PROCESS_UPDATE_PREFILTER = 1\n"
+        "                    // COLGRAM_CG68_ANTIPING_USERS_UPDATE = 1\n"
+        "                    if (!message.out && !message.post && message.dialog_id < 0L) {\n"
+        "                        ColgramNativeColemailerBridge.preFilterIncomingMessagesWithChatsAndUsers(\n"
+        "                                currentAccount, java.util.Collections.singletonList(message), chatsDict, usersDict);\n"
+        "                    }",
+        "MessagesController.processUpdateArray upgrade pre-filter to pass usersDict (CG68)",
+        marker="COLGRAM_CG68_ANTIPING_USERS_UPDATE = 1",
+        eol_patch_fn=eol_patch_fn,
+    )
+
     # P0-1: Always persist local all-mentions watermark under Ghost Read even during allowSpamMentionClear.
     changed |= _patch_once(
         path,
@@ -804,6 +842,34 @@ def _patch_messages_controller(repo_path: str, eol_patch_fn=None) -> bool:
         "        }",
         "MessagesController.markMentionsAsRead avoid Integer.MAX_VALUE watermark on spam mention clear (CG65 P0-1/P1-2)",
         marker="COLGRAM_CG65_ANTIPING_MARK_MENTIONS_NO_MAX_WM = 1",
+        eol_patch_fn=eol_patch_fn,
+    )
+
+    # CG68: Advance PTS when markMentionsAsRead receives TL_messages_affectedHistory
+    changed |= _patch_once(
+        path,
+        [
+            "        if (topicId != 0) {\n"
+            "            req.top_msg_id = (int) topicId;\n"
+            "            req.flags |= 1;\n"
+            "        }\n"
+            "        getConnectionsManager().sendRequest(req, null);",
+        ],
+        "        if (topicId != 0) {\n"
+        "            req.top_msg_id = (int) topicId;\n"
+        "            req.flags |= 1;\n"
+        "        }\n"
+        "        // COLGRAM_CG68_MARK_MENTIONS_PTS = 1\n"
+        "        getConnectionsManager().sendRequest(req, (mResp, mErr) -> {\n"
+        "            if (mErr == null && mResp instanceof TLRPC.TL_messages_affectedHistory) {\n"
+        "                final TLRPC.TL_messages_affectedHistory ah = (TLRPC.TL_messages_affectedHistory) mResp;\n"
+        "                if (ah.pts > 0) {\n"
+        "                    Utilities.stageQueue.postRunnable(() -> processNewDifferenceParams(-1, ah.pts, -1, ah.pts_count));\n"
+        "                }\n"
+        "            }\n"
+        "        });",
+        "MessagesController.markMentionsAsRead propagate affectedHistory PTS (CG68)",
+        marker="COLGRAM_CG68_MARK_MENTIONS_PTS = 1",
         eol_patch_fn=eol_patch_fn,
     )
 
@@ -870,6 +936,26 @@ def _patch_messages_controller(repo_path: str, eol_patch_fn=None) -> bool:
         eol_patch_fn=eol_patch_fn,
     )
 
+    changed |= _patch_once(
+        path,
+        [
+            "                                ColgramNativeColemailerBridge.preFilterIncomingMessagesWithChats(currentAccount, res.new_messages, colgramChDiffChats);",
+        ],
+        "                                // COLGRAM_CG68_ANTIPING_CHDIFF_USERS = 1\n"
+        "                                java.util.HashMap<Long, TLRPC.User> colgramChDiffUsers = null;\n"
+        "                                if (res.users != null && !res.users.isEmpty()) {\n"
+        "                                    colgramChDiffUsers = new java.util.HashMap<>(res.users.size());\n"
+        "                                    for (int ui = 0, un = res.users.size(); ui < un; ui++) {\n"
+        "                                        TLRPC.User u = res.users.get(ui);\n"
+        "                                        if (u != null) colgramChDiffUsers.put(u.id, u);\n"
+        "                                    }\n"
+        "                                }\n"
+        "                                ColgramNativeColemailerBridge.preFilterIncomingMessagesWithChatsAndUsers(currentAccount, res.new_messages, colgramChDiffChats, colgramChDiffUsers);",
+        "MessagesController.getChannelDifference upgrade to pass chats+users maps (CG68)",
+        marker="COLGRAM_CG68_ANTIPING_CHDIFF_USERS = 1",
+        eol_patch_fn=eol_patch_fn,
+    )
+
     # P1-2: Pass chats map from res.chats in getDifference before async putChats() runs.
     changed |= _patch_once(
         path,
@@ -912,6 +998,30 @@ def _patch_messages_controller(repo_path: str, eol_patch_fn=None) -> bool:
         eol_patch_fn=eol_patch_fn,
     )
 
+    changed |= _patch_once(
+        path,
+        [
+            "                                    // COLGRAM_CG65_ANTIPING_DIFF_CHATS_CALL = 1\n"
+            "                                    ColgramNativeColemailerBridge.preFilterIncomingMessagesWithChats(\n"
+            "                                            currentAccount, java.util.Collections.singletonList(message), colgramDiffChatsMap);",
+        ],
+        "                                    // COLGRAM_CG65_ANTIPING_DIFF_CHATS_CALL = 1\n"
+        "                                    // COLGRAM_CG68_ANTIPING_DIFF_USERS = 1\n"
+        "                                    java.util.HashMap<Long, TLRPC.User> colgramDiffUsersMap = null;\n"
+        "                                    if (res.users != null && !res.users.isEmpty()) {\n"
+        "                                        colgramDiffUsersMap = new java.util.HashMap<>(res.users.size());\n"
+        "                                        for (int ui = 0, un = res.users.size(); ui < un; ui++) {\n"
+        "                                            TLRPC.User u = res.users.get(ui);\n"
+        "                                            if (u != null) colgramDiffUsersMap.put(u.id, u);\n"
+        "                                        }\n"
+        "                                    }\n"
+        "                                    ColgramNativeColemailerBridge.preFilterIncomingMessagesWithChatsAndUsers(\n"
+        "                                            currentAccount, java.util.Collections.singletonList(message), colgramDiffChatsMap, colgramDiffUsersMap);",
+        "MessagesController.getDifference upgrade to pass chats+users maps (CG68)",
+        marker="COLGRAM_CG68_ANTIPING_DIFF_USERS = 1",
+        eol_patch_fn=eol_patch_fn,
+    )
+
     # P1-2: Pre-filter edited messages with chatsDict BEFORE building MessageObject AND inside editingMessages loop.
     changed |= _patch_once(
         path,
@@ -940,6 +1050,26 @@ def _patch_messages_controller(repo_path: str, eol_patch_fn=None) -> bool:
     changed |= _patch_once(
         path,
         [
+            "                // COLGRAM_CG65_ANTIPING_EDIT_PREFILTER_BEFORE_MO = 1\n"
+            "                if (!message.out && !message.post && (message.dialog_id < 0L || message.mentioned)) {\n"
+            "                    ColgramNativeColemailerBridge.preFilterIncomingMessagesWithChats(\n"
+            "                            currentAccount, java.util.Collections.singletonList(message), chatsDict);\n"
+            "                }",
+        ],
+        "                // COLGRAM_CG65_ANTIPING_EDIT_PREFILTER_BEFORE_MO = 1\n"
+        "                // COLGRAM_CG68_ANTIPING_EDIT_USERS = 1\n"
+        "                if (!message.out && !message.post && (message.dialog_id < 0L || message.mentioned)) {\n"
+        "                    ColgramNativeColemailerBridge.preFilterIncomingMessagesWithChatsAndUsers(\n"
+        "                            currentAccount, java.util.Collections.singletonList(message), chatsDict, usersDict);\n"
+        "                }",
+        "MessagesController.processUpdateArray edited message upgrade to pass usersDict (CG68)",
+        marker="COLGRAM_CG68_ANTIPING_EDIT_USERS = 1",
+        eol_patch_fn=eol_patch_fn,
+    )
+
+    changed |= _patch_once(
+        path,
+        [
             "                ArrayList<MessageObject> messageObjects = editingMessages.valueAt(b);\n"
             "                ColgramNativeColemailerBridge.preFilterIncomingMessageObjects(currentAccount, messageObjects);\n"
             "                for (int a = 0, size2 = messageObjects.size(); a < size2; a++) {\n"
@@ -954,6 +1084,20 @@ def _patch_messages_controller(repo_path: str, eol_patch_fn=None) -> bool:
         "                ColgramNativeColemailerBridge.preFilterIncomingMessagesWithChats(currentAccount, messagesRes.messages, chatsDict);",
         "MessagesController.processUpdateArray pass chatsDict when pre-filtering editingMessages (CG65 P1-2)",
         marker="COLGRAM_CG65_ANTIPING_EDITING_CHATS = 1",
+        eol_patch_fn=eol_patch_fn,
+    )
+
+    changed |= _patch_once(
+        path,
+        [
+            "                // COLGRAM_CG65_ANTIPING_EDITING_CHATS = 1\n"
+            "                ColgramNativeColemailerBridge.preFilterIncomingMessagesWithChats(currentAccount, messagesRes.messages, chatsDict);",
+        ],
+        "                // COLGRAM_CG65_ANTIPING_EDITING_CHATS = 1\n"
+        "                // COLGRAM_CG68_ANTIPING_EDITING_USERS = 1\n"
+        "                ColgramNativeColemailerBridge.preFilterIncomingMessagesWithChatsAndUsers(currentAccount, messagesRes.messages, chatsDict, usersDict);",
+        "MessagesController.processUpdateArray editingMessages upgrade to pass usersDict (CG68)",
+        marker="COLGRAM_CG68_ANTIPING_EDITING_USERS = 1",
         eol_patch_fn=eol_patch_fn,
     )
 
@@ -1007,6 +1151,37 @@ def _patch_notifications_controller(repo_path: str, eol_patch_fn=None) -> bool:
         "                    }",
         "NotificationsController.processEditedMessages suppress spam edits (CG65)",
         marker="COLGRAM_CG65_ANTIPING_EDITED_SUPPRESS = 1",
+        eol_patch_fn=eol_patch_fn,
+    )
+
+    changed |= _patch_once(
+        path,
+        [
+            "                        // COLGRAM_CG65_ANTIPING_EDITED_SUPPRESS = 1\n"
+            "                        if (org.colgram.core.ColgramHookHandler.shouldSilenceNotificationsFrom(currentAccount, messageObject.getFromChatId())\n"
+            "                                || ColgramNativeColemailerBridge.shouldSuppressNotification(currentAccount, messageObject)) {\n"
+            "                            updated = true;\n"
+            "                            sparseArray.remove(messageObject.getId());\n"
+            "                            pushMessages.remove(oldMessage);\n"
+            "                            delayedPushMessages.remove(oldMessage);\n"
+            "                        } else {",
+        ],
+        "                        // COLGRAM_CG65_ANTIPING_EDITED_SUPPRESS = 1\n"
+        "                        // COLGRAM_CG68_ANTIPING_EDITED_POPUP_CLEAR = 1\n"
+        "                        if (org.colgram.core.ColgramHookHandler.shouldSilenceNotificationsFrom(currentAccount, messageObject.getFromChatId())\n"
+        "                                || ColgramNativeColemailerBridge.shouldSuppressNotification(currentAccount, messageObject)) {\n"
+        "                            updated = true;\n"
+        "                            sparseArray.remove(messageObject.getId());\n"
+        "                            pushMessages.remove(oldMessage);\n"
+        "                            delayedPushMessages.remove(oldMessage);\n"
+        "                            final MessageObject colgramOldPopup = oldMessage;\n"
+        "                            AndroidUtilities.runOnUIThread(() -> popupMessages.remove(colgramOldPopup));\n"
+        "                            if (sparseArray.size() == 0) {\n"
+        "                                removeNotificationsForDialog(did);\n"
+        "                            }\n"
+        "                        } else {",
+        "NotificationsController.processEditedMessages upgrade to remove popup and stale banner (CG68)",
+        marker="COLGRAM_CG68_ANTIPING_EDITED_POPUP_CLEAR = 1",
         eol_patch_fn=eol_patch_fn,
     )
 
@@ -1090,6 +1265,13 @@ def _patch_chat_activity(repo_path: str, eol_patch_fn=None) -> bool:
     changed |= _patch_once(
         path,
         [
+            "    // COLGRAM_CG65_ANTIPING_CHAT_JUMP = 1\n"
+            "    // COLGRAM_CG65_ANTIPING_CHAT_CURSOR = 1\n"
+            "    private int colgramSpamMentionSkipCount = 0;\n"
+            "    private int colgramSpamMentionCursor = -1;\n"
+            "\n"
+            "    private void loadLastUnreadMention() {\n"
+            "        wasManualScroll = true;",
             "    // COLGRAM_CG65_ANTIPING_CHAT_JUMP = 1\n"
             "    private int colgramSpamMentionSkipCount = 0;\n"
             "\n"

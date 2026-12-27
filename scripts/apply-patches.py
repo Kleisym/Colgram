@@ -12577,7 +12577,7 @@ _PERFORMANCE_PATCH_SPECS = [
             '\n'
             '    boolean isCalculatingDiff;\n'
             '    boolean updateListPending;\n'
-            '    private final static boolean ALLOW_UPDATE_IN_BACKGROUND = true;\n'
+            '    private final static boolean ALLOW_UPDATE_IN_BACKGROUND = BuildVars.DEBUG_PRIVATE_VERSION;\n'
             '    private int pendingRegularHeightCells;\n'
             '    private int pendingForumHeightCells;\n'
             '    private int committedRegularHeightCells;\n'
@@ -14805,6 +14805,7 @@ _PRE_BYPASS_BG_SPECS = [
 
 
 _SUPERSEDED_PERF_MARKERS = {
+    "DialogsAdapter.java perf #1": "private int pendingRegularHeightCells;",
     "MessagesController.java perf #2": (
         "hookShouldPreventDeleteBatch(targetDid, freshKeep",
         "hookShouldPreventDeleteBatch(currentAccount, targetDid, freshKeep",
@@ -15012,6 +15013,19 @@ def inject_performance_patches(repo_path):
                 if any(m in _pre_src for m in _markers):
                     continue
         _patch_file_eol(full_path, target, replacement, label)
+    _dialogs_adapter_path = os.path.join(
+        repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "Adapters", "DialogsAdapter.java"
+    )
+    if os.path.exists(_dialogs_adapter_path):
+        with open(_dialogs_adapter_path, "r", encoding="utf-8", errors="ignore") as f:
+            _da_src = f.read()
+        if "private final static boolean ALLOW_UPDATE_IN_BACKGROUND = true;" in _da_src:
+            _patch_file_eol(
+                _dialogs_adapter_path,
+                "private final static boolean ALLOW_UPDATE_IN_BACKGROUND = true;",
+                "private final static boolean ALLOW_UPDATE_IN_BACKGROUND = BuildVars.DEBUG_PRIVATE_VERSION;",
+                "DialogsAdapter.java CG68 disable background diff in release builds",
+            )
     for rel_path, label, target, replacement in _PERFORMANCE_PATCH_SPECS:
         full_path = os.path.join(repo_path, *rel_path.split("/"))
         if _has_superseded_marker(full_path, label, _SUPERSEDED_PERF_MARKERS):
@@ -16465,13 +16479,21 @@ def inject_turbo_messaging_patches(repo_path):
         if _has_superseded_marker(full_path, label, _SUPERSEDED_TURBO_MARKERS):
             continue
         if label.startswith("MessagesController.java turbo #") and label != "MessagesController.java turbo #1":
-            replacement = replacement.replace("<= 1500", "<= 250").replace(">= 1500", ">= 250")
-            target_1500 = target.replace("<= 500", "<= 1500").replace(">= 500", ">= 1500")
-            if target_1500 != target and os.path.exists(full_path):
+            replacement = (
+                replacement.replace("<= 1500", "<= 1200")
+                .replace(">= 1500", ">= 1200")
+                .replace("<= 250", "<= 1200")
+                .replace(">= 250", ">= 1200")
+            )
+            if os.path.exists(full_path):
                 with open(full_path, "r", encoding="utf-8", errors="ignore") as f:
-                    _mc_raw = f.read()
-                if replacement not in _mc_raw and target_1500 in _mc_raw.replace("\r\n", "\n"):
-                    target = target_1500
+                    _mc_norm = f.read().replace("\r\n", "\n")
+                if replacement.replace("\r\n", "\n") not in _mc_norm:
+                    for _old_ms in ("1500", "250"):
+                        _cand = target.replace("<= 500", f"<= {_old_ms}").replace(">= 500", f">= {_old_ms}")
+                        if _cand != target and _cand.replace("\r\n", "\n") in _mc_norm:
+                            target = _cand
+                            break
         if label == "ConnectionsManager.java turbo #6" and os.path.exists(full_path):
             with open(full_path, "r", encoding="utf-8", errors="ignore") as f:
                 cm_text = f.read()
@@ -21550,12 +21572,66 @@ def inject_cg47_ghost_hardening_patches(repo_path):
         )
         new_timer_ghost = (
             "                // colgram-cg47-timer-ghost-unified\n"
+            "                // colgram-cg68-ghost-no-uncond-offline\n"
+            "                ignoreSetOnline = true;\n"
+            "                if (statusSettingState != 2 && colgramPendingGhostOfflineResend) {\n"
+            "                    sendColgramGhostOfflineNow();\n"
+            "                }"
+        )
+        if old_timer_ghost in c and "// colgram-cg68-ghost-no-uncond-offline" not in c:
+            c = c.replace(old_timer_ghost, new_timer_ghost, 1)
+        cg47_timer = (
+            "                // colgram-cg47-timer-ghost-unified\n"
             "                if (statusSettingState != 2 && !offlineSent) {\n"
             "                    sendColgramGhostOfflineNow();\n"
             "                }"
         )
-        if old_timer_ghost in c and "// colgram-cg47-timer-ghost-unified" not in c:
-            c = c.replace(old_timer_ghost, new_timer_ghost, 1)
+        if cg47_timer in c and "// colgram-cg68-ghost-no-uncond-offline" not in c:
+            c = c.replace(cg47_timer, new_timer_ghost, 1)
+        old_conn_ghost = (
+            "    public void colgramOnConnectedGhostOffline() {\n"
+            "        if (!getUserConfig().isClientActivated() || !org.colgram.core.ColgramHookHandler.shouldStayOffline()) {\n"
+            "            return;\n"
+            "        }\n"
+            "        offlineSent = false;\n"
+            "        colgramGhostOfflineRetryAttempt = 0;\n"
+            "        if (statusRequest != 0) {\n"
+            "            colgramPendingGhostOfflineResend = true;\n"
+            "            return;\n"
+            "        }\n"
+            "        statusSettingState = 0;\n"
+            "        Utilities.stageQueue.cancelRunnable(colgramGhostOfflineRunnable);\n"
+            "        sendColgramGhostOfflineNow();\n"
+            "    }"
+        )
+        new_conn_ghost = (
+            "    public void colgramOnConnectedGhostOffline() {\n"
+            "        // colgram-cg68-ghost-conn-pending-only\n"
+            "        if (!getUserConfig().isClientActivated() || !org.colgram.core.ColgramHookHandler.shouldStayOffline()) {\n"
+            "            return;\n"
+            "        }\n"
+            "        ignoreSetOnline = true;\n"
+            "        if (!colgramPendingGhostOfflineResend) {\n"
+            "            return;\n"
+            "        }\n"
+            "        offlineSent = false;\n"
+            "        colgramGhostOfflineRetryAttempt = 0;\n"
+            "        if (statusRequest != 0) {\n"
+            "            return;\n"
+            "        }\n"
+            "        statusSettingState = 0;\n"
+            "        Utilities.stageQueue.cancelRunnable(colgramGhostOfflineRunnable);\n"
+            "        sendColgramGhostOfflineNow();\n"
+            "    }"
+        )
+        if old_conn_ghost in c and "// colgram-cg68-ghost-conn-pending-only" not in c:
+            c = c.replace(old_conn_ghost, new_conn_ghost, 1)
+        if "long delayMs = Math.max(200L, 1000L - elapsedMs);" in c:
+            c = c.replace(
+                "long delayMs = Math.max(200L, 1000L - elapsedMs);",
+                "long delayMs = Math.max(0L, 1000L - elapsedMs); // colgram-cg68-instant-ghost-restore",
+                1,
+            )
         return c
 
     _rewrite_ghost(
@@ -21657,6 +21733,108 @@ def inject_cg47_ghost_hardening_patches(repo_path):
         )
         if old_conn in c and "// colgram-cg47-ghost-connected-offline" not in c:
             c = c.replace(old_conn, new_conn, 1)
+        # CG68: Cover all remaining mutating read/story/privacy RPCs in online-trigger detection
+        old_typing_end = (
+            "                // colgram-cg47-seal-typing-online\n"
+            "                || object instanceof TLRPC.TL_messages_setTyping\n"
+            "                || object instanceof TLRPC.TL_messages_setEncryptedTyping;\n"
+            "    }"
+        )
+        new_typing_end = (
+            "                // colgram-cg47-seal-typing-online\n"
+            "                || object instanceof TLRPC.TL_messages_setTyping\n"
+            "                || object instanceof TLRPC.TL_messages_setEncryptedTyping\n"
+            "                // colgram-cg68-ghost-online-rpcs\n"
+            "                || object instanceof TLRPC.TL_messages_readHistory\n"
+            "                || object instanceof TLRPC.TL_channels_readHistory\n"
+            "                || object instanceof TLRPC.TL_messages_readMessageContents\n"
+            "                || object instanceof TLRPC.TL_channels_readMessageContents\n"
+            "                || object instanceof TLRPC.TL_messages_readMentions\n"
+            "                || object instanceof TLRPC.TL_messages_readDiscussion\n"
+            "                || object instanceof TLRPC.TL_messages_readSavedHistory\n"
+            "                || object instanceof TLRPC.TL_messages_readReactions\n"
+            "                || object instanceof TLRPC.TL_messages_readPollVotes\n"
+            "                || object instanceof TLRPC.TL_messages_readEncryptedHistory\n"
+            "                || object instanceof org.telegram.tgnet.tl.TL_stories.TL_stories_readStories\n"
+            "                || object instanceof org.telegram.tgnet.tl.TL_stories.TL_stories_incrementStoryViews\n"
+            "                || object instanceof org.telegram.tgnet.tl.TL_account.setPrivacy;\n"
+            "    }"
+        )
+        if old_typing_end in c and "// colgram-cg68-ghost-online-rpcs" not in c:
+            c = c.replace(old_typing_end, new_typing_end, 1)
+        # CG68: Drop reportReadMetrics, readFeaturedStickers, and updateDeviceLocked when Ghost Online is ON
+        old_dev_lock = (
+            "        if (object instanceof org.telegram.tgnet.tl.TL_account.updateDeviceLocked\n"
+            "                && org.colgram.core.ColgramConfig.isMaxAnonymityEnabled()) {\n"
+            "            return true;\n"
+            "        }"
+        )
+        new_dev_lock = (
+            "        // colgram-cg68-fw-ghost-online-drops\n"
+            "        if (object instanceof org.telegram.tgnet.tl.TL_account.updateDeviceLocked\n"
+            "                && (org.colgram.core.ColgramConfig.isMaxAnonymityEnabled()\n"
+            "                        || org.colgram.core.ColgramConfig.isGhostOnlineEnabled())) {\n"
+            "            return true;\n"
+            "        }\n"
+            "        if (object instanceof TLRPC.TL_messages_readFeaturedStickers\n"
+            "                && org.colgram.core.ColgramConfig.isGhostOnlineEnabled()) {\n"
+            "            return true;\n"
+            "        }"
+        )
+        if old_dev_lock in c and "// colgram-cg68-fw-ghost-online-drops" not in c:
+            c = c.replace(old_dev_lock, new_dev_lock, 1)
+        old_read_metrics = (
+            "        if (object instanceof TLRPC.TL_messages_reportReadMetrics\n"
+            "                && (org.colgram.core.ColgramConfig.isGhostReadEnabled()\n"
+            "                        || org.colgram.core.ColgramConfig.isMaxAnonymityEnabled())) {\n"
+            "            return true;\n"
+            "        }"
+        )
+        new_read_metrics = (
+            "        if (object instanceof TLRPC.TL_messages_reportReadMetrics\n"
+            "                && (org.colgram.core.ColgramConfig.isGhostReadEnabled()\n"
+            "                        || org.colgram.core.ColgramConfig.isGhostOnlineEnabled()\n"
+            "                        || org.colgram.core.ColgramConfig.isMaxAnonymityEnabled())) {\n"
+            "            return true;\n"
+            "        }"
+        )
+        if old_read_metrics in c:
+            c = c.replace(old_read_metrics, new_read_metrics, 1)
+        # CG68: Silently drop updateStatus(offline=false) instead of rewriting to offline=true (avoids was_online=now leak!)
+        old_status_rw = (
+            "        if (object instanceof org.telegram.tgnet.tl.TL_account.updateStatus) {\n"
+            "            org.telegram.tgnet.tl.TL_account.updateStatus colgramStatusReq = (org.telegram.tgnet.tl.TL_account.updateStatus) object;\n"
+            "            if (!colgramStatusReq.offline && org.colgram.core.ColgramHookHandler.shouldStayOffline()) {\n"
+            "                colgramStatusReq.offline = true;\n"
+            "            } else if (colgramStatusReq.offline && org.colgram.core.ColgramHookHandler.shouldStayAlwaysOnline()) {\n"
+            "                colgramStatusReq.offline = false;\n"
+            "            }\n"
+            "        }"
+        )
+        new_status_rw = (
+            "        // colgram-cg68-silent-drop-online-status\n"
+            "        if (object instanceof org.telegram.tgnet.tl.TL_account.updateStatus) {\n"
+            "            org.telegram.tgnet.tl.TL_account.updateStatus colgramStatusReq = (org.telegram.tgnet.tl.TL_account.updateStatus) object;\n"
+            "            if (!colgramStatusReq.offline && org.colgram.core.ColgramHookHandler.shouldStayOffline()) {\n"
+            "                object.freeResources();\n"
+            "                if (onComplete != null || onCompleteTimestamp != null) {\n"
+            "                    final TLObject colgramOk = new TLRPC.TL_boolTrue();\n"
+            "                    Utilities.stageQueue.postRunnable(() -> {\n"
+            "                        if (onComplete != null) {\n"
+            "                            onComplete.run(colgramOk, null);\n"
+            "                        } else if (onCompleteTimestamp != null) {\n"
+            "                            onCompleteTimestamp.run(colgramOk, null, 0L);\n"
+            "                        }\n"
+            "                    });\n"
+            "                }\n"
+            "                return;\n"
+            "            } else if (colgramStatusReq.offline && org.colgram.core.ColgramHookHandler.shouldStayAlwaysOnline()) {\n"
+            "                colgramStatusReq.offline = false;\n"
+            "            }\n"
+            "        }"
+        )
+        if old_status_rw in c and "// colgram-cg68-silent-drop-online-status" not in c:
+            c = c.replace(old_status_rw, new_status_rw, 1)
         return c
 
     _rewrite_ghost(
@@ -23515,7 +23693,6 @@ def main():
     if koliti_enabled:
         sync_llama_module(target_repo, root_dir)
     sync_colgram_extra_templates_and_assets(target_repo, root_dir, koliti_enabled=koliti_enabled)
-    inject_warp_device_test_support(target_repo, root_dir)
     inject_singbox_device_test_support(target_repo, root_dir)
     inject_core_device_test_support(target_repo, root_dir, koliti_enabled=koliti_enabled)
     inject_subscription_share_activity(target_repo, root_dir)

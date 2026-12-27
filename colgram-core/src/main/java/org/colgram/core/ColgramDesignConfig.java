@@ -104,7 +104,8 @@ public final class ColgramDesignConfig {
     private static volatile boolean smartColorContrastEnabled = true;
     private static volatile boolean downloadSpeedBoostEnabled = true;
     private static volatile int selectionCircleMode = SELECTION_CIRCLE_THEME_ACCENT;
-    private static volatile long revision = 1L;
+    private static final java.util.concurrent.atomic.AtomicLong revision =
+            new java.util.concurrent.atomic.AtomicLong(1L);
 
     private ColgramDesignConfig() {}
 
@@ -157,11 +158,11 @@ public final class ColgramDesignConfig {
         downloadSpeedBoostEnabled = ColgramConfig.safeGetBoolean(p, KEY_DOWNLOAD_SPEED_BOOST, true);
         selectionCircleMode = clamp(ColgramConfig.safeGetInt(p, KEY_SELECTION_CIRCLE_MODE, SELECTION_CIRCLE_THEME_ACCENT),
                 SELECTION_CIRCLE_THEME_ACCENT, SELECTION_CIRCLE_AMBER);
-        revision++;
+        revision.incrementAndGet();
     }
 
     public static long getRevision() {
-        return revision;
+        return revision.get();
     }
 
     // ---- Colors & Surfaces ----
@@ -173,7 +174,7 @@ public final class ColgramDesignConfig {
 
     public static void setAccentColor(int argbOrZero) {
         accentColor = argbOrZero == 0 ? 0 : (0xFF000000 | argbOrZero);
-        revision++;
+        revision.incrementAndGet();
         SharedPreferences p = prefs;
         if (p != null) p.edit().putInt(KEY_ACCENT_COLOR, accentColor).apply();
     }
@@ -184,7 +185,7 @@ public final class ColgramDesignConfig {
 
     public static void setSurfacePreset(int preset) {
         surfacePreset = clamp(preset, SURFACE_AUTO, SURFACE_CUSTOM_HEX);
-        revision++;
+        revision.incrementAndGet();
         SharedPreferences p = prefs;
         if (p != null) p.edit().putInt(KEY_SURFACE_PRESET, surfacePreset).apply();
     }
@@ -196,7 +197,7 @@ public final class ColgramDesignConfig {
     public static void setCustomSurfaceColor(int argb) {
         customSurfaceColor = 0xFF000000 | argb;
         surfacePreset = SURFACE_CUSTOM_HEX;
-        revision++;
+        revision.incrementAndGet();
         SharedPreferences p = prefs;
         if (p != null) {
             p.edit()
@@ -229,7 +230,7 @@ public final class ColgramDesignConfig {
 
     public static void setCardStyle(int style) {
         cardStyle = clamp(style, CARD_STYLE_CYBER_GLASS, CARD_STYLE_SOFT_PILL);
-        revision++;
+        revision.incrementAndGet();
         SharedPreferences p = prefs;
         if (p != null) p.edit().putInt(KEY_CARD_STYLE, cardStyle).apply();
     }
@@ -240,7 +241,7 @@ public final class ColgramDesignConfig {
 
     public static void setCornerRadiusDp(int dpVal) {
         cornerRadiusDp = clamp(dpVal, MIN_CORNER_DP, MAX_CORNER_DP);
-        revision++;
+        revision.incrementAndGet();
         SharedPreferences p = prefs;
         if (p != null) p.edit().putInt(KEY_CORNER_RADIUS_DP, cornerRadiusDp).apply();
     }
@@ -262,7 +263,7 @@ public final class ColgramDesignConfig {
 
     public static void setNeonIntensity(int level) {
         neonIntensity = clamp(level, 0, 3);
-        revision++;
+        revision.incrementAndGet();
         SharedPreferences p = prefs;
         if (p != null) p.edit().putInt(KEY_NEON_INTENSITY, neonIntensity).apply();
     }
@@ -273,7 +274,7 @@ public final class ColgramDesignConfig {
 
     public static void setChatDensity(int density) {
         chatDensity = clamp(density, DENSITY_COMPACT, DENSITY_COMFORT);
-        revision++;
+        revision.incrementAndGet();
         SharedPreferences p = prefs;
         if (p != null) p.edit().putInt(KEY_CHAT_DENSITY, chatDensity).apply();
     }
@@ -284,7 +285,7 @@ public final class ColgramDesignConfig {
 
     public static void setHideDividers(boolean hide) {
         hideDividers = hide;
-        revision++;
+        revision.incrementAndGet();
         SharedPreferences p = prefs;
         if (p != null) p.edit().putBoolean(KEY_HIDE_DIVIDERS, hideDividers).apply();
     }
@@ -295,7 +296,7 @@ public final class ColgramDesignConfig {
 
     public static void setMenuEffectsEnabled(boolean enabled) {
         menuEffectsEnabled = enabled;
-        revision++;
+        revision.incrementAndGet();
         SharedPreferences p = prefs;
         if (p != null) p.edit().putBoolean(KEY_MENU_EFFECTS_ENABLED, menuEffectsEnabled).apply();
     }
@@ -307,7 +308,7 @@ public final class ColgramDesignConfig {
         cardStyle = CARD_STYLE_CLASSIC_FLAT;
         accentColor = 0;
         surfacePreset = SURFACE_AUTO;
-        revision++;
+        revision.incrementAndGet();
         SharedPreferences p = prefs;
         if (p != null) {
             p.edit()
@@ -326,7 +327,7 @@ public final class ColgramDesignConfig {
 
     public static void setSmartColorContrastEnabled(boolean enabled) {
         smartColorContrastEnabled = enabled;
-        revision++;
+        revision.incrementAndGet();
         SharedPreferences p = prefs;
         if (p != null) p.edit().putBoolean(KEY_SMART_COLOR_CONTRAST, smartColorContrastEnabled).apply();
     }
@@ -337,7 +338,7 @@ public final class ColgramDesignConfig {
 
     public static void setDownloadSpeedBoostEnabled(boolean enabled) {
         downloadSpeedBoostEnabled = enabled;
-        revision++;
+        revision.incrementAndGet();
         SharedPreferences p = prefs;
         if (p != null) p.edit().putBoolean(KEY_DOWNLOAD_SPEED_BOOST, downloadSpeedBoostEnabled).apply();
     }
@@ -348,7 +349,7 @@ public final class ColgramDesignConfig {
 
     public static void setSelectionCircleMode(int mode) {
         selectionCircleMode = clamp(mode, SELECTION_CIRCLE_THEME_ACCENT, SELECTION_CIRCLE_AMBER);
-        revision++;
+        revision.incrementAndGet();
         SharedPreferences p = prefs;
         if (p != null) p.edit().putInt(KEY_SELECTION_CIRCLE_MODE, selectionCircleMode).apply();
     }
@@ -375,7 +376,7 @@ public final class ColgramDesignConfig {
     public static void setQuickBarPlacement(int placement) {
         quickBarPlacement = clamp(placement, QUICK_BAR_UNDER_SEARCH, QUICK_BAR_HIDDEN);
         ColgramConfig.setQuickBarEnabled(quickBarPlacement != QUICK_BAR_HIDDEN);
-        revision++;
+        revision.incrementAndGet();
         SharedPreferences p = prefs;
         if (p != null) p.edit().putInt(KEY_QUICK_BAR_PLACEMENT, quickBarPlacement).apply();
     }
@@ -386,7 +387,7 @@ public final class ColgramDesignConfig {
 
     public static void setShowHeaderShield(boolean show) {
         showHeaderShield = show;
-        revision++;
+        revision.incrementAndGet();
         SharedPreferences p = prefs;
         if (p != null) p.edit().putBoolean(KEY_SHOW_HEADER_SHIELD, showHeaderShield).apply();
     }
@@ -401,7 +402,7 @@ public final class ColgramDesignConfig {
 
     public static void setCustomHeaderTitle(String title) {
         customHeaderTitle = safeTrim(title, 28);
-        revision++;
+        revision.incrementAndGet();
         SharedPreferences p = prefs;
         if (p != null) p.edit().putString(KEY_CUSTOM_HEADER_TITLE, customHeaderTitle).apply();
     }
@@ -414,7 +415,7 @@ public final class ColgramDesignConfig {
 
     public static void setKolitiOrbSizeDp(int sizeDp) {
         kolitiOrbSizeDp = clamp(sizeDp, MIN_ORB_SIZE_DP, MAX_ORB_SIZE_DP);
-        revision++;
+        revision.incrementAndGet();
         SharedPreferences p = prefs;
         if (p != null) p.edit().putInt(KEY_KOLITI_ORB_SIZE_DP, kolitiOrbSizeDp).apply();
     }
@@ -429,7 +430,7 @@ public final class ColgramDesignConfig {
 
     public static void setKolitiOrbAlphaPct(int pct) {
         kolitiOrbAlphaPct = clamp(pct, MIN_ORB_ALPHA_PCT, MAX_ORB_ALPHA_PCT);
-        revision++;
+        revision.incrementAndGet();
         SharedPreferences p = prefs;
         if (p != null) p.edit().putInt(KEY_KOLITI_ORB_ALPHA_PCT, kolitiOrbAlphaPct).apply();
     }
@@ -440,7 +441,7 @@ public final class ColgramDesignConfig {
 
     public static void setKolitiOrbDock(int dock) {
         kolitiOrbDock = clamp(dock, DOCK_LEFT, DOCK_REMEMBER);
-        revision++;
+        revision.incrementAndGet();
         SharedPreferences p = prefs;
         if (p != null) p.edit().putInt(KEY_KOLITI_ORB_DOCK, kolitiOrbDock).apply();
     }
@@ -451,7 +452,7 @@ public final class ColgramDesignConfig {
 
     public static void setKolitiCustomAvatarPath(String path) {
         kolitiAvatarPath = path == null ? "" : path.trim();
-        revision++;
+        revision.incrementAndGet();
         SharedPreferences p = prefs;
         if (p != null) p.edit().putString(KEY_KOLITI_AVATAR_PATH, kolitiAvatarPath).apply();
     }
@@ -466,7 +467,7 @@ public final class ColgramDesignConfig {
 
     public static void setKolitiCustomName(String name) {
         kolitiCustomName = safeTrim(name, 24);
-        revision++;
+        revision.incrementAndGet();
         SharedPreferences p = prefs;
         if (p != null) p.edit().putString(KEY_KOLITI_CUSTOM_NAME, kolitiCustomName).apply();
     }
@@ -646,7 +647,7 @@ public final class ColgramDesignConfig {
         downloadSpeedBoostEnabled = true;
         selectionCircleMode = SELECTION_CIRCLE_THEME_ACCENT;
         ColgramConfig.setQuickBarEnabled(true);
-        revision++;
+        revision.incrementAndGet();
         SharedPreferences p = prefs;
         if (p != null) p.edit().clear().apply();
     }

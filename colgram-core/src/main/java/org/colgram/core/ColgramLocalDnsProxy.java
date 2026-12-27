@@ -453,6 +453,55 @@ final class ColgramLocalDnsProxy implements Closeable {
         long ttlMs = gv ? GOOGLEVIDEO_CACHE_TTL_MS : CACHE_TTL_MS;
         long staleMs = gv ? GOOGLEVIDEO_STALE_GRACE_MS : STALE_GRACE_MS;
         cache.put(key, new CacheEntry(reply.clone(), putNow + ttlMs, putNow + ttlMs + staleMs));
+        if (q != null && q.name != null && !q.name.isEmpty()) {
+            recordIpHintsFromReply(q.name, reply);
+        }
+    }
+
+    /** CG68: Seed ColgramDpiBypass IP->SNI hints immediately upon caching A/AAAA DNS answers. */
+    private static void recordIpHintsFromReply(String host, byte[] reply) {
+        if (reply == null || reply.length < 12) return;
+        try {
+            int anCount = ((reply[6] & 0xFF) << 8) | (reply[7] & 0xFF);
+            if (anCount <= 0) return;
+            int qdCount = ((reply[4] & 0xFF) << 8) | (reply[5] & 0xFF);
+            int off = 12;
+            for (int i = 0; i < qdCount && off < reply.length; i++) {
+                off = skipDnsName(reply, off);
+                if (off < 0 || off + 4 > reply.length) return;
+                off += 4;
+            }
+            for (int i = 0; i < anCount && off < reply.length; i++) {
+                off = skipDnsName(reply, off);
+                if (off < 0 || off + 10 > reply.length) return;
+                int type = ((reply[off] & 0xFF) << 8) | (reply[off + 1] & 0xFF);
+                int rdLen = ((reply[off + 8] & 0xFF) << 8) | (reply[off + 9] & 0xFF);
+                off += 10;
+                if (off + rdLen > reply.length) return;
+                if (type == 1 && rdLen == 4) {
+                    String ip = (reply[off] & 0xFF) + "." + (reply[off + 1] & 0xFF) + "."
+                            + (reply[off + 2] & 0xFF) + "." + (reply[off + 3] & 0xFF);
+                    ColgramDpiBypass.recordIpToSniHint(ip, host);
+                } else if (type == 28 && rdLen == 16) {
+                    byte[] raw = new byte[16];
+                    System.arraycopy(reply, off, raw, 0, 16);
+                    ColgramDpiBypass.recordIpToSniHint(java.net.InetAddress.getByAddress(raw).getHostAddress(), host);
+                }
+                off += rdLen;
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static int skipDnsName(byte[] buf, int off) {
+        int pos = off;
+        int guard = 0;
+        while (pos < buf.length && guard++ < 64) {
+            int len = buf[pos] & 0xFF;
+            if (len == 0) return pos + 1;
+            if ((len & 0xC0) == 0xC0) return pos + 2;
+            pos += 1 + len;
+        }
+        return -1;
     }
 
     /** Matches GoogleVideo / YouTube CDN hosts (e.g. redirector.googlevideo.com) for shorter TTL. */

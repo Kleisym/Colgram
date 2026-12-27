@@ -3120,13 +3120,14 @@ def _patch_premium_plus_features(repo_path: str, eol_patch_fn) -> None:
         "        Theme.colgramSyncDrawableTintsIfNeeded();",
         (
             "        Theme.colgramSyncDrawableTintsIfNeeded();\n"
+            "        // colgram-premium-dialogs-resume-archive-v1\n"
             "        if (initialDialogsType == DIALOGS_TYPE_DEFAULT && folderId == 0 && !onlySelect && org.colgram.core.ColgramPremiumConfig.isAutoHideArchiveEnabled() && !SharedConfig.archiveHidden) {\n"
             "            SharedConfig.toggleArchiveHidden();\n"
             "        }"
         ),
         "DialogsActivity.java onResume auto-hide archive",
         eol_patch_fn,
-        marker="ColgramPremiumConfig.isAutoHideArchiveEnabled() && !SharedConfig.archiveHidden",
+        marker="// colgram-premium-dialogs-resume-archive-v1",
     )
     _legacy_start_folder = (
         "                if (!colgramAppliedDefaultFolder && folderId == 0 && communityId == 0 && !onlySelect && initialDialogsType == DIALOGS_TYPE_DEFAULT) {\n"

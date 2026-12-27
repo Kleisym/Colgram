@@ -68,7 +68,8 @@ public final class ColgramNotificationFilter {
     private ColgramNotificationFilter() {}
 
     private static Pattern p(String expr) {
-        return Pattern.compile(expr, Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE | Pattern.UNICODE_CHARACTER_CLASS);
+        return Pattern.compile(ColgramSpamGuard.toArtSafeUnicodeRegex(expr),
+                Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
     }
 
     public static boolean supportsPackage(String packageName) {
@@ -157,6 +158,10 @@ public final class ColgramNotificationFilter {
 
     public static boolean isAd(String raw) {
         if (raw == null || raw.isEmpty() || raw.length() > MAX_TEXT) return false;
+        ColgramSpamGuard.SpamReport unified = ColgramSpamGuard.diagnoseNotificationText(raw);
+        if (unified.isExplicitAd || unified.isHardSpam || (unified.isSpam && unified.score >= 55)) {
+            return true;
+        }
         String text = Normalizer.normalize(raw, Normalizer.Form.NFKC).toLowerCase(Locale.ROOT).replace('ё', 'е');
         if (AUTH.matcher(text).find()) return false;
         if (AD_DISCLOSURE.matcher(text).find()) return true;

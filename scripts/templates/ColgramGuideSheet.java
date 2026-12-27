@@ -1160,20 +1160,37 @@ public final class ColgramGuideSheet {
             }
         };
 
+        final int[] lastRenderedIdx = {0};
         final boolean[] firstRenderDone = {false};
         final Runnable renderStep = () -> {
             final StepSpec st = guide.steps.get(curIndex[0]);
             if (!firstRenderDone[0]) {
                 firstRenderDone[0] = true;
+                lastRenderedIdx[0] = curIndex[0];
                 applyStepTextAndControls.run();
                 stageView.setSpeechText(st.kolitiSpeech);
                 stageView.setScene(st.sceneId);
                 return;
             }
-            ColgramMenuChrome.Motion.animateStepCrossfade(infoCard, applyStepTextAndControls);
+            int dir = curIndex[0] >= lastRenderedIdx[0] ? 1 : -1;
+            lastRenderedIdx[0] = curIndex[0];
+            float slide = dp(10) * dir;
+            ColgramMenuChrome.Motion.animateStepCrossfade(infoCard, () -> {
+                applyStepTextAndControls.run();
+                if (ColgramMenuChrome.canRunRichMotion(act)) {
+                    infoCard.setTranslationX(slide);
+                    infoCard.animate().translationX(0f).setDuration(220L)
+                            .setInterpolator(org.telegram.ui.Components.CubicBezierInterpolator.EASE_OUT_QUINT).start();
+                }
+            });
             ColgramMenuChrome.Motion.animateStepCrossfade(stageView, () -> {
                 stageView.setSpeechText(st.kolitiSpeech);
                 stageView.setScene(st.sceneId);
+                if (ColgramMenuChrome.canRunRichMotion(act)) {
+                    stageView.setTranslationX(slide * 0.8f);
+                    stageView.animate().translationX(0f).setDuration(240L)
+                            .setInterpolator(org.telegram.ui.Components.CubicBezierInterpolator.EASE_OUT_QUINT).start();
+                }
             });
             ColgramMenuChrome.Motion.animatePillStateChange(stepPills[curIndex[0]], true);
         };
@@ -1353,7 +1370,7 @@ public final class ColgramGuideSheet {
         welcomeTexts.addView(titleLine, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
 
         TextView hubTitle = new TextView(act);
-        hubTitle.setText("Гид от Колити");
+        hubTitle.setText("Интерактивные подсказки");
         hubTitle.setTextColor(pal.textPrimary);
         hubTitle.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 18f);
         hubTitle.setTypeface(AndroidUtilities.bold());
@@ -1372,7 +1389,7 @@ public final class ColgramGuideSheet {
         titleLine.addView(progressPill, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT));
 
         TextView hubSubtitle = new TextView(act);
-        hubSubtitle.setText("Выберите раздел — Колити-учитель покажет нужные пункты прямо на экране");
+        hubSubtitle.setText("Выберите раздел — покажем нужные пункты прямо на экране");
         hubSubtitle.setTextColor(pal.textSecondary);
         hubSubtitle.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.2f);
         hubSubtitle.setLineSpacing(dp(1.5f), 1.0f);

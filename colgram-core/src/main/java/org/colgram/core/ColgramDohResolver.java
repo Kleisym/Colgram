@@ -1315,16 +1315,29 @@ public final class ColgramDohResolver {
 
         android.content.Context powerCtx = ColgramDpiBypass.resolveAppContext();
         boolean powerThrottled = powerCtx != null && ColgramPowerGuard.shouldThrottle(powerCtx);
-        boolean inFg = powerCtx == null || ColgramUiBridge.isForegroundOrLaunching();
+        // CG68: When System-Wide DPI is active and screen is ON, the user is actively using YouTube/TG/browsers
+        // even though Colgram itself is backgrounded — do NOT self-throttle DoH waves!
+        boolean sysWideScreenOn = ColgramDpiBypass.hasActiveSystemDpiListener()
+                && (powerCtx == null || ColgramPowerGuard.isScreenInteractive(powerCtx));
+        boolean inFg = powerCtx == null || ColgramUiBridge.isForegroundOrLaunching() || sysWideScreenOn;
         int waveWidth = computeDohWaveWidth(cellularNetwork, powerThrottled, inFg);
         int maxWaves = computeDohMaxWaves(powerThrottled, inFg);
 
         if (preferGoogleEcs) {
             List<Endpoint> ecsWave = extractGoogleWave(remaining, waveWidth);
+            // CG68: Never stall 1.6-2.2s on Google-only ECS when RU ISPs throttle 8.8.8.8 —
+            // include fastest non-Google backup alongside Google ECS with tight 850ms/1150ms preference window.
             if (!ecsWave.isEmpty()) {
                 for (Endpoint ep : ecsWave) triedKeys.add(ep.key());
+                if (pinned != null && !"google".equals(pinned.providerGroup)
+                        && !isCut(pinned.key(), now) && !triedKeys.contains(pinned.key())
+                        && (allowIpv6 || pinned.ip.indexOf(':') < 0)) {
+                    ecsWave.add(pinned);
+                    triedKeys.add(pinned.key());
+                    remaining.remove(pinned);
+                }
                 byte[] ecsReply = raceEndpointsWave(ecsWave, wireQuery, sockProtector, fdProtector,
-                        cellularNetwork ? 2200L : 1600L, 0);
+                        cellularNetwork ? 1150L : 850L, 0);
                 if (ecsReply != null && ecsReply.length >= 12) {
                     return ecsReply;
                 }

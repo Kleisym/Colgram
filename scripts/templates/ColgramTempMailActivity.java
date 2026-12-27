@@ -161,6 +161,8 @@ public class ColgramTempMailActivity extends BaseFragment {
 
     private volatile boolean autoRefreshEnabled = true;
     private volatile boolean autoRefreshRunning = false;
+    private long autoRefreshStartMs = 0L;
+    private int autoRefreshTick = 0;
     private Runnable autoRefreshRunnable = null;
     private volatile boolean mailboxGenerating = false;
     private volatile boolean discoveryRunning = false;
@@ -1135,6 +1137,13 @@ public class ColgramTempMailActivity extends BaseFragment {
     private void startAutoRefresh() {
         if (autoRefreshRunning || isDestroyed) return;
         autoRefreshRunning = true;
+        autoRefreshStartMs = android.os.SystemClock.elapsedRealtime();
+        autoRefreshTick = 0;
+        final Context startCtx = getParentActivity();
+        final boolean initialMetered = startCtx != null
+                && (org.colgram.core.ColgramTrafficSaver.isStrictDataSaverActive(startCtx)
+                || !org.colgram.core.ColgramOptimizer.snapshotMotionState(startCtx));
+        final long firstDelay = initialMetered ? 15_000L : 5_000L;
         autoRefreshRunnable = new Runnable() {
             @Override
             public void run() {
@@ -1143,17 +1152,32 @@ public class ColgramTempMailActivity extends BaseFragment {
                     stopAutoRefresh();
                     return;
                 }
-                Context ctx = getParentActivity();
-                boolean richAllowed = ctx == null || org.colgram.core.ColgramOptimizer.snapshotMotionState(ctx);
                 if (hasActiveSession()) {
                     fetchMessages(false);
                 }
                 if (autoRefreshRunning && !isDestroyed) {
-                    mainHandler.postDelayed(this, richAllowed ? 5000L : 30000L);
+                    long elapsedMs = android.os.SystemClock.elapsedRealtime() - autoRefreshStartMs;
+                    autoRefreshTick++;
+                    Context ctx = getParentActivity();
+                    boolean meteredOrSaver = ctx != null
+                            && (org.colgram.core.ColgramTrafficSaver.isStrictDataSaverActive(ctx)
+                            || !org.colgram.core.ColgramOptimizer.snapshotMotionState(ctx));
+                    // CG68: Progressive backoff 5s (first 30s) -> 15s -> 30s -> 60s; 15s floor on metered/saver.
+                    long nextDelay;
+                    if (elapsedMs < 30_000L && !meteredOrSaver) {
+                        nextDelay = 5_000L;
+                    } else if (elapsedMs < 120_000L || autoRefreshTick <= 3) {
+                        nextDelay = 15_000L;
+                    } else if (elapsedMs < 300_000L) {
+                        nextDelay = 30_000L;
+                    } else {
+                        nextDelay = 60_000L;
+                    }
+                    mainHandler.postDelayed(this, nextDelay);
                 }
             }
         };
-        mainHandler.postDelayed(autoRefreshRunnable, 5000);
+        mainHandler.postDelayed(autoRefreshRunnable, firstDelay);
     }
 
     private void stopAutoRefresh() {

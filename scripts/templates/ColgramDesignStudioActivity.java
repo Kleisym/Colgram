@@ -233,7 +233,7 @@ public class ColgramDesignStudioActivity extends BaseFragment {
                 @Override
                 public void onItemClick(int id) {
                     if (id == -1) finishFragment();
-                    else if (id == 901) ColgramGuideSheet.showGuide(ColgramDesignStudioActivity.this, ColgramGuideSheet.GUIDE_CHATS_FILTERS);
+                    else if (id == 901) ColgramGuideSheet.showGuide(ColgramDesignStudioActivity.this, ColgramGuideSheet.GUIDE_DESIGN_BARS);
                 }
             });
         }
@@ -966,7 +966,7 @@ public class ColgramDesignStudioActivity extends BaseFragment {
                 gd.setColor(fillCol);
                 gd.setStroke(dp(selected ? 2.6f : 1f), selected
                         ? Theme.getColor(Theme.key_windowBackgroundWhiteBlackText, getResourceProvider())
-                        : 0x4494A3B8);
+                        : Theme.getColor(Theme.key_divider, getResourceProvider()));
             }
             TextView tv = chipLabels.get(index);
             if (tv != null) {
@@ -991,17 +991,18 @@ public class ColgramDesignStudioActivity extends BaseFragment {
             ensureChips(ctx, 0, ACCENT_NAMES);
             boolean matchesPreset = false;
             int count = Math.min(ACCENT_SWATCHES.length, ACCENT_NAMES.length);
+            ColgramAeroStyler.Palette fallbackPal = ColgramAeroStyler.Palette.resolve(getResourceProvider());
             for (int i = 0; i < count; i++) {
                 final int col = ACCENT_SWATCHES[i];
                 boolean sel = cur == col;
                 if (sel) matchesPreset = true;
-                styleChipSlot(i, col == 0 ? 0xFFE11D48 : col, sel, () -> {
+                styleChipSlot(i, col == 0 ? fallbackPal.accentPrimary : col, sel, () -> {
                     if (isFinishing() || getParentLayout() == null) return;
                     ColgramDesignConfig.setAccentColor(col);
                     applyLiveDesignEverywhere(true);
                 });
             }
-            styleChipSlot(count, cur == 0 ? 0xFF334155 : cur, cur != 0 && !matchesPreset, () -> {
+            styleChipSlot(count, cur == 0 ? fallbackPal.chipSurface : cur, cur != 0 && !matchesPreset, () -> {
                 Activity act = getParentActivity();
                 if (isFinishing() || getParentLayout() == null || act == null || act.isFinishing() || act.isDestroyed() || getVisibleDialog() != null) {
                     return;

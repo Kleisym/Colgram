@@ -132,12 +132,20 @@ public final class ColgramReadReceiptsHelper {
         return account + ":" + dialogId + ":" + msgId;
     }
 
+    private static final java.util.concurrent.ConcurrentHashMap<Integer, NotificationCenter.NotificationCenterDelegate> OBSERVERS =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
     private static void ensureObservers(int currentAccount) {
         if (!OBSERVED_ACCOUNTS.add(currentAccount)) {
             return;
         }
         AndroidUtilities.runOnUIThread(() -> {
             NotificationCenter nc = NotificationCenter.getInstance(currentAccount);
+            NotificationCenter.NotificationCenterDelegate prev = OBSERVERS.remove(currentAccount);
+            if (prev != null) {
+                nc.removeObserver(prev, NotificationCenter.messagesRead);
+                nc.removeObserver(prev, NotificationCenter.didUpdateReactions);
+            }
             NotificationCenter.NotificationCenterDelegate del = (id, account, args) -> {
                 if (id == NotificationCenter.messagesRead) {
                     invalidateAccount(currentAccount);
@@ -145,8 +153,21 @@ public final class ColgramReadReceiptsHelper {
                     invalidateDialog(currentAccount, (Long) args[0]);
                 }
             };
+            OBSERVERS.put(currentAccount, del);
             nc.addObserver(del, NotificationCenter.messagesRead);
             nc.addObserver(del, NotificationCenter.didUpdateReactions);
+        });
+    }
+
+    public static void clearObservers(int currentAccount) {
+        OBSERVED_ACCOUNTS.remove(currentAccount);
+        AndroidUtilities.runOnUIThread(() -> {
+            NotificationCenter.NotificationCenterDelegate prev = OBSERVERS.remove(currentAccount);
+            if (prev != null) {
+                NotificationCenter nc = NotificationCenter.getInstance(currentAccount);
+                nc.removeObserver(prev, NotificationCenter.messagesRead);
+                nc.removeObserver(prev, NotificationCenter.didUpdateReactions);
+            }
         });
     }
 

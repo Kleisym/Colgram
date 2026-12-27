@@ -225,12 +225,14 @@ class Cg30PresenceAntiPingContractsTest(unittest.TestCase):
         ):
             self.assertIn(sym, mc, f"MessagesController missing {sym}")
         self.assertTrue(
-            "ColgramNativeColemailerBridge.preFilterIncomingMessagesWithChats(" in mc
+            "ColgramNativeColemailerBridge.preFilterIncomingMessagesWithChatsAndUsers(" in mc
+            or "ColgramNativeColemailerBridge.preFilterIncomingMessagesWithChats(" in mc
             or "ColgramNativeColemailerBridge.preFilterIncomingMessages(" in mc,
             "MessagesController missing preFilterIncomingMessages* call",
         )
         self.assertTrue(
-            "ColgramNativeColemailerBridge.preFilterIncomingMessagesWithChats(" in mc
+            "ColgramNativeColemailerBridge.preFilterIncomingMessagesWithChatsAndUsers(" in mc
+            or "ColgramNativeColemailerBridge.preFilterIncomingMessagesWithChats(" in mc
             or "ColgramNativeColemailerBridge.preFilterIncomingMessageObjects(" in mc,
             "MessagesController missing preFilterIncomingMessagesWithChats / preFilterIncomingMessageObjects call",
         )

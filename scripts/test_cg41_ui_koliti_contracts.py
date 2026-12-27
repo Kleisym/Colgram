@@ -162,9 +162,10 @@ class TestCg41UiKolitiContracts(unittest.TestCase):
     def test_03_p0_p1_spotlight_infinite_loop_kill_safe_viewport_and_smart_scan(self):
         ov = _read(TEMPLATES / "ColgramSpotlightOverlay.java")
 
-        # Global layout listener coalesced cleanly
+        # Global layout listener coalesced cleanly (48ms debounce)
         self.assertIn("pendingResolveTask == null", ov)
-        self.assertIn("scheduleResolveCurrentStep(32L, false);", ov)
+        self.assertIn("mainHandler.postDelayed(pendingLayoutDebounce, 48L);", ov)
+        self.assertIn("scheduleResolveCurrentStep(0L, false);", ov)
 
         # Cutout morph skips unchanged rects (< 1f on all 4 edges)
         resolve_fn = _extract_method_body(ov, "private void resolveAndPositionTarget(boolean allowAutoScroll)")

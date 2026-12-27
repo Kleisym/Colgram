@@ -594,6 +594,10 @@ public final class ColgramAiContextEngine {
      * Converts a LaTeX math expression (without outer $/$$ delimiters) into crisp, readable
      * mathematical Unicode typography (superscripts, subscripts, fractions, roots, Greek, operators).
      */
+    private static final Pattern LATEX_FRAC_PAT = Pattern.compile("\\\\d?frac\\{([^{}]*)\\}\\{([^{}]*)\\}");
+    private static final Pattern LATEX_SQRT_BRACE_PAT = Pattern.compile("\\\\sqrt\\{([^{}]*)\\}");
+    private static final Pattern LATEX_SQRT_SINGLE_PAT = Pattern.compile("\\\\sqrt\\s+([A-Za-z0-9])");
+
     public static String renderLatexFormula(String tex) {
         if (tex == null || tex.isEmpty()) return "";
         String s = tex.trim();
@@ -614,9 +618,9 @@ public final class ColgramAiContextEngine {
 
         // Interleave \sqrt and \frac expansion up to 4 passes so both \frac{-b \pm \sqrt{D}}{2a}
         // and \sqrt{\frac{a}{b}} expand cleanly from innermost to outermost!
-        Pattern fracPat = Pattern.compile("\\\\d?frac\\{([^{}]*)\\}\\{([^{}]*)\\}");
-        Pattern sqrtBracePat = Pattern.compile("\\\\sqrt\\{([^{}]*)\\}");
-        Pattern sqrtSinglePat = Pattern.compile("\\\\sqrt\\s+([A-Za-z0-9])");
+        Pattern fracPat = LATEX_FRAC_PAT;
+        Pattern sqrtBracePat = LATEX_SQRT_BRACE_PAT;
+        Pattern sqrtSinglePat = LATEX_SQRT_SINGLE_PAT;
         for (int pass = 0; pass < 4; pass++) {
             String before = s;
             s = s.replaceAll("\\\\sqrt\\[3\\]\\{([^{}]*)\\}", "∛($1)");

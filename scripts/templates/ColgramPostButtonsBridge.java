@@ -1560,7 +1560,7 @@ public final class ColgramPostButtonsBridge {
                     grid, dmOpts, 0L, 0, hasMedia, ru, strippedFlags);
             if (!resp.ok && ColgramBotApiPayload.isBotDmNotStartedError(resp)) {
                 if (startBotDmSync(currentAccount, botUser, botInputPeer)) {
-                    try { Thread.sleep(250L); } catch (InterruptedException ignored) {}
+                    try { Thread.sleep(250L); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
                     prevMaxMsgId = Math.max(prevMaxMsgId, fetchLatestBotDmMsgIdSync(currentAccount, botInputPeer));
                     sendEpochSec = ConnectionsManager.getInstance(currentAccount).getCurrentTime();
                     resp = sendToChatWithFallback(

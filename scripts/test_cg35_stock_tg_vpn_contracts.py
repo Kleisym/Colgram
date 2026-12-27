@@ -66,8 +66,8 @@ class Cg35StockTgVpnContractsTest(unittest.TestCase):
         for dom in ("telegram.org", "t.me", "telegra.ph", "telesco.pe", "tdesktop.com", "cdn-telegram.org"):
             self.assertIn(f'"{dom}"', pb, f"Missing Telegram domain in ColgramProfileBuilder: {dom}")
 
-        fn = pb.index("int localDnsPort, boolean enableIpv6)")
-        body = pb[fn : fn + 5000]
+        fn = pb.index("int localDnsPort, boolean enableIpv6, int masqueTelegramPort)")
+        body = pb[fn : fn + 5500]
         idx_dns = body.index('.put("port", 53).put("action", "hijack-dns")')
         idx_tg_udp = body.index("appendTelegramVoipUdpRules(rules);")
         idx_quic = body.index('.put("network", "udp").put("port", 443).put("action", "reject")')
@@ -78,6 +78,7 @@ class Cg35StockTgVpnContractsTest(unittest.TestCase):
             idx_dns < idx_tg_udp < idx_quic < idx_priv < idx_tg_tcp < idx_udp,
             "System-DPI sing-box rule order must exempt Telegram VoIP UDP before QUIC reject and forward TG TCP to bridge",
         )
+        self.assertIn("buildTelegramBridgeOutbound(\"127.0.0.1\", masqueTelegramPort, null, null)", body)
         self.assertIn("buildTelegramBridgeOutbound(host, port, username, password)", body)
 
     def test_quic_rejector_and_udp_relays_exempt_telegram_voip_and_stun(self) -> None:

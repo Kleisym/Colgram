@@ -268,6 +268,36 @@ def _patch_messages_storage(repo_path: str, patch_file_eol=None) -> None:
         marker="getMessagesController().colgramRecoverResetDialogsStorageError();",
     )
 
+    # CG68: Never permanently delete Archive (folderId == 1) when folder 1 was merely wiped by resetDialogs()
+    _eol_replace(
+        ms_path,
+        (
+            "            if (isEmpty) {\n"
+            "                AndroidUtilities.runOnUIThread(() -> getMessagesController().onFolderEmpty(folderId));\n"
+            '                database.executeFast("DELETE FROM dialogs WHERE did = " + DialogObject.makeFolderDialogId(folderId)).stepThis().dispose();\n'
+            "            }"
+        ),
+        (
+            "            // COLGRAM_CG68_ARCHIVE_GUARD_EMPTY = 1\n"
+            "            if (isEmpty) {\n"
+            "                boolean colgramFolderFullyLoaded = true;\n"
+            "                if (folderId == 1) {\n"
+            "                    long[] colgramOffsets = getUserConfig().getDialogLoadOffsets(folderId);\n"
+            "                    colgramFolderFullyLoaded = colgramOffsets != null\n"
+            "                            && colgramOffsets.length > UserConfig.i_dialogsLoadOffsetId\n"
+            "                            && colgramOffsets[UserConfig.i_dialogsLoadOffsetId] == Integer.MAX_VALUE;\n"
+            "                }\n"
+            "                if (colgramFolderFullyLoaded) {\n"
+            "                    AndroidUtilities.runOnUIThread(() -> getMessagesController().onFolderEmpty(folderId));\n"
+            '                    database.executeFast("DELETE FROM dialogs WHERE did = " + DialogObject.makeFolderDialogId(folderId)).stepThis().dispose();\n'
+            "                }\n"
+            "            }"
+        ),
+        "MessagesStorage.checkIfFolderEmptyInternal protect Archive folder 1 unless fully loaded (CG68)",
+        patch_file_eol=patch_file_eol,
+        marker="COLGRAM_CG68_ARCHIVE_GUARD_EMPTY = 1",
+    )
+
 
 def _patch_messages_controller(repo_path: str, patch_file_eol=None) -> None:
     mc_path = os.path.join(
@@ -578,9 +608,25 @@ def _patch_messages_controller(repo_path: str, patch_file_eol=None) -> None:
         marker="boolean permanentError = error != null && error.code == 400;",
     )
 
-    # 7. Re-hydrate Archive in completeDialogsReset() when hasArchivedChats
-    _eol_replace(
+    # 7. Re-hydrate Archive in completeDialogsReset() when hasArchivedChats (even if paused)
+    _upgrade_or_patch(
         mc_path,
+        [
+            (
+                "                dialogsEndReached.put(1, !hasArchivedChats);\n"
+                "                serverDialogsEndReached.put(1, false);\n"
+                "\n"
+                "                int totalDialogsLoadCount = getUserConfig().getTotalDialogsCount(0);\n"
+                "                long[] dialogsLoadOffset = getUserConfig().getDialogLoadOffsets(0);\n"
+                "                if (totalDialogsLoadCount < 400 && dialogsLoadOffset[UserConfig.i_dialogsLoadOffsetId] != -1 && dialogsLoadOffset[UserConfig.i_dialogsLoadOffsetId] != Integer.MAX_VALUE) {\n"
+                "                    loadDialogs(0, 0, 100, false);\n"
+                "                }\n"
+                "                if (hasArchivedChats) {\n"
+                "                    loadDialogs(1, 0, 100, false);\n"
+                "                }\n"
+                "                getNotificationCenter().postNotificationName(NotificationCenter.dialogsNeedReload);"
+            ),
+        ],
         (
             "                dialogsEndReached.put(1, true);\n"
             "                serverDialogsEndReached.put(1, false);\n"
@@ -593,6 +639,19 @@ def _patch_messages_controller(repo_path: str, patch_file_eol=None) -> None:
             "                getNotificationCenter().postNotificationName(NotificationCenter.dialogsNeedReload);"
         ),
         (
+            "                // COLGRAM_CG68_ARCHIVE_COMPLETE_RESET = 1\n"
+            "                boolean colgramHasArchive = hasArchivedChats\n"
+            "                        || dialogs_dict.get(DialogObject.makeFolderDialogId(1)) != null;\n"
+            "                if (!colgramHasArchive) {\n"
+            "                    for (int a = 0, sz = allDialogs.size(); a < sz; a++) {\n"
+            "                        TLRPC.Dialog d = allDialogs.get(a);\n"
+            "                        if (d != null && (d instanceof TLRPC.TL_dialogFolder || d.folder_id == 1)) {\n"
+            "                            colgramHasArchive = true;\n"
+            "                            break;\n"
+            "                        }\n"
+            "                    }\n"
+            "                }\n"
+            "                hasArchivedChats = colgramHasArchive;\n"
             "                dialogsEndReached.put(1, !hasArchivedChats);\n"
             "                serverDialogsEndReached.put(1, false);\n"
             "\n"
@@ -606,9 +665,56 @@ def _patch_messages_controller(repo_path: str, patch_file_eol=None) -> None:
             "                }\n"
             "                getNotificationCenter().postNotificationName(NotificationCenter.dialogsNeedReload);"
         ),
-        "MessagesController.completeDialogsReset re-hydrate Archive folder 1 when hasArchivedChats (CG30)",
+        "MessagesController.completeDialogsReset re-hydrate Archive folder 1 reliably even when paused (CG68)",
         patch_file_eol=patch_file_eol,
-        marker="if (hasArchivedChats) {\n                    loadDialogs(1, 0, 100, false);\n                }",
+        marker="COLGRAM_CG68_ARCHIVE_COMPLETE_RESET = 1",
+    )
+    # CG68: Fix fetchFolderInLoadedPinnedDialogs IndexOutOfBoundsException & preserve Archive when stories exist
+    _eol_replace(
+        mc_path,
+        (
+            "                if (dialogFolder.top_message == 0 || folderTopDialogId == 0) {\n"
+            "                    res.dialogs.remove(dialogFolder);\n"
+            "                    continue;\n"
+            "                }"
+        ),
+        (
+            "                // COLGRAM_CG68_FETCH_FOLDER_SAFE_REMOVE = 1\n"
+            "                if (dialogFolder.top_message == 0 || folderTopDialogId == 0) {\n"
+            "                    if (!getStoriesController().hasHiddenStories()) {\n"
+            "                        res.dialogs.remove(a);\n"
+            "                        a--;\n"
+            "                        N--;\n"
+            "                    }\n"
+            "                    continue;\n"
+            "                }"
+        ),
+        "MessagesController.fetchFolderInLoadedPinnedDialogs fix loop bounds on remove (CG68)",
+        patch_file_eol=patch_file_eol,
+        marker="COLGRAM_CG68_FETCH_FOLDER_SAFE_REMOVE = 1",
+    )
+    # CG68: Keep hasArchivedChats accurate in sortDialogs even when mainInterfacePaused == true
+    _eol_replace(
+        mc_path,
+        (
+            "    public void sortDialogs(LongSparseArray<TLRPC.Chat> chatsDict) {\n"
+            "        if (chatsDict == null && ApplicationLoader.mainInterfacePaused) {\n"
+            "            return;\n"
+            "        }"
+        ),
+        (
+            "    public void sortDialogs(LongSparseArray<TLRPC.Chat> chatsDict) {\n"
+            "        // COLGRAM_CG68_SORT_DIALOGS_ARCHIVE_PAUSED = 1\n"
+            "        if (chatsDict == null && ApplicationLoader.mainInterfacePaused) {\n"
+            "            if (dialogs_dict.get(DialogObject.makeFolderDialogId(1)) != null) {\n"
+            "                hasArchivedChats = true;\n"
+            "            }\n"
+            "            return;\n"
+            "        }"
+        ),
+        "MessagesController.sortDialogs keep hasArchivedChats accurate while paused (CG68)",
+        patch_file_eol=patch_file_eol,
+        marker="COLGRAM_CG68_SORT_DIALOGS_ARCHIVE_PAUSED = 1",
     )
 
     # 8. Define DIALOGS_LOAD_TYPE_ALL = 0 & propagate value.folder_id onto currentDialog in processLoadedDialogs()
@@ -2239,9 +2345,37 @@ def _patch_dialogs_adapter(repo_path: str, patch_file_eol=None) -> None:
     )
 
 
+def _patch_launch_activity(repo_path: str, patch_file_eol=None) -> None:
+    la_path = os.path.join(
+        repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "LaunchActivity.java"
+    )
+    if not os.path.isfile(la_path):
+        return
+    # CG68: If Archive folder stub exists in dialogs_dict but dialogsByFolder(1) is empty/missing on resume,
+    # re-sort and refresh Archive folder so it never silently vanishes after background resets.
+    _eol_replace(
+        la_path,
+        "        MessagesController.getInstance(currentAccount).sortDialogs(null);\n",
+        (
+            "        MessagesController colgramMc = MessagesController.getInstance(currentAccount);\n"
+            "        colgramMc.sortDialogs(null);\n"
+            "        // COLGRAM_CG68_LAUNCH_ARCHIVE_REFRESH = 1\n"
+            "        long colgramArchiveId = org.telegram.messenger.DialogObject.makeFolderDialogId(1);\n"
+            "        if (colgramMc.dialogs_dict.get(colgramArchiveId) != null\n"
+            "                && (colgramMc.dialogsByFolder.get(1) == null || colgramMc.dialogsByFolder.get(1).isEmpty())) {\n"
+            "            colgramMc.loadDialogs(1, 0, 100, false);\n"
+            "        }\n"
+        ),
+        "LaunchActivity.onResume refresh Archive if dialogs_dict has folder 1 but dialogsByFolder(1) is empty (CG68)",
+        patch_file_eol=patch_file_eol,
+        marker="COLGRAM_CG68_LAUNCH_ARCHIVE_REFRESH = 1",
+    )
+
+
 def apply_cg30_archive_pin_patches(repo_path: str, patch_file_eol=None) -> None:
     _patch_messages_storage(repo_path, patch_file_eol)
     _patch_messages_controller(repo_path, patch_file_eol)
     _patch_dialogs_activity(repo_path, patch_file_eol)
     _patch_filter_create_activity(repo_path, patch_file_eol)
     _patch_dialogs_adapter(repo_path, patch_file_eol)
+    _patch_launch_activity(repo_path, patch_file_eol)

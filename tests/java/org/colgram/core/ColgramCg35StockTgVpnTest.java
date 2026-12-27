@@ -77,18 +77,19 @@ public final class ColgramCg35StockTgVpnTest {
         String pbSrc = Files.readString(
                 Paths.get("colgram-core/src/main/java/org/colgram/core/ColgramProfileBuilder.java"),
                 StandardCharsets.UTF_8);
-        int fn = pbSrc.indexOf("int localDnsPort, boolean enableIpv6)");
-        check(fn > 0, "forSystemDpiSocks 6-arg signature present");
-        String body = pbSrc.substring(fn, Math.min(pbSrc.length(), fn + 5000));
+        int fn = pbSrc.indexOf("int localDnsPort, boolean enableIpv6, int masqueTelegramPort)");
+        check(fn > 0, "forSystemDpiSocks 7-arg signature present");
+        String body = pbSrc.substring(fn, Math.min(pbSrc.length(), fn + 5600));
         int iDns = body.indexOf(".put(\"port\", 53).put(\"action\", \"hijack-dns\")");
+        int iSniff = body.indexOf(".put(\"action\", \"sniff\")");
         int iTgUdp = body.indexOf("appendTelegramVoipUdpRules(rules);");
         int iQuic = body.indexOf(".put(\"network\", \"udp\").put(\"port\", 443).put(\"action\", \"reject\")");
         int iPriv = body.indexOf(".put(\"ip_is_private\", true).put(\"outbound\", \"direct\")");
         int iTgTcp = body.indexOf("appendTelegramTcpBridgeRules(rules);");
         int iUdp = body.indexOf(".put(\"network\", \"udp\").put(\"outbound\", \"direct\")");
-        check(iDns > 0 && iTgUdp > iDns && iQuic > iTgUdp && iPriv > iQuic && iTgTcp > iPriv && iUdp > iTgTcp,
-                "forSystemDpiSocks must order DNS hijack -> TG VoIP UDP allow -> QUIC reject -> private direct -> TG TCP bridge -> generic UDP direct");
-        check(body.contains("buildTelegramBridgeOutbound(host, port, username, password)"),
+        check(iDns > 0 && iSniff > iDns && iTgUdp > iSniff && iQuic > iTgUdp && iPriv > iQuic && iTgTcp > iPriv && iUdp > iTgTcp,
+                "forSystemDpiSocks must order DNS hijack -> sniff -> TG VoIP UDP allow -> QUIC reject -> private direct -> TG TCP bridge -> generic UDP direct");
+        check(body.contains("buildTelegramBridgeOutbound("),
                 "forSystemDpiSocks must construct dedicated telegram-bridge outbound on local loopback SOCKS5");
     }
 

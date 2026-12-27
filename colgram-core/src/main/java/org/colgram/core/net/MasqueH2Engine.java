@@ -3663,21 +3663,26 @@ public final class MasqueH2Engine {
 
     private static ServerSocket bindLoopbackOnce(int preferredPort) {
         int port = preferredPort > 0 ? preferredPort : DEFAULT_LOCAL_PORT;
+        ServerSocket ss = null;
         try {
-            ServerSocket ss = new ServerSocket();
+            ss = new ServerSocket();
             ss.setReuseAddress(true);
             ss.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), port), SERVER_BACKLOG);
             return ss;
         } catch (BindException busy) {
+            if (ss != null) { try { ss.close(); } catch (Throwable ignored) {} }
+            ServerSocket fallback = null;
             try {
-                ServerSocket fallback = new ServerSocket();
+                fallback = new ServerSocket();
                 fallback.setReuseAddress(true);
                 fallback.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), SERVER_BACKLOG);
                 return fallback;
             } catch (IOException ignored) {
+                if (fallback != null) { try { fallback.close(); } catch (Throwable ignored2) {} }
                 return null;
             }
         } catch (IOException ignored) {
+            if (ss != null) { try { ss.close(); } catch (Throwable ignored2) {} }
             return null;
         }
     }

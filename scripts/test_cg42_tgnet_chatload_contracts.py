@@ -307,13 +307,13 @@ class TestCg42TgnetAndChatloadContracts(unittest.TestCase):
                 "getUpdatesStartTime(type)) <= 500",
             ):
                 self.assertNotIn(old_500, mc, f"Stale 500ms update-queue gap timer still present: {old_500}")
-            self.assertEqual(mc.count("updatesStartWaitTime) <= 250"), 3)
-            self.assertEqual(mc.count("updatesStartWaitTimePts) <= 250"), 3)
-            self.assertEqual(mc.count("updatesStartWaitTimeSeq) <= 250"), 2)
-            self.assertEqual(mc.count("updatesStartWaitTimeQts) <= 250"), 1)
-            self.assertEqual(mc.count("updatesStartWaitTime) >= 250"), 1)
-            self.assertEqual(mc.count("getUpdatesStartTime(a)) >= 250"), 1)
-            self.assertEqual(mc.count("getUpdatesStartTime(type)) <= 250"), 1)
+            self.assertEqual(mc.count("updatesStartWaitTime) <= 1200"), 3)
+            self.assertEqual(mc.count("updatesStartWaitTimePts) <= 1200"), 3)
+            self.assertEqual(mc.count("updatesStartWaitTimeSeq) <= 1200"), 2)
+            self.assertEqual(mc.count("updatesStartWaitTimeQts) <= 1200"), 1)
+            self.assertEqual(mc.count("updatesStartWaitTime) >= 1200"), 1)
+            self.assertEqual(mc.count("getUpdatesStartTime(a)) >= 1200"), 1)
+            self.assertEqual(mc.count("getUpdatesStartTime(type)) <= 1200"), 1)
 
             # --- 5. SendMessagesHelper.java invariants ---
             sm = _read_norm(work / REL_FILES["sm"])

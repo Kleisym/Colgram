@@ -3301,10 +3301,10 @@ public final class ColgramUiKit {
         FrameLayout avatarRing = new FrameLayout(ctx);
         avatarRing.setPadding(dp(1.5f), dp(1.5f), dp(1.5f), dp(1.5f));
         avatarRing.setBackground(makeRoundedBg(
-                0xFF4A0000,
+                pal.chipSurface,
                 PILL_RADIUS_DP,
-                withAlpha(effAccent, pal.dark ? 0xB8 : 0x92),
-                1.2f));
+                withAlpha(effAccent, pal.dark ? 0x6A : 0x4A),
+                1.0f));
         ImageView avatarIv = new ImageView(ctx);
         avatarIv.setImageResource(R.drawable.koliti_avatar);
         avatarIv.setScaleType(ImageView.ScaleType.CENTER_CROP);

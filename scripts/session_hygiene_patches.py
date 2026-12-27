@@ -526,6 +526,7 @@ void setDeviceIdentity(JNIEnv *env, jclass c, jint instanceNum, jstring deviceMo
             return true;
         }""",
             "ConnectionsManager.java gate updateDeviceLocked drop strictly on max-anonymity",
+            superseded_marker="// colgram-cg68-fw-ghost-online-drops",
         )
 
     _patch_eol_variants(

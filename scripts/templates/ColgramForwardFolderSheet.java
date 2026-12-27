@@ -187,7 +187,7 @@ public final class ColgramForwardFolderSheet {
         if (allDialogs != null) {
             for (int i = 0, n = allDialogs.size(); i < n; i++) {
                 TLRPC.Dialog d = allDialogs.get(i);
-                if (d == null || d.id == 0L) continue;
+                if (d == null || d.id == 0L || org.telegram.messenger.DialogObject.isFolderDialogId(d.id)) continue;
                 if (filter.includesDialog(ai, d.id, d)) {
                     matchedIds.add(d.id);
                 }

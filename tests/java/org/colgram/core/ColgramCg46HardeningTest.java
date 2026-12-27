@@ -208,10 +208,10 @@ public final class ColgramCg46HardeningTest {
     private static void testDpiPoolsHeadroomAndTlsPrefix() {
         checkEq(24, ColgramDpiBypass.maxWorkerPoolThreadsForTest(), "workerPool=24");
         checkEq(24, ColgramDpiBypass.overflowWorkerPoolCapacityForTest(), "overflowWorkerPool=24");
-        checkEq(128, ColgramDpiBypass.maxSystemWideWorkerThreadsForTest(), "sysWideWorkerPool=128");
+        checkEq(384, ColgramDpiBypass.maxSystemWideWorkerThreadsForTest(), "sysWideWorkerPool=384");
         checkEq(32, ColgramDpiBypass.maxHandshakePoolThreadsForTest(), "CG50: handshakePool=32 (8 reserved Main-DC)");
         checkEq(32, ColgramDpiBypass.handshakeSlotsCapForTest(), "CG50: HANDSHAKE_SLOTS==32");
-        checkEq(32, ColgramDpiBypass.maxDialRaceThreadsForTest(), "dialRacePool=32");
+        checkEq(96, ColgramDpiBypass.maxDialRaceThreadsForTest(), "dialRacePool=96");
         checkEq(8, ColgramDpiBypass.maxL3ProbeThreadsForTest(), "l3ProbePool=8");
         checkEq(24, ColgramDpiBypass.SYSTEM_WIDE_NON_TG_HANDSHAKE_CAP, "non-TG hs cap reserves 8 TG slots");
         checkEq(32, ColgramDpiBypass.SYSTEM_WIDE_TELEGRAM_RESERVED_CLIENTS, "CallListener reserves 32 TG client slots");

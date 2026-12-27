@@ -420,9 +420,9 @@ public final class ColgramCg33SysVpnDnsTest {
         String pbSrc = Files.readString(
                 Paths.get("colgram-core/src/main/java/org/colgram/core/ColgramProfileBuilder.java"),
                 StandardCharsets.UTF_8);
-        int sysFn = pbSrc.indexOf("int localDnsPort, boolean enableIpv6)");
-        check(sysFn > 0, "forSystemDpiSocks 6-arg signature present");
-        String sysBody = pbSrc.substring(sysFn, Math.min(pbSrc.length(), sysFn + 3600));
+        int sysFn = pbSrc.indexOf("int localDnsPort, boolean enableIpv6, int masqueTelegramPort)");
+        check(sysFn > 0, "forSystemDpiSocks 7-arg signature present");
+        String sysBody = pbSrc.substring(sysFn, Math.min(pbSrc.length(), sysFn + 4500));
         check(sysBody.contains("\"198.18.0.1/30\"") && !sysBody.contains("\"172.19.0.1/30\""),
                 "forSystemDpiSocks must use 198.18.0.1/30 instead of 172.19.0.1/30");
 

@@ -1601,7 +1601,7 @@ class Cg23FixLocksTest(unittest.TestCase):
         sys_dpi_profile = _extract_method(
             pb,
             "public static String forSystemDpiSocks(String host, int port, String username, String password,\n"
-            "                                           int localDnsPort, boolean enableIpv6)",
+            "                                           int localDnsPort, boolean enableIpv6, int masqueTelegramPort)",
         )
         self.assertIn('"stack", "gvisor"', sys_dpi_profile)
         self.assertNotIn(
@@ -2116,8 +2116,8 @@ class Cg26FixLocksTest(unittest.TestCase):
         self.assertLess(open_fn.index("updateUnderlyingNetwork(physical);"), open_fn.index("currentAppProfile.attach.accept(this)"))
 
         pb = _read(CORE / "ColgramProfileBuilder.java")
-        fn6 = pb.index("int localDnsPort, boolean enableIpv6)")
-        sys_dpi = pb[fn6:fn6 + 3500]
+        fn6 = pb.index("int localDnsPort, boolean enableIpv6, int masqueTelegramPort)")
+        sys_dpi = pb[fn6:fn6 + 5000]
         idx_dns = sys_dpi.index('.put("port", 53).put("action", "hijack-dns")')
         idx_quic = sys_dpi.index('.put("network", "udp").put("port", 443).put("action", "reject")')
         idx_priv = sys_dpi.index('.put("ip_is_private", true).put("outbound", "direct")')
@@ -2877,8 +2877,8 @@ class Cg30FixLocksTest(unittest.TestCase):
             "MAIN_DC_STALLED_REAP_QUIET_RX_MS = 20_000L;",
             "MAX_WORKER_POOL_THREADS = 24;",
             "MAX_HANDSHAKE_POOL_THREADS = 32;",
-            "MAX_DIAL_RACE_THREADS = 32;",
-            "MAX_SYSTEM_WIDE_WORKER_THREADS = 128;",
+            "MAX_DIAL_RACE_THREADS = 96;",
+            "MAX_SYSTEM_WIDE_WORKER_THREADS = 384;",
             "CATALOG_BYPASS_PASSIVE_CAP = 6;",
             "CATALOG_BYPASS_MANUAL_CAP = 12;",
             "ACTIVE_KEEPALIVE_IDLE_SEC = 55;",

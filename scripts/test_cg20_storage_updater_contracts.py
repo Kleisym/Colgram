@@ -418,7 +418,7 @@ class Cg20StorageUpdaterContractsTest(unittest.TestCase):
             pp_txt = _read(repo / "TMessagesProj/src/main/res/xml/provider_paths.xml")
             self.assertIn('<external-files-path name="ext_files" path="."/>', pp_txt)
             ms_txt = _read(repo / "TMessagesProj/src/main/java/org/telegram/messenger/MessagesStorage.java")
-            self.assertIn("PRAGMA wal_checkpoint(TRUNCATE)", ms_txt)
+            self.assertIn("PRAGMA wal_checkpoint(PASSIVE)", ms_txt)
             fl_txt = _read(repo / "TMessagesProj/src/main/java/org/telegram/messenger/FileLoader.java")
             self.assertIn("saveFilePath(", fl_txt)
             self.assertIn("ColgramHookHandler.notifyMediaFileLoaded(cacheFileFinal);", fl_txt)

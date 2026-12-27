@@ -50,8 +50,8 @@ class BypassConcurrencyAndNoSleepContractsTest(unittest.TestCase):
         for const_pattern in (
             r"MAX_WORKER_POOL_THREADS\s*=\s*24\b",
             r"MAX_HANDSHAKE_POOL_THREADS\s*=\s*32\b",
-            r"MAX_DIAL_RACE_THREADS\s*=\s*32\b",
-            r"MAX_SYSTEM_WIDE_WORKER_THREADS\s*=\s*128\b",
+            r"MAX_DIAL_RACE_THREADS\s*=\s*96\b",
+            r"MAX_SYSTEM_WIDE_WORKER_THREADS\s*=\s*384\b",
             r"MAX_L3_PROBE_THREADS\s*=\s*8\b",
             r"SYSTEM_WIDE_CLIENT_CAP\s*=\s*256\b",
             r"HANDSHAKE_SLOTS\s*=\s*new\s+java\.util\.concurrent\.Semaphore\(\s*MAX_HANDSHAKE_POOL_THREADS\s*\)",
@@ -345,7 +345,7 @@ class ThemeCacheAndDialogsAdapterContractsTest(unittest.TestCase):
 
     def test_dialogs_adapter_background_diff_and_activity_blur_gating(self):
         adapter = read_text(UI / "Adapters/DialogsAdapter.java")
-        self.assertIn("ALLOW_UPDATE_IN_BACKGROUND = true;", adapter)
+        self.assertIn("ALLOW_UPDATE_IN_BACKGROUND = BuildVars.DEBUG_PRIVATE_VERSION;", adapter)
         self.assertIn("pendingRegularHeightCells", adapter)
         self.assertIn("committedRegularHeightCells", adapter)
 
@@ -491,13 +491,13 @@ class TurboMessagingAndPushContractsTest(unittest.TestCase):
 
         mc = read_text(MSG / "MessagesController.java")
         self.assertIn("connectionsManager.isPushConnectionEnabled() || org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled()", mc)
-        self.assertIn("updatesStartWaitTime) <= 250", mc)
-        self.assertIn("updatesStartWaitTimePts) <= 250", mc)
-        self.assertIn("updatesStartWaitTimeSeq) <= 250", mc)
-        self.assertIn("updatesStartWaitTimeQts) <= 250", mc)
-        self.assertIn("updatesStartWaitTime) >= 250", mc)
-        self.assertIn("getUpdatesStartTime(a)) >= 250", mc)
-        self.assertIn("getUpdatesStartTime(type)) <= 250", mc)
+        self.assertIn("updatesStartWaitTime) <= 1200", mc)
+        self.assertIn("updatesStartWaitTimePts) <= 1200", mc)
+        self.assertIn("updatesStartWaitTimeSeq) <= 1200", mc)
+        self.assertIn("updatesStartWaitTimeQts) <= 1200", mc)
+        self.assertIn("updatesStartWaitTime) >= 1200", mc)
+        self.assertIn("getUpdatesStartTime(a)) >= 1200", mc)
+        self.assertIn("getUpdatesStartTime(type)) <= 1200", mc)
         self.assertNotIn("updatesStartWaitTime) <= 500", mc)
         self.assertNotIn("updatesStartWaitTimePts) <= 500", mc)
         self.assertNotIn("updatesStartWaitTimeSeq) <= 500", mc)

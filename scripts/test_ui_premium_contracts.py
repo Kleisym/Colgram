@@ -1275,6 +1275,7 @@ class UiPremiumContractsTests(unittest.TestCase):
                     "    private boolean colgramAppliedDefaultFolder;\n"
                     "        // colgram-premium-dialogs-v1\n"
                     "        ColgramPremiumConfig.isAutoHideArchiveEnabled() && !SharedConfig.archiveHidden;\n"
+                    "        Theme.colgramSyncDrawableTintsIfNeeded();\n"
                     "                if (!colgramAppliedDefaultFolder && folderId == 0 && communityId == 0 && !onlySelect && initialDialogsType == DIALOGS_TYPE_DEFAULT) {\n"
                     "                    colgramAppliedDefaultFolder = true;\n"
                     "                    final int defFid = org.colgram.core.ColgramPremiumConfig.getDefaultStartFolderId();\n"

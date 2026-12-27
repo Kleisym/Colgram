@@ -142,29 +142,35 @@ public final class ColgramYoutubeBypassTest {
         }
         check(Arrays.equals(ytHello, tcpRe.toByteArray()), "fragment() preserves bytes verbatim");
 
-        // ColgramNativeDesync.prepareTlsOrRawPayload emits 3-record layout with valid cut2 boundary
+        // ColgramNativeDesync.prepareTlsOrRawPayload uses MTU-safe PQ multi-record split on >1100B ClientHellos
         ColgramNativeDesync.PreparedDesync prep3 =
                 ColgramNativeDesync.prepareTlsOrRawPayload(ytHello, 0, ytHello.length, true, true, false, 0);
-        check(prep3.payload.length == ytHello.length + 10,
-                "prepareTlsOrRawPayload(sniPlusOne=true) adds 2 TLS record headers (10B)");
+        check(prep3.payload.length >= ytHello.length + 10 && ((prep3.payload.length - ytHello.length) % 5 == 0),
+                "prepareTlsOrRawPayload(PQ, sniPlusOne=true) adds >=2 TLS record headers (>=10B)");
         int cut1 = prep3.split1;
         check(cut1 + 5 < prep3.payload.length
                         && prep3.payload[cut1] == 0x16 && prep3.payload[cut1 + 1] == 0x03,
-                "record 2 header starts at split1");
+                "PQ record boundary header starts at split1");
         int rec2Len = ((prep3.payload[cut1 + 3] & 0xFF) << 8) | (prep3.payload[cut1 + 4] & 0xFF);
         int cut2 = cut1 + 5 + rec2Len;
         check(cut2 + 5 < prep3.payload.length
                         && prep3.payload[cut2] == 0x16 && prep3.payload[cut2 + 1] == 0x03,
-                "record 3 header starts right at cut2 (SLD midpoint)");
+                "next PQ record boundary header starts right at cut2 (SLD midpoint)");
 
         ColgramNativeDesync.PreparedDesync prep2 =
                 ColgramNativeDesync.prepareTlsOrRawPayload(ytHello, 0, ytHello.length, true, false, false, 0);
-        check(prep2.payload.length == ytHello.length + 5,
-                "prepareTlsOrRawPayload(sniPlusOne=false) uses 2-record SLD split (+5B)");
-        check(!new String(prep2.payload, 0, prep2.split1, StandardCharsets.ISO_8859_1).contains("googlevideo.com")
-                        && !new String(prep2.payload, prep2.split1, prep2.payload.length - prep2.split1,
-                        StandardCharsets.ISO_8859_1).contains("googlevideo.com"),
-                "2-record split1 severs googlevideo.com across both records");
+        check(prep2.payload.length >= ytHello.length + 10 && ((prep2.payload.length - ytHello.length) % 5 == 0),
+                "prepareTlsOrRawPayload(PQ, sniPlusOne=false) uses MTU-safe PQ multi-record split");
+        int pCursor = 0;
+        while (pCursor < prep2.payload.length) {
+            check(pCursor + 5 <= prep2.payload.length && prep2.payload[pCursor] == 0x16 && prep2.payload[pCursor + 1] == 0x03,
+                    "valid TLS record header in prep2");
+            int pRecLen = ((prep2.payload[pCursor + 3] & 0xFF) << 8) | (prep2.payload[pCursor + 4] & 0xFF);
+            check(!new String(prep2.payload, pCursor + 5, pRecLen, StandardCharsets.ISO_8859_1).contains("googlevideo.com"),
+                    "no single TLS record in PQ prep2 contains unbroken googlevideo.com");
+            pCursor += 5 + pRecLen;
+        }
+        check(pCursor == prep2.payload.length, "prep2 TLS records tile exact payload length");
 
         // 2. LocalDnsProxy blocks HTTPS (65) and SVCB (64) immediately with empty NOERROR
         AtomicInteger upstreamDnsCalls = new AtomicInteger(0);

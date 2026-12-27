@@ -68,7 +68,7 @@ class Cg23VpnProxyContractsTest(unittest.TestCase):
         sys_fn = _extract_method(
             pb,
             "public static String forSystemDpiSocks(String host, int port, String username, String password,\n"
-            "                                           int localDnsPort, boolean enableIpv6)",
+            "                                           int localDnsPort, boolean enableIpv6, int masqueTelegramPort)",
         )
         self.assertIn('.put("stack", "gvisor")', sys_fn)
         self.assertIn('.put("ip_is_private", true).put("outbound", "direct")', sys_fn)

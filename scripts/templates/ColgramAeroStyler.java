@@ -829,11 +829,19 @@ public final class ColgramAeroStyler {
 
         @Override
         protected void onDraw(Canvas canvas) {
-            if (!org.colgram.core.ColgramDesignConfig.isMenuEffectsEnabled()
-                    || org.colgram.core.ColgramDesignConfig.getNeonIntensity() == 0) return;
+            int neonLevel = org.colgram.core.ColgramDesignConfig.getNeonIntensity();
+            if (!org.colgram.core.ColgramDesignConfig.isMenuEffectsEnabled() || neonLevel == 0) return;
             int w = getWidth();
             int h = getHeight();
             if (w <= 0 || h <= 0) return;
+            // CG68: Clean Telegram-native 0.5dp divider by default; flowing wave only at neonIntensity >= 3.
+            if (neonLevel < 3) {
+                paint.setShader(null);
+                paint.setColor(Theme.getColor(Theme.key_divider));
+                float divH = Math.max(1f, AndroidUtilities.dpf2(0.5f));
+                canvas.drawRect(0, h - divH, w, h, paint);
+                return;
+            }
             boolean dark = Theme.isCurrentThemeDark();
             boolean cyber = dark && ColgramConfig.isCyberThemeEnabled();
             int customAccent = org.colgram.core.ColgramDesignConfig.getAccentColor();

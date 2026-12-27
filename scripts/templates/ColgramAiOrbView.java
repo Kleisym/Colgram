@@ -66,6 +66,7 @@ public final class ColgramAiOrbView extends View {
     private int cachedW = -1;
     private int cachedH = -1;
     private int cachedCustomAccent = -1;
+    private int cachedPalettePrimary = 0xFF06B6D4;
     private int cachedPaletteSecondary = 0xFFF59E0B;
     private int avatarLoadGen = 0;
 
@@ -160,8 +161,10 @@ public final class ColgramAiOrbView extends View {
         cachedShaderState = null;
         cachedW = -1;
         cachedCustomAccent = org.colgram.core.ColgramDesignConfig.getAccentColor();
+        ColgramAeroStyler.Palette pal = ColgramAeroStyler.Palette.resolve();
+        cachedPalettePrimary = cachedCustomAccent != 0 ? cachedCustomAccent : pal.accentPrimary;
         cachedPaletteSecondary = cachedCustomAccent != 0
-                ? ColgramAeroStyler.Palette.resolve().accentSecondary
+                ? pal.accentSecondary
                 : 0xFFF59E0B;
         reloadCustomAvatar();
         invalidate();
@@ -443,8 +446,8 @@ public final class ColgramAiOrbView extends View {
                 accentSoft = 0xFFFBBF24;
                 break;
             default:
-                accentMain = customAccent != 0 ? customAccent : 0xFFE11D48;
-                accentSoft = customAccent != 0 ? cachedPaletteSecondary : 0xFFF59E0B;
+                accentMain = customAccent != 0 ? customAccent : cachedPalettePrimary;
+                accentSoft = customAccent != 0 ? cachedPaletteSecondary : cachedPaletteSecondary;
                 break;
         }
 

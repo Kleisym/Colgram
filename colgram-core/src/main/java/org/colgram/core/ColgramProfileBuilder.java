@@ -794,6 +794,11 @@ public final class ColgramProfileBuilder {
      */
     public static String forSystemDpiSocks(String host, int port, String username, String password,
                                            int localDnsPort, boolean enableIpv6) {
+        return forSystemDpiSocks(host, port, username, password, localDnsPort, enableIpv6, 0);
+    }
+
+    public static String forSystemDpiSocks(String host, int port, String username, String password,
+                                           int localDnsPort, boolean enableIpv6, int masqueTelegramPort) {
         if (host == null || host.trim().isEmpty() || port < 1 || port > 65535) {
             throw new IllegalArgumentException("Некорректный адрес локального обхода");
         }
@@ -833,7 +838,9 @@ public final class ColgramProfileBuilder {
                 finalDnsTag = "sys-dns-adguard";
             }
             JSONArray rules = new JSONArray()
-                    .put(new JSONObject().put("port", 53).put("action", "hijack-dns"));
+                    .put(new JSONObject().put("port", 53).put("action", "hijack-dns"))
+                    // CG68: Sniff TLS/HTTP domain before routing so domain_suffix rules match reliably.
+                    .put(new JSONObject().put("action", "sniff"));
             appendTelegramVoipUdpRules(rules);
             // Force instant QUIC HTTP/3 -> TCP TLS fallback (crucial for YouTube/Instagram/Discord on TSPU)
             rules.put(new JSONObject().put("network", "udp").put("port", 443).put("action", "reject"))
@@ -869,7 +876,11 @@ public final class ColgramProfileBuilder {
                     .put("route_address", routeAddrs)
                     .put("route_exclude_address", routeExcludeAddrs)
                     .put("strict_route", true);
-            JSONObject tgBridgeOutbound = buildTelegramBridgeOutbound(host, port, username, password);
+            // CG68: When NetPulse V2 MasqueH2Engine is running locally, route stock Telegram traffic
+            // straight through MasqueH2Engine's working MASQUE H2 + NAT64 bridge instead of V1 CallListener!
+            JSONObject tgBridgeOutbound = (masqueTelegramPort > 0 && masqueTelegramPort <= 65535)
+                    ? buildTelegramBridgeOutbound("127.0.0.1", masqueTelegramPort, null, null)
+                    : buildTelegramBridgeOutbound(host, port, username, password);
             return new JSONObject()
                     .put("log", new JSONObject().put("level", "warn").put("timestamp", true))
                     .put("dns", new JSONObject()

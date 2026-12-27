@@ -1047,7 +1047,7 @@ def _patch_pillar3_local_read_watermark(repo_path: str, eol_patch_fn) -> None:
             "        });\n"
             "    }\n\n"
             "    private void colgramClampDialogLocalRead(TLRPC.Dialog d) {\n"
-            "        if (d == null || DialogObject.isEncryptedDialog(d.id)) {\n"
+            "        if (d == null || DialogObject.isEncryptedDialog(d.id) || DialogObject.isFolderDialogId(d.id)) {\n"
             "            return;\n"
             "        }\n"
             "        int localMax = org.colgram.core.ColgramLocalReadStore.getLocalReadMax(ApplicationLoader.applicationContext, currentAccount, d.id);\n"
@@ -1290,7 +1290,7 @@ def _patch_pillar3_local_read_watermark(repo_path: str, eol_patch_fn) -> None:
         ),
         "MessagesController.getPinnedDialogs clamp synced pinned dialog against local watermark",
         eol_patch_fn,
-        marker="colgramClampDialogLocalRead(d);\n                    Integer value = dialogs_read_inbox_max.get(d.id);",
+        marker="COLGRAM_CG65_ANTIPING_PINNED_RECONCILE",
     )
 
     # 5. Clamp in MessagesStorage.putDialogsInternal & TL_channelFull handler ONLY when Ghost Read is ON
@@ -1400,7 +1400,7 @@ def _patch_pillar3_local_read_watermark(repo_path: str, eol_patch_fn) -> None:
         ms_path,
         (
             (
-                "                    int colgramLocalMax = !DialogObject.isEncryptedDialog(dialog.id)\n"
+                "                    int colgramLocalMax = !DialogObject.isEncryptedDialog(dialog.id) && !DialogObject.isFolderDialogId(dialog.id)\n"
                 "                            ? org.colgram.core.ColgramLocalReadStore.getLocalReadMax(ApplicationLoader.applicationContext, currentAccount, dialog.id)\n"
                 "                            : 0;\n"
                 "                    if (colgramLocalMax > 0) {\n"
@@ -1433,7 +1433,7 @@ def _patch_pillar3_local_read_watermark(repo_path: str, eol_patch_fn) -> None:
                 "                    state_dialogs.bindInteger(3, dialog.unread_count);"
             ),
             (
-                "                    int colgramLocalMax = !DialogObject.isEncryptedDialog(dialog.id)\n"
+                "                    int colgramLocalMax = !DialogObject.isEncryptedDialog(dialog.id) && !DialogObject.isFolderDialogId(dialog.id)\n"
                 "                            ? org.colgram.core.ColgramLocalReadStore.getLocalReadMax(ApplicationLoader.applicationContext, currentAccount, dialog.id)\n"
                 "                            : 0;\n"
                 "                    if (colgramLocalMax > 0) {\n"

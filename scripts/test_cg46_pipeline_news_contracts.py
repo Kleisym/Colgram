@@ -126,14 +126,14 @@ class Cg46PipelineNewsContractsTest(unittest.TestCase):
     def test_02_updates_queue_250ms_no_channel_drop_and_short_poll_cap(self):
         mc = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/messenger/MessagesController.java")
 
-        # All 12 updatesStartWaitTime* checks shrunk from 1500ms/500ms -> 250ms
-        self.assertEqual(mc.count("updatesStartWaitTime) <= 250"), 3)
-        self.assertEqual(mc.count("updatesStartWaitTimePts) <= 250"), 3)
-        self.assertEqual(mc.count("updatesStartWaitTimeSeq) <= 250"), 2)
-        self.assertEqual(mc.count("updatesStartWaitTimeQts) <= 250"), 1)
-        self.assertEqual(mc.count("updatesStartWaitTime) >= 250"), 1)
-        self.assertEqual(mc.count("getUpdatesStartTime(a)) >= 250"), 1)
-        self.assertEqual(mc.count("getUpdatesStartTime(type)) <= 250"), 1)
+        # All 12 updatesStartWaitTime* checks raised from 250ms -> 1200ms (CG68: stop "Updating" flash on send)
+        self.assertEqual(mc.count("updatesStartWaitTime) <= 1200"), 3)
+        self.assertEqual(mc.count("updatesStartWaitTimePts) <= 1200"), 3)
+        self.assertEqual(mc.count("updatesStartWaitTimeSeq) <= 1200"), 2)
+        self.assertEqual(mc.count("updatesStartWaitTimeQts) <= 1200"), 1)
+        self.assertEqual(mc.count("updatesStartWaitTime) >= 1200"), 1)
+        self.assertEqual(mc.count("getUpdatesStartTime(a)) >= 1200"), 1)
+        self.assertEqual(mc.count("getUpdatesStartTime(type)) <= 1200"), 1)
         for old_ms in ("<= 1500", ">= 1500"):
             self.assertNotIn(f"updatesStartWaitTime) {old_ms}", mc)
             self.assertNotIn(f"updatesStartWaitTimePts) {old_ms}", mc)
@@ -172,7 +172,7 @@ class Cg46PipelineNewsContractsTest(unittest.TestCase):
         self.assertEqual(ms.count('PRAGMA secure_delete = OFF'), 2)
         self.assertIn("// colgram-cg46-fast-sqlite-wal", ms)
         self.assertIn("PRAGMA journal_mode = WAL", ms)
-        self.assertIn("PRAGMA synchronous = NORMAL", ms)
+        self.assertIn("PRAGMA synchronous = FULL", ms)
         self.assertIn("// colgram-cg46-fast-spam-prefilter", ms)
 
         nc = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/messenger/NotificationsController.java")

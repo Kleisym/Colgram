@@ -3357,6 +3357,11 @@ public class ColgramConfig {
                 || isStealthStoriesEnabled();
     }
 
+    /** True only when online-status hiding itself is active (so UI never misleads on partial Ghost). */
+    public static boolean isGhostOnlineActive() {
+        return isGhostOnlineEnabled();
+    }
+
     public static void setQuickGhostMode(boolean enabled) {
         ghostReadEnabled = enabled;
         ghostOnlineEnabled = enabled;

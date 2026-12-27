@@ -545,10 +545,10 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                 return;
             }
             colgramLastWalCheckpointMs = now;
-            database.executeFast("PRAGMA wal_checkpoint(TRUNCATE)").stepThis().dispose();
+            database.executeFast("PRAGMA wal_checkpoint(PASSIVE)").stepThis().dispose(); // colgram-cg68-wal-passive-only
         } catch (Throwable ignored) {}
     }""",
-        "MessagesStorage.java add idle PRAGMA wal_checkpoint(TRUNCATE) hook",
+        "MessagesStorage.java add idle PRAGMA wal_checkpoint(PASSIVE) hook",
         superseded_marker="// colgram-cg64-wal-passive-truncate",
     )
     _patch_eol_variants(
@@ -570,7 +570,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                 return;
             }
             colgramLastWalCheckpointMs = now;
-            database.executeFast("PRAGMA wal_checkpoint(TRUNCATE)").stepThis().dispose();
+            database.executeFast("PRAGMA wal_checkpoint(PASSIVE)").stepThis().dispose(); // colgram-cg68-wal-passive-only
         } catch (Throwable ignored) {}
     }""",
         ],
@@ -606,13 +606,13 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             if (walBytes < 1024L * 1024L) {
                 return;
             }
-            boolean shouldTruncate = screenOff && colgramWalDirtySinceCheckpoint && walBytes >= 4L * 1024L * 1024L;
-            if (!shouldTruncate && !colgramWalDirtySinceCheckpoint && walBytes < 4L * 1024L * 1024L) {
+            boolean shouldTruncate = false; // colgram-cg68-wal-passive-only
+            if (!colgramWalDirtySinceCheckpoint && walBytes < 4L * 1024L * 1024L) {
                 return;
             }
             colgramLastWalCheckpointMs = now;
             colgramWalDirtySinceCheckpoint = false;
-            database.executeFast(shouldTruncate ? "PRAGMA wal_checkpoint(TRUNCATE)" : "PRAGMA wal_checkpoint(PASSIVE)").stepThis().dispose();
+            database.executeFast("PRAGMA wal_checkpoint(PASSIVE)").stepThis().dispose();
         } catch (Throwable ignored) {}
     }""",
         "MessagesStorage.java upgrade colgramCheckpointWalIfIdle to CG64 PASSIVE / screen-off >=4MB TRUNCATE with dirty flag",
@@ -685,7 +685,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                 database.executeFast("VACUUM").stepThis().dispose();
                 database.executeFast("PRAGMA journal_size_limit = 10485760").stepThis().dispose();
                 try {
-                    database.executeFast("PRAGMA wal_checkpoint(TRUNCATE)").stepThis().dispose();
+                    database.executeFast("PRAGMA wal_checkpoint(PASSIVE)").stepThis().dispose(); // colgram-cg68-wal-passive-only
                 } catch (Throwable ignored) {}""",
         "MessagesStorage.java truncate WAL after cleanup VACUUM",
     )

@@ -65,16 +65,19 @@ public final class ColgramCg26SysVpnBgTest {
             check(r0.optInt("port") == 53 && "hijack-dns".equals(r0.optString("action")),
                     "rule 0 must hijack port 53 DNS");
             JSONObject r1 = rules.getJSONObject(1);
-            check("udp".equals(r1.optString("network")) && r1.optInt("port") == 443
-                            && "reject".equals(r1.optString("action")),
-                    "rule 1 must reject udp/443 QUIC");
+            check("sniff".equals(r1.optString("action")),
+                    "rule 1 must sniff protocol/SNI (CG68)");
             JSONObject r2 = rules.getJSONObject(2);
-            check(r2.optBoolean("ip_is_private") && "direct".equals(r2.optString("outbound")),
-                    "rule 2 must route private IPs direct");
+            check("udp".equals(r2.optString("network")) && r2.optInt("port") == 443
+                            && "reject".equals(r2.optString("action")),
+                    "rule 2 must reject udp/443 QUIC");
             JSONObject r3 = rules.getJSONObject(3);
-            check("udp".equals(r3.optString("network")) && !r3.has("port")
-                            && "direct".equals(r3.optString("outbound")),
-                    "rule 3 must route remaining non-53/non-443 generic UDP direct");
+            check(r3.optBoolean("ip_is_private") && "direct".equals(r3.optString("outbound")),
+                    "rule 3 must route private IPs direct");
+            JSONObject r4 = rules.getJSONObject(4);
+            check("udp".equals(r4.optString("network")) && !r4.has("port")
+                            && "direct".equals(r4.optString("outbound")),
+                    "rule 4 must route remaining non-53/non-443 generic UDP direct");
         } catch (RuntimeException androidStub) {
             if (!"Stub!".equals(androidStub.getMessage())) {
                 throw androidStub;
@@ -83,15 +86,16 @@ public final class ColgramCg26SysVpnBgTest {
             java.nio.file.Path pb = java.nio.file.Paths.get(
                     "colgram-core/src/main/java/org/colgram/core/ColgramProfileBuilder.java");
             String src = java.nio.file.Files.readString(pb, java.nio.charset.StandardCharsets.UTF_8);
-            int fn = src.indexOf("int localDnsPort, boolean enableIpv6)");
-            check(fn > 0, "forSystemDpiSocks 6-arg definition present");
-            String body = src.substring(fn, Math.min(src.length(), fn + 3500));
+            int fn = src.indexOf("int localDnsPort, boolean enableIpv6, int masqueTelegramPort)");
+            check(fn > 0, "forSystemDpiSocks 7-arg definition present");
+            String body = src.substring(fn, Math.min(src.length(), fn + 4500));
             int iDns = body.indexOf(".put(\"port\", 53).put(\"action\", \"hijack-dns\")");
+            int iSniff = body.indexOf(".put(\"action\", \"sniff\")");
             int iQuic = body.indexOf(".put(\"network\", \"udp\").put(\"port\", 443).put(\"action\", \"reject\")");
             int iPriv = body.indexOf(".put(\"ip_is_private\", true).put(\"outbound\", \"direct\")");
             int iUdp = body.indexOf(".put(\"network\", \"udp\").put(\"outbound\", \"direct\")");
-            check(iDns > 0 && iQuic > iDns && iPriv > iQuic && iUdp > iPriv,
-                    "forSystemDpiSocks orders DNS hijack -> QUIC reject -> private direct -> generic UDP direct");
+            check(iDns > 0 && iSniff > iDns && iQuic > iSniff && iPriv > iQuic && iUdp > iPriv,
+                    "forSystemDpiSocks orders DNS hijack -> sniff -> QUIC reject -> private direct -> generic UDP direct");
         }
     }
 

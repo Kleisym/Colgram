@@ -3727,8 +3727,8 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         )
         open_new = (
             open_old + "\n"
-            '            database.executeFast("PRAGMA synchronous = NORMAL").stepThis().dispose();\n'
-            '            database.executeFast("PRAGMA mmap_size = 67108864").stepThis().dispose();\n'
+            '            database.executeFast("PRAGMA synchronous = FULL").stepThis().dispose();\n'
+            '            database.executeFast("PRAGMA mmap_size = 0").stepThis().dispose();\n'
             '            database.executeFast("PRAGMA cache_size = -16384").stepThis().dispose();\n'
             '            database.executeFast("PRAGMA busy_timeout = 5000").stepThis().dispose();'
         )
@@ -3740,23 +3740,105 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         )
         rec_new = (
             rec_old + "\n"
-            '                database.executeFast("PRAGMA synchronous = NORMAL").stepThis().dispose();\n'
-            '                database.executeFast("PRAGMA mmap_size = 67108864").stepThis().dispose();\n'
+            '                database.executeFast("PRAGMA synchronous = FULL").stepThis().dispose();\n'
+            '                database.executeFast("PRAGMA mmap_size = 0").stepThis().dispose();\n'
             '                database.executeFast("PRAGMA cache_size = -16384").stepThis().dispose();\n'
             '                database.executeFast("PRAGMA busy_timeout = 5000").stepThis().dispose();'
         )
         updated = norm
         if open_new not in updated and open_old in updated:
             updated = updated.replace(open_old, open_new, 1)
+        elif (
+            '            database.executeFast("PRAGMA synchronous = NORMAL").stepThis().dispose();\n'
+            '            database.executeFast("PRAGMA mmap_size = 67108864").stepThis().dispose();'
+        ) in updated:
+            updated = updated.replace(
+                '            database.executeFast("PRAGMA synchronous = NORMAL").stepThis().dispose();\n'
+                '            database.executeFast("PRAGMA mmap_size = 67108864").stepThis().dispose();',
+                '            database.executeFast("PRAGMA synchronous = FULL").stepThis().dispose();\n'
+                '            database.executeFast("PRAGMA mmap_size = 0").stepThis().dispose();',
+                1,
+            )
         if rec_new not in updated and rec_old in updated:
             updated = updated.replace(rec_old, rec_new, 1)
+        elif (
+            '                database.executeFast("PRAGMA synchronous = NORMAL").stepThis().dispose();\n'
+            '                database.executeFast("PRAGMA mmap_size = 67108864").stepThis().dispose();'
+        ) in updated:
+            updated = updated.replace(
+                '                database.executeFast("PRAGMA synchronous = NORMAL").stepThis().dispose();\n'
+                '                database.executeFast("PRAGMA mmap_size = 67108864").stepThis().dispose();',
+                '                database.executeFast("PRAGMA synchronous = FULL").stepThis().dispose();\n'
+                '                database.executeFast("PRAGMA mmap_size = 0").stepThis().dispose();',
+                1,
+            )
+        # CG68: 2-strike native SIGBUS cold-start sentinel around cache4.db openDatabase
+        sentinel_anchor = (
+            '        if (!cacheFile.exists()) {\n'
+            '            createTable = true;\n'
+            '        }\n'
+            '        try {\n'
+            '            database = new SQLiteDatabase(cacheFile.getPath());'
+        )
+        sentinel_new = (
+            '        // COLGRAM_CG68_DB_OPEN_SENTINEL = 1\n'
+            '        final File colgramOpenSentinel = new File(filesDir, "cache4_opening_" + currentAccount + ".flag");\n'
+            '        if (openTries == 1 && !createTable && cacheFile.exists()) {\n'
+            '            int colgramStrikes = 0;\n'
+            '            try {\n'
+            '                if (colgramOpenSentinel.isFile()) {\n'
+            '                    byte[] sb = new byte[16];\n'
+            '                    try (java.io.FileInputStream fis = new java.io.FileInputStream(colgramOpenSentinel)) {\n'
+            '                        int sr = fis.read(sb);\n'
+            '                        if (sr > 0) {\n'
+            '                            colgramStrikes = Integer.parseInt(new String(sb, 0, sr, java.nio.charset.StandardCharsets.US_ASCII).trim());\n'
+            '                        }\n'
+            '                    }\n'
+            '                }\n'
+            '            } catch (Throwable ignored) {}\n'
+            '            if (colgramStrikes >= 2) {\n'
+            '                FileLog.e("Colgram CG68: cache4.db open sentinel hit " + colgramStrikes + " strikes; recreating cleanly");\n'
+            '                try { colgramOpenSentinel.delete(); } catch (Throwable ignored) {}\n'
+            '                cleanupInternal(true);\n'
+            '                clearLoadingDialogsOffsets();\n'
+            '                createTable = true;\n'
+            '            } else {\n'
+            '                try {\n'
+            '                    try (java.io.FileOutputStream fos = new java.io.FileOutputStream(colgramOpenSentinel, false)) {\n'
+            '                        fos.write(Integer.toString(colgramStrikes + 1).getBytes(java.nio.charset.StandardCharsets.US_ASCII));\n'
+            '                    }\n'
+            '                } catch (Throwable ignored) {}\n'
+            '            }\n'
+            '        }\n'
+            '        if (!cacheFile.exists()) {\n'
+            '            createTable = true;\n'
+            '        }\n'
+            '        try {\n'
+            '            database = new SQLiteDatabase(cacheFile.getPath());'
+        )
+        if "COLGRAM_CG68_DB_OPEN_SENTINEL = 1" not in updated and sentinel_anchor in updated:
+            updated = updated.replace(sentinel_anchor, sentinel_new, 1)
+        sentinel_clear_anchor = (
+            '                } catch (Exception e) {\n'
+            '                    FileLog.e(e);\n'
+            '                    if (e.getMessage() != null && e.getMessage().contains("malformed")) {\n'
+            '                        throw new RuntimeException("malformed");\n'
+            '                    }\n'
+            '                }\n'
+        )
+        sentinel_clear_new = (
+            sentinel_clear_anchor
+            + '                try { if (colgramOpenSentinel.isFile()) { colgramOpenSentinel.delete(); } } catch (Throwable ignored) {}\n'
+        )
+        if "colgramOpenSentinel.delete(); } catch (Throwable ignored) {}" not in updated and sentinel_clear_anchor in updated:
+            updated = updated.replace(sentinel_clear_anchor, sentinel_clear_new, 1)
         return updated if updated == norm else updated.replace("\n", eol)
 
     patch_file_fn(
         msgs_storage,
         patch_messages_storage_pragmas,
-        '                database.executeFast("PRAGMA mmap_size = 67108864").stepThis().dispose();',
-        "MessagesStorage.java SQLite WAL/mmap/cache/busy_timeout PRAGMAs preserving secure_delete",
+        '                database.executeFast("PRAGMA mmap_size = 0").stepThis().dispose();',
+        "MessagesStorage.java SQLite safe WAL/mmap=0/FULL/cache/busy_timeout PRAGMAs + 2-strike open sentinel (CG68)",
     )
 
     # =========================================================================

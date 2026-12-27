@@ -48,6 +48,8 @@ public final class ColgramMasqueVpnService extends VpnService {
     private volatile long lastHeartbeatTx, lastHeartbeatRx;
     private volatile long lastNativeSent = -1L, lastNativeRecv = -1L;
     private volatile long v2EstablishedBaselineReplies, v2EstablishedBaselineRxBytes;
+    private volatile long lastV2PayloadRxBytes;
+    private volatile int v2PayloadStallStrikes;
     private volatile boolean v2RealRxObserved;
     private volatile int consecutiveBlackoutChecks;
     private volatile boolean lastHeartbeatZeroTrafficDelta;
@@ -612,6 +614,29 @@ public final class ColgramMasqueVpnService extends VpnService {
                     }
                     fail("Соединение WARP потеряно (нет ответа от туннеля)");
                     return;
+                }
+                long curPayloadRx = Math.max(0L, c.getPayloadRxBytes());
+                long payloadRxDelta = curPayloadRx >= lastV2PayloadRxBytes
+                        ? (curPayloadRx - lastV2PayloadRxBytes) : 0L;
+                lastV2PayloadRxBytes = curPayloadRx;
+                if (tunTxDelta > 0L && payloadRxDelta == 0L && curPayloadRx < 32_768L) {
+                    v2PayloadStallStrikes++;
+                    if (v2PayloadStallStrikes >= 2) {
+                        v2PayloadStallStrikes = 0;
+                        Log.i(TAG, "WARP V2 16KB payload stall detected (curPayloadRx=" + curPayloadRx
+                                + ", tunTxDelta=" + tunTxDelta + "); rotating carrier");
+                        if (reconnectFailures < MAX_RECONNECT_FAILURES) {
+                            scheduleReconnect("v2-16kb-payload-stall", 250L);
+                            return;
+                        }
+                        fail("Соединение WARP потеряно (блокировка потока)");
+                        return;
+                    }
+                    handler.removeCallbacks(this);
+                    handler.postDelayed(this, 5_000L);
+                    return;
+                } else if (payloadRxDelta > 0L) {
+                    v2PayloadStallStrikes = 0;
                 }
                 consecutiveBlackoutChecks = 0;
                 consecutiveHeartbeatMisses = 0;
@@ -1194,6 +1219,7 @@ public final class ColgramMasqueVpnService extends VpnService {
                 pendingNetworkReconnect = null;
                 if (userStopped || cleanupScheduled.get()) return;
                 if ("v2-data-plane-blackout".equals(reason)
+                        || "v2-16kb-payload-stall".equals(reason)
                         || reason.contains("zero-rx")
                         || reason.contains("post-tun-ping")) {
                     lastV2WorkingEdgeIp = null;
@@ -2233,19 +2259,13 @@ public final class ColgramMasqueVpnService extends VpnService {
             try {
                 java.net.InetAddress edgeAddr = InetAddress.getByName(edgeIpStr);
                 if (edgeAddr instanceof java.net.Inet4Address) {
+                    builder.addRoute("0.0.0.0", 0);
                     if (android.os.Build.VERSION.SDK_INT >= 33) {
-                        builder.addRoute("0.0.0.0", 0);
                         builder.excludeRoute(new android.net.IpPrefix(edgeAddr, 32));
-                        v4EdgeExcluded = true;
-                    } else {
-                        for (String cidr : subtractIpv4HostCidrs(edgeAddr.getAddress())) {
-                            int slash = cidr.indexOf('/');
-                            if (slash > 0) {
-                                builder.addRoute(cidr.substring(0, slash), Integer.parseInt(cidr.substring(slash + 1)));
-                            }
-                        }
-                        v4EdgeExcluded = true;
                     }
+                    // CG68: On API < 33 keep 0.0.0.0/0 (edge carrier socket is protected via VpnService.protect);
+                    // fragmented subtractIpv4HostCidrs routes can break NET_CAPABILITY_INTERNET on Android <= 12.
+                    v4EdgeExcluded = true;
                 } else if (edgeAddr instanceof java.net.Inet6Address) {
                     edgeIsIpv6 = true;
                     if (v6Bytes != null && v6Bytes.length == 16) {
@@ -2399,6 +2419,8 @@ public final class ColgramMasqueVpnService extends VpnService {
             lastHeartbeatRx = repliesWritten;
             v2EstablishedBaselineReplies = repliesWritten;
             v2EstablishedBaselineRxBytes = opened.getRxBytes();
+            lastV2PayloadRxBytes = Math.max(0L, opened.getPayloadRxBytes());
+            v2PayloadStallStrikes = 0;
             v2RealRxObserved = false;
             lastNativeSent = opened.getTxBytes();
             lastNativeRecv = opened.getRxBytes();

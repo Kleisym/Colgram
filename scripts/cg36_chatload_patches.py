@@ -7862,6 +7862,48 @@ def _patch_cg46_connections_manager(repo_path: str, eol_patch_fn=None) -> bool:
                 "        }\n"
                 "    }"
             ),
+            (
+                "    public static void onInternalPushReceived(final int currentAccount) {\n"
+                "        if (ColgramGuestProxyService.inProbeProcess()) return;\n"
+                "        // colgram-cg46-instant-internal-push-wakeup\n"
+                "        // colgram-cg47-push-wake-1s (superseded by cg644)\n"
+                "        // colgram-cg644-push-coalesce-no-jobstorm\n"
+                "        // colgram-cg647-push-full-resume-unhealthy\n"
+                "        if (currentAccount < 0 || currentAccount >= org.telegram.messenger.UserConfig.MAX_ACCOUNT_COUNT\n"
+                "                || !org.telegram.messenger.UserConfig.getInstance(currentAccount).isClientActivated()) {\n"
+                "            return;\n"
+                "        }\n"
+                "        final ConnectionsManager cm = getInstance(currentAccount);\n"
+                "        final boolean colgramConnected = cm.getConnectionState() == ConnectionStateConnected;\n"
+                "        final boolean colgramFgsAlive = org.colgram.core.ColgramForegroundService.isServiceRunning();\n"
+                "        if (!colgramFgsAlive && !colgramConnected) {\n"
+                "            KeepAliveJob.startJob();\n"
+                "        }\n"
+                "        boolean colgramHealthy = colgramConnected\n"
+                "                && org.colgram.core.ColgramDpiBypass.hasRecentMainDcOrPushRxWithin(6_000L);\n"
+                "        long colgramNowMs = android.os.SystemClock.elapsedRealtime();\n"
+                "        long colgramPrevMs = colgramLastInternalPushMs.get(currentAccount);\n"
+                "        boolean colgramCooldownOk = colgramPrevMs <= 0L || colgramNowMs < colgramPrevMs || (colgramNowMs - colgramPrevMs) >= 15_000L;\n"
+                "        if (!colgramHealthy) {\n"
+                "            cm.lastPauseTime = 0;\n"
+                "            native_resumeNetwork(currentAccount, false);\n"
+                "            cm.checkConnection();\n"
+                "        }\n"
+                "        if (colgramCooldownOk) {\n"
+                "            colgramLastInternalPushMs.set(currentAccount, colgramNowMs);\n"
+                "            org.telegram.messenger.Utilities.stageQueue.postRunnable(() -> {\n"
+                "                if (org.telegram.messenger.UserConfig.getInstance(currentAccount).isClientActivated()) {\n"
+                "                    org.telegram.messenger.MessagesController mc = org.telegram.messenger.MessagesController.getInstance(currentAccount);\n"
+                "                    mc.getDifference();\n"
+                "                    // colgram-cg64-no-speculative-push-antidelete-scan\n"
+                "                    if (!ApplicationLoader.mainInterfacePaused) {\n"
+                "                        mc.colgramKickActiveShortPollChannels();\n"
+                "                    }\n"
+                "                }\n"
+                "            });\n"
+                "        }\n"
+                "    }"
+            ),
         ],
         (
             "    public static void onInternalPushReceived(final int currentAccount) {\n"
@@ -7870,18 +7912,25 @@ def _patch_cg46_connections_manager(repo_path: str, eol_patch_fn=None) -> bool:
             "        // colgram-cg47-push-wake-1s (superseded by cg644)\n"
             "        // colgram-cg644-push-coalesce-no-jobstorm\n"
             "        // colgram-cg647-push-full-resume-unhealthy\n"
+            "        // colgram-cg68-fg-push-no-updating-flash\n"
             "        if (currentAccount < 0 || currentAccount >= org.telegram.messenger.UserConfig.MAX_ACCOUNT_COUNT\n"
             "                || !org.telegram.messenger.UserConfig.getInstance(currentAccount).isClientActivated()) {\n"
             "            return;\n"
             "        }\n"
             "        final ConnectionsManager cm = getInstance(currentAccount);\n"
             "        final boolean colgramConnected = cm.getConnectionState() == ConnectionStateConnected;\n"
+            "        final boolean colgramForeground = !ApplicationLoader.mainInterfacePaused && cm.lastPauseTime == 0;\n"
+            "        if (colgramForeground && colgramConnected) {\n"
+            "            return;\n"
+            "        }\n"
             "        final boolean colgramFgsAlive = org.colgram.core.ColgramForegroundService.isServiceRunning();\n"
             "        if (!colgramFgsAlive && !colgramConnected) {\n"
             "            KeepAliveJob.startJob();\n"
             "        }\n"
+            "        final boolean colgramUsesLocalLoopback = org.colgram.core.ColgramDpiBypass.isActive()\n"
+            "                || org.colgram.core.net.MasqueH2Engine.isRunning();\n"
             "        boolean colgramHealthy = colgramConnected\n"
-            "                && org.colgram.core.ColgramDpiBypass.hasRecentMainDcOrPushRxWithin(6_000L);\n"
+            "                && (!colgramUsesLocalLoopback || org.colgram.core.ColgramDpiBypass.hasRecentMainDcOrPushRxWithin(6_000L));\n"
             "        long colgramNowMs = android.os.SystemClock.elapsedRealtime();\n"
             "        long colgramPrevMs = colgramLastInternalPushMs.get(currentAccount);\n"
             "        boolean colgramCooldownOk = colgramPrevMs <= 0L || colgramNowMs < colgramPrevMs || (colgramNowMs - colgramPrevMs) >= 15_000L;\n"
@@ -7890,12 +7939,14 @@ def _patch_cg46_connections_manager(repo_path: str, eol_patch_fn=None) -> bool:
             "            native_resumeNetwork(currentAccount, false);\n"
             "            cm.checkConnection();\n"
             "        }\n"
-            "        if (colgramCooldownOk) {\n"
+            "        if (colgramCooldownOk && (!colgramForeground || !colgramConnected)) {\n"
             "            colgramLastInternalPushMs.set(currentAccount, colgramNowMs);\n"
             "            org.telegram.messenger.Utilities.stageQueue.postRunnable(() -> {\n"
             "                if (org.telegram.messenger.UserConfig.getInstance(currentAccount).isClientActivated()) {\n"
             "                    org.telegram.messenger.MessagesController mc = org.telegram.messenger.MessagesController.getInstance(currentAccount);\n"
-            "                    mc.getDifference();\n"
+            "                    if (ApplicationLoader.mainInterfacePaused || cm.getConnectionState() != ConnectionStateConnected) {\n"
+            "                        mc.getDifference();\n"
+            "                    }\n"
             "                    // colgram-cg64-no-speculative-push-antidelete-scan\n"
             "                    if (!ApplicationLoader.mainInterfacePaused) {\n"
             "                        mc.colgramKickActiveShortPollChannels();\n"
@@ -7905,9 +7956,9 @@ def _patch_cg46_connections_manager(repo_path: str, eol_patch_fn=None) -> bool:
             "        }\n"
             "    }"
         ),
-        "ConnectionsManager.onInternalPushReceived skip KeepAliveJob when FGS/connected, coalesce getDifference >=15s, full native_resumeNetwork when !colgramHealthy (CG64.4+CG64.7)",
+        "ConnectionsManager.onInternalPushReceived skip getDifference & reconnect churn when foreground+connected (CG68)",
         eol_patch_fn=eol_patch_fn,
-        marker="// colgram-cg647-push-full-resume-unhealthy",
+        marker="// colgram-cg68-fg-push-no-updating-flash",
     )
     changed |= _patch_eol_variants(
         path,
@@ -7964,6 +8015,7 @@ def _patch_cg46_messages_controller(repo_path: str, eol_patch_fn=None) -> bool:
             "    private final LongSparseArray<Integer> colgramChannelFloodUntil = new LongSparseArray<>();\n\n"
             "    private void colgramScheduleHoleDiffCheck(final int type) {\n"
             "        // colgram-cg46-reactive-hole-diff-250ms\n"
+            "        // colgram-cg68-hole-diff-1250ms\n"
             "        if (type < 0 || type >= colgramHoleCheckScheduled.length || colgramHoleCheckScheduled[type]) {\n"
             "            return;\n"
             "        }\n"
@@ -7971,7 +8023,7 @@ def _patch_cg46_messages_controller(repo_path: str, eol_patch_fn=None) -> bool:
             "        Utilities.stageQueue.postRunnable(() -> {\n"
             "            colgramHoleCheckScheduled[type] = false;\n"
             "            processUpdatesQueue(type, 0);\n"
-            "        }, 260L);\n"
+            "        }, 1250L);\n"
             "    }\n\n"
             "    private void colgramScheduleChannelHoleDiffCheck(final long channelId) {\n"
             "        if (channelId == 0 || colgramChannelHoleCheckScheduled.get(channelId, false)) {\n"
@@ -7983,7 +8035,7 @@ def _patch_cg46_messages_controller(repo_path: str, eol_patch_fn=None) -> bool:
             "            if (updatesQueueChannels.get(channelId) != null) {\n"
             "                processChannelsUpdatesQueue(channelId, 0);\n"
             "            }\n"
-            "        }, 260L);\n"
+            "        }, 1250L);\n"
             "    }\n\n"
             "    public void colgramKickActiveShortPollChannels() {\n"
             "        // colgram-cg46-kick-active-short-poll\n"
@@ -8131,6 +8183,13 @@ def _patch_cg46_messages_controller(repo_path: str, eol_patch_fn=None) -> bool:
             (
                 "                    if (updatesStartWaitTimePts == 0) {\n"
                 "                        updatesStartWaitTimePts = System.currentTimeMillis();\n"
+                "                        colgramScheduleHoleDiffCheck(0);\n"
+                "                    }\n"
+                "                    UserActionUpdatesPts updates = new UserActionUpdatesPts();"
+            ),
+            (
+                "                    if (updatesStartWaitTimePts == 0) {\n"
+                "                        updatesStartWaitTimePts = System.currentTimeMillis();\n"
                 "                    }\n"
                 "                    UserActionUpdatesPts updates = new UserActionUpdatesPts();"
             ),
@@ -8138,17 +8197,27 @@ def _patch_cg46_messages_controller(repo_path: str, eol_patch_fn=None) -> bool:
         (
             "                    if (updatesStartWaitTimePts == 0) {\n"
             "                        updatesStartWaitTimePts = System.currentTimeMillis();\n"
-            "                        colgramScheduleHoleDiffCheck(0);\n"
+            "                        colgramScheduleHoleDiffCheck(1);\n"
             "                    }\n"
             "                    UserActionUpdatesPts updates = new UserActionUpdatesPts();"
         ),
-        "MessagesController reactive pts hole check in processNewDifferenceParams (CG46)",
+        "MessagesController reactive pts hole check (type=1 PTS) in processNewDifferenceParams (CG68)",
         eol_patch_fn=eol_patch_fn,
-        marker="                    if (updatesStartWaitTimePts == 0) {\n                        updatesStartWaitTimePts = System.currentTimeMillis();\n                        colgramScheduleHoleDiffCheck(0);",
+        marker="                    if (updatesStartWaitTimePts == 0) {\n                        updatesStartWaitTimePts = System.currentTimeMillis();\n                        colgramScheduleHoleDiffCheck(1);",
     )
     changed |= _patch_eol_variants(
         path,
         [
+            (
+                "                        if (updatesStartWaitTimePts == 0) {\n"
+                "                            updatesStartWaitTimePts = System.currentTimeMillis();\n"
+                "                            colgramScheduleHoleDiffCheck(0);\n"
+                "                        }\n"
+                "                        if (BuildVars.LOGS_ENABLED) {\n"
+                "                            FileLog.d(\"add to queue\");\n"
+                "                        }\n"
+                "                        updatesQueuePts.add(updates);"
+            ),
             (
                 "                        if (updatesStartWaitTimePts == 0) {\n"
                 "                            updatesStartWaitTimePts = System.currentTimeMillis();\n"
@@ -8162,20 +8231,30 @@ def _patch_cg46_messages_controller(repo_path: str, eol_patch_fn=None) -> bool:
         (
             "                        if (updatesStartWaitTimePts == 0) {\n"
             "                            updatesStartWaitTimePts = System.currentTimeMillis();\n"
-            "                            colgramScheduleHoleDiffCheck(0);\n"
+            "                            colgramScheduleHoleDiffCheck(1);\n"
             "                        }\n"
             "                        if (BuildVars.LOGS_ENABLED) {\n"
             "                            FileLog.d(\"add to queue\");\n"
             "                        }\n"
             "                        updatesQueuePts.add(updates);"
         ),
-        "MessagesController reactive pts hole check #1 in processUpdates (CG46)",
+        "MessagesController reactive pts hole check #1 (type=1 PTS) in processUpdates (CG68)",
         eol_patch_fn=eol_patch_fn,
-        marker="                        if (updatesStartWaitTimePts == 0) {\n                            updatesStartWaitTimePts = System.currentTimeMillis();\n                            colgramScheduleHoleDiffCheck(0);",
+        marker="                        if (updatesStartWaitTimePts == 0) {\n                            updatesStartWaitTimePts = System.currentTimeMillis();\n                            colgramScheduleHoleDiffCheck(1);",
     )
     changed |= _patch_eol_variants(
         path,
         [
+            (
+                "                                if (updatesStartWaitTimePts == 0) {\n"
+                "                                    updatesStartWaitTimePts = System.currentTimeMillis();\n"
+                "                                    colgramScheduleHoleDiffCheck(0);\n"
+                "                                }\n"
+                "                                if (BuildVars.LOGS_ENABLED) {\n"
+                "                                    FileLog.d(\"add to queue\");\n"
+                "                                }\n"
+                "                                updatesQueuePts.add(updatesNew);"
+            ),
             (
                 "                                if (updatesStartWaitTimePts == 0) {\n"
                 "                                    updatesStartWaitTimePts = System.currentTimeMillis();\n"
@@ -8189,20 +8268,26 @@ def _patch_cg46_messages_controller(repo_path: str, eol_patch_fn=None) -> bool:
         (
             "                                if (updatesStartWaitTimePts == 0) {\n"
             "                                    updatesStartWaitTimePts = System.currentTimeMillis();\n"
-            "                                    colgramScheduleHoleDiffCheck(0);\n"
+            "                                    colgramScheduleHoleDiffCheck(1);\n"
             "                                }\n"
             "                                if (BuildVars.LOGS_ENABLED) {\n"
             "                                    FileLog.d(\"add to queue\");\n"
             "                                }\n"
             "                                updatesQueuePts.add(updatesNew);"
         ),
-        "MessagesController reactive pts hole check #2 in processUpdates (CG46)",
+        "MessagesController reactive pts hole check #2 (type=1 PTS) in processUpdates (CG68)",
         eol_patch_fn=eol_patch_fn,
-        marker="                                if (updatesStartWaitTimePts == 0) {\n                                    updatesStartWaitTimePts = System.currentTimeMillis();\n                                    colgramScheduleHoleDiffCheck(0);",
+        marker="                                if (updatesStartWaitTimePts == 0) {\n                                    updatesStartWaitTimePts = System.currentTimeMillis();\n                                    colgramScheduleHoleDiffCheck(1);",
     )
     changed |= _patch_eol_variants(
         path,
         [
+            (
+                "                                if (updatesStartWaitTimeQts == 0) {\n"
+                "                                    updatesStartWaitTimeQts = System.currentTimeMillis();\n"
+                "                                    colgramScheduleHoleDiffCheck(1);\n"
+                "                                }"
+            ),
             (
                 "                                if (updatesStartWaitTimeQts == 0) {\n"
                 "                                    updatesStartWaitTimeQts = System.currentTimeMillis();\n"
@@ -8212,16 +8297,23 @@ def _patch_cg46_messages_controller(repo_path: str, eol_patch_fn=None) -> bool:
         (
             "                                if (updatesStartWaitTimeQts == 0) {\n"
             "                                    updatesStartWaitTimeQts = System.currentTimeMillis();\n"
-            "                                    colgramScheduleHoleDiffCheck(1);\n"
+            "                                    colgramScheduleHoleDiffCheck(2);\n"
             "                                }"
         ),
-        "MessagesController reactive qts hole check in processUpdates (CG46)",
+        "MessagesController reactive qts hole check (type=2 QTS) in processUpdates (CG68)",
         eol_patch_fn=eol_patch_fn,
-        marker="                                if (updatesStartWaitTimeQts == 0) {\n                                    updatesStartWaitTimeQts = System.currentTimeMillis();\n                                    colgramScheduleHoleDiffCheck(1);",
+        marker="                                if (updatesStartWaitTimeQts == 0) {\n                                    updatesStartWaitTimeQts = System.currentTimeMillis();\n                                    colgramScheduleHoleDiffCheck(2);",
     )
     changed |= _patch_eol_variants(
         path,
         [
+            (
+                "                    if (updatesStartWaitTimeSeq == 0) {\n"
+                "                        updatesStartWaitTimeSeq = System.currentTimeMillis();\n"
+                "                        colgramScheduleHoleDiffCheck(2);\n"
+                "                    }\n"
+                "                    UserActionUpdatesSeq updates = new UserActionUpdatesSeq();"
+            ),
             (
                 "                    if (updatesStartWaitTimeSeq == 0) {\n"
                 "                        updatesStartWaitTimeSeq = System.currentTimeMillis();\n"
@@ -8232,17 +8324,26 @@ def _patch_cg46_messages_controller(repo_path: str, eol_patch_fn=None) -> bool:
         (
             "                    if (updatesStartWaitTimeSeq == 0) {\n"
             "                        updatesStartWaitTimeSeq = System.currentTimeMillis();\n"
-            "                        colgramScheduleHoleDiffCheck(2);\n"
+            "                        colgramScheduleHoleDiffCheck(0);\n"
             "                    }\n"
             "                    UserActionUpdatesSeq updates = new UserActionUpdatesSeq();"
         ),
-        "MessagesController reactive seq hole check in processNewDifferenceParams (CG46)",
+        "MessagesController reactive seq hole check (type=0 SEQ) in processNewDifferenceParams (CG68)",
         eol_patch_fn=eol_patch_fn,
-        marker="                    if (updatesStartWaitTimeSeq == 0) {\n                        updatesStartWaitTimeSeq = System.currentTimeMillis();\n                        colgramScheduleHoleDiffCheck(2);",
+        marker="                    if (updatesStartWaitTimeSeq == 0) {\n                        updatesStartWaitTimeSeq = System.currentTimeMillis();\n                        colgramScheduleHoleDiffCheck(0);",
     )
     changed |= _patch_eol_variants(
         path,
         [
+            (
+                "                        if (updatesStartWaitTimeSeq == 0) {\n"
+                "                            updatesStartWaitTimeSeq = System.currentTimeMillis();\n"
+                "                            colgramScheduleHoleDiffCheck(2);\n"
+                "                        }\n"
+                "                        if (BuildVars.LOGS_ENABLED) {\n"
+                "                            FileLog.d(\"add TL_updates/Combined to queue\");\n"
+                "                        }"
+            ),
             (
                 "                        if (updatesStartWaitTimeSeq == 0) {\n"
                 "                            updatesStartWaitTimeSeq = System.currentTimeMillis();\n"
@@ -8255,15 +8356,15 @@ def _patch_cg46_messages_controller(repo_path: str, eol_patch_fn=None) -> bool:
         (
             "                        if (updatesStartWaitTimeSeq == 0) {\n"
             "                            updatesStartWaitTimeSeq = System.currentTimeMillis();\n"
-            "                            colgramScheduleHoleDiffCheck(2);\n"
+            "                            colgramScheduleHoleDiffCheck(0);\n"
             "                        }\n"
             "                        if (BuildVars.LOGS_ENABLED) {\n"
             "                            FileLog.d(\"add TL_updates/Combined to queue\");\n"
             "                        }"
         ),
-        "MessagesController reactive seq hole check in processUpdates (CG46)",
+        "MessagesController reactive seq hole check (type=0 SEQ) in processUpdates (CG68)",
         eol_patch_fn=eol_patch_fn,
-        marker="                        if (updatesStartWaitTimeSeq == 0) {\n                            updatesStartWaitTimeSeq = System.currentTimeMillis();\n                            colgramScheduleHoleDiffCheck(2);",
+        marker="                        if (updatesStartWaitTimeSeq == 0) {\n                            updatesStartWaitTimeSeq = System.currentTimeMillis();\n                            colgramScheduleHoleDiffCheck(0);",
     )
     changed |= _patch_eol_variants(
         path,

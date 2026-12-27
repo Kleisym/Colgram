@@ -387,8 +387,8 @@ class TrackBContractsTest(unittest.TestCase):
             self.assertIn("viewPage.listView.getRecycledViewPool().setMaxRecycledViews(0, 20);", da_text)
             self.assertIn("viewPage.layoutManager.setInitialPrefetchItemCount(6);", da_text)
 
-            self.assertIn('database.executeFast("PRAGMA synchronous = NORMAL")', ms_text)
-            self.assertIn('database.executeFast("PRAGMA mmap_size = 67108864")', ms_text)
+            self.assertIn('database.executeFast("PRAGMA synchronous = FULL")', ms_text)
+            self.assertIn('database.executeFast("PRAGMA mmap_size = 0")', ms_text)
             self.assertIn('database.executeFast("PRAGMA cache_size = -16384")', ms_text)
             self.assertIn('database.executeFast("PRAGMA busy_timeout = 5000")', ms_text)
             if "// colgram-cg46-fast-sqlite-wal" in ms_text:

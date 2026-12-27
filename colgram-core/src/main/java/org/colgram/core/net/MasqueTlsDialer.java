@@ -82,7 +82,7 @@ public final class MasqueTlsDialer {
 
     // CryoRadio (CG64): initial TCP keepalive obeys TCP_KEEPIDLE >= H2_PING + 15s (FG 25s + 20s = 45s)
     // so kernel keepalive probes never preempt adaptive H2 PING epochs.
-    private static final int TCP_KEEPALIVE_IDLE_SEC = 45;
+    private static final int TCP_KEEPALIVE_IDLE_SEC = 60;
     private static final int TCP_KEEPALIVE_INTVL_SEC = 10;
     private static final int TCP_KEEPALIVE_CNT = 3;
     private static final int TCP_USER_TIMEOUT_MS = 18_000;

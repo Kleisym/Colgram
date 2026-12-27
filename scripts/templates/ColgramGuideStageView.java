@@ -109,10 +109,11 @@ public final class ColgramGuideStageView extends View {
     private static final float STAGE_W = 320f;
     private static final float STAGE_H = 220f;
     private static final float PHONE_FRAME_H = 184f;
-    private static final float PHONE_SCALE = 0.78f;
-    private static final float PHONE_TX = 56f;
-    private static final float PHONE_TY = 4f;
-    private static final long CYCLE_DURATION_MS = 3800L;
+    private static final float PHONE_SCALE = 0.92f;
+    private static final float PHONE_TX = 12.8f;
+    private static final float PHONE_TY = 16.2f;
+    private static final long CYCLE_DURATION_MS = 1600L;
+    private static final int MAX_IDLE_CYCLES = 2;
     private static final float STATIC_KEYFRAME_PHASE = 0.68f;
 
     /** Shared process-wide cache of the REAL Professor Koliti drawable (always R.drawable.koliti_avatar). */
@@ -193,6 +194,7 @@ public final class ColgramGuideStageView extends View {
         boldPaint.setTypeface(AndroidUtilities.bold());
         monoPaint.setTypeface(Typeface.MONOSPACE);
         setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+        setOnClickListener(v -> replayStep());
     }
 
     public void setResourcesProvider(Theme.ResourcesProvider rp) {
@@ -269,8 +271,10 @@ public final class ColgramGuideStageView extends View {
 
     private long lastStageFrameMs;
 
+    private boolean windowFocused = true;
+
     private boolean canAnimateNow() {
-        if (paused || !motionEnabled) return false;
+        if (paused || !motionEnabled || !windowFocused) return false;
         if (!isAttachedToWindow() || getVisibility() != VISIBLE || getWindowVisibility() != VISIBLE) {
             return false;
         }
@@ -283,14 +287,26 @@ public final class ColgramGuideStageView extends View {
         return true;
     }
 
+    @Override
+    public void onWindowFocusChanged(boolean hasWindowFocus) {
+        super.onWindowFocusChanged(hasWindowFocus);
+        windowFocused = hasWindowFocus;
+        if (hasWindowFocus) {
+            syncAnimator();
+        } else {
+            cancelAnimator();
+        }
+    }
+
     private void syncAnimator() {
         if (canAnimateNow()) {
             if (cycleAnimator == null) {
                 lastStageFrameMs = 0L;
                 final float startPhase = phase;
+                // CG68: Bounded 2-cycle preview (~3.2s) then 0fps idle; tap stage to replay.
                 cycleAnimator = ValueAnimator.ofFloat(0f, 1f);
                 cycleAnimator.setDuration(CYCLE_DURATION_MS);
-                cycleAnimator.setRepeatCount(ValueAnimator.INFINITE);
+                cycleAnimator.setRepeatCount(MAX_IDLE_CYCLES - 1);
                 cycleAnimator.setInterpolator(new LinearInterpolator());
                 cycleAnimator.addUpdateListener(anim -> {
                     if (!canAnimateNow()) {
@@ -306,6 +322,16 @@ public final class ColgramGuideStageView extends View {
                     float raw = (float) anim.getAnimatedValue();
                     phase = (startPhase + raw) % 1f;
                     invalidate();
+                });
+                cycleAnimator.addListener(new android.animation.AnimatorListenerAdapter() {
+                    @Override
+                    public void onAnimationEnd(android.animation.Animator animation) {
+                        if (cycleAnimator == animation) {
+                            cycleAnimator = null;
+                            phase = STATIC_KEYFRAME_PHASE;
+                            invalidate();
+                        }
+                    }
                 });
                 cycleAnimator.start();
             }
@@ -575,12 +601,11 @@ public final class ColgramGuideStageView extends View {
         }
         canvas.restoreToCount(phoneSave);
 
-        // Animated Professor Koliti mascot (academic mortarboard cap + pointer stick + live speech bubble)
+        // CG68: Clean centered focus ring + compact constant-stroke vector cursor (<= 26dp), no giant rod or duplicate bubble.
         resolvePointerTarget(sceneId, t, pointerTargetXY);
         float targetX = PHONE_TX + pointerTargetXY[0] * PHONE_SCALE;
         float targetY = PHONE_TY + pointerTargetXY[1] * PHONE_SCALE;
-        drawProfessorKoliti(canvas, pal, accent, t, targetX, targetY);
-        drawKolitiSpeechBubble(canvas, pal, accent, t);
+        drawCompactFocusCursor(canvas, pal, accent, t, targetX, targetY);
 
         // Pause indicator overlay pill when paused
         if (paused) {
@@ -2427,12 +2452,9 @@ public final class ColgramGuideStageView extends View {
     }
 
     /**
-     * Shared REAL Professor Koliti renderer used by BOTH ColgramGuideStageView AND ColgramSpotlightOverlay.
-     * Draws the authentic R.drawable.koliti_avatar bitmap (circular clipped, subtle halo,
-     * cherry/gold rim) with an animated mortarboard graduation cap, swinging golden tassel, and
-     * a realistic tapered mahogany-handle / brass-ferrule / honey-beech teacher pointer stick.
-     *
-     * Strictly zero allocations per frame (all Paint/RectF/Path arguments are pre-allocated by caller).
+     * Clean compact Koliti avatar & optional short vector chevron pointer (CG68).
+     * Zero mortarboard cap, zero swinging tassel, zero maroon disc, zero flaring wooden rod,
+     * and strictly zero allocations per frame.
      */
     static void drawRealProfessorKoliti(
             Canvas c,
@@ -2455,331 +2477,113 @@ public final class ColgramGuideStageView extends View {
             Path tasselPath
     ) {
         if (c == null || radius <= 1f) return;
-        float r = radius;
-        float bob = (float) Math.sin(phase * Math.PI * 4.0) * (r * 0.065f);
-        float drawCy = cy + bob;
-        float talkPulse = talking ? (1f + 0.024f * Math.abs((float) Math.sin(phase * Math.PI * 10.0))) : 1f;
-        float headR = r * talkPulse;
-        float rockDeg = (float) Math.sin(phase * Math.PI * 2.0) * 2.4f;
         boolean dark = pal == null || pal.dark;
+        float r = radius;
+        float pulse = (phase > 0f && phase < 1f) ? (float) Math.sin(phase * Math.PI) : 0f;
 
-        // 1. Subtle calm halo behind REAL Koliti (no neon glow)
-        float breath = 0.5f + 0.5f * (float) Math.sin(phase * Math.PI * 4.0);
-        fillPaint.setStyle(Paint.Style.FILL);
-        fillPaint.setColor(withAlpha(0xFFFFA000, dark ? 0x1E : 0x14));
-        c.drawCircle(cx, drawCy, headR * (1.16f + 0.03f * breath), fillPaint);
-
-        strokePaint.setStyle(Paint.Style.STROKE);
-        strokePaint.setStrokeCap(Paint.Cap.ROUND);
-        strokePaint.setStrokeJoin(Paint.Join.ROUND);
-        strokePaint.setColor(withAlpha(accent, dark ? 0x5C : 0x42));
-        strokePaint.setStrokeWidth(Math.max(1.0f, r * 0.05f));
-        c.drawCircle(cx, drawCy, headR * (1.10f + 0.025f * breath), strokePaint);
-
-        // 2. Circular clipped REAL R.drawable.koliti_avatar + mortarboard cap (gentle head rock)
-        int headSave = c.save();
-        c.rotate(rockDeg, cx, drawCy);
-
-        // Deep dark-cherry backing disc so transparent PNG edges stay crisp on any surface
-        fillPaint.setColor(0xFF4A0000);
-        c.drawCircle(cx, drawCy, headR, fillPaint);
-
+        // Clean circular R.drawable.koliti_avatar with subtle 1dp divider/accent rim
         int clipSave = c.save();
         capPath.reset();
-        capPath.addCircle(cx, drawCy, headR, Path.Direction.CW);
+        capPath.addCircle(cx, cy, r, Path.Direction.CW);
         c.clipPath(capPath);
 
         Bitmap realBmp = getCachedRealKolitiBitmap();
         if (realBmp != null && !realBmp.isRecycled()) {
             bitmapPaint.setAlpha(255);
             bitmapPaint.setColorFilter(null);
-            tmpRect.set(cx - headR, drawCy - headR, cx + headR, drawCy + headR);
+            tmpRect.set(cx - r, cy - r, cx + r, cy + r);
             c.drawBitmap(realBmp, null, tmpRect, bitmapPaint);
         } else {
-            // Headless fallback only if bitmap unavailable: authentic golden-amber smiley + toothy grin
-            fillPaint.setColor(0xFFFFB800);
-            c.drawCircle(cx, drawCy, headR * 0.92f, fillPaint);
-            fillPaint.setColor(0xFFFF8C00);
-            tmpRect.set(cx - headR * 0.88f, drawCy + headR * 0.08f, cx + headR * 0.88f, drawCy + headR * 0.92f);
-            c.drawArc(tmpRect, 0f, 180f, false, fillPaint);
-            // Glossy top-left highlight
-            fillPaint.setColor(0x66FFF4CC);
-            tmpRect.set(cx - headR * 0.64f, drawCy - headR * 0.68f, cx - headR * 0.08f, drawCy - headR * 0.24f);
-            c.drawOval(tmpRect, fillPaint);
-            // Tilted black vertical oval eyes
-            fillPaint.setColor(0xFF141010);
-            tmpRect.set(cx - headR * 0.36f, drawCy - headR * 0.42f, cx - headR * 0.14f, drawCy - headR * 0.04f);
-            c.drawOval(tmpRect, fillPaint);
-            tmpRect.set(cx + headR * 0.14f, drawCy - headR * 0.42f, cx + headR * 0.36f, drawCy - headR * 0.04f);
-            c.drawOval(tmpRect, fillPaint);
-            // Wide gleaming ivory toothy grin
-            fillPaint.setColor(0xFF4A0000);
-            tmpRect.set(cx - headR * 0.60f, drawCy + headR * 0.02f, cx + headR * 0.60f, drawCy + headR * 0.64f);
-            c.drawArc(tmpRect, 0f, 180f, true, fillPaint);
-            fillPaint.setColor(0xFFFFF8E8);
-            tmpRect.set(cx - headR * 0.54f, drawCy + headR * 0.06f, cx + headR * 0.54f, drawCy + headR * 0.56f);
-            c.drawArc(tmpRect, 0f, 180f, true, fillPaint);
-            strokePaint.setColor(0xFF8C5200);
-            strokePaint.setStrokeWidth(Math.max(0.8f, r * 0.035f));
-            c.drawLine(cx - headR * 0.48f, drawCy + headR * 0.30f, cx + headR * 0.48f, drawCy + headR * 0.30f, strokePaint);
+            fillPaint.setStyle(Paint.Style.FILL);
+            fillPaint.setColor(withAlpha(accent, dark ? 0x38 : 0x22));
+            c.drawCircle(cx, cy, r, fillPaint);
+            fillPaint.setColor(accent);
+            c.drawCircle(cx, cy, r * 0.44f, fillPaint);
         }
         c.restoreToCount(clipSave);
 
-        // Crisp dark-cherry outer rim + gleaming gold inner ring
-        strokePaint.setColor(0xFF4A0000);
-        strokePaint.setStrokeWidth(Math.max(1.4f, r * 0.085f));
-        c.drawCircle(cx, drawCy, headR, strokePaint);
-        strokePaint.setColor(0xFFF5B72F);
-        strokePaint.setStrokeWidth(Math.max(1.0f, r * 0.055f));
-        c.drawCircle(cx, drawCy, headR * 0.96f, strokePaint);
+        strokePaint.setStyle(Paint.Style.STROKE);
+        strokePaint.setStrokeCap(Paint.Cap.ROUND);
+        strokePaint.setStrokeJoin(Paint.Join.ROUND);
+        strokePaint.setColor(withAlpha(accent, dark ? 0x6A : 0x4A));
+        strokePaint.setStrokeWidth(Math.max(1f, AndroidUtilities.dpf2(1f)));
+        c.drawCircle(cx, cy, r, strokePaint);
 
-        // 3. Academic Mortarboard Graduation Cap (шапка-конфедератка) + swinging golden tassel
-        float capBaseY = drawCy - headR * 0.76f;
-        fillPaint.setColor(0xFF232834);
-        tmpRect.set(cx - headR * 0.64f, capBaseY - headR * 0.16f, cx + headR * 0.64f, capBaseY + headR * 0.16f);
-        c.drawRoundRect(tmpRect, headR * 0.14f, headR * 0.14f, fillPaint);
-
-        strokePaint.setColor(0xFFF5B72F);
-        strokePaint.setStrokeWidth(Math.max(0.9f, r * 0.045f));
-        c.drawLine(cx - headR * 0.58f, capBaseY + headR * 0.12f, cx + headR * 0.58f, capBaseY + headR * 0.12f, strokePaint);
-
-        float tilt = (float) Math.sin(phase * Math.PI * 4.0) * (headR * 0.055f);
-        capPath.reset();
-        capPath.moveTo(cx, capBaseY - headR * 0.64f + tilt);
-        capPath.lineTo(cx + headR * 1.12f, capBaseY - headR * 0.28f - tilt);
-        capPath.lineTo(cx, capBaseY + headR * 0.05f - tilt);
-        capPath.lineTo(cx - headR * 1.12f, capBaseY - headR * 0.28f + tilt);
-        capPath.close();
-        fillPaint.setColor(0xFF262D3B);
-        c.drawPath(capPath, fillPaint);
-        strokePaint.setColor(withAlpha(0xFFFFFFFF, 0x48));
-        strokePaint.setStrokeWidth(Math.max(0.8f, r * 0.045f));
-        c.drawPath(capPath, strokePaint);
-
-        // Golden center stud + animated swinging golden tassel
-        float studY = capBaseY - headR * 0.30f;
-        fillPaint.setColor(0xFFF5B72F);
-        c.drawCircle(cx, studY, Math.max(1.5f, headR * 0.095f), fillPaint);
-
-        float tasselSwing = (float) Math.sin(phase * Math.PI * 4.0 - 0.65f) * (headR * 0.18f);
-        float tAnchorX = cx - headR * 0.96f;
-        float tAnchorY = capBaseY - headR * 0.26f + tilt;
-        float tEndX = tAnchorX - headR * 0.08f + tasselSwing;
-        float tEndY = tAnchorY + headR * 0.72f;
-        tasselPath.reset();
-        tasselPath.moveTo(cx, studY);
-        tasselPath.lineTo(tAnchorX, tAnchorY);
-        tasselPath.quadTo(tAnchorX - headR * 0.12f + tasselSwing * 0.45f, tAnchorY + headR * 0.38f, tEndX, tEndY);
-        strokePaint.setColor(0xFFF5B72F);
-        strokePaint.setStrokeWidth(Math.max(1.2f, r * 0.07f));
-        c.drawPath(tasselPath, strokePaint);
-        fillPaint.setColor(0xFFF5B72F);
-        c.drawCircle(tEndX, tEndY + headR * 0.08f, Math.max(1.8f, headR * 0.12f), fillPaint);
-
-        c.restoreToCount(headSave);
-
-        // 4. Realistic Tapered Wooden Teacher Pointer (Mahogany Handle -> Brass Ferrule -> Beech Shaft -> Ebony Tip)
+        // Optional compact constant-stroke vector chevron pointer (strictly capped <= 34dp)
         if (hasTarget) {
-            float sideSign = targetX >= cx ? 1f : -1f;
-            float handYBias = targetY >= drawCy ? 0.36f : 0.26f;
-            float wristSway = (float) Math.sin(phase * Math.PI * 4.0 + 0.4f) * (r * 0.035f);
-            float handX = cx + sideSign * (headR * 0.84f);
-            float handY = drawCy + (headR * handYBias) + wristSway;
-
-            float dx = targetX - handX;
-            float dy = targetY - handY;
+            float dx = targetX - cx;
+            float dy = targetY - cy;
             float dist = (float) Math.hypot(dx, dy);
-            if (dist > headR * 0.55f) {
+            if (dist > r * 1.1f) {
                 float ux = dx / dist;
                 float uy = dy / dist;
-                // Perpendicular unit vector oriented toward the sunlit upper side
+                float maxLen = AndroidUtilities.dp(34f);
+                float shaftLen = Math.min(maxLen, Math.max(AndroidUtilities.dp(10f), dist - r - AndroidUtilities.dp(4f)));
+                float tipX = targetX - ux * AndroidUtilities.dp(2f);
+                float tipY = targetY - uy * AndroidUtilities.dp(2f);
+                float startX = tipX - ux * shaftLen;
+                float startY = tipY - uy * shaftLen;
+                float strokeW = Math.max(1.5f, AndroidUtilities.dpf2(2.5f));
+                float headLen = Math.min(AndroidUtilities.dp(7f), shaftLen * 0.45f);
                 float nx = -uy;
                 float ny = ux;
-                if (ny > 0f) {
-                    nx = -nx;
-                    ny = -ny;
+
+                strokePaint.setColor(withAlpha(accent, 0xE6));
+                strokePaint.setStrokeWidth(strokeW);
+                c.drawLine(startX, startY, tipX, tipY, strokePaint);
+                c.drawLine(tipX, tipY, tipX - ux * headLen + nx * headLen * 0.72f, tipY - uy * headLen + ny * headLen * 0.72f, strokePaint);
+                c.drawLine(tipX, tipY, tipX - ux * headLen - nx * headLen * 0.72f, tipY - uy * headLen - ny * headLen * 0.72f, strokePaint);
+
+                if (pulse > 0.02f) {
+                    strokePaint.setColor(withAlpha(accent, Math.round(pulse * 120f)));
+                    strokePaint.setStrokeWidth(Math.max(1f, AndroidUtilities.dpf2(1.4f)));
+                    c.drawCircle(targetX, targetY, AndroidUtilities.dp(5f) + pulse * AndroidUtilities.dp(6f), strokePaint);
                 }
-
-                float tapSwing = 0.5f + 0.5f * (float) Math.sin(phase * Math.PI * 4.0);
-                float stopGap = Math.min(dist * 0.14f, Math.max(1.8f, r * 0.085f))
-                        + (1f - tapSwing) * Math.max(1.5f, r * 0.075f);
-                float stickLen = Math.max(r * 0.48f, dist - stopGap);
-                float tipX = handX + ux * stickLen;
-                float tipY = handY + uy * stickLen;
-
-                // Segment station distances from handX,handY along (ux, uy)
-                float buttBack = Math.min(r * 0.34f, stickLen * 0.24f);
-                float gripFront = Math.min(r * 0.22f, stickLen * 0.17f);
-                float ferruleLen = Math.min(r * 0.14f, stickLen * 0.11f);
-                float tipCapLen = Math.min(r * 0.11f, stickLen * 0.09f);
-
-                float sButt = -buttBack;
-                float sGripMid = -buttBack * 0.30f;
-                float sHandleEnd = gripFront;
-                float sFerruleEnd = sHandleEnd + ferruleLen;
-                float sTipNeck = Math.max(sFerruleEnd + r * 0.10f, stickLen - tipCapLen);
-
-                // Tapered half-widths for ergonomic turned handle, collar, shaft, and slender tip
-                float wButt = Math.max(1.5f, r * 0.070f);
-                float wGrip = Math.max(1.9f, r * 0.088f);
-                float wHandleEnd = Math.max(1.5f, r * 0.070f);
-                float wFerrule = Math.max(1.6f, r * 0.076f);
-                float wShaftStart = Math.max(1.25f, r * 0.060f);
-                float wShaftEnd = Math.max(0.45f, r * 0.022f);
-                float tipCapR = Math.max(0.95f, r * 0.048f);
-
-                // Soft directional drop shadow underneath entire tapered pointer
-                float shX = Math.max(0.9f, r * 0.045f);
-                float shY = Math.max(1.5f, r * 0.075f);
-                capPath.reset();
-                capPath.moveTo(handX + ux * sButt + nx * wButt + shX, handY + uy * sButt + ny * wButt + shY);
-                capPath.lineTo(handX + ux * sGripMid + nx * wGrip + shX, handY + uy * sGripMid + ny * wGrip + shY);
-                capPath.lineTo(handX + ux * sHandleEnd + nx * wFerrule + shX, handY + uy * sHandleEnd + ny * wFerrule + shY);
-                capPath.lineTo(handX + ux * sFerruleEnd + nx * wShaftStart + shX, handY + uy * sFerruleEnd + ny * wShaftStart + shY);
-                capPath.lineTo(tipX + nx * wShaftEnd + shX, tipY + ny * wShaftEnd + shY);
-                capPath.lineTo(tipX - nx * wShaftEnd + shX, tipY - ny * wShaftEnd + shY);
-                capPath.lineTo(handX + ux * sFerruleEnd - nx * wShaftStart + shX, handY + uy * sFerruleEnd - ny * wShaftStart + shY);
-                capPath.lineTo(handX + ux * sHandleEnd - nx * wFerrule + shX, handY + uy * sHandleEnd - ny * wFerrule + shY);
-                capPath.lineTo(handX + ux * sGripMid - nx * wGrip + shX, handY + uy * sGripMid - ny * wGrip + shY);
-                capPath.lineTo(handX + ux * sButt - nx * wButt + shX, handY + uy * sButt - ny * wButt + shY);
-                capPath.close();
-                fillPaint.setColor(0x36000000);
-                c.drawPath(capPath, fillPaint);
-
-                // A. Turned Dark-Walnut / Mahogany Ergonomic Grip Handle
-                float buttX = handX + ux * sButt;
-                float buttY = handY + uy * sButt;
-                capPath.reset();
-                capPath.moveTo(buttX + nx * wButt, buttY + ny * wButt);
-                capPath.lineTo(handX + ux * sGripMid + nx * wGrip, handY + uy * sGripMid + ny * wGrip);
-                capPath.lineTo(handX + ux * sHandleEnd + nx * wHandleEnd, handY + uy * sHandleEnd + ny * wHandleEnd);
-                capPath.lineTo(handX + ux * sHandleEnd - nx * wHandleEnd, handY + uy * sHandleEnd - ny * wHandleEnd);
-                capPath.lineTo(handX + ux * sGripMid - nx * wGrip, handY + uy * sGripMid - ny * wGrip);
-                capPath.lineTo(buttX - nx * wButt, buttY - ny * wButt);
-                capPath.close();
-                fillPaint.setColor(0xFF5C2B14);
-                c.drawPath(capPath, fillPaint);
-                fillPaint.setColor(0xFF471E0C);
-                c.drawCircle(buttX, buttY, wButt * 1.02f, fillPaint);
-                strokePaint.setColor(0x88995632);
-                strokePaint.setStrokeWidth(Math.max(0.75f, wGrip * 0.42f));
-                c.drawLine(
-                        buttX + nx * (wButt * 0.35f), buttY + ny * (wButt * 0.35f),
-                        handX + ux * sHandleEnd + nx * (wHandleEnd * 0.35f), handY + uy * sHandleEnd + ny * (wHandleEnd * 0.35f),
-                        strokePaint);
-
-                // B. Long Slender Tapered Honey-Beech / Birch Shaft (Path polygon)
-                float fEndX = handX + ux * sFerruleEnd;
-                float fEndY = handY + uy * sFerruleEnd;
-                float neckX = handX + ux * sTipNeck;
-                float neckY = handY + uy * sTipNeck;
-                capPath.reset();
-                capPath.moveTo(fEndX + nx * wShaftStart, fEndY + ny * wShaftStart);
-                capPath.lineTo(neckX + nx * wShaftEnd, neckY + ny * wShaftEnd);
-                capPath.lineTo(neckX - nx * wShaftEnd, neckY - ny * wShaftEnd);
-                capPath.lineTo(fEndX - nx * wShaftStart, fEndY - ny * wShaftStart);
-                capPath.close();
-                fillPaint.setColor(0xFFE0AC62);
-                c.drawPath(capPath, fillPaint);
-
-                // Subtle darker lower-edge shading for cylindrical wooden depth
-                strokePaint.setColor(0xAA9E6728);
-                strokePaint.setStrokeWidth(Math.max(0.7f, wShaftStart * 0.48f));
-                c.drawLine(
-                        fEndX - nx * (wShaftStart * 0.48f), fEndY - ny * (wShaftStart * 0.48f),
-                        neckX - nx * (wShaftEnd * 0.45f), neckY - ny * (wShaftEnd * 0.45f),
-                        strokePaint);
-
-                // Delicate wood-grain highlight along upper sunlit edge
-                strokePaint.setColor(0xB8FFF1CC);
-                strokePaint.setStrokeWidth(Math.max(0.65f, wShaftStart * 0.38f));
-                c.drawLine(
-                        fEndX + nx * (wShaftStart * 0.46f), fEndY + ny * (wShaftStart * 0.46f),
-                        neckX + nx * (wShaftEnd * 0.42f), neckY + ny * (wShaftEnd * 0.42f),
-                        strokePaint);
-
-                // C. Antique Brass Ferrule Collar Ring between grip & wooden shaft
-                float hEndX = handX + ux * sHandleEnd;
-                float hEndY = handY + uy * sHandleEnd;
-                capPath.reset();
-                capPath.moveTo(hEndX + nx * wFerrule, hEndY + ny * wFerrule);
-                capPath.lineTo(fEndX + nx * wFerrule, fEndY + ny * wFerrule);
-                capPath.lineTo(fEndX - nx * wFerrule, fEndY - ny * wFerrule);
-                capPath.lineTo(hEndX - nx * wFerrule, hEndY - ny * wFerrule);
-                capPath.close();
-                fillPaint.setColor(0xFFD4A238);
-                c.drawPath(capPath, fillPaint);
-                strokePaint.setColor(0xCCF7DF8E);
-                strokePaint.setStrokeWidth(Math.max(0.7f, wFerrule * 0.42f));
-                c.drawLine(
-                        hEndX + nx * (wFerrule * 0.42f), hEndY + ny * (wFerrule * 0.42f),
-                        fEndX + nx * (wFerrule * 0.42f), fEndY + ny * (wFerrule * 0.42f),
-                        strokePaint);
-                strokePaint.setColor(0xFF8C6214);
-                strokePaint.setStrokeWidth(Math.max(0.6f, r * 0.025f));
-                c.drawPath(capPath, strokePaint);
-
-                // D. Neat Small Dark-Graphite / Ebony Rounded Cap Tip (<= 2.5dp)
-                capPath.reset();
-                capPath.moveTo(neckX + nx * wShaftEnd, neckY + ny * wShaftEnd);
-                capPath.lineTo(tipX + nx * (tipCapR * 0.85f), tipY + ny * (tipCapR * 0.85f));
-                capPath.lineTo(tipX - nx * (tipCapR * 0.85f), tipY - ny * (tipCapR * 0.85f));
-                capPath.lineTo(neckX - nx * wShaftEnd, neckY - ny * wShaftEnd);
-                capPath.close();
-                fillPaint.setColor(0xFF231F24);
-                c.drawPath(capPath, fillPaint);
-                c.drawCircle(tipX, tipY, tipCapR, fillPaint);
-                fillPaint.setColor(0x668C8694);
-                c.drawCircle(tipX + nx * (tipCapR * 0.28f), tipY + ny * (tipCapR * 0.28f), tipCapR * 0.34f, fillPaint);
-
-                // E. Natural Small Subtle Grip Cuff Clasping the Mahogany Handle
-                float angleDeg = (float) Math.toDegrees(Math.atan2(uy, ux));
-                float gripRx = Math.max(1.9f, r * 0.095f);
-                float gripRy = Math.max(2.3f, r * 0.118f);
-                int gripSave = c.save();
-                c.rotate(angleDeg, handX, handY);
-                tmpRect.set(handX - gripRx, handY - gripRy, handX + gripRx, handY + gripRy);
-                fillPaint.setColor(0xFFF0BE76);
-                c.drawRoundRect(tmpRect, gripRx, gripRx, fillPaint);
-                strokePaint.setColor(0xFF8C5318);
-                strokePaint.setStrokeWidth(Math.max(0.75f, r * 0.036f));
-                c.drawRoundRect(tmpRect, gripRx, gripRx, strokePaint);
-                fillPaint.setColor(0x66FFF4DC);
-                c.drawCircle(handX - gripRx * 0.22f, handY - gripRy * 0.28f, gripRx * 0.36f, fillPaint);
-                c.restoreToCount(gripSave);
-
-                // F. At most ONE subtle soft tap ring at tip (never obscuring target text!)
-                float ringPhase = (phase * 2f) % 1f;
-                float haloR = tipCapR * 1.6f + ringPhase * Math.max(4.5f, r * 0.24f);
-                strokePaint.setColor(withAlpha(accent, Math.round((1f - ringPhase) * 125f)));
-                strokePaint.setStrokeWidth(Math.max(0.9f, r * 0.042f));
-                c.drawCircle(tipX, tipY, haloR, strokePaint);
             }
         }
     }
 
+    private void drawCompactFocusCursor(Canvas c, ColgramAeroStyler.Palette pal, int accent, float t, float targetX, float targetY) {
+        // Unified subtle focus ring + compact constant-stroke vector cursor (<= 26dp in stage coords)
+        float ringPhase = (t * 1.6f) % 1f;
+        float ringR = 7.5f + ringPhase * 9.5f;
+        int ringAlpha = Math.round((1f - ringPhase) * 145f);
+        strokePaint.setStyle(Paint.Style.STROKE);
+        strokePaint.setStrokeCap(Paint.Cap.ROUND);
+        strokePaint.setStrokeJoin(Paint.Join.ROUND);
+        strokePaint.setColor(withAlpha(accent, Math.max(0, Math.min(255, ringAlpha))));
+        strokePaint.setStrokeWidth(1.4f);
+        c.drawCircle(targetX, targetY, ringR, strokePaint);
+
+        fillPaint.setStyle(Paint.Style.FILL);
+        fillPaint.setColor(withAlpha(accent, 0x36));
+        c.drawCircle(targetX, targetY, 5.5f, fillPaint);
+        fillPaint.setColor(accent);
+        c.drawCircle(targetX, targetY, 2.8f, fillPaint);
+
+        // Compact crisp vector pointer arrow pointing cleanly up-left toward (targetX, targetY)
+        float bob = (float) Math.sin(t * Math.PI * 2.0) * 2.5f;
+        float tipX = targetX + 3f + bob * 0.4f;
+        float tipY = targetY + 3f + bob * 0.6f;
+        float shaftLen = 17f;
+        float tailX = tipX + shaftLen * 0.64f;
+        float tailY = tipY + shaftLen * 0.76f;
+
+        strokePaint.setColor(withAlpha(pal.dark ? 0xFF000000 : 0xFFFFFFFF, 0xB8));
+        strokePaint.setStrokeWidth(3.8f);
+        c.drawLine(tailX, tailY, tipX, tipY, strokePaint);
+        c.drawLine(tipX, tipY, tipX + 7f, tipY + 1.4f, strokePaint);
+        c.drawLine(tipX, tipY, tipX + 1.8f, tipY + 7.2f, strokePaint);
+
+        strokePaint.setColor(accent);
+        strokePaint.setStrokeWidth(2.2f);
+        c.drawLine(tailX, tailY, tipX, tipY, strokePaint);
+        c.drawLine(tipX, tipY, tipX + 7f, tipY + 1.4f, strokePaint);
+        c.drawLine(tipX, tipY, tipX + 1.8f, tipY + 7.2f, strokePaint);
+    }
+
     private void drawProfessorKoliti(Canvas c, ColgramAeroStyler.Palette pal, int accent, float t, float targetX, float targetY) {
-        boolean talking = !paused && cycleAnimator != null && speechProgress > 0.02f && speechProgress < 0.98f;
-        drawRealProfessorKoliti(
-                c,
-                getContext(),
-                pal,
-                accent,
-                36f,
-                92f,
-                22f,
-                t,
-                targetX,
-                targetY,
-                true,
-                talking,
-                fillPaint,
-                strokePaint,
-                bitmapPaint,
-                kolitiTmpRect,
-                kolitiPath,
-                tasselPath
-        );
+        drawCompactFocusCursor(c, pal, accent, t, targetX, targetY);
     }
 
     private void drawKolitiSpeechBubble(Canvas c, ColgramAeroStyler.Palette pal, int accent, float t) {

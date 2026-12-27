@@ -568,10 +568,12 @@ public final class ColgramProxyChain {
                 // dies after the handshake that just succeeded.
                 if (command == 3) {
                     DatagramSocket udp = new DatagramSocket(0, InetAddress.getByName("127.0.0.1"));
-                    // A zero address asks the relay to accept from wherever this control connection
-                    // came from, which is exactly right here: the client is on loopback.
-                    writeSocksReply(out, 0, udp.getLocalPort());
-                    associateUdp(udp, client, out, uplink);
+                    try {
+                        writeSocksReply(out, 0, udp.getLocalPort());
+                        associateUdp(udp, client, out, uplink);
+                    } finally {
+                        try { udp.close(); } catch (Throwable ignored) {}
+                    }
                     return;
                 }
 

@@ -681,7 +681,11 @@ public final class ColgramTelegramWsBridge {
 
     private static boolean isForegroundActiveForPrewarm() {
         Boolean ov = foregroundOverrideForTest;
-        return ov != null ? ov : ColgramUiBridge.isForegroundOrLaunching();
+        if (ov != null) return ov;
+        if (ColgramUiBridge.isForegroundOrLaunching()) return true;
+        android.content.Context ctx = ColgramDpiBypass.resolveAppContext();
+        return ColgramDpiBypass.hasActiveSystemDpiListener()
+                && (ctx == null || ColgramPowerGuard.isScreenInteractive(ctx));
     }
 
     private static boolean isScreenInteractiveSafe(android.content.Context ctx) {
@@ -5131,7 +5135,7 @@ public final class ColgramTelegramWsBridge {
         List<EdgeEndpoint> candidates = buildCandidateEndpoints(dcId, lastWorkingByDc.get(bucket), perHostIps,
                 activeDeprioritizedKeys(monoNow), media, isIncludeIpv6Current());
         boolean skipBgBulkRefresh = shouldSkipBackgroundCellularBulkDnsRefresh(
-                ColgramUiBridge.isForegroundOrLaunching(),
+                isForegroundActiveForPrewarm(),
                 ColgramDpiBypass.isCellularNetwork(),
                 !candidates.isEmpty());
         if (!skipBgBulkRefresh && now >= nextDnsRefreshAllowedAt && now - resolvedAt > DNS_CACHE_TTL_MS

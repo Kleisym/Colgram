@@ -95,56 +95,36 @@ class TestCg45GuidesContracts(unittest.TestCase):
         stage = _read(TEMPLATES / "ColgramGuideStageView.java")
         fn = _extract_method_body(stage, "static void drawRealProfessorKoliti(")
 
-        # True tapered polygon geometry + mahogany handle + brass ferrule + beech shaft + ebony cap
+        # Clean circular Koliti avatar + compact constant-stroke vector chevron (<= 34dp, zero mortarboard/rod/bullseye)
         for token in (
-            "buttBack",
-            "gripFront",
-            "ferruleLen",
-            "wButt",
-            "wGrip",
-            "wFerrule",
-            "wShaftStart",
-            "wShaftEnd",
-            "tipCapR",
-            "0x36000000",   # soft drop shadow
-            "0xFF5C2B14",   # mahogany / walnut handle
-            "0xFF471E0C",   # handle butt end
-            "0xFFD4A238",   # antique brass ferrule collar
-            "0xCCF7DF8E",   # brass highlight
-            "0xFFE0AC62",   # tapered honey-beech shaft
-            "0xB8FFF1CC",   # wood-grain upper highlight
-            "0xFF231F24",   # small dark-ebony tip cap
-            "0xFFF0BE76",   # subtle small grip cuff
-            "capPath.moveTo(",
-            "capPath.lineTo(",
-            "capPath.close()",
+            "R.drawable.koliti_avatar",
+            "AndroidUtilities.dp(34f)",
+            "AndroidUtilities.dpf2(2.5f)",
+            "AndroidUtilities.dpf2(1f)",
+            "capPath.addCircle(",
         ):
-            self.assertIn(token, fn, f"drawRealProfessorKoliti missing realistic pointer element: {token}")
+            self.assertIn(token, fn, f"drawRealProfessorKoliti missing clean pointer element: {token}")
 
-        # Verify shaft tapers cleanly (start wider than tip) and tip cap stays <= 2.5dp
-        m_start = re.search(r"wShaftStart\s*=\s*Math\.max\([^,]+,\s*r\s*\*\s*([0-9.]+)f\)", fn)
-        m_end = re.search(r"wShaftEnd\s*=\s*Math\.max\([^,]+,\s*r\s*\*\s*([0-9.]+)f\)", fn)
-        m_tip = re.search(r"tipCapR\s*=\s*Math\.max\([^,]+,\s*r\s*\*\s*([0-9.]+)f\)", fn)
-        self.assertIsNotNone(m_start)
-        self.assertIsNotNone(m_end)
-        self.assertIsNotNone(m_tip)
-        self.assertGreater(float(m_start.group(1)), float(m_end.group(1)) * 2.0)
-        # Overlay uses r = 30dp, StageView uses r = 22: r * factor <= 2.5dp
-        self.assertLessEqual(30.0 * float(m_tip.group(1)), 2.5)
+        for banned in (
+            "0xFF4A0000", "0xFF5C2B14", "0xFFD4A238", "0xFFE0AC62",
+            "0xFFF0BE76", "0xFF232834", "0xFF262D3B", "pawR", "beaconBase",
+        ):
+            self.assertNotIn(banned, fn, f"Old AI-slop/wooden-rod artifact still present: {banned}")
 
-        # Old toy paw ball and 3-layer neon bullseye must be completely gone
-        for banned in ("pawR", "beaconBase", "0xFFF5B72F);\n                c.drawCircle(tipX", "0xFFFFFFFF);\n                c.drawCircle(tipX"):
-            self.assertNotIn(banned, fn, f"Old toy pointer artifact still present: {banned}")
-
-        # Zero per-frame allocations
+        # Zero per-frame allocations & zero infinite animators
         for alloc in ("new Paint(", "new RectF(", "new Path(", "new LinearGradient("):
             self.assertNotIn(alloc, fn)
+        self.assertNotIn("ValueAnimator.INFINITE", stage)
 
     def test_03_spotlight_edge_pointer_and_clean_card(self):
         overlay = _read(TEMPLATES / "ColgramSpotlightOverlay.java")
         on_draw = _extract_method_body(overlay, "protected void onDraw(Canvas canvas)")
-        self.assertIn("resolveCutoutEdgeTarget(", on_draw)
-        self.assertIn("pointerTargetScratch", on_draw)
+        self.assertIn("drawCompactCutoutChevron(", on_draw)
+        chev_fn = _extract_method_body(overlay, "private void drawCompactCutoutChevron(")
+        self.assertIn("resolveCutoutEdgeTarget(", chev_fn)
+        self.assertIn("pointerTargetScratch", chev_fn)
+        self.assertIn("if (dist < dp(32f)) return;", chev_fn)
+        self.assertNotIn("ValueAnimator.INFINITE", overlay)
         self.assertNotIn("currentCutoutRect.centerX() : (w * 0.5f)", on_draw)
 
         arrow_fn = _extract_method_body(overlay, "private void drawPointerArrow(Canvas canvas)")

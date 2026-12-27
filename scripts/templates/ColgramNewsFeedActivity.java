@@ -3307,21 +3307,40 @@ public class ColgramNewsFeedActivity extends BaseFragment
        ========================================================================= */
 
     private List<ChannelInfo> snapshotSubscribedChannelsFromMemory() {
-        Map<Long, ChannelInfo> byDialog = new LinkedHashMap<>();
+        final Map<Long, ChannelInfo> byDialog = new LinkedHashMap<>();
         try {
-            MessagesController mc = MessagesController.getInstance(currentAccount);
-            ArrayList<TLRPC.Dialog> dialogs = mc.getAllDialogs();
-            if (dialogs != null) {
-                ArrayList<TLRPC.Dialog> copy = new ArrayList<>(dialogs);
-                for (int i = 0; i < copy.size(); i++) {
-                    collectChannelFromDialog(mc, copy.get(i), byDialog);
-                }
+            final MessagesController mc = MessagesController.getInstance(currentAccount);
+            if (mc == null) {
+                return sortAndTrimChannels(byDialog);
             }
-            LongSparseArray<TLRPC.Dialog> dict = mc.dialogs_dict;
-            if (dict != null) {
-                for (int i = 0, n = dict.size(); i < n; i++) {
-                    collectChannelFromDialog(mc, dict.valueAt(i), byDialog);
+            Runnable collector = () -> {
+                ArrayList<TLRPC.Dialog> dialogs = mc.getAllDialogs();
+                if (dialogs != null) {
+                    ArrayList<TLRPC.Dialog> copy = new ArrayList<>(dialogs);
+                    for (int i = 0; i < copy.size(); i++) {
+                        collectChannelFromDialog(mc, copy.get(i), byDialog);
+                    }
                 }
+                LongSparseArray<TLRPC.Dialog> dict = mc.dialogs_dict;
+                if (dict != null) {
+                    for (int i = 0, n = dict.size(); i < n; i++) {
+                        collectChannelFromDialog(mc, dict.valueAt(i), byDialog);
+                    }
+                }
+            };
+            if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+                collector.run();
+            } else {
+                final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+                AndroidUtilities.runOnUIThread(() -> {
+                    try {
+                        collector.run();
+                    } catch (Throwable ignored) {
+                    } finally {
+                        latch.countDown();
+                    }
+                });
+                latch.await(1500L, java.util.concurrent.TimeUnit.MILLISECONDS);
             }
         } catch (Throwable ignored) {}
         return sortAndTrimChannels(byDialog);
@@ -7052,8 +7071,11 @@ public class ColgramNewsFeedActivity extends BaseFragment
         /* Strictly reuse off-UI pre-decoded BitmapDrawable — ZERO UI-thread bitmap decode during scroll! */
         Drawable thumb = item.cachedStrippedThumb != null ? item.cachedStrippedThumb : fallbackBg;
         Object owner = item.parentObject != null ? item.parentObject : item.parentMessage;
-        TLRPC.PhotoSize chosenPhotoSize = useCompactThumb ? item.compactSize : item.fullSize;
-        TLRPC.PhotoSize chosenDocThumb = useCompactThumb ? item.compactDocThumb : item.docThumb;
+        boolean saverOrMetered = !ApplicationLoader.isConnectedToWiFi()
+                && org.colgram.core.ColgramTrafficSaver.isSmartOrUltraSaverActive(iv.getContext());
+        boolean compactEff = useCompactThumb || saverOrMetered;
+        TLRPC.PhotoSize chosenPhotoSize = compactEff ? item.compactSize : item.fullSize;
+        TLRPC.PhotoSize chosenDocThumb = compactEff ? item.compactDocThumb : item.docThumb;
 
         if (item.photo != null && chosenPhotoSize != null) {
             ImageLocation loc = ImageLocation.getForPhoto(chosenPhotoSize, item.photo);
@@ -7061,7 +7083,8 @@ public class ColgramNewsFeedActivity extends BaseFragment
         } else if (item.document != null && chosenDocThumb != null) {
             ImageLocation loc = ImageLocation.getForDocument(chosenDocThumb, item.document);
             iv.setImage(loc, filter, thumb, owner);
-        } else if (item.document != null && (org.colgram.core.ColgramTrafficSaver.getMode(iv.getContext()) == org.colgram.core.ColgramTrafficSaver.MODE_OFF
+        } else if (item.document != null && ApplicationLoader.isConnectedToWiFi()
+                && (org.colgram.core.ColgramTrafficSaver.getMode(iv.getContext()) == org.colgram.core.ColgramTrafficSaver.MODE_OFF
                 || (org.colgram.core.ColgramTrafficSaver.getMode(iv.getContext()) == org.colgram.core.ColgramTrafficSaver.MODE_SMART
                         && item.document.mime_type != null
                         && item.document.mime_type.startsWith("image/")

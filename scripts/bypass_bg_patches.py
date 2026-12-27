@@ -2015,6 +2015,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             return true;
         }""",
         "ConnectionsManager.java gate updateDeviceLocked drop strictly on max-anonymity",
+        superseded_marker="// colgram-cg68-fw-ghost-online-drops",
     )
     _patch_eol_variants(
         eol_patch_fn,
@@ -3050,9 +3051,11 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
     }""",
         "MediaDataController.java upgrade reactions observer with bounded exponential retry",
     )
-    eol_patch_fn(
+    _safe_patch_eol_variants(
+        eol_patch_fn,
         media_dc,
-        """    public void preloadDefaultReactions() {
+        [
+            """    public void preloadDefaultReactions() {
         if (reactionsList == null || reactionsCacheGenerated || !LiteMode.isEnabled(LiteMode.FLAG_ANIMATED_EMOJI_REACTIONS)) {
             return;
         }
@@ -3073,6 +3076,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             preloadImage(ImageLocation.getForDocument(reaction.effect_animation), FileLoader.PRIORITY_LOW);
         }
     }""",
+        ],
         """    public void preloadDefaultReactions() {
         if (reactionsFallbackActive || reactionsList == null || reactionsCacheGenerated
                 || !LiteMode.isEnabled(LiteMode.FLAG_ANIMATED_EMOJI_REACTIONS)) {
@@ -3103,6 +3107,25 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         }
     }""",
         "MediaDataController.java null-guard preloadDefaultReactions",
+        superseded_marker="// colgram-cg68-skip-reaction-effect-saver",
+    )
+    eol_patch_fn(
+        media_dc,
+        """        for (int i = 0; i < N; i++) {
+            TLRPC.TL_availableReaction reaction = arrayList.get(i);
+            if (reaction != null && reaction.effect_animation != null) {
+                preloadImage(ImageLocation.getForDocument(reaction.effect_animation), FileLoader.PRIORITY_LOW);
+            }
+        }""",
+        """        for (int i = 0; i < N; i++) {
+            TLRPC.TL_availableReaction reaction = arrayList.get(i);
+            // colgram-cg68-skip-reaction-effect-saver
+            if (reaction != null && reaction.effect_animation != null
+                    && !org.colgram.core.ColgramTrafficSaver.isStrictDataSaverActive(ApplicationLoader.applicationContext)) {
+                preloadImage(ImageLocation.getForDocument(reaction.effect_animation), FileLoader.PRIORITY_LOW);
+            }
+        }""",
+        "MediaDataController.java skip optional reaction effect_animation in strict Data Saver (CG68)",
     )
     eol_patch_fn(
         media_dc,
@@ -8922,14 +8945,48 @@ def apply_post_cg35(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         eol_patch_fn,
         send_helper,
         [
+            """        // colgram-cg44-unordered-no-invoke-after
+        }, null, ConnectionsManager.RequestFlagCanCompress | (((req instanceof TLRPC.TL_messages_sendReaction) || (req instanceof TLRPC.TL_messages_editMessage) || (msgObj != null && msgObj.isAnyKindOfSticker())) ? 0 : ConnectionsManager.RequestFlagInvokeAfter) | ((req instanceof TLRPC.TL_messages_sendMessage || req instanceof TLRPC.TL_messages_sendMedia || req instanceof TLRPC.TL_messages_sendMultiMedia || req instanceof TLRPC.TL_messages_editMessage || req instanceof TLRPC.TL_messages_forwardMessages || req instanceof TLRPC.TL_messages_sendReaction) ? ConnectionsManager.RequestFlagNeedQuickAck : 0), ConnectionsManager.DEFAULT_DATACENTER_ID, ConnectionsManager.ConnectionTypeGeneric, true);""",
             """        }, null, ConnectionsManager.RequestFlagCanCompress | ConnectionsManager.RequestFlagInvokeAfter | ((req instanceof TLRPC.TL_messages_sendMessage || req instanceof TLRPC.TL_messages_sendMedia || req instanceof TLRPC.TL_messages_sendMultiMedia || req instanceof TLRPC.TL_messages_editMessage || req instanceof TLRPC.TL_messages_forwardMessages || req instanceof TLRPC.TL_messages_sendReaction) ? ConnectionsManager.RequestFlagNeedQuickAck : 0), ConnectionsManager.DEFAULT_DATACENTER_ID, ConnectionsManager.ConnectionTypeGeneric, true);""",
             """        }, ConnectionsManager.RequestFlagCanCompress | ConnectionsManager.RequestFlagInvokeAfter | (req instanceof TLRPC.TL_messages_sendMessage ? ConnectionsManager.RequestFlagNeedQuickAck : 0));""",
             """        }, null, ConnectionsManager.RequestFlagCanCompress | ConnectionsManager.RequestFlagInvokeAfter);""",
         ],
         """        // colgram-cg44-unordered-no-invoke-after
-        }, null, ConnectionsManager.RequestFlagCanCompress | (((req instanceof TLRPC.TL_messages_sendReaction) || (req instanceof TLRPC.TL_messages_editMessage) || (msgObj != null && msgObj.isAnyKindOfSticker())) ? 0 : ConnectionsManager.RequestFlagInvokeAfter) | ((req instanceof TLRPC.TL_messages_sendMessage || req instanceof TLRPC.TL_messages_sendMedia || req instanceof TLRPC.TL_messages_sendMultiMedia || req instanceof TLRPC.TL_messages_editMessage || req instanceof TLRPC.TL_messages_forwardMessages || req instanceof TLRPC.TL_messages_sendReaction) ? ConnectionsManager.RequestFlagNeedQuickAck : 0), ConnectionsManager.DEFAULT_DATACENTER_ID, ConnectionsManager.ConnectionTypeGeneric, true);""",
-        "SendMessagesHelper.java omit RequestFlagInvokeAfter for unordered reactions/edits/stickers (CG44)",
-        superseded_marker="// colgram-cg44-unordered-no-invoke-after",
+        // colgram-cg68-keep-invoke-after-edits-stickers
+        }, null, ConnectionsManager.RequestFlagCanCompress | ((req instanceof TLRPC.TL_messages_sendReaction) ? 0 : ConnectionsManager.RequestFlagInvokeAfter) | ((req instanceof TLRPC.TL_messages_sendMessage || req instanceof TLRPC.TL_messages_sendMedia || req instanceof TLRPC.TL_messages_sendMultiMedia || req instanceof TLRPC.TL_messages_editMessage || req instanceof TLRPC.TL_messages_forwardMessages || req instanceof TLRPC.TL_messages_sendReaction) ? ConnectionsManager.RequestFlagNeedQuickAck : 0), ConnectionsManager.DEFAULT_DATACENTER_ID, ConnectionsManager.ConnectionTypeGeneric, true);""",
+        "SendMessagesHelper.java omit RequestFlagInvokeAfter only for unordered reactions (keep edit/sticker PTS ordered) (CG68)",
+        superseded_marker="// colgram-cg68-keep-invoke-after-edits-stickers",
+    )
+
+    # CG68: Advance PTS immediately on stageQueue in SendMessagesHelper before bouncing to UI thread.
+    _safe_patch_eol_variants(
+        eol_patch_fn,
+        send_helper,
+        [
+            """            } else {
+                AndroidUtilities.runOnUIThread(() -> {
+
+                    boolean currentSchedule = scheduled;
+                    boolean isSentError = false;
+                    if (error == null) {
+                        final int oldId = newMsgObj.id;""",
+        ],
+        """            } else {
+                // colgram-cg68-early-send-pts
+                if (error == null && response instanceof TLRPC.TL_updateShortSentMessage) {
+                    final TLRPC.TL_updateShortSentMessage colgramEarlyRes = (TLRPC.TL_updateShortSentMessage) response;
+                    if (colgramEarlyRes.pts > 0) {
+                        Utilities.stageQueue.postRunnable(() -> getMessagesController().processNewDifferenceParams(-1, colgramEarlyRes.pts, colgramEarlyRes.date, colgramEarlyRes.pts_count));
+                    }
+                }
+                AndroidUtilities.runOnUIThread(() -> {
+
+                    boolean currentSchedule = scheduled;
+                    boolean isSentError = false;
+                    if (error == null) {
+                        final int oldId = newMsgObj.id;""",
+        "SendMessagesHelper.java advance PTS on stageQueue before UI bounce (CG68)",
+        superseded_marker="// colgram-cg68-early-send-pts",
     )
 
     # 2. MessagesStorage.java: skip colgramPreFilterSpamMentions & incoming plugin dispatch on outgoing-only putMessages batches.

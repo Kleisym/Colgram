@@ -406,13 +406,24 @@ public final class ColgramColemailerTest {
                         java.util.Arrays.asList("Александр", "alex_dev"))),
                 "Token prefix Алекс -> Александр must remain legitimate PING_NAME");
 
-        // 2. Mass mentions: >=3 totalMentions OR @all/@everyone/@все
+        // 2. Mass mentions: CG68 scores 3 visible mentions as additive +45; >=5 total or @all/@everyone is hard
         List<ColgramSpamGuard.MentionTarget> threeMentions = java.util.Arrays.asList(
                 new ColgramSpamGuard.MentionTarget(0L, "", 0, 4),
                 new ColgramSpamGuard.MentionTarget(0L, "", 5, 4),
                 new ColgramSpamGuard.MentionTarget(0L, "", 10, 4));
-        check(ColgramSpamGuard.hasHiddenOrMassMentionEntity("@aaa @bbb @ccc привет", threeMentions),
-                "totalMentions == 3 must trigger hasHiddenOrMassMentionEntity");
+        ColgramSpamGuard.MentionAnalysis threeAnalysis =
+                ColgramSpamGuard.analyzeMentionEntities("@aaa @bbb @ccc привет", threeMentions);
+        check(!threeAnalysis.isHardMassOrHidden && threeAnalysis.additiveScore == 45,
+                "totalMentions == 3 must give additive +45 (not hard delete), got hard="
+                        + threeAnalysis.isHardMassOrHidden + " add=" + threeAnalysis.additiveScore);
+        List<ColgramSpamGuard.MentionTarget> fiveMentions = java.util.Arrays.asList(
+                new ColgramSpamGuard.MentionTarget(0L, "", 0, 4),
+                new ColgramSpamGuard.MentionTarget(0L, "", 5, 4),
+                new ColgramSpamGuard.MentionTarget(0L, "", 10, 4),
+                new ColgramSpamGuard.MentionTarget(0L, "", 15, 4),
+                new ColgramSpamGuard.MentionTarget(0L, "", 20, 4));
+        check(ColgramSpamGuard.hasHiddenOrMassMentionEntity("@aaa @bbb @ccc @ddd @eee привет", fiveMentions),
+                "totalMentions == 5 must trigger hasHiddenOrMassMentionEntity");
         check(ColgramSpamGuard.hasHiddenOrMassMentionEntity("Внимание @all @everyone заходите", Collections.emptyList()),
                 "@all / @everyone tags must trigger hasHiddenOrMassMentionEntity");
 

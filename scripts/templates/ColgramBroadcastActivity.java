@@ -4106,9 +4106,10 @@ public class ColgramBroadcastActivity extends BaseFragment {
             if (run) {
                 if (pulseAnim == null) {
                     lastPulseFrameMs = 0L;
+                    // CG68: Single-shot pulse on state change instead of INFINITE loop (0fps idle).
                     pulseAnim = ValueAnimator.ofFloat(0f, 1f);
-                    pulseAnim.setDuration(1800L);
-                    pulseAnim.setRepeatCount(ValueAnimator.INFINITE);
+                    pulseAnim.setDuration(900L);
+                    pulseAnim.setRepeatCount(0);
                     pulseAnim.setInterpolator(new LinearInterpolator());
                     pulseAnim.addUpdateListener(a -> {
                         Context c = getContext();
@@ -4120,12 +4121,22 @@ public class ColgramBroadcastActivity extends BaseFragment {
                         }
                         long stepMs = Math.max(33L, org.colgram.core.ColgramOptimizer.cachedUiMotionFrameIntervalMs(c));
                         long nowMs = android.os.SystemClock.uptimeMillis();
-                        if (nowMs - lastPulseFrameMs < stepMs) {
+                        if (nowMs - lastPulseFrameMs < stepMs && (float) a.getAnimatedValue() < 0.99f) {
                             return;
                         }
                         lastPulseFrameMs = nowMs;
                         pulsePhase = (float) a.getAnimatedValue();
                         invalidate();
+                    });
+                    pulseAnim.addListener(new android.animation.AnimatorListenerAdapter() {
+                        @Override
+                        public void onAnimationEnd(android.animation.Animator animation) {
+                            if (pulseAnim == animation) {
+                                pulseAnim = null;
+                                pulsePhase = 0f;
+                                invalidate();
+                            }
+                        }
                     });
                     pulseAnim.start();
                 }

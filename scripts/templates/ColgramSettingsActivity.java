@@ -388,6 +388,10 @@ public class ColgramSettingsActivity extends BaseFragment {
             boolean richAllowed = pollCtx == null || org.colgram.core.ColgramOptimizer.snapshotMotionState(pollCtx);
             boolean pendingNetOp = warpOperationsGate.isPending()
                     || org.colgram.core.ColgramWarpTunnel.isReconnecting();
+            // CG68: Gate 5s network status poll to HUB / NETWORK screens or active WARP transitions.
+            if (category != CATEGORY_HUB && category != CATEGORY_NETWORK && !pendingNetOp) {
+                return;
+            }
             if (!richAllowed && category != CATEGORY_NETWORK && !pendingNetOp) {
                 return;
             }
@@ -1917,7 +1921,10 @@ public class ColgramSettingsActivity extends BaseFragment {
             }
         }
         uiHandler.removeCallbacks(refreshVisibleNetworkState);
-        if (!org.telegram.messenger.ApplicationLoader.mainInterfacePaused) {
+        boolean needNetPoll = category == CATEGORY_HUB || category == CATEGORY_NETWORK
+                || warpOperationsGate.isPending()
+                || org.colgram.core.ColgramWarpTunnel.isReconnecting();
+        if (needNetPoll && !org.telegram.messenger.ApplicationLoader.mainInterfacePaused) {
             uiHandler.postDelayed(refreshVisibleNetworkState, NETWORK_STATE_POLL_INTERVAL_MS);
         }
     }

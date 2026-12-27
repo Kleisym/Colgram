@@ -463,9 +463,14 @@ public final class ColgramNativeDesync {
 
         if (looksTls) {
             if (tlsRecordSplit) {
-                byte[][] recs = sniPlusOne
-                        ? ColgramTlsMimic.splitTlsRecordAtSniAndSld(work, 1)
-                        : ColgramTlsMimic.splitTlsRecordAtSni(work, 2);
+                // CG68: Make native kernel desync Post-Quantum ML-KEM aware so DISORDER/FAKE_TTL/MULTI_SPLIT
+                // split inside <=1280B MTU records and cover the SNI record on Android 14+ Chrome/YouTube.
+                boolean isPq = ColgramDpiBypass.isPostQuantumOrPskClientHello(work, work.length);
+                byte[][] recs = isPq
+                        ? ColgramDpiBypass.splitPostQuantumAndPskTlsRecords(work, work.length)
+                        : (sniPlusOne
+                                ? ColgramTlsMimic.splitTlsRecordAtSniAndSld(work, 1)
+                                : ColgramTlsMimic.splitTlsRecordAtSni(work, 2));
                 if (recs != null && recs.length >= 2) {
                     int totalLen = 0;
                     for (byte[] rec : recs) totalLen += rec.length;
@@ -477,6 +482,16 @@ public final class ColgramNativeDesync {
                     }
                     work = combined;
                     split1 = recs[0].length;
+                    if (isPq && recs.length >= 3 && split1 < 110) {
+                        int acc = 0;
+                        for (int r = 0; r < recs.length - 1; r++) {
+                            acc += recs[r].length;
+                            if (acc >= 110) {
+                                split1 = acc;
+                                break;
+                            }
+                        }
+                    }
                 } else {
                     int[] sni = ColgramTlsMimic.findTlsSniSpan(work, work.length);
                     if (sni != null) {

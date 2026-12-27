@@ -934,6 +934,18 @@ public final class ColgramCryoPulse {
         }
     }
 
+    public static void unregisterNetworkCallback(final Context app) {
+        if (app == null || Build.VERSION.SDK_INT < 24) return;
+        Object raw = defaultNetworkCallbackRef;
+        defaultNetworkCallbackRef = null;
+        networkCallbackRegistered.set(false);
+        if (!(raw instanceof ConnectivityManager.NetworkCallback)) return;
+        try {
+            ConnectivityManager cm = (ConnectivityManager) app.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm != null) cm.unregisterNetworkCallback((ConnectivityManager.NetworkCallback) raw);
+        } catch (Throwable ignored) {}
+    }
+
     private static void updateNetworkCapabilities(ConnectivityManager cm, Network network, boolean fallbackOnline) {
         boolean online = fallbackOnline;
         boolean unmetered = currentSnapshot.unmeteredNetwork;
