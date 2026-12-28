@@ -22,7 +22,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Autonomous orchestrator for Koliti:
- * - Single flagship custom-tuned model (Koliti Core 4B: Qwen3.5 Hybrid Gated DeltaNet + Vision)
+ * - Single flagship custom-tuned model (Koliti Core v3 (Qwen3.5-2B): Hybrid Gated DeltaNet + Vision)
  * - Zero-manual-choice Intent Planner (web synthesis, chat RAG, vision, draft insertion, in-app actions)
  * - Grounded anti-hallucination sampling + web distillation (never dumps raw scraped junk)
  * - Adaptive RAM, quantized KV cache, FlashAttention & thermal thread governor
@@ -662,7 +662,7 @@ public final class ColgramAiEngine {
                 ColgramAiConfig.isNexusSamDraftEnabled(ctx),
                 ColgramAiConfig.isNexusGuardEnabled(ctx),
                 ColgramAiConfig.isNexusDiskVaultEnabled(ctx),
-                64
+                96
         );
     }
 
@@ -1217,9 +1217,12 @@ public final class ColgramAiEngine {
 
         boolean isSongAsk = !st.remoteTargetOverride && !effectiveLocalDraft
                 && ColgramKolitiVoice.isSingSongRequest(req.userQuery);
-        // Always keep the native <tools> guide active in standard chat mode: 100% KV prefix reuse + reliable tool calls.
+        // Keep the warmed base system prompt byte-identical on casual/knowledge/auto-searched turns;
+        // attach the compact <tools> guide only when tools may be needed (both cache independently in L1 2-slot + L2 vault).
         boolean standardChatMode = plan.resolvedMode != ColgramAiContextEngine.AssistantMode.PLUGIN;
-        boolean needToolGuide = standardChatMode;
+        boolean needToolGuide = standardChatMode
+                && (ColgramAiAgentTools.queryAllowsToolCalls(req.userQuery, st.remoteTargetOverride, st.includeDirectory)
+                || (plan.shouldSearchWeb && !hasWebCtx));
         st.allowTools = standardChatMode;
         st.hadVision = !processedImagePaths.isEmpty();
         st.sessionId = req.sessionId != null ? req.sessionId : "";
@@ -1352,23 +1355,23 @@ public final class ColgramAiEngine {
         int repPen100;
         float clampedUserTemp = Math.max(0.15f, Math.min(1.10f, st.baseTemp));
         if (useThinkingThisStep) {
-            temp = st.strictGrounded ? Math.min(clampedUserTemp, 0.58f) : clampedUserTemp;
-            topP = 0.95f;
-            presencePenalty = 0.45f;
-            dryMultiplier = 0.50f;
+            temp = st.strictGrounded ? Math.min(clampedUserTemp, 0.50f) : Math.min(clampedUserTemp, 0.60f);
+            topP = 0.92f;
+            presencePenalty = 0.25f;
+            dryMultiplier = 0.25f;
             repPen100 = 102;
         } else if (st.strictGrounded || step > 0) {
-            temp = Math.min(clampedUserTemp, 0.58f);
+            temp = Math.min(clampedUserTemp, 0.45f);
             topP = 0.88f;
-            presencePenalty = 0.85f;
-            dryMultiplier = 0.65f;
-            repPen100 = 104;
+            presencePenalty = 0.30f;
+            dryMultiplier = 0.25f;
+            repPen100 = 103;
         } else {
-            temp = clampedUserTemp;
-            topP = 0.88f;
-            presencePenalty = 1.15f;
-            dryMultiplier = 0.70f;
-            repPen100 = 105;
+            temp = Math.min(clampedUserTemp, 0.55f);
+            topP = 0.90f;
+            presencePenalty = 0.35f;
+            dryMultiplier = 0.25f;
+            repPen100 = 103;
         }
         int softLim = useThinkingThisStep ? st.thinkSoftLimit : -1;
         int hardLim = useThinkingThisStep ? st.thinkHardLimit : -1;
@@ -1414,9 +1417,9 @@ public final class ColgramAiEngine {
         if (step == 0 && stepText.isEmpty() && useThinkingThisStep && !cancelled.get()) {
             String retryRaw = runNativeGenerationStep(
                     reqId, st.sessionId, st.sysPrompt, stepHistory, st.currentStepPrompt, stepImgs,
-                    640, -1, -1, st.strictGrounded ? Math.min(clampedUserTemp, 0.58f) : clampedUserTemp,
-                    0.88f, st.strictGrounded ? 104 : 105,
-                    st.strictGrounded ? 0.85f : 1.15f, st.strictGrounded ? 0.65f : 0.70f,
+                    640, -1, -1, st.strictGrounded ? Math.min(clampedUserTemp, 0.45f) : Math.min(clampedUserTemp, 0.55f),
+                    st.strictGrounded ? 0.88f : 0.90f, 103,
+                    st.strictGrounded ? 0.30f : 0.35f, 0.25f,
                     false, st.showThinking, listener, streamedVisibleThisStep);
             if (!cancelled.get() && retryRaw != null) {
                 effectiveStepRaw = retryRaw;
@@ -1432,7 +1435,7 @@ public final class ColgramAiEngine {
             String retryRaw = runNativeGenerationStep(
                     reqId, st.sessionId, st.sysPrompt, null, st.currentStepPrompt, stepImgs,
                     640, -1, -1, Math.max(0.65f, Math.min(1.05f, clampedUserTemp + 0.08f)),
-                    0.90f, 105, 1.15f, 0.70f, false, st.showThinking, listener, streamedVisibleThisStep);
+                    0.90f, 104, 0.65f, 0.45f, false, st.showThinking, listener, streamedVisibleThisStep);
             if (!cancelled.get() && retryRaw != null) {
                 String retried = ColgramAiContextEngine.stripThinkingTags(retryRaw, st.showThinking, false);
                 if (!retried.isEmpty()) {

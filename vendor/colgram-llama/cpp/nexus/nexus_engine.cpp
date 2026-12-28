@@ -45,7 +45,7 @@
 namespace nexus::engine {
 namespace {
 
-constexpr uint32_t kNxkvVersion = 3u;
+constexpr uint32_t kNxkvVersion = 4u;
 constexpr uint32_t kPageSize = 16u;
 
 #pragma pack(push, 1)
@@ -142,7 +142,7 @@ long read_sysfs_long(const std::string& path) {
 }
 #endif
 
-Topology detect_topology(int32_t requested_threads) {
+Topology detect_topology(int32_t requested_threads, bool heavy_4b_model = false) {
     Topology t;
     const int32_t online = std::max<int32_t>(1, static_cast<int32_t>(std::thread::hardware_concurrency()));
 #if !defined(_WIN32)
@@ -201,10 +201,12 @@ Topology detect_topology(int32_t requested_threads) {
         t.decode_threads = std::clamp<int32_t>(requested_threads, 1, online);
         t.pin_big = !t.big_cores.empty() && t.decode_threads <= static_cast<int32_t>(t.big_cores.size());
     } else if (!t.big_cores.empty()) {
-        // On 2-big + 6-little mobile SoCs (e.g. Helio G99 mt6789), 6 threads (2 big + 4 little)
-        // measurably beat 2 big cores across ALL M=1 ops for 4B-class K-quant models (~10% faster decode).
+        // On 2-big + 6-little mobile SoCs (e.g. Helio G99 mt6789):
+        // - Qwen3.5-2B Q4_0 empirically peaks at 4 threads (5.8 tok/s, 6.2s cold vs 5.1 tok/s @2t, 5.5 tok/s @6t)
+        //   while leaving 4 little cores free for Android UI/RenderThread.
+        // - Heavy 4B+ K-quant models use 6 threads.
         if (t.big_cores.size() <= 2u && online >= 8) {
-            t.decode_threads = 6;
+            t.decode_threads = heavy_4b_model ? 6 : 4;
             t.pin_big = false;
         } else {
             t.decode_threads = std::clamp<int32_t>(static_cast<int32_t>(t.big_cores.size()), 2, 4);
@@ -853,7 +855,8 @@ bool NexusEngine::finalize_init_locked(
     }
 
     // Configure big.LITTLE threadpool topology
-    const Topology topo = detect_topology(n_threads);
+    const bool heavy_4b = (n_embd_ >= 2560u || n_layer_ >= 32u);
+    const Topology topo = detect_topology(n_threads, heavy_4b);
     decode_threads_ = topo.decode_threads;
     batch_threads_ = topo.batch_threads;
     pin_big_ = topo.pin_big;
@@ -969,10 +972,6 @@ void NexusEngine::serialize_state(std::vector<uint8_t>& out) const {
                 append_bytes(out, kv.k_sc.data() + slot_base * ng, static_cast<size_t>(used_pages) * kv.page_size * ng * 2u);
                 append_bytes(out, kv.v_sc.data() + slot_base * ng, static_cast<size_t>(used_pages) * kv.page_size * ng * 2u);
             }
-            append_bytes(out, kv.k_means.data() + hp_base * kv.head_dim, static_cast<size_t>(used_pages) * kv.head_dim * 4u);
-            append_bytes(out, kv.r_pages.data() + hp_base, static_cast<size_t>(used_pages) * 4u);
-            append_bytes(out, kv.k_mins.data() + hp_base * kv.head_dim, static_cast<size_t>(used_pages) * kv.head_dim * 4u);
-            append_bytes(out, kv.k_maxs.data() + hp_base * kv.head_dim, static_cast<size_t>(used_pages) * kv.head_dim * 4u);
         }
         append_bytes(out, &kv.cur_len, sizeof(kv.cur_len));
         append_bytes(out, kv.k_cur_f32.data(), kv.k_cur_f32.size() * 4u);
@@ -1014,11 +1013,8 @@ bool NexusEngine::deserialize_state(const uint8_t* data, size_t size, uint32_t e
                 if (!read_bytes(cur, end, kv.k_sc.data() + slot_base * ng, static_cast<size_t>(used_pages) * kv.page_size * ng * 2u)) return false;
                 if (!read_bytes(cur, end, kv.v_sc.data() + slot_base * ng, static_cast<size_t>(used_pages) * kv.page_size * ng * 2u)) return false;
             }
-            if (!read_bytes(cur, end, kv.k_means.data() + hp_base * kv.head_dim, static_cast<size_t>(used_pages) * kv.head_dim * 4u)) return false;
-            if (!read_bytes(cur, end, kv.r_pages.data() + hp_base, static_cast<size_t>(used_pages) * 4u)) return false;
-            if (!read_bytes(cur, end, kv.k_mins.data() + hp_base * kv.head_dim, static_cast<size_t>(used_pages) * kv.head_dim * 4u)) return false;
-            if (!read_bytes(cur, end, kv.k_maxs.data() + hp_base * kv.head_dim, static_cast<size_t>(used_pages) * kv.head_dim * 4u)) return false;
         }
+        std::fill(kv.r_pages.begin(), kv.r_pages.end(), 0.0f);
         if (!read_bytes(cur, end, &kv.cur_len, 4)) return false;
         if (!read_bytes(cur, end, kv.k_cur_f32.data(), kv.k_cur_f32.size() * 4u)) return false;
         if (!read_bytes(cur, end, kv.v_cur_f32.data(), kv.v_cur_f32.size() * 4u)) return false;
@@ -1047,7 +1043,7 @@ void NexusEngine::save_sys_snapshot(const std::vector<int32_t>& tokens) {
     snap.tokens = tokens;
     serialize_state(snap.state_blob);
     snap.lru_stamp = ++lru_clock_;
-    if (snap.state_blob.size() > 64ULL * 1024ULL * 1024ULL) return;
+    if (snap.state_blob.size() > 128ULL * 1024ULL * 1024ULL) return;
     if (sys_snapshots_.size() >= max_slots) {
         auto victim = std::min_element(sys_snapshots_.begin(), sys_snapshots_.end(),
                                        [](const auto& a, const auto& b) { return a.lru_stamp < b.lru_stamp; });
@@ -1062,7 +1058,7 @@ void NexusEngine::save_turn_snapshot(const std::vector<int32_t>& tokens) {
     turn_snapshot_.tokens = tokens;
     serialize_state(turn_snapshot_.state_blob);
     turn_snapshot_.lru_stamp = ++lru_clock_;
-    if (turn_snapshot_.state_blob.size() > 64ULL * 1024ULL * 1024ULL) {
+    if (turn_snapshot_.state_blob.size() > 128ULL * 1024ULL * 1024ULL) {
         turn_snapshot_.clear();
     }
 }
@@ -1214,7 +1210,7 @@ uint32_t NexusEngine::try_restore_vault(const std::string& key, const std::vecto
         return 0u;
     }
     if (std::memcmp(hdr.magic, "NXKV", 4) != 0 || hdr.version != kNxkvVersion
-            || hdr.model_hash != model_hash_ || hdr.raw_bytes == 0u || hdr.raw_bytes > 64ULL * 1024ULL * 1024ULL) {
+            || hdr.model_hash != model_hash_ || hdr.raw_bytes == 0u || hdr.raw_bytes > 128ULL * 1024ULL * 1024ULL) {
         std::fclose(fp);
         std::remove(path.c_str());
         return 0u;
@@ -2360,6 +2356,10 @@ int32_t NexusEngine::generate(
         rng_state_ = seed32 ? seed32 : 0x9E3779B9u;
     }
     const auto t0 = std::chrono::steady_clock::now();
+#if !defined(_WIN32)
+    struct rusage ru0{};
+    ::getrusage(RUSAGE_SELF, &ru0);
+#endif
 
     // Collect ONLY prior assistant tokens (NEVER current user/web facts!) for DRY & presence penalties.
     std::vector<int32_t> assistant_tokens;
@@ -2599,6 +2599,7 @@ int32_t NexusEngine::generate(
     int32_t generated = 0;
     bool aborted = false;
     bool guard_stop = false;
+    const char* stop_reason = "max";
     bool first_vis_recorded = false;
     auto t_first_vis = t_prefill_end;
 
@@ -2624,6 +2625,7 @@ int32_t NexusEngine::generate(
                     if (!std::isfinite(hv)) {
                         guard_triggers_.fetch_add(1u, std::memory_order_relaxed);
                         guard_stop = true;
+                        stop_reason = "guard";
                         set_error("NEXUS DegenerationGuard detected invalid hidden state");
                         break;
                     }
@@ -2644,16 +2646,17 @@ int32_t NexusEngine::generate(
                 if (!gr.ok) {
                     guard_triggers_.fetch_add(1u, std::memory_order_relaxed);
                     guard_stop = true;
+                    stop_reason = "guard";
                     set_error("NEXUS DegenerationGuard detected invalid logits");
                     break;
                 }
             }
             tok = sample_token(logits.data(), assistant_tokens, params);
         }
-        if (tok_.is_eog(tok)) break;
+        if (tok_.is_eog(tok)) { stop_reason = "eog"; break; }
 
         const std::string piece = tok_.decode_piece(tok, true);
-        if (piece == "<|im_end|>" || piece == "<|endoftext|>" || piece == "<|eot_id|>" || piece == "<|im_start|>") break;
+        if (piece == "<|im_end|>" || piece == "<|endoftext|>" || piece == "<|eot_id|>" || piece == "<|im_start|>") { stop_reason = "stop_tok"; break; }
 
         if (guard_enabled_.load(std::memory_order_relaxed) && guard_) {
             NexusGuardResult gr{};
@@ -2662,6 +2665,7 @@ int32_t NexusEngine::generate(
             if (!gr.ok) {
                 guard_triggers_.fetch_add(1u, std::memory_order_relaxed);
                 guard_stop = true;
+                stop_reason = "guard";
                 break;
             }
         }
@@ -2677,6 +2681,7 @@ int32_t NexusEngine::generate(
             pending_utf8.clear();
             const size_t safe = utf8_complete_prefix_len(before);
             if (safe > 0u) emit(before.substr(0, safe));
+            stop_reason = "stop_tag";
             break;
         }
         if (!saw_think_close && tail_win.find("</think>") != std::string::npos) {
@@ -2695,7 +2700,7 @@ int32_t NexusEngine::generate(
         if (ready > 0u) {
             const std::string chunk = pending_utf8.substr(0, ready);
             pending_utf8.erase(0, ready);
-            if (!emit(chunk)) break;
+            if (!emit(chunk)) { stop_reason = "abort"; break; }
         }
 
         ++generated;
@@ -2703,7 +2708,10 @@ int32_t NexusEngine::generate(
         assistant_tokens.push_back(tok);
         if (!had_vision) cached_tokens_.push_back(tok);
 
-        if (generated >= budget || cancel_flag_.load(std::memory_order_relaxed)) break;
+        if (generated >= budget || cancel_flag_.load(std::memory_order_relaxed)) {
+            if (cancel_flag_.load(std::memory_order_relaxed)) stop_reason = "cancel";
+            break;
+        }
 
         // Decode next token into KV+SSM state (exact M-RoPE continuation via next_mpos)
         nexus::ops::dequant_row_f32(tok_embd_.qtype, tok_embd_.data, static_cast<uint64_t>(tok), n_embd_, tok_embd_buf.data());
@@ -2747,9 +2755,14 @@ int32_t NexusEngine::generate(
                 tail_win += close_tag;
                 saw_think_close = true;
                 emergency_think_active = false;
-                if (!emit(close_tag)) break;
+                if (!emit(close_tag)) { stop_reason = "abort"; break; }
             }
         }
+    }
+    if (cancel_flag_.load(std::memory_order_relaxed) && std::strcmp(stop_reason, "max") == 0) {
+        stop_reason = "cancel";
+    } else if (static_cast<int32_t>(cur_pos_) >= n_ctx_ - 2 && generated < budget && std::strcmp(stop_reason, "max") == 0) {
+        stop_reason = "ctx";
     }
 
     if (!pending_utf8.empty() && !aborted && !guard_stop && !cancel_flag_.load(std::memory_order_relaxed)) {
@@ -2780,6 +2793,12 @@ int32_t NexusEngine::generate(
     }
 
     const auto t_end = std::chrono::steady_clock::now();
+    long majflt_delta = 0L;
+#if !defined(_WIN32)
+    struct rusage ru1{};
+    ::getrusage(RUSAGE_SELF, &ru1);
+    majflt_delta = std::max<long>(0L, ru1.ru_majflt - ru0.ru_majflt);
+#endif
     const double prefill_ms = std::chrono::duration<double, std::milli>(t_prefill_end - t0).count();
     const double ttft_ms = std::chrono::duration<double, std::milli>((first_vis_recorded ? t_first_vis : t_end) - t0).count();
     const double gen_sec = std::max(0.001, std::chrono::duration<double>(t_end - t_prefill_end).count());
@@ -2793,9 +2812,12 @@ int32_t NexusEngine::generate(
     std::ostringstream ts;
     ts << std::fixed << std::setprecision(1)
        << "NEXUS reuse " << initial_reused << "tok"
+       << " | ptoks " << prompt_toks.size()
        << " | prefill " << prefill_ms << "ms"
        << " | ttft " << ttft_ms << "ms"
-       << " | gen " << generated << " tok (" << tps << " tok/s)";
+       << " | gen " << generated << " tok (" << tps << " tok/s)"
+       << " | stop=" << stop_reason
+       << " | majflt=" << majflt_delta;
     if (guard_stop) ts << " | guard";
     set_timings(ts.str());
     if (out_timings) *out_timings = ts.str();

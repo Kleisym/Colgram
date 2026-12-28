@@ -464,8 +464,8 @@ public class ColgramVersionsActivity extends BaseFragment {
 
         rows.add(new Row(0, "Сборки Colgram (установить)", null, null, null, null));
         if (!isKolitiFlavor()) {
-            rows.add(new Row(4, "Скачать Koliti AI (Qwen3.5-4B)",
-                    "Полная сборка с офлайн ИИ Qwen3.5-4B + Vision (1.95 ГБ) · 4 потока + SHA-256",
+            rows.add(new Row(4, "Скачать Koliti AI (Qwen3.5-2B)",
+                    "Полная сборка с офлайн ИИ Qwen3.5-2B + Vision (1.55 ГБ) · 4 потока + SHA-256",
                     false, ACTION_DOWNLOAD_KOLITI, null, null, null, null, null));
         }
         if (releasesLoading) {
@@ -582,8 +582,8 @@ public class ColgramVersionsActivity extends BaseFragment {
             return;
         }
         String shaUrl = ColgramUpdatePolicy.buildGithubReleaseAssetUrl(repo, tag, apkName + ".sha256");
-        Row kolitiRow = new Row(2, "Koliti AI " + tag + " (Qwen3.5-4B)",
-                "Полная сборка с офлайн ИИ Qwen3.5-4B + Vision · 4 потока + SHA-256",
+        Row kolitiRow = new Row(2, "Koliti AI " + tag + " (Qwen3.5-2B)",
+                "Полная сборка с офлайн ИИ Qwen3.5-2B + Vision · 4 потока + SHA-256",
                 false, ACTION_NONE, apkUrl, null, shaUrl, -1L, tag,
                 "https://github.com/" + repo + "/releases/tag/" + tag);
         downloadAndInstall(kolitiRow);
@@ -1433,8 +1433,8 @@ public class ColgramVersionsActivity extends BaseFragment {
             } else if (vt == 11) {
                 ColgramUiKit.KolitiTipBannerCell tipCell = (ColgramUiKit.KolitiTipBannerCell) holder.itemView;
                 String editionHint = isKolitiFlavor()
-                        ? "У вас редакция Koliti AI (Qwen3.5-4B · NEXUS v40). Обновления качаются в 4 потока с проверкой SHA-256 без потери чатов."
-                        : "У вас лёгкая «Основная» редакция без весов ИИ. Нажмите «Скачать Koliti AI (Qwen3.5-4B)» ниже, чтобы перейти на версию с офлайн ИИ напрямую из GitHub.";
+                        ? "У вас редакция Koliti AI (Qwen3.5-2B · NEXUS v40). Обновления качаются в 4 потока с проверкой SHA-256 без потери чатов."
+                        : "У вас лёгкая «Основная» редакция без весов ИИ. Нажмите «Скачать Koliti AI (Qwen3.5-2B)» ниже, чтобы перейти на версию с офлайн ИИ напрямую из GitHub.";
                 tipCell.bind(
                         "Подсказка Колити · Основная vs Koliti AI",
                         editionHint,

@@ -653,36 +653,33 @@ public final class ColgramAiContextEngine {
             return "Ты — Koliti, опытный Python-архитектор плагинов Colgram.\n" + ColgramAiAgentTools.pluginAuthoringGuide();
         }
         // Stable byte-identical persona + native <tools> guide across standard chat turns for 100% KV+SSM prefix reuse.
-        String base = "Ты — Koliti, живой и умный ассистент внутри Colgram. "
-                + "Отвечай на языке пользователя естественно, точно и по делу. "
-                + "Не используй шаблонные приветствия вроде «Приветствую, коллега!», не представляйся заново и не задавай анкет из нумерованных вопросов на обычное приветствие. "
-                + "Опирайся на строку [Текущая дата и время: ...] из сообщения пользователя — не придумывай старый год (2024/2025). "
-                + "Не угадывай актуальные курсы, цены, погоду или новости до поиска — сразу вызывай WEB_SEARCH. "
-                + "Если просят отправить или написать сообщение в чат (в том числе «Избранное»), обязательно вызывай SEND_TO_CHAT. "
+        String base = "Ты — Koliti, дружелюбный и умный ассистент в Telegram-клиенте Colgram. "
+                + "Отвечай на языке пользователя естественно, грамотно и по делу. "
+                + "Опирайся на строку [Текущая дата и время: ...] из сообщения пользователя. "
                 + "Не повторяй прошлые ответы. Формулы пиши в $...$, для черновика верни ТОЛЬКО готовый текст.";
         if (!includeToolGuide) {
             return base;
         }
-        return base + "\nДоступные инструменты (вызывай ТОЛЬКО когда это реально нужно, иначе отвечай обычным текстом):\n"
+        return base + "\nИнструменты (вызывай ТОЛЬКО при необходимости):\n"
                 + "<tools>\n"
-                + "- WEB_SEARCH [query]: поиск свежих курсов, погоды, новостей и фактов\n"
-                + "- GET_DATETIME(): текущие дата, день недели и время\n"
-                + "- FETCH_URL [url]: чтение веб-страницы\n"
-                + "- SEND_TO_CHAT [target, text]: отправить сообщение в чат\n"
-                + "- DRAFT_TO_CHAT [target, text]: вставить черновик в поле ввода чата\n"
-                + "- READ_CHAT [target, count]: прочитать последние сообщения чата\n"
-                + "- SEARCH_MESSAGES [query, target]: поиск по переписке\n"
-                + "- LIST_CHATS: список доступных чатов\n"
+                + "- WEB_SEARCH [query]: свежие курсы, погода, новости\n"
+                + "- GET_DATETIME(): дата и время\n"
+                + "- FETCH_URL [url]: чтение ссылки\n"
+                + "- SEND_TO_CHAT [target, text]: отправить в чат\n"
+                + "- DRAFT_TO_CHAT [target, text]: черновик в чат\n"
+                + "- READ_CHAT [target, count]: прочитать чат\n"
+                + "- SEARCH_MESSAGES [query, target]: поиск в чатах\n"
+                + "- LIST_CHATS: список чатов\n"
                 + "- OPEN_CHAT [target]: открыть чат\n"
-                + "- REMEMBER_FACT [fact, category]: запомнить факт\n"
-                + "- FORGET_FACT [query]: забыть факт\n"
-                + "- GET_SETTINGS: статус настроек Colgram\n"
+                + "- REMEMBER_FACT [fact, category]: запомнить\n"
+                + "- FORGET_FACT [query]: забыть\n"
+                + "- GET_SETTINGS: статус настроек\n"
                 + "- OPEN_SCREEN [screen]: открыть экран\n"
                 + "- SET_THEME [mode]: DARK/LIGHT/CYBER_ON/CYBER_OFF\n"
-                + "- SET_SETTING [key, value]: включить/выключить настройку (1/0)\n"
-                + "- SING_SONG: спеть короткую аудио-песню\n"
+                + "- SET_SETTING [key, value]: настройка 1/0\n"
+                + "- SING_SONG: аудио-песня\n"
                 + "</tools>\n"
-                + "Формат вызова (ТОЛЬКО XML-теги <parameter>, без скобок и без шаблонов):\n"
+                + "Формат (только XML):\n"
                 + "<tool_call><function=NAME><parameter=ARG>value</parameter></function></tool_call>\n"
                 + "Примеры:\n"
                 + "<tool_call><function=WEB_SEARCH><parameter=query>курс TON сегодня</parameter></function></tool_call>\n"
@@ -1020,7 +1017,7 @@ public final class ColgramAiContextEngine {
                 || !memBlock.isEmpty()
                 || attachedFramesCount > 0
                 || (history != null && !history.isEmpty());
-        // ALWAYS prepend real local date & time in user metadata (never system prompt) so 4B never hallucinates 2024
+        // ALWAYS prepend real local date & time in user metadata (never system prompt) so Koliti Core never hallucinates 2024
         // while keeping 100% KV prefix caching on the static system prompt.
         String nowStamp = new java.text.SimpleDateFormat("EEEE, d MMMM yyyy 'г.', HH:mm", new Locale("ru", "RU"))
                 .format(new java.util.Date());
@@ -1190,7 +1187,7 @@ public final class ColgramAiContextEngine {
 
         if (hasMediaAttachment) {
             if (out.length() > 0) out.append("\n\n");
-            out.append("Медиафайл подготовлен. Для локального разбора фото и видео установите ядро Koliti Core 4B в Koliti Studio.");
+            out.append("Медиафайл подготовлен. Для локального разбора фото и видео установите ядро Koliti Core в Koliti Studio.");
         }
 
         if (out.length() == 0) {

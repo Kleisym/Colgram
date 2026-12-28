@@ -21,18 +21,25 @@ public class ColgramCg79Koliti4bTest {
 
     private static void testCatalogV4() {
         ColgramAiModels.ModelSpec core = ColgramAiModels.KOLITI_CORE;
-        assertTrue("koliti-core-v4.gguf".equals(core.downloadAssetName), "core asset name");
-        assertTrue("koliti-vision-v4.gguf".equals(core.mmprojDownloadAssetName), "vision asset name");
-        assertTrue(core.approxModelBytes == 1_667_151_296L, "core exact size");
-        assertTrue(core.approxMmprojBytes == 158_539_232L, "vision exact size");
-        assertTrue("koliti-pro-v4.gguf".equals(ColgramAiModels.KOLITI_PRO.downloadAssetName), "pro asset name");
-        assertTrue(ColgramAiModels.KOLITI_PRO.approxModelBytes == 2_105_791_648L, "pro exact size");
-        assertTrue(ColgramAiModelManager.EMBEDDED_CORE_REVISION == 4, "embedded core revision == 4");
+        assertTrue("koliti-core-v3.gguf".equals(core.downloadAssetName), "core asset name");
+        assertTrue("koliti-vision-v3.gguf".equals(core.mmprojDownloadAssetName), "vision asset name");
+        assertTrue(core.approxModelBytes == 1_214_873_856L, "core exact size");
+        assertTrue(core.approxMmprojBytes == 233_624_736L, "vision exact size");
+        assertTrue("koliti-pro-v3.gguf".equals(ColgramAiModels.KOLITI_PRO.downloadAssetName), "pro asset name");
+        assertTrue(ColgramAiModels.KOLITI_PRO.approxModelBytes == 1_466_687_744L, "pro exact size");
+        assertTrue(ColgramAiModelManager.EMBEDDED_CORE_REVISION == 5, "embedded core revision == 5");
     }
 
     private static void testDateAlwaysPrependedAndCleanSystemPrompt() {
+        String baseSys = ColgramAiContextEngine.buildSystemPrompt(
+                ColgramAiContextEngine.AssistantMode.CHAT, false, false, false);
+        assertTrue(!baseSys.contains("Приветствую, коллега!"), "no negative priming in base system prompt");
+        assertTrue(!baseSys.contains("Привет! Чем помочь?"), "no canned greeting example in base system prompt");
+        assertTrue(baseSys.length() < 450, "compact base system prompt length < 450, got: " + baseSys.length());
+
         String sys = ColgramAiContextEngine.buildSystemPrompt(
                 ColgramAiContextEngine.AssistantMode.AUTO, false, false, true);
+        assertTrue(!sys.contains("Приветствую, коллега!"), "no negative priming in tool system prompt");
         assertTrue(!sys.contains("Привет! Чем помочь?"), "no canned greeting example in system prompt");
         assertTrue(sys.contains("<tools>"), "native <tools> guide present");
         assertTrue(sys.contains("GET_DATETIME()"), "GET_DATETIME in tool guide");

@@ -21,14 +21,14 @@ public final class ColgramAiEngineTest {
 
         ColgramAiModels.ModelSpec koliti = ColgramAiModels.primary();
         check(ColgramAiModels.KOLITI_MODEL_ID.equals(koliti.id), "Expected koliti-core-ultra id");
-        check("Колити Ядро 4B (Qwen3.5-4B · NEXUS v40)".equals(koliti.title), "Expected branded Koliti Core v4 Qwen3.5-4B title: " + koliti.title);
+        check("Колити Ядро v3 (Qwen3.5-2B · NEXUS v40)".equals(koliti.title), "Expected branded Koliti Core v3 Qwen3.5-2B title: " + koliti.title);
         check(koliti.hasBundledAssets(), "Expected bundled offline GGUF assets");
         check("koliti_core.gguf".equals(koliti.filename), "Expected koliti_core.gguf filename");
         check("koliti_vision.gguf".equals(koliti.mmprojFilename), "Expected koliti_vision.gguf filename");
         check(koliti.supportsVision(), "Expected vision projector support");
-        check("https://github.com/Kleisym/Colgram/releases/download/koliti-models-v3/koliti-core-v4.gguf".equals(koliti.modelDownloadUrl()),
+        check("https://github.com/Kleisym/Colgram/releases/download/koliti-models-v3/koliti-core-v3.gguf".equals(koliti.modelDownloadUrl()),
                 "Unexpected core download URL: " + koliti.modelDownloadUrl());
-        check("https://github.com/Kleisym/Colgram/releases/download/koliti-models-v3/koliti-vision-v4.gguf".equals(koliti.mmprojDownloadUrl()),
+        check("https://github.com/Kleisym/Colgram/releases/download/koliti-models-v3/koliti-vision-v3.gguf".equals(koliti.mmprojDownloadUrl()),
                 "Unexpected core vision URL: " + koliti.mmprojDownloadUrl());
 
         // Verify ALL catalog models use Kleisym/Colgram koliti-models-v3 GitHub Release (ZERO huggingface.co / < 2 GiB / clean UI branding)

@@ -4508,8 +4508,8 @@ public class ColgramSettingsActivity extends BaseFragment {
                                 R.drawable.msg_settings, ColgramMenuChrome.COLOR_SLATE,
                                 downloadKolitiRow >= 0 || batteryExemptionStatusRow >= 0, true);
                     } else if (position == downloadKolitiRow) {
-                        ColgramMenuChrome.applyDetailIcon(detailCell, "Скачать Koliti AI (Qwen3.5-4B)",
-                                "Полная сборка с офлайн ИИ Qwen3.5-4B + Vision (1.95 ГБ) напрямую из GitHub",
+                        ColgramMenuChrome.applyDetailIcon(detailCell, "Скачать Koliti AI (Qwen3.5-2B)",
+                                "Полная сборка с офлайн ИИ Qwen3.5-2B + Vision (1.55 ГБ) напрямую из GitHub",
                                 R.drawable.msg_download, ColgramMenuChrome.COLOR_EMERALD,
                                 batteryExemptionStatusRow >= 0, true);
                     } else if (position == batteryExemptionStatusRow) {

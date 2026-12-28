@@ -132,7 +132,7 @@ public final class ColgramAiModelManager {
     }
 
     /** Bumped whenever the bundled APK koliti_core.gguf weights are upgraded so old phones auto-refresh. */
-    public static final int EMBEDDED_CORE_REVISION = 4;
+    public static final int EMBEDDED_CORE_REVISION = 5;
     public static final int MAX_REDIRECT_HOPS = 8;
 
     private static final int CONNECT_TIMEOUT_MS = 10000;

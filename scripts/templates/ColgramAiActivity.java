@@ -51,8 +51,8 @@ import java.util.ArrayList;
 import java.util.Locale;
 
 /**
- * Koliti Studio — control center for Koliti Qwen3.5-4B (NEXUS v40.0 CHRONOS) local models:
- * - Manage optimized Qwen3.5-4B weights (Core, Turbo, Pro) + Vision projector directly from Colgram Releases
+ * Koliti Studio — control center for Koliti Qwen3.5-2B (NEXUS v40.0 CHRONOS) local models:
+ * - Manage optimized Qwen3.5-2B weights (Core, Turbo, Pro) + Vision projector directly from Colgram Releases
  * - Live download progress with resume, RAM unload, thermal CPU threads, quantized KV cache & FlashAttention
  */
 public class ColgramAiActivity extends BaseFragment {
@@ -561,7 +561,7 @@ public class ColgramAiActivity extends BaseFragment {
                 getResourceProvider(),
                 R.drawable.msg_bots,
                 "Выбор модели Колити",
-                "Локальные нейросети Koliti · Qwen3.5-4B",
+                "Локальные нейросети Koliti · Qwen3.5-2B",
                 items,
                 which -> {
                     ColgramAiModels.ModelSpec chosen = specs.get(which);
@@ -1448,7 +1448,7 @@ public class ColgramAiActivity extends BaseFragment {
                     c.setTextAndValueAndCheck("SAM Speculative Drafter (резерв)", "Не используется в Pure-NEXUS v40.0 CHRONOS — активно прямое SIMD-ускорение", ColgramAiConfig.isNexusSamDraftEnabled(mContext), true, true);
                 } else if (position == nexusVaultRow) {
                     ColgramMenuChrome.applyCheckIcon(c, ColgramMenuChrome.COLOR_BLUE, R.drawable.msg_folders);
-                    c.setTextAndValueAndCheck("NEXUS L2 Async Vault (без задержки старта)", "Асинхронный дисковый кэш KV-сессий с автоочисткой LRU (64 МБ)", ColgramAiConfig.isNexusDiskVaultEnabled(mContext), true, true);
+                    c.setTextAndValueAndCheck("NEXUS L2 Async Vault (без задержки старта)", "Асинхронный дисковый кэш KV-сессий с автоочисткой LRU (96 МБ)", ColgramAiConfig.isNexusDiskVaultEnabled(mContext), true, true);
                 } else if (position == nexusGuardRow) {
                     ColgramMenuChrome.applyCheckIcon(c, ColgramMenuChrome.COLOR_AMBER, R.drawable.msg_info);
                     c.setTextAndValueAndCheck("DegenerationGuard", "Остановка зацикливания, пустых таблиц и NaN-логитов", ColgramAiConfig.isNexusGuardEnabled(mContext), true, true);

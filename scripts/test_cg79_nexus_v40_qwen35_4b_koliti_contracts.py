@@ -86,25 +86,25 @@ class TestCg79NexusV40Qwen35_4bKolitiContracts(unittest.TestCase):
 
         models = _read_lf(MODELS)
         for token in (
-            '"koliti-core-v4.gguf"',
-            '"koliti-vision-v4.gguf"',
-            '"koliti-pro-v4.gguf"',
-            "1_667_151_296L",
-            "158_539_232L",
-            "2_105_791_648L",
-            "Qwen3.5-4B",
+            '"koliti-core-v3.gguf"',
+            '"koliti-vision-v3.gguf"',
+            '"koliti-pro-v3.gguf"',
+            "1_214_873_856L",
+            "233_624_736L",
+            "1_466_687_744L",
+            "Qwen3.5-2B",
             "NEXUS v40",
         ):
             self.assertIn(token, models, f"Missing model token: {token}")
 
-        self.assertIn("EMBEDDED_CORE_REVISION = 4;", _read_lf(MODEL_MGR))
+        self.assertIn("EMBEDDED_CORE_REVISION = 5;", _read_lf(MODEL_MGR))
         cfg = _read_lf(AI_CFG)
         self.assertIn("KEY_THREADS_MIGRATED_V2", cfg)
 
     def test_03_prompts_dates_tools_and_context(self):
         ctx = _read_lf(AI_CTX)
         self.assertNotIn("Привет! Чем помочь?", ctx)
-        self.assertIn("Приветствую, коллега!", ctx)
+        self.assertNotIn("Приветствую, коллега!", ctx)
         self.assertIn("[Текущая дата и время: ", ctx)
         self.assertIn("dd.MM HH:mm", ctx)
         self.assertIn("<tools>", ctx)
@@ -120,11 +120,17 @@ class TestCg79NexusV40Qwen35_4bKolitiContracts(unittest.TestCase):
         self.assertIn("stripStreamingToolTail(", tools)
 
         eng = _read_lf(AI_ENGINE)
-        self.assertIn("boolean needToolGuide = standardChatMode;", eng)
+        self.assertIn("queryAllowsToolCalls(", eng)
         self.assertIn("Math.min(5200,", eng)
         self.assertIn("selectRelevantContext(req.activeChatMessages, req.userQuery, 48,", eng)
         self.assertIn("<tool_response>", eng)
         self.assertIn('"GET_DATETIME".equals(ta)', eng)
+
+        engine_cpp = _read_lf(ENGINE_CPP)
+        self.assertIn("kNxkvVersion = 4u", engine_cpp)
+        self.assertIn("128ULL * 1024ULL * 1024ULL", engine_cpp)
+        self.assertIn("majflt=", engine_cpp)
+        self.assertIn("stop=", engine_cpp)
 
         web = _read_lf(AI_WEB)
         self.assertIn("int minOverlap = qTerms.size() >= 2 ? 2 : 1;", web)
@@ -151,7 +157,7 @@ class TestCg79NexusV40Qwen35_4bKolitiContracts(unittest.TestCase):
         self.assertEqual(1, sheet.count("ColgramAiEngine.getInstance().warmUpAsync("))
 
         ai_act = _read_lf(AI_ACT)
-        self.assertIn("Qwen3.5-4B", ai_act)
+        self.assertIn("Qwen3.5-2B", ai_act)
         self.assertIn("NEXUS v40.0 CHRONOS", ai_act)
         self.assertNotIn("Toast.makeText(", ai_act)
 
@@ -159,21 +165,21 @@ class TestCg79NexusV40Qwen35_4bKolitiContracts(unittest.TestCase):
         self.assertNotIn("import org.colgram.core.ColgramAi", versions)
         self.assertIn("ACTION_DOWNLOAD_KOLITI", versions)
         self.assertIn("downloadLatestKolitiEdition()", versions)
-        self.assertIn("Скачать Koliti AI (Qwen3.5-4B)", versions)
+        self.assertIn("Скачать Koliti AI (Qwen3.5-2B)", versions)
 
         settings = _read_lf(SETTINGS)
         self.assertNotIn("import org.colgram.core.ColgramAi", settings)
         self.assertIn("downloadKolitiRow", settings)
         self.assertIn("!ColgramBuildFlags.KOLITI_ENABLED", settings)
-        self.assertIn("Скачать Koliti AI (Qwen3.5-4B)", settings)
+        self.assertIn("Скачать Koliti AI (Qwen3.5-2B)", settings)
 
     def test_05_ci_workflow_v4_models(self):
         wf = _read_lf(WORKFLOW)
-        self.assertIn("koliti-models-v4-v1", wf)
+        self.assertIn("koliti-models-v3-v2", wf)
         self.assertIn("koliti-models-v3", wf)
-        self.assertIn("koliti-core-v4.gguf", wf)
-        self.assertIn("koliti-vision-v4.gguf", wf)
-        self.assertIn("Qwen3.5-4B + NEXUS v40", wf)
+        self.assertIn("koliti-core-v3.gguf", wf)
+        self.assertIn("koliti-vision-v3.gguf", wf)
+        self.assertIn("Qwen3.5-2B Q4_0 + NEXUS v40", wf)
 
 
 if __name__ == "__main__":

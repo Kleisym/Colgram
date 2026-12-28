@@ -166,8 +166,8 @@ class TestCg78NexusV39SmartSearchPowerContracts(unittest.TestCase):
         self.assertIn("ColgramCryoPulse.addTierListener(", eng)
         self.assertIn("T4_CRYO_LIGHT_SLEEP", eng)
         self.assertIn("if (graceMs <= 0L)", eng)
-        self.assertIn("0.58f", eng)
-        self.assertIn("1.15f", eng)
+        self.assertIn("0.45f", eng)
+        self.assertIn("0.35f", eng)
 
         ui_b = _read_lf(UI_BRIDGE)
         self.assertIn("unloadKolitiIfEnabled()", ui_b)
