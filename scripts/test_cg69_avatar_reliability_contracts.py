@@ -63,7 +63,8 @@ class TestCg69AvatarReliabilityContracts(unittest.TestCase):
         carrier = _read(CORE_DIR / "net" / "MasqueH2Carrier.java")
         self.assertIn("ACTIVE_RX_SILENCE_PING_MS", carrier)
         self.assertIn("unrepliedTxSinceMs", carrier)
-        self.assertIn("if (wroteDataFrame)", carrier)
+        self.assertIn("if (wroteReplyExpectingData)", carrier)
+        self.assertIn("isReplyExpectingPacket(", carrier)
 
         engine = _read(CORE_DIR / "net" / "MasqueH2Engine.java")
         self.assertIn("BULK_WEDGED_SILENT_RX_MS", engine)
