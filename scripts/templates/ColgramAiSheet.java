@@ -776,7 +776,7 @@ public final class ColgramAiSheet {
         activeSession = matchedTarget != null
                 ? matchedTarget
                 : ColgramAiChatStore.getOrCreateSessionForDialog(openDialogId, openChatTitle);
-        attachActiveChatContext = false;
+        attachActiveChatContext = (this.chatActivity != null);
         boolean shouldWelcomeAudio = !skipWelcome
                 && activeSession != null && activeSession.messages.isEmpty()
                 && !ColgramAiEngine.getInstance().isGeneratingForSession(activeSession.id)
@@ -1346,7 +1346,7 @@ public final class ColgramAiSheet {
                 liveAnsRef[0].setAlpha(1f);
             }
             long now = android.os.SystemClock.uptimeMillis();
-            if (hasMarkdownOrMathMarkers(snap) && (now - lastMdFormatMs[0] >= 220L)) {
+            if (hasMarkdownOrMathMarkers(snap) && (now - lastMdFormatMs[0] >= 320L)) {
                 lastMdFormatMs[0] = now;
                 liveAnsRef[0].setText(formatMarkdownSpans(snap));
             } else {
@@ -1749,7 +1749,7 @@ public final class ColgramAiSheet {
                 answerViewRef[0].setAlpha(1f);
             }
             long nowMs = android.os.SystemClock.uptimeMillis();
-            if (hasMarkdownOrMathMarkers(snap) && (nowMs - lastMdFormatMs[0] >= 220L)) {
+            if (hasMarkdownOrMathMarkers(snap) && (nowMs - lastMdFormatMs[0] >= 320L)) {
                 lastMdFormatMs[0] = nowMs;
                 answerViewRef[0].setText(formatMarkdownSpans(snap));
             } else {
@@ -2032,12 +2032,12 @@ public final class ColgramAiSheet {
         };
 
         // Run SQLite messages_v2 backfill strictly off the UI thread whenever the current chat is linked.
-        if (needActiveChat && activeSnippetsMem.size() < 12) {
+        if (needActiveChat && activeSnippetsMem.size() < 25) {
             final ChatActivity chatRef = chatActivity;
             org.telegram.messenger.Utilities.globalQueue.postRunnable(() -> {
                 if (cleanedUp.get() || activeRequestSeq != myReqSeq) return;
                 List<ColgramAiContextEngine.ChatSnippet> hydrated =
-                        ColgramAiChatBridge.collectActiveChatSnippets(chatRef, 60, true);
+                        ColgramAiChatBridge.collectActiveChatSnippets(chatRef, 80, true);
                 final List<ColgramAiContextEngine.ChatSnippet> finalSnippets =
                         (hydrated != null && !hydrated.isEmpty()) ? hydrated : activeSnippetsMem;
                 if (cleanedUp.get() || activeRequestSeq != myReqSeq) return;
@@ -4336,7 +4336,7 @@ public final class ColgramAiSheet {
         addInfoSpecRow(specCard, "Язык диалога", "ru".equalsIgnoreCase(detectedUserLang) ? "Русский (RU)" : "English (EN)", true);
         String nexusStats = ColgramAiEngine.getInstance().getNexusStatusSummary();
         if (!TextUtils.isEmpty(nexusStats)) {
-            addInfoSpecRow(specCard, "NEXUS v33", nexusStats, true);
+            addInfoSpecRow(specCard, "NEXUS v40", nexusStats, true);
         }
         addInfoSpecRow(specCard, "Движок CPU", nativeCpu, false);
         box.addView(specCard, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 14));
@@ -4465,20 +4465,10 @@ public final class ColgramAiSheet {
         if (act == null || cleanedUp.get() || !sheet.isShowing() || activeSession == null
                 || !activeSession.messages.isEmpty()
                 || ColgramAiEngine.getInstance().isGeneratingForSession(activeSession.id)) return;
-        if (emptyStateView != null) {
-            messagesContainer.removeView(emptyStateView);
-            emptyStateView = null;
+        // Zero canned assistant greeting messages injected into chat history: keep clean hero empty state.
+        if (emptyStateView == null && messagesContainer != null && messagesContainer.getChildCount() == 0) {
+            addHeroEmptyState();
         }
-        boolean isRu = "ru".equalsIgnoreCase(detectedUserLang);
-        String tag = isRu ? ColgramKolitiVoice.MEDIA_TAG_GREET_RU : ColgramKolitiVoice.MEDIA_TAG_GREET_EN;
-        int rawRes = isRu ? R.raw.koliti_greet_ru : R.raw.koliti_greet_en;
-        String caption = isRu
-                ? "Хей, привет! Я Колити — твой друг-помощник. Спрашивай что угодно!"
-                : "Hello! I'm Koliti — your helpful friend. Ask me everything!";
-        String footer = isRu ? "Koliti • Голосовое приветствие (RU)" : "Koliti • Voice Greeting (EN)";
-        ColgramAiChatStore.appendMessage(activeSession.id, "assistant", caption, footer,
-                java.util.Collections.singletonList(tag));
-        addKolitiAudioBubble(false, caption, footer, tag, rawRes, null, autoPlay);
     }
 
     private static String findKolitiAudioTag(List<String> mediaPaths) {

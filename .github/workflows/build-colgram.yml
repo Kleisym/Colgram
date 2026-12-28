@@ -566,11 +566,11 @@ jobs:
           path: .native-cache
           key: native-apk-${{ hashFiles('config/telegram-native.json') }}-v1
 
-      - name: Cache Koliti Offline AI Weights (v3)
+      - name: Cache Koliti Offline AI Weights (v4)
         uses: actions/cache@v4
         with:
           path: /tmp/koliti-models-cache
-          key: koliti-models-v3-v1
+          key: koliti-models-v4-v1
 
       - name: Clone Telegram Upstream (Official Base)
         run: |
@@ -650,14 +650,14 @@ jobs:
           rm -rf Telegram-Src/TMessagesProj_AppStandalone/build Telegram-Src/colgram-core/build
           CACHE_DIR="/tmp/koliti-models-cache"
           mkdir -p "$CACHE_DIR"
-          if [ ! -s "$CACHE_DIR/koliti-core-v3.gguf" ] || [ ! -s "$CACHE_DIR/koliti-vision-v3.gguf" ] || [ ! -s "$CACHE_DIR/koliti-voice-pack-v3.tar.gz" ]; then
-            echo "Downloading Koliti v3 weights in parallel..."
+          if [ ! -s "$CACHE_DIR/koliti-core-v4.gguf" ] || [ ! -s "$CACHE_DIR/koliti-vision-v4.gguf" ] || [ ! -s "$CACHE_DIR/koliti-voice-pack-v3.tar.gz" ]; then
+            echo "Downloading Koliti v4 (Qwen3.5-4B) weights in parallel..."
             rm -f "$CACHE_DIR"/*.part
-            curl -fSL --retry 3 -o "$CACHE_DIR/koliti-core-v3.gguf.part" \
-              https://github.com/Kleisym/Colgram/releases/download/koliti-models-v3/koliti-core-v3.gguf &
+            curl -fSL --retry 3 -o "$CACHE_DIR/koliti-core-v4.gguf.part" \
+              https://github.com/Kleisym/Colgram/releases/download/koliti-models-v3/koliti-core-v4.gguf &
             p1=$!
-            curl -fSL --retry 3 -o "$CACHE_DIR/koliti-vision-v3.gguf.part" \
-              https://github.com/Kleisym/Colgram/releases/download/koliti-models-v3/koliti-vision-v3.gguf &
+            curl -fSL --retry 3 -o "$CACHE_DIR/koliti-vision-v4.gguf.part" \
+              https://github.com/Kleisym/Colgram/releases/download/koliti-models-v3/koliti-vision-v4.gguf &
             p2=$!
             curl -fSL --retry 3 -o "$CACHE_DIR/koliti-voice-pack-v3.tar.gz.part" \
               https://github.com/Kleisym/Colgram/releases/download/koliti-models-v3/koliti-voice-pack-v3.tar.gz &
@@ -665,16 +665,16 @@ jobs:
             wait "$p1"
             wait "$p2"
             wait "$p3"
-            mv "$CACHE_DIR/koliti-core-v3.gguf.part" "$CACHE_DIR/koliti-core-v3.gguf"
-            mv "$CACHE_DIR/koliti-vision-v3.gguf.part" "$CACHE_DIR/koliti-vision-v3.gguf"
+            mv "$CACHE_DIR/koliti-core-v4.gguf.part" "$CACHE_DIR/koliti-core-v4.gguf"
+            mv "$CACHE_DIR/koliti-vision-v4.gguf.part" "$CACHE_DIR/koliti-vision-v4.gguf"
             mv "$CACHE_DIR/koliti-voice-pack-v3.tar.gz.part" "$CACHE_DIR/koliti-voice-pack-v3.tar.gz"
           fi
           mkdir -p Telegram-Src/TMessagesProj_AppStandalone/src/main/assets/koliti
           mkdir -p Telegram-Src/TMessagesProj/src/main/assets
-          ln -f "$CACHE_DIR/koliti-core-v3.gguf" Telegram-Src/TMessagesProj_AppStandalone/src/main/assets/koliti/koliti_core.gguf 2>/dev/null \
-            || cp "$CACHE_DIR/koliti-core-v3.gguf" Telegram-Src/TMessagesProj_AppStandalone/src/main/assets/koliti/koliti_core.gguf
-          ln -f "$CACHE_DIR/koliti-vision-v3.gguf" Telegram-Src/TMessagesProj_AppStandalone/src/main/assets/koliti/koliti_vision.gguf 2>/dev/null \
-            || cp "$CACHE_DIR/koliti-vision-v3.gguf" Telegram-Src/TMessagesProj_AppStandalone/src/main/assets/koliti/koliti_vision.gguf
+          ln -f "$CACHE_DIR/koliti-core-v4.gguf" Telegram-Src/TMessagesProj_AppStandalone/src/main/assets/koliti/koliti_core.gguf 2>/dev/null \
+            || cp "$CACHE_DIR/koliti-core-v4.gguf" Telegram-Src/TMessagesProj_AppStandalone/src/main/assets/koliti/koliti_core.gguf
+          ln -f "$CACHE_DIR/koliti-vision-v4.gguf" Telegram-Src/TMessagesProj_AppStandalone/src/main/assets/koliti/koliti_vision.gguf 2>/dev/null \
+            || cp "$CACHE_DIR/koliti-vision-v4.gguf" Telegram-Src/TMessagesProj_AppStandalone/src/main/assets/koliti/koliti_vision.gguf
           tar -xzf "$CACHE_DIR/koliti-voice-pack-v3.tar.gz" -C Telegram-Src/TMessagesProj/src/main/assets/
           python3 scripts/apply-patches.py Telegram-Src --koliti
           python3 scripts/verify-privacy.py Telegram-Src
@@ -893,7 +893,7 @@ jobs:
               f"[![Смотреть видео-обзор Colgram {ver} (1080p60)](https://raw.githubusercontent.com/Kleisym/Colgram/main/docs/media/colgram-release-preview.gif)](https://github.com/Kleisym/Colgram/raw/main/docs/media/colgram-release.mp4)\n\n"
               f"### Две сборки Colgram {ver}\n"
               f"- **`Colgram-{ver}.apk`** — Основной Colgram (универсальный 4-ABI, без Koliti AI) · SHA-256: `{main_sha}`\n"
-              f"- **`Colgram-{ver}-Koliti.apk`** — Colgram + встроенный офлайн ИИ Koliti (64-bit Core v3 + Vision + TTS + ASR) · SHA-256: `{koliti_sha}`\n"
+              f"- **`Colgram-{ver}-Koliti.apk`** — Colgram + встроенный офлайн ИИ Koliti (64-bit Qwen3.5-4B + NEXUS v40 + Vision + TTS + ASR) · SHA-256: `{koliti_sha}`\n"
           )
           with open("/tmp/release_notes.md", "w", encoding="utf-8") as fh:
               fh.write(body)

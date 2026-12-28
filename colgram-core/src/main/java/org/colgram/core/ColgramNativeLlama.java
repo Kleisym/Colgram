@@ -16,7 +16,7 @@ public final class ColgramNativeLlama {
 
     static {
         try {
-            // Pure-NEXUS v39.0 ECLIPSE uses NexusSpinPool (zero OpenMP dependency); libomp.so stays packaged for ABI compat.
+            // Pure-NEXUS v40.0 CHRONOS uses NexusSpinPool (zero OpenMP dependency); libomp.so stays packaged for ABI compat.
             System.loadLibrary("colgram_llama");
             libraryLoaded = true;
         } catch (UnsatisfiedLinkError | SecurityException t) {

@@ -570,9 +570,11 @@ public final class ColgramAiAgentTools {
         }
         Matcher nm = NATIVE_TOOL_CALL_BLOCK.matcher(modelReply);
         while (nm.find()) {
-            String body = nm.group(1) != null ? nm.group(1) : "";
+            String body = nm.group(1) != null ? nm.group(1).trim() : "";
             Matcher fm = NATIVE_FUNCTION_TAG.matcher(body);
+            boolean matchedXml = false;
             while (fm.find()) {
+                matchedXml = true;
                 String fnName = fm.group(1) != null ? fm.group(1).trim().toUpperCase(Locale.ROOT) : "";
                 String fnBody = fm.group(2) != null ? fm.group(2) : "";
                 if (fnName.isEmpty()) continue;
@@ -582,9 +584,160 @@ public final class ColgramAiAgentTools {
                     out.add(normalized);
                 }
             }
+            if (!matchedXml && body.startsWith("{")) {
+                String jsonAction = parseJsonToolCall(body);
+                if (!jsonAction.isEmpty()) {
+                    out.add(jsonAction);
+                }
+            }
         }
         return out;
     }
+
+    private static String parseJsonToolCall(String jsonBody) {
+        try {
+            java.util.LinkedHashMap<String, Object> root = parseFlatJsonObject(jsonBody);
+            if (root == null || root.isEmpty()) return "";
+            String fnName = asTrimmedString(root.get("name"));
+            java.util.LinkedHashMap<String, Object> argsObj = asJsonMap(root.get("arguments"));
+            if (argsObj == null) {
+                argsObj = asJsonMap(root.get("parameters"));
+            }
+            if (fnName.isEmpty()) {
+                java.util.LinkedHashMap<String, Object> fnObj = asJsonMap(root.get("function"));
+                if (fnObj != null) {
+                    fnName = asTrimmedString(fnObj.get("name"));
+                    if (argsObj == null) {
+                        argsObj = asJsonMap(fnObj.get("arguments"));
+                        if (argsObj == null) {
+                            argsObj = asJsonMap(fnObj.get("parameters"));
+                        }
+                    }
+                }
+            }
+            if (fnName.isEmpty()) return "";
+            String upperName = fnName.toUpperCase(Locale.ROOT);
+            java.util.LinkedHashMap<String, String> params = new java.util.LinkedHashMap<>();
+            if (argsObj != null) {
+                for (java.util.Map.Entry<String, Object> e : argsObj.entrySet()) {
+                    String kl = e.getKey() == null ? "" : e.getKey().trim().toLowerCase(Locale.ROOT);
+                    String val = asTrimmedString(e.getValue());
+                    if (!kl.isEmpty() && !val.isEmpty()) {
+                        params.put(kl, val);
+                    }
+                }
+            }
+            String arg = buildArgFromParamMap(upperName, params);
+            return normalizeToolAction(upperName, arg);
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static java.util.LinkedHashMap<String, Object> asJsonMap(Object o) {
+        return (o instanceof java.util.LinkedHashMap) ? (java.util.LinkedHashMap<String, Object>) o : null;
+    }
+
+    private static String asTrimmedString(Object o) {
+        if (o == null || o instanceof java.util.Map) return "";
+        return String.valueOf(o).trim();
+    }
+
+    /** Minimal pure-Java JSON object parser (works identically on Android & stubbed host JVM). */
+    private static java.util.LinkedHashMap<String, Object> parseFlatJsonObject(String s) {
+        int[] idx = {0};
+        skipJsonWs(s, idx);
+        return parseJsonObjectAt(s, idx, 0);
+    }
+
+    private static void skipJsonWs(String s, int[] idx) {
+        while (idx[0] < s.length()) {
+            char c = s.charAt(idx[0]);
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') idx[0]++;
+            else break;
+        }
+    }
+
+    private static String parseJsonStringAt(String s, int[] idx) {
+        if (idx[0] >= s.length() || s.charAt(idx[0]) != '"') return null;
+        idx[0]++;
+        StringBuilder sb = new StringBuilder();
+        while (idx[0] < s.length()) {
+            char c = s.charAt(idx[0]++);
+            if (c == '"') return sb.toString();
+            if (c == '\\' && idx[0] < s.length()) {
+                char esc = s.charAt(idx[0]++);
+                switch (esc) {
+                    case '"': sb.append('"'); break;
+                    case '\\': sb.append('\\'); break;
+                    case '/': sb.append('/'); break;
+                    case 'n': sb.append('\n'); break;
+                    case 'r': sb.append('\r'); break;
+                    case 't': sb.append('\t'); break;
+                    case 'b': sb.append('\b'); break;
+                    case 'f': sb.append('\f'); break;
+                    case 'u':
+                        if (idx[0] + 4 <= s.length()) {
+                            sb.append((char) Integer.parseInt(s.substring(idx[0], idx[0] + 4), 16));
+                            idx[0] += 4;
+                        }
+                        break;
+                    default: sb.append(esc); break;
+                }
+            } else {
+                sb.append(c);
+            }
+        }
+        return null;
+    }
+
+    private static Object parseJsonValueAt(String s, int[] idx, int depth) {
+        skipJsonWs(s, idx);
+        if (idx[0] >= s.length() || depth > 6) return null;
+        char c = s.charAt(idx[0]);
+        if (c == '"') return parseJsonStringAt(s, idx);
+        if (c == '{') return parseJsonObjectAt(s, idx, depth + 1);
+        int start = idx[0];
+        while (idx[0] < s.length()) {
+            char ch = s.charAt(idx[0]);
+            if (ch == ',' || ch == '}' || ch == ']' || ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') break;
+            idx[0]++;
+        }
+        String tok = s.substring(start, idx[0]);
+        if ("null".equals(tok)) return null;
+        return tok;
+    }
+
+    private static java.util.LinkedHashMap<String, Object> parseJsonObjectAt(String s, int[] idx, int depth) {
+        skipJsonWs(s, idx);
+        if (idx[0] >= s.length() || s.charAt(idx[0]) != '{' || depth > 6) return null;
+        idx[0]++;
+        java.util.LinkedHashMap<String, Object> map = new java.util.LinkedHashMap<>();
+        skipJsonWs(s, idx);
+        if (idx[0] < s.length() && s.charAt(idx[0]) == '}') {
+            idx[0]++;
+            return map;
+        }
+        while (idx[0] < s.length()) {
+            skipJsonWs(s, idx);
+            String key = parseJsonStringAt(s, idx);
+            if (key == null) return null;
+            skipJsonWs(s, idx);
+            if (idx[0] >= s.length() || s.charAt(idx[0]) != ':') return null;
+            idx[0]++;
+            Object val = parseJsonValueAt(s, idx, depth);
+            map.put(key, val);
+            skipJsonWs(s, idx);
+            if (idx[0] >= s.length()) return null;
+            char sep = s.charAt(idx[0]++);
+            if (sep == '}') return map;
+            if (sep != ',') return null;
+        }
+        return null;
+    }
+
+    private static final Pattern PYTHON_KWARG_PAIR = Pattern.compile("([A-Za-z_][A-Za-z0-9_]*)\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)')");
 
     private static String buildArgFromNativeParams(String fnName, String fnBody) {
         java.util.LinkedHashMap<String, String> params = new java.util.LinkedHashMap<>();
@@ -597,7 +750,31 @@ public final class ColgramAiAgentTools {
             }
         }
         if (params.isEmpty()) {
-            return fnBody.trim();
+            String trimmed = fnBody == null ? "" : fnBody.trim();
+            if (trimmed.startsWith("(") && trimmed.endsWith(")") && trimmed.length() >= 2) {
+                String inner = trimmed.substring(1, trimmed.length() - 1).trim();
+                Matcher km = PYTHON_KWARG_PAIR.matcher(inner);
+                while (km.find()) {
+                    String k = km.group(1).trim().toLowerCase(Locale.ROOT);
+                    String v = km.group(2) != null ? km.group(2).trim() : (km.group(3) != null ? km.group(3).trim() : "");
+                    if (!k.isEmpty() && !v.isEmpty()) {
+                        params.put(k, v);
+                    }
+                }
+                if (!params.isEmpty()) {
+                    return buildArgFromParamMap(fnName, params);
+                }
+                // Reject bare unquoted placeholders like "(target, text)"
+                return "";
+            }
+            return trimmed;
+        }
+        return buildArgFromParamMap(fnName, params);
+    }
+
+    private static String buildArgFromParamMap(String fnName, java.util.LinkedHashMap<String, String> params) {
+        if (params.isEmpty()) {
+            return "";
         }
         if ("SEND_TO_CHAT".equals(fnName) || "DRAFT_TO_CHAT".equals(fnName)) {
             String target = firstParam(params, "target", "chat", "recipient", "to", "name");
@@ -723,6 +900,9 @@ public final class ColgramAiAgentTools {
         if ("GET_SETTINGS".equals(name)) {
             return "GET_SETTINGS";
         }
+        if ("GET_DATETIME".equals(name)) {
+            return "GET_DATETIME";
+        }
         if ("WEB_SEARCH".equals(name) && !arg.isEmpty()) {
             String q = arg.trim();
             return q.isEmpty() ? "" : ("WEB_SEARCH:" + q);
@@ -734,7 +914,18 @@ public final class ColgramAiAgentTools {
         if ("SING_SONG".equals(name) || "PLAY_SONG".equals(name)) {
             return "SING_SONG";
         }
-        return arg.isEmpty() ? name : (name + ":" + arg);
+        if (arg.isEmpty()) {
+            if ("SEND_TO_CHAT".equals(name) || "DRAFT_TO_CHAT".equals(name)
+                    || "READ_CHAT".equals(name) || "SEARCH_MESSAGES".equals(name)
+                    || "REMEMBER_FACT".equals(name) || "FORGET_FACT".equals(name)
+                    || "FETCH_URL".equals(name) || "WEB_SEARCH".equals(name)
+                    || "OPEN_CHAT".equals(name) || "OPEN_SCREEN".equals(name)
+                    || "SET_THEME".equals(name) || "SET_SETTING".equals(name)) {
+                return "";
+            }
+            return name;
+        }
+        return name + ":" + arg;
     }
 
     /** Returns true for read/query tools whose observation should be fed back into the ReAct agent loop. */
@@ -744,6 +935,7 @@ public final class ColgramAiAgentTools {
                 || normalizedAction.startsWith("SEARCH_MESSAGES:")
                 || "LIST_CHATS".equals(normalizedAction)
                 || "GET_SETTINGS".equals(normalizedAction)
+                || "GET_DATETIME".equals(normalizedAction)
                 || normalizedAction.startsWith("WEB_SEARCH:")
                 || normalizedAction.startsWith("FETCH_URL:");
     }

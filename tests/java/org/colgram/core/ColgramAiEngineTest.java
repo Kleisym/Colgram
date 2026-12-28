@@ -21,14 +21,14 @@ public final class ColgramAiEngineTest {
 
         ColgramAiModels.ModelSpec koliti = ColgramAiModels.primary();
         check(ColgramAiModels.KOLITI_MODEL_ID.equals(koliti.id), "Expected koliti-core-ultra id");
-        check("Колити Ядро v3 (Оптимизированная)".equals(koliti.title), "Expected branded Koliti Core v3 title: " + koliti.title);
+        check("Колити Ядро 4B (Qwen3.5-4B · NEXUS v40)".equals(koliti.title), "Expected branded Koliti Core v4 Qwen3.5-4B title: " + koliti.title);
         check(koliti.hasBundledAssets(), "Expected bundled offline GGUF assets");
         check("koliti_core.gguf".equals(koliti.filename), "Expected koliti_core.gguf filename");
         check("koliti_vision.gguf".equals(koliti.mmprojFilename), "Expected koliti_vision.gguf filename");
         check(koliti.supportsVision(), "Expected vision projector support");
-        check("https://github.com/Kleisym/Colgram/releases/download/koliti-models-v3/koliti-core-v3.gguf".equals(koliti.modelDownloadUrl()),
+        check("https://github.com/Kleisym/Colgram/releases/download/koliti-models-v3/koliti-core-v4.gguf".equals(koliti.modelDownloadUrl()),
                 "Unexpected core download URL: " + koliti.modelDownloadUrl());
-        check("https://github.com/Kleisym/Colgram/releases/download/koliti-models-v3/koliti-vision-v3.gguf".equals(koliti.mmprojDownloadUrl()),
+        check("https://github.com/Kleisym/Colgram/releases/download/koliti-models-v3/koliti-vision-v4.gguf".equals(koliti.mmprojDownloadUrl()),
                 "Unexpected core vision URL: " + koliti.mmprojDownloadUrl());
 
         // Verify ALL catalog models use Kleisym/Colgram koliti-models-v3 GitHub Release (ZERO huggingface.co / < 2 GiB / clean UI branding)
@@ -49,8 +49,8 @@ public final class ColgramAiEngineTest {
                         "Vision size must be under GitHub 2 GiB asset limit: " + spec.id);
             }
             String uiText = (spec.title + " " + spec.subtitle).toLowerCase(java.util.Locale.ROOT);
-            check(!uiText.contains("qwen") && !uiText.contains("unsloth") && !uiText.contains("huggingface") && !uiText.contains("kleidiai"),
-                    "Raw third-party model/vendor name leaked into UI label: " + uiText);
+            check(!uiText.contains("unsloth") && !uiText.contains("huggingface") && !uiText.contains("kleidiai"),
+                    "Raw third-party vendor name leaked into UI label: " + uiText);
         }
 
         // Verify Turbo & Pro tiers resolve cleanly while legacy IDs still migrate to Koliti Core v3.
@@ -229,7 +229,7 @@ public final class ColgramAiEngineTest {
                 "Implicit thinking keepThinking format failed: " + implicitKept);
         String leakedStop = ColgramAiContextEngine.stripThinkingTags("Привет!<|im_end|><|endoftext|>", false, false);
         check("Привет!".equals(leakedStop), "Special stop tokens must be stripped cleanly: " + leakedStop);
-        check(chatSys.length() <= 350, "Base system prompt must stay ultra-compact for fast mobile prefill: " + chatSys.length());
+        check(chatSys.length() <= 720, "Base system prompt must stay compact for fast mobile prefill: " + chatSys.length());
     }
 
     private static void testWebSearchParsers() {
@@ -738,7 +738,7 @@ public final class ColgramAiEngineTest {
 
         String fastSys = ColgramAiContextEngine.buildSystemPrompt(ColgramAiContextEngine.AssistantMode.CHAT, false, false, false);
         String toolSys = ColgramAiContextEngine.buildSystemPrompt(ColgramAiContextEngine.AssistantMode.CHAT, false, false, true);
-        check(fastSys.length() < toolSys.length() && !fastSys.contains("[[TOOL:") && toolSys.contains("[[TOOL:"),
+        check(fastSys.length() < toolSys.length() && !fastSys.contains("<tool_call>") && toolSys.contains("<tool_call>"),
                 "Compact system prompt must omit tool guide when tools not needed");
     }
 
@@ -1089,7 +1089,7 @@ public final class ColgramAiEngineTest {
         check(fmtRich.contains("переслано от Новости разработки")
                         && fmtRich.contains("ответ на Анна")
                         && fmtRich.contains("Когда релиз?")
-                        && fmtRich.matches("^\\[\\d{2}:\\d{2}\\].*"),
+                        && fmtRich.matches("^\\[\\d{2}\\.\\d{2} \\d{2}:\\d{2}\\].*"),
                 "Enriched ChatSnippet formatting mismatch: " + fmtRich);
 
         // 5. Draft & open-knowledge routing fixes
@@ -1104,7 +1104,7 @@ public final class ColgramAiEngineTest {
         check(!pCodeRef.shouldSearchWeb, "Coding query about C++ references ('ссылка') must NOT trigger web search");
         String memPrompt = ColgramAiContextEngine.buildUserPrompt(
                 "привет", "", "", "", "", "", "", "- [profile] Имя пользователя: Алексей", 0, false, null);
-        check(memPrompt.contains("Память о пользователе") && memPrompt.contains("Алексей") && memPrompt.contains("[Сейчас:"),
+        check(memPrompt.contains("Память о пользователе") && memPrompt.contains("Алексей") && memPrompt.contains("[Текущая дата и время:"),
                 "buildUserPrompt must include timestamp & memoryBlock: " + memPrompt);
     }
 

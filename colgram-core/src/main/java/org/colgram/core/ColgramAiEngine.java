@@ -1032,12 +1032,12 @@ public final class ColgramAiEngine {
             }
         }
         int ctxBudget = resolveEffectiveContext(ctx, totalRamMb, processedImagePaths.size(), docBlock.length());
-        int maxChatChars = Math.min(3600, Math.max(1200, (ctxBudget * 3) / 4));
+        int maxChatChars = Math.min(5200, Math.max(1600, (ctxBudget * 3) / 4));
 
         boolean includeActiveChat = (plan.shouldUseActiveChatContext || req.forceAttachChatContext)
                 && plan.resolvedMode != ColgramAiContextEngine.AssistantMode.PLUGIN;
         List<ColgramAiContextEngine.ChatSnippet> activePicked = includeActiveChat
-                ? ColgramAiContextEngine.selectRelevantContext(req.activeChatMessages, req.userQuery, 30, maxChatChars)
+                ? ColgramAiContextEngine.selectRelevantContext(req.activeChatMessages, req.userQuery, 48, maxChatChars)
                 : new ArrayList<>();
         boolean wantCross = plan.shouldIncludeCrossChat && ColgramAiConfig.isCrossChatRagEnabled(ctx);
         List<ColgramAiContextEngine.ChatSnippet> crossPicked = wantCross
@@ -1217,10 +1217,9 @@ public final class ColgramAiEngine {
 
         boolean isSongAsk = !st.remoteTargetOverride && !effectiveLocalDraft
                 && ColgramKolitiVoice.isSingSongRequest(req.userQuery);
-        // Compact persona by default (~95 tok); inject tool guide (~340 tok) only when tools/chat/draft are relevant.
+        // Always keep the native <tools> guide active in standard chat mode: 100% KV prefix reuse + reliable tool calls.
         boolean standardChatMode = plan.resolvedMode != ColgramAiContextEngine.AssistantMode.PLUGIN;
-        boolean needToolGuide = standardChatMode && (st.remoteTargetOverride || effectiveLocalDraft || isSongAsk
-                || st.includeDirectory || hasChatCtx || ColgramAiAgentTools.queryAllowsToolCalls(req.userQuery));
+        boolean needToolGuide = standardChatMode;
         st.allowTools = standardChatMode;
         st.hadVision = !processedImagePaths.isEmpty();
         st.sessionId = req.sessionId != null ? req.sessionId : "";
@@ -1522,9 +1521,9 @@ public final class ColgramAiEngine {
                 st.usedMultiStep = true;
                 st.agentLoopHistory.add(st.currentStepPrompt);
                 st.agentLoopHistory.add(stepText);
-                st.currentStepPrompt = "Результат инструментов:\n" + observationsForNextTurn
-                        + "\n\nИспользуй эти реальные данные, чтобы дать точный финальный ответ пользователю"
-                        + " (или выполни действие через [[TOOL:...]], если задача ещё не завершена).";
+                st.currentStepPrompt = "<tool_response>\n" + observationsForNextTurn + "\n</tool_response>\n\n"
+                        + "Используй эти реальные данные, чтобы дать точный финальный ответ пользователю"
+                        + " (или вызови следующий инструмент, если задача ещё не завершена).";
                 emitStage(reqId, listener, "Koliti анализирует данные…");
                 return true;
             }
@@ -1954,6 +1953,12 @@ public final class ColgramAiEngine {
         if ("GET_SETTINGS".equals(ta)) {
             return new ToolResult(true, true, false, "GET_SETTINGS", "",
                     ColgramAiAgentTools.buildSettingsStatusReport(ctx));
+        }
+        if ("GET_DATETIME".equals(ta)) {
+            String nowStr = new java.text.SimpleDateFormat("EEEE, d MMMM yyyy 'г.', HH:mm:ss (z)", new java.util.Locale("ru", "RU"))
+                    .format(new java.util.Date());
+            return new ToolResult(true, true, false, "GET_DATETIME", "",
+                    "Текущая дата и время: " + nowStr);
         }
         if ("SING_SONG".equals(ta)) {
             return new ToolResult(true, false, false, "SING_SONG", "", "");

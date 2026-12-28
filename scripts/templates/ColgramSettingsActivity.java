@@ -110,6 +110,7 @@ public class ColgramSettingsActivity extends BaseFragment {
     private int catBroadcastRow;
     private int catGuidesRow;
     private int catAboutRow;
+    private int downloadKolitiRow;
     private int categoryGuideRow;
     private int guidesHubRow;
     private int premiumRow;
@@ -582,6 +583,7 @@ public class ColgramSettingsActivity extends BaseFragment {
         catBroadcastRow = -1;
         catGuidesRow = -1;
         catAboutRow = -1;
+        downloadKolitiRow = -1;
         categoryGuideRow = -1;
         guidesHubRow = -1;
         premiumRow = -1;
@@ -759,6 +761,9 @@ public class ColgramSettingsActivity extends BaseFragment {
             catBroadcastRow = rowCount++;
             catGuidesRow = rowCount++;
             catAboutRow = rowCount++;
+            if (!ColgramBuildFlags.KOLITI_ENABLED) {
+                downloadKolitiRow = rowCount++;
+            }
             if (getContext() != null && !org.colgram.core.ColgramPowerGuard.isBatteryExemptionGranted(getContext())) {
                 batteryExemptionStatusRow = rowCount++;
             }
@@ -1013,6 +1018,7 @@ public class ColgramSettingsActivity extends BaseFragment {
                     || position == catNetworkRow || position == catPrivacyRow || position == catChatsRow
                     || position == catNewsRow || position == catAppearanceRow || position == catToolsRow
                     || position == catBroadcastRow || position == catGuidesRow || position == catAboutRow
+                    || position == downloadKolitiRow
                     || position == newsOpenFeedRow) {
                 long now = android.os.SystemClock.uptimeMillis();
                 if (now - lastNavTapMs < 360L) return;
@@ -1044,6 +1050,9 @@ public class ColgramSettingsActivity extends BaseFragment {
                 return;
             } else if (position == catAboutRow) {
                 presentFragment(forCategory(CATEGORY_ABOUT));
+                return;
+            } else if (position == downloadKolitiRow) {
+                presentFragment(new ColgramVersionsActivity());
                 return;
             } else if (position == categoryGuideRow) {
                 String gId = getCategoryGuideId();
@@ -3648,6 +3657,7 @@ public class ColgramSettingsActivity extends BaseFragment {
                    || position == catNetworkRow || position == catPrivacyRow || position == catChatsRow
                    || position == catNewsRow || position == catAppearanceRow || position == catToolsRow
                    || position == catBroadcastRow || position == catGuidesRow || position == catAboutRow
+                   || position == downloadKolitiRow
                    || position == categoryGuideRow || position == adBlockRow || position == bypassNoForwardsRow
                    || position == selectionCircleModeRow || position == cleanTelegramPresetRow || position == downloadSpeedBoostRow
                    || position == trafficSaverModeRow || position == trafficSaverAntiDeleteRow
@@ -3689,6 +3699,7 @@ public class ColgramSettingsActivity extends BaseFragment {
                     || position == catNetworkRow || position == catPrivacyRow || position == catChatsRow
                     || position == catNewsRow || position == catAppearanceRow || position == catToolsRow
                     || position == catBroadcastRow || position == catGuidesRow || position == catAboutRow
+                    || position == downloadKolitiRow
                     || position == categoryGuideRow || position == selectionCircleModeRow || position == cleanTelegramPresetRow
                     || position == trafficSaverModeRow || position == infiniteStorageTrimNowRow || position == cloudVaultRow
                     || position == newsOpenFeedRow || position == newsDefaultTabRow || position == newsRefreshCacheRow || position == newsHiddenChannelsRow || position == newsClearBookmarksRow
@@ -4494,7 +4505,13 @@ public class ColgramSettingsActivity extends BaseFragment {
                                 "Версия " + org.telegram.messenger.BuildVars.BUILD_VERSION_STRING
                                         + " · " + (ColgramBuildFlags.KOLITI_ENABLED ? "Koliti AI" : "Основная")
                                         + " · обновления и диагностика",
-                                R.drawable.msg_settings, ColgramMenuChrome.COLOR_SLATE, batteryExemptionStatusRow >= 0, true);
+                                R.drawable.msg_settings, ColgramMenuChrome.COLOR_SLATE,
+                                downloadKolitiRow >= 0 || batteryExemptionStatusRow >= 0, true);
+                    } else if (position == downloadKolitiRow) {
+                        ColgramMenuChrome.applyDetailIcon(detailCell, "Скачать Koliti AI (Qwen3.5-4B)",
+                                "Полная сборка с офлайн ИИ Qwen3.5-4B + Vision (1.95 ГБ) напрямую из GitHub",
+                                R.drawable.msg_download, ColgramMenuChrome.COLOR_EMERALD,
+                                batteryExemptionStatusRow >= 0, true);
                     } else if (position == batteryExemptionStatusRow) {
                         ColgramMenuChrome.applyDetailIcon(detailCell, "Фоновая работа ограничена системой",
                                 "Нажмите один раз, чтобы разрешить работу без сна и снизить риск выгрузки",

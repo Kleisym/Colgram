@@ -1,12 +1,12 @@
 cmake_minimum_required(VERSION 3.22.1)
-project(colgram_nexus VERSION 39.0.0 LANGUAGES C CXX)
+project(colgram_nexus VERSION 40.0.0 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# 100% Pure-NEXUS v39.0 ECLIPSE Native Inference Engine (ZERO llama.cpp / ggml / mtmd dependencies!)
+# 100% Pure-NEXUS v40.0 CHRONOS Native Inference Engine (ZERO llama.cpp / ggml / mtmd dependencies!)
 set(NEXUS_CORE_SOURCES
     nexus/nexus_guard.cpp
     nexus/nexus_nexter.cpp
@@ -14,6 +14,7 @@ set(NEXUS_CORE_SOURCES
     nexus/nexus_quant_kernels.cpp
     nexus/nexus_xplane.cpp
     nexus/nexus_sam.cpp
+    nexus/nexus_vision.cpp
     nexus/nexus_gemm_ext.cpp
     nexus/nexus_bpe_tokenizer.cpp
     nexus/nexus_qwen3vl_vision.cpp

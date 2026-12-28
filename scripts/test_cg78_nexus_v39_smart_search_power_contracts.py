@@ -45,7 +45,7 @@ class TestCg78NexusV39SmartSearchPowerContracts(unittest.TestCase):
                 self.assertEqual(p.read_bytes(), mirror.read_bytes(), f"{p.name} mirror mismatch")
 
         cmake = _read_lf(CMAKE)
-        self.assertIn("VERSION 39.0.0", cmake)
+        self.assertIn("VERSION 40.0.0", cmake)
         self.assertIn("nexus/nexus_sam.cpp", cmake)
         self.assertIn("nexus/nexus_quant_i8mm.cpp", cmake)
         self.assertIn("NEXUS_ENABLE_I8MM_KERNELS=1", cmake)
@@ -56,7 +56,7 @@ class TestCg78NexusV39SmartSearchPowerContracts(unittest.TestCase):
         self.assertTrue((VENDOR_CPP / "nexus" / "nexus_quant_i8mm.cpp").is_file())
 
         jni = _read_lf(JNI_CPP)
-        self.assertIn("NEXUS v39", jni)
+        self.assertIn("NEXUS v40", jni)
         self.assertIn("jfloat minP,\n    jint topK,", jni.replace("jfloat minP, jint topK,", "jfloat minP,\n    jint topK,"))
         self.assertIn("sp.presence_penalty = presencePenalty >= 0.0f", jni)
         self.assertIn(": 0.85f;", jni)
@@ -80,7 +80,7 @@ class TestCg78NexusV39SmartSearchPowerContracts(unittest.TestCase):
         self.assertIn("const uint32_t tile = (rows >= 65536u) ? 256u", gemm)
 
         eng_cpp = _read_lf(ENGINE_CPP)
-        self.assertIn("NEXUS-v39", eng_cpp)
+        self.assertIn("NEXUS-v40", eng_cpp)
         self.assertIn("const bool use_head_v2 = false;", eng_cpp)
         self.assertIn("build_head_index_sync(", eng_cpp)
         self.assertIn("sample_from_head_topk(", eng_cpp)

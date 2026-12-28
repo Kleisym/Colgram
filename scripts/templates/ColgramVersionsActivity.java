@@ -98,6 +98,7 @@ public class ColgramVersionsActivity extends BaseFragment {
     private static final int ACTION_RETRY_TAGS = 4;
     private static final int ACTION_EDIT_REPO = 5;
     private static final int ACTION_OPEN_ACTIVE_DOWNLOAD = 6;
+    private static final int ACTION_DOWNLOAD_KOLITI = 7;
 
     private RecyclerListView listView;
     private ListAdapter listAdapter;
@@ -278,6 +279,8 @@ public class ColgramVersionsActivity extends BaseFragment {
                 showEditRepoDialog();
             } else if (row.actionId == ACTION_OPEN_ACTIVE_DOWNLOAD) {
                 reattachActiveDownloadSheet();
+            } else if (row.actionId == ACTION_DOWNLOAD_KOLITI) {
+                downloadLatestKolitiEdition();
             } else if (row.apkUrl != null) {
                 confirmInstall(row);
             } else if (row.tag != null) {
@@ -460,6 +463,11 @@ public class ColgramVersionsActivity extends BaseFragment {
         rows.add(new Row(5, null, null, null, null, null));
 
         rows.add(new Row(0, "Сборки Colgram (установить)", null, null, null, null));
+        if (!isKolitiFlavor()) {
+            rows.add(new Row(4, "Скачать Koliti AI (Qwen3.5-4B)",
+                    "Полная сборка с офлайн ИИ Qwen3.5-4B + Vision (1.95 ГБ) · 4 потока + SHA-256",
+                    false, ACTION_DOWNLOAD_KOLITI, null, null, null, null, null));
+        }
         if (releasesLoading) {
             rows.add(new Row(4, "Загрузка списка...", "Получаем релизы из GitHub", null, null, null));
         } else if (releasesFailed) {
@@ -532,6 +540,54 @@ public class ColgramVersionsActivity extends BaseFragment {
     }
 
     // ---------------------------------------------------------------- network
+
+    private void downloadLatestKolitiEdition() {
+        final Activity act = getParentActivity();
+        if (act == null || act.isFinishing()) return;
+        final String repo = ColgramConfig.getUpdateRepo();
+        final String knownTag = !releases.isEmpty() ? releases.get(0).tag : null;
+        if (knownTag != null && !knownTag.isEmpty()) {
+            startKolitiEditionDownload(repo, knownTag);
+            return;
+        }
+        ColgramUiKit.showNotice(this, R.drawable.msg_download, "Получаем последнюю версию Koliti AI…", false);
+        safeExecute(() -> {
+            String resolvedTag = null;
+            try {
+                String loc = ColgramHttp.resolveRedirectLocation(
+                        "https://github.com/" + repo + "/releases/latest", 12_000, 12_000);
+                String t = ColgramUpdatePolicy.extractTagFromReleaseLocation(loc);
+                if (ColgramUpdatePolicy.isColgramAppReleaseTag(t)) {
+                    resolvedTag = t;
+                }
+            } catch (Throwable ignored) {}
+            final String finalTag = resolvedTag;
+            mainHandler.post(() -> {
+                if (destroyed || isFinishing()) return;
+                if (finalTag == null || finalTag.isEmpty()) {
+                    ColgramUiKit.showNotice(this, R.drawable.msg_info,
+                            "Не удалось определить последний релиз. Нажмите «Проверить обновления сейчас».", true);
+                    return;
+                }
+                startKolitiEditionDownload(repo, finalTag);
+            });
+        });
+    }
+
+    private void startKolitiEditionDownload(String repo, String tag) {
+        String apkName = ColgramUpdatePolicy.expectedReleaseApkName(tag, true);
+        String apkUrl = ColgramUpdatePolicy.buildGithubReleaseAssetUrl(repo, tag, apkName);
+        if (apkUrl.isEmpty()) {
+            ColgramUiKit.showNotice(this, R.drawable.msg_info, "Ссылка на сборку Koliti AI недоступна для " + tag, true);
+            return;
+        }
+        String shaUrl = ColgramUpdatePolicy.buildGithubReleaseAssetUrl(repo, tag, apkName + ".sha256");
+        Row kolitiRow = new Row(2, "Koliti AI " + tag + " (Qwen3.5-4B)",
+                "Полная сборка с офлайн ИИ Qwen3.5-4B + Vision · 4 потока + SHA-256",
+                false, ACTION_NONE, apkUrl, null, shaUrl, -1L, tag,
+                "https://github.com/" + repo + "/releases/tag/" + tag);
+        downloadAndInstall(kolitiRow);
+    }
 
     private static boolean isKolitiFlavor() {
         return ColgramBuildFlags.KOLITI_ENABLED && ColgramUpdatePolicy.detectKolitiEdition();
@@ -1377,8 +1433,8 @@ public class ColgramVersionsActivity extends BaseFragment {
             } else if (vt == 11) {
                 ColgramUiKit.KolitiTipBannerCell tipCell = (ColgramUiKit.KolitiTipBannerCell) holder.itemView;
                 String editionHint = isKolitiFlavor()
-                        ? "У вас редакция Koliti AI (с ассистентом). Обновления качаются в 4 потока с проверкой SHA-256 без потери чатов."
-                        : "У вас лёгкая «Основная» редакция без весов ИИ. Релизы качаются в 4 потока с SHA-256 поверх текущей версии.";
+                        ? "У вас редакция Koliti AI (Qwen3.5-4B · NEXUS v40). Обновления качаются в 4 потока с проверкой SHA-256 без потери чатов."
+                        : "У вас лёгкая «Основная» редакция без весов ИИ. Нажмите «Скачать Koliti AI (Qwen3.5-4B)» ниже, чтобы перейти на версию с офлайн ИИ напрямую из GitHub.";
                 tipCell.bind(
                         "Подсказка Колити · Основная vs Koliti AI",
                         editionHint,
@@ -1408,6 +1464,7 @@ public class ColgramVersionsActivity extends BaseFragment {
         private int iconForRow(Row row) {
             if (row.type == 2) return R.drawable.msg_download;
             if (row.type == 3) return R.drawable.msg_bots;
+            if (row.actionId == ACTION_DOWNLOAD_KOLITI) return R.drawable.msg_download;
             if (row.actionId == ACTION_CHECK_NOW) return R.drawable.msg_retry;
             if (row.actionId == ACTION_EDIT_REPO) return R.drawable.msg_link;
             if (row.actionId == ACTION_RETRY_RELEASES || row.actionId == ACTION_RETRY_TAGS) return R.drawable.msg_retry;
@@ -1418,6 +1475,7 @@ public class ColgramVersionsActivity extends BaseFragment {
         private int colorForRow(Row row) {
             if (row.type == 2) return ColgramMenuChrome.COLOR_EMERALD;
             if (row.type == 3) return ColgramMenuChrome.COLOR_VIOLET;
+            if (row.actionId == ACTION_DOWNLOAD_KOLITI) return ColgramMenuChrome.COLOR_EMERALD;
             if (row.actionId == ACTION_CHECK_NOW) return ColgramMenuChrome.COLOR_CYAN;
             if (row.actionId == ACTION_EDIT_REPO) return ColgramMenuChrome.COLOR_INDIGO;
             if (row.actionId == ACTION_RETRY_RELEASES || row.actionId == ACTION_RETRY_TAGS) return ColgramMenuChrome.COLOR_AMBER;

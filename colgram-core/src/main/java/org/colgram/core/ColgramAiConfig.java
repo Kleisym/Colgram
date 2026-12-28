@@ -32,6 +32,7 @@ public final class ColgramAiConfig {
     private static final String KEY_KV_QUANT_BITS = "kv_quant_bits";
     private static final String KEY_CTX_OVERRIDE = "ctx_override";
     private static final String KEY_THREADS_OVERRIDE = "threads_override";
+    private static final String KEY_THREADS_MIGRATED_V2 = "threads_migrated_v2";
     private static final String KEY_FLASH_ATTN = "flash_attn";
     private static final String KEY_IDLE_UNLOAD_SEC = "idle_unload_sec";
     private static final String KEY_IDLE_UNLOAD_MIGRATED_V2 = "idle_unload_migrated_v2";
@@ -178,13 +179,26 @@ public final class ColgramAiConfig {
         if (ctx != null) prefs(ctx).edit().putInt(KEY_CTX_OVERRIDE, Math.max(0, nCtx)).apply();
     }
 
-    /** 0 = auto thermal-safe core allocation. */
+    /** 0 = auto big.LITTLE performance-core allocation (recommended for NEXUS v40). */
     public static int getThreadsOverride(Context ctx) {
-        return ctx == null ? 0 : ColgramConfig.safeGetInt(prefs(ctx), KEY_THREADS_OVERRIDE, 0);
+        if (ctx == null) return 0;
+        SharedPreferences p = prefs(ctx);
+        if (!ColgramConfig.safeGetBoolean(p, KEY_THREADS_MIGRATED_V2, false)) {
+            int cur = ColgramConfig.safeGetInt(p, KEY_THREADS_OVERRIDE, 0);
+            if (cur > 0) {
+                p.edit().putInt(KEY_THREADS_OVERRIDE, 0)
+                        .putBoolean(KEY_THREADS_MIGRATED_V2, true).apply();
+                return 0;
+            }
+            p.edit().putBoolean(KEY_THREADS_MIGRATED_V2, true).apply();
+        }
+        return ColgramConfig.safeGetInt(p, KEY_THREADS_OVERRIDE, 0);
     }
 
     public static void setThreadsOverride(Context ctx, int nThreads) {
-        if (ctx != null) prefs(ctx).edit().putInt(KEY_THREADS_OVERRIDE, Math.max(0, nThreads)).apply();
+        if (ctx != null) prefs(ctx).edit()
+                .putInt(KEY_THREADS_OVERRIDE, Math.max(0, nThreads))
+                .putBoolean(KEY_THREADS_MIGRATED_V2, true).apply();
     }
 
     public static boolean isFlashAttentionEnabled(Context ctx) {

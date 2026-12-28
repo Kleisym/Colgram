@@ -458,7 +458,7 @@ public final class ColgramAiContextEngine {
     private static final Pattern CASUAL_FILLER_WORD_BOUNDARY = Pattern.compile(
             "(?iu)(?:^|[^\\p{L}\\p{N}_])(привет|ку|здравствуй|хай|здаров|доброе утро|добрый день|добрый вечер|hello|hi|hey|как дела|кто ты|ты кто|что ты умеешь|что умеешь|спасибо|благодарю|пока|ок|окей|ладно|круто|молодец|спой|песн\\p{L}*|анекдот|шутк\\p{L}*|стих\\p{L}*|сказк\\p{L}*)(?:$|[^\\p{L}\\p{N}_])");
     private static final Pattern TEMPORAL_QUERY_PAT = Pattern.compile(
-            "(?iu)(?:^|[^\\p{L}\\p{N}_])(сегодня|сейчас|завтра|вчера|который час|сколько времен|какое число|какой день|дата|время|погод\\p{L}*|прогноз\\p{L}*|температур\\p{L}*|новост\\p{L}*|курс\\p{L}*|цена\\p{L}*|цены|стоимост\\p{L}*|актуальн\\p{L}*|свеж\\p{L}*|текущ\\p{L}*|котировк\\p{L}*|поч[её]м|сколько стоит|монет\\p{L}*|today|now|weather|news|price|rate)(?:$|[^\\p{L}\\p{N}_])");
+            "(?iu)(?:^|[^\\p{L}\\p{N}_])(сегодня|сейчас|завтра|вчера|который час|сколько времен|какое число|какой день|день недели|какой сейчас год|какая дата|дата|дату|год|месяц|недели|число|время|погод\\p{L}*|прогноз\\p{L}*|температур\\p{L}*|новост\\p{L}*|курс\\p{L}*|цена\\p{L}*|цены|стоимост\\p{L}*|актуальн\\p{L}*|свеж\\p{L}*|текущ\\p{L}*|котировк\\p{L}*|поч[её]м|сколько стоит|монет\\p{L}*|today|now|date|year|weather|news|price|rate)(?:$|[^\\p{L}\\p{N}_])");
 
     private static boolean looksLikeOpenKnowledgeQuestion(String l, boolean hasActiveChat) {
         if (l == null || l.isEmpty()) return false;
@@ -611,7 +611,7 @@ public final class ColgramAiContextEngine {
 
     public static String formatChatContext(List<ChatSnippet> snippets, boolean multiChat) {
         if (snippets == null || snippets.isEmpty()) return "";
-        java.text.SimpleDateFormat timeFmt = new java.text.SimpleDateFormat("HH:mm", Locale.US);
+        java.text.SimpleDateFormat timeFmt = new java.text.SimpleDateFormat("dd.MM HH:mm", Locale.US);
         StringBuilder sb = new StringBuilder();
         for (ChatSnippet s : snippets) {
             if (s.dateSec > 0) {
@@ -652,20 +652,41 @@ public final class ColgramAiContextEngine {
         if (mode == AssistantMode.PLUGIN) {
             return "Ты — Koliti, опытный Python-архитектор плагинов Colgram.\n" + ColgramAiAgentTools.pluginAuthoringGuide();
         }
-        // Stable byte-identical persona across standard chat turns for 100% KV+SSM prefix reuse.
-        String base = "Ты — Koliti, живой и умный ассистент в Colgram. "
-                + "Отвечай на языке пользователя естественно и по делу: на приветствие — 1 короткой фразой (напр. «Привет! Чем помочь?»), без анкет и разбора слова; "
-                + "на вопрос — сразу по сути. Не повторяй прошлые ответы. "
-                + "Формулы пиши в $...$, для черновика верни ТОЛЬКО готовый текст.";
+        // Stable byte-identical persona + native <tools> guide across standard chat turns for 100% KV+SSM prefix reuse.
+        String base = "Ты — Koliti, живой и умный ассистент внутри Colgram. "
+                + "Отвечай на языке пользователя естественно, точно и по делу. "
+                + "Не используй шаблонные приветствия вроде «Приветствую, коллега!», не представляйся заново и не задавай анкет из нумерованных вопросов на обычное приветствие. "
+                + "Опирайся на строку [Текущая дата и время: ...] из сообщения пользователя — не придумывай старый год (2024/2025). "
+                + "Не угадывай актуальные курсы, цены, погоду или новости до поиска — сразу вызывай WEB_SEARCH. "
+                + "Если просят отправить или написать сообщение в чат (в том числе «Избранное»), обязательно вызывай SEND_TO_CHAT. "
+                + "Не повторяй прошлые ответы. Формулы пиши в $...$, для черновика верни ТОЛЬКО готовый текст.";
         if (!includeToolGuide) {
             return base;
         }
-        return base + "\nДля действий в Colgram добавь в конец тег: "
-                + "[[TOOL:SEND_TO_CHAT|имя|текст]], [[TOOL:DRAFT_TO_CHAT|имя|текст]], [[TOOL:READ_CHAT|имя|12]], "
-                + "[[TOOL:SEARCH_MESSAGES|запрос|имя]], [[TOOL:LIST_CHATS]], [[TOOL:OPEN_CHAT|имя]], "
-                + "[[TOOL:WEB_SEARCH|запрос]], [[TOOL:FETCH_URL|url]], "
-                + "[[TOOL:REMEMBER_FACT|факт|категория]], [[TOOL:FORGET_FACT|запрос]], [[TOOL:GET_SETTINGS]], "
-                + "[[TOOL:OPEN_SCREEN|экран]], [[TOOL:SET_THEME|DARK/LIGHT/CYBER_ON/CYBER_OFF]], [[TOOL:SET_SETTING|ключ=1/0]], [[TOOL:SING_SONG]].";
+        return base + "\nДоступные инструменты (вызывай ТОЛЬКО когда это реально нужно, иначе отвечай обычным текстом):\n"
+                + "<tools>\n"
+                + "- WEB_SEARCH [query]: поиск свежих курсов, погоды, новостей и фактов\n"
+                + "- GET_DATETIME(): текущие дата, день недели и время\n"
+                + "- FETCH_URL [url]: чтение веб-страницы\n"
+                + "- SEND_TO_CHAT [target, text]: отправить сообщение в чат\n"
+                + "- DRAFT_TO_CHAT [target, text]: вставить черновик в поле ввода чата\n"
+                + "- READ_CHAT [target, count]: прочитать последние сообщения чата\n"
+                + "- SEARCH_MESSAGES [query, target]: поиск по переписке\n"
+                + "- LIST_CHATS: список доступных чатов\n"
+                + "- OPEN_CHAT [target]: открыть чат\n"
+                + "- REMEMBER_FACT [fact, category]: запомнить факт\n"
+                + "- FORGET_FACT [query]: забыть факт\n"
+                + "- GET_SETTINGS: статус настроек Colgram\n"
+                + "- OPEN_SCREEN [screen]: открыть экран\n"
+                + "- SET_THEME [mode]: DARK/LIGHT/CYBER_ON/CYBER_OFF\n"
+                + "- SET_SETTING [key, value]: включить/выключить настройку (1/0)\n"
+                + "- SING_SONG: спеть короткую аудио-песню\n"
+                + "</tools>\n"
+                + "Формат вызова (ТОЛЬКО XML-теги <parameter>, без скобок и без шаблонов):\n"
+                + "<tool_call><function=NAME><parameter=ARG>value</parameter></function></tool_call>\n"
+                + "Примеры:\n"
+                + "<tool_call><function=WEB_SEARCH><parameter=query>курс TON сегодня</parameter></function></tool_call>\n"
+                + "<tool_call><function=SEND_TO_CHAT><parameter=target>Избранное</parameter><parameter=text>Привет!</parameter></function></tool_call>";
     }
 
     /**
@@ -999,14 +1020,12 @@ public final class ColgramAiContextEngine {
                 || !memBlock.isEmpty()
                 || attachedFramesCount > 0
                 || (history != null && !history.isEmpty());
-        if (!hasExtra && !TEMPORAL_QUERY_PAT.matcher(cleanQuery).find()) {
-            // Bare casual turn ("ку", "привет"): zero timestamp noise!
-            return cleanQuery;
-        }
-        String nowStamp = new java.text.SimpleDateFormat("EEE, dd.MM.yyyy HH:mm (z)", new Locale("ru", "RU")).format(new java.util.Date());
+        // ALWAYS prepend real local date & time in user metadata (never system prompt) so 4B never hallucinates 2024
+        // while keeping 100% KV prefix caching on the static system prompt.
+        String nowStamp = new java.text.SimpleDateFormat("EEEE, d MMMM yyyy 'г.', HH:mm", new Locale("ru", "RU"))
+                .format(new java.util.Date());
         StringBuilder sb = new StringBuilder();
-        // Current timestamp always lives in user metadata (never system prompt) to preserve 100% KV prefix caching.
-        sb.append("[Сейчас: ").append(nowStamp).append("]\n");
+        sb.append("[Текущая дата и время: ").append(nowStamp).append("]\n");
         if (!hasExtra) {
             sb.append(cleanQuery);
             return sb.toString();

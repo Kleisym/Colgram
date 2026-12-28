@@ -1,10 +1,11 @@
 #pragma once
 /*
- * Pure-NEXUS v39.0 ECLIPSE Extended Quantized GEMM/GEMV, Pre-Quantized Activations,
+ * Pure-NEXUS v40.0 CHRONOS Extended Quantized GEMM/GEMV, Pre-Quantized Activations,
  * Zero-RAM Gate-First Sparse SwiGLU, Non-Temporal Prefetch & Q6_K HEAD v2 Certified Top-K
  *
  * Zero llama.cpp / ggml dependency. Supports exact GGML GGUF tensor layouts:
- *   F32 (0), F16 (1), Q4_0 (2), Q4_1 (3), Q8_0 (8), Q4_K (12), Q5_K (13), Q6_K (14), BF16 (30)
+ *   F32 (0), F16 (1), Q4_0 (2), Q4_1 (3), Q8_0 (8), Q2_K (10), Q3_K (11),
+ *   Q4_K (12), Q5_K (13), Q6_K (14), IQ4_XS (23), BF16 (30)
  */
 
 #include <atomic>
@@ -21,6 +22,8 @@ enum QuantType : int32_t {
     QT_Q4_0   = 2,
     QT_Q4_1   = 3,
     QT_Q8_0   = 8,
+    QT_Q2_K   = 10,
+    QT_Q3_K   = 11,
     QT_Q4_K   = 12,
     QT_Q5_K   = 13,
     QT_Q6_K   = 14,
@@ -55,14 +58,32 @@ struct ActQ8_KBlock {
     int16_t bsums[16] = {};
 };
 
+// Block-major [nb][M] packed Q8_K activation buffer cached inside ActQ8_KBuf for zero-overhead M>=4 reuse.
+struct PackedActQ8_K {
+    uint32_t M = 0;
+    uint32_t nb = 0;
+    bool valid = false;
+    std::vector<int8_t> qs;     // [nb][M][256]
+    std::vector<float> d;       // [nb][M]
+    std::vector<int16_t> bsums; // [nb][M][16]
+    void release() noexcept {
+        M = 0; nb = 0; valid = false;
+        std::vector<int8_t>().swap(qs);
+        std::vector<float>().swap(d);
+        std::vector<int16_t>().swap(bsums);
+    }
+};
+
 struct ActQ8_KBuf {
     uint32_t M = 0;
     uint32_t cols = 0;
     uint32_t nb = 0;
     std::vector<ActQ8_KBlock> blocks; // [M * nb]
+    mutable PackedActQ8_K packed;
     void release() noexcept {
         M = 0; cols = 0; nb = 0;
         std::vector<ActQ8_KBlock>().swap(blocks);
+        packed.release();
     }
 };
 

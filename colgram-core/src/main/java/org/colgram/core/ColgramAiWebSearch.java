@@ -1345,9 +1345,12 @@ public final class ColgramAiWebSearch {
                 if (titleLow.contains(qt)) overlap += 3;
                 else if (bodyLow.contains(qt)) overlap += 1;
             }
-            // Drop zero-overlap generic search noise (e.g. "Мама, дай пять!" for TON coin queries!).
-            if (!qTerms.isEmpty() && overlap == 0 && !"Wikipedia".equals(hit.source)) {
-                continue;
+            // Drop zero/weak-overlap generic search noise (e.g. "Мама, дай пять!" for TON coin queries!).
+            if (!qTerms.isEmpty() && !"Wikipedia".equals(hit.source)) {
+                int minOverlap = qTerms.size() >= 2 ? 2 : 1;
+                if (overlap < minOverlap) {
+                    continue;
+                }
             }
             scored.add(new ScoredHit(hit, overlap, i));
         }

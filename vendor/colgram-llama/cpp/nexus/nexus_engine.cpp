@@ -1,5 +1,5 @@
 /*
- * Pure-NEXUS v39.0 ECLIPSE Zero-llama.cpp Inference Engine Implementation
+ * Pure-NEXUS v40.0 CHRONOS Zero-llama.cpp Inference Engine Implementation
  */
 
 #include "nexus_engine.hpp"
@@ -201,15 +201,22 @@ Topology detect_topology(int32_t requested_threads) {
         t.decode_threads = std::clamp<int32_t>(requested_threads, 1, online);
         t.pin_big = !t.big_cores.empty() && t.decode_threads <= static_cast<int32_t>(t.big_cores.size());
     } else if (!t.big_cores.empty()) {
-        t.decode_threads = std::clamp<int32_t>(static_cast<int32_t>(t.big_cores.size()), 2, 4);
-        t.pin_big = static_cast<int32_t>(t.big_cores.size()) >= t.decode_threads;
+        // On 2-big + 6-little mobile SoCs (e.g. Helio G99 mt6789), 6 threads (2 big + 4 little)
+        // measurably beat 2 big cores across ALL M=1 ops for 4B-class K-quant models (~10% faster decode).
+        if (t.big_cores.size() <= 2u && online >= 8) {
+            t.decode_threads = 6;
+            t.pin_big = false;
+        } else {
+            t.decode_threads = std::clamp<int32_t>(static_cast<int32_t>(t.big_cores.size()), 2, 4);
+            t.pin_big = static_cast<int32_t>(t.big_cores.size()) >= t.decode_threads;
+        }
     } else {
         t.decode_threads = std::clamp<int32_t>(online > 4 ? online / 2 : online, 2, 4);
         t.pin_big = false;
     }
     if (!t.big_cores.empty()) {
         // MT6789 2xA76+6xA55 -> 6 threads (2xA76 + 4xA55) with dynamic stealing; leaves 2 A55 for Android UI.
-        t.batch_threads = std::min<int32_t>(online, std::min<int32_t>(6, std::max<int32_t>(t.decode_threads, static_cast<int32_t>(t.big_cores.size()) + 4)));
+        t.batch_threads = std::min<int32_t>(online, std::max<int32_t>(t.decode_threads, std::min<int32_t>(6, static_cast<int32_t>(t.big_cores.size()) + 4)));
     } else {
         const int32_t cap = (online >= 4) ? (online - 1) : online;
         t.batch_threads = std::min<int32_t>(cap, std::max<int32_t>(t.decode_threads, 6));
@@ -366,7 +373,7 @@ std::string NexusEngine::get_stats_string() const {
     const uint32_t htot = last_head_total_.load(std::memory_order_relaxed);
     std::ostringstream ss;
     ss << std::fixed << std::setprecision(1)
-       << "NEXUS-v39 | ISA=" << nexus_isa_name()
+       << "NEXUS-v40 | ISA=" << nexus_isa_name()
        << " | KV=Q" << stat_kv_bits_.load(std::memory_order_relaxed)
        << " | thr=" << stat_dec_thr_.load(std::memory_order_relaxed) << "/" << stat_bat_thr_.load(std::memory_order_relaxed);
     if (htot > 0u) {
@@ -895,7 +902,7 @@ bool NexusEngine::finalize_init_locked(
     {
         std::ostringstream ss;
         ss << model_desc_
-           << " | NEXUS-v39 | ctx=" << n_ctx_
+           << " | NEXUS-v40 | ctx=" << n_ctx_
            << " | thr=" << decode_threads_ << "/" << batch_threads_
            << (pin_big_ ? "(big)" : "")
            << " | kv=Q" << kv_bits_
@@ -1491,17 +1498,31 @@ bool NexusEngine::forward_tokens(
     gate_buf.resize(static_cast<size_t>(n_tokens) * n_head_ * head_dim_k_);
 
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(head_dim_k_));
+#ifdef NEXUS_PROFILE_OPS
+    auto pf_now = []() { return std::chrono::steady_clock::now(); };
+    auto pf_ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+    double pf_quant = 0, pf_attn_proj = 0, pf_gdn = 0, pf_full_attn = 0, pf_attn_out = 0;
+    double pf_ffn_gu = 0, pf_ffn_down = 0, pf_lm_head = 0, pf_other = 0;
+    auto t_step_all0 = pf_now();
+#endif
 
     for (uint32_t il = 0; il < n_layer_; ++il) {
         if (cancel_flag_.load(std::memory_order_relaxed)) return false;
         const LayerWeights& lw = layers_[il];
 
         // 1. Pre-attention RMSNorm -> quantize ONCE for all projections!
+#ifdef NEXUS_PROFILE_OPS
+        auto t_o0 = pf_now();
+#endif
         for (uint32_t t = 0; t < n_tokens; ++t) {
             nexus::ops::rms_norm_f32(x.data() + static_cast<size_t>(t) * n_embd_,
                                      lw.attn_norm.data(), rms_eps_, n_embd_,
                                      xn.data() + static_cast<size_t>(t) * n_embd_);
         }
+#ifdef NEXUS_PROFILE_OPS
+        pf_other += pf_ms(t_o0, pf_now());
+        auto t_q0 = pf_now();
+#endif
         const bool need_q8 = lw.is_recurrent
                 ? (nexus::ops::needs_q8_0(lw.wqkv.qtype) || nexus::ops::needs_q8_0(lw.wqkv_gate.qtype)
                    || nexus::ops::needs_q8_0(lw.ssm_beta.qtype) || nexus::ops::needs_q8_0(lw.ssm_alpha.qtype)
@@ -1513,6 +1534,10 @@ bool NexusEngine::forward_tokens(
                 : (nexus::ops::needs_q8_k(lw.wq.qtype) || nexus::ops::needs_q8_k(lw.wk.qtype) || nexus::ops::needs_q8_k(lw.wv.qtype));
         if (need_q8) nexus::ops::quantize_act_q8_0(xn.data(), n_tokens, n_embd_, act_q8);
         if (need_qk) nexus::ops::quantize_act_q8_k(xn.data(), n_tokens, n_embd_, act_q8k);
+#ifdef NEXUS_PROFILE_OPS
+        pf_quant += pf_ms(t_q0, pf_now());
+        auto t_ap0 = pf_now();
+#endif
         const auto* pq8 = need_q8 ? &act_q8 : nullptr;
         const auto* pqk = need_qk ? &act_q8k : nullptr;
 
@@ -1544,14 +1569,25 @@ bool NexusEngine::forward_tokens(
             }
 
             // Fused Single-Pass Conv1D + SiLU + L2Norm + In-Place L1D DeltaNet + Gated RMSNorm!
+#ifdef NEXUS_PROFILE_OPS
+            pf_attn_proj += pf_ms(t_ap0, pf_now());
+            auto t_g0 = pf_now();
+#endif
             nexus::ops::qwen35_gdn_step_tokens(
                 n_tokens, ssm_n_group_, ssm_dt_rank_, ssm_d_state_, ssm_conv_k_, rms_eps_,
                 qkv_mix.data(), z_gate.data(), beta_buf.data(), alpha_buf.data(),
                 lw.ssm_conv1d.data(), lw.ssm_dt.data(), lw.ssm_a.data(), lw.ssm_norm.data(),
                 conv_states_[il].data(), ssm_states_[il].data(), lin_out.data()
             );
+#ifdef NEXUS_PROFILE_OPS
+            pf_gdn += pf_ms(t_g0, pf_now());
+            auto t_ao0 = pf_now();
+#endif
             nexus::ops::matmul_prequant(lw.ssm_out.qtype, lw.ssm_out.data, n_embd_, ssm_d_inner_,
                                         lin_out.data(), nullptr, nullptr, proj.data(), n_tokens);
+#ifdef NEXUS_PROFILE_OPS
+            pf_attn_out += pf_ms(t_ao0, pf_now());
+#endif
         } else {
             // Full Attention Layer with NEXUS Paged KV Pool + nexus_kv_paged_attn_multihead_f32
             const uint32_t ai = static_cast<uint32_t>(layer_to_attn_idx_[il]);
@@ -1559,6 +1595,10 @@ bool NexusEngine::forward_tokens(
             nexus::ops::matmul_prequant(lw.wq.qtype, lw.wq.data, q_dim, n_embd_, xn.data(), pq8, pqk, q_full.data(), n_tokens);
             nexus::ops::matmul_prequant(lw.wk.qtype, lw.wk.data, kv_dim, n_embd_, xn.data(), pq8, pqk, k_buf.data(), n_tokens);
             nexus::ops::matmul_prequant(lw.wv.qtype, lw.wv.data, kv_dim, n_embd_, xn.data(), pq8, pqk, v_buf.data(), n_tokens);
+#ifdef NEXUS_PROFILE_OPS
+            pf_attn_proj += pf_ms(t_ap0, pf_now());
+            auto t_fa0 = pf_now();
+#endif
 
             q_heads.resize(static_cast<size_t>(n_tokens) * n_head_ * head_dim_k_);
             for (uint32_t t = 0; t < n_tokens; ++t) {
@@ -1894,9 +1934,19 @@ bool NexusEngine::forward_tokens(
                 std::memcpy(attn_res.data() + static_cast<size_t>(t) * n_head_ * head_dim_k_,
                             o_full.data(), n_head_ * head_dim_k_ * 4u);
             }
+#ifdef NEXUS_PROFILE_OPS
+            pf_full_attn += pf_ms(t_fa0, pf_now());
+            auto t_ao1 = pf_now();
+#endif
             nexus::ops::matmul_prequant(lw.wo.qtype, lw.wo.data, n_embd_, n_head_ * head_dim_k_,
                                         attn_res.data(), nullptr, nullptr, proj.data(), n_tokens);
+#ifdef NEXUS_PROFILE_OPS
+            pf_attn_out += pf_ms(t_ao1, pf_now());
+#endif
         }
+#ifdef NEXUS_PROFILE_OPS
+        auto t_o1 = pf_now();
+#endif
         nexus::ops::vec_add_f32(x.data(), proj.data(), n_tokens * n_embd_);
 
         // 2. Post-attention RMSNorm + Fused Gate+Up+SwiGLU + Down
@@ -1905,18 +1955,37 @@ bool NexusEngine::forward_tokens(
                                      lw.post_norm.data(), rms_eps_, n_embd_,
                                      xn.data() + static_cast<size_t>(t) * n_embd_);
         }
+#ifdef NEXUS_PROFILE_OPS
+        pf_other += pf_ms(t_o1, pf_now());
+        auto t_q1 = pf_now();
+#endif
         const bool f_q8 = nexus::ops::needs_q8_0(lw.ffn_gate.qtype) || nexus::ops::needs_q8_0(lw.ffn_up.qtype);
         const bool f_qk = nexus::ops::needs_q8_k(lw.ffn_gate.qtype) || nexus::ops::needs_q8_k(lw.ffn_up.qtype);
         if (f_q8) nexus::ops::quantize_act_q8_0(xn.data(), n_tokens, n_embd_, act_q8);
         if (f_qk) nexus::ops::quantize_act_q8_k(xn.data(), n_tokens, n_embd_, act_q8k);
+#ifdef NEXUS_PROFILE_OPS
+        pf_quant += pf_ms(t_q1, pf_now());
+        auto t_gu0 = pf_now();
+#endif
         nexus::ops::fused_gate_up_swiglu(
             lw.ffn_gate.qtype, lw.ffn_gate.data,
             lw.ffn_up.qtype, lw.ffn_up.data,
             n_ff_, n_embd_, xn.data(), f_q8 ? &act_q8 : nullptr, f_qk ? &act_q8k : nullptr,
             ffn_h.data(), n_tokens);
+#ifdef NEXUS_PROFILE_OPS
+        pf_ffn_gu += pf_ms(t_gu0, pf_now());
+        auto t_dn0 = pf_now();
+#endif
         nexus::ops::matmul_prequant(lw.ffn_down.qtype, lw.ffn_down.data, n_embd_, n_ff_,
                                     ffn_h.data(), nullptr, nullptr, proj.data(), n_tokens);
+#ifdef NEXUS_PROFILE_OPS
+        pf_ffn_down += pf_ms(t_dn0, pf_now());
+        auto t_o2 = pf_now();
+#endif
         nexus::ops::vec_add_f32(x.data(), proj.data(), n_tokens * n_embd_);
+#ifdef NEXUS_PROFILE_OPS
+        pf_other += pf_ms(t_o2, pf_now());
+#endif
     }
 
     cur_pos_ = pos_start + n_tokens;
@@ -1931,6 +2000,9 @@ bool NexusEngine::forward_tokens(
             *out_last_hidden = last_h;
         }
         if (compute_logits) {
+#ifdef NEXUS_PROFILE_OPS
+            auto t_lm0 = pf_now();
+#endif
             const bool boost_lm = (vocab_size_ >= 65536u && !big_cores_.empty() && batch_threads_ > decode_threads_);
             if (boost_lm) {
                 pool.set_active_threads(batch_threads_, false);
@@ -1943,8 +2015,17 @@ bool NexusEngine::forward_tokens(
             if (boost_lm) {
                 pool.set_active_threads(decode_threads_, pin_big_);
             }
+#ifdef NEXUS_PROFILE_OPS
+            pf_lm_head += pf_ms(t_lm0, pf_now());
+#endif
         }
     }
+#ifdef NEXUS_PROFILE_OPS
+    std::fprintf(stderr,
+        "[PROF M=%u thr=%d/%d] total=%.1f quant=%.1f attn_proj=%.1f gdn=%.1f full_attn=%.1f attn_out=%.1f ffn_gu=%.1f ffn_down=%.1f lm_head=%.1f other=%.1f\n",
+        n_tokens, decode_threads_, batch_threads_, pf_ms(t_step_all0, pf_now()),
+        pf_quant, pf_attn_proj, pf_gdn, pf_full_attn, pf_attn_out, pf_ffn_gu, pf_ffn_down, pf_lm_head, pf_other);
+#endif
     return true;
 }
 
