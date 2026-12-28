@@ -1,5 +1,5 @@
 /*
- * Pure-NEXUS v32 Zero-llama.cpp Inference Engine Implementation
+ * Pure-NEXUS v33 Zero-llama.cpp Inference Engine Implementation
  */
 
 #include "nexus_engine.hpp"
@@ -15,6 +15,11 @@
 #include <iomanip>
 #include <numeric>
 #include <sstream>
+
+#if defined(__ARM_NEON) || defined(__aarch64__) || defined(_M_ARM64)
+  #define NXE_NEON 1
+  #include <arm_neon.h>
+#endif
 
 #if defined(_WIN32)
   #ifndef NOMINMAX
@@ -198,8 +203,8 @@ Topology detect_topology(int32_t requested_threads) {
         t.pin_big = false;
     }
     if (!t.big_cores.empty()) {
-        // MT6789 2xA76+6xA55 -> 4 threads with dynamic work-stealing; 4+4 -> 6 threads.
-        t.batch_threads = std::min<int32_t>(online, std::min<int32_t>(6, std::max<int32_t>(t.decode_threads, static_cast<int32_t>(t.big_cores.size()) + 2)));
+        // MT6789 2xA76+6xA55 -> 6 threads (2xA76 + 4xA55) with dynamic stealing; leaves 2 A55 for Android UI.
+        t.batch_threads = std::min<int32_t>(online, std::min<int32_t>(6, std::max<int32_t>(t.decode_threads, static_cast<int32_t>(t.big_cores.size()) + 4)));
     } else {
         t.batch_threads = std::min<int32_t>(online, std::max<int32_t>(t.decode_threads, 6));
     }
@@ -353,7 +358,7 @@ std::string NexusEngine::get_stats_string() const {
     const double vault_mb = static_cast<double>(vault_bytes_on_disk_.load(std::memory_order_relaxed)) / (1024.0 * 1024.0);
     std::ostringstream ss;
     ss << std::fixed << std::setprecision(1)
-       << "NEXUS-v32 | ISA=" << nexus_isa_name()
+       << "NEXUS-v33 | ISA=" << nexus_isa_name()
        << " | KV=Q" << stat_kv_bits_.load(std::memory_order_relaxed)
        << " | thr=" << stat_dec_thr_.load(std::memory_order_relaxed) << "/" << stat_bat_thr_.load(std::memory_order_relaxed)
        << " | Guard=" << (guard_enabled_.load(std::memory_order_relaxed) ? "1" : "0")
@@ -436,7 +441,36 @@ void NexusEngine::unload() noexcept {
     unload_locked();
 }
 
+void NexusEngine::start_readahead() {
+#if !defined(_WIN32)
+    stop_readahead();
+    if (!map_base_ || map_len_ <= tensor_base_offset_ || get_total_ram_mb() < 4000ULL) return;
+    readahead_stop_.store(false, std::memory_order_release);
+    uint8_t* const base = static_cast<uint8_t*>(map_base_);
+    const size_t start_off = static_cast<size_t>(tensor_base_offset_);
+    const size_t end_off = map_len_;
+    const size_t page_sz = static_cast<size_t>(::sysconf(_SC_PAGESIZE));
+    readahead_thread_ = std::thread([this, base, start_off, end_off, page_sz]() {
+        constexpr size_t kChunk = 8ULL * 1024ULL * 1024ULL;
+        size_t pos = (start_off / page_sz) * page_sz;
+        while (pos < end_off && !readahead_stop_.load(std::memory_order_acquire)) {
+            const size_t len = std::min<size_t>(kChunk, end_off - pos);
+            ::madvise(base + pos, len, MADV_WILLNEED);
+            pos += len;
+        }
+    });
+#endif
+}
+
+void NexusEngine::stop_readahead() noexcept {
+    readahead_stop_.store(true, std::memory_order_release);
+    if (readahead_thread_.joinable()) {
+        readahead_thread_.join();
+    }
+}
+
 void NexusEngine::unload_locked() noexcept {
+    stop_readahead();
     stop_vault_writer();
     vision_.unload();
     tok_.clear();
@@ -507,6 +541,7 @@ bool NexusEngine::load_from_path(
     if (::fstat(fd, &st) != 0 || st.st_size <= 0) { ::close(fd); return false; }
     void* base = ::mmap(nullptr, static_cast<size_t>(st.st_size), PROT_READ, MAP_PRIVATE, fd, 0);
     if (base == MAP_FAILED) { ::close(fd); return false; }
+    ::madvise(base, static_cast<size_t>(st.st_size), MADV_SEQUENTIAL);
     map_fd_ = fd; map_base_ = base; map_len_ = static_cast<size_t>(st.st_size);
 #endif
     return finalize_init_locked(mmproj_path, n_ctx, n_threads, kv_quant_bits, flash_attn, err);
@@ -549,6 +584,7 @@ bool NexusEngine::load_from_fd(
         if (err) *err = "mmap(apk_fd) failed";
         return false;
     }
+    ::madvise(base, map_len, MADV_SEQUENTIAL);
     map_fd_ = dup_fd;
     map_base_ = base;
     map_len_ = map_len;
@@ -818,6 +854,14 @@ bool NexusEngine::finalize_init_locked(
     h = fnv1a_64(&n_embd_, sizeof(n_embd_), h);
     h = fnv1a_64(&vocab_size_, sizeof(vocab_size_), h);
     model_hash_ = h;
+    {
+        const uint32_t n_dims = rope_dim_ > 0u ? std::min(rope_dim_, head_dim_k_) : head_dim_k_;
+        const uint32_t half = n_dims / 2u;
+        rope_inv_freq_.resize(half);
+        for (uint32_t s = 0; s < half; ++s) {
+            rope_inv_freq_[s] = std::pow(rope_freq_base_, -2.0f * static_cast<float>(s) / static_cast<float>(n_dims));
+        }
+    }
 
     stat_n_ctx_.store(n_ctx_, std::memory_order_relaxed);
     stat_dec_thr_.store(decode_threads_, std::memory_order_relaxed);
@@ -827,7 +871,7 @@ bool NexusEngine::finalize_init_locked(
     {
         std::ostringstream ss;
         ss << model_desc_
-           << " | NEXUS-v32 | ctx=" << n_ctx_
+           << " | NEXUS-v33 | ctx=" << n_ctx_
            << " | thr=" << decode_threads_ << "/" << batch_threads_
            << (pin_big_ ? "(big)" : "")
            << " | kv=Q" << kv_bits_
@@ -839,6 +883,7 @@ bool NexusEngine::finalize_init_locked(
 
     loaded_.store(true, std::memory_order_release);
     cancel_flag_.store(false, std::memory_order_relaxed);
+    start_readahead();
     return true;
 }
 
@@ -1218,30 +1263,55 @@ void NexusEngine::flush_kv_page_stats(AttnKvCache& kv, uint32_t /*ai*/, uint32_t
                                        kv.v_q.data() + slot * tb, kv.v_sc.data() + slot * ng,
                                        km, rp, kmin, kmax);
         } else {
-            nexus_kv_page_stats_f32(k_src, nullptr, valid_len, hd, km, rp, kmin, kmax, nullptr, nullptr, nullptr);
-            {
-                // NEXUS_KV_Q8_G32: symmetric per-32-element INT8 quantization with FP16 scales
-                for (uint32_t t = 0; t < valid_len; ++t) {
-                    for (uint32_t g = 0; g < ng; ++g) {
-                        const float* kp = k_src + t * hd + g * 32u;
-                        const float* vp = v_src + t * hd + g * 32u;
-                        float kam = 0.0f, vam = 0.0f;
-                        for (uint32_t i = 0; i < 32u; ++i) {
-                            kam = std::max(kam, std::fabs(kp[i]));
-                            vam = std::max(vam, std::fabs(vp[i]));
-                        }
-                        const float kd = kam / 127.0f, vd = vam / 127.0f;
-                        const float ikd = kd > 0.0f ? 1.0f / kd : 0.0f;
-                        const float ivd = vd > 0.0f ? 1.0f / vd : 0.0f;
-                        kv.k_sc[(slot + t) * ng + g] = nexus::ops::f32_to_fp16_scalar(kd);
-                        kv.v_sc[(slot + t) * ng + g] = nexus::ops::f32_to_fp16_scalar(vd);
-                        int8_t* kq = reinterpret_cast<int8_t*>(kv.k_q.data() + (slot + t) * hd + g * 32u);
-                        int8_t* vq = reinterpret_cast<int8_t*>(kv.v_q.data() + (slot + t) * hd + g * 32u);
-                        for (uint32_t i = 0; i < 32u; ++i) {
-                            kq[i] = static_cast<int8_t>(std::clamp(static_cast<int>(std::lrintf(kp[i] * ikd)), -127, 127));
-                            vq[i] = static_cast<int8_t>(std::clamp(static_cast<int>(std::lrintf(vp[i] * ivd)), -127, 127));
-                        }
+            // eps_mass is always 0.0f on inference path: skip bounding-sphere stats & vectorize Q8_G32!
+            *rp = 0.0f;
+            for (uint32_t t = 0; t < valid_len; ++t) {
+                for (uint32_t g = 0; g < ng; ++g) {
+                    const float* kp = k_src + t * hd + g * 32u;
+                    const float* vp = v_src + t * hd + g * 32u;
+                    int8_t* kq = reinterpret_cast<int8_t*>(kv.k_q.data() + (slot + t) * hd + g * 32u);
+                    int8_t* vq = reinterpret_cast<int8_t*>(kv.v_q.data() + (slot + t) * hd + g * 32u);
+#if defined(NXE_NEON)
+                    auto quant32 = [&](const float* src, int8_t* dst, uint16_t& out_sc) noexcept {
+                        float32x4_t v0 = vld1q_f32(src + 0),  v1 = vld1q_f32(src + 4);
+                        float32x4_t v2 = vld1q_f32(src + 8),  v3 = vld1q_f32(src + 12);
+                        float32x4_t v4 = vld1q_f32(src + 16), v5 = vld1q_f32(src + 20);
+                        float32x4_t v6 = vld1q_f32(src + 24), v7 = vld1q_f32(src + 28);
+                        float32x4_t m0 = vmaxq_f32(vmaxq_f32(vabsq_f32(v0), vabsq_f32(v1)), vmaxq_f32(vabsq_f32(v2), vabsq_f32(v3)));
+                        float32x4_t m1 = vmaxq_f32(vmaxq_f32(vabsq_f32(v4), vabsq_f32(v5)), vmaxq_f32(vabsq_f32(v6), vabsq_f32(v7)));
+                        const float d = vmaxvq_f32(vmaxq_f32(m0, m1)) / 127.0f;
+                        const float id = d > 0.0f ? (1.0f / d) : 0.0f;
+                        out_sc = nexus::ops::f32_to_fp16_scalar(d);
+                        const int16x8_t lo_c = vdupq_n_s16(-127), hi_c = vdupq_n_s16(127);
+                        int16x8_t q01 = vminq_s16(hi_c, vmaxq_s16(lo_c, vcombine_s16(
+                            vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(v0, id))), vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(v1, id))))));
+                        int16x8_t q23 = vminq_s16(hi_c, vmaxq_s16(lo_c, vcombine_s16(
+                            vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(v2, id))), vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(v3, id))))));
+                        int16x8_t q45 = vminq_s16(hi_c, vmaxq_s16(lo_c, vcombine_s16(
+                            vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(v4, id))), vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(v5, id))))));
+                        int16x8_t q67 = vminq_s16(hi_c, vmaxq_s16(lo_c, vcombine_s16(
+                            vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(v6, id))), vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(v7, id))))));
+                        vst1q_s8(dst + 0,  vcombine_s8(vqmovn_s16(q01), vqmovn_s16(q23)));
+                        vst1q_s8(dst + 16, vcombine_s8(vqmovn_s16(q45), vqmovn_s16(q67)));
+                    };
+                    quant32(kp, kq, kv.k_sc[(slot + t) * ng + g]);
+                    quant32(vp, vq, kv.v_sc[(slot + t) * ng + g]);
+#else
+                    float kam = 0.0f, vam = 0.0f;
+                    for (uint32_t i = 0; i < 32u; ++i) {
+                        kam = std::max(kam, std::fabs(kp[i]));
+                        vam = std::max(vam, std::fabs(vp[i]));
                     }
+                    const float kd = kam / 127.0f, vd = vam / 127.0f;
+                    const float ikd = kd > 0.0f ? 1.0f / kd : 0.0f;
+                    const float ivd = vd > 0.0f ? 1.0f / vd : 0.0f;
+                    kv.k_sc[(slot + t) * ng + g] = nexus::ops::f32_to_fp16_scalar(kd);
+                    kv.v_sc[(slot + t) * ng + g] = nexus::ops::f32_to_fp16_scalar(vd);
+                    for (uint32_t i = 0; i < 32u; ++i) {
+                        kq[i] = static_cast<int8_t>(std::clamp(static_cast<int>(std::lrintf(kp[i] * ikd)), -127, 127));
+                        vq[i] = static_cast<int8_t>(std::clamp(static_cast<int>(std::lrintf(vp[i] * ivd)), -127, 127));
+                    }
+#endif
                 }
             }
         }
@@ -1268,7 +1338,8 @@ void NexusEngine::append_kv_token(AttnKvCache& kv, uint32_t ai, uint32_t pos, co
 void NexusEngine::apply_rope_vec(float* vec, uint32_t head_dim, int32_t p_t, int32_t p_h, int32_t p_w) const noexcept {
     const uint32_t n_dims = rope_dim_ > 0u ? std::min(rope_dim_, head_dim) : head_dim;
     const uint32_t half = n_dims / 2u;
-    const float theta_scale = std::pow(rope_freq_base_, -2.0f / static_cast<float>(n_dims));
+    const bool have_tbl = (rope_inv_freq_.size() >= half);
+    const float theta_scale = have_tbl ? 1.0f : std::pow(rope_freq_base_, -2.0f / static_cast<float>(n_dims));
     float theta = 1.0f;
     for (uint32_t sector = 0; sector < half; ++sector) {
         float pos = static_cast<float>(p_t);
@@ -1277,7 +1348,8 @@ void NexusEngine::apply_rope_vec(float* vec, uint32_t head_dim, int32_t p_t, int
             else if (sector % 3u == 2u && static_cast<int32_t>(sector) < 3 * rope_sections_[2]) pos = static_cast<float>(p_w);
             else pos = static_cast<float>(p_t);
         }
-        const float ang = pos * theta;
+        const float freq = have_tbl ? rope_inv_freq_[sector] : theta;
+        const float ang = pos * freq;
         const float cs = std::cos(ang);
         const float sn = std::sin(ang);
         if (use_neox_rope_) {
@@ -1486,27 +1558,87 @@ bool NexusEngine::forward_tokens(
                         nullptr, n_head_, n_head_kv_, 1u, full_pages, kv.max_pages, kPageSize, head_dim_k_,
                         attn_scale, 0.0f, o_full.data(), nullptr);
                 } else {
-                    // Exact online softmax across completed quantized NEXUS pages + active FP32 partial page tail!
-                    pool.parallel_for_min(n_head_, 2u, [&](uint32_t h0, uint32_t h1) {
-                        std::vector<float> tmp_k(head_dim_k_);
-                        std::vector<float> tmp_v(head_dim_k_);
+                    // Exact zero-alloc NEON+DotProd quantized pages + FP32 partial page tail online softmax!
+                    pool.parallel_for_dynamic(n_head_, 1u, [&](int32_t, uint32_t h0, uint32_t h1) {
+                        float tk_stk[256], tv_stk[256];
+                        int8_t qi8_stk[256];
+                        float qsc_stk[8];
+                        std::vector<float> tk_heap, tv_heap, qsc_heap;
+                        std::vector<int8_t> qi8_heap;
+                        float* tmp_k = tk_stk;
+                        float* tmp_v = tv_stk;
+                        int8_t* q_i8 = qi8_stk;
+                        float* q_sc = qsc_stk;
+                        if (head_dim_k_ > 256u) {
+                            tk_heap.resize(head_dim_k_); tv_heap.resize(head_dim_k_);
+                            qi8_heap.resize(head_dim_k_); qsc_heap.resize(ng);
+                            tmp_k = tk_heap.data(); tmp_v = tv_heap.data();
+                            q_i8 = qi8_heap.data(); q_sc = qsc_heap.data();
+                        }
                         for (uint32_t h = h0; h < h1; ++h) {
                             const uint32_t kh = h / gqa_ratio;
                             const float* q = q_one.data() + h * head_dim_k_;
                             float* od = o_full.data() + h * head_dim_k_;
                             float m = -1e30f;
                             float l = 0.0f;
-                            auto attend_kv = [&](const float* kf, const float* vf) {
-                                float dot = 0.0f;
-                                for (uint32_t d = 0; d < head_dim_k_; ++d) dot += q[d] * kf[d];
+
+                            // Pre-quantize query once per head for direct INT8 DotProd against Q8_G32/Q4_G32 pages!
+                            if (full_pages > 0u && kv.kv_mode != NEXUS_KV_BF16) {
+                                for (uint32_t g = 0; g < ng; ++g) {
+                                    const float* qg = q + g * 32u;
+#if defined(NXE_NEON)
+                                    float32x4_t v0 = vld1q_f32(qg + 0),  v1 = vld1q_f32(qg + 4);
+                                    float32x4_t v2 = vld1q_f32(qg + 8),  v3 = vld1q_f32(qg + 12);
+                                    float32x4_t v4 = vld1q_f32(qg + 16), v5 = vld1q_f32(qg + 20);
+                                    float32x4_t v6 = vld1q_f32(qg + 24), v7 = vld1q_f32(qg + 28);
+                                    float32x4_t mx0 = vmaxq_f32(vmaxq_f32(vabsq_f32(v0), vabsq_f32(v1)), vmaxq_f32(vabsq_f32(v2), vabsq_f32(v3)));
+                                    float32x4_t mx1 = vmaxq_f32(vmaxq_f32(vabsq_f32(v4), vabsq_f32(v5)), vmaxq_f32(vabsq_f32(v6), vabsq_f32(v7)));
+                                    const float d = vmaxvq_f32(vmaxq_f32(mx0, mx1)) / 127.0f;
+                                    const float id = d > 0.0f ? (1.0f / d) : 0.0f;
+                                    q_sc[g] = d;
+                                    const int16x8_t lo_c = vdupq_n_s16(-127), hi_c = vdupq_n_s16(127);
+                                    int16x8_t q01 = vminq_s16(hi_c, vmaxq_s16(lo_c, vcombine_s16(
+                                        vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(v0, id))), vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(v1, id))))));
+                                    int16x8_t q23 = vminq_s16(hi_c, vmaxq_s16(lo_c, vcombine_s16(
+                                        vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(v2, id))), vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(v3, id))))));
+                                    int16x8_t q45 = vminq_s16(hi_c, vmaxq_s16(lo_c, vcombine_s16(
+                                        vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(v4, id))), vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(v5, id))))));
+                                    int16x8_t q67 = vminq_s16(hi_c, vmaxq_s16(lo_c, vcombine_s16(
+                                        vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(v6, id))), vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(v7, id))))));
+                                    vst1q_s8(q_i8 + g * 32u + 0,  vcombine_s8(vqmovn_s16(q01), vqmovn_s16(q23)));
+                                    vst1q_s8(q_i8 + g * 32u + 16, vcombine_s8(vqmovn_s16(q45), vqmovn_s16(q67)));
+#else
+                                    float am = 0.0f;
+                                    for (uint32_t i = 0; i < 32u; ++i) am = std::max(am, std::fabs(qg[i]));
+                                    const float d = am / 127.0f;
+                                    const float id = d > 0.0f ? (1.0f / d) : 0.0f;
+                                    q_sc[g] = d;
+                                    for (uint32_t i = 0; i < 32u; ++i) {
+                                        q_i8[g * 32u + i] = static_cast<int8_t>(std::clamp(static_cast<int>(std::lrintf(qg[i] * id)), -127, 127));
+                                    }
+#endif
+                                }
+                            }
+
+                            auto update_softmax = [&](float dot, const float* vf) noexcept {
                                 dot *= attn_scale;
                                 const float mn = std::max(m, dot);
                                 const float corr = (l > 0.0f) ? std::exp(m - mn) : 0.0f;
                                 const float wt = std::exp(dot - mn);
+#if defined(NXE_NEON)
+                                const float32x4_t vc = vdupq_n_f32(corr), vw = vdupq_n_f32(wt);
+                                uint32_t d = 0;
+                                for (; d + 4u <= head_dim_k_; d += 4u) {
+                                    vst1q_f32(od + d, vfmaq_f32(vmulq_f32(vld1q_f32(od + d), vc), vw, vld1q_f32(vf + d)));
+                                }
+                                for (; d < head_dim_k_; ++d) od[d] = od[d] * corr + wt * vf[d];
+#else
                                 for (uint32_t d = 0; d < head_dim_k_; ++d) od[d] = od[d] * corr + wt * vf[d];
+#endif
                                 l = l * corr + wt;
                                 m = mn;
                             };
+
                             const size_t slot_base = static_cast<size_t>(kh) * kv.max_pages * kPageSize;
                             for (uint32_t p = 0; p < full_pages; ++p) {
                                 for (uint32_t pt_i = 0; pt_i < kPageSize; ++pt_i) {
@@ -1514,47 +1646,182 @@ bool NexusEngine::forward_tokens(
                                     if (kv.kv_mode == NEXUS_KV_BF16) {
                                         const uint16_t* kbp = kv.k_bf16.data() + sidx * head_dim_k_;
                                         const uint16_t* vbp = kv.v_bf16.data() + sidx * head_dim_k_;
+                                        float dot = 0.0f;
+#if defined(NXE_NEON)
+                                        float32x4_t dacc = vdupq_n_f32(0.0f);
+                                        uint32_t d = 0;
+                                        for (; d + 4u <= head_dim_k_; d += 4u) {
+                                            float32x4_t kf = vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(vld1_u16(kbp + d)), 16));
+                                            float32x4_t vf = vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(vld1_u16(vbp + d)), 16));
+                                            dacc = vfmaq_f32(dacc, vld1q_f32(q + d), kf);
+                                            vst1q_f32(tmp_v + d, vf);
+                                        }
+                                        dot = vaddvq_f32(dacc);
+                                        for (; d < head_dim_k_; ++d) {
+                                            uint32_t ku = static_cast<uint32_t>(kbp[d]) << 16;
+                                            uint32_t vu = static_cast<uint32_t>(vbp[d]) << 16;
+                                            float kf; std::memcpy(&kf, &ku, 4);
+                                            dot += q[d] * kf;
+                                            std::memcpy(&tmp_v[d], &vu, 4);
+                                        }
+#else
                                         for (uint32_t d = 0; d < head_dim_k_; ++d) {
                                             uint32_t ku = static_cast<uint32_t>(kbp[d]) << 16;
                                             uint32_t vu = static_cast<uint32_t>(vbp[d]) << 16;
                                             std::memcpy(&tmp_k[d], &ku, 4);
                                             std::memcpy(&tmp_v[d], &vu, 4);
+                                            dot += q[d] * tmp_k[d];
                                         }
+#endif
+                                        update_softmax(dot, tmp_v);
                                     } else if (kv.kv_mode == NEXUS_KV_Q4_G32) {
                                         const uint8_t* kqp = kv.k_q.data() + sidx * tok_bytes;
                                         const uint8_t* vqp = kv.v_q.data() + sidx * tok_bytes;
+                                        float dot = 0.0f;
+#if defined(NXE_NEON) && defined(__ARM_FEATURE_DOTPROD)
+                                        const uint8x16_t m0f = vdupq_n_u8(0x0F);
+                                        const int8x16_t off8 = vdupq_n_s8(8);
+                                        const int32x4_t zero = vdupq_n_s32(0);
                                         for (uint32_t g = 0; g < ng; ++g) {
-                                            const float kd = nexus::ops::fp16_to_f32_scalar(kv.k_sc[sidx * ng + g]);
-                                            const float vd = nexus::ops::fp16_to_f32_scalar(kv.v_sc[sidx * ng + g]);
+                                            const uint8x16_t kr = vld1q_u8(kqp + g * 16u);
+                                            const int8x16_t k0 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(kr, m0f)), off8);
+                                            const int8x16_t k1 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(kr, 4)), off8);
+                                            int32x4_t da = vdotq_s32(vdotq_s32(zero, k0, vld1q_s8(q_i8 + g * 32u)),
+                                                                     k1, vld1q_s8(q_i8 + g * 32u + 16u));
+                                            dot += static_cast<float>(vaddvq_s32(da)) * (q_sc[g] * nexus::ops::fp16_to_f32_scalar(kv.k_sc[sidx * ng + g]));
+                                        }
+#else
+                                        for (uint32_t g = 0; g < ng; ++g) {
+                                            const float kd = q_sc[g] * nexus::ops::fp16_to_f32_scalar(kv.k_sc[sidx * ng + g]);
+                                            int32_t isum = 0;
                                             for (uint32_t i = 0; i < 16u; ++i) {
-                                                tmp_k[g * 32u + i]       = (static_cast<int>(kqp[g * 16u + i] & 0xF) - 8) * kd;
-                                                tmp_k[g * 32u + i + 16u] = (static_cast<int>(kqp[g * 16u + i] >> 4) - 8) * kd;
-                                                tmp_v[g * 32u + i]       = (static_cast<int>(vqp[g * 16u + i] & 0xF) - 8) * vd;
-                                                tmp_v[g * 32u + i + 16u] = (static_cast<int>(vqp[g * 16u + i] >> 4) - 8) * vd;
+                                                isum += (static_cast<int>(kqp[g * 16u + i] & 0xF) - 8) * q_i8[g * 32u + i];
+                                                isum += (static_cast<int>(kqp[g * 16u + i] >> 4) - 8) * q_i8[g * 32u + i + 16u];
+                                            }
+                                            dot += static_cast<float>(isum) * kd;
+                                        }
+#endif
+                                        dot *= attn_scale;
+                                        const float mn = std::max(m, dot);
+                                        const float corr = (l > 0.0f) ? std::exp(m - mn) : 0.0f;
+                                        const float wt = std::exp(dot - mn);
+#if defined(NXE_NEON)
+#if !defined(__ARM_FEATURE_DOTPROD)
+                                        const uint8x16_t m0f = vdupq_n_u8(0x0F);
+                                        const int8x16_t off8 = vdupq_n_s8(8);
+#endif
+                                        const float32x4_t vc = vdupq_n_f32(corr);
+                                        for (uint32_t g = 0; g < ng; ++g) {
+                                            const float wv = wt * nexus::ops::fp16_to_f32_scalar(kv.v_sc[sidx * ng + g]);
+                                            const float32x4_t vwv = vdupq_n_f32(wv);
+                                            const uint8x16_t vr = vld1q_u8(vqp + g * 16u);
+                                            const int8x16_t v0 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(vr, m0f)), off8);
+                                            const int8x16_t v1 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(vr, 4)), off8);
+                                            const int16x8_t v0l = vmovl_s8(vget_low_s8(v0)), v0h = vmovl_s8(vget_high_s8(v0));
+                                            const int16x8_t v1l = vmovl_s8(vget_low_s8(v1)), v1h = vmovl_s8(vget_high_s8(v1));
+                                            float* op = od + g * 32u;
+                                            vst1q_f32(op + 0,  vfmaq_f32(vmulq_f32(vld1q_f32(op + 0),  vc), vwv, vcvtq_f32_s32(vmovl_s16(vget_low_s16(v0l)))));
+                                            vst1q_f32(op + 4,  vfmaq_f32(vmulq_f32(vld1q_f32(op + 4),  vc), vwv, vcvtq_f32_s32(vmovl_s16(vget_high_s16(v0l)))));
+                                            vst1q_f32(op + 8,  vfmaq_f32(vmulq_f32(vld1q_f32(op + 8),  vc), vwv, vcvtq_f32_s32(vmovl_s16(vget_low_s16(v0h)))));
+                                            vst1q_f32(op + 12, vfmaq_f32(vmulq_f32(vld1q_f32(op + 12), vc), vwv, vcvtq_f32_s32(vmovl_s16(vget_high_s16(v0h)))));
+                                            vst1q_f32(op + 16, vfmaq_f32(vmulq_f32(vld1q_f32(op + 16), vc), vwv, vcvtq_f32_s32(vmovl_s16(vget_low_s16(v1l)))));
+                                            vst1q_f32(op + 20, vfmaq_f32(vmulq_f32(vld1q_f32(op + 20), vc), vwv, vcvtq_f32_s32(vmovl_s16(vget_high_s16(v1l)))));
+                                            vst1q_f32(op + 24, vfmaq_f32(vmulq_f32(vld1q_f32(op + 24), vc), vwv, vcvtq_f32_s32(vmovl_s16(vget_low_s16(v1h)))));
+                                            vst1q_f32(op + 28, vfmaq_f32(vmulq_f32(vld1q_f32(op + 28), vc), vwv, vcvtq_f32_s32(vmovl_s16(vget_high_s16(v1h)))));
+                                        }
+#else
+                                        for (uint32_t g = 0; g < ng; ++g) {
+                                            const float wv = wt * nexus::ops::fp16_to_f32_scalar(kv.v_sc[sidx * ng + g]);
+                                            for (uint32_t i = 0; i < 16u; ++i) {
+                                                od[g * 32u + i]       = od[g * 32u + i]       * corr + wv * (static_cast<int>(vqp[g * 16u + i] & 0xF) - 8);
+                                                od[g * 32u + i + 16u] = od[g * 32u + i + 16u] * corr + wv * (static_cast<int>(vqp[g * 16u + i] >> 4) - 8);
                                             }
                                         }
+#endif
+                                        l = l * corr + wt;
+                                        m = mn;
                                     } else {
+                                        // NEXUS_KV_Q8_G32 direct INT8 DotProd!
                                         const int8_t* kqp = reinterpret_cast<const int8_t*>(kv.k_q.data() + sidx * head_dim_k_);
                                         const int8_t* vqp = reinterpret_cast<const int8_t*>(kv.v_q.data() + sidx * head_dim_k_);
+                                        float dot = 0.0f;
+#if defined(NXE_NEON) && defined(__ARM_FEATURE_DOTPROD)
+                                        const int32x4_t zero = vdupq_n_s32(0);
                                         for (uint32_t g = 0; g < ng; ++g) {
-                                            const float kd = nexus::ops::fp16_to_f32_scalar(kv.k_sc[sidx * ng + g]);
-                                            const float vd = nexus::ops::fp16_to_f32_scalar(kv.v_sc[sidx * ng + g]);
+                                            int32x4_t da = vdotq_s32(vdotq_s32(zero, vld1q_s8(kqp + g * 32u), vld1q_s8(q_i8 + g * 32u)),
+                                                                     vld1q_s8(kqp + g * 32u + 16u), vld1q_s8(q_i8 + g * 32u + 16u));
+                                            dot += static_cast<float>(vaddvq_s32(da)) * (q_sc[g] * nexus::ops::fp16_to_f32_scalar(kv.k_sc[sidx * ng + g]));
+                                        }
+#else
+                                        for (uint32_t g = 0; g < ng; ++g) {
+                                            int32_t isum = 0;
+                                            for (uint32_t i = 0; i < 32u; ++i) isum += static_cast<int32_t>(kqp[g * 32u + i]) * q_i8[g * 32u + i];
+                                            dot += static_cast<float>(isum) * (q_sc[g] * nexus::ops::fp16_to_f32_scalar(kv.k_sc[sidx * ng + g]));
+                                        }
+#endif
+                                        dot *= attn_scale;
+                                        const float mn = std::max(m, dot);
+                                        const float corr = (l > 0.0f) ? std::exp(m - mn) : 0.0f;
+                                        const float wt = std::exp(dot - mn);
+#if defined(NXE_NEON)
+                                        const float32x4_t vc = vdupq_n_f32(corr);
+                                        for (uint32_t g = 0; g < ng; ++g) {
+                                            const float wv = wt * nexus::ops::fp16_to_f32_scalar(kv.v_sc[sidx * ng + g]);
+                                            const float32x4_t vwv = vdupq_n_f32(wv);
+                                            const int8x16_t v0 = vld1q_s8(vqp + g * 32u);
+                                            const int8x16_t v1 = vld1q_s8(vqp + g * 32u + 16u);
+                                            const int16x8_t v0l = vmovl_s8(vget_low_s8(v0)), v0h = vmovl_s8(vget_high_s8(v0));
+                                            const int16x8_t v1l = vmovl_s8(vget_low_s8(v1)), v1h = vmovl_s8(vget_high_s8(v1));
+                                            float* op = od + g * 32u;
+                                            vst1q_f32(op + 0,  vfmaq_f32(vmulq_f32(vld1q_f32(op + 0),  vc), vwv, vcvtq_f32_s32(vmovl_s16(vget_low_s16(v0l)))));
+                                            vst1q_f32(op + 4,  vfmaq_f32(vmulq_f32(vld1q_f32(op + 4),  vc), vwv, vcvtq_f32_s32(vmovl_s16(vget_high_s16(v0l)))));
+                                            vst1q_f32(op + 8,  vfmaq_f32(vmulq_f32(vld1q_f32(op + 8),  vc), vwv, vcvtq_f32_s32(vmovl_s16(vget_low_s16(v0h)))));
+                                            vst1q_f32(op + 12, vfmaq_f32(vmulq_f32(vld1q_f32(op + 12), vc), vwv, vcvtq_f32_s32(vmovl_s16(vget_high_s16(v0h)))));
+                                            vst1q_f32(op + 16, vfmaq_f32(vmulq_f32(vld1q_f32(op + 16), vc), vwv, vcvtq_f32_s32(vmovl_s16(vget_low_s16(v1l)))));
+                                            vst1q_f32(op + 20, vfmaq_f32(vmulq_f32(vld1q_f32(op + 20), vc), vwv, vcvtq_f32_s32(vmovl_s16(vget_high_s16(v1l)))));
+                                            vst1q_f32(op + 24, vfmaq_f32(vmulq_f32(vld1q_f32(op + 24), vc), vwv, vcvtq_f32_s32(vmovl_s16(vget_low_s16(v1h)))));
+                                            vst1q_f32(op + 28, vfmaq_f32(vmulq_f32(vld1q_f32(op + 28), vc), vwv, vcvtq_f32_s32(vmovl_s16(vget_high_s16(v1h)))));
+                                        }
+#else
+                                        for (uint32_t g = 0; g < ng; ++g) {
+                                            const float wv = wt * nexus::ops::fp16_to_f32_scalar(kv.v_sc[sidx * ng + g]);
                                             for (uint32_t i = 0; i < 32u; ++i) {
-                                                tmp_k[g * 32u + i] = static_cast<float>(kqp[g * 32u + i]) * kd;
-                                                tmp_v[g * 32u + i] = static_cast<float>(vqp[g * 32u + i]) * vd;
+                                                od[g * 32u + i] = od[g * 32u + i] * corr + wv * static_cast<float>(vqp[g * 32u + i]);
                                             }
                                         }
+#endif
+                                        l = l * corr + wt;
+                                        m = mn;
                                     }
-                                    attend_kv(tmp_k.data(), tmp_v.data());
                                 }
                             }
                             for (uint32_t ti = 0; ti < tail_len; ++ti) {
                                 const float* kf = kv.k_cur_f32.data() + (static_cast<size_t>(kh) * kPageSize + ti) * head_dim_k_;
                                 const float* vf = kv.v_cur_f32.data() + (static_cast<size_t>(kh) * kPageSize + ti) * head_dim_k_;
-                                attend_kv(kf, vf);
+                                float dot = 0.0f;
+#if defined(NXE_NEON)
+                                float32x4_t d0 = vdupq_n_f32(0.0f), d1 = vdupq_n_f32(0.0f);
+                                uint32_t d = 0;
+                                for (; d + 8u <= head_dim_k_; d += 8u) {
+                                    d0 = vfmaq_f32(d0, vld1q_f32(q + d), vld1q_f32(kf + d));
+                                    d1 = vfmaq_f32(d1, vld1q_f32(q + d + 4u), vld1q_f32(kf + d + 4u));
+                                }
+                                dot = vaddvq_f32(vaddq_f32(d0, d1));
+                                for (; d < head_dim_k_; ++d) dot += q[d] * kf[d];
+#else
+                                for (uint32_t d = 0; d < head_dim_k_; ++d) dot += q[d] * kf[d];
+#endif
+                                update_softmax(dot, vf);
                             }
                             const float inv = (l > 0.0f) ? (1.0f / l) : 0.0f;
+#if defined(NXE_NEON)
+                            const float32x4_t vi = vdupq_n_f32(inv);
+                            uint32_t d = 0;
+                            for (; d + 4u <= head_dim_k_; d += 4u) vst1q_f32(od + d, vmulq_f32(vld1q_f32(od + d), vi));
+                            for (; d < head_dim_k_; ++d) od[d] *= inv;
+#else
                             for (uint32_t d = 0; d < head_dim_k_; ++d) od[d] *= inv;
+#endif
                         }
                     });
                 }
@@ -1608,48 +1875,70 @@ bool NexusEngine::forward_tokens(
 }
 
 int32_t NexusEngine::sample_token(
-    const float* logits,
+    float* logits,
     const std::vector<int32_t>& recent_tokens,
     const SamplingParams& params
 ) {
-    std::vector<float> adj(logits, logits + vocab_size_);
-
-    // Repetition & presence penalties on recent window
+    // ZERO-ALLOCATION in-place repetition & presence penalties on <= 128 recent unique tokens!
     const size_t pen_win = std::min<size_t>(recent_tokens.size(), 128u);
     if (pen_win > 0u && (params.repeat_penalty > 1.001f || params.presence_penalty > 0.001f)) {
-        std::vector<uint8_t> seen(vocab_size_, 0u);
+        int32_t seen_stk[128];
+        size_t seen_n = 0;
         for (size_t i = recent_tokens.size() - pen_win; i < recent_tokens.size(); ++i) {
             const int32_t t = recent_tokens[i];
-            if (t >= 0 && static_cast<uint32_t>(t) < vocab_size_ && !seen[static_cast<uint32_t>(t)]) {
-                seen[static_cast<uint32_t>(t)] = 1u;
-                float& lv = adj[static_cast<uint32_t>(t)];
-                if (params.repeat_penalty > 1.001f) {
-                    lv = lv > 0.0f ? (lv / params.repeat_penalty) : (lv * params.repeat_penalty);
-                }
-                if (params.presence_penalty > 0.001f) lv -= params.presence_penalty;
+            if (t < 0 || static_cast<uint32_t>(t) >= vocab_size_) continue;
+            bool dup = false;
+            for (size_t j = 0; j < seen_n; ++j) {
+                if (seen_stk[j] == t) { dup = true; break; }
             }
+            if (dup) continue;
+            seen_stk[seen_n++] = t;
+            float& lv = logits[static_cast<uint32_t>(t)];
+            if (params.repeat_penalty > 1.001f) {
+                lv = lv > 0.0f ? (lv / params.repeat_penalty) : (lv * params.repeat_penalty);
+            }
+            if (params.presence_penalty > 0.001f) lv -= params.presence_penalty;
         }
     }
 
-    // Greedy fast path
+    // Greedy fast path (0 alloc!)
     if (params.temperature <= 0.01f) {
-        return static_cast<int32_t>(std::max_element(adj.begin(), adj.end()) - adj.begin());
+        int32_t best_id = 0;
+        float best_val = logits[0];
+        for (uint32_t i = 1; i < vocab_size_; ++i) {
+            if (logits[i] > best_val) { best_val = logits[i]; best_id = static_cast<int32_t>(i); }
+        }
+        return best_id;
     }
 
-    // Top-K candidate selection
+    // O(V) zero-alloc fixed-buffer Top-K selection!
     const int32_t k = std::clamp<int32_t>(params.top_k > 0 ? params.top_k : 20, 1, static_cast<int32_t>(std::min<uint32_t>(vocab_size_, 200u)));
-    std::vector<std::pair<float, int32_t>> cand;
-    cand.reserve(vocab_size_);
-    for (uint32_t i = 0; i < vocab_size_; ++i) cand.emplace_back(adj[i], static_cast<int32_t>(i));
-    std::partial_sort(cand.begin(), cand.begin() + k, cand.end(),
-                      [](const auto& a, const auto& b) { return a.first > b.first; });
-    cand.resize(static_cast<size_t>(k));
+    std::pair<float, int32_t> cand[200];
+    int32_t filled = 0;
+    int32_t min_idx = 0;
+    float min_val = -1e38f;
+    for (uint32_t i = 0; i < vocab_size_; ++i) {
+        const float v = logits[i];
+        if (filled < k) {
+            cand[filled] = {v, static_cast<int32_t>(i)};
+            if (filled == 0 || v < min_val) { min_val = v; min_idx = filled; }
+            ++filled;
+        } else if (v > min_val) {
+            cand[min_idx] = {v, static_cast<int32_t>(i)};
+            min_val = cand[0].first;
+            min_idx = 0;
+            for (int32_t j = 1; j < k; ++j) {
+                if (cand[j].first < min_val) { min_val = cand[j].first; min_idx = j; }
+            }
+        }
+    }
+    std::sort(cand, cand + filled, [](const auto& a, const auto& b) { return a.first > b.first; });
 
     const float inv_t = 1.0f / std::max(0.05f, params.temperature);
     const float mx = cand[0].first;
-    std::vector<float> probs(cand.size());
+    float probs[200];
     double sum = 0.0;
-    for (size_t i = 0; i < cand.size(); ++i) {
+    for (int32_t i = 0; i < filled; ++i) {
         const float p = std::exp((cand[i].first - mx) * inv_t);
         probs[i] = p;
         sum += p;
@@ -1658,8 +1947,8 @@ int32_t NexusEngine::sample_token(
     const float min_thresh = p_max * std::clamp(params.min_p, 0.0f, 0.5f);
     double kept_sum = 0.0;
     double cum = 0.0;
-    size_t keep_n = 0;
-    for (size_t i = 0; i < probs.size(); ++i) {
+    int32_t keep_n = 0;
+    for (int32_t i = 0; i < filled; ++i) {
         const float np = static_cast<float>(probs[i] / sum);
         if (i > 0 && (np < min_thresh || cum >= params.top_p)) break;
         probs[i] = np;
@@ -1667,13 +1956,12 @@ int32_t NexusEngine::sample_token(
         cum += np;
         ++keep_n;
     }
-    // xorshift32 PRNG
     uint32_t s = rng_state_;
     s ^= s << 13; s ^= s >> 17; s ^= s << 5;
     rng_state_ = s;
     const double r = (static_cast<double>(s) / 4294967296.0) * kept_sum;
     double acc = 0.0;
-    for (size_t i = 0; i < keep_n; ++i) {
+    for (int32_t i = 0; i < keep_n; ++i) {
         acc += probs[i];
         if (acc >= r) return cand[i].second;
     }
@@ -1681,11 +1969,12 @@ int32_t NexusEngine::sample_token(
 }
 
 int32_t NexusEngine::warm_up_prompt(const std::string& system_prompt) {
+    nexus::io::SpinPoolActiveGuard spin_guard;
     std::lock_guard<std::mutex> lk(exec_mutex_);
     if (!loaded_.load(std::memory_order_relaxed) || system_prompt.empty()) return 0;
     cancel_flag_.store(false, std::memory_order_relaxed);
     const std::string sys_prefix = tok_.format_chat_prompt(system_prompt, {}, "__NEXUS_A__", false);
-    const size_t end_pos = sys_prefix.rfind(tok_.turn_end_marker());
+    const size_t end_pos = sys_prefix.find(tok_.turn_end_marker());
     if (end_pos == std::string::npos) return 0;
     const std::string pure_sys = sys_prefix.substr(0, end_pos + tok_.turn_end_marker().size());
     const std::vector<int32_t> sys_toks = tok_.encode(pure_sys, true, true);
@@ -1709,7 +1998,6 @@ int32_t NexusEngine::warm_up_prompt(const std::string& system_prompt) {
         const auto* snap = find_exact_sys_snapshot(sys_toks);
         if (snap) enqueue_vault_save("sys_" + fnv1a_hex(pure_sys), sys_toks, snap->state_blob);
     }
-    nexus::io::nexus_global_spin_pool().pause_idle();
     return static_cast<int32_t>(sys_toks.size());
 }
 
@@ -1724,6 +2012,7 @@ int32_t NexusEngine::generate(
     std::string* err
 ) {
     NiceBoostGuard nice_guard;
+    nexus::io::SpinPoolActiveGuard spin_guard;
     std::lock_guard<std::mutex> lk(exec_mutex_);
     if (!loaded_.load(std::memory_order_relaxed)) {
         if (err) *err = "Model not loaded";
@@ -1766,6 +2055,7 @@ int32_t NexusEngine::generate(
 
     // Build exact embeddings + M-RoPE positions for text + vision tokens.
     uint32_t reused = 0u;
+    uint32_t initial_reused = 0u;
     int32_t next_mpos = 0;
     std::vector<float> logits;
 
@@ -1853,6 +2143,7 @@ int32_t NexusEngine::generate(
             reset_runtime_state();
             reused = 0u;
         }
+        initial_reused = reused;
 
         // Checkpoint A: cache system prompt in L1 RAM if we evaluated past it cleanly
         if (!sys_toks.empty() && sys_toks.size() > reused && sys_toks.size() < prompt_toks.size()) {
@@ -2108,8 +2399,6 @@ int32_t NexusEngine::generate(
         }
     }
 
-    nexus::io::nexus_global_spin_pool().pause_idle();
-
     const auto t_end = std::chrono::steady_clock::now();
     const double prefill_ms = std::chrono::duration<double, std::milli>(t_prefill_end - t0).count();
     const double ttft_ms = std::chrono::duration<double, std::milli>((first_vis_recorded ? t_first_vis : t_end) - t0).count();
@@ -2119,11 +2408,11 @@ int32_t NexusEngine::generate(
     last_prefill_ms_.store(prefill_ms, std::memory_order_relaxed);
     last_ttft_ms_.store(ttft_ms, std::memory_order_relaxed);
     last_tps_.store(tps, std::memory_order_relaxed);
-    last_reuse_tok_.store(static_cast<int32_t>(reused), std::memory_order_relaxed);
+    last_reuse_tok_.store(static_cast<int32_t>(initial_reused), std::memory_order_relaxed);
 
     std::ostringstream ts;
     ts << std::fixed << std::setprecision(1)
-       << "NEXUS reuse " << reused << "tok"
+       << "NEXUS reuse " << initial_reused << "tok"
        << " | prefill " << prefill_ms << "ms"
        << " | ttft " << ttft_ms << "ms"
        << " | gen " << generated << " tok (" << tps << " tok/s)";

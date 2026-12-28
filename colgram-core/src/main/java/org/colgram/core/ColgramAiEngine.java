@@ -320,7 +320,8 @@ public final class ColgramAiEngine {
     }
 
     public boolean isBusy() {
-        return busy.get();
+        ActiveGenerationSnapshot snap = activeGeneration.get();
+        return busy.get() || (snap != null && snap.running);
     }
 
     public boolean isModelLoaded() {
@@ -359,6 +360,7 @@ public final class ColgramAiEngine {
         synchronized (activeGenLock) {
             ActiveGenerationSnapshot cur = activeGeneration.get();
             if (cur == null || !cur.running) return;
+            if (cancelled.get() && cancelledReqId.get() == cur.reqId) return;
             if (sessionId != null && !sessionId.isEmpty() && !sessionId.equals(cur.sessionId)) return;
             if (cur.backgrounded) {
                 updated = cur;
@@ -434,7 +436,10 @@ public final class ColgramAiEngine {
         }
     }
 
+    private final java.util.concurrent.atomic.AtomicLong cancelledReqId = new java.util.concurrent.atomic.AtomicLong(0L);
+
     public synchronized void clearHistory() {
+        if (isBusy()) return;
         conversationMemory.clear();
         nativeRenderedTurns.clear();
         activeNativeSessionId = "";
@@ -444,12 +449,13 @@ public final class ColgramAiEngine {
     }
 
     public synchronized void setHistory(List<ColgramAiContextEngine.ConversationTurn> turns) {
+        if (isBusy()) return;
         applyHistoryLocked("", turns);
     }
 
     public synchronized void setHistoryForSession(String sessionId, List<ColgramAiContextEngine.ConversationTurn> turns) {
         String normId = sessionId == null ? "" : sessionId.trim();
-        if (isGeneratingForSession(normId)) {
+        if (isBusy() || isGeneratingForSession(normId)) {
             return;
         }
         if (!normId.isEmpty() && normId.equals(activeNativeSessionId) && historyMatches(conversationMemory, turns)) {
@@ -530,6 +536,7 @@ public final class ColgramAiEngine {
     }
 
     public void cancelCurrent() {
+        cancelledReqId.set(requestSeq.get());
         cancelled.set(true);
         if (ColgramNativeLlama.isLoaded()) {
             ColgramNativeLlama.nativeCancel();
@@ -742,8 +749,14 @@ public final class ColgramAiEngine {
         final Context safeCtx = appCtx.getApplicationContext();
         this.appCtxRef = safeCtx;
         final long myReqId = requestSeq.incrementAndGet();
-        if (busy.get()) {
-            cancelCurrent();
+        if (busy.get() || warmingUp.get()) {
+            if (busy.get()) {
+                cancelCurrent();
+            } else if (ColgramNativeLlama.isLoaded()) {
+                try {
+                    ColgramNativeLlama.nativeCancel();
+                } catch (Throwable ignored) {}
+            }
         }
         mainHandler.removeCallbacks(idleUnloadTask);
         final ActiveGenerationSnapshot initSnap = new ActiveGenerationSnapshot(
@@ -765,7 +778,14 @@ public final class ColgramAiEngine {
         notifyObserversUpdated(initSnap);
 
         worker.execute(() -> {
-            if (requestSeq.get() != myReqId) return;
+            if (requestSeq.get() != myReqId || cancelledReqId.get() == myReqId) {
+                if (requestSeq.get() == myReqId) {
+                    finalizeActiveSnapshot(myReqId, null);
+                    busy.set(false);
+                    releaseBgNotification(safeCtx);
+                }
+                return;
+            }
             busy.set(true);
             cancelled.set(false);
             try {
@@ -2116,10 +2136,12 @@ public final class ColgramAiEngine {
     ) {
         final boolean wasBackgrounded = finalizeActiveSnapshot(reqId, outFinal);
         final Context notifCtx = ctx != null ? ctx : appCtxRef;
-        postFor(reqId, () -> {
-            try {
-                listener.onFinished(outFinal, footer, usedLocalModel);
-            } catch (Throwable ignored) {}
+        mainHandler.post(() -> {
+            if (requestSeq.get() == reqId) {
+                try {
+                    listener.onFinished(outFinal, footer, usedLocalModel);
+                } catch (Throwable ignored) {}
+            }
             if (markReplyPersisted(reqId)
                     && outFinal != null && !outFinal.trim().isEmpty()
                     && req.sessionId != null && !req.sessionId.isEmpty()) {
@@ -2154,10 +2176,12 @@ public final class ColgramAiEngine {
             String errorMessage
     ) {
         final boolean wasBackgrounded = finalizeActiveSnapshot(reqId, null);
-        postFor(reqId, () -> {
-            try {
-                listener.onError(errorMessage);
-            } catch (Throwable ignored) {}
+        mainHandler.post(() -> {
+            if (requestSeq.get() == reqId) {
+                try {
+                    listener.onError(errorMessage);
+                } catch (Throwable ignored) {}
+            }
             for (GenerationObserver obs : generationObservers) {
                 try {
                     obs.onGenerationFailed(req.sessionId, req.boundDialogId, errorMessage, wasBackgrounded);

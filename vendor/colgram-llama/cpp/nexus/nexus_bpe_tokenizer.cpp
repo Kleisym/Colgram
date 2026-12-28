@@ -1,5 +1,5 @@
 /*
- * Pure-NEXUS v32 GPT-2 / Qwen3.5 / Qwen2 / Llama3 BPE Tokenizer
+ * Pure-NEXUS v33 GPT-2 / Qwen3.5 / Qwen2 / Llama3 BPE Tokenizer
  */
 
 #include "nexus_bpe_tokenizer.hpp"
@@ -174,6 +174,8 @@ void NexusTokenizer::clear() noexcept {
     pad_id_ = -1;
     pre_type_.clear();
     chat_template_.clear();
+    tok_arena_.clear();
+    merge_arena_.clear();
     id_to_token_.clear();
     id_to_type_.clear();
     id_is_eog_.clear();
@@ -194,16 +196,25 @@ bool NexusTokenizer::load(const nexus::gguf::GgufFile& gguf, std::string* err) {
     }
 
     const size_t n_vocab = tok_val->arr.size();
-    id_to_token_.reserve(n_vocab);
+    id_to_token_.resize(n_vocab);
     id_to_type_.assign(n_vocab, 1u); // NORMAL
     id_is_eog_.assign(n_vocab, 0u);
-    token_to_id_.reserve(n_vocab * 2u);
 
+    size_t tok_bytes = 0;
+    for (size_t i = 0; i < n_vocab; ++i) tok_bytes += tok_val->arr[i].str.size();
+    tok_arena_.reserve(tok_bytes + 1u);
+    std::vector<std::pair<uint32_t, uint32_t>> tok_spans(n_vocab);
     for (size_t i = 0; i < n_vocab; ++i) {
         const std::string& t = tok_val->arr[i].str;
-        id_to_token_.push_back(t);
-        if (!t.empty()) {
-            token_to_id_.emplace(t, static_cast<int32_t>(i));
+        id_to_token_[i] = t;
+        const uint32_t off = static_cast<uint32_t>(tok_arena_.size());
+        tok_arena_.append(t);
+        tok_spans[i] = {off, static_cast<uint32_t>(t.size())};
+    }
+    token_to_id_.init(n_vocab, tok_arena_.data());
+    for (size_t i = 0; i < n_vocab; ++i) {
+        if (tok_spans[i].second > 0u) {
+            token_to_id_.insert_if_absent(tok_spans[i].first, tok_spans[i].second, static_cast<int32_t>(i));
         }
     }
 
@@ -219,11 +230,21 @@ bool NexusTokenizer::load(const nexus::gguf::GgufFile& gguf, std::string* err) {
 
     if (const auto* mv = gguf.find_kv("tokenizer.ggml.merges");
         mv && mv->type == nexus::gguf::GgufValueType::ARRAY) {
-        merge_ranks_.reserve(mv->arr.size() * 2u);
-        for (size_t i = 0; i < mv->arr.size(); ++i) {
+        const size_t nm = mv->arr.size();
+        size_t m_bytes = 0;
+        for (size_t i = 0; i < nm; ++i) m_bytes += mv->arr[i].str.size();
+        merge_arena_.reserve(m_bytes + 1u);
+        std::vector<std::pair<uint32_t, uint32_t>> m_spans(nm);
+        for (size_t i = 0; i < nm; ++i) {
             const std::string& m = mv->arr[i].str;
-            if (!m.empty()) {
-                merge_ranks_.emplace(m, static_cast<int32_t>(i));
+            const uint32_t off = static_cast<uint32_t>(merge_arena_.size());
+            merge_arena_.append(m);
+            m_spans[i] = {off, static_cast<uint32_t>(m.size())};
+        }
+        merge_ranks_.init(nm, merge_arena_.data());
+        for (size_t i = 0; i < nm; ++i) {
+            if (m_spans[i].second > 0u) {
+                merge_ranks_.insert_if_absent(m_spans[i].first, m_spans[i].second, static_cast<int32_t>(i));
             }
         }
     }
@@ -265,8 +286,9 @@ bool NexusTokenizer::load(const nexus::gguf::GgufFile& gguf, std::string* err) {
         }
     }
     for (const char* sp : kKnownSpecial) {
-        if (auto it = token_to_id_.find(sp); it != token_to_id_.end()) {
-            special_to_id_.emplace(sp, it->second);
+        const int32_t tid = token_to_id_.find(sp);
+        if (tid >= 0) {
+            special_to_id_.emplace(sp, tid);
         }
     }
     for (const auto& kv : special_to_id_) {
@@ -279,13 +301,14 @@ bool NexusTokenizer::load(const nexus::gguf::GgufFile& gguf, std::string* err) {
         id_is_eog_[static_cast<size_t>(eos_id_)] = 1u;
     }
     for (const char* eg : kEogTokens) {
-        if (auto it = token_to_id_.find(eg); it != token_to_id_.end()) {
-            id_is_eog_[static_cast<size_t>(it->second)] = 1u;
+        const int32_t tid = token_to_id_.find(eg);
+        if (tid >= 0) {
+            id_is_eog_[static_cast<size_t>(tid)] = 1u;
         }
     }
-    is_llama3_ = (token_to_id_.find("<|start_header_id|>") != token_to_id_.end()
-                  && token_to_id_.find("<|eot_id|>") != token_to_id_.end()
-                  && token_to_id_.find("<|im_start|>") == token_to_id_.end());
+    is_llama3_ = (token_to_id_.find("<|start_header_id|>") >= 0
+                  && token_to_id_.find("<|eot_id|>") >= 0
+                  && token_to_id_.find("<|im_start|>") < 0);
 
     loaded_ = true;
     return true;
@@ -431,15 +454,15 @@ void NexusTokenizer::encode_bpe_word(const std::string& raw_word, std::vector<in
         syms.push_back(u);
     }
     // Fast path: whole word already in vocab.
-    if (auto it = token_to_id_.find(mapped); it != token_to_id_.end()) {
-        out.push_back(it->second);
+    if (const int32_t tid = token_to_id_.find(mapped); tid >= 0) {
+        out.push_back(tid);
         return;
     }
     if (syms.size() == 1u) {
         char buf[8];
         std::snprintf(buf, sizeof(buf), "<0x%02X>", static_cast<unsigned char>(raw_word[0]));
-        if (auto it = token_to_id_.find(buf); it != token_to_id_.end()) {
-            out.push_back(it->second);
+        if (const int32_t tid = token_to_id_.find(buf); tid >= 0) {
+            out.push_back(tid);
         }
         return;
     }
@@ -480,9 +503,9 @@ void NexusTokenizer::encode_bpe_word(const std::string& raw_word, std::vector<in
         key += nodes[l].text;
         key.push_back(' ');
         key += nodes[r].text;
-        auto it = merge_ranks_.find(key);
-        if (it != merge_ranks_.end()) {
-            pq.push({it->second, l, r, nodes[l].text + nodes[r].text});
+        const int32_t rk = merge_ranks_.find(key);
+        if (rk >= 0) {
+            pq.push({rk, l, r, nodes[l].text + nodes[r].text});
         }
     };
 
@@ -497,8 +520,8 @@ void NexusTokenizer::encode_bpe_word(const std::string& raw_word, std::vector<in
         key += nodes[c.left].text;
         key.push_back(' ');
         key += nodes[c.right].text;
-        auto it = merge_ranks_.find(key);
-        if (it == merge_ranks_.end() || it->second != c.rank) continue;
+        const int32_t rk = merge_ranks_.find(key);
+        if (rk < 0 || rk != c.rank) continue;
 
         nodes[c.left].text = std::move(c.merged);
         const int rnext = nodes[c.right].next;
@@ -512,8 +535,8 @@ void NexusTokenizer::encode_bpe_word(const std::string& raw_word, std::vector<in
 
     for (int idx = 0; idx >= 0; idx = nodes[idx].next) {
         if (!nodes[idx].alive) continue;
-        if (auto it = token_to_id_.find(nodes[idx].text); it != token_to_id_.end()) {
-            out.push_back(it->second);
+        if (const int32_t tid = token_to_id_.find(nodes[idx].text); tid >= 0) {
+            out.push_back(tid);
         } else {
             // Byte fallback
             size_t p = 0;
@@ -523,8 +546,8 @@ void NexusTokenizer::encode_bpe_word(const std::string& raw_word, std::vector<in
                 if (auto bi = cp_to_byte_.find(cp); bi != cp_to_byte_.end()) {
                     char buf[8];
                     std::snprintf(buf, sizeof(buf), "<0x%02X>", bi->second);
-                    if (auto btid = token_to_id_.find(buf); btid != token_to_id_.end()) {
-                        out.push_back(btid->second);
+                    if (const int32_t btid = token_to_id_.find(buf); btid >= 0) {
+                        out.push_back(btid);
                     }
                 }
                 p += l;
@@ -658,7 +681,7 @@ std::string NexusTokenizer::format_chat_prompt(
         p += turn.second + "<|im_end|>\n";
     }
     p += "<|im_start|>user\n" + user_prompt + "<|im_end|>\n<|im_start|>assistant\n";
-    if (!enable_thinking && token_to_id_.find("</think>") != token_to_id_.end()) {
+    if (!enable_thinking && token_to_id_.find("</think>") >= 0) {
         p += "<think>\n\n</think>\n\n";
     }
     return p;

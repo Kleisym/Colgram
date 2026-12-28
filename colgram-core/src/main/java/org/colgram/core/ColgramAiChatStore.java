@@ -320,6 +320,9 @@ public final class ColgramAiChatStore {
                 }
             }
             if (target == null) {
+                if (sessionId != null && !sessionId.isEmpty()) {
+                    return;
+                }
                 target = getOrCreateActiveSession();
             }
             long now = System.currentTimeMillis();

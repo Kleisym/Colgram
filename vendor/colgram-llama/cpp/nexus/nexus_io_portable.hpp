@@ -387,8 +387,8 @@ private:
 class NexusSpinPool {
 public:
     static constexpr int32_t kMaxThreads = 64;
-    static constexpr uint32_t kBarrierSpinIters = 4096u;
-    static constexpr uint32_t kDefaultIdleSpinIters = 8192u;
+    static constexpr uint32_t kBarrierSpinIters = 65536u;
+    static constexpr uint32_t kDefaultIdleSpinIters = 65536u;
 
     NexusSpinPool() {
         unsigned hw = std::thread::hardware_concurrency();
@@ -405,6 +405,20 @@ public:
     void configure_topology(int32_t max_threads, const std::vector<int>& big_cores) {
         std::lock_guard<std::mutex> lk(api_mtx_);
         big_cores_ = big_cores;
+        little_cores_.clear();
+#if defined(__linux__) || defined(__ANDROID__)
+        if (!big_cores_.empty()) {
+            const unsigned hw = std::thread::hardware_concurrency();
+            const unsigned lim = std::min<unsigned>(hw > 0u ? hw : 8u, static_cast<unsigned>(CPU_SETSIZE));
+            for (unsigned c = 0u; c < lim; ++c) {
+                bool is_big = false;
+                for (int bc : big_cores_) {
+                    if (bc == static_cast<int>(c)) { is_big = true; break; }
+                }
+                if (!is_big) little_cores_.push_back(static_cast<int>(c));
+            }
+        }
+#endif
         if (max_threads < 1) max_threads = 1;
         if (max_threads > kMaxThreads) max_threads = kMaxThreads;
         if (max_threads != num_threads_) {
@@ -615,20 +629,31 @@ private:
 #if defined(__linux__) || defined(__ANDROID__)
         cpu_set_t cpuset;
         CPU_ZERO(&cpuset);
-        if (pin_big_ && !big_cores_.empty()) {
-            const int cid = big_cores_[static_cast<size_t>(tid) % big_cores_.size()];
-            if (cid >= 0 && cid < CPU_SETSIZE) {
-                CPU_SET(cid, &cpuset);
-                ::sched_setaffinity(0, sizeof(cpuset), &cpuset);
+        if (!big_cores_.empty()) {
+            if (pin_big_ || static_cast<size_t>(tid) < big_cores_.size()) {
+                const int cid = big_cores_[static_cast<size_t>(tid) % big_cores_.size()];
+                if (cid >= 0 && cid < CPU_SETSIZE) {
+                    CPU_SET(cid, &cpuset);
+                    ::sched_setaffinity(0, sizeof(cpuset), &cpuset);
+                }
+                return;
             }
-        } else {
-            const unsigned hw = std::thread::hardware_concurrency();
-            const unsigned lim = std::min<unsigned>(hw > 0u ? hw : 8u, static_cast<unsigned>(CPU_SETSIZE));
-            for (unsigned c = 0u; c < lim; ++c) {
-                CPU_SET(static_cast<int>(c), &cpuset);
+            if (!little_cores_.empty()) {
+                const size_t lidx = static_cast<size_t>(tid) - big_cores_.size();
+                const int cid = little_cores_[lidx % little_cores_.size()];
+                if (cid >= 0 && cid < CPU_SETSIZE) {
+                    CPU_SET(cid, &cpuset);
+                    ::sched_setaffinity(0, sizeof(cpuset), &cpuset);
+                }
+                return;
             }
-            ::sched_setaffinity(0, sizeof(cpuset), &cpuset);
         }
+        const unsigned hw = std::thread::hardware_concurrency();
+        const unsigned lim = std::min<unsigned>(hw > 0u ? hw : 8u, static_cast<unsigned>(CPU_SETSIZE));
+        for (unsigned c = 0u; c < lim; ++c) {
+            CPU_SET(static_cast<int>(c), &cpuset);
+        }
+        ::sched_setaffinity(0, sizeof(cpuset), &cpuset);
 #else
         (void)tid;
 #endif
@@ -690,6 +715,7 @@ private:
     std::condition_variable wake_cv_;
     std::vector<std::thread> workers_;
     std::vector<int> big_cores_;
+    std::vector<int> little_cores_;
     int32_t num_threads_ = 1;
     int32_t active_cap_ = 1;
     bool pin_big_ = false;
@@ -714,5 +740,15 @@ inline NexusSpinPool& nexus_global_spin_pool() {
     static NexusSpinPool pool;
     return pool;
 }
+
+// RAII guard: keeps worker threads spinning during active inference bursts, parks to 0% idle on exit.
+struct SpinPoolActiveGuard {
+    SpinPoolActiveGuard() noexcept {
+        nexus_global_spin_pool().set_idle_spin(NexusSpinPool::kDefaultIdleSpinIters);
+    }
+    ~SpinPoolActiveGuard() noexcept {
+        nexus_global_spin_pool().pause_idle();
+    }
+};
 
 }  // namespace nexus::io

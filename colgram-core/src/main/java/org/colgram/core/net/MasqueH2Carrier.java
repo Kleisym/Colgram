@@ -142,6 +142,7 @@ public final class MasqueH2Carrier {
     private final PacketRing interactiveRing = new PacketRing(INTERACTIVE_RING_CAP);
     private final PacketRing bulkRing = new PacketRing(BULK_RING_CAP);
     private int txSpaceWaiters = 0;
+    private boolean lastPackWroteReplyExpecting = false;
 
     private final Object pingWaitLock = new Object();
     private final AtomicLong pingAckCount = new AtomicLong(0L);
@@ -659,7 +660,8 @@ public final class MasqueH2Carrier {
         if (pStart > 0L) {
             if (nowMs >= pStart && (nowMs - pStart) >= PING_TIMEOUT_MS) {
                 int misses = consecutiveMissedPings.incrementAndGet();
-                int missLimit = (!bulkCarrier && unrepliedTxSinceMs.get() > 0L) ? 1 : PING_MISS_LIMIT;
+                int missLimit = (!bulkCarrier && unrepliedTxSinceMs.get() > 0L && payloadRxBytes.get() < 16_384L)
+                        ? 1 : PING_MISS_LIMIT;
                 if (misses >= missLimit) {
                     consecutiveMissedPings.set(0);
                     close("h2-ping-timeout-" + (nowMs - pStart) + "ms-misses-" + misses);
@@ -1235,6 +1237,7 @@ public final class MasqueH2Carrier {
                 int batchPos = 0;
                 boolean hasUrgentTx = false;
                 boolean wroteDataFrame = false;
+                boolean wroteReplyExpectingData = false;
                 boolean moreQueuedAfterPack = false;
 
                 synchronized (txLock) {
@@ -1324,9 +1327,13 @@ public final class MasqueH2Carrier {
                         if (!ctrlRing.isEmpty() || !interactiveRing.isEmpty()) {
                             hasUrgentTx = true;
                         }
+                        lastPackWroteReplyExpecting = false;
                         int added = packCoalescedDataFrameLocked(batchBuf, batchPos);
                         if (added <= 0) break;
                         wroteDataFrame = true;
+                        if (lastPackWroteReplyExpecting) {
+                            wroteReplyExpectingData = true;
+                        }
                         batchPos += added;
                         // Interleave any newly arrived H2 control frames
                         while (!h2CtrlQueue.isEmpty()) {
@@ -1376,7 +1383,7 @@ public final class MasqueH2Carrier {
                     txBytes.addAndGet(batchPos);
                     long doneMs = monotonicMs();
                     lastTxMs = doneMs;
-                    if (wroteDataFrame) {
+                    if (wroteReplyExpectingData) {
                         unrepliedTxSinceMs.compareAndSet(0L, doneMs);
                     }
                     if (firstTxAtMs.get() == 0L) {
@@ -1455,6 +1462,9 @@ public final class MasqueH2Carrier {
             boolean isPooled = chosen.peekPooled();
             chosen.poll();
             polledAny = true;
+            if (!lastPackWroteReplyExpecting && isReplyExpectingPacket(next, 0, pktLen)) {
+                lastPackWroteReplyExpecting = true;
+            }
             dst[outPos++] = 0x00; // RFC 9297/9484 DATAGRAM capsule type 0x00
             outPos += encodeQuicVarint(pktLen, dst, outPos);
             System.arraycopy(next, 0, dst, outPos, pktLen);
@@ -1476,6 +1486,27 @@ public final class MasqueH2Carrier {
         peerWindowStalledSinceMs = 0L;
         writeH2FrameHeader(dst, startPos, packed, 0x0, 0x0, 1);
         return 9 + packed;
+    }
+
+    /** Returns false for pure TCP ACKs (no payload, no SYN/FIN) so download ACKs do not arm silence ping. */
+    private static boolean isReplyExpectingPacket(byte[] pkt, int off, int len) {
+        if (pkt == null || len < 20 || off < 0 || off + len > pkt.length) return true;
+        int verIhl = pkt[off] & 0xFF;
+        if ((verIhl >>> 4) != 4) return true;
+        int ihl = (verIhl & 0x0F) * 4;
+        if (ihl < 20 || len < ihl) return true;
+        int proto = pkt[off + 9] & 0xFF;
+        if (proto != 6) return true;
+        if (len < ihl + 14) return true;
+        int totalLen = ((pkt[off + 2] & 0xFF) << 8) | (pkt[off + 3] & 0xFF);
+        int ipLen = (totalLen >= ihl && totalLen <= len) ? totalLen : len;
+        int tcpOff = off + ihl;
+        int tcpHdrLen = ((pkt[tcpOff + 12] & 0xF0) >>> 4) * 4;
+        if (tcpHdrLen < 20) return true;
+        int flags = pkt[tcpOff + 13] & 0xFF;
+        if ((flags & 0x03) != 0) return true; // SYN or FIN expects peer reply
+        int payloadLen = ipLen - ihl - tcpHdrLen;
+        return payloadLen > 0;
     }
 
     private boolean hasPendingDataLocked() {

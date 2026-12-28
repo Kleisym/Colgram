@@ -1,6 +1,6 @@
 #pragma once
 /*
- * Pure-NEXUS v32 Zero-llama.cpp Inference Engine
+ * Pure-NEXUS v33 Zero-llama.cpp Inference Engine
  *
  * Supports:
  *   - Qwen3.5 Hybrid Gated DeltaNet + Full Attention + IMRoPE (`qwen35`: 2B Core, 0.8B Turbo, 2B Pro)
@@ -248,10 +248,13 @@ private:
     );
 
     int32_t sample_token(
-        const float* logits,
+        float* logits,
         const std::vector<int32_t>& recent_tokens,
         const SamplingParams& params
     );
+
+    void start_readahead();
+    void stop_readahead() noexcept;
 
     void set_error(const std::string& msg) const;
     void set_timings(const std::string& msg) const;
@@ -294,6 +297,7 @@ private:
     uint32_t full_attn_interval_ = 4;
     bool use_imrope_ = false;
     bool use_neox_rope_ = false;
+    std::vector<float> rope_inv_freq_;
 
     TensorView tok_embd_;
     TensorView output_w_;
@@ -367,6 +371,10 @@ private:
     bool vault_stop_ = false;
     bool vault_has_job_ = false;
     VaultSaveJob vault_job_;
+
+    // Cancellable background mmap readahead (MADV_WILLNEED)
+    std::thread readahead_thread_;
+    std::atomic<bool> readahead_stop_{false};
 };
 
 }  // namespace nexus::engine

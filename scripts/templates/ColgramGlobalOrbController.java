@@ -228,7 +228,7 @@ public final class ColgramGlobalOrbController {
                         if (detached || orbView == null) return;
                         orbView.setState(ColgramAiOrbView.State.IDLE);
                         orbView.setUnreadCount(org.colgram.core.ColgramAiChatStore.getTotalUnreadCount());
-                        if (!hostPaused && backgrounded && !stoppedByUser && activity != null && !activity.isFinishing()) {
+                        if (!hostPaused && backgrounded && !stoppedByUser && activity != null && !activity.isFinishing() && !activity.isDestroyed()) {
                             android.widget.Toast.makeText(activity, "Колити ответил — нажмите на сферу", android.widget.Toast.LENGTH_SHORT).show();
                         }
                     });
@@ -415,7 +415,7 @@ public final class ColgramGlobalOrbController {
         ChatActivity chat = ColgramAiChatBridge.resolveActiveChat(top);
         BaseFragment anchorFrag = top != null ? top : LaunchActivity.getSafeLastFragment();
         if (anchorFrag != null) {
-            if (org.colgram.core.ColgramBuildFlags.KOLITI_ENABLED && chat == null) {
+            if (org.colgram.core.ColgramBuildFlags.KOLITI_ENABLED) {
                 try {
                     org.colgram.core.ColgramAiEngine.ActiveGenerationSnapshot active =
                             org.colgram.core.ColgramAiEngine.getInstance().getActiveGeneration();
@@ -646,7 +646,7 @@ public final class ColgramGlobalOrbController {
             orbView.setX(curX);
             orbView.setY(curY);
             orbView.setFlightVelocity(0f, 0f);
-            orbView.setState(ColgramAiOrbView.State.IDLE);
+            syncOrbWithEngineState();
             if (springAnimator != null) {
                 springAnimator.cancel();
                 springAnimator = null;
@@ -706,7 +706,7 @@ public final class ColgramGlobalOrbController {
             orbView.setX(curX);
             orbView.setY(curY);
             orbView.setFlightVelocity(0f, 0f);
-            orbView.setState(ColgramAiOrbView.State.IDLE);
+            syncOrbWithEngineState();
             if (springAnimator != null) {
                 springAnimator.cancel();
                 springAnimator = null;

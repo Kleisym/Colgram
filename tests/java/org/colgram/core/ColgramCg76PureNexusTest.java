@@ -53,6 +53,8 @@ public final class ColgramCg76PureNexusTest {
             setField(engine, "busy", busy);
             setField(engine, "cancelled", cancelled);
             setField(engine, "pendingReloadAfterGen", pendingReload);
+            setField(engine, "requestSeq", new java.util.concurrent.atomic.AtomicLong(0L));
+            setField(engine, "cancelledReqId", new java.util.concurrent.atomic.AtomicLong(0L));
             setField(engine, "worker", worker);
             setField(engine, "modelLoaded", true);
             setField(engine, "loadedModelKey", "koliti-core-v3");

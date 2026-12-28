@@ -1,6 +1,6 @@
 #pragma once
 /*
- * Pure-NEXUS v32 Extended Quantized GEMM/GEMV, Pre-Quantized Activations & Fused SwiGLU Ops
+ * Pure-NEXUS v33 Extended Quantized GEMM/GEMV, Pre-Quantized Activations & Fused SwiGLU Ops
  *
  * Zero llama.cpp / ggml dependency. Supports exact GGML GGUF tensor layouts:
  *   F32 (0), F16 (1), Q4_0 (2), Q4_1 (3), Q8_0 (8), Q4_K (12), Q5_K (13), Q6_K (14), BF16 (30)
@@ -10,10 +10,10 @@
  *   - x86_64 AVX2 + FMA + F16C
  *   - Portable C++20 scalar fallback
  *
- * Key speedups:
- *   - Quantize activation ONCE, reuse across QKV/Gate/Beta/Alpha or Gate+Up projections
- *   - Fused Gate+Up+SwiGLU in ONE parallel dispatch (0 intermediate buffer round-trips)
- *   - 4-row unrolled Q6_K x Q8_K LM-head + dynamic work-stealing across big.LITTLE cores
+ * Key speedups (v33):
+ *   - Zero-stall NEON vmlaq_n_s32 + single vpaddq_s32 Q6_K / Q5_K / Q4_K nr4/mr4 kernels
+ *   - 4x4 Q4_0 prefill GEMM micro-kernel + fused Q4_0 Gate+Up+SwiGLU nr4 / 4x4
+ *   - Vectorized parallel Q8_0 / Q8_K activation quantization + software prefetching
  */
 
 #include <cstdint>

@@ -752,9 +752,20 @@ public class ColgramProxyManager {
                         || org.colgram.core.net.MasqueH2Engine.isPersistentFailure());
         } catch (Throwable ignored) {}
         if (!engineReadyForErrorCounting) {
+            nudgeV2OverlayWatchdogFast();
             try { org.colgram.core.net.MasqueH2Engine.onWakePulse(); } catch (Throwable ignored) {}
             return;
         }
+        nudgeV2OverlayWatchdogFast();
+        try {
+            if (appContext != null
+                    && org.colgram.core.net.MasqueH2Engine.isPersistentFailure()
+                    && !org.colgram.core.net.MasqueH2Engine.isConnected()
+                    && org.colgram.core.net.MasqueH2Engine.getUnreachableDurationMs() >= V2_UNREACHABLE_DIAL_FALLBACK_STALL_MS) {
+                triggerV2AutoFallbackToV1(appContext, "v2-unreachable-stall");
+                return;
+            }
+        } catch (Throwable ignored) {}
         long now = safeClockMs();
         long prev = lastV2LocalProxyErrorAtMs;
         if (prev > 0L && now >= prev && (now - prev) > V2_PROXY_ERROR_WINDOW_MS) {
@@ -1131,9 +1142,12 @@ public class ColgramProxyManager {
         if (!masqueConnectedListenerRegistered.compareAndSet(false, true)) return;
         try {
             org.colgram.core.net.MasqueH2Engine.setOnConnectedListener(() -> {
-                long delayMs = v2ConnectedOnceThisLaunch.compareAndSet(false, true)
-                        ? 0L
-                        : V2_CONNECTED_RESUME_DEBOUNCE_MS;
+                boolean first = v2ConnectedOnceThisLaunch.compareAndSet(false, true);
+                if (!first && tgnetConnectionState() == TG_STATE_CONNECTED
+                        && org.colgram.core.net.MasqueH2Engine.hasRecentMainDcFlowRxWithin(10_000L)) {
+                    return;
+                }
+                long delayMs = first ? 0L : V2_CONNECTED_RESUME_DEBOUNCE_MS;
                 scheduleV2TgnetSoftResume("masque-connected", delayMs);
             });
         } catch (Throwable ignored) {
@@ -1899,6 +1913,7 @@ public class ColgramProxyManager {
     private static void publishCachedPhysicalIpv6ToDoh() {
         if (CACHED_PHYSICAL_LP.isEmpty()) {
             ColgramDohResolver.setActivePhysicalNetworkIpv6(null);
+            try { org.colgram.core.net.MasqueH2Engine.setPhysicalNetworkIpv6Available(null); } catch (Throwable ignored) {}
             return;
         }
         boolean hasGlobalV6 = false;
@@ -1908,7 +1923,9 @@ public class ColgramProxyManager {
                 break;
             }
         }
-        ColgramDohResolver.setActivePhysicalNetworkIpv6(Boolean.valueOf(hasGlobalV6));
+        Boolean v6State = Boolean.valueOf(hasGlobalV6);
+        ColgramDohResolver.setActivePhysicalNetworkIpv6(v6State);
+        try { org.colgram.core.net.MasqueH2Engine.setPhysicalNetworkIpv6Available(v6State); } catch (Throwable ignored) {}
     }
 
     private static boolean hasUsableCachedLinkProperties(Network network, ConnectivityManager manager) {
@@ -4234,6 +4251,29 @@ public class ColgramProxyManager {
                         ColgramProxyManager::runV2OverlayWatchdogTickAndReschedule,
                         WATCHDOG_ACTIVE_PERIOD_SEC,
                         TimeUnit.SECONDS);
+            }
+        }
+    }
+
+    public static void nudgeV2OverlayWatchdogFast() {
+        if (!isNetPulseV2() || !ColgramUiBridge.isForegroundOrLaunching()) return;
+        if (appContext != null && !ColgramPowerGuard.isScreenInteractive(appContext)) return;
+        synchronized (periodicTasksLock) {
+            if (!v2OverlayWatchdogActive) {
+                v2OverlayWatchdogActive = true;
+            }
+            if (v2OverlayWatchdogTask != null && !v2OverlayWatchdogTask.isDone() && !v2OverlayWatchdogTask.isCancelled()) {
+                long remMs = v2OverlayWatchdogTask.getDelay(TimeUnit.MILLISECONDS);
+                if (remMs <= 2_500L) return;
+                v2OverlayWatchdogTask.cancel(false);
+            }
+            try {
+                v2OverlayWatchdogTask = scheduler.schedule(
+                        ColgramProxyManager::runV2OverlayWatchdogTickAndReschedule,
+                        2L,
+                        TimeUnit.SECONDS);
+            } catch (Throwable ignored) {
+                v2OverlayWatchdogTask = null;
             }
         }
     }
@@ -11371,6 +11411,9 @@ public static void reportProxyFailure() {
         if (isNetPulseV2()) {
             lastSystemVpnCheckedAtMs = 0L;
             ensureV2OverlayWatchdogRunning();
+            if (!ColgramWarpTunnel.isUp() && !NetworkCallbackBridge.lastThirdPartyVpnActive) {
+                try { org.colgram.core.net.MasqueH2Engine.onForeground(); } catch (Throwable ignored) {}
+            }
             if (appContext != null) {
                 final Context ctx = appContext;
                 executor.execute(() -> {
@@ -11384,8 +11427,6 @@ public static void reportProxyFailure() {
                         checkAndFailoverActiveProxyFast("v2-foreground-resume");
                     }
                 });
-            } else {
-                org.colgram.core.net.MasqueH2Engine.onForeground();
             }
             return;
         }
