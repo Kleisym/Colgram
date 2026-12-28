@@ -387,8 +387,8 @@ private:
 class NexusSpinPool {
 public:
     static constexpr int32_t kMaxThreads = 64;
-    static constexpr uint32_t kBarrierSpinIters = 65536u;
-    static constexpr uint32_t kDefaultIdleSpinIters = 65536u;
+    static constexpr uint32_t kBarrierSpinIters = 16384u;
+    static constexpr uint32_t kDefaultIdleSpinIters = 8192u;
 
     NexusSpinPool() {
         unsigned hw = std::thread::hardware_concurrency();
@@ -425,8 +425,10 @@ public:
             stop_workers();
             num_threads_ = max_threads;
             active_cap_ = max_threads;
+            active_cap_atomic_.store(max_threads, std::memory_order_release);
             stop_.store(false, std::memory_order_release);
-            const uint64_t start_gen = gen_.load(std::memory_order_relaxed);
+            const uint64_t start_gen = gen_state_.load(std::memory_order_relaxed) >> 8;
+            unpark_gen_ = start_gen;
             const int32_t nw = num_threads_ - 1;
             workers_.reserve(static_cast<size_t>(nw));
             for (int32_t tid = 1; tid <= nw; ++tid) {
@@ -443,9 +445,23 @@ public:
         if (nt > num_threads_) nt = num_threads_;
         const bool next_pin = pin_big && !big_cores_.empty();
         if (active_cap_ == nt && pin_big_ == next_pin) return;
+        const int32_t prev_cap = active_cap_;
         active_cap_ = nt;
         pin_big_ = next_pin;
         affinity_epoch_.fetch_add(1u, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> plk(park_mtx_);
+            unpark_gen_ = gen_state_.load(std::memory_order_acquire) >> 8;
+            active_cap_atomic_.store(nt, std::memory_order_release);
+        }
+        if (nt > prev_cap) {
+            park_cv_.notify_all();
+        } else if (nt < prev_cap) {
+            {
+                std::lock_guard<std::mutex> wlk(wake_mtx_);
+            }
+            wake_cv_.notify_all();
+        }
         apply_thread_affinity(0);
     }
 
@@ -465,8 +481,10 @@ public:
         stop_workers();
         num_threads_ = n;
         active_cap_ = n;
+        active_cap_atomic_.store(n, std::memory_order_release);
         stop_.store(false, std::memory_order_release);
-        const uint64_t start_gen = gen_.load(std::memory_order_relaxed);
+        const uint64_t start_gen = gen_state_.load(std::memory_order_relaxed) >> 8;
+        unpark_gen_ = start_gen;
         const int32_t nw = num_threads_ - 1;
         workers_.reserve(static_cast<size_t>(nw));
         for (int32_t tid = 1; tid <= nw; ++tid) {
@@ -475,6 +493,8 @@ public:
     }
 
     int32_t num_threads() const noexcept { return active_cap_; }
+    bool is_big_pinned() const noexcept { return pin_big_; }
+    bool is_homogeneous_active() const noexcept { return big_cores_.empty() || pin_big_; }
 
     // Dispatches [0, total_items) across threads when total_items >= min_par_items.
     // Callback receives (tid, active_nt, beg, end). Uses no dummy padding.
@@ -500,9 +520,9 @@ public:
         current_fn_ = &fn;
         current_dyn_fn_ = nullptr;
         current_total_ = total_items;
-        active_workers_ = nt;
         pending_.store(nt - 1, std::memory_order_release);
-        gen_.fetch_add(1u, std::memory_order_seq_cst);
+        const uint64_t next_gen = (gen_state_.load(std::memory_order_relaxed) >> 8) + 1u;
+        gen_state_.store((next_gen << 8) | static_cast<uint64_t>(nt), std::memory_order_seq_cst);
         if (sleeping_.load(std::memory_order_seq_cst) > 0) {
             std::lock_guard<std::mutex> wlk(wake_mtx_);
             wake_cv_.notify_all();
@@ -548,9 +568,9 @@ public:
         current_total_ = total_items;
         current_tile_ = tile;
         next_item_.store(0u, std::memory_order_relaxed);
-        active_workers_ = nt;
         pending_.store(nt - 1, std::memory_order_release);
-        gen_.fetch_add(1u, std::memory_order_seq_cst);
+        const uint64_t next_gen = (gen_state_.load(std::memory_order_relaxed) >> 8) + 1u;
+        gen_state_.store((next_gen << 8) | static_cast<uint64_t>(nt), std::memory_order_seq_cst);
         if (sleeping_.load(std::memory_order_seq_cst) > 0) {
             std::lock_guard<std::mutex> wlk(wake_mtx_);
             wake_cv_.notify_all();
@@ -662,11 +682,25 @@ private:
     void worker_loop(int32_t tid, uint64_t seen_gen) {
         uint64_t seen_epoch = 0u;
         while (true) {
+            // Park excess workers (tid >= active_cap) so they consume 0% CPU during decode.
+            if (tid >= active_cap_atomic_.load(std::memory_order_acquire) &&
+                !stop_.load(std::memory_order_acquire)) {
+                std::unique_lock<std::mutex> plk(park_mtx_);
+                park_cv_.wait(plk, [&]() {
+                    return stop_.load(std::memory_order_acquire) ||
+                           tid < active_cap_atomic_.load(std::memory_order_acquire);
+                });
+                if (stop_.load(std::memory_order_acquire)) return;
+                seen_gen = unpark_gen_;
+            }
+            if (stop_.load(std::memory_order_acquire)) return;
+
             // Brief spin for ultra-low burst dispatch latency, then sleep on CV to save CPU/battery.
             uint32_t spins = 0u;
             const uint32_t max_idle_spin = idle_spin_iters_.load(std::memory_order_relaxed);
-            while (gen_.load(std::memory_order_acquire) == seen_gen &&
-                   !stop_.load(std::memory_order_acquire)) {
+            while ((gen_state_.load(std::memory_order_acquire) >> 8) == seen_gen &&
+                   !stop_.load(std::memory_order_acquire) &&
+                   tid < active_cap_atomic_.load(std::memory_order_acquire)) {
                 if (spins++ < max_idle_spin) {
                     nexus_cpu_pause();
                 } else {
@@ -674,23 +708,27 @@ private:
                     sleeping_.fetch_add(1, std::memory_order_seq_cst);
                     wake_cv_.wait(wlk, [&]() {
                         return stop_.load(std::memory_order_acquire) ||
-                               gen_.load(std::memory_order_seq_cst) != seen_gen;
+                               (gen_state_.load(std::memory_order_seq_cst) >> 8) != seen_gen ||
+                               tid >= active_cap_atomic_.load(std::memory_order_acquire);
                     });
                     sleeping_.fetch_sub(1, std::memory_order_release);
                     break;
                 }
             }
             if (stop_.load(std::memory_order_acquire)) return;
-            const uint64_t cur_gen = gen_.load(std::memory_order_acquire);
+            if (tid >= active_cap_atomic_.load(std::memory_order_acquire)) continue;
+            const uint64_t st = gen_state_.load(std::memory_order_acquire);
+            const uint64_t cur_gen = st >> 8;
+            const int32_t cur_nt = static_cast<int32_t>(st & 0xFFu);
             if (cur_gen == seen_gen) continue;
             seen_gen = cur_gen;
 
-            if (tid < active_workers_) {
+            if (tid < cur_nt) {
                 apply_thread_affinity_if_changed(tid, seen_epoch);
                 if (dynamic_mode_ && current_dyn_fn_ != nullptr) {
                     run_dynamic(tid, current_total_, current_tile_, *current_dyn_fn_);
                 } else if (current_fn_ != nullptr) {
-                    run_chunk(tid, active_workers_, current_total_, *current_fn_);
+                    run_chunk(tid, cur_nt, current_total_, *current_fn_);
                 }
                 pending_.fetch_sub(1, std::memory_order_release);
             }
@@ -701,9 +739,11 @@ private:
         if (workers_.empty()) return;
         {
             std::lock_guard<std::mutex> wlk(wake_mtx_);
+            std::lock_guard<std::mutex> plk(park_mtx_);
             stop_.store(true, std::memory_order_release);
         }
         wake_cv_.notify_all();
+        park_cv_.notify_all();
         for (auto& t : workers_) {
             if (t.joinable()) t.join();
         }
@@ -713,14 +753,18 @@ private:
     std::mutex api_mtx_;
     std::mutex wake_mtx_;
     std::condition_variable wake_cv_;
+    std::mutex park_mtx_;
+    std::condition_variable park_cv_;
     std::vector<std::thread> workers_;
     std::vector<int> big_cores_;
     std::vector<int> little_cores_;
     int32_t num_threads_ = 1;
     int32_t active_cap_ = 1;
+    std::atomic<int32_t> active_cap_atomic_{1};
     bool pin_big_ = false;
     bool dynamic_mode_ = false;
     uint64_t last_caller_epoch_ = 0u;
+    uint64_t unpark_gen_ = 0u;
     std::atomic<uint64_t> affinity_epoch_{0};
     std::atomic<uint32_t> idle_spin_iters_{kDefaultIdleSpinIters};
     std::atomic<bool> stop_{false};
@@ -728,9 +772,8 @@ private:
     const std::function<void(int32_t, uint32_t, uint32_t)>* current_dyn_fn_ = nullptr;
     uint32_t current_total_ = 0;
     uint32_t current_tile_ = 1;
-    int32_t active_workers_ = 0;
     alignas(64) std::atomic<uint32_t> next_item_{0};
-    alignas(64) std::atomic<uint64_t> gen_{0};
+    alignas(64) std::atomic<uint64_t> gen_state_{0};
     alignas(64) std::atomic<int32_t> pending_{0};
     alignas(64) std::atomic<int32_t> sleeping_{0};
 };

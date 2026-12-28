@@ -111,9 +111,13 @@ class TestCg77KolitiSpeedCrashUpdatingContracts(unittest.TestCase):
             self.assertEqual(0, p.read_bytes().count(b"\r"), f"{p.name} must stay pure LF")
 
         io_h = _read_lf(IO_HPP)
-        self.assertIn("kBarrierSpinIters = 65536u;", io_h)
-        self.assertIn("kDefaultIdleSpinIters = 65536u;", io_h)
+        self.assertIn("kBarrierSpinIters = 16384u;", io_h)
+        self.assertIn("kDefaultIdleSpinIters = 8192u;", io_h)
         self.assertIn("struct SpinPoolActiveGuard", io_h)
+        self.assertIn("is_big_pinned()", io_h)
+        self.assertIn("is_homogeneous_active()", io_h)
+        self.assertIn("park_cv_", io_h)
+        self.assertIn("gen_state_", io_h)
         self.assertIn("little_cores_", io_h)
 
         tok_h = _read_lf(TOK_HPP)
@@ -121,7 +125,11 @@ class TestCg77KolitiSpeedCrashUpdatingContracts(unittest.TestCase):
 
         gemm = _read_lf(GEMM_CPP)
         self.assertNotIn("static const int8x16_t kZero", gemm)
+        self.assertIn("sum_q8", gemm)
+        self.assertIn("vcvt_f32_f16", gemm)
+        self.assertIn("vshlq_n_s32", gemm)
         self.assertIn("dot_q4_0_q8_0_4x4(", gemm)
+        self.assertIn("dot_q4_1_q8_0_4x4(", gemm)
         self.assertIn("dot_q4_0_gate_up_nr4(", gemm)
         self.assertIn("dot_q5_k_q8_k_nr4(", gemm)
         self.assertIn("dot_q4_1_q8_0_nr4(", gemm)
@@ -132,8 +140,8 @@ class TestCg77KolitiSpeedCrashUpdatingContracts(unittest.TestCase):
         nx = _read_lf(NEXUS_CPP)
         self.assertIn("NEXUS-v33", nx)
         self.assertIn("SpinPoolActiveGuard spin_guard;", nx)
-        self.assertIn("MADV_SEQUENTIAL", nx)
-        self.assertIn("MADV_WILLNEED", nx)
+        self.assertNotIn("MADV_SEQUENTIAL", nx)
+        self.assertNotIn("MADV_WILLNEED", nx)
         self.assertIn("rope_inv_freq_", nx)
         wu_idx = nx.find("int32_t NexusEngine::warm_up_prompt(")
         wu_body = nx[wu_idx : wu_idx + 500]

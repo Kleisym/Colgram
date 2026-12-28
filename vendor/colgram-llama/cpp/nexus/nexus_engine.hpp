@@ -253,9 +253,6 @@ private:
         const SamplingParams& params
     );
 
-    void start_readahead();
-    void stop_readahead() noexcept;
-
     void set_error(const std::string& msg) const;
     void set_timings(const std::string& msg) const;
 
@@ -371,10 +368,6 @@ private:
     bool vault_stop_ = false;
     bool vault_has_job_ = false;
     VaultSaveJob vault_job_;
-
-    // Cancellable background mmap readahead (MADV_WILLNEED)
-    std::thread readahead_thread_;
-    std::atomic<bool> readahead_stop_{false};
 };
 
 }  // namespace nexus::engine

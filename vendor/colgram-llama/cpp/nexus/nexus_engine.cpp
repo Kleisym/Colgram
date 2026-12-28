@@ -206,7 +206,8 @@ Topology detect_topology(int32_t requested_threads) {
         // MT6789 2xA76+6xA55 -> 6 threads (2xA76 + 4xA55) with dynamic stealing; leaves 2 A55 for Android UI.
         t.batch_threads = std::min<int32_t>(online, std::min<int32_t>(6, std::max<int32_t>(t.decode_threads, static_cast<int32_t>(t.big_cores.size()) + 4)));
     } else {
-        t.batch_threads = std::min<int32_t>(online, std::max<int32_t>(t.decode_threads, 6));
+        const int32_t cap = (online >= 4) ? (online - 1) : online;
+        t.batch_threads = std::min<int32_t>(cap, std::max<int32_t>(t.decode_threads, 6));
     }
     return t;
 }
@@ -441,36 +442,7 @@ void NexusEngine::unload() noexcept {
     unload_locked();
 }
 
-void NexusEngine::start_readahead() {
-#if !defined(_WIN32)
-    stop_readahead();
-    if (!map_base_ || map_len_ <= tensor_base_offset_ || get_total_ram_mb() < 4000ULL) return;
-    readahead_stop_.store(false, std::memory_order_release);
-    uint8_t* const base = static_cast<uint8_t*>(map_base_);
-    const size_t start_off = static_cast<size_t>(tensor_base_offset_);
-    const size_t end_off = map_len_;
-    const size_t page_sz = static_cast<size_t>(::sysconf(_SC_PAGESIZE));
-    readahead_thread_ = std::thread([this, base, start_off, end_off, page_sz]() {
-        constexpr size_t kChunk = 8ULL * 1024ULL * 1024ULL;
-        size_t pos = (start_off / page_sz) * page_sz;
-        while (pos < end_off && !readahead_stop_.load(std::memory_order_acquire)) {
-            const size_t len = std::min<size_t>(kChunk, end_off - pos);
-            ::madvise(base + pos, len, MADV_WILLNEED);
-            pos += len;
-        }
-    });
-#endif
-}
-
-void NexusEngine::stop_readahead() noexcept {
-    readahead_stop_.store(true, std::memory_order_release);
-    if (readahead_thread_.joinable()) {
-        readahead_thread_.join();
-    }
-}
-
 void NexusEngine::unload_locked() noexcept {
-    stop_readahead();
     stop_vault_writer();
     vision_.unload();
     tok_.clear();
@@ -541,7 +513,6 @@ bool NexusEngine::load_from_path(
     if (::fstat(fd, &st) != 0 || st.st_size <= 0) { ::close(fd); return false; }
     void* base = ::mmap(nullptr, static_cast<size_t>(st.st_size), PROT_READ, MAP_PRIVATE, fd, 0);
     if (base == MAP_FAILED) { ::close(fd); return false; }
-    ::madvise(base, static_cast<size_t>(st.st_size), MADV_SEQUENTIAL);
     map_fd_ = fd; map_base_ = base; map_len_ = static_cast<size_t>(st.st_size);
 #endif
     return finalize_init_locked(mmproj_path, n_ctx, n_threads, kv_quant_bits, flash_attn, err);
@@ -584,7 +555,6 @@ bool NexusEngine::load_from_fd(
         if (err) *err = "mmap(apk_fd) failed";
         return false;
     }
-    ::madvise(base, map_len, MADV_SEQUENTIAL);
     map_fd_ = dup_fd;
     map_base_ = base;
     map_len_ = map_len;
@@ -883,7 +853,6 @@ bool NexusEngine::finalize_init_locked(
 
     loaded_.store(true, std::memory_order_release);
     cancel_flag_.store(false, std::memory_order_relaxed);
-    start_readahead();
     return true;
 }
 
@@ -1862,7 +1831,13 @@ bool NexusEngine::forward_tokens(
 
     if (compute_logits) {
         if (cancel_flag_.load(std::memory_order_relaxed)) return false;
-        pool.set_active_threads(decode_threads_, pin_big_);
+        const bool boost_lm = (vocab_size_ >= 65536u && !big_cores_.empty() && batch_threads_ > decode_threads_);
+        if (boost_lm) {
+            const int32_t lm_threads = std::min<int32_t>(batch_threads_, decode_threads_ + 1);
+            pool.set_active_threads(lm_threads, false);
+        } else {
+            pool.set_active_threads(decode_threads_, pin_big_);
+        }
         std::vector<float>& last_h = scratch_.last_h;
         last_h.resize(n_embd_);
         nexus::ops::rms_norm_f32(x.data() + static_cast<size_t>(n_tokens - 1u) * n_embd_,
@@ -1870,6 +1845,9 @@ bool NexusEngine::forward_tokens(
         logits_out.resize(vocab_size_);
         nexus::ops::matmul_prequant(output_w_.qtype, output_w_.data, vocab_size_, n_embd_,
                                     last_h.data(), nullptr, nullptr, logits_out.data(), 1u, true);
+        if (boost_lm) {
+            pool.set_active_threads(decode_threads_, pin_big_);
+        }
     }
     return true;
 }

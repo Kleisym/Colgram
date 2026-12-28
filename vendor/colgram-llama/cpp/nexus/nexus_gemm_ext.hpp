@@ -37,13 +37,15 @@ enum QuantType : int32_t {
 
 // Reusable 32-element block activation buffer for Q4_0 / Q4_1 / Q8_0 dots.
 // sum_x[row * nb + b] stores sum(x[i]) per block (exact Q4_1 min term m * sum_x).
+// sum_q8[row * nb + b] stores 8 * sum(qs[i]) per block (exact Q4_0 -8 zero-point correction).
 struct ActQ8_0Buf {
     uint32_t M = 0;
     uint32_t cols = 0;
     uint32_t nb = 0;
-    std::vector<float> d;       // [M * nb]
-    std::vector<float> sum_x;   // [M * nb]
-    std::vector<int8_t> qs;     // [M * nb * 32]
+    std::vector<float> d;          // [M * nb]
+    std::vector<float> sum_x;      // [M * nb]
+    std::vector<int32_t> sum_q8;   // [M * nb]
+    std::vector<int8_t> qs;        // [M * nb * 32]
 };
 
 // Exact GGML block_q8_K layout for Q4_K / Q5_K / Q6_K dots (256-element superblocks).
