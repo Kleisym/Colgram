@@ -47,10 +47,16 @@ typedef enum NexusMode {
 } NexusMode;
 
 typedef enum NexusQuantType {
+    NEXUS_QTYPE_F32    = 0,
+    NEXUS_QTYPE_F16    = 1,
     NEXUS_QTYPE_Q4_0   = 2,
+    NEXUS_QTYPE_Q4_1   = 3,
     NEXUS_QTYPE_Q8_0   = 8,
     NEXUS_QTYPE_Q4_K   = 12,
-    NEXUS_QTYPE_IQ4_XS = 23
+    NEXUS_QTYPE_Q5_K   = 13,
+    NEXUS_QTYPE_Q6_K   = 14,
+    NEXUS_QTYPE_IQ4_XS = 23,
+    NEXUS_QTYPE_BF16   = 30
 } NexusQuantType;
 
 typedef struct NexusMatrixHandle NexusMatrixHandle;

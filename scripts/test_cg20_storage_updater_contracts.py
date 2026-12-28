@@ -94,12 +94,12 @@ def _sha256_bytes(path: Path) -> str:
 class Cg20StorageUpdaterContractsTest(unittest.TestCase):
     def test_zero_copy_jni_and_rebuilt_libraries(self):
         cpp = _read(VENDOR_LLAMA / "cpp/colgram_llama_jni.cpp")
+        eng_cpp = _read(VENDOR_LLAMA / "cpp/nexus/nexus_engine.cpp")
         self.assertIn("Java_org_colgram_core_ColgramNativeLlama_nativeInitFromFd", cpp)
-        self.assertIn("fdopen(", cpp)
-        self.assertIn("fseeko(", cpp)
-        self.assertIn("llama_model_load_from_file_ptr(g_model_fp", cpp)
-        self.assertIn("% 32", cpp)
-        self.assertIn("std::fclose(g_model_fp)", cpp)
+        self.assertIn("load_from_fd(", cpp)
+        self.assertIn("::mmap(", eng_cpp)
+        self.assertIn("::dup(fd)", eng_cpp)
+        self.assertIn("gguf_.parse_memory(", eng_cpp)
         # Preserve L11 JNI locks
         for token in (
             "std::call_once(g_backend_once",

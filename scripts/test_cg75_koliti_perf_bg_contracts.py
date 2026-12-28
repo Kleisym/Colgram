@@ -9,6 +9,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
 CORE_DIR = ROOT / "colgram-core" / "src" / "main" / "java" / "org" / "colgram" / "core"
 JNI_CPP = ROOT / "vendor" / "colgram-llama" / "cpp" / "colgram_llama_jni.cpp"
+ENGINE_CPP = ROOT / "vendor" / "colgram-llama" / "cpp" / "nexus" / "nexus_engine.cpp"
 SO_ROOT = ROOT / "vendor" / "colgram-llama" / "src" / "main" / "jniLibs"
 
 
@@ -19,40 +20,41 @@ def _read(path: pathlib.Path) -> str:
 class TestCg75KolitiPerfBgContracts(unittest.TestCase):
     def test_01_native_cpp_cg75_perf_fixes(self):
         cpp = _read(JNI_CPP)
+        eng_cpp = _read(ENGINE_CPP)
         self.assertEqual(0, JNI_CPP.read_bytes().count(b"\r"), "colgram_llama_jni.cpp must stay pure LF")
-        # Zero-copy mmap weights (stop KleidiAI Q6_K->Q8_0 expansion)
-        self.assertIn("mparams.use_extra_bufts = false;", cpp)
-        # SAM disabled by default + n_rs_seq gated on SAM
-        self.assertRegex(cpp, r"g_nexus_sam_enabled\s*=\s*false\s*;")
-        self.assertIn("cparams.n_ubatch = 512;", cpp)
-        self.assertIn("setpriority(PRIO_PROCESS, 0, -4)", cpp)
-        self.assertIn("NiceBoostGuard", cpp)
-        # Raw v2 async L2 vault (no ZEXP BF16 encode or fsync blocking TTFT)
-        self.assertNotIn("nexus_zexp_compact_encode_bf16(", cpp)
-        self.assertNotIn("::fsync(", cpp)
-        self.assertIn("g_vault_writer_thread", cpp)
-        self.assertIn("g_sys_snapshots", cpp)
-        # Preserve CG20 JNI contract markers
+        self.assertEqual(0, ENGINE_CPP.read_bytes().count(b"\r"), "nexus_engine.cpp must stay pure LF")
+        # Pure-NEXUS v32: zero llama.cpp / ggml headers
+        for forbidden in ("llama.h", "ggml.h", "mtmd.h"):
+            self.assertNotIn(forbidden, cpp, f"colgram_llama_jni.cpp must not reference {forbidden}")
+            self.assertNotIn(forbidden, eng_cpp, f"nexus_engine.cpp must not reference {forbidden}")
+        self.assertIn("setpriority(PRIO_PROCESS, 0, -4)", eng_cpp)
+        self.assertIn("NiceBoostGuard", eng_cpp)
+        # Raw v3 async L2 vault (no ZEXP BF16 encode or fsync blocking TTFT)
+        self.assertNotIn("nexus_zexp_compact_encode_bf16(", eng_cpp)
+        self.assertNotIn("::fsync(", eng_cpp)
+        self.assertIn("vault_thread_", eng_cpp)
+        self.assertIn("sys_snapshots_", eng_cpp)
+        # Preserve CG20 zero-copy fd-mmap & L11 JNI contract markers
+        self.assertIn("load_from_fd(", cpp)
+        self.assertIn("::mmap(", eng_cpp)
         for tok in (
             "nativeInitFromFd",
-            "fdopen(",
-            "fseeko(",
-            "llama_model_load_from_file_ptr(g_model_fp",
-            "% 32",
-            "std::fclose(g_model_fp)",
             "std::call_once(g_backend_once",
             "const bool hadVision = !rawBitmaps.empty();",
             "if (!hadVision)",
             "0x10FFFFu",
             "native_init_impl",
         ):
-            self.assertIn(tok, cpp, f"Missing CG20 JNI token: {tok}")
+            self.assertIn(tok, cpp, f"Missing CG20/L11 JNI token: {tok}")
 
     def test_02_rebuilt_native_libs_present_and_mirrored(self):
         for abi in ("arm64-v8a", "x86_64"):
             so = SO_ROOT / abi / "libcolgram_llama.so"
             self.assertTrue(so.is_file(), f"Missing {so}")
-            self.assertGreater(so.stat().st_size, 5_000_000, f"Unexpectedly small {so}")
+            sz = so.stat().st_size
+            self.assertGreater(sz, 200_000, f"Unexpectedly small {so}: {sz}")
+            self.assertLess(sz, 3_000_000, f"Unexpectedly large non-NEXUS {so}: {sz}")
+            self.assertTrue(so.read_bytes().startswith(b"\x7fELF"), f"Invalid ELF magic: {so}")
             mirror = ROOT / "Telegram-Src" / "colgram-llama" / "src" / "main" / "jniLibs" / abi / "libcolgram_llama.so"
             if mirror.is_file():
                 self.assertEqual(so.read_bytes(), mirror.read_bytes(), f"Mirror mismatch for {abi}")

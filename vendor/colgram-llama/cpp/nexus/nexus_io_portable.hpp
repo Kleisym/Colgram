@@ -42,6 +42,9 @@
   #include <fcntl.h>
   #include <sys/stat.h>
   #include <unistd.h>
+  #if defined(__linux__) || defined(__ANDROID__)
+    #include <sched.h>
+  #endif
 #endif
 
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
@@ -385,7 +388,7 @@ class NexusSpinPool {
 public:
     static constexpr int32_t kMaxThreads = 64;
     static constexpr uint32_t kBarrierSpinIters = 4096u;
-    static constexpr uint32_t kIdleSpinIters = 16384u;
+    static constexpr uint32_t kDefaultIdleSpinIters = 8192u;
 
     NexusSpinPool() {
         unsigned hw = std::thread::hardware_concurrency();
@@ -399,6 +402,47 @@ public:
     NexusSpinPool(const NexusSpinPool&) = delete;
     NexusSpinPool& operator=(const NexusSpinPool&) = delete;
 
+    void configure_topology(int32_t max_threads, const std::vector<int>& big_cores) {
+        std::lock_guard<std::mutex> lk(api_mtx_);
+        big_cores_ = big_cores;
+        if (max_threads < 1) max_threads = 1;
+        if (max_threads > kMaxThreads) max_threads = kMaxThreads;
+        if (max_threads != num_threads_) {
+            stop_workers();
+            num_threads_ = max_threads;
+            active_cap_ = max_threads;
+            stop_.store(false, std::memory_order_release);
+            const uint64_t start_gen = gen_.load(std::memory_order_relaxed);
+            const int32_t nw = num_threads_ - 1;
+            workers_.reserve(static_cast<size_t>(nw));
+            for (int32_t tid = 1; tid <= nw; ++tid) {
+                workers_.emplace_back([this, tid, start_gen]() { worker_loop(tid, start_gen); });
+            }
+        }
+        pin_big_ = false;
+        affinity_epoch_.fetch_add(1u, std::memory_order_release);
+    }
+
+    void set_active_threads(int32_t nt, bool pin_big) {
+        std::lock_guard<std::mutex> lk(api_mtx_);
+        if (nt < 1) nt = 1;
+        if (nt > num_threads_) nt = num_threads_;
+        const bool next_pin = pin_big && !big_cores_.empty();
+        if (active_cap_ == nt && pin_big_ == next_pin) return;
+        active_cap_ = nt;
+        pin_big_ = next_pin;
+        affinity_epoch_.fetch_add(1u, std::memory_order_release);
+        apply_thread_affinity(0);
+    }
+
+    void set_idle_spin(uint32_t iters) noexcept {
+        idle_spin_iters_.store(iters, std::memory_order_relaxed);
+    }
+
+    void pause_idle() noexcept {
+        idle_spin_iters_.store(0u, std::memory_order_relaxed);
+    }
+
     void resize(int32_t n) {
         if (n < 1) n = 1;
         if (n > kMaxThreads) n = kMaxThreads;
@@ -406,6 +450,7 @@ public:
         if (n == num_threads_) return;
         stop_workers();
         num_threads_ = n;
+        active_cap_ = n;
         stop_.store(false, std::memory_order_release);
         const uint64_t start_gen = gen_.load(std::memory_order_relaxed);
         const int32_t nw = num_threads_ - 1;
@@ -415,7 +460,7 @@ public:
         }
     }
 
-    int32_t num_threads() const noexcept { return num_threads_; }
+    int32_t num_threads() const noexcept { return active_cap_; }
 
     // Dispatches [0, total_items) across threads when total_items >= min_par_items.
     // Callback receives (tid, active_nt, beg, end). Uses no dummy padding.
@@ -426,17 +471,20 @@ public:
     ) {
         if (total_items == 0u) return;
         const uint32_t min_par = (min_par_items == 0u) ? 1u : min_par_items;
-        if (num_threads_ <= 1 || total_items < min_par) {
+        if (active_cap_ <= 1 || total_items < min_par) {
             fn(0, 1, 0u, total_items);
             return;
         }
         std::lock_guard<std::mutex> lk(api_mtx_);
-        const int32_t nt = std::min<int32_t>(num_threads_, static_cast<int32_t>(total_items));
+        const int32_t nt = std::min<int32_t>(active_cap_, static_cast<int32_t>(total_items));
         if (nt <= 1) {
             fn(0, 1, 0u, total_items);
             return;
         }
+        apply_thread_affinity_if_changed(0, last_caller_epoch_);
+        dynamic_mode_ = false;
         current_fn_ = &fn;
+        current_dyn_fn_ = nullptr;
         current_total_ = total_items;
         active_workers_ = nt;
         pending_.store(nt - 1, std::memory_order_release);
@@ -457,6 +505,55 @@ public:
             }
         }
         current_fn_ = nullptr;
+    }
+
+    // Dynamic atomic tile work-stealing: fast Cortex-A76/X cores steal more tiles
+    // than slow Cortex-A55 cores, eliminating heterogeneous big.LITTLE barrier stalls.
+    void parallel_for_dynamic(
+        uint32_t total_items,
+        uint32_t tile_size,
+        const std::function<void(int32_t, uint32_t, uint32_t)>& fn
+    ) {
+        if (total_items == 0u) return;
+        const uint32_t tile = tile_size == 0u ? 1u : tile_size;
+        if (active_cap_ <= 1 || total_items <= tile) {
+            fn(0, 0u, total_items);
+            return;
+        }
+        std::lock_guard<std::mutex> lk(api_mtx_);
+        const uint32_t max_tiles = (total_items + tile - 1u) / tile;
+        const int32_t nt = std::min<int32_t>(active_cap_, static_cast<int32_t>(max_tiles));
+        if (nt <= 1) {
+            fn(0, 0u, total_items);
+            return;
+        }
+        apply_thread_affinity_if_changed(0, last_caller_epoch_);
+        dynamic_mode_ = true;
+        current_fn_ = nullptr;
+        current_dyn_fn_ = &fn;
+        current_total_ = total_items;
+        current_tile_ = tile;
+        next_item_.store(0u, std::memory_order_relaxed);
+        active_workers_ = nt;
+        pending_.store(nt - 1, std::memory_order_release);
+        gen_.fetch_add(1u, std::memory_order_seq_cst);
+        if (sleeping_.load(std::memory_order_seq_cst) > 0) {
+            std::lock_guard<std::mutex> wlk(wake_mtx_);
+            wake_cv_.notify_all();
+        }
+
+        run_dynamic(0, total_items, tile, fn);
+
+        uint32_t spins = 0u;
+        while (pending_.load(std::memory_order_acquire) > 0) {
+            if (++spins < kBarrierSpinIters) {
+                nexus_cpu_pause();
+            } else {
+                std::this_thread::yield();
+            }
+        }
+        current_dyn_fn_ = nullptr;
+        dynamic_mode_ = false;
     }
 
     // Dispatches [0, total_items) across threads; callback receives (tid, active_nt, beg, end).
@@ -492,13 +589,60 @@ private:
         if (beg < end) fn(tid, nt, beg, end);
     }
 
+    void run_dynamic(
+        int32_t tid,
+        uint32_t total,
+        uint32_t tile,
+        const std::function<void(int32_t, uint32_t, uint32_t)>& fn
+    ) {
+        while (true) {
+            const uint32_t beg = next_item_.fetch_add(tile, std::memory_order_relaxed);
+            if (beg >= total) break;
+            const uint32_t end = std::min<uint32_t>(beg + tile, total);
+            fn(tid, beg, end);
+        }
+    }
+
+    void apply_thread_affinity_if_changed(int32_t tid, uint64_t& seen_epoch) noexcept {
+        const uint64_t cur = affinity_epoch_.load(std::memory_order_acquire);
+        if (cur != seen_epoch) {
+            seen_epoch = cur;
+            apply_thread_affinity(tid);
+        }
+    }
+
+    void apply_thread_affinity(int32_t tid) noexcept {
+#if defined(__linux__) || defined(__ANDROID__)
+        cpu_set_t cpuset;
+        CPU_ZERO(&cpuset);
+        if (pin_big_ && !big_cores_.empty()) {
+            const int cid = big_cores_[static_cast<size_t>(tid) % big_cores_.size()];
+            if (cid >= 0 && cid < CPU_SETSIZE) {
+                CPU_SET(cid, &cpuset);
+                ::sched_setaffinity(0, sizeof(cpuset), &cpuset);
+            }
+        } else {
+            const unsigned hw = std::thread::hardware_concurrency();
+            const unsigned lim = std::min<unsigned>(hw > 0u ? hw : 8u, static_cast<unsigned>(CPU_SETSIZE));
+            for (unsigned c = 0u; c < lim; ++c) {
+                CPU_SET(static_cast<int>(c), &cpuset);
+            }
+            ::sched_setaffinity(0, sizeof(cpuset), &cpuset);
+        }
+#else
+        (void)tid;
+#endif
+    }
+
     void worker_loop(int32_t tid, uint64_t seen_gen) {
+        uint64_t seen_epoch = 0u;
         while (true) {
             // Brief spin for ultra-low burst dispatch latency, then sleep on CV to save CPU/battery.
             uint32_t spins = 0u;
+            const uint32_t max_idle_spin = idle_spin_iters_.load(std::memory_order_relaxed);
             while (gen_.load(std::memory_order_acquire) == seen_gen &&
                    !stop_.load(std::memory_order_acquire)) {
-                if (++spins < kIdleSpinIters) {
+                if (spins++ < max_idle_spin) {
                     nexus_cpu_pause();
                 } else {
                     std::unique_lock<std::mutex> wlk(wake_mtx_);
@@ -516,8 +660,13 @@ private:
             if (cur_gen == seen_gen) continue;
             seen_gen = cur_gen;
 
-            if (tid < active_workers_ && current_fn_ != nullptr) {
-                run_chunk(tid, active_workers_, current_total_, *current_fn_);
+            if (tid < active_workers_) {
+                apply_thread_affinity_if_changed(tid, seen_epoch);
+                if (dynamic_mode_ && current_dyn_fn_ != nullptr) {
+                    run_dynamic(tid, current_total_, current_tile_, *current_dyn_fn_);
+                } else if (current_fn_ != nullptr) {
+                    run_chunk(tid, active_workers_, current_total_, *current_fn_);
+                }
                 pending_.fetch_sub(1, std::memory_order_release);
             }
         }
@@ -540,11 +689,21 @@ private:
     std::mutex wake_mtx_;
     std::condition_variable wake_cv_;
     std::vector<std::thread> workers_;
+    std::vector<int> big_cores_;
     int32_t num_threads_ = 1;
+    int32_t active_cap_ = 1;
+    bool pin_big_ = false;
+    bool dynamic_mode_ = false;
+    uint64_t last_caller_epoch_ = 0u;
+    std::atomic<uint64_t> affinity_epoch_{0};
+    std::atomic<uint32_t> idle_spin_iters_{kDefaultIdleSpinIters};
     std::atomic<bool> stop_{false};
     const std::function<void(int32_t, int32_t, uint32_t, uint32_t)>* current_fn_ = nullptr;
+    const std::function<void(int32_t, uint32_t, uint32_t)>* current_dyn_fn_ = nullptr;
     uint32_t current_total_ = 0;
+    uint32_t current_tile_ = 1;
     int32_t active_workers_ = 0;
+    alignas(64) std::atomic<uint32_t> next_item_{0};
     alignas(64) std::atomic<uint64_t> gen_{0};
     alignas(64) std::atomic<int32_t> pending_{0};
     alignas(64) std::atomic<int32_t> sleeping_{0};

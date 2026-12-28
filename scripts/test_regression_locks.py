@@ -1393,12 +1393,13 @@ class Cg20FixLocksTest(unittest.TestCase):
 
     def test_workstream_b_cg20_storage_zerocopy_ota_and_upstream_locks(self):
         cpp = _read(ROOT / "vendor/colgram-llama/cpp/colgram_llama_jni.cpp")
+        eng_cpp = _read(ROOT / "vendor/colgram-llama/cpp/nexus/nexus_engine.cpp")
         for sym in (
             "Java_org_colgram_core_ColgramNativeLlama_nativeInitFromFd",
-            "llama_model_load_from_file_ptr(g_model_fp",
-            "fseeko(",
+            "load_from_fd(",
         ):
             self.assertIn(sym, cpp, sym)
+        self.assertIn("::mmap(", eng_cpp)
 
         nl = _read(CORE / "ColgramNativeLlama.java")
         self.assertIn("nativeInitFromFd(", nl)

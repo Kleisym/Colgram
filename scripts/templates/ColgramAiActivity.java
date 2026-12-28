@@ -30,6 +30,7 @@ import org.colgram.core.ColgramAiModels;
 import org.colgram.core.ColgramNativeLlama;
 import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.R;
+import org.telegram.messenger.Utilities;
 import org.telegram.ui.ActionBar.ActionBar;
 import org.telegram.ui.ActionBar.BaseFragment;
 import org.telegram.ui.ActionBar.Theme;
@@ -363,19 +364,26 @@ public class ColgramAiActivity extends BaseFragment {
                     "Очистить",
                     true,
                     () -> {
-                        ColgramNativeLlama.clearNexusVaultSafe();
-                        File vaultDir = new File(ctx.getCacheDir(), "nexus_kv_vault");
-                        if (vaultDir.isDirectory()) {
-                            File[] files = vaultDir.listFiles();
-                            if (files != null) {
-                                for (File f : files) {
-                                    //noinspection ResultOfMethodCallIgnored
-                                    f.delete();
+                        final Context appCtx = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+                        Utilities.globalQueue.postRunnable(() -> {
+                            ColgramNativeLlama.clearNexusVaultSafe();
+                            File vaultDir = new File(appCtx.getCacheDir(), "nexus_kv_vault");
+                            if (vaultDir.isDirectory()) {
+                                File[] files = vaultDir.listFiles();
+                                if (files != null) {
+                                    for (File f : files) {
+                                        //noinspection ResultOfMethodCallIgnored
+                                        f.delete();
+                                    }
                                 }
                             }
-                        }
-                        ColgramUiKit.showNotice(this, R.drawable.msg_check_s, "Disk Context Vault очищен", false);
-                        refreshRow(nexusStatsRow);
+                            AndroidUtilities.runOnUIThread(() -> {
+                                Activity cbAct = getParentActivity();
+                                if (isFinishing() || cbAct == null || cbAct.isFinishing() || cbAct.isDestroyed()) return;
+                                ColgramUiKit.showNotice(cbAct, R.drawable.msg_check_s, "Disk Context Vault очищен", false);
+                                refreshRow(nexusStatsRow);
+                            });
+                        });
                     },
                     "Отмена",
                     null
@@ -405,7 +413,7 @@ public class ColgramAiActivity extends BaseFragment {
         if (position == ctxSizeRow) {
             final int[] vals = {0, 2048, 3072, 4096, 8192, 16384};
             final String[] labels = {
-                    "Авто (Турбо: 2K текст / 3K Vision)",
+                    "Авто (4K текст / 3K Vision)",
                     "2K токенов (максимальная скорость и минимум RAM)",
                     "3K токенов (для Vision и средних чатов)",
                     "4K токенов (баланс)",
@@ -427,6 +435,9 @@ public class ColgramAiActivity extends BaseFragment {
                     selCtx,
                     which -> {
                         ColgramAiConfig.setContextSizeOverride(ctx, vals[which]);
+                        if (ColgramAiEngine.getInstance().isBusy()) {
+                            ColgramUiKit.showNotice(this, R.drawable.msg_info, "Колити сейчас отвечает в фоне — настройки применятся после ответа", false);
+                        }
                         ColgramAiEngine.getInstance().unloadModelAsync();
                         refreshRow(ctxSizeRow);
                     }
@@ -455,6 +466,10 @@ public class ColgramAiActivity extends BaseFragment {
                     selKv,
                     which -> {
                         ColgramAiConfig.setKvQuantBits(ctx, vals[which]);
+                        if (ColgramAiEngine.getInstance().isBusy()) {
+                            ColgramUiKit.showNotice(this, R.drawable.msg_info, "Колити сейчас отвечает в фоне — настройки применятся после ответа", false);
+                        }
+                        ColgramAiEngine.getInstance().unloadModelAsync();
                         refreshRow(kvQuantRow);
                     }
             );
@@ -484,6 +499,10 @@ public class ColgramAiActivity extends BaseFragment {
                     selTh,
                     which -> {
                         ColgramAiConfig.setThreadsOverride(ctx, vals[which]);
+                        if (ColgramAiEngine.getInstance().isBusy()) {
+                            ColgramUiKit.showNotice(this, R.drawable.msg_info, "Колити сейчас отвечает в фоне — настройки применятся после ответа", false);
+                        }
+                        ColgramAiEngine.getInstance().unloadModelAsync();
                         refreshRow(threadsRow);
                     }
             );
@@ -501,8 +520,12 @@ public class ColgramAiActivity extends BaseFragment {
             ColgramAiConfig.setCustomModelPath(ctx, "");
             ColgramAiConfig.setCustomMmprojPath(ctx, "");
             ColgramAiConfig.setActiveModelId(ctx, ColgramAiModels.KOLITI_MODEL_ID);
+            if (ColgramAiEngine.getInstance().isBusy()) {
+                ColgramUiKit.showNotice(this, R.drawable.msg_info, "Колити сейчас отвечает в фоне — настройки применятся после ответа", false);
+            } else {
+                ColgramUiKit.showNotice(this, R.drawable.msg_bots, "Возвращена модель " + ColgramAiModels.primary().title, false);
+            }
             ColgramAiEngine.getInstance().unloadModelAsync();
-            ColgramUiKit.showNotice(this, R.drawable.msg_bots, "Возвращена модель " + ColgramAiModels.primary().title, false);
             refreshUi();
         }
     }
@@ -545,9 +568,11 @@ public class ColgramAiActivity extends BaseFragment {
                     ColgramAiConfig.setCustomModelPath(ctx, "");
                     ColgramAiConfig.setCustomMmprojPath(ctx, "");
                     ColgramAiConfig.setActiveModelId(ctx, chosen.id);
+                    boolean busyNow = ColgramAiEngine.getInstance().isBusy();
                     ColgramAiEngine.getInstance().unloadModelAsync();
                     if (ColgramAiModelManager.isModelDownloaded(ctx, chosen)) {
-                        ColgramUiKit.showNotice(this, R.drawable.msg_bots, "Активная модель: " + chosen.title, false);
+                        ColgramUiKit.showNotice(this, busyNow ? R.drawable.msg_info : R.drawable.msg_bots,
+                                busyNow ? "Колити сейчас отвечает в фоне — настройки применятся после ответа" : ("Активная модель: " + chosen.title), false);
                         refreshUi();
                     } else {
                         startDownloadForSpec(ctx, chosen);
@@ -1124,7 +1149,11 @@ public class ColgramAiActivity extends BaseFragment {
                 primaryBtn.setText(inRam ? "Усыпить сейчас (0 МБ)" : "Открыть чат с " + org.colgram.core.ColgramDesignConfig.getKolitiDisplayName());
                 primaryBtn.setOnClickListener(v -> {
                     if (ColgramAiEngine.getInstance().isModelLoaded()) {
-                        ColgramAiEngine.getInstance().unloadModelAsync();
+                        if (ColgramAiEngine.getInstance().isBusy()) {
+                            ColgramAiEngine.getInstance().unloadModelForceAsync();
+                        } else {
+                            ColgramAiEngine.getInstance().unloadModelAsync();
+                        }
                         ColgramUiKit.showNotice(ctx, R.drawable.msg_bot, "Koliti переведена в сон — память освобождена", false);
                         refreshRow(coreCardRow);
                         AndroidUtilities.cancelRunOnUIThread(refreshCoreCardRunnable1);
@@ -1388,7 +1417,7 @@ public class ColgramAiActivity extends BaseFragment {
                     h.setText("Поведение и производительность");
                     ColgramMenuChrome.styleHeader(h, ColgramMenuChrome.COLOR_CRIMSON, 0xFFFB7185);
                 } else if (position == sectionNexusRow) {
-                    h.setText("NEXUS v31 Engine");
+                    h.setText("NEXUS Native Engine");
                     ColgramMenuChrome.styleHeader(h, ColgramMenuChrome.COLOR_EMERALD, 0xFF34D399);
                 } else {
                     h.setText("Ручное подключение локальной модели");
@@ -1416,7 +1445,7 @@ public class ColgramAiActivity extends BaseFragment {
                     c.setTextAndValueAndCheck("FlashAttention + Zero-Copy mmap", "Ускоряет большой контекст и снижает нагрев", ColgramAiConfig.isFlashAttentionEnabled(mContext), true, true);
                 } else if (position == nexusSamRow) {
                     ColgramMenuChrome.applyCheckIcon(c, ColgramMenuChrome.COLOR_EMERALD, R.drawable.msg_speed_fast);
-                    c.setTextAndValueAndCheck("SAM Speculative Drafter (эксперим. — только для флагманов)", "Спекулятивное ускорение KL=0 на мощных флагманских CPU", ColgramAiConfig.isNexusSamDraftEnabled(mContext), true, true);
+                    c.setTextAndValueAndCheck("SAM Speculative Drafter (резерв)", "Не используется в Pure-NEXUS v32 — активно прямое SIMD-ускорение", ColgramAiConfig.isNexusSamDraftEnabled(mContext), true, true);
                 } else if (position == nexusVaultRow) {
                     ColgramMenuChrome.applyCheckIcon(c, ColgramMenuChrome.COLOR_BLUE, R.drawable.msg_folders);
                     c.setTextAndValueAndCheck("NEXUS L2 Async Vault (без задержки старта)", "Асинхронный дисковый кэш KV-сессий с автоочисткой LRU (64 МБ)", ColgramAiConfig.isNexusDiskVaultEnabled(mContext), true, true);
@@ -1457,7 +1486,7 @@ public class ColgramAiActivity extends BaseFragment {
                     ColgramMenuChrome.applyDetailIcon(d, "Проверить озвучку", "Произнести тестовую фразу с проверкой ударений", R.drawable.msg_voice_speaker, ColgramMenuChrome.COLOR_EMERALD, false);
                 } else if (position == ctxSizeRow) {
                     int ov = ColgramAiConfig.getContextSizeOverride(mContext);
-                    String val = ov == 0 ? "Авто (Турбо: 2K текст / 3K Vision)" : (ov / 1024) + "K токенов";
+                    String val = ov == 0 ? "Авто (4K текст / 3K Vision)" : (ov / 1024) + "K токенов";
                     ColgramMenuChrome.applyDetailIcon(d, "Окно контекста", val, R.drawable.msg_folders, ColgramMenuChrome.COLOR_BLUE, true);
                 } else if (position == kvQuantRow) {
                     int kv = ColgramAiConfig.getKvQuantBits(mContext);
@@ -1466,7 +1495,7 @@ public class ColgramAiActivity extends BaseFragment {
                     int th = ColgramAiConfig.getThreadsOverride(mContext);
                     ColgramMenuChrome.applyDetailIcon(d, "Потоки CPU", th == 0 ? "Авто (быстрые big-ядра)" : th + " потока", R.drawable.msg_settings, ColgramMenuChrome.COLOR_AMBER, false);
                 } else if (position == nexusStatsRow) {
-                    ColgramMenuChrome.applyDetailIcon(d, "Телеметрия NEXUS v31", ColgramAiEngine.getInstance().getNexusStatusSummary(), R.drawable.msg_speed, ColgramMenuChrome.COLOR_EMERALD, true);
+                    ColgramMenuChrome.applyDetailIcon(d, "NEXUS Native Engine", ColgramAiEngine.getInstance().getNexusStatusSummary(), R.drawable.msg_speed, ColgramMenuChrome.COLOR_EMERALD, true);
                 } else if (position == clearNexusVaultRow) {
                     ColgramMenuChrome.applyDetailIcon(d, "Очистить Disk Context Vault", "Удалить сжатые KV-снимки сессий с диска", R.drawable.msg_delete, ColgramMenuChrome.COLOR_SLATE, true);
                 } else if (position == clearMemoryRow) {

@@ -309,6 +309,7 @@ public final class ColgramAiEngine {
     private volatile Context appCtxRef = null;
     private final AtomicBoolean warmUpQueued = new AtomicBoolean(false);
     private final AtomicBoolean warmingUp = new AtomicBoolean(false);
+    private final AtomicBoolean pendingReloadAfterGen = new AtomicBoolean(false);
 
     private final Runnable idleUnloadTask = this::unloadModelAsync;
 
@@ -536,14 +537,39 @@ public final class ColgramAiEngine {
     }
 
     public void unloadModelAsync() {
+        if (busy.get()) {
+            pendingReloadAfterGen.set(true);
+            return;
+        }
+        worker.execute(() -> {
+            if (busy.get()) {
+                pendingReloadAfterGen.set(true);
+                return;
+            }
+            if (ColgramNativeLlama.isLoaded() && modelLoaded) {
+                ColgramNativeLlama.nativeUnload();
+            }
+            modelLoaded = false;
+            loadedWithVision = false;
+            loadedModelKey = "";
+            loadedCtxBudget = 0;
+            if (appCtxRef != null) {
+                ColgramAiModelManager.cleanupLazyVisionCache(appCtxRef);
+            }
+        });
+    }
+
+    public void unloadModelForceAsync() {
+        pendingReloadAfterGen.set(false);
+        cancelCurrent();
         worker.execute(() -> {
             if (ColgramNativeLlama.isLoaded() && modelLoaded) {
                 ColgramNativeLlama.nativeUnload();
-                modelLoaded = false;
-                loadedWithVision = false;
-                loadedModelKey = "";
-                loadedCtxBudget = 0;
             }
+            modelLoaded = false;
+            loadedWithVision = false;
+            loadedModelKey = "";
+            loadedCtxBudget = 0;
             if (appCtxRef != null) {
                 ColgramAiModelManager.cleanupLazyVisionCache(appCtxRef);
             }
@@ -754,7 +780,11 @@ public final class ColgramAiEngine {
                     finalizeActiveSnapshot(myReqId, null);
                     busy.set(false);
                     releaseBgNotification(safeCtx);
-                    scheduleIdleUnload(safeCtx);
+                    if (pendingReloadAfterGen.compareAndSet(true, false)) {
+                        unloadModelAsync();
+                    } else {
+                        scheduleIdleUnload(safeCtx);
+                    }
                 }
             }
         });
