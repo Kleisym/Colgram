@@ -1,23 +1,16 @@
 #pragma once
 /*
- * Pure-NEXUS v33 Extended Quantized GEMM/GEMV, Pre-Quantized Activations & Fused SwiGLU Ops
+ * Pure-NEXUS v39.0 ECLIPSE Extended Quantized GEMM/GEMV, Pre-Quantized Activations,
+ * Zero-RAM Gate-First Sparse SwiGLU, Non-Temporal Prefetch & Q6_K HEAD v2 Certified Top-K
  *
  * Zero llama.cpp / ggml dependency. Supports exact GGML GGUF tensor layouts:
  *   F32 (0), F16 (1), Q4_0 (2), Q4_1 (3), Q8_0 (8), Q4_K (12), Q5_K (13), Q6_K (14), BF16 (30)
- *
- * Multi-ISA acceleration:
- *   - ARM64 NEON + DotProd (vdotq_s32) + hardware __fp16 (Cortex-A76/A55/X)
- *   - x86_64 AVX2 + FMA + F16C
- *   - Portable C++20 scalar fallback
- *
- * Key speedups (v33):
- *   - Zero-stall NEON vmlaq_n_s32 + single vpaddq_s32 Q6_K / Q5_K / Q4_K nr4/mr4 kernels
- *   - 4x4 Q4_0 prefill GEMM micro-kernel + fused Q4_0 Gate+Up+SwiGLU nr4 / 4x4
- *   - Vectorized parallel Q8_0 / Q8_K activation quantization + software prefetching
  */
 
+#include <atomic>
 #include <cstdint>
 #include <cstddef>
+#include <string>
 #include <vector>
 
 namespace nexus::ops {
@@ -46,6 +39,13 @@ struct ActQ8_0Buf {
     std::vector<float> sum_x;      // [M * nb]
     std::vector<int32_t> sum_q8;   // [M * nb]
     std::vector<int8_t> qs;        // [M * nb * 32]
+    void release() noexcept {
+        M = 0; cols = 0; nb = 0;
+        std::vector<float>().swap(d);
+        std::vector<float>().swap(sum_x);
+        std::vector<int32_t>().swap(sum_q8);
+        std::vector<int8_t>().swap(qs);
+    }
 };
 
 // Exact GGML block_q8_K layout for Q4_K / Q5_K / Q6_K dots (256-element superblocks).
@@ -60,7 +60,79 @@ struct ActQ8_KBuf {
     uint32_t cols = 0;
     uint32_t nb = 0;
     std::vector<ActQ8_KBlock> blocks; // [M * nb]
+    void release() noexcept {
+        M = 0; cols = 0; nb = 0;
+        std::vector<ActQ8_KBlock>().swap(blocks);
+    }
 };
+
+// Exact Q6_K NEXUS-HEAD v2 Certified Top-K index (Cauchy-Schwarz low-rank + 16-group residual norms).
+// Shrinks 398 MB Q6_K LM head scan per token to ~12-20 MB Stage-1 + exact Stage-2 survivors (bit-exact Top-K!).
+struct Q6KHeadIndex {
+    static constexpr uint32_t kNumGroups = 16u;
+    uint64_t model_hash = 0;
+    uint32_t vocab_size = 0;
+    uint32_t cols = 0;
+    uint32_t rank = 0;
+    std::vector<float>    vt_f32;          // [rank * cols] FP64-orthonormal basis
+    std::vector<int8_t>   u_q8;            // [vocab_size * rank]
+    std::vector<uint16_t> u_scale_f16;     // [vocab_size]
+    std::vector<uint16_t> du_l2_f16;       // [vocab_size] round-up FP16 quantization error norm
+    std::vector<uint16_t> res_l2_g16_f16;  // [vocab_size * 16] round-up FP16 residual group norms
+
+    void release() noexcept {
+        model_hash = 0; vocab_size = 0; cols = 0; rank = 0;
+        std::vector<float>().swap(vt_f32);
+        std::vector<int8_t>().swap(u_q8);
+        std::vector<uint16_t>().swap(u_scale_f16);
+        std::vector<uint16_t>().swap(du_l2_f16);
+        std::vector<uint16_t>().swap(res_l2_g16_f16);
+    }
+    size_t memory_bytes() const noexcept {
+        return vt_f32.size() * 4u + u_q8.size() + u_scale_f16.size() * 2u
+             + du_l2_f16.size() * 2u + res_l2_g16_f16.size() * 2u;
+    }
+};
+
+struct HeadTopKCandidate {
+    int32_t id = -1;
+    float logit = -1e38f;
+};
+
+struct HeadTopKStats {
+    uint32_t total_rows = 0;
+    uint32_t evaluated_rows = 0;
+    bool used_fallback = false;
+};
+
+bool build_q6k_head_index(
+    const void* w_q6k,
+    uint32_t vocab_size,
+    uint32_t cols,
+    uint32_t rank,
+    uint64_t model_hash,
+    Q6KHeadIndex& out,
+    const std::atomic<bool>* cancel_flag = nullptr
+);
+bool save_q6k_head_index(const Q6KHeadIndex& idx, const std::string& path);
+bool load_q6k_head_index(const std::string& path, uint64_t expected_hash, uint32_t expected_v, uint32_t expected_cols, Q6KHeadIndex& out);
+
+// Penalty-aware mathematically exact Top-K over Q6_K LM head.
+// penalized_ids / penalized_deltas define exact negative logit shifts (delta >= 0 -> logit -= delta)
+// OR multiplicative repeat penalties evaluated accurately on all penalized_ids before Stage-2 pruning.
+// Returns top k_out sorted descending by penalized score.
+bool eval_q6k_head_certified_topk(
+    const Q6KHeadIndex& idx,
+    const void* w_q6k,
+    const float* x_f32,
+    uint32_t k_out,
+    const int32_t* penalized_ids,
+    uint32_t n_penalized,
+    float (*penalty_fn)(void* ctx, int32_t token_id, float raw_logit),
+    void* penalty_ctx,
+    std::vector<HeadTopKCandidate>& out_topk,
+    HeadTopKStats* stats = nullptr
+);
 
 uint64_t row_bytes(int32_t qtype, uint32_t cols) noexcept;
 bool is_supported_qtype(int32_t qtype) noexcept;
@@ -93,7 +165,7 @@ bool matmul_prequant(
 );
 
 // Fused H[M, inter] = silu(X[M, hidden] @ W_gate^T) * (X[M, hidden] @ W_up^T)
-// Single parallel dispatch — zero intermediate gate/up memory round-trips.
+// Single parallel dispatch — gate-first activation-sparse Q4_0 W_up skip for M==1 decode!
 bool fused_gate_up_swiglu(
     int32_t qtype_gate,
     const void* w_gate,
@@ -122,7 +194,6 @@ void vec_sigmoid_mul_f32(float* out, const float* gate, uint32_t n) noexcept;
 void vec_silu_mul_f32(float* out, const float* gate, uint32_t n) noexcept;
 
 // Fused Qwen3.5 linear-attention head kernel (Conv1D + SiLU + L2Norm + In-Place DeltaNet + Gated RMSNorm).
-// Processes all heads in a single parallel threadpool dispatch (zero memcpy, L1D-hot 128x128 state!).
 void qwen35_gdn_step_tokens(
     uint32_t n_tokens,
     uint32_t n_k_heads,
@@ -130,17 +201,17 @@ void qwen35_gdn_step_tokens(
     uint32_t head_dim,
     uint32_t d_conv,
     float rms_eps,
-    const float* qkv_mixed,     // [n_tokens, conv_channels]
-    const float* z_gate,        // [n_tokens, n_v_heads * head_dim]
-    const float* beta_raw,      // [n_tokens, n_v_heads]
-    const float* alpha_raw,     // [n_tokens, n_v_heads]
-    const float* conv_w,        // [conv_channels, d_conv]
-    const float* ssm_dt_bias,   // [n_v_heads]
-    const float* ssm_a,         // [n_v_heads]
-    const float* ssm_norm_w,    // [head_dim]
-    float* conv_state,          // [conv_channels, d_conv - 1]
-    float* ssm_state,           // [n_v_heads, head_dim, head_dim] (transposed M[j][i] = S[i][j])
-    float* out                  // [n_tokens, n_v_heads * head_dim]
+    const float* qkv_mixed,
+    const float* z_gate,
+    const float* beta_raw,
+    const float* alpha_raw,
+    const float* conv_w,
+    const float* ssm_dt_bias,
+    const float* ssm_a,
+    const float* ssm_norm_w,
+    float* conv_state,
+    float* ssm_state,
+    float* out
 );
 
 }  // namespace nexus::ops

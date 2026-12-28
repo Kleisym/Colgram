@@ -1623,7 +1623,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn, koliti_enabled: bool = Tr
             '                        Class<?> engineCls = Class.forName("org.colgram.core.ColgramAiEngine");\n'
             '                        Object engine = engineCls.getMethod("getInstance").invoke(null);\n'
             "                        if (engine != null) {\n"
-            '                            engineCls.getMethod("scheduleBackgroundGraceUnload", long.class).invoke(engine, 45_000L);\n'
+            '                            engineCls.getMethod("scheduleBackgroundGraceUnload", long.class).invoke(engine, 0L);\n'
             "                        }\n"
             "                    } catch (Throwable ignored) {}\n"
             "                    try {\n"

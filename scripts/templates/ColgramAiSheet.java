@@ -112,6 +112,8 @@ import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
@@ -126,7 +128,24 @@ import java.util.regex.Pattern;
  */
 public final class ColgramAiSheet {
 
-    private static final ExecutorService MEDIA_THUMB_EXEC = Executors.newFixedThreadPool(2);
+    private static final ExecutorService MEDIA_THUMB_EXEC = createMediaThumbExecutor();
+
+    private static ExecutorService createMediaThumbExecutor() {
+        ThreadPoolExecutor pool = new ThreadPoolExecutor(
+                2,
+                2,
+                30L,
+                TimeUnit.SECONDS,
+                new LinkedBlockingQueue<>(),
+                r -> {
+                    Thread t = new Thread(r, "koliti-media-thumb");
+                    t.setDaemon(true);
+                    t.setPriority(Thread.NORM_PRIORITY - 1);
+                    return t;
+                });
+        pool.allowCoreThreadTimeOut(true);
+        return pool;
+    }
     private static final int MAX_ATTACHMENTS = 4;
     private static final long MAX_IMAGE_ATTACH_BYTES = 50L * 1024L * 1024L;
     private static final long MAX_DOC_ATTACH_BYTES = 25L * 1024L * 1024L;
@@ -184,6 +203,11 @@ public final class ColgramAiSheet {
     private ValueAnimator thinkingPulseAnimator;
     private boolean busyGenerating = false;
     private long activeRequestSeq = 0L;
+    private long lastSendClickElapsedMs = 0L;
+    private boolean activeRequestHasTokens = false;
+    private View pendingUserBubbleView;
+    private String pendingUserBubbleText = "";
+    private View pendingAssistantCardView;
     private boolean allowHandleSwipeDismiss = false;
     private boolean attachActiveChatContext;
     private final List<String> attachedPaths = new java.util.concurrent.CopyOnWriteArrayList<>();
@@ -876,6 +900,21 @@ public final class ColgramAiSheet {
                     messagesContainer.removeView(activeLiveBannerView);
                     activeLiveBannerView = null;
                 }
+                if (!activeRequestHasTokens) {
+                    if (pendingAssistantCardView != null) {
+                        messagesContainer.removeView(pendingAssistantCardView);
+                    }
+                    if (pendingUserBubbleView != null) {
+                        messagesContainer.removeView(pendingUserBubbleView);
+                    }
+                    if (activeSession != null && !pendingUserBubbleText.isEmpty()) {
+                        ColgramAiChatStore.removeTrailingUnansweredUserMessage(activeSession.id, pendingUserBubbleText);
+                    }
+                }
+                pendingAssistantCardView = null;
+                pendingUserBubbleView = null;
+                pendingUserBubbleText = "";
+                activeRequestHasTokens = false;
                 statusLine.setText("Останавливаю…");
                 ColgramAiEngine.getInstance().cancelCurrent();
                 setBusyUi(false);
@@ -945,6 +984,7 @@ public final class ColgramAiSheet {
                 stopVoiceRecognition();
                 ColgramKolitiVoice.stopAll();
                 ColgramKolitiVoice.scheduleDismissGraceUnload(25_000L);
+                ColgramAiEngine.getInstance().onSheetDismissed(root.getContext());
                 ColgramAiChatStore.flushPendingSavesAsync();
             }
         };
@@ -995,9 +1035,6 @@ public final class ColgramAiSheet {
             promptInput.setSelection(formattedPrefill.length());
         }
 
-        if (!ColgramAiEngine.getInstance().isBusy()) {
-            ColgramAiEngine.getInstance().warmUpAsync(act);
-        }
         if (autoPrompt != null && !autoPrompt.trim().isEmpty()) {
             root.post(() -> {
                 if (!cleanedUp.get() && sheet.isShowing()) {
@@ -1615,8 +1652,13 @@ public final class ColgramAiSheet {
                         ? ColgramAiChatStore.toConversationTurns(activeSession, 10)
                         : Collections.emptyList();
 
+        View addedUserBubble = null;
         if (renderUserBubble) {
+            int beforeCount = messagesContainer.getChildCount();
             addUserBubble(query, mediaCopy);
+            if (messagesContainer.getChildCount() > beforeCount) {
+                addedUserBubble = messagesContainer.getChildAt(messagesContainer.getChildCount() - 1);
+            }
             if (activeSession != null) {
                 ColgramAiChatStore.appendMessage(activeSession.id, "user", query, "", mediaCopy);
                 updateHeaderForSession();
@@ -1633,6 +1675,11 @@ public final class ColgramAiSheet {
         if (answerViewRef[0] == null) {
             createStreamingAssistantCard(cardRowRef, answerViewRef, footerViewRef, cardActionsRef, typingWaveRef, true);
         }
+        final View userBubbleForTurn = addedUserBubble;
+        pendingUserBubbleView = userBubbleForTurn;
+        pendingUserBubbleText = renderUserBubble ? query : "";
+        pendingAssistantCardView = cardRowRef[0];
+        activeRequestHasTokens = false;
 
         setBusyUi(true);
         setOrbState(ColgramAiOrbView.State.THINKING);
@@ -1833,6 +1880,7 @@ public final class ColgramAiSheet {
                 pendingStreamText[0] = accumulatedVisibleText;
                 if (!firstTokenRendered[0]) {
                     firstTokenRendered[0] = true;
+                    activeRequestHasTokens = true;
                     messagesContainer.removeCallbacks(streamUiFlushRunnable);
                     streamUiFlushRunnable.run();
                 } else if (!streamUiFlushScheduled[0]) {
@@ -1854,6 +1902,10 @@ public final class ColgramAiSheet {
                 if (typingWaveRef[0] != null) typingWaveRef[0].setVisibility(View.GONE);
                 answerViewRef[0].setVisibility(View.VISIBLE);
                 answerViewRef[0].setAlpha(1f);
+                pendingAssistantCardView = null;
+                pendingUserBubbleView = null;
+                pendingUserBubbleText = "";
+                activeRequestHasTokens = false;
                 setBusyUi(false);
                 setOrbState(ColgramAiOrbView.State.IDLE);
                 long myEngineReqId = engineReqIdRef[0] != 0L
@@ -1951,12 +2003,31 @@ public final class ColgramAiSheet {
                 pendingStreamText[0] = null;
                 stopThinkingPulse();
                 if (typingWaveRef[0] != null) typingWaveRef[0].setVisibility(View.GONE);
-                answerViewRef[0].setVisibility(View.VISIBLE);
-                answerViewRef[0].setAlpha(1f);
+                pendingAssistantCardView = null;
+                pendingUserBubbleView = null;
+                pendingUserBubbleText = "";
+                activeRequestHasTokens = false;
                 setBusyUi(false);
                 setOrbState(ColgramAiOrbView.State.IDLE);
                 statusLine.setText(message);
-                answerViewRef[0].setText(message);
+                if (!firstTokenRendered[0]) {
+                    if (cardRowRef[0] != null) {
+                        messagesContainer.removeView(cardRowRef[0]);
+                    }
+                    if (renderUserBubble) {
+                        if (userBubbleForTurn != null) {
+                            messagesContainer.removeView(userBubbleForTurn);
+                        }
+                        if (!activeSessionId.isEmpty()) {
+                            ColgramAiChatStore.removeTrailingUnansweredUserMessage(activeSessionId, query);
+                        }
+                    }
+                    Toast.makeText(act, message, Toast.LENGTH_SHORT).show();
+                } else {
+                    answerViewRef[0].setVisibility(View.VISIBLE);
+                    answerViewRef[0].setAlpha(1f);
+                    answerViewRef[0].setText(message);
+                }
             }
         };
 
@@ -2487,6 +2558,10 @@ public final class ColgramAiSheet {
 
     private void submitComposerPrompt() {
         if (promptInput == null) return;
+        long nowClick = android.os.SystemClock.elapsedRealtime();
+        if (nowClick - lastSendClickElapsedMs < 350L) {
+            return;
+        }
         String q = promptInput.getText().toString().trim();
         if (loadingAttachmentCount > 0 && attachedPaths.isEmpty()) {
             Activity act = resolveValidActivity(parentFragment);
@@ -2496,6 +2571,7 @@ public final class ColgramAiSheet {
             return;
         }
         if (!q.isEmpty() || !attachedPaths.isEmpty()) {
+            lastSendClickElapsedMs = nowClick;
             promptInput.setText("");
             submitPrompt(q.isEmpty() ? buildDefaultAttachmentPrompt(attachedPaths) : q);
         }
@@ -3995,7 +4071,14 @@ public final class ColgramAiSheet {
         if (retryPrompt != null && !retryPrompt.trim().isEmpty()) {
             View retryBtn = makeIconTextPill(ctx, R.drawable.msg_retry, "Ещё раз", cChipBg, cIconMuted);
             retryBtn.setOnClickListener(v -> {
-                if (!busyGenerating) submitPrompt(retryPrompt);
+                if (busyGenerating || ColgramAiEngine.getInstance().isBusy()) return;
+                android.view.ViewParent p = actionsRow.getParent();
+                if (p != null) p = p.getParent();
+                if (p != null) p = p.getParent();
+                if (p instanceof View && ((View) p).getParent() == messagesContainer) {
+                    messagesContainer.removeView((View) p);
+                }
+                submitPromptInternal(retryPrompt, false);
             });
             actionsRow.addView(retryBtn, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, 30));
         }
@@ -4767,7 +4850,6 @@ public final class ColgramAiSheet {
                     if (cleanedUp.get() || !sheet.isShowing()) return;
                     String clean = transcript == null ? "" : transcript.trim();
                     if (!clean.isEmpty()) {
-                        ColgramAiEngine.getInstance().warmUpAsync(act);
                         String bubbleCap = "«" + clean + "»";
                         if (captionView != null) {
                             captionView.setText(bubbleCap);

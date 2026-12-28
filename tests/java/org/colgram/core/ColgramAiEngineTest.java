@@ -1108,6 +1108,133 @@ public final class ColgramAiEngineTest {
                 "buildUserPrompt must include timestamp & memoryBlock: " + memPrompt);
     }
 
+    private static void testCg78SmartSearchAndAntiRepetition() {
+        // 1. TON Cyrillic & word-boundary casual filler fixes
+        String[] tonQueries = {
+                "дай актуальный курс монеты Тон",
+                "покажи курс тона",
+                "сколько стоит тонкоин",
+                "курс токен тон"
+        };
+        for (String q : tonQueries) {
+            check(ColgramAiWebSearch.looksLikeFinanceQuery(q), "TON finance query missed: " + q);
+            ColgramAiContextEngine.IntentPlan plan = ColgramAiContextEngine.planAutonomousIntent(
+                    q, ColgramAiContextEngine.AssistantMode.AUTO, false, false, true);
+            check(plan.shouldSearchWeb, "TON query must enable web search: " + q);
+        }
+        check(!ColgramAiWebSearch.looksLikeFinanceQuery("тон голоса слишком грубый"),
+                "Non-crypto 'тон голоса' must NOT trigger finance search");
+        check(!ColgramAiWebSearch.looksLikeFinanceQuery("хороший тон общения"),
+                "Non-crypto 'хороший тон' must NOT trigger finance search");
+
+        String[] weatherQueries = {
+                "погода в Москве",
+                "какая погода сегодня в Санкт-Петербурге"
+        };
+        for (String q : weatherQueries) {
+            check(ColgramAiWebSearch.looksLikeWeatherQuery(q), "Weather query missed: " + q);
+            ColgramAiContextEngine.IntentPlan plan = ColgramAiContextEngine.planAutonomousIntent(
+                    q, ColgramAiContextEngine.AssistantMode.AUTO, false, false, true);
+            check(plan.shouldSearchWeb, "Weather query must enable web search: " + q);
+        }
+        check("Москва".equalsIgnoreCase(ColgramAiWebSearch.extractWeatherCity("погода в Москве"))
+                        || ColgramAiWebSearch.extractWeatherCity("погода в Москве").toLowerCase(java.util.Locale.ROOT).startsWith("москв"),
+                "City extraction failed: " + ColgramAiWebSearch.extractWeatherCity("погода в Москве"));
+
+        // 2. filterAndRankHits drops detkisait.ru song lyrics spam on crypto query
+        List<ColgramAiWebSearch.SearchHit> tonHits = new ArrayList<>();
+        tonHits.add(new ColgramAiWebSearch.SearchHit(
+                "Текст песни: Мама, дай пять!", "https://detkisait.ru/mama-day-pyat",
+                "Текст песни Мама дай пять для детей", "DuckDuckGo"));
+        tonHits.add(new ColgramAiWebSearch.SearchHit(
+                "Toncoin (TON) Live Price", "https://www.binance.com/en/trade/TON_USDT",
+                "Toncoin (TON): $5.42 (~450.00 RUB), 24ч: +3.10%.", "Live Market"));
+        List<ColgramAiWebSearch.SearchHit> filteredTon =
+                ColgramAiWebSearch.filterAndRankHits(tonHits, "курс монеты тон", "дай актуальный курс монеты Тон");
+        check(!filteredTon.isEmpty(), "Filtered TON hits must retain Binance hit");
+        for (ColgramAiWebSearch.SearchHit h : filteredTon) {
+            check(!h.url.contains("detkisait.ru"), "detkisait.ru spam leaked past filterAndRankHits!");
+        }
+
+        // 3. Multi-source parsers (Binance, OKX, CBR, Open-Meteo), scientific extractJsonNumber & adaptive decimals
+        ColgramAiWebSearch.SearchHit bn = ColgramAiWebSearch.parseBinanceTickerJson(
+                "{\"symbol\":\"TONUSDT\",\"lastPrice\":\"5.4200\",\"priceChangePercent\":\"2.35\"}", "TON", "Toncoin", 82.0);
+        check(bn != null && bn.pageExcerpt.contains("$5.42") && bn.pageExcerpt.contains("+2.35%"),
+                "Binance parser failed: " + (bn == null ? "null" : bn.pageExcerpt));
+
+        ColgramAiWebSearch.SearchHit okx = ColgramAiWebSearch.parseOkxTickerJson(
+                "{\"data\":[{\"last\":\"0.00001234\",\"open24h\":\"0.00001200\"}]}", "PEPE", "Pepe", 80.0);
+        check(okx != null && !okx.pageExcerpt.contains("$0.00 ") && okx.pageExcerpt.contains("0.00001234"),
+                "OKX / adaptive decimals failed: " + (okx == null ? "null" : okx.pageExcerpt));
+
+        List<ColgramAiWebSearch.SearchHit> cbr = ColgramAiWebSearch.parseCbrDailyJson(
+                "{\"Valute\":{\"USD\":{\"Nominal\":1,\"Value\":82.50},\"EUR\":{\"Nominal\":1,\"Value\":90.10}}}",
+                "курс 10 usd в рублях");
+        check(cbr.size() == 1 && cbr.get(0).pageExcerpt.contains("825") && cbr.get(0).pageExcerpt.contains("ЦБ РФ"),
+                "CBR daily parser failed: " + (cbr.isEmpty() ? "empty" : cbr.get(0).pageExcerpt));
+
+        ColgramAiWebSearch.SearchHit weather = ColgramAiWebSearch.parseOpenMeteoWeatherJson(
+                "{\"current\":{\"temperature_2m\":-4.5,\"apparent_temperature\":-9.0,\"relative_humidity_2m\":78,\"wind_speed_10m\":12.4,\"weather_code\":73}}",
+                "Москва");
+        check(weather != null && weather.pageExcerpt.contains("-4.5°C") && weather.pageExcerpt.contains("снег"),
+                "Open-Meteo parser failed: " + (weather == null ? "null" : weather.pageExcerpt));
+
+        check("1.23e-5".equals(ColgramAiWebSearch.extractJsonNumber("{\"p\":1.23e-5}", "p")),
+                "Scientific notation extractJsonNumber failed");
+        check("-4.5".equals(ColgramAiWebSearch.extractJsonNumber("{\"t\":-4.5}", "t")),
+                "Negative extractJsonNumber failed");
+        String adapSmall = ColgramAiWebSearch.formatAdaptivePrice(0.0000456);
+        check(!adapSmall.equals("0.00") && adapSmall.contains("456"), "formatAdaptivePrice collapsed small coin: " + adapSmall);
+
+        // 4. Order-independent Wikipedia generator & DuckDuckGo Lite parsers + short metric lines
+        String wikiFlipped = "{\"query\":{\"pages\":{\"9\":{\"fullurl\":\"https://ru.wikipedia.org/wiki/TON\",\"extract\":\"Криптовалюта Open Network.\",\"title\":\"TON\"}}}}";
+        List<ColgramAiWebSearch.SearchHit> wf = ColgramAiWebSearch.parseWikipediaGeneratorJson(wikiFlipped, "ru.wikipedia.org", 3);
+        check(wf.size() == 1 && wf.get(0).title.contains("TON") && wf.get(0).pageExcerpt.contains("Open Network"),
+                "Order-independent Wiki generator parser failed");
+
+        String ddgLiteFlipped = "<a href=\"//duckduckgo.com/l/?uddg=https%3A%2F%2Fton.org%2F\" class=\"result-link\">TON Official</a>";
+        List<ColgramAiWebSearch.SearchHit> dl = ColgramAiWebSearch.parseDuckDuckGoLite(ddgLiteFlipped, 3);
+        check(dl.size() == 1 && "https://ton.org/".equals(dl.get(0).url),
+                "Order-independent DDG Lite parser failed");
+
+        String shortMetricHtml = "<html><body><p>1 TON = $5.42</p><p>OK</p></body></html>";
+        String shortMetricOut = ColgramAiWebSearch.extractCleanPageText(shortMetricHtml, 200);
+        check(shortMetricOut.contains("$5.42"), "Short <36-char metric line dropped: " + shortMetricOut);
+
+        // 5. Anti-parrot opening-prefix check & prompt framing
+        List<ColgramAiContextEngine.ConversationTurn> greetHist = new ArrayList<>();
+        greetHist.add(new ColgramAiContextEngine.ConversationTurn(
+                "ку",
+                "Приветствую, коллега! Я Koliti — твой умный ассистент в Colgram. Чем могу помочь с кодом?"));
+        check(ColgramAiContextEngine.isParrotRepeatOfHistory(
+                        "Приветствую, коллега! Я Koliti — твой умный ассистент в Colgram. Вот список курсов.",
+                        "дай курс тон", greetHist),
+                "42-char opening-prefix parrot check failed!");
+
+        String barePrompt = ColgramAiContextEngine.buildUserPrompt(
+                "ку", "", "", "", "", "", "", "", 0, false, null);
+        check(!barePrompt.contains("[Сейчас:"), "Bare casual 'ку' must omit [Сейчас:] timestamp: " + barePrompt);
+        String webFramed = ColgramAiContextEngine.buildUserPrompt(
+                "курс тон", "", "", "", "Toncoin (TON): $5.42", "", "", "", 0, false, null);
+        check(webFramed.contains("[Справка автопоиска"), "Web block must use [Справка автопоиска framing: " + webFramed);
+
+        // 6. ColgramAiChatStore rollback + consecutive duplicate user dedup guard
+        try {
+            java.io.File tmp = java.nio.file.Files.createTempDirectory("koliti_cg78_store_").toFile();
+            ColgramAiChatStore.resetForTest();
+            ColgramAiChatStore.init(tmp);
+            ColgramAiChatStore.ChatSession s = ColgramAiChatStore.createNewSession("CG78", 0L, "");
+            ColgramAiChatStore.appendMessage(s.id, "user", "ку", "");
+            ColgramAiChatStore.appendMessage(s.id, "user", "ку", "");
+            check(s.messages.size() == 1, "Consecutive duplicate user message within 60s must be deduplicated, got: " + s.messages.size());
+            boolean removed = ColgramAiChatStore.removeTrailingUnansweredUserMessage(s.id, "ку");
+            check(removed && s.messages.isEmpty(), "removeTrailingUnansweredUserMessage failed");
+            ColgramAiChatStore.resetForTest();
+        } catch (Exception e) {
+            throw new AssertionError("CG78 ChatStore test failed: " + e.getMessage(), e);
+        }
+    }
+
     public static void main(String[] args) {
         testCatalogAndBudget();
         testBm25BigContextRetrieval();
@@ -1118,6 +1245,7 @@ public final class ColgramAiEngineTest {
         testKolitiVoiceLogic();
         testResumableModelDownloadEngine();
         testNexusAndIntelligenceUpgrades();
+        testCg78SmartSearchAndAntiRepetition();
         System.out.println("ColgramAiEngineTest: PASS");
     }
 

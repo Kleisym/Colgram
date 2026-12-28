@@ -10,8 +10,10 @@
  *     the FWHT orthogonality trick (1 FWHT on Q, 0 on K/V tokens, 1 FWHT on final output).
  */
 
-#ifndef NEXUS_BUILD_DLL
-#define NEXUS_BUILD_DLL
+#ifndef NEXUS_STATIC
+  #ifndef NEXUS_BUILD_DLL
+    #define NEXUS_BUILD_DLL
+  #endif
 #endif
 #include "nexus_c_api.h"
 #include "nexus_io_portable.hpp"
@@ -33,52 +35,41 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <utility>
 #include <vector>
+
+#if defined(__cplusplus)
+extern "C" {
+NEXUS_API int32_t nexus_zexp_compact_attend_page_bf16_f32(
+    const uint8_t* payload, uint64_t payload_bytes,
+    const float* q_scaled_f32, const int64_t* q_positions_or_null,
+    uint32_t num_q_heads, uint32_t num_kv_heads, uint32_t num_q_tokens,
+    uint32_t page_tokens, uint32_t start_tok, uint32_t head_dim, int32_t causal,
+    double* io_m, double* io_l, float* io_o);
+NEXUS_API int32_t nexus_zexp_compact_attend_page_gqa_f32_u64(
+    const uint8_t* payload, uint64_t payload_bytes,
+    const float* q_scaled_log2e_f32, const int64_t* q_positions_or_null,
+    const uint64_t* kvh_g_mask_or_null, uint32_t g_words,
+    uint32_t num_q_heads, uint32_t num_kv_heads, uint32_t num_q_tokens,
+    uint32_t page_tokens, uint64_t start_tok, uint32_t head_dim, int32_t causal,
+    double* io_m, double* io_l, float* io_o,
+    float* scratch_sw_or_null);
+NEXUS_API int32_t nexus_delta_bp_decode_bf16_ex(
+    const uint8_t* src, size_t src_bytes,
+    uint16_t* dst_k_bf16, uint16_t* dst_v_bf16_or_null,
+    size_t dst_elems_total, int32_t verify_crc,
+    uint32_t* out_n_heads, uint32_t* out_seq_len, uint32_t* out_head_dim);
+}
+#endif
 
 namespace {
 
 constexpr uint32_t kKvGroupSize = 32u;
 constexpr uint32_t kPruneStackCap = 4096u;
 constexpr uint32_t kFlashTileTok = 64u;
-
-uint32_t kv_crc32_update(uint32_t crc, const uint8_t* data, size_t len) noexcept {
-    static uint32_t tbl[8][256];
-    static std::once_flag once;
-    std::call_once(once, []() {
-        for (uint32_t i = 0u; i < 256u; ++i) {
-            uint32_t c = i;
-            for (int k = 0; k < 8; ++k) c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
-            tbl[0][i] = c;
-        }
-        for (uint32_t t = 1u; t < 8u; ++t) {
-            for (uint32_t i = 0u; i < 256u; ++i) {
-                const uint32_t prev = tbl[t - 1u][i];
-                tbl[t][i] = (prev >> 8) ^ tbl[0][prev & 0xFFu];
-            }
-        }
-    });
-    size_t i = 0u;
-    for (; i + 8u <= len; i += 8u) {
-        uint32_t lo = 0u, hi = 0u;
-        std::memcpy(&lo, data + i, 4u);
-        std::memcpy(&hi, data + i + 4u, 4u);
-        crc ^= lo;
-        crc = tbl[7][crc & 0xFFu] ^
-              tbl[6][(crc >> 8) & 0xFFu] ^
-              tbl[5][(crc >> 16) & 0xFFu] ^
-              tbl[4][(crc >> 24) & 0xFFu] ^
-              tbl[3][hi & 0xFFu] ^
-              tbl[2][(hi >> 8) & 0xFFu] ^
-              tbl[1][(hi >> 16) & 0xFFu] ^
-              tbl[0][(hi >> 24) & 0xFFu];
-    }
-    for (; i < len; ++i) {
-        crc = tbl[0][(crc ^ data[i]) & 0xFFu] ^ (crc >> 8);
-    }
-    return crc;
-}
+constexpr uint32_t kFp32TileTok = 32u;
 
 inline uint16_t f32_to_bf16_rne(float f) noexcept {
     uint32_t u = 0u;
@@ -258,6 +249,25 @@ inline float hsum256_ps(__m256 v) noexcept {
     return _mm_cvtss_f32(_mm_add_ss(sums, shuf));
 }
 
+constexpr float kLog2e = 1.4426950408889634f;
+
+// Fast scalar base-2 exponential 2^u (max rel error < 2e-7, exact 2^0 = 1.0, flushes < -126 to 0).
+inline float fast_exp2_f32(float u) noexcept {
+    if (u < -126.0f) return 0.0f;
+    if (u > 127.0f)  u = 127.0f;
+    const float kf = std::floor(u + 0.5f);
+    const float f = u - kf;
+    float p = 0.00015403530393381608f;
+    p = p * f + 0.0013333558146428443f;
+    p = p * f + 0.009618129107628477f;
+    p = p * f + 0.05550410866482158f;
+    p = p * f + 0.2402265069591007f;
+    p = p * f + 0.6931471805599453f;
+    p = p * f + 1.0f;
+    const uint32_t ki = static_cast<uint32_t>(static_cast<int32_t>(kf) + 127) << 23;
+    return p * bits_to_f32(ki);
+}
+
 // Fast vectorized exp(x) for x <= 0 (max rel error < 2e-6, exact exp(0) = 1.0, flushes < -87.3f to 0).
 inline __m256 fast_exp8_avx2(__m256 x) noexcept {
     const __m256 lo_lim = _mm256_set1_ps(-87.3f);
@@ -278,6 +288,25 @@ inline __m256 fast_exp8_avx2(__m256 x) noexcept {
     const __m256i ki = _mm256_slli_epi32(_mm256_add_epi32(_mm256_cvtps_epi32(k_f), _mm256_set1_epi32(127)), 23);
     const __m256 res = _mm256_mul_ps(p, _mm256_castsi256_ps(ki));
     return _mm256_and_ps(res, valid);
+}
+
+// Fast vectorized 2^u (saves mul(log2e) + 2 fnmadd(ln2_hi/lo) per 8 tokens when q is pre-scaled by log2e).
+inline __m256 fast_exp2_8_avx2(__m256 u) noexcept {
+    const __m256 lo_lim = _mm256_set1_ps(-126.0f);
+    const __m256 hi_lim = _mm256_set1_ps(127.0f);
+    const __m256 valid = _mm256_cmp_ps(u, lo_lim, _CMP_GE_OQ);
+    u = _mm256_min_ps(hi_lim, _mm256_max_ps(lo_lim, u));
+    const __m256 k_f = _mm256_round_ps(u, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    const __m256 f = _mm256_sub_ps(u, k_f);
+    __m256 p = _mm256_set1_ps(0.00015403530393381608f);
+    p = _mm256_fmadd_ps(p, f, _mm256_set1_ps(0.0013333558146428443f));
+    p = _mm256_fmadd_ps(p, f, _mm256_set1_ps(0.009618129107628477f));
+    p = _mm256_fmadd_ps(p, f, _mm256_set1_ps(0.05550410866482158f));
+    p = _mm256_fmadd_ps(p, f, _mm256_set1_ps(0.2402265069591007f));
+    p = _mm256_fmadd_ps(p, f, _mm256_set1_ps(0.6931471805599453f));
+    p = _mm256_fmadd_ps(p, f, _mm256_set1_ps(1.0f));
+    const __m256i ki = _mm256_slli_epi32(_mm256_add_epi32(_mm256_cvtps_epi32(k_f), _mm256_set1_epi32(127)), 23);
+    return _mm256_and_ps(_mm256_mul_ps(p, _mm256_castsi256_ps(ki)), valid);
 }
 
 // Involution permutation for zero-shift BF16 decode: [0..3|4..7][8..11|12..15] <-> [0..3|8..11][4..7|12..15].
@@ -366,7 +395,9 @@ inline void dot_bf16_4tok_permuted_avx2(
     }
 }
 
-// Loop-interchanged BF16 V accumulate: holds o_perm[i..i+15] in 2 YMMs across up to 32 tokens per pass.
+// 2-pass 64-float sequential streaming BF16 V accumulate with guarded prefetch:
+// consumes complete 64B cache lines sequentially (eliminates +256B half-line L1D set aliasing).
+// Register budget: o0..o7 (8) + zero (1) + vw (1) + raw/unpack (3) = 13 YMMs (0 spills).
 inline void accum_bf16_tile_permuted_avx2(
     float* o_perm,
     const float* weights,
@@ -375,28 +406,244 @@ inline void accum_bf16_tile_permuted_avx2(
     uint32_t dim
 ) noexcept {
     const __m256i zero = _mm256_setzero_si256();
-    for (uint32_t t_base = 0u; t_base < tlen; t_base += 32u) {
-        const uint32_t t_end = std::min<uint32_t>(tlen, t_base + 32u);
-        uint32_t i = 0u;
-        for (; i + 16u <= dim; i += 16u) {
-            __m256 o0 = _mm256_loadu_ps(o_perm + i + 0u);
-            __m256 o1 = _mm256_loadu_ps(o_perm + i + 8u);
-            const uint16_t* vp = v_tile + static_cast<size_t>(t_base) * dim + i;
-            for (uint32_t t = t_base; t < t_end; ++t, vp += dim) {
-                const __m256 vw = _mm256_set1_ps(weights[t]);
-                const __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(vp));
-                o0 = _mm256_fmadd_ps(vw, _mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, raw)), o0);
-                o1 = _mm256_fmadd_ps(vw, _mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, raw)), o1);
+    uint32_t i0 = 0u;
+    for (; i0 + 64u <= dim; i0 += 64u) {
+        __m256 o0 = _mm256_loadu_ps(o_perm + i0 +  0u);
+        __m256 o1 = _mm256_loadu_ps(o_perm + i0 +  8u);
+        __m256 o2 = _mm256_loadu_ps(o_perm + i0 + 16u);
+        __m256 o3 = _mm256_loadu_ps(o_perm + i0 + 24u);
+        __m256 o4 = _mm256_loadu_ps(o_perm + i0 + 32u);
+        __m256 o5 = _mm256_loadu_ps(o_perm + i0 + 40u);
+        __m256 o6 = _mm256_loadu_ps(o_perm + i0 + 48u);
+        __m256 o7 = _mm256_loadu_ps(o_perm + i0 + 56u);
+        const uint16_t* vp = v_tile + i0;
+        for (uint32_t t = 0u; t < tlen; ++t, vp += dim) {
+            if (t + 4u < tlen) {
+                const char* pf = reinterpret_cast<const char*>(vp + static_cast<size_t>(4u) * dim);
+                _mm_prefetch(pf, _MM_HINT_T0);
             }
-            _mm256_storeu_ps(o_perm + i + 0u, o0);
-            _mm256_storeu_ps(o_perm + i + 8u, o1);
+            const __m256 vw = _mm256_set1_ps(weights[t]);
+            const __m256i r0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(vp + 0u));
+            o0 = _mm256_fmadd_ps(vw, _mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, r0)), o0);
+            o1 = _mm256_fmadd_ps(vw, _mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, r0)), o1);
+            const __m256i r1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(vp + 16u));
+            o2 = _mm256_fmadd_ps(vw, _mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, r1)), o2);
+            o3 = _mm256_fmadd_ps(vw, _mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, r1)), o3);
+            const __m256i r2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(vp + 32u));
+            o4 = _mm256_fmadd_ps(vw, _mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, r2)), o4);
+            o5 = _mm256_fmadd_ps(vw, _mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, r2)), o5);
+            const __m256i r3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(vp + 48u));
+            o6 = _mm256_fmadd_ps(vw, _mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, r3)), o6);
+            o7 = _mm256_fmadd_ps(vw, _mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, r3)), o7);
         }
-        for (; i < dim; ++i) {
-            float acc = o_perm[i];
-            const uint16_t* vp = v_tile + static_cast<size_t>(t_base) * dim + i;
-            for (uint32_t t = t_base; t < t_end; ++t, vp += dim) acc += weights[t] * bf16_to_f32(*vp);
-            o_perm[i] = acc;
+        _mm256_storeu_ps(o_perm + i0 +  0u, o0);
+        _mm256_storeu_ps(o_perm + i0 +  8u, o1);
+        _mm256_storeu_ps(o_perm + i0 + 16u, o2);
+        _mm256_storeu_ps(o_perm + i0 + 24u, o3);
+        _mm256_storeu_ps(o_perm + i0 + 32u, o4);
+        _mm256_storeu_ps(o_perm + i0 + 40u, o5);
+        _mm256_storeu_ps(o_perm + i0 + 48u, o6);
+        _mm256_storeu_ps(o_perm + i0 + 56u, o7);
+    }
+    for (; i0 + 16u <= dim; i0 += 16u) {
+        __m256 o0 = _mm256_loadu_ps(o_perm + i0 + 0u);
+        __m256 o1 = _mm256_loadu_ps(o_perm + i0 + 8u);
+        const uint16_t* vp = v_tile + i0;
+        for (uint32_t t = 0u; t < tlen; ++t, vp += dim) {
+            const __m256 vw = _mm256_set1_ps(weights[t]);
+            const __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(vp));
+            o0 = _mm256_fmadd_ps(vw, _mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, raw)), o0);
+            o1 = _mm256_fmadd_ps(vw, _mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, raw)), o1);
         }
+        _mm256_storeu_ps(o_perm + i0 + 0u, o0);
+        _mm256_storeu_ps(o_perm + i0 + 8u, o1);
+    }
+    for (; i0 < dim; ++i0) {
+        float acc = o_perm[i0];
+        const uint16_t* vp = v_tile + i0;
+        for (uint32_t t = 0u; t < tlen; ++t, vp += dim) acc += weights[t] * bf16_to_f32(*vp);
+        o_perm[i0] = acc;
+    }
+}
+
+// 4-query x 2-token zero-shift BF16 K-dot (14 YMMs max, 0 spills):
+// loads each K pair (k0, k1) ONCE across 4 queries.
+static inline void dot_bf16_4q_2tok_permuted_avx2(
+    const float* __restrict q0,
+    const float* __restrict q1,
+    const float* __restrict q2,
+    const float* __restrict q3,
+    const uint16_t* __restrict k0,
+    const uint16_t* __restrict k1,
+    uint32_t dim,
+    float out[4][2]
+) noexcept {
+    const __m256i zero = _mm256_setzero_si256();
+    __m256 a00 = _mm256_setzero_ps(), a01 = _mm256_setzero_ps();
+    __m256 a10 = _mm256_setzero_ps(), a11 = _mm256_setzero_ps();
+    __m256 a20 = _mm256_setzero_ps(), a21 = _mm256_setzero_ps();
+    __m256 a30 = _mm256_setzero_ps(), a31 = _mm256_setzero_ps();
+    uint32_t i = 0u;
+    for (; i + 16u <= dim; i += 16u) {
+        const __m256i r0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(k0 + i));
+        const __m256i r1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(k1 + i));
+        {
+            const __m256 kv0 = _mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, r0));
+            const __m256 kv1 = _mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, r1));
+            __m256 qv = _mm256_loadu_ps(q0 + i); a00 = _mm256_fmadd_ps(qv, kv0, a00); a01 = _mm256_fmadd_ps(qv, kv1, a01);
+            qv = _mm256_loadu_ps(q1 + i);        a10 = _mm256_fmadd_ps(qv, kv0, a10); a11 = _mm256_fmadd_ps(qv, kv1, a11);
+            qv = _mm256_loadu_ps(q2 + i);        a20 = _mm256_fmadd_ps(qv, kv0, a20); a21 = _mm256_fmadd_ps(qv, kv1, a21);
+            qv = _mm256_loadu_ps(q3 + i);        a30 = _mm256_fmadd_ps(qv, kv0, a30); a31 = _mm256_fmadd_ps(qv, kv1, a31);
+        }
+        {
+            const __m256 kv0 = _mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, r0));
+            const __m256 kv1 = _mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, r1));
+            __m256 qv = _mm256_loadu_ps(q0 + i + 8u); a00 = _mm256_fmadd_ps(qv, kv0, a00); a01 = _mm256_fmadd_ps(qv, kv1, a01);
+            qv = _mm256_loadu_ps(q1 + i + 8u);        a10 = _mm256_fmadd_ps(qv, kv0, a10); a11 = _mm256_fmadd_ps(qv, kv1, a11);
+            qv = _mm256_loadu_ps(q2 + i + 8u);        a20 = _mm256_fmadd_ps(qv, kv0, a20); a21 = _mm256_fmadd_ps(qv, kv1, a21);
+            qv = _mm256_loadu_ps(q3 + i + 8u);        a30 = _mm256_fmadd_ps(qv, kv0, a30); a31 = _mm256_fmadd_ps(qv, kv1, a31);
+        }
+    }
+    out[0][0] = hsum256_ps(a00); out[0][1] = hsum256_ps(a01);
+    out[1][0] = hsum256_ps(a10); out[1][1] = hsum256_ps(a11);
+    out[2][0] = hsum256_ps(a20); out[2][1] = hsum256_ps(a21);
+    out[3][0] = hsum256_ps(a30); out[3][1] = hsum256_ps(a31);
+    for (; i < dim; ++i) {
+        const float f0 = bf16_to_f32(k0[i]);
+        const float f1 = bf16_to_f32(k1[i]);
+        out[0][0] += q0[i] * f0; out[0][1] += q0[i] * f1;
+        out[1][0] += q1[i] * f0; out[1][1] += q1[i] * f1;
+        out[2][0] += q2[i] * f0; out[2][1] += q2[i] * f1;
+        out[3][0] += q3[i] * f0; out[3][1] += q3[i] * f1;
+    }
+}
+
+// 2Q x 32-float zero-shift BF16 V accumulate (full 64B cache-line utilization,
+// 4 passes instead of 8 for d=128, 13 YMMs max, 0 spills):
+// first accumulates (o0, o1) bringing each 64B line strip into L1D, then reuses
+// the same L1D-hot strip immediately for (o2, o3).
+static inline void accum_bf16_4q_tile_permuted_avx2(
+    float* __restrict o0,
+    float* __restrict o1,
+    float* __restrict o2,
+    float* __restrict o3,
+    const float* __restrict w0,
+    const float* __restrict w1,
+    const float* __restrict w2,
+    const float* __restrict w3,
+    const uint16_t* __restrict v_tile,
+    uint32_t tlen,
+    uint32_t dim
+) noexcept {
+    const __m256i zero = _mm256_setzero_si256();
+    uint32_t i0 = 0u;
+    for (; i0 + 32u <= dim; i0 += 32u) {
+        {
+            __m256 a0 = _mm256_loadu_ps(o0 + i0 +  0u);
+            __m256 a1 = _mm256_loadu_ps(o0 + i0 +  8u);
+            __m256 a2 = _mm256_loadu_ps(o0 + i0 + 16u);
+            __m256 a3 = _mm256_loadu_ps(o0 + i0 + 24u);
+            __m256 b0 = _mm256_loadu_ps(o1 + i0 +  0u);
+            __m256 b1 = _mm256_loadu_ps(o1 + i0 +  8u);
+            __m256 b2 = _mm256_loadu_ps(o1 + i0 + 16u);
+            __m256 b3 = _mm256_loadu_ps(o1 + i0 + 24u);
+            const uint16_t* vp = v_tile + i0;
+            for (uint32_t t = 0u; t < tlen; ++t, vp += dim) {
+                if (t + 4u < tlen) {
+                    _mm_prefetch(reinterpret_cast<const char*>(vp + static_cast<size_t>(4u) * dim), _MM_HINT_T0);
+                }
+                const __m256 vw0 = _mm256_set1_ps(w0[t]);
+                const __m256 vw1 = _mm256_set1_ps(w1[t]);
+                const __m256i r0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(vp + 0u));
+                const __m256 v0l = _mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, r0));
+                const __m256 v0h = _mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, r0));
+                a0 = _mm256_fmadd_ps(vw0, v0l, a0);
+                a1 = _mm256_fmadd_ps(vw0, v0h, a1);
+                b0 = _mm256_fmadd_ps(vw1, v0l, b0);
+                b1 = _mm256_fmadd_ps(vw1, v0h, b1);
+                const __m256i r1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(vp + 16u));
+                const __m256 v1l = _mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, r1));
+                const __m256 v1h = _mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, r1));
+                a2 = _mm256_fmadd_ps(vw0, v1l, a2);
+                a3 = _mm256_fmadd_ps(vw0, v1h, a3);
+                b2 = _mm256_fmadd_ps(vw1, v1l, b2);
+                b3 = _mm256_fmadd_ps(vw1, v1h, b3);
+            }
+            _mm256_storeu_ps(o0 + i0 +  0u, a0);
+            _mm256_storeu_ps(o0 + i0 +  8u, a1);
+            _mm256_storeu_ps(o0 + i0 + 16u, a2);
+            _mm256_storeu_ps(o0 + i0 + 24u, a3);
+            _mm256_storeu_ps(o1 + i0 +  0u, b0);
+            _mm256_storeu_ps(o1 + i0 +  8u, b1);
+            _mm256_storeu_ps(o1 + i0 + 16u, b2);
+            _mm256_storeu_ps(o1 + i0 + 24u, b3);
+        }
+        {
+            __m256 a0 = _mm256_loadu_ps(o2 + i0 +  0u);
+            __m256 a1 = _mm256_loadu_ps(o2 + i0 +  8u);
+            __m256 a2 = _mm256_loadu_ps(o2 + i0 + 16u);
+            __m256 a3 = _mm256_loadu_ps(o2 + i0 + 24u);
+            __m256 b0 = _mm256_loadu_ps(o3 + i0 +  0u);
+            __m256 b1 = _mm256_loadu_ps(o3 + i0 +  8u);
+            __m256 b2 = _mm256_loadu_ps(o3 + i0 + 16u);
+            __m256 b3 = _mm256_loadu_ps(o3 + i0 + 24u);
+            const uint16_t* vp = v_tile + i0;
+            for (uint32_t t = 0u; t < tlen; ++t, vp += dim) {
+                const __m256 vw2 = _mm256_set1_ps(w2[t]);
+                const __m256 vw3 = _mm256_set1_ps(w3[t]);
+                const __m256i r0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(vp + 0u));
+                const __m256 v0l = _mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, r0));
+                const __m256 v0h = _mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, r0));
+                a0 = _mm256_fmadd_ps(vw2, v0l, a0);
+                a1 = _mm256_fmadd_ps(vw2, v0h, a1);
+                b0 = _mm256_fmadd_ps(vw3, v0l, b0);
+                b1 = _mm256_fmadd_ps(vw3, v0h, b1);
+                const __m256i r1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(vp + 16u));
+                const __m256 v1l = _mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, r1));
+                const __m256 v1h = _mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, r1));
+                a2 = _mm256_fmadd_ps(vw2, v1l, a2);
+                a3 = _mm256_fmadd_ps(vw2, v1h, a3);
+                b2 = _mm256_fmadd_ps(vw3, v1l, b2);
+                b3 = _mm256_fmadd_ps(vw3, v1h, b3);
+            }
+            _mm256_storeu_ps(o2 + i0 +  0u, a0);
+            _mm256_storeu_ps(o2 + i0 +  8u, a1);
+            _mm256_storeu_ps(o2 + i0 + 16u, a2);
+            _mm256_storeu_ps(o2 + i0 + 24u, a3);
+            _mm256_storeu_ps(o3 + i0 +  0u, b0);
+            _mm256_storeu_ps(o3 + i0 +  8u, b1);
+            _mm256_storeu_ps(o3 + i0 + 16u, b2);
+            _mm256_storeu_ps(o3 + i0 + 24u, b3);
+        }
+    }
+    for (; i0 + 16u <= dim; i0 += 16u) {
+        __m256 a0l = _mm256_loadu_ps(o0 + i0), a0h = _mm256_loadu_ps(o0 + i0 + 8u);
+        __m256 a1l = _mm256_loadu_ps(o1 + i0), a1h = _mm256_loadu_ps(o1 + i0 + 8u);
+        __m256 a2l = _mm256_loadu_ps(o2 + i0), a2h = _mm256_loadu_ps(o2 + i0 + 8u);
+        __m256 a3l = _mm256_loadu_ps(o3 + i0), a3h = _mm256_loadu_ps(o3 + i0 + 8u);
+        const uint16_t* vp = v_tile + i0;
+        for (uint32_t t = 0u; t < tlen; ++t, vp += dim) {
+            const __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(vp));
+            const __m256 vl = _mm256_castsi256_ps(_mm256_unpacklo_epi16(zero, raw));
+            const __m256 vh = _mm256_castsi256_ps(_mm256_unpackhi_epi16(zero, raw));
+            __m256 vw = _mm256_set1_ps(w0[t]); a0l = _mm256_fmadd_ps(vw, vl, a0l); a0h = _mm256_fmadd_ps(vw, vh, a0h);
+            vw = _mm256_set1_ps(w1[t]);        a1l = _mm256_fmadd_ps(vw, vl, a1l); a1h = _mm256_fmadd_ps(vw, vh, a1h);
+            vw = _mm256_set1_ps(w2[t]);        a2l = _mm256_fmadd_ps(vw, vl, a2l); a2h = _mm256_fmadd_ps(vw, vh, a2h);
+            vw = _mm256_set1_ps(w3[t]);        a3l = _mm256_fmadd_ps(vw, vl, a3l); a3h = _mm256_fmadd_ps(vw, vh, a3h);
+        }
+        _mm256_storeu_ps(o0 + i0, a0l); _mm256_storeu_ps(o0 + i0 + 8u, a0h);
+        _mm256_storeu_ps(o1 + i0, a1l); _mm256_storeu_ps(o1 + i0 + 8u, a1h);
+        _mm256_storeu_ps(o2 + i0, a2l); _mm256_storeu_ps(o2 + i0 + 8u, a2h);
+        _mm256_storeu_ps(o3 + i0, a3l); _mm256_storeu_ps(o3 + i0 + 8u, a3h);
+    }
+    for (; i0 < dim; ++i0) {
+        float s0 = o0[i0], s1 = o1[i0], s2 = o2[i0], s3 = o3[i0];
+        const uint16_t* vp = v_tile + i0;
+        for (uint32_t t = 0u; t < tlen; ++t, vp += dim) {
+            const float fv = bf16_to_f32(*vp);
+            s0 += w0[t] * fv; s1 += w1[t] * fv; s2 += w2[t] * fv; s3 += w3[t] * fv;
+        }
+        o0[i0] = s0; o1[i0] = s1; o2[i0] = s2; o3[i0] = s3;
     }
 }
 
@@ -447,7 +694,9 @@ inline void dot_f32_4tok_avx2(
     }
 }
 
-// Loop-interchanged FP32 V accumulate: holds o_acc[i..i+15] in 2 YMMs across up to 32 tokens per pass.
+// 2-pass 64-float sequential streaming FP32 V accumulate with guarded prefetch:
+// consumes complete 64B cache lines sequentially (eliminates +512B half-line L1D set aliasing).
+// Register budget: o0..o7 (8) + vw (1) = 9 YMMs (0 spills).
 inline void accum_f32_tile_avx2(
     float* o_acc,
     const float* weights,
@@ -455,35 +704,69 @@ inline void accum_f32_tile_avx2(
     uint32_t tlen,
     uint32_t dim
 ) noexcept {
-    for (uint32_t t_base = 0u; t_base < tlen; t_base += 32u) {
-        const uint32_t t_end = std::min<uint32_t>(tlen, t_base + 32u);
-        uint32_t i = 0u;
-        for (; i + 16u <= dim; i += 16u) {
-            __m256 o0 = _mm256_loadu_ps(o_acc + i + 0u);
-            __m256 o1 = _mm256_loadu_ps(o_acc + i + 8u);
-            const float* vp = v_tile + static_cast<size_t>(t_base) * dim + i;
-            for (uint32_t t = t_base; t < t_end; ++t, vp += dim) {
-                const __m256 vw = _mm256_set1_ps(weights[t]);
-                o0 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(vp + 0u), o0);
-                o1 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(vp + 8u), o1);
+    uint32_t i0 = 0u;
+    for (; i0 + 64u <= dim; i0 += 64u) {
+        __m256 o0 = _mm256_loadu_ps(o_acc + i0 +  0u);
+        __m256 o1 = _mm256_loadu_ps(o_acc + i0 +  8u);
+        __m256 o2 = _mm256_loadu_ps(o_acc + i0 + 16u);
+        __m256 o3 = _mm256_loadu_ps(o_acc + i0 + 24u);
+        __m256 o4 = _mm256_loadu_ps(o_acc + i0 + 32u);
+        __m256 o5 = _mm256_loadu_ps(o_acc + i0 + 40u);
+        __m256 o6 = _mm256_loadu_ps(o_acc + i0 + 48u);
+        __m256 o7 = _mm256_loadu_ps(o_acc + i0 + 56u);
+        const float* vp = v_tile + i0;
+        for (uint32_t t = 0u; t < tlen; ++t, vp += dim) {
+            if (t + 4u < tlen) {
+                const char* pf = reinterpret_cast<const char*>(vp + static_cast<size_t>(4u) * dim);
+                _mm_prefetch(pf +   0, _MM_HINT_T0);
+                _mm_prefetch(pf +  64, _MM_HINT_T0);
+                _mm_prefetch(pf + 128, _MM_HINT_T0);
+                _mm_prefetch(pf + 192, _MM_HINT_T0);
             }
-            _mm256_storeu_ps(o_acc + i + 0u, o0);
-            _mm256_storeu_ps(o_acc + i + 8u, o1);
+            const __m256 vw = _mm256_set1_ps(weights[t]);
+            o0 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(vp +  0u), o0);
+            o1 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(vp +  8u), o1);
+            o2 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(vp + 16u), o2);
+            o3 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(vp + 24u), o3);
+            o4 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(vp + 32u), o4);
+            o5 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(vp + 40u), o5);
+            o6 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(vp + 48u), o6);
+            o7 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(vp + 56u), o7);
         }
-        for (; i + 8u <= dim; i += 8u) {
-            __m256 o0 = _mm256_loadu_ps(o_acc + i);
-            const float* vp = v_tile + static_cast<size_t>(t_base) * dim + i;
-            for (uint32_t t = t_base; t < t_end; ++t, vp += dim) {
-                o0 = _mm256_fmadd_ps(_mm256_set1_ps(weights[t]), _mm256_loadu_ps(vp), o0);
-            }
-            _mm256_storeu_ps(o_acc + i, o0);
+        _mm256_storeu_ps(o_acc + i0 +  0u, o0);
+        _mm256_storeu_ps(o_acc + i0 +  8u, o1);
+        _mm256_storeu_ps(o_acc + i0 + 16u, o2);
+        _mm256_storeu_ps(o_acc + i0 + 24u, o3);
+        _mm256_storeu_ps(o_acc + i0 + 32u, o4);
+        _mm256_storeu_ps(o_acc + i0 + 40u, o5);
+        _mm256_storeu_ps(o_acc + i0 + 48u, o6);
+        _mm256_storeu_ps(o_acc + i0 + 56u, o7);
+    }
+    for (; i0 + 16u <= dim; i0 += 16u) {
+        __m256 o0 = _mm256_loadu_ps(o_acc + i0 + 0u);
+        __m256 o1 = _mm256_loadu_ps(o_acc + i0 + 8u);
+        const float* vp = v_tile + i0;
+        for (uint32_t t = 0u; t < tlen; ++t, vp += dim) {
+            const __m256 vw = _mm256_set1_ps(weights[t]);
+            o0 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(vp + 0u), o0);
+            o1 = _mm256_fmadd_ps(vw, _mm256_loadu_ps(vp + 8u), o1);
         }
-        for (; i < dim; ++i) {
-            float acc = o_acc[i];
-            const float* vp = v_tile + static_cast<size_t>(t_base) * dim + i;
-            for (uint32_t t = t_base; t < t_end; ++t, vp += dim) acc += weights[t] * (*vp);
-            o_acc[i] = acc;
+        _mm256_storeu_ps(o_acc + i0 + 0u, o0);
+        _mm256_storeu_ps(o_acc + i0 + 8u, o1);
+    }
+    for (; i0 + 8u <= dim; i0 += 8u) {
+        __m256 o0 = _mm256_loadu_ps(o_acc + i0);
+        const float* vp = v_tile + i0;
+        for (uint32_t t = 0u; t < tlen; ++t, vp += dim) {
+            o0 = _mm256_fmadd_ps(_mm256_set1_ps(weights[t]), _mm256_loadu_ps(vp), o0);
         }
+        _mm256_storeu_ps(o_acc + i0, o0);
+    }
+    for (; i0 < dim; ++i0) {
+        float acc = o_acc[i0];
+        const float* vp = v_tile + i0;
+        for (uint32_t t = 0u; t < tlen; ++t, vp += dim) acc += weights[t] * (*vp);
+        o_acc[i0] = acc;
     }
 }
 #endif
@@ -508,6 +791,45 @@ inline float32x4_t fast_exp4_neon(float32x4_t x) noexcept {
     const int32x4_t ki = vshlq_n_s32(vaddq_s32(vcvtq_s32_f32(k_f), vdupq_n_s32(127)), 23);
     const float32x4_t res = vmulq_f32(p, vreinterpretq_f32_s32(ki));
     return vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(res), valid));
+}
+
+inline float32x4_t fast_exp2_4_neon(float32x4_t u) noexcept {
+    const float32x4_t lo_lim = vdupq_n_f32(-126.0f);
+    const float32x4_t hi_lim = vdupq_n_f32(127.0f);
+    const uint32x4_t valid = vcgeq_f32(u, lo_lim);
+    u = vminq_f32(hi_lim, vmaxq_f32(lo_lim, u));
+    const float32x4_t k_f = vrndnq_f32(u);
+    const float32x4_t f = vsubq_f32(u, k_f);
+    float32x4_t p = vdupq_n_f32(0.00015403530393381608f);
+    p = vfmaq_f32(vdupq_n_f32(0.0013333558146428443f), p, f);
+    p = vfmaq_f32(vdupq_n_f32(0.009618129107628477f), p, f);
+    p = vfmaq_f32(vdupq_n_f32(0.05550410866482158f), p, f);
+    p = vfmaq_f32(vdupq_n_f32(0.2402265069591007f), p, f);
+    p = vfmaq_f32(vdupq_n_f32(0.6931471805599453f), p, f);
+    p = vfmaq_f32(vdupq_n_f32(1.0f), p, f);
+    const int32x4_t ki = vshlq_n_s32(vaddq_s32(vcvtq_s32_f32(k_f), vdupq_n_s32(127)), 23);
+    const float32x4_t res = vmulq_f32(p, vreinterpretq_f32_s32(ki));
+    return vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(res), valid));
+}
+#endif
+
+#if !defined(NEXUS_KV_AVX2)
+constexpr float kLog2e = 1.4426950408889634f;
+
+inline float fast_exp2_f32(float u) noexcept {
+    if (u < -126.0f) return 0.0f;
+    if (u > 127.0f)  u = 127.0f;
+    const float kf = std::floor(u + 0.5f);
+    const float f = u - kf;
+    float p = 0.00015403530393381608f;
+    p = p * f + 0.0013333558146428443f;
+    p = p * f + 0.009618129107628477f;
+    p = p * f + 0.05550410866482158f;
+    p = p * f + 0.2402265069591007f;
+    p = p * f + 0.6931471805599453f;
+    p = p * f + 1.0f;
+    const uint32_t ki = static_cast<uint32_t>(static_cast<int32_t>(kf) + 127) << 23;
+    return p * bits_to_f32(ki);
 }
 #endif
 
@@ -589,6 +911,37 @@ inline float compute_tile_exp_sum(const float* scores, float* weights, uint32_t 
 #endif
     for (; i < len; ++i) {
         const float w = std::exp(scores[i] - m_new);
+        weights[i] = w;
+        sum += w;
+    }
+    return sum;
+}
+
+// Compute weights[t] = 2^(scores2[t] - m_new2) vectorized (for log2(e)-prescaled Q).
+inline float compute_tile_exp2_sum(const float* scores2, float* weights, uint32_t len, float m_new2) noexcept {
+    uint32_t i = 0u;
+    float sum = 0.0f;
+#if defined(NEXUS_KV_AVX2)
+    const __m256 vm = _mm256_set1_ps(m_new2);
+    __m256 vsum = _mm256_setzero_ps();
+    for (; i + 8u <= len; i += 8u) {
+        const __m256 w = fast_exp2_8_avx2(_mm256_sub_ps(_mm256_loadu_ps(scores2 + i), vm));
+        _mm256_storeu_ps(weights + i, w);
+        vsum = _mm256_add_ps(vsum, w);
+    }
+    sum = hsum256_ps(vsum);
+#elif defined(NEXUS_KV_NEON)
+    const float32x4_t vm = vdupq_n_f32(m_new2);
+    float32x4_t vsum = vdupq_n_f32(0.0f);
+    for (; i + 4u <= len; i += 4u) {
+        const float32x4_t w = fast_exp2_4_neon(vsubq_f32(vld1q_f32(scores2 + i), vm));
+        vst1q_f32(weights + i, w);
+        vsum = vaddq_f32(vsum, w);
+    }
+    sum = vaddvq_f32(vsum);
+#endif
+    for (; i < len; ++i) {
+        const float w = fast_exp2_f32(scores2[i] - m_new2);
         weights[i] = w;
         sum += w;
     }
@@ -683,6 +1036,83 @@ inline float box_max_dot_f32(const float* q, const float* kmin, const float* kma
         s += q[i] * ((q[i] > 0.0f) ? kmax[i] : kmin[i]);
     }
     return s;
+#endif
+}
+
+// Fused single-pass dot(q, km) + box_max_dot(q, kmin, kmax) with precomputed q_pos_mask.
+static inline void dot_and_box_max_f32(
+    const float* __restrict q,
+    const uint32_t* __restrict q_pos_mask,
+    const float* __restrict km,
+    const float* __restrict kmin,
+    const float* __restrict kmax,
+    uint32_t n,
+    float& out_dot,
+    float& out_box
+) noexcept {
+#if defined(NEXUS_KV_AVX2)
+    __m256 d0 = _mm256_setzero_ps(), d1 = _mm256_setzero_ps();
+    __m256 b0 = _mm256_setzero_ps(), b1 = _mm256_setzero_ps();
+    uint32_t i = 0u;
+    for (; i + 16u <= n; i += 16u) {
+        const __m256 q0 = _mm256_loadu_ps(q + i);
+        const __m256 m0 = _mm256_castsi256_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(q_pos_mask + i)));
+        d0 = _mm256_fmadd_ps(q0, _mm256_loadu_ps(km + i), d0);
+        b0 = _mm256_fmadd_ps(q0, _mm256_blendv_ps(_mm256_loadu_ps(kmin + i), _mm256_loadu_ps(kmax + i), m0), b0);
+
+        const __m256 q1 = _mm256_loadu_ps(q + i + 8u);
+        const __m256 m1 = _mm256_castsi256_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(q_pos_mask + i + 8u)));
+        d1 = _mm256_fmadd_ps(q1, _mm256_loadu_ps(km + i + 8u), d1);
+        b1 = _mm256_fmadd_ps(q1, _mm256_blendv_ps(_mm256_loadu_ps(kmin + i + 8u), _mm256_loadu_ps(kmax + i + 8u), m1), b1);
+    }
+    for (; i + 8u <= n; i += 8u) {
+        const __m256 q0 = _mm256_loadu_ps(q + i);
+        const __m256 m0 = _mm256_castsi256_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(q_pos_mask + i)));
+        d0 = _mm256_fmadd_ps(q0, _mm256_loadu_ps(km + i), d0);
+        b0 = _mm256_fmadd_ps(q0, _mm256_blendv_ps(_mm256_loadu_ps(kmin + i), _mm256_loadu_ps(kmax + i), m0), b0);
+    }
+    float ds = hsum256_ps(_mm256_add_ps(d0, d1));
+    float bs = hsum256_ps(_mm256_add_ps(b0, b1));
+    for (; i < n; ++i) {
+        const float qv = q[i];
+        ds += qv * km[i];
+        bs += qv * (q_pos_mask[i] ? kmax[i] : kmin[i]);
+    }
+    out_dot = ds;
+    out_box = bs;
+#elif defined(NEXUS_KV_NEON)
+    float32x4_t d0 = vdupq_n_f32(0.0f), d1 = vdupq_n_f32(0.0f);
+    float32x4_t b0 = vdupq_n_f32(0.0f), b1 = vdupq_n_f32(0.0f);
+    uint32_t i = 0u;
+    for (; i + 8u <= n; i += 8u) {
+        const float32x4_t q0 = vld1q_f32(q + i);
+        const uint32x4_t m0 = vld1q_u32(q_pos_mask + i);
+        d0 = vfmaq_f32(d0, q0, vld1q_f32(km + i));
+        b0 = vfmaq_f32(b0, q0, vbslq_f32(m0, vld1q_f32(kmax + i), vld1q_f32(kmin + i)));
+
+        const float32x4_t q1 = vld1q_f32(q + i + 4u);
+        const uint32x4_t m1 = vld1q_u32(q_pos_mask + i + 4u);
+        d1 = vfmaq_f32(d1, q1, vld1q_f32(km + i + 4u));
+        b1 = vfmaq_f32(b1, q1, vbslq_f32(m1, vld1q_f32(kmax + i + 4u), vld1q_f32(kmin + i + 4u)));
+    }
+    float ds = vaddvq_f32(vaddq_f32(d0, d1));
+    float bs = vaddvq_f32(vaddq_f32(b0, b1));
+    for (; i < n; ++i) {
+        const float qv = q[i];
+        ds += qv * km[i];
+        bs += qv * (q_pos_mask[i] ? kmax[i] : kmin[i]);
+    }
+    out_dot = ds;
+    out_box = bs;
+#else
+    float ds = 0.0f, bs = 0.0f;
+    for (uint32_t i = 0u; i < n; ++i) {
+        const float qv = q[i];
+        ds += qv * km[i];
+        bs += qv * (q_pos_mask[i] ? kmax[i] : kmin[i]);
+    }
+    out_dot = ds;
+    out_box = bs;
 #endif
 }
 
@@ -1070,30 +1500,32 @@ inline __m128i kv_pack4_hsum_epi32(__m256i p0, __m256i p1, __m256i p2, __m256i p
     return _mm_add_epi32(_mm256_castsi256_si128(pk), _mm256_extracti128_si256(pk, 1));
 }
 
-// Fast 4-token Q4_0 x Q8_0 dot (d=128 keeps all 4 qv YMMs resident in registers!).
+// Zero-cross-lane Q4 nibble unpack: broadcastsi128 + srli_epi16 + blend_epi32(0xF0).
+static inline __m256i kv_unpack_q4_32_avx2(__m128i raw16, __m256i v_m0f) noexcept {
+    const __m256i v_dup = _mm256_broadcastsi128_si256(raw16);
+    return _mm256_and_si256(_mm256_blend_epi32(v_dup, _mm256_srli_epi16(v_dup, 4), 0xF0), v_m0f);
+}
+
+// Fast 4-token Q4_0 x Q8_0 dot (11 YMMs max, NO [&] lambda!).
 inline void dot_q4_4tok_q8_avx2(
     const KvQueryQ8& q8,
-    const uint8_t* kp,
-    const uint16_t* ksp,
+    const uint8_t* __restrict kp,
+    const uint16_t* __restrict ksp,
     uint32_t dim,
     float out4[4]
 ) noexcept {
     const uint32_t ng = dim / kKvGroupSize;
     const size_t tok_bytes = static_cast<size_t>(dim / 2u);
-    const __m128i m0f = _mm_set1_epi8(0x0F);
+    const __m256i v_m0f = _mm256_set1_epi8(0x0F);
     const __m256i ones = _mm256_set1_epi16(1);
     __m128 acc4 = _mm_setzero_ps();
 
     for (uint32_t g = 0u; g < ng; ++g) {
         const __m256i qv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q8.qs_ptr + g * 32u));
-        const __m128i r0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kp + 0u * tok_bytes + g * 16u));
-        const __m128i r1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kp + 1u * tok_bytes + g * 16u));
-        const __m128i r2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kp + 2u * tok_bytes + g * 16u));
-        const __m128i r3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kp + 3u * tok_bytes + g * 16u));
-        const __m256i p0 = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(r0, 4), m0f), _mm_and_si128(r0, m0f)), qv), ones);
-        const __m256i p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(r1, 4), m0f), _mm_and_si128(r1, m0f)), qv), ones);
-        const __m256i p2 = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(r2, 4), m0f), _mm_and_si128(r2, m0f)), qv), ones);
-        const __m256i p3 = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(r3, 4), m0f), _mm_and_si128(r3, m0f)), qv), ones);
+        const __m256i p0 = _mm256_madd_epi16(_mm256_maddubs_epi16(kv_unpack_q4_32_avx2(_mm_loadu_si128(reinterpret_cast<const __m128i*>(kp + 0u * tok_bytes + g * 16u)), v_m0f), qv), ones);
+        const __m256i p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(kv_unpack_q4_32_avx2(_mm_loadu_si128(reinterpret_cast<const __m128i*>(kp + 1u * tok_bytes + g * 16u)), v_m0f), qv), ones);
+        const __m256i p2 = _mm256_madd_epi16(_mm256_maddubs_epi16(kv_unpack_q4_32_avx2(_mm_loadu_si128(reinterpret_cast<const __m128i*>(kp + 2u * tok_bytes + g * 16u)), v_m0f), qv), ones);
+        const __m256i p3 = _mm256_madd_epi16(_mm256_maddubs_epi16(kv_unpack_q4_32_avx2(_mm_loadu_si128(reinterpret_cast<const __m128i*>(kp + 3u * tok_bytes + g * 16u)), v_m0f), qv), ones);
         const __m128i s4 = _mm_sub_epi32(kv_pack4_hsum_epi32(p0, p1, p2, p3), _mm_set1_epi32(q8.sum8_ptr[g]));
         const __m128i h4 = _mm_set_epi16(0, 0, 0, 0,
             static_cast<int16_t>(ksp[3u * ng + g]), static_cast<int16_t>(ksp[2u * ng + g]),
@@ -1104,109 +1536,221 @@ inline void dot_q4_4tok_q8_avx2(
     _mm_storeu_ps(out4, acc4);
 }
 
+// Native batched 4-query x 2-token Q8 x Q4 K-dot for arbitrary head_dim = ng * 32 (<= 12 YMMs, 0 spills):
+// loads & unpacks each Q4 key token ONCE per group across all 4 queries.
+static inline void dot_q4_4q_2tok_q8_avx2(
+    const KvQueryQ8& q0,
+    const KvQueryQ8& q1,
+    const KvQueryQ8& q2,
+    const KvQueryQ8& q3,
+    const uint8_t* __restrict k0,
+    const uint8_t* __restrict k1,
+    const uint16_t* __restrict ks0,
+    const uint16_t* __restrict ks1,
+    uint32_t ng,
+    float out[4][2]
+) noexcept {
+    const __m256i v_m0f = _mm256_set1_epi8(0x0F);
+    const __m256i ones = _mm256_set1_epi16(1);
+
+    __m128 acc0 = _mm_setzero_ps(), acc1 = _mm_setzero_ps();
+    __m128 acc2 = _mm_setzero_ps(), acc3 = _mm_setzero_ps();
+
+    for (uint32_t g = 0u; g < ng; ++g) {
+        const __m256i ku0 = kv_unpack_q4_32_avx2(_mm_loadu_si128(reinterpret_cast<const __m128i*>(k0 + g * 16u)), v_m0f);
+        const __m256i ku1 = kv_unpack_q4_32_avx2(_mm_loadu_si128(reinterpret_cast<const __m128i*>(k1 + g * 16u)), v_m0f);
+        const __m128 ksc01 = _mm_setr_ps(fp16_to_f32(ks0[g]), fp16_to_f32(ks1[g]), 0.0f, 0.0f);
+        const uint32_t g32 = g * 32u;
+
+        {
+            const __m256i qv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q0.qs_ptr + g32));
+            const __m256i p0 = _mm256_madd_epi16(_mm256_maddubs_epi16(ku0, qv), ones);
+            const __m256i p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(ku1, qv), ones);
+            const __m256i p01 = _mm256_add_epi32(_mm256_unpacklo_epi32(p0, p1), _mm256_unpackhi_epi32(p0, p1));
+            const __m128i h128 = _mm_add_epi32(_mm256_castsi256_si128(p01), _mm256_extracti128_si256(p01, 1));
+            const __m128i tot = _mm_sub_epi32(_mm_add_epi32(h128, _mm_srli_si128(h128, 8)), _mm_set1_epi32(q0.sum8_ptr[g]));
+            acc0 = _mm_fmadd_ps(_mm_cvtepi32_ps(tot), _mm_mul_ps(ksc01, _mm_set1_ps(q0.d_ptr[g])), acc0);
+        }
+        {
+            const __m256i qv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q1.qs_ptr + g32));
+            const __m256i p0 = _mm256_madd_epi16(_mm256_maddubs_epi16(ku0, qv), ones);
+            const __m256i p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(ku1, qv), ones);
+            const __m256i p01 = _mm256_add_epi32(_mm256_unpacklo_epi32(p0, p1), _mm256_unpackhi_epi32(p0, p1));
+            const __m128i h128 = _mm_add_epi32(_mm256_castsi256_si128(p01), _mm256_extracti128_si256(p01, 1));
+            const __m128i tot = _mm_sub_epi32(_mm_add_epi32(h128, _mm_srli_si128(h128, 8)), _mm_set1_epi32(q1.sum8_ptr[g]));
+            acc1 = _mm_fmadd_ps(_mm_cvtepi32_ps(tot), _mm_mul_ps(ksc01, _mm_set1_ps(q1.d_ptr[g])), acc1);
+        }
+        {
+            const __m256i qv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q2.qs_ptr + g32));
+            const __m256i p0 = _mm256_madd_epi16(_mm256_maddubs_epi16(ku0, qv), ones);
+            const __m256i p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(ku1, qv), ones);
+            const __m256i p01 = _mm256_add_epi32(_mm256_unpacklo_epi32(p0, p1), _mm256_unpackhi_epi32(p0, p1));
+            const __m128i h128 = _mm_add_epi32(_mm256_castsi256_si128(p01), _mm256_extracti128_si256(p01, 1));
+            const __m128i tot = _mm_sub_epi32(_mm_add_epi32(h128, _mm_srli_si128(h128, 8)), _mm_set1_epi32(q2.sum8_ptr[g]));
+            acc2 = _mm_fmadd_ps(_mm_cvtepi32_ps(tot), _mm_mul_ps(ksc01, _mm_set1_ps(q2.d_ptr[g])), acc2);
+        }
+        {
+            const __m256i qv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q3.qs_ptr + g32));
+            const __m256i p0 = _mm256_madd_epi16(_mm256_maddubs_epi16(ku0, qv), ones);
+            const __m256i p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(ku1, qv), ones);
+            const __m256i p01 = _mm256_add_epi32(_mm256_unpacklo_epi32(p0, p1), _mm256_unpackhi_epi32(p0, p1));
+            const __m128i h128 = _mm_add_epi32(_mm256_castsi256_si128(p01), _mm256_extracti128_si256(p01, 1));
+            const __m128i tot = _mm_sub_epi32(_mm_add_epi32(h128, _mm_srli_si128(h128, 8)), _mm_set1_epi32(q3.sum8_ptr[g]));
+            acc3 = _mm_fmadd_ps(_mm_cvtepi32_ps(tot), _mm_mul_ps(ksc01, _mm_set1_ps(q3.d_ptr[g])), acc3);
+        }
+    }
+    out[0][0] = _mm_cvtss_f32(acc0); out[0][1] = _mm_cvtss_f32(_mm_shuffle_ps(acc0, acc0, _MM_SHUFFLE(1, 1, 1, 1)));
+    out[1][0] = _mm_cvtss_f32(acc1); out[1][1] = _mm_cvtss_f32(_mm_shuffle_ps(acc1, acc1, _MM_SHUFFLE(1, 1, 1, 1)));
+    out[2][0] = _mm_cvtss_f32(acc2); out[2][1] = _mm_cvtss_f32(_mm_shuffle_ps(acc2, acc2, _MM_SHUFFLE(1, 1, 1, 1)));
+    out[3][0] = _mm_cvtss_f32(acc3); out[3][1] = _mm_cvtss_f32(_mm_shuffle_ps(acc3, acc3, _MM_SHUFFLE(1, 1, 1, 1)));
+}
+
+// Native batched 4-query Q4 V accumulate for arbitrary head_dim = ng * 32 (<= 13 YMMs, 0 spills):
+// dequantizes each Q4 V token ONCE in-register and fmadds into o0..o3 (zero tl_v_tile blowup!).
+static inline void accum_q4_4q_tile_avx2(
+    float* __restrict o0,
+    float* __restrict o1,
+    float* __restrict o2,
+    float* __restrict o3,
+    const float* __restrict w0,
+    const float* __restrict w1,
+    const float* __restrict w2,
+    const float* __restrict w3,
+    const uint8_t* __restrict vp,
+    const uint16_t* __restrict vsp,
+    uint32_t tlen,
+    uint32_t ng
+) noexcept {
+    const __m128i m0f = _mm_set1_epi8(0x0F);
+    const __m128i c8 = _mm_set1_epi8(8);
+    const size_t tok_bytes = static_cast<size_t>(ng) * 16u;
+    for (uint32_t g = 0u; g < ng; ++g) {
+        const uint32_t g16 = g * 16u;
+        for (uint32_t h = 0u; h < 2u; ++h) {
+            const uint32_t off = g * 32u + h * 16u;
+            __m256 a0l = _mm256_loadu_ps(o0 + off), a0h = _mm256_loadu_ps(o0 + off + 8u);
+            __m256 a1l = _mm256_loadu_ps(o1 + off), a1h = _mm256_loadu_ps(o1 + off + 8u);
+            __m256 a2l = _mm256_loadu_ps(o2 + off), a2h = _mm256_loadu_ps(o2 + off + 8u);
+            __m256 a3l = _mm256_loadu_ps(o3 + off), a3h = _mm256_loadu_ps(o3 + off + 8u);
+            for (uint32_t t = 0u; t < tlen; ++t) {
+                const uint8_t* vt = vp + static_cast<size_t>(t) * tok_bytes + g16;
+                if (h == 0u && t + 4u < tlen) {
+                    _mm_prefetch(reinterpret_cast<const char*>(vt + 4u * tok_bytes), _MM_HINT_T0);
+                }
+                const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(vt));
+                const __m128i sub = (h == 0u)
+                    ? _mm_sub_epi8(_mm_and_si128(raw, m0f), c8)
+                    : _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(raw, 4), m0f), c8);
+                const __m256 vl = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(sub));
+                const __m256 vh = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(sub, 8)));
+                const float sc = fp16_to_f32(vsp[static_cast<size_t>(t) * ng + g]);
+                __m256 vw = _mm256_set1_ps(w0[t] * sc); a0l = _mm256_fmadd_ps(vw, vl, a0l); a0h = _mm256_fmadd_ps(vw, vh, a0h);
+                vw = _mm256_set1_ps(w1[t] * sc);        a1l = _mm256_fmadd_ps(vw, vl, a1l); a1h = _mm256_fmadd_ps(vw, vh, a1h);
+                vw = _mm256_set1_ps(w2[t] * sc);        a2l = _mm256_fmadd_ps(vw, vl, a2l); a2h = _mm256_fmadd_ps(vw, vh, a2h);
+                vw = _mm256_set1_ps(w3[t] * sc);        a3l = _mm256_fmadd_ps(vw, vl, a3l); a3h = _mm256_fmadd_ps(vw, vh, a3h);
+            }
+            _mm256_storeu_ps(o0 + off, a0l); _mm256_storeu_ps(o0 + off + 8u, a0h);
+            _mm256_storeu_ps(o1 + off, a1l); _mm256_storeu_ps(o1 + off + 8u, a1h);
+            _mm256_storeu_ps(o2 + off, a2l); _mm256_storeu_ps(o2 + off + 8u, a2h);
+            _mm256_storeu_ps(o3 + off, a3l); _mm256_storeu_ps(o3 + off + 8u, a3h);
+        }
+    }
+}
+
+// Rewritten WITHOUT [&] lambda capturing YMMs (<= 11 YMMs, 0 spills):
+// processes 1 group g at a time across 4 tokens using broadcastsi128 + blend_epi32(0xF0).
 inline void dot_q4_tile_q8_avx2(
     const KvQueryQ8& q8,
-    const uint8_t* kp,
-    const uint16_t* ksp,
+    const uint8_t* __restrict kp,
+    const uint16_t* __restrict ksp,
     uint32_t tlen,
     uint32_t dim,
-    float* scores,
+    float* __restrict scores,
     float& m_tile
 ) noexcept {
     const uint32_t ng = dim / kKvGroupSize;
     const size_t tok_bytes = static_cast<size_t>(dim / 2u);
-    const __m128i m0f = _mm_set1_epi8(0x0F);
+    const __m256i v_m0f = _mm256_set1_epi8(0x0F);
     const __m256i ones = _mm256_set1_epi16(1);
 
-    // Register-resident specialization for head_dim == 128 (4 Q8_0 YMMs across all tlen tokens).
-    if (ng == 4u) {
-        const __m256i qv0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q8.qs_ptr + 0u));
+    const uint32_t t4_end = tlen & ~3u;
+    __m128 vmax = _mm_set1_ps(m_tile);
+    if (dim == 128u && ng == 4u) {
+        // Flipped t4-outer, g=0..3 inner loop: single __m128 acc in regs (0 scores store-load stalls!).
+        const __m256i qv0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q8.qs_ptr +  0u));
         const __m256i qv1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q8.qs_ptr + 32u));
         const __m256i qv2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q8.qs_ptr + 64u));
         const __m256i qv3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q8.qs_ptr + 96u));
-        const __m128i s8_0 = _mm_set1_epi32(q8.sum8_ptr[0]);
-        const __m128i s8_1 = _mm_set1_epi32(q8.sum8_ptr[1]);
-        const __m128i s8_2 = _mm_set1_epi32(q8.sum8_ptr[2]);
-        const __m128i s8_3 = _mm_set1_epi32(q8.sum8_ptr[3]);
-        const __m128 d0 = _mm_set1_ps(q8.d_ptr[0]);
-        const __m128 d1 = _mm_set1_ps(q8.d_ptr[1]);
-        const __m128 d2 = _mm_set1_ps(q8.d_ptr[2]);
-        const __m128 d3 = _mm_set1_ps(q8.d_ptr[3]);
-        __m128 vmax = _mm_set1_ps(m_tile);
-        uint32_t t = 0u;
-        for (; t + 4u <= tlen; t += 4u) {
+        const __m256i qva[4] = {qv0, qv1, qv2, qv3};
+        for (uint32_t t = 0u; t < t4_end; t += 4u) {
+            if (t + 11u < t4_end) {
+                const uint8_t* kp_pf = kp + static_cast<size_t>(t + 8u) * 64u;
+                _mm_prefetch(reinterpret_cast<const char*>(kp_pf +   0u), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(kp_pf +  64u), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(kp_pf + 128u), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(kp_pf + 192u), _MM_HINT_T0);
+            }
             const uint8_t* k0 = kp + static_cast<size_t>(t) * 64u;
             const uint16_t* sc0 = ksp + static_cast<size_t>(t) * 4u;
-            if (t + 8u < tlen) {
-                _mm_prefetch(reinterpret_cast<const char*>(k0 + 8u * 64u), _MM_HINT_T0);
-            }
-            auto grp4 = [&](uint32_t g, __m256i qv, __m128i vs8, __m128 vd) noexcept -> __m128 {
-                const __m128i r0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(k0 + 0u * 64u + g * 16u));
-                const __m128i r1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(k0 + 1u * 64u + g * 16u));
-                const __m128i r2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(k0 + 2u * 64u + g * 16u));
-                const __m128i r3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(k0 + 3u * 64u + g * 16u));
-                const __m256i p0 = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(r0, 4), m0f), _mm_and_si128(r0, m0f)), qv), ones);
-                const __m256i p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(r1, 4), m0f), _mm_and_si128(r1, m0f)), qv), ones);
-                const __m256i p2 = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(r2, 4), m0f), _mm_and_si128(r2, m0f)), qv), ones);
-                const __m256i p3 = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(r3, 4), m0f), _mm_and_si128(r3, m0f)), qv), ones);
-                const __m128i s4 = _mm_sub_epi32(kv_pack4_hsum_epi32(p0, p1, p2, p3), vs8);
+            __m128 acc = _mm_setzero_ps();
+            for (uint32_t g = 0u; g < 4u; ++g) {
+                const uint32_t g16 = g * 16u;
+                const __m256i qv = qva[g];
+                const __m256i p0 = _mm256_madd_epi16(_mm256_maddubs_epi16(kv_unpack_q4_32_avx2(_mm_loadu_si128(reinterpret_cast<const __m128i*>(k0 +   0u + g16)), v_m0f), qv), ones);
+                const __m256i p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(kv_unpack_q4_32_avx2(_mm_loadu_si128(reinterpret_cast<const __m128i*>(k0 +  64u + g16)), v_m0f), qv), ones);
+                const __m256i p2 = _mm256_madd_epi16(_mm256_maddubs_epi16(kv_unpack_q4_32_avx2(_mm_loadu_si128(reinterpret_cast<const __m128i*>(k0 + 128u + g16)), v_m0f), qv), ones);
+                const __m256i p3 = _mm256_madd_epi16(_mm256_maddubs_epi16(kv_unpack_q4_32_avx2(_mm_loadu_si128(reinterpret_cast<const __m128i*>(k0 + 192u + g16)), v_m0f), qv), ones);
+                const __m128i s4 = _mm_sub_epi32(kv_pack4_hsum_epi32(p0, p1, p2, p3), _mm_set1_epi32(q8.sum8_ptr[g]));
                 const __m128i h4 = _mm_set_epi16(0, 0, 0, 0,
                     static_cast<int16_t>(sc0[12u + g]), static_cast<int16_t>(sc0[8u + g]),
-                    static_cast<int16_t>(sc0[4u + g]),  static_cast<int16_t>(sc0[g]));
-                return _mm_mul_ps(_mm_cvtepi32_ps(s4), _mm_mul_ps(_mm_cvtph_ps(h4), vd));
-            };
-            const __m128 res = _mm_add_ps(
-                _mm_add_ps(grp4(0u, qv0, s8_0, d0), grp4(1u, qv1, s8_1, d1)),
-                _mm_add_ps(grp4(2u, qv2, s8_2, d2), grp4(3u, qv3, s8_3, d3)));
-            _mm_storeu_ps(scores + t, res);
-            vmax = _mm_max_ps(vmax, res);
+                    static_cast<int16_t>(sc0[ 4u + g]), static_cast<int16_t>(sc0[0u + g]));
+                acc = _mm_fmadd_ps(_mm_cvtepi32_ps(s4), _mm_mul_ps(_mm_cvtph_ps(h4), _mm_set1_ps(q8.d_ptr[g])), acc);
+            }
+            _mm_storeu_ps(scores + t, acc);
+            vmax = _mm_max_ps(vmax, acc);
         }
-        vmax = _mm_max_ps(vmax, _mm_shuffle_ps(vmax, vmax, _MM_SHUFFLE(2, 3, 0, 1)));
-        vmax = _mm_max_ps(vmax, _mm_shuffle_ps(vmax, vmax, _MM_SHUFFLE(1, 0, 3, 2)));
-        m_tile = _mm_cvtss_f32(vmax);
-        for (; t < tlen; ++t) {
-            const uint8_t* kt = kp + static_cast<size_t>(t) * 64u;
-            const uint16_t* sct = ksp + static_cast<size_t>(t) * 4u;
-            const __m128 ks4 = _mm_cvtph_ps(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(sct)));
-            float ks[4];
-            _mm_storeu_ps(ks, ks4);
-            const __m256i r0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(kt + 0u));
-            const __m256i r1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(kt + 32u));
-            auto dot1 = [&](const __m128i raw, __m256i qv, int32_t s8, float ksd) noexcept -> float {
-                const __m256i p = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(raw, 4), m0f), _mm_and_si128(raw, m0f)), qv), ones);
-                const __m128i s128 = _mm_add_epi32(_mm256_castsi256_si128(p), _mm256_extracti128_si256(p, 1));
-                const __m128i s64 = _mm_add_epi32(s128, _mm_unpackhi_epi64(s128, s128));
-                const int32_t tot = _mm_cvtsi128_si32(_mm_add_epi32(s64, _mm_shuffle_epi32(s64, _MM_SHUFFLE(2, 3, 0, 1)))) - s8;
-                return static_cast<float>(tot) * ksd;
-            };
-            const float sc =
-                dot1(_mm256_castsi256_si128(r0), qv0, q8.sum8_ptr[0], ks[0] * q8.d_ptr[0]) +
-                dot1(_mm256_extracti128_si256(r0, 1), qv1, q8.sum8_ptr[1], ks[1] * q8.d_ptr[1]) +
-                dot1(_mm256_castsi256_si128(r1), qv2, q8.sum8_ptr[2], ks[2] * q8.d_ptr[2]) +
-                dot1(_mm256_extracti128_si256(r1, 1), qv3, q8.sum8_ptr[3], ks[3] * q8.d_ptr[3]);
-            scores[t] = sc;
-            if (sc > m_tile) m_tile = sc;
+    } else {
+        for (uint32_t t = 0u; t < t4_end; t += 4u) {
+            _mm_storeu_ps(scores + t, _mm_setzero_ps());
         }
-        return;
+        for (uint32_t g = 0u; g < ng; ++g) {
+            const __m256i qv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q8.qs_ptr + g * 32u));
+            const __m128i vs8 = _mm_set1_epi32(q8.sum8_ptr[g]);
+            const __m128 vd = _mm_set1_ps(q8.d_ptr[g]);
+            const uint32_t g16 = g * 16u;
+            for (uint32_t t = 0u; t < t4_end; t += 4u) {
+                const uint8_t* k0 = kp + static_cast<size_t>(t) * tok_bytes + g16;
+                const uint16_t* sc0 = ksp + static_cast<size_t>(t) * ng + g;
+                if (g == 0u && t + 8u < t4_end) {
+                    _mm_prefetch(reinterpret_cast<const char*>(k0 + 8u * tok_bytes), _MM_HINT_T0);
+                }
+                const __m256i p0 = _mm256_madd_epi16(_mm256_maddubs_epi16(kv_unpack_q4_32_avx2(_mm_loadu_si128(reinterpret_cast<const __m128i*>(k0 + 0u * tok_bytes)), v_m0f), qv), ones);
+                const __m256i p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(kv_unpack_q4_32_avx2(_mm_loadu_si128(reinterpret_cast<const __m128i*>(k0 + 1u * tok_bytes)), v_m0f), qv), ones);
+                const __m256i p2 = _mm256_madd_epi16(_mm256_maddubs_epi16(kv_unpack_q4_32_avx2(_mm_loadu_si128(reinterpret_cast<const __m128i*>(k0 + 2u * tok_bytes)), v_m0f), qv), ones);
+                const __m256i p3 = _mm256_madd_epi16(_mm256_maddubs_epi16(kv_unpack_q4_32_avx2(_mm_loadu_si128(reinterpret_cast<const __m128i*>(k0 + 3u * tok_bytes)), v_m0f), qv), ones);
+                const __m128i s4 = _mm_sub_epi32(kv_pack4_hsum_epi32(p0, p1, p2, p3), vs8);
+                const __m128i h4 = _mm_set_epi16(0, 0, 0, 0,
+                    static_cast<int16_t>(sc0[3u * ng]), static_cast<int16_t>(sc0[2u * ng]),
+                    static_cast<int16_t>(sc0[1u * ng]), static_cast<int16_t>(sc0[0u * ng]));
+                const __m128 acc = _mm_fmadd_ps(_mm_cvtepi32_ps(s4), _mm_mul_ps(_mm_cvtph_ps(h4), vd), _mm_loadu_ps(scores + t));
+                _mm_storeu_ps(scores + t, acc);
+            }
+        }
+        for (uint32_t t = 0u; t < t4_end; t += 4u) {
+            vmax = _mm_max_ps(vmax, _mm_loadu_ps(scores + t));
+        }
     }
+    vmax = _mm_max_ps(vmax, _mm_shuffle_ps(vmax, vmax, _MM_SHUFFLE(2, 3, 0, 1)));
+    vmax = _mm_max_ps(vmax, _mm_shuffle_ps(vmax, vmax, _MM_SHUFFLE(1, 0, 3, 2)));
+    m_tile = _mm_cvtss_f32(vmax);
 
-    uint32_t t = 0u;
-    for (; t + 4u <= tlen; t += 4u) {
-        float tmp4[4];
-        dot_q4_4tok_q8_avx2(q8, kp + static_cast<size_t>(t) * tok_bytes, ksp + static_cast<size_t>(t) * ng, dim, tmp4);
-        for (uint32_t k = 0u; k < 4u; ++k) {
-            scores[t + k] = tmp4[k];
-            if (tmp4[k] > m_tile) m_tile = tmp4[k];
-        }
-    }
-    for (; t < tlen; ++t) {
+    for (uint32_t t = t4_end; t < tlen; ++t) {
         const uint8_t* kt = kp + static_cast<size_t>(t) * tok_bytes;
         const uint16_t* sct = ksp + static_cast<size_t>(t) * ng;
         float sc = 0.0f;
         for (uint32_t g = 0u; g < ng; ++g) {
-            const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kt + g * 16u));
             const __m256i qv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q8.qs_ptr + g * 32u));
-            const __m256i p = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(raw, 4), m0f), _mm_and_si128(raw, m0f)), qv), ones);
+            const __m256i p = _mm256_madd_epi16(_mm256_maddubs_epi16(kv_unpack_q4_32_avx2(_mm_loadu_si128(reinterpret_cast<const __m128i*>(kt + g * 16u)), v_m0f), qv), ones);
             const __m128i s128 = _mm_add_epi32(_mm256_castsi256_si128(p), _mm256_extracti128_si256(p, 1));
             const __m128i s64 = _mm_add_epi32(s128, _mm_unpackhi_epi64(s128, s128));
             const int32_t tot = _mm_cvtsi128_si32(_mm_add_epi32(s64, _mm_shuffle_epi32(s64, _MM_SHUFFLE(2, 3, 0, 1)))) - q8.sum8_ptr[g];
@@ -1217,13 +1761,12 @@ inline void dot_q4_tile_q8_avx2(
     }
 }
 
-// Interchanged Q4_0 V-accum: for (g) outer, o0..o3 held in 4 YMMs across the 64-token Flash tile,
-// dead alpha branch dropped, 4 v_scales vectorized via _mm_cvtph_ps.
+// 2-pass 64-float Q4_0 V-accum (g2 = 0, 2, 8 accs o0..o7, 14 YMMs, 0 store-forwarding stalls!).
 inline void accum_q4_tile_avx2(
-    float* o_acc,
-    const float* weights,
-    const uint8_t* vp,
-    const uint16_t* vsp,
+    float* __restrict o_acc,
+    const float* __restrict weights,
+    const uint8_t* __restrict vp,
+    const uint16_t* __restrict vsp,
     uint32_t tlen,
     uint32_t dim
 ) noexcept {
@@ -1232,48 +1775,68 @@ inline void accum_q4_tile_avx2(
     const __m128i m0f = _mm_set1_epi8(0x0F);
     const __m128i c8 = _mm_set1_epi8(8);
 
-    for (uint32_t g = 0u; g < ng; ++g) {
-        float* og = o_acc + g * 32u;
-        __m256 o0 = _mm256_loadu_ps(og + 0);
-        __m256 o1 = _mm256_loadu_ps(og + 8);
-        __m256 o2 = _mm256_loadu_ps(og + 16);
-        __m256 o3 = _mm256_loadu_ps(og + 24);
-        const uint32_t g16 = g * 16u;
-        uint32_t t = 0u;
-        for (; t + 4u <= tlen; t += 4u) {
-            const __m128i hv = _mm_set_epi16(0, 0, 0, 0,
-                static_cast<int16_t>(vsp[static_cast<size_t>(t + 3u) * ng + g]),
-                static_cast<int16_t>(vsp[static_cast<size_t>(t + 2u) * ng + g]),
-                static_cast<int16_t>(vsp[static_cast<size_t>(t + 1u) * ng + g]),
-                static_cast<int16_t>(vsp[static_cast<size_t>(t + 0u) * ng + g]));
-            const __m128 ws4 = _mm_mul_ps(_mm_loadu_ps(weights + t), _mm_cvtph_ps(hv));
-            float ws[4];
-            _mm_storeu_ps(ws, ws4);
-            for (uint32_t k = 0u; k < 4u; ++k) {
-                const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(vp + static_cast<size_t>(t + k) * tok_bytes + g16));
+    uint32_t g2 = 0u;
+    for (; g2 + 2u <= ng; g2 += 2u) {
+        float* og = o_acc + g2 * 32u;
+        __m256 o0 = _mm256_loadu_ps(og +  0u), o1 = _mm256_loadu_ps(og +  8u);
+        __m256 o2 = _mm256_loadu_ps(og + 16u), o3 = _mm256_loadu_ps(og + 24u);
+        __m256 o4 = _mm256_loadu_ps(og + 32u), o5 = _mm256_loadu_ps(og + 40u);
+        __m256 o6 = _mm256_loadu_ps(og + 48u), o7 = _mm256_loadu_ps(og + 56u);
+        const uint32_t g16 = g2 * 16u;
+        for (uint32_t t = 0u; t < tlen; ++t) {
+            const uint8_t* vt = vp + static_cast<size_t>(t) * tok_bytes + g16;
+            if (t + 4u < tlen) {
+                _mm_prefetch(reinterpret_cast<const char*>(vt + 4u * tok_bytes), _MM_HINT_T0);
+            }
+            const __m128i hv = (g2 + 4u <= ng)
+                ? _mm_loadl_epi64(reinterpret_cast<const __m128i*>(vsp + static_cast<size_t>(t) * ng + g2))
+                : _mm_cvtsi32_si128(static_cast<int>(
+                    static_cast<uint32_t>(vsp[static_cast<size_t>(t) * ng + g2]) |
+                    (static_cast<uint32_t>(vsp[static_cast<size_t>(t) * ng + g2 + 1u]) << 16)));
+            const __m128 ws2 = _mm_mul_ps(_mm_set1_ps(weights[t]), _mm_cvtph_ps(hv));
+            const __m256 ws0 = _mm256_broadcastss_ps(ws2);
+            const __m256 ws1 = _mm256_broadcastss_ps(_mm_shuffle_ps(ws2, ws2, _MM_SHUFFLE(1, 1, 1, 1)));
+            {
+                const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(vt));
                 const __m128i lo = _mm_sub_epi8(_mm_and_si128(raw, m0f), c8);
                 const __m128i hi = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(raw, 4), m0f), c8);
-                const __m256 wsv = _mm256_set1_ps(ws[k]);
-                o0 = _mm256_fmadd_ps(wsv, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo)), o0);
-                o1 = _mm256_fmadd_ps(wsv, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo, 8))), o1);
-                o2 = _mm256_fmadd_ps(wsv, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi)), o2);
-                o3 = _mm256_fmadd_ps(wsv, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi, 8))), o3);
+                o0 = _mm256_fmadd_ps(ws0, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo)), o0);
+                o1 = _mm256_fmadd_ps(ws0, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo, 8))), o1);
+                o2 = _mm256_fmadd_ps(ws0, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi)), o2);
+                o3 = _mm256_fmadd_ps(ws0, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi, 8))), o3);
+            }
+            {
+                const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(vt + 16u));
+                const __m128i lo = _mm_sub_epi8(_mm_and_si128(raw, m0f), c8);
+                const __m128i hi = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(raw, 4), m0f), c8);
+                o4 = _mm256_fmadd_ps(ws1, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo)), o4);
+                o5 = _mm256_fmadd_ps(ws1, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo, 8))), o5);
+                o6 = _mm256_fmadd_ps(ws1, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi)), o6);
+                o7 = _mm256_fmadd_ps(ws1, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi, 8))), o7);
             }
         }
-        for (; t < tlen; ++t) {
+        _mm256_storeu_ps(og +  0u, o0); _mm256_storeu_ps(og +  8u, o1);
+        _mm256_storeu_ps(og + 16u, o2); _mm256_storeu_ps(og + 24u, o3);
+        _mm256_storeu_ps(og + 32u, o4); _mm256_storeu_ps(og + 40u, o5);
+        _mm256_storeu_ps(og + 48u, o6); _mm256_storeu_ps(og + 56u, o7);
+    }
+    for (; g2 < ng; ++g2) {
+        float* og = o_acc + g2 * 32u;
+        __m256 o0 = _mm256_loadu_ps(og + 0u),  o1 = _mm256_loadu_ps(og + 8u);
+        __m256 o2 = _mm256_loadu_ps(og + 16u), o3 = _mm256_loadu_ps(og + 24u);
+        const uint32_t g16 = g2 * 16u;
+        for (uint32_t t = 0u; t < tlen; ++t) {
             const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(vp + static_cast<size_t>(t) * tok_bytes + g16));
             const __m128i lo = _mm_sub_epi8(_mm_and_si128(raw, m0f), c8);
             const __m128i hi = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(raw, 4), m0f), c8);
-            const __m256 wsv = _mm256_set1_ps(weights[t] * fp16_to_f32(vsp[static_cast<size_t>(t) * ng + g]));
+            const __m256 wsv = _mm256_set1_ps(weights[t] * fp16_to_f32(vsp[static_cast<size_t>(t) * ng + g2]));
             o0 = _mm256_fmadd_ps(wsv, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo)), o0);
             o1 = _mm256_fmadd_ps(wsv, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo, 8))), o1);
             o2 = _mm256_fmadd_ps(wsv, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi)), o2);
             o3 = _mm256_fmadd_ps(wsv, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi, 8))), o3);
         }
-        _mm256_storeu_ps(og + 0, o0);
-        _mm256_storeu_ps(og + 8, o1);
-        _mm256_storeu_ps(og + 16, o2);
-        _mm256_storeu_ps(og + 24, o3);
+        _mm256_storeu_ps(og + 0u, o0);  _mm256_storeu_ps(og + 8u, o1);
+        _mm256_storeu_ps(og + 16u, o2); _mm256_storeu_ps(og + 24u, o3);
     }
 }
 
@@ -1516,8 +2079,574 @@ inline void online_accum_q8_f32(
 #endif
 }
 
-// Shared hybrid prune helper supporting optional partial page lengths & indirect page_table.
-int32_t cert_prune_pages_impl(
+#if defined(NEXUS_KV_NEON)
+static inline void quantize_kv_query_q8_neon(const float* q_eff, uint32_t dim, float inv_sqrt_d, KvQueryQ8& out) noexcept {
+    const uint32_t ng = dim / kKvGroupSize;
+    int8_t* qdst = out.qs;
+    float* ddst = out.d_scaled;
+    int32_t* sdst = out.sum8;
+    if (dim > 256u) {
+        out.qs_dyn.resize(dim);
+        out.d_dyn.resize(ng);
+        out.sum8_dyn.resize(ng);
+        qdst = out.qs_dyn.data();
+        ddst = out.d_dyn.data();
+        sdst = out.sum8_dyn.data();
+    }
+    out.qs_ptr = qdst;
+    out.d_ptr = ddst;
+    out.sum8_ptr = sdst;
+    const int32x4_t vmin = vdupq_n_s32(-127);
+    const int32x4_t vmax = vdupq_n_s32(127);
+    for (uint32_t g = 0u; g < ng; ++g) {
+        const float* src = q_eff + g * 32u;
+        int8_t* dst = qdst + g * 32u;
+        float32x4_t mv = vmaxq_f32(
+            vmaxq_f32(vabsq_f32(vld1q_f32(src + 0)),  vabsq_f32(vld1q_f32(src + 4))),
+            vmaxq_f32(vabsq_f32(vld1q_f32(src + 8)),  vabsq_f32(vld1q_f32(src + 12))));
+        mv = vmaxq_f32(mv, vmaxq_f32(
+            vmaxq_f32(vabsq_f32(vld1q_f32(src + 16)), vabsq_f32(vld1q_f32(src + 20))),
+            vmaxq_f32(vabsq_f32(vld1q_f32(src + 24)), vabsq_f32(vld1q_f32(src + 28)))));
+        const float amax = vmaxvq_f32(mv);
+        const float d = amax / 127.0f;
+        const float inv_d = (d > 0.0f) ? (1.0f / d) : 0.0f;
+        const float32x4_t vin = vdupq_n_f32(inv_d);
+        int32x4_t i0 = vmaxq_s32(vmin, vminq_s32(vmax, vcvtnq_s32_f32(vmulq_f32(vld1q_f32(src + 0),  vin))));
+        int32x4_t i1 = vmaxq_s32(vmin, vminq_s32(vmax, vcvtnq_s32_f32(vmulq_f32(vld1q_f32(src + 4),  vin))));
+        int32x4_t i2 = vmaxq_s32(vmin, vminq_s32(vmax, vcvtnq_s32_f32(vmulq_f32(vld1q_f32(src + 8),  vin))));
+        int32x4_t i3 = vmaxq_s32(vmin, vminq_s32(vmax, vcvtnq_s32_f32(vmulq_f32(vld1q_f32(src + 12), vin))));
+        int32x4_t i4 = vmaxq_s32(vmin, vminq_s32(vmax, vcvtnq_s32_f32(vmulq_f32(vld1q_f32(src + 16), vin))));
+        int32x4_t i5 = vmaxq_s32(vmin, vminq_s32(vmax, vcvtnq_s32_f32(vmulq_f32(vld1q_f32(src + 20), vin))));
+        int32x4_t i6 = vmaxq_s32(vmin, vminq_s32(vmax, vcvtnq_s32_f32(vmulq_f32(vld1q_f32(src + 24), vin))));
+        int32x4_t i7 = vmaxq_s32(vmin, vminq_s32(vmax, vcvtnq_s32_f32(vmulq_f32(vld1q_f32(src + 28), vin))));
+        const int32x4_t ssum = vaddq_s32(vaddq_s32(vaddq_s32(i0, i1), vaddq_s32(i2, i3)),
+                                         vaddq_s32(vaddq_s32(i4, i5), vaddq_s32(i6, i7)));
+        const int16x8_t p01 = vcombine_s16(vqmovn_s32(i0), vqmovn_s32(i1));
+        const int16x8_t p23 = vcombine_s16(vqmovn_s32(i2), vqmovn_s32(i3));
+        const int16x8_t p45 = vcombine_s16(vqmovn_s32(i4), vqmovn_s32(i5));
+        const int16x8_t p67 = vcombine_s16(vqmovn_s32(i6), vqmovn_s32(i7));
+        vst1q_s8(dst + 0,  vcombine_s8(vqmovn_s16(p01), vqmovn_s16(p23)));
+        vst1q_s8(dst + 16, vcombine_s8(vqmovn_s16(p45), vqmovn_s16(p67)));
+        ddst[g] = d * inv_sqrt_d;
+        sdst[g] = vaddvq_s32(ssum) * 8;
+    }
+}
+
+static inline void prefetch_kv_ro(const void* ptr) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_prefetch(ptr, 0, 0);
+#elif defined(_MSC_VER) && defined(_M_ARM64)
+    __prefetch(ptr);
+#else
+    (void)ptr;
+#endif
+}
+
+static inline float fp16_load_neon(const uint16_t* p) noexcept {
+#if defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) && !defined(_MSC_VER)
+    __fp16 hf;
+    std::memcpy(&hf, p, sizeof(hf));
+    return static_cast<float>(hf);
+#else
+    return fp16_to_f32(*p);
+#endif
+}
+
+static inline int32_t dot_q4_32_u4_neon(uint8x16_t raw, uint8x16_t m0f, int8x16_t x0, int8x16_t x1) noexcept {
+    // Nibbles [0..15] fit in signed int8 without subtracting 8 (exact with -sum8 correction).
+    const int8x16_t w0 = vreinterpretq_s8_u8(vandq_u8(raw, m0f));
+    const int8x16_t w1 = vreinterpretq_s8_u8(vshrq_n_u8(raw, 4));
+#if defined(__ARM_FEATURE_DOTPROD)
+    int32x4_t acc = vdotq_s32(vdupq_n_s32(0), w0, x0);
+    return vaddvq_s32(vdotq_s32(acc, w1, x1));
+#else
+    int16x8_t p0 = vmull_s8(vget_low_s8(w0), vget_low_s8(x0));
+    p0 = vmlal_s8(p0, vget_high_s8(w0), vget_high_s8(x0));
+    int16x8_t p1 = vmull_s8(vget_low_s8(w1), vget_low_s8(x1));
+    p1 = vmlal_s8(p1, vget_high_s8(w1), vget_high_s8(x1));
+    return vaddvq_s32(vaddq_s32(vpaddlq_s16(p0), vpaddlq_s16(p1)));
+#endif
+}
+
+// ARM64 NEON Q8xQ4 tile dot (zero-bias unsigned nibble dot + vcvt_f32_f16 + streaming prefetch).
+static inline void dot_q4_tile_q8_neon(
+    const KvQueryQ8& q8,
+    const uint8_t* __restrict kp,
+    const uint16_t* __restrict ksp,
+    uint32_t tlen,
+    uint32_t dim,
+    float* __restrict scores,
+    float& m_tile
+) noexcept {
+    const uint32_t ng = dim / kKvGroupSize;
+    const size_t tok_bytes = static_cast<size_t>(dim / 2u);
+    const uint8x16_t m0f = vdupq_n_u8(0x0F);
+    float mx = m_tile;
+    for (uint32_t t = 0u; t < tlen; ++t) {
+        const uint8_t* kt = kp + static_cast<size_t>(t) * tok_bytes;
+        if (t + 4u < tlen) prefetch_kv_ro(kt + 4u * tok_bytes);
+        const uint16_t* sct = ksp + static_cast<size_t>(t) * ng;
+        float sc = 0.0f;
+        for (uint32_t g = 0u; g < ng; ++g) {
+            const uint8x16_t raw = vld1q_u8(kt + g * 16u);
+            const int8x16_t x0 = vld1q_s8(q8.qs_ptr + g * 32u);
+            const int8x16_t x1 = vld1q_s8(q8.qs_ptr + g * 32u + 16u);
+            const int32_t tot = dot_q4_32_u4_neon(raw, m0f, x0, x1) - q8.sum8_ptr[g];
+            sc += static_cast<float>(tot) * (fp16_load_neon(sct + g) * q8.d_ptr[g]);
+        }
+        scores[t] = sc;
+        if (sc > mx) mx = sc;
+    }
+    m_tile = mx;
+}
+
+static inline void dot_q4_4q_2tok_q8_neon(
+    const KvQueryQ8& q0, const KvQueryQ8& q1, const KvQueryQ8& q2, const KvQueryQ8& q3,
+    const uint8_t* __restrict k0, const uint8_t* __restrict k1,
+    const uint16_t* __restrict ks0, const uint16_t* __restrict ks1,
+    uint32_t ng,
+    float out[4][2]
+) noexcept {
+    const uint8x16_t m0f = vdupq_n_u8(0x0F);
+    float a00 = 0.0f, a01 = 0.0f, a10 = 0.0f, a11 = 0.0f;
+    float a20 = 0.0f, a21 = 0.0f, a30 = 0.0f, a31 = 0.0f;
+    for (uint32_t g = 0u; g < ng; ++g) {
+        const uint8x16_t r0 = vld1q_u8(k0 + g * 16u);
+        const uint8x16_t r1 = vld1q_u8(k1 + g * 16u);
+        const float sc0 = fp16_load_neon(ks0 + g);
+        const float sc1 = fp16_load_neon(ks1 + g);
+        const uint32_t g32 = g * 32u;
+        {
+            const int8x16_t x0 = vld1q_s8(q0.qs_ptr + g32), x1 = vld1q_s8(q0.qs_ptr + g32 + 16u);
+            const int32_t s8 = q0.sum8_ptr[g]; const float qd = q0.d_ptr[g];
+            a00 += static_cast<float>(dot_q4_32_u4_neon(r0, m0f, x0, x1) - s8) * (sc0 * qd);
+            a01 += static_cast<float>(dot_q4_32_u4_neon(r1, m0f, x0, x1) - s8) * (sc1 * qd);
+        }
+        {
+            const int8x16_t x0 = vld1q_s8(q1.qs_ptr + g32), x1 = vld1q_s8(q1.qs_ptr + g32 + 16u);
+            const int32_t s8 = q1.sum8_ptr[g]; const float qd = q1.d_ptr[g];
+            a10 += static_cast<float>(dot_q4_32_u4_neon(r0, m0f, x0, x1) - s8) * (sc0 * qd);
+            a11 += static_cast<float>(dot_q4_32_u4_neon(r1, m0f, x0, x1) - s8) * (sc1 * qd);
+        }
+        {
+            const int8x16_t x0 = vld1q_s8(q2.qs_ptr + g32), x1 = vld1q_s8(q2.qs_ptr + g32 + 16u);
+            const int32_t s8 = q2.sum8_ptr[g]; const float qd = q2.d_ptr[g];
+            a20 += static_cast<float>(dot_q4_32_u4_neon(r0, m0f, x0, x1) - s8) * (sc0 * qd);
+            a21 += static_cast<float>(dot_q4_32_u4_neon(r1, m0f, x0, x1) - s8) * (sc1 * qd);
+        }
+        {
+            const int8x16_t x0 = vld1q_s8(q3.qs_ptr + g32), x1 = vld1q_s8(q3.qs_ptr + g32 + 16u);
+            const int32_t s8 = q3.sum8_ptr[g]; const float qd = q3.d_ptr[g];
+            a30 += static_cast<float>(dot_q4_32_u4_neon(r0, m0f, x0, x1) - s8) * (sc0 * qd);
+            a31 += static_cast<float>(dot_q4_32_u4_neon(r1, m0f, x0, x1) - s8) * (sc1 * qd);
+        }
+    }
+    out[0][0] = a00; out[0][1] = a01;
+    out[1][0] = a10; out[1][1] = a11;
+    out[2][0] = a20; out[2][1] = a21;
+    out[3][0] = a30; out[3][1] = a31;
+}
+
+static inline void accum_q4_4q_tile_neon(
+    float* __restrict o0, float* __restrict o1, float* __restrict o2, float* __restrict o3,
+    const float* __restrict w0, const float* __restrict w1, const float* __restrict w2, const float* __restrict w3,
+    const uint8_t* __restrict vp, const uint16_t* __restrict vsp, uint32_t tlen, uint32_t ng
+) noexcept {
+    const uint8x16_t m0f = vdupq_n_u8(0x0F);
+    const int8x16_t c8 = vdupq_n_s8(8);
+    const size_t tok_bytes = static_cast<size_t>(ng) * 16u;
+    for (uint32_t g = 0u; g < ng; ++g) {
+        const uint32_t g16 = g * 16u;
+        for (uint32_t h = 0u; h < 2u; ++h) {
+            const uint32_t off = g * 32u + h * 16u;
+            float32x4_t a0[4], a1[4], a2[4], a3[4];
+            for (int k = 0; k < 4; ++k) {
+                a0[k] = vld1q_f32(o0 + off + k * 4);
+                a1[k] = vld1q_f32(o1 + off + k * 4);
+                a2[k] = vld1q_f32(o2 + off + k * 4);
+                a3[k] = vld1q_f32(o3 + off + k * 4);
+            }
+            for (uint32_t t = 0u; t < tlen; ++t) {
+                const uint8_t* vt = vp + static_cast<size_t>(t) * tok_bytes + g16;
+                if (h == 0u && t + 4u < tlen) prefetch_kv_ro(vt + 4u * tok_bytes);
+                const uint8x16_t raw = vld1q_u8(vt);
+                const int8x16_t sub = vsubq_s8(
+                    vreinterpretq_s8_u8(h == 0u ? vandq_u8(raw, m0f) : vshrq_n_u8(raw, 4)), c8);
+                const int16x8_t sl = vmovl_s8(vget_low_s8(sub));
+                const int16x8_t sh = vmovl_s8(vget_high_s8(sub));
+                const float32x4_t f0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(sl)));
+                const float32x4_t f1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(sl)));
+                const float32x4_t f2 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(sh)));
+                const float32x4_t f3 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(sh)));
+                const float sc = fp16_load_neon(vsp + static_cast<size_t>(t) * ng + g);
+                float32x4_t vw = vdupq_n_f32(w0[t] * sc);
+                a0[0] = vfmaq_f32(a0[0], vw, f0); a0[1] = vfmaq_f32(a0[1], vw, f1); a0[2] = vfmaq_f32(a0[2], vw, f2); a0[3] = vfmaq_f32(a0[3], vw, f3);
+                vw = vdupq_n_f32(w1[t] * sc);
+                a1[0] = vfmaq_f32(a1[0], vw, f0); a1[1] = vfmaq_f32(a1[1], vw, f1); a1[2] = vfmaq_f32(a1[2], vw, f2); a1[3] = vfmaq_f32(a1[3], vw, f3);
+                vw = vdupq_n_f32(w2[t] * sc);
+                a2[0] = vfmaq_f32(a2[0], vw, f0); a2[1] = vfmaq_f32(a2[1], vw, f1); a2[2] = vfmaq_f32(a2[2], vw, f2); a2[3] = vfmaq_f32(a2[3], vw, f3);
+                vw = vdupq_n_f32(w3[t] * sc);
+                a3[0] = vfmaq_f32(a3[0], vw, f0); a3[1] = vfmaq_f32(a3[1], vw, f1); a3[2] = vfmaq_f32(a3[2], vw, f2); a3[3] = vfmaq_f32(a3[3], vw, f3);
+            }
+            for (int k = 0; k < 4; ++k) {
+                vst1q_f32(o0 + off + k * 4, a0[k]);
+                vst1q_f32(o1 + off + k * 4, a1[k]);
+                vst1q_f32(o2 + off + k * 4, a2[k]);
+                vst1q_f32(o3 + off + k * 4, a3[k]);
+            }
+        }
+    }
+}
+
+static inline void accum_q4_tile_neon(
+    float* __restrict o_acc, const float* __restrict weights,
+    const uint8_t* __restrict vp, const uint16_t* __restrict vsp, uint32_t tlen, uint32_t dim
+) noexcept {
+    const uint32_t ng = dim / kKvGroupSize;
+    const size_t tok_bytes = static_cast<size_t>(dim / 2u);
+    const uint8x16_t m0f = vdupq_n_u8(0x0F);
+    const int8x16_t c8 = vdupq_n_s8(8);
+    for (uint32_t g = 0u; g < ng; ++g) {
+        const uint32_t off = g * 32u;
+        float32x4_t o[8];
+        for (int k = 0; k < 8; ++k) o[k] = vld1q_f32(o_acc + off + k * 4);
+        for (uint32_t t = 0u; t < tlen; ++t) {
+            const uint8_t* vt = vp + static_cast<size_t>(t) * tok_bytes + g * 16u;
+            if (t + 4u < tlen) prefetch_kv_ro(vt + 4u * tok_bytes);
+            const uint8x16_t raw = vld1q_u8(vt);
+            const int8x16_t w0 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(raw, m0f)), c8);
+            const int8x16_t w1 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(raw, 4)), c8);
+            const int16x8_t s0l = vmovl_s8(vget_low_s8(w0));
+            const int16x8_t s0h = vmovl_s8(vget_high_s8(w0));
+            const int16x8_t s1l = vmovl_s8(vget_low_s8(w1));
+            const int16x8_t s1h = vmovl_s8(vget_high_s8(w1));
+            const float32x4_t vw = vdupq_n_f32(weights[t] * fp16_load_neon(vsp + static_cast<size_t>(t) * ng + g));
+            o[0] = vfmaq_f32(o[0], vw, vcvtq_f32_s32(vmovl_s16(vget_low_s16(s0l))));
+            o[1] = vfmaq_f32(o[1], vw, vcvtq_f32_s32(vmovl_s16(vget_high_s16(s0l))));
+            o[2] = vfmaq_f32(o[2], vw, vcvtq_f32_s32(vmovl_s16(vget_low_s16(s0h))));
+            o[3] = vfmaq_f32(o[3], vw, vcvtq_f32_s32(vmovl_s16(vget_high_s16(s0h))));
+            o[4] = vfmaq_f32(o[4], vw, vcvtq_f32_s32(vmovl_s16(vget_low_s16(s1l))));
+            o[5] = vfmaq_f32(o[5], vw, vcvtq_f32_s32(vmovl_s16(vget_high_s16(s1l))));
+            o[6] = vfmaq_f32(o[6], vw, vcvtq_f32_s32(vmovl_s16(vget_low_s16(s1h))));
+            o[7] = vfmaq_f32(o[7], vw, vcvtq_f32_s32(vmovl_s16(vget_high_s16(s1h))));
+        }
+        for (int k = 0; k < 8; ++k) vst1q_f32(o_acc + off + k * 4, o[k]);
+    }
+}
+
+static inline void accum_q8_tile_neon(
+    float* __restrict o_acc, const float* __restrict weights,
+    const int8_t* __restrict vp, const uint16_t* __restrict vsp, uint32_t tlen, uint32_t dim
+) noexcept {
+    const uint32_t ng = dim / kKvGroupSize;
+    for (uint32_t g = 0u; g < ng; ++g) {
+        const uint32_t off = g * 32u;
+        float32x4_t o[8];
+        for (int k = 0; k < 8; ++k) o[k] = vld1q_f32(o_acc + off + k * 4);
+        for (uint32_t t = 0u; t < tlen; ++t) {
+            const int8_t* vt = vp + static_cast<size_t>(t) * dim + off;
+            if (t + 4u < tlen) prefetch_kv_ro(vt + 4u * dim);
+            const int8x16_t w0 = vld1q_s8(vt);
+            const int8x16_t w1 = vld1q_s8(vt + 16u);
+            const int16x8_t s0l = vmovl_s8(vget_low_s8(w0));
+            const int16x8_t s0h = vmovl_s8(vget_high_s8(w0));
+            const int16x8_t s1l = vmovl_s8(vget_low_s8(w1));
+            const int16x8_t s1h = vmovl_s8(vget_high_s8(w1));
+            const float32x4_t vw = vdupq_n_f32(weights[t] * fp16_load_neon(vsp + static_cast<size_t>(t) * ng + g));
+            o[0] = vfmaq_f32(o[0], vw, vcvtq_f32_s32(vmovl_s16(vget_low_s16(s0l))));
+            o[1] = vfmaq_f32(o[1], vw, vcvtq_f32_s32(vmovl_s16(vget_high_s16(s0l))));
+            o[2] = vfmaq_f32(o[2], vw, vcvtq_f32_s32(vmovl_s16(vget_low_s16(s0h))));
+            o[3] = vfmaq_f32(o[3], vw, vcvtq_f32_s32(vmovl_s16(vget_high_s16(s0h))));
+            o[4] = vfmaq_f32(o[4], vw, vcvtq_f32_s32(vmovl_s16(vget_low_s16(s1l))));
+            o[5] = vfmaq_f32(o[5], vw, vcvtq_f32_s32(vmovl_s16(vget_high_s16(s1l))));
+            o[6] = vfmaq_f32(o[6], vw, vcvtq_f32_s32(vmovl_s16(vget_low_s16(s1h))));
+            o[7] = vfmaq_f32(o[7], vw, vcvtq_f32_s32(vmovl_s16(vget_high_s16(s1h))));
+        }
+        for (int k = 0; k < 8; ++k) vst1q_f32(o_acc + off + k * 4, o[k]);
+    }
+}
+
+static inline void dot_f32_4q_2tok_neon(
+    const float* __restrict q0, const float* __restrict q1,
+    const float* __restrict q2, const float* __restrict q3,
+    const float* __restrict k0, const float* __restrict k1,
+    uint32_t dim, float out[4][2]
+) noexcept {
+    float32x4_t a00 = vdupq_n_f32(0.0f), a01 = vdupq_n_f32(0.0f);
+    float32x4_t a10 = vdupq_n_f32(0.0f), a11 = vdupq_n_f32(0.0f);
+    float32x4_t a20 = vdupq_n_f32(0.0f), a21 = vdupq_n_f32(0.0f);
+    float32x4_t a30 = vdupq_n_f32(0.0f), a31 = vdupq_n_f32(0.0f);
+    uint32_t i = 0u;
+    for (; i + 4u <= dim; i += 4u) {
+        const float32x4_t kv0 = vld1q_f32(k0 + i);
+        const float32x4_t kv1 = vld1q_f32(k1 + i);
+        float32x4_t qv = vld1q_f32(q0 + i); a00 = vfmaq_f32(a00, qv, kv0); a01 = vfmaq_f32(a01, qv, kv1);
+        qv = vld1q_f32(q1 + i);             a10 = vfmaq_f32(a10, qv, kv0); a11 = vfmaq_f32(a11, qv, kv1);
+        qv = vld1q_f32(q2 + i);             a20 = vfmaq_f32(a20, qv, kv0); a21 = vfmaq_f32(a21, qv, kv1);
+        qv = vld1q_f32(q3 + i);             a30 = vfmaq_f32(a30, qv, kv0); a31 = vfmaq_f32(a31, qv, kv1);
+    }
+    out[0][0] = vaddvq_f32(a00); out[0][1] = vaddvq_f32(a01);
+    out[1][0] = vaddvq_f32(a10); out[1][1] = vaddvq_f32(a11);
+    out[2][0] = vaddvq_f32(a20); out[2][1] = vaddvq_f32(a21);
+    out[3][0] = vaddvq_f32(a30); out[3][1] = vaddvq_f32(a31);
+    for (; i < dim; ++i) {
+        const float kv0 = k0[i], kv1 = k1[i];
+        out[0][0] += q0[i] * kv0; out[0][1] += q0[i] * kv1;
+        out[1][0] += q1[i] * kv0; out[1][1] += q1[i] * kv1;
+        out[2][0] += q2[i] * kv0; out[2][1] += q2[i] * kv1;
+        out[3][0] += q3[i] * kv0; out[3][1] += q3[i] * kv1;
+    }
+}
+
+static inline void dot_f32_4tok_neon(
+    const float* __restrict q, const float* __restrict k0, uint32_t stride, uint32_t dim, float out[4]
+) noexcept {
+    float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f), a2 = vdupq_n_f32(0.0f), a3 = vdupq_n_f32(0.0f);
+    const float* k1 = k0 + stride;
+    const float* k2 = k1 + stride;
+    const float* k3 = k2 + stride;
+    uint32_t i = 0u;
+    for (; i + 4u <= dim; i += 4u) {
+        const float32x4_t qv = vld1q_f32(q + i);
+        a0 = vfmaq_f32(a0, qv, vld1q_f32(k0 + i));
+        a1 = vfmaq_f32(a1, qv, vld1q_f32(k1 + i));
+        a2 = vfmaq_f32(a2, qv, vld1q_f32(k2 + i));
+        a3 = vfmaq_f32(a3, qv, vld1q_f32(k3 + i));
+    }
+    out[0] = vaddvq_f32(a0); out[1] = vaddvq_f32(a1);
+    out[2] = vaddvq_f32(a2); out[3] = vaddvq_f32(a3);
+    for (; i < dim; ++i) {
+        const float qv = q[i];
+        out[0] += qv * k0[i]; out[1] += qv * k1[i];
+        out[2] += qv * k2[i]; out[3] += qv * k3[i];
+    }
+}
+
+static inline void accum_f32_tile_neon(
+    float* __restrict o_acc, const float* __restrict weights, const float* __restrict v_tile, uint32_t tlen, uint32_t dim
+) noexcept {
+    uint32_t i0 = 0u;
+    for (; i0 + 16u <= dim; i0 += 16u) {
+        float32x4_t o0 = vld1q_f32(o_acc + i0 + 0), o1 = vld1q_f32(o_acc + i0 + 4);
+        float32x4_t o2 = vld1q_f32(o_acc + i0 + 8), o3 = vld1q_f32(o_acc + i0 + 12);
+        const float* vp = v_tile + i0;
+        for (uint32_t t = 0u; t < tlen; ++t, vp += dim) {
+            if (t + 4u < tlen) prefetch_kv_ro(vp + 4u * dim);
+            const float32x4_t vw = vdupq_n_f32(weights[t]);
+            o0 = vfmaq_f32(o0, vw, vld1q_f32(vp + 0));
+            o1 = vfmaq_f32(o1, vw, vld1q_f32(vp + 4));
+            o2 = vfmaq_f32(o2, vw, vld1q_f32(vp + 8));
+            o3 = vfmaq_f32(o3, vw, vld1q_f32(vp + 12));
+        }
+        vst1q_f32(o_acc + i0 + 0, o0); vst1q_f32(o_acc + i0 + 4, o1);
+        vst1q_f32(o_acc + i0 + 8, o2); vst1q_f32(o_acc + i0 + 12, o3);
+    }
+    for (; i0 < dim; ++i0) {
+        float acc = o_acc[i0];
+        const float* vp = v_tile + i0;
+        for (uint32_t t = 0u; t < tlen; ++t, vp += dim) acc += weights[t] * (*vp);
+        o_acc[i0] = acc;
+    }
+}
+
+static inline void accum_f32_4q_tile_neon(
+    float* __restrict o0, float* __restrict o1, float* __restrict o2, float* __restrict o3,
+    const float* __restrict w0, const float* __restrict w1, const float* __restrict w2, const float* __restrict w3,
+    const float* __restrict v_tile, uint32_t tlen, uint32_t dim
+) noexcept {
+    uint32_t i0 = 0u;
+    for (; i0 + 16u <= dim; i0 += 16u) {
+        float32x4_t a0[4], a1[4], a2[4], a3[4];
+        for (int k = 0; k < 4; ++k) {
+            a0[k] = vld1q_f32(o0 + i0 + k * 4); a1[k] = vld1q_f32(o1 + i0 + k * 4);
+            a2[k] = vld1q_f32(o2 + i0 + k * 4); a3[k] = vld1q_f32(o3 + i0 + k * 4);
+        }
+        const float* vp = v_tile + i0;
+        for (uint32_t t = 0u; t < tlen; ++t, vp += dim) {
+            if (t + 4u < tlen) prefetch_kv_ro(vp + 4u * dim);
+            const float32x4_t v0 = vld1q_f32(vp + 0), v1 = vld1q_f32(vp + 4);
+            const float32x4_t v2 = vld1q_f32(vp + 8), v3 = vld1q_f32(vp + 12);
+            float32x4_t vw = vdupq_n_f32(w0[t]);
+            a0[0] = vfmaq_f32(a0[0], vw, v0); a0[1] = vfmaq_f32(a0[1], vw, v1); a0[2] = vfmaq_f32(a0[2], vw, v2); a0[3] = vfmaq_f32(a0[3], vw, v3);
+            vw = vdupq_n_f32(w1[t]);
+            a1[0] = vfmaq_f32(a1[0], vw, v0); a1[1] = vfmaq_f32(a1[1], vw, v1); a1[2] = vfmaq_f32(a1[2], vw, v2); a1[3] = vfmaq_f32(a1[3], vw, v3);
+            vw = vdupq_n_f32(w2[t]);
+            a2[0] = vfmaq_f32(a2[0], vw, v0); a2[1] = vfmaq_f32(a2[1], vw, v1); a2[2] = vfmaq_f32(a2[2], vw, v2); a2[3] = vfmaq_f32(a2[3], vw, v3);
+            vw = vdupq_n_f32(w3[t]);
+            a3[0] = vfmaq_f32(a3[0], vw, v0); a3[1] = vfmaq_f32(a3[1], vw, v1); a3[2] = vfmaq_f32(a3[2], vw, v2); a3[3] = vfmaq_f32(a3[3], vw, v3);
+        }
+        for (int k = 0; k < 4; ++k) {
+            vst1q_f32(o0 + i0 + k * 4, a0[k]); vst1q_f32(o1 + i0 + k * 4, a1[k]);
+            vst1q_f32(o2 + i0 + k * 4, a2[k]); vst1q_f32(o3 + i0 + k * 4, a3[k]);
+        }
+    }
+    for (; i0 < dim; ++i0) {
+        float s0 = o0[i0], s1 = o1[i0], s2 = o2[i0], s3 = o3[i0];
+        const float* vp = v_tile + i0;
+        for (uint32_t t = 0u; t < tlen; ++t, vp += dim) {
+            const float vv = *vp;
+            s0 += w0[t] * vv; s1 += w1[t] * vv; s2 += w2[t] * vv; s3 += w3[t] * vv;
+        }
+        o0[i0] = s0; o1[i0] = s1; o2[i0] = s2; o3[i0] = s3;
+    }
+}
+
+static inline void dot_bf16_4q_2tok_neon(
+    const float* __restrict q0, const float* __restrict q1,
+    const float* __restrict q2, const float* __restrict q3,
+    const uint16_t* __restrict k0, const uint16_t* __restrict k1,
+    uint32_t dim, float out[4][2]
+) noexcept {
+    float32x4_t a00 = vdupq_n_f32(0.0f), a01 = vdupq_n_f32(0.0f);
+    float32x4_t a10 = vdupq_n_f32(0.0f), a11 = vdupq_n_f32(0.0f);
+    float32x4_t a20 = vdupq_n_f32(0.0f), a21 = vdupq_n_f32(0.0f);
+    float32x4_t a30 = vdupq_n_f32(0.0f), a31 = vdupq_n_f32(0.0f);
+    uint32_t i = 0u;
+    for (; i + 8u <= dim; i += 8u) {
+        const uint16x8_t r0 = vld1q_u16(k0 + i);
+        const uint16x8_t r1 = vld1q_u16(k1 + i);
+        {
+            const float32x4_t kv0 = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(r0), 16));
+            const float32x4_t kv1 = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(r1), 16));
+            float32x4_t qv = vld1q_f32(q0 + i); a00 = vfmaq_f32(a00, qv, kv0); a01 = vfmaq_f32(a01, qv, kv1);
+            qv = vld1q_f32(q1 + i);             a10 = vfmaq_f32(a10, qv, kv0); a11 = vfmaq_f32(a11, qv, kv1);
+            qv = vld1q_f32(q2 + i);             a20 = vfmaq_f32(a20, qv, kv0); a21 = vfmaq_f32(a21, qv, kv1);
+            qv = vld1q_f32(q3 + i);             a30 = vfmaq_f32(a30, qv, kv0); a31 = vfmaq_f32(a31, qv, kv1);
+        }
+        {
+            const float32x4_t kv0 = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(r0), 16));
+            const float32x4_t kv1 = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(r1), 16));
+            float32x4_t qv = vld1q_f32(q0 + i + 4u); a00 = vfmaq_f32(a00, qv, kv0); a01 = vfmaq_f32(a01, qv, kv1);
+            qv = vld1q_f32(q1 + i + 4u);             a10 = vfmaq_f32(a10, qv, kv0); a11 = vfmaq_f32(a11, qv, kv1);
+            qv = vld1q_f32(q2 + i + 4u);             a20 = vfmaq_f32(a20, qv, kv0); a21 = vfmaq_f32(a21, qv, kv1);
+            qv = vld1q_f32(q3 + i + 4u);             a30 = vfmaq_f32(a30, qv, kv0); a31 = vfmaq_f32(a31, qv, kv1);
+        }
+    }
+    out[0][0] = vaddvq_f32(a00); out[0][1] = vaddvq_f32(a01);
+    out[1][0] = vaddvq_f32(a10); out[1][1] = vaddvq_f32(a11);
+    out[2][0] = vaddvq_f32(a20); out[2][1] = vaddvq_f32(a21);
+    out[3][0] = vaddvq_f32(a30); out[3][1] = vaddvq_f32(a31);
+    for (; i < dim; ++i) {
+        const float kv0 = bf16_to_f32(k0[i]), kv1 = bf16_to_f32(k1[i]);
+        out[0][0] += q0[i] * kv0; out[0][1] += q0[i] * kv1;
+        out[1][0] += q1[i] * kv0; out[1][1] += q1[i] * kv1;
+        out[2][0] += q2[i] * kv0; out[2][1] += q2[i] * kv1;
+        out[3][0] += q3[i] * kv0; out[3][1] += q3[i] * kv1;
+    }
+}
+
+static inline void dot_bf16_4tok_neon(
+    const float* __restrict q, const uint16_t* __restrict k0, uint32_t stride, uint32_t dim, float out[4]
+) noexcept {
+    float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f), a2 = vdupq_n_f32(0.0f), a3 = vdupq_n_f32(0.0f);
+    const uint16_t* k1 = k0 + stride;
+    const uint16_t* k2 = k1 + stride;
+    const uint16_t* k3 = k2 + stride;
+    uint32_t i = 0u;
+    for (; i + 8u <= dim; i += 8u) {
+        const float32x4_t ql = vld1q_f32(q + i), qh = vld1q_f32(q + i + 4u);
+        uint16x8_t r = vld1q_u16(k0 + i);
+        a0 = vfmaq_f32(a0, ql, vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(r), 16)));
+        a0 = vfmaq_f32(a0, qh, vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(r), 16)));
+        r = vld1q_u16(k1 + i);
+        a1 = vfmaq_f32(a1, ql, vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(r), 16)));
+        a1 = vfmaq_f32(a1, qh, vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(r), 16)));
+        r = vld1q_u16(k2 + i);
+        a2 = vfmaq_f32(a2, ql, vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(r), 16)));
+        a2 = vfmaq_f32(a2, qh, vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(r), 16)));
+        r = vld1q_u16(k3 + i);
+        a3 = vfmaq_f32(a3, ql, vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(r), 16)));
+        a3 = vfmaq_f32(a3, qh, vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(r), 16)));
+    }
+    out[0] = vaddvq_f32(a0); out[1] = vaddvq_f32(a1);
+    out[2] = vaddvq_f32(a2); out[3] = vaddvq_f32(a3);
+    for (; i < dim; ++i) {
+        const float qv = q[i];
+        out[0] += qv * bf16_to_f32(k0[i]); out[1] += qv * bf16_to_f32(k1[i]);
+        out[2] += qv * bf16_to_f32(k2[i]); out[3] += qv * bf16_to_f32(k3[i]);
+    }
+}
+
+static inline void accum_bf16_tile_neon(
+    float* __restrict o_acc, const float* __restrict weights, const uint16_t* __restrict v_tile, uint32_t tlen, uint32_t dim
+) noexcept {
+    uint32_t i0 = 0u;
+    for (; i0 + 16u <= dim; i0 += 16u) {
+        float32x4_t o0 = vld1q_f32(o_acc + i0 + 0), o1 = vld1q_f32(o_acc + i0 + 4);
+        float32x4_t o2 = vld1q_f32(o_acc + i0 + 8), o3 = vld1q_f32(o_acc + i0 + 12);
+        const uint16_t* vp = v_tile + i0;
+        for (uint32_t t = 0u; t < tlen; ++t, vp += dim) {
+            if (t + 4u < tlen) prefetch_kv_ro(vp + 4u * dim);
+            const float32x4_t vw = vdupq_n_f32(weights[t]);
+            const uint16x8_t r0 = vld1q_u16(vp + 0);
+            const uint16x8_t r1 = vld1q_u16(vp + 8);
+            o0 = vfmaq_f32(o0, vw, vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(r0), 16)));
+            o1 = vfmaq_f32(o1, vw, vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(r0), 16)));
+            o2 = vfmaq_f32(o2, vw, vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(r1), 16)));
+            o3 = vfmaq_f32(o3, vw, vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(r1), 16)));
+        }
+        vst1q_f32(o_acc + i0 + 0, o0); vst1q_f32(o_acc + i0 + 4, o1);
+        vst1q_f32(o_acc + i0 + 8, o2); vst1q_f32(o_acc + i0 + 12, o3);
+    }
+    for (; i0 < dim; ++i0) {
+        float acc = o_acc[i0];
+        const uint16_t* vp = v_tile + i0;
+        for (uint32_t t = 0u; t < tlen; ++t, vp += dim) acc += weights[t] * bf16_to_f32(*vp);
+        o_acc[i0] = acc;
+    }
+}
+
+static inline void accum_bf16_4q_tile_neon(
+    float* __restrict o0, float* __restrict o1, float* __restrict o2, float* __restrict o3,
+    const float* __restrict w0, const float* __restrict w1, const float* __restrict w2, const float* __restrict w3,
+    const uint16_t* __restrict v_tile, uint32_t tlen, uint32_t dim
+) noexcept {
+    uint32_t i0 = 0u;
+    for (; i0 + 16u <= dim; i0 += 16u) {
+        float32x4_t a0[4], a1[4], a2[4], a3[4];
+        for (int k = 0; k < 4; ++k) {
+            a0[k] = vld1q_f32(o0 + i0 + k * 4); a1[k] = vld1q_f32(o1 + i0 + k * 4);
+            a2[k] = vld1q_f32(o2 + i0 + k * 4); a3[k] = vld1q_f32(o3 + i0 + k * 4);
+        }
+        const uint16_t* vp = v_tile + i0;
+        for (uint32_t t = 0u; t < tlen; ++t, vp += dim) {
+            if (t + 4u < tlen) prefetch_kv_ro(vp + 4u * dim);
+            const uint16x8_t r0 = vld1q_u16(vp + 0);
+            const uint16x8_t r1 = vld1q_u16(vp + 8);
+            const float32x4_t v0 = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(r0), 16));
+            const float32x4_t v1 = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(r0), 16));
+            const float32x4_t v2 = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(r1), 16));
+            const float32x4_t v3 = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(r1), 16));
+            float32x4_t vw = vdupq_n_f32(w0[t]);
+            a0[0] = vfmaq_f32(a0[0], vw, v0); a0[1] = vfmaq_f32(a0[1], vw, v1); a0[2] = vfmaq_f32(a0[2], vw, v2); a0[3] = vfmaq_f32(a0[3], vw, v3);
+            vw = vdupq_n_f32(w1[t]);
+            a1[0] = vfmaq_f32(a1[0], vw, v0); a1[1] = vfmaq_f32(a1[1], vw, v1); a1[2] = vfmaq_f32(a1[2], vw, v2); a1[3] = vfmaq_f32(a1[3], vw, v3);
+            vw = vdupq_n_f32(w2[t]);
+            a2[0] = vfmaq_f32(a2[0], vw, v0); a2[1] = vfmaq_f32(a2[1], vw, v1); a2[2] = vfmaq_f32(a2[2], vw, v2); a2[3] = vfmaq_f32(a2[3], vw, v3);
+            vw = vdupq_n_f32(w3[t]);
+            a3[0] = vfmaq_f32(a3[0], vw, v0); a3[1] = vfmaq_f32(a3[1], vw, v1); a3[2] = vfmaq_f32(a3[2], vw, v2); a3[3] = vfmaq_f32(a3[3], vw, v3);
+        }
+        for (int k = 0; k < 4; ++k) {
+            vst1q_f32(o0 + i0 + k * 4, a0[k]); vst1q_f32(o1 + i0 + k * 4, a1[k]);
+            vst1q_f32(o2 + i0 + k * 4, a2[k]); vst1q_f32(o3 + i0 + k * 4, a3[k]);
+        }
+    }
+    for (; i0 < dim; ++i0) {
+        float s0 = o0[i0], s1 = o1[i0], s2 = o2[i0], s3 = o3[i0];
+        const uint16_t* vp = v_tile + i0;
+        for (uint32_t t = 0u; t < tlen; ++t, vp += dim) {
+            const float vv = bf16_to_f32(*vp);
+            s0 += w0[t] * vv; s1 += w1[t] * vv; s2 += w2[t] * vv; s3 += w3[t] * vv;
+        }
+        o0[i0] = s0; o1[i0] = s1; o2[i0] = s2; o3[i0] = s3;
+    }
+}
+#endif
+
+// Shared hybrid prune helper supporting optional partial page lengths, indirect page_table,
+// fused dot+box_max pass, vectorized fast_exp8_avx2, parallelization (>=256 pages),
+// O(N) trivial skip, and adaptive c_vals-descending output ordering.
+int32_t cert_prune_pages_with_c_impl(
     const float* q_f32,
     const float* k_means_f32,
     const float* r_pages_f32,
@@ -1531,6 +2660,7 @@ int32_t cert_prune_pages_impl(
     uint32_t page_size,
     float inv_sqrt_d,
     float eps_mass,
+    bool sort_by_c_desc,
     uint32_t* out_keep_pages
 ) {
     if (!q_f32 || !k_means_f32 || !r_pages_f32 || !out_keep_pages || num_pages == 0u || head_dim == 0u) {
@@ -1549,9 +2679,20 @@ int32_t cert_prune_pages_impl(
     }
 
     double qn2 = 0.0;
-    for (uint32_t d = 0u; d < head_dim; ++d) qn2 += static_cast<double>(q_f32[d]) * static_cast<double>(q_f32[d]);
-    const float q_norm_s = static_cast<float>(std::sqrt(qn2)) * inv_sqrt_d;
+    alignas(32) uint32_t q_mask_stack[256];
+    std::vector<uint32_t> q_mask_heap;
+    uint32_t* q_pos_mask = q_mask_stack;
     const bool use_aabb = (k_mins_or_null != nullptr && k_maxs_or_null != nullptr);
+    if (use_aabb && head_dim > 256u) {
+        q_mask_heap.resize(head_dim);
+        q_pos_mask = q_mask_heap.data();
+    }
+    for (uint32_t d = 0u; d < head_dim; ++d) {
+        const float qv = q_f32[d];
+        qn2 += static_cast<double>(qv) * static_cast<double>(qv);
+        if (use_aabb) q_pos_mask[d] = (qv > 0.0f) ? 0xFFFFFFFFu : 0u;
+    }
+    const float q_norm_s = static_cast<float>(std::sqrt(qn2)) * inv_sqrt_d;
 
     float c_stack[kPruneStackCap];
     float ub_stack[kPruneStackCap];
@@ -1578,52 +2719,184 @@ int32_t cert_prune_pages_impl(
         page_ub_mass = mass_heap.data();
     }
 
+    const bool do_par = (static_cast<uint64_t>(num_pages) * static_cast<uint64_t>(head_dim) >= 262144ull && nexus::io::nexus_global_spin_pool().num_threads() > 1);
     float max_c = -1e30f;
+    float min_c = 1e30f;
     uint32_t non_empty = 0u;
-    for (uint32_t p = 0u; p < num_pages; ++p) {
-        const uint32_t phys_p = page_table_or_null ? page_table_or_null[p] : p;
-        if (phys_p >= num_phys_pages) return -2;
-        const uint32_t plen = page_lens_or_null
-            ? std::min<uint32_t>(page_size, page_lens_or_null[p])
-            : std::max<uint32_t>(1u, page_size);
-        lens[p] = plen;
-        if (plen == 0u) continue;
 
-        const float* km = k_means_f32 + static_cast<size_t>(phys_p) * head_dim;
-        const float cp = dot_f32(q_f32, km, head_dim) * inv_sqrt_d;
-        const float sphere_ub = cp + q_norm_s * std::max(0.0f, r_pages_f32[phys_p]);
-        float ubp = sphere_ub;
-        if (use_aabb) {
-            const float* kmin = k_mins_or_null + static_cast<size_t>(phys_p) * head_dim;
-            const float* kmax = k_maxs_or_null + static_cast<size_t>(phys_p) * head_dim;
-            const float box_ub = box_max_dot_f32(q_f32, kmin, kmax, head_dim) * inv_sqrt_d;
-            ubp = std::min(sphere_ub, box_ub);
+    if (do_par) {
+        const size_t max_nt = static_cast<size_t>(std::max<int32_t>(1, nexus::io::nexus_global_spin_pool().num_threads()));
+        std::vector<float> tid_max_c(max_nt, -1e30f);
+        std::vector<float> tid_min_c(max_nt, 1e30f);
+        std::vector<uint32_t> tid_ne(max_nt, 0u);
+        float* const tmax_p = tid_max_c.data();
+        float* const tmin_p = tid_min_c.data();
+        uint32_t* const tne_p = tid_ne.data();
+        std::atomic<int32_t> bad_pt{0};
+        std::atomic<int32_t> used_nt{1};
+        nexus::io::nexus_global_spin_pool().parallel_for_tid_min(num_pages, 1u,
+            [q_f32, q_pos_mask, k_means_f32, r_pages_f32, k_mins_or_null, k_maxs_or_null,
+             page_lens_or_null, page_table_or_null, num_phys_pages, head_dim, page_size,
+             inv_sqrt_d, q_norm_s, use_aabb, c_vals, ub_vals, lens,
+             tmax_p, tmin_p, tne_p, &bad_pt, &used_nt](int32_t tid, int32_t nt, uint32_t pb, uint32_t pe) {
+                if (tid == 0) used_nt.store(nt, std::memory_order_relaxed);
+                float lmax = -1e30f, lmin = 1e30f;
+                uint32_t lne = 0u;
+                for (uint32_t p = pb; p < pe; ++p) {
+                    const uint32_t phys_p = page_table_or_null ? page_table_or_null[p] : p;
+                    if (phys_p >= num_phys_pages) { bad_pt.store(-2, std::memory_order_relaxed); return; }
+                    const uint32_t plen = page_lens_or_null
+                        ? std::min<uint32_t>(page_size, page_lens_or_null[p])
+                        : std::max<uint32_t>(1u, page_size);
+                    lens[p] = plen;
+                    if (plen == 0u) continue;
+                    const float* km = k_means_f32 + static_cast<size_t>(phys_p) * head_dim;
+                    float dot_v = 0.0f, ubp = 0.0f;
+                    if (use_aabb) {
+                        float box_v = 0.0f;
+                        dot_and_box_max_f32(
+                            q_f32, q_pos_mask, km,
+                            k_mins_or_null + static_cast<size_t>(phys_p) * head_dim,
+                            k_maxs_or_null + static_cast<size_t>(phys_p) * head_dim,
+                            head_dim, dot_v, box_v);
+                        const float cp = dot_v * inv_sqrt_d;
+                        const float sphere_ub = cp + q_norm_s * std::max(0.0f, r_pages_f32[phys_p]);
+                        ubp = std::min(sphere_ub, box_v * inv_sqrt_d);
+                        if (ubp < cp) ubp = cp;
+                        c_vals[p] = cp;
+                        ub_vals[p] = ubp;
+                        if (cp > lmax) lmax = cp;
+                        if (cp < lmin) lmin = cp;
+                    } else {
+                        const float cp = dot_f32(q_f32, km, head_dim) * inv_sqrt_d;
+                        ubp = cp + q_norm_s * std::max(0.0f, r_pages_f32[phys_p]);
+                        c_vals[p] = cp;
+                        ub_vals[p] = ubp;
+                        if (cp > lmax) lmax = cp;
+                        if (cp < lmin) lmin = cp;
+                    }
+                    ++lne;
+                }
+                tmax_p[tid] = lmax;
+                tmin_p[tid] = lmin;
+                tne_p[tid] = lne;
+            });
+        if (bad_pt.load(std::memory_order_relaxed) != 0) return -2;
+        const int32_t eff_nt = used_nt.load(std::memory_order_relaxed);
+        (void)eff_nt;
+        for (size_t t = 0u; t < max_nt; ++t) {
+            if (tid_ne[t] > 0u) {
+                if (tid_max_c[t] > max_c) max_c = tid_max_c[t];
+                if (tid_min_c[t] < min_c) min_c = tid_min_c[t];
+                non_empty += tid_ne[t];
+            }
         }
-        // Guard against tiny FP32 rounding placing ubp slightly below cp
-        if (ubp < cp) ubp = cp;
-        c_vals[p] = cp;
-        ub_vals[p] = ubp;
-        if (cp > max_c) max_c = cp;
-        ++non_empty;
+    } else {
+        for (uint32_t p = 0u; p < num_pages; ++p) {
+            const uint32_t phys_p = page_table_or_null ? page_table_or_null[p] : p;
+            if (phys_p >= num_phys_pages) return -2;
+            const uint32_t plen = page_lens_or_null
+                ? std::min<uint32_t>(page_size, page_lens_or_null[p])
+                : std::max<uint32_t>(1u, page_size);
+            lens[p] = plen;
+            if (plen == 0u) continue;
+            const float* km = k_means_f32 + static_cast<size_t>(phys_p) * head_dim;
+            float cp = 0.0f, ubp = 0.0f;
+            if (use_aabb) {
+                float dot_v = 0.0f, box_v = 0.0f;
+                dot_and_box_max_f32(
+                    q_f32, q_pos_mask, km,
+                    k_mins_or_null + static_cast<size_t>(phys_p) * head_dim,
+                    k_maxs_or_null + static_cast<size_t>(phys_p) * head_dim,
+                    head_dim, dot_v, box_v);
+                cp = dot_v * inv_sqrt_d;
+                const float sphere_ub = cp + q_norm_s * std::max(0.0f, r_pages_f32[phys_p]);
+                ubp = std::min(sphere_ub, box_v * inv_sqrt_d);
+                if (ubp < cp) ubp = cp;
+            } else {
+                cp = dot_f32(q_f32, km, head_dim) * inv_sqrt_d;
+                ubp = cp + q_norm_s * std::max(0.0f, r_pages_f32[phys_p]);
+            }
+            c_vals[p] = cp;
+            ub_vals[p] = ubp;
+            if (cp > max_c) max_c = cp;
+            if (cp < min_c) min_c = cp;
+            ++non_empty;
+        }
     }
 
     if (non_empty == 0u) return 0;
 
     double z_lb = 0.0;
+    double min_ub_mass = 1e300;
     uint32_t idx = 0u;
-    for (uint32_t p = 0u; p < num_pages; ++p) {
-        if (lens[p] == 0u) continue;
-        const double pg_sz = static_cast<double>(lens[p]);
-        const double lb_m = pg_sz * std::exp(static_cast<double>(c_vals[p] - max_c));
-        const double ub_m = pg_sz * std::exp(std::min(60.0, static_cast<double>(ub_vals[p] - max_c)));
-        z_lb += lb_m;
-        page_ub_mass[idx++] = {ub_m, p};
+    const bool dense_pages = (non_empty == num_pages);
+    if (dense_pages) {
+        const float def_pg = static_cast<float>(std::max<uint32_t>(1u, page_size));
+        uint32_t p = 0u;
+#if defined(NEXUS_KV_AVX2)
+        const __m256 vmax_c = _mm256_set1_ps(max_c);
+        const __m256 vcap = _mm256_set1_ps(60.0f);
+        const __m256 vfloor = _mm256_set1_ps(-80.0f);
+        const __m256 vdef = _mm256_set1_ps(def_pg);
+        for (; p + 8u <= num_pages; p += 8u) {
+            const __m256 pl = page_lens_or_null
+                ? _mm256_cvtepi32_ps(_mm256_min_epi32(_mm256_set1_epi32(static_cast<int>(page_size)), _mm256_loadu_si256(reinterpret_cast<const __m256i*>(lens + p))))
+                : vdef;
+            const __m256 lb_e = _mm256_mul_ps(pl, fast_exp8_avx2(_mm256_sub_ps(_mm256_loadu_ps(c_vals + p), vmax_c)));
+            const __m256 ub_d = _mm256_min_ps(vcap, _mm256_max_ps(vfloor, _mm256_sub_ps(_mm256_loadu_ps(ub_vals + p), vmax_c)));
+            const __m256 ub_e = _mm256_mul_ps(pl, fast_exp8_avx2(ub_d));
+            alignas(32) float lb8[8], ub8[8];
+            _mm256_store_ps(lb8, lb_e);
+            _mm256_store_ps(ub8, ub_e);
+            for (uint32_t k = 0u; k < 8u; ++k) {
+                z_lb += static_cast<double>(lb8[k]);
+                const double um = static_cast<double>(ub8[k]);
+                if (um < min_ub_mass) min_ub_mass = um;
+                page_ub_mass[idx++] = {um, p + k};
+            }
+        }
+#endif
+        for (; p < num_pages; ++p) {
+            const float pg_f = static_cast<float>(lens[p]);
+            const double lb_m = static_cast<double>(pg_f) * std::exp(static_cast<double>(c_vals[p] - max_c));
+            const double ub_m = static_cast<double>(pg_f) * std::exp(std::min(60.0, static_cast<double>(ub_vals[p] - max_c)));
+            z_lb += lb_m;
+            if (ub_m < min_ub_mass) min_ub_mass = ub_m;
+            page_ub_mass[idx++] = {ub_m, p};
+        }
+    } else {
+        for (uint32_t p = 0u; p < num_pages; ++p) {
+            if (lens[p] == 0u) continue;
+            const double pg_sz = static_cast<double>(lens[p]);
+            const double lb_m = pg_sz * std::exp(static_cast<double>(c_vals[p] - max_c));
+            const double ub_m = pg_sz * std::exp(std::min(60.0, static_cast<double>(ub_vals[p] - max_c)));
+            z_lb += lb_m;
+            if (ub_m < min_ub_mass) min_ub_mass = ub_m;
+            page_ub_mass[idx++] = {ub_m, p};
+        }
+    }
+
+    const double max_skip_mass = static_cast<double>(eps_mass) * z_lb;
+    // O(N) fast-path: if even the smallest page upper-bound exceeds max_skip_mass, skip sorting completely!
+    if (min_ub_mass > max_skip_mass || non_empty <= 1u) {
+        uint32_t out_i = 0u;
+        for (uint32_t p = 0u; p < num_pages; ++p) {
+            if (lens[p] != 0u) out_keep_pages[out_i++] = p;
+        }
+        if (sort_by_c_desc && ((out_i < num_pages / 2u) || (max_c - min_c > 2.5f))) {
+            std::sort(out_keep_pages, out_keep_pages + out_i,
+                      [c_vals](uint32_t a, uint32_t b) {
+                          if (c_vals[a] != c_vals[b]) return c_vals[a] > c_vals[b];
+                          return a < b;
+                      });
+        }
+        return static_cast<int32_t>(out_i);
     }
 
     std::sort(page_ub_mass, page_ub_mass + non_empty,
               [](const auto& a, const auto& b) { return a.first < b.first; });
 
-    const double max_skip_mass = static_cast<double>(eps_mass) * z_lb;
     double accum_skip = 0.0;
     uint32_t skip_end = 0u;
     while (skip_end + 1u < non_empty && (accum_skip + page_ub_mass[skip_end].first) <= max_skip_mass) {
@@ -1635,11 +2908,183 @@ int32_t cert_prune_pages_impl(
     for (uint32_t i = 0u; i < keep_cnt; ++i) {
         out_keep_pages[i] = page_ub_mass[skip_end + i].second;
     }
-    std::sort(out_keep_pages, out_keep_pages + keep_cnt);
+    // Adaptive ordering: only sort descending when strongly sparse or peaky; otherwise ascending for DRAM streaming.
+    if (sort_by_c_desc && ((keep_cnt < num_pages / 2u) || (max_c - min_c > 2.5f))) {
+        std::sort(out_keep_pages, out_keep_pages + keep_cnt,
+                  [c_vals](uint32_t a, uint32_t b) {
+                      if (c_vals[a] != c_vals[b]) return c_vals[a] > c_vals[b];
+                      return a < b;
+                  });
+    } else {
+        std::sort(out_keep_pages, out_keep_pages + keep_cnt);
+    }
     return static_cast<int32_t>(keep_cnt);
 }
 
-template <typename PageFn>
+int32_t cert_prune_pages_impl(
+    const float* q_f32,
+    const float* k_means_f32,
+    const float* r_pages_f32,
+    const float* k_mins_or_null,
+    const float* k_maxs_or_null,
+    const uint32_t* page_lens_or_null,
+    const uint32_t* page_table_or_null,
+    uint32_t num_pages,
+    uint32_t num_phys_pages,
+    uint32_t head_dim,
+    uint32_t page_size,
+    float inv_sqrt_d,
+    float eps_mass,
+    uint32_t* out_keep_pages
+) {
+    return cert_prune_pages_with_c_impl(
+        q_f32, k_means_f32, r_pages_f32, k_mins_or_null, k_maxs_or_null,
+        page_lens_or_null, page_table_or_null, num_pages, num_phys_pages,
+        head_dim, page_size, inv_sqrt_d, eps_mass, false, out_keep_pages
+    );
+}
+
+// Certified Online-Softmax V-Tile Skipping (exact off when eps_online <= 0.0).
+// Maintains invariant s_skip / (l_t + s_skip) <= eps_online across all tiles and threads
+// (preserved under both future l_t additions, m_t rescalings, and cross-thread mediant merge).
+inline bool maybe_skip_vtile_online(
+    const float* scores,
+    uint32_t tlen,
+    float m_tile,
+    float m_t,
+    double l_t,
+    double& s_skip,
+    double eps_online,
+    float* weights,
+    double& out_tile_sum
+) noexcept {
+    if (eps_online > 0.0 && l_t > 0.0 && m_tile <= m_t) {
+        const float diff_f = m_tile - m_t;
+        if (diff_f < -4.5f) {
+            const double ub_sum = (diff_f < -88.0f) ? 0.0 : (static_cast<double>(tlen) * static_cast<double>(fast_exp2_f32(diff_f * kLog2e) * 1.00001f));
+            if (s_skip + ub_sum <= eps_online * (l_t + s_skip + ub_sum)) {
+                s_skip += ub_sum;
+                out_tile_sum = 0.0;
+                return true;
+            }
+        }
+        const double ts = static_cast<double>(compute_tile_exp_sum(scores, weights, tlen, m_t));
+        if (s_skip + ts <= eps_online * (l_t + s_skip + ts)) {
+            s_skip += ts;
+            out_tile_sum = 0.0;
+            return true;
+        }
+        out_tile_sum = ts;
+        return false;
+    }
+    out_tile_sum = static_cast<double>(compute_tile_exp_sum(scores, weights, tlen, m_t));
+    return false;
+}
+
+// Base-2 variant for log2(e)-prescaled Q loops (strictly valid upper bound via fast_exp2_f32 * 1.00001f).
+inline bool maybe_skip_vtile_online_base2(
+    const float* scores2,
+    uint32_t tlen,
+    float m_tile2,
+    float m_t2,
+    double l_t,
+    double& s_skip,
+    double eps_online,
+    float* weights,
+    double& out_tile_sum
+) noexcept {
+    if (eps_online > 0.0 && l_t > 0.0 && m_tile2 <= m_t2) {
+        const float diff_f = m_tile2 - m_t2;
+        if (diff_f < -6.5f) {
+            const double ub_sum = (diff_f < -126.0f) ? 0.0 : (static_cast<double>(tlen) * static_cast<double>(fast_exp2_f32(diff_f) * 1.00001f));
+            if (s_skip + ub_sum <= eps_online * (l_t + s_skip + ub_sum)) {
+                s_skip += ub_sum;
+                out_tile_sum = 0.0;
+                return true;
+            }
+        }
+        const double ts = static_cast<double>(compute_tile_exp2_sum(scores2, weights, tlen, m_t2));
+        if (s_skip + ts <= eps_online * (l_t + s_skip + ts)) {
+            s_skip += ts;
+            out_tile_sum = 0.0;
+            return true;
+        }
+        out_tile_sum = ts;
+        return false;
+    }
+    out_tile_sum = static_cast<double>(compute_tile_exp2_sum(scores2, weights, tlen, m_t2));
+    return false;
+}
+
+// Unpack Q4_0 / Q8_0 KV tile ONCE into contiguous FP32 [tlen, dim] for GQA multi-head reuse.
+inline void unpack_quant_tile_f32(
+    const uint8_t* src,
+    const uint16_t* scales_f16,
+    uint32_t tlen,
+    uint32_t dim,
+    bool is_q8,
+    float* dst
+) noexcept {
+    const uint32_t ng = dim / kKvGroupSize;
+    const size_t tok_bytes = is_q8 ? static_cast<size_t>(dim) : static_cast<size_t>(dim / 2u);
+#if defined(NEXUS_KV_AVX2)
+    const __m128i m0f = _mm_set1_epi8(0x0F);
+    const __m128i c8 = _mm_set1_epi8(8);
+#endif
+    for (uint32_t t = 0u; t < tlen; ++t) {
+        const uint8_t* row = src + static_cast<size_t>(t) * tok_bytes;
+        const uint16_t* sc_row = scales_f16 + static_cast<size_t>(t) * ng;
+        float* out = dst + static_cast<size_t>(t) * dim;
+#if defined(NEXUS_KV_AVX2)
+        float sc4_buf[4];
+        const bool fast_ng4 = (ng == 4u);
+        if (fast_ng4) {
+            _mm_storeu_ps(sc4_buf, _mm_cvtph_ps(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(sc_row))));
+        }
+#endif
+        for (uint32_t g = 0u; g < ng; ++g) {
+#if defined(NEXUS_KV_AVX2)
+            const float sc = fast_ng4 ? sc4_buf[g] : fp16_to_f32(sc_row[g]);
+#else
+            const float sc = fp16_to_f32(sc_row[g]);
+#endif
+            float* og = out + g * 32u;
+#if defined(NEXUS_KV_AVX2)
+            const __m256 vsc = _mm256_set1_ps(sc);
+            if (!is_q8) {
+                const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row + g * 16u));
+                const __m128i lo = _mm_sub_epi8(_mm_and_si128(raw, m0f), c8);
+                const __m128i hi = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(raw, 4), m0f), c8);
+                _mm256_storeu_ps(og +  0u, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo)), vsc));
+                _mm256_storeu_ps(og +  8u, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo, 8))), vsc));
+                _mm256_storeu_ps(og + 16u, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi)), vsc));
+                _mm256_storeu_ps(og + 24u, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi, 8))), vsc));
+            } else {
+                const __m128i k0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row + g * 32u));
+                const __m128i k1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row + g * 32u + 16u));
+                _mm256_storeu_ps(og +  0u, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(k0)), vsc));
+                _mm256_storeu_ps(og +  8u, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(k0, 8))), vsc));
+                _mm256_storeu_ps(og + 16u, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(k1)), vsc));
+                _mm256_storeu_ps(og + 24u, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(k1, 8))), vsc));
+            }
+#else
+            if (!is_q8) {
+                const uint8_t* kg = row + g * 16u;
+                for (uint32_t j = 0u; j < 16u; ++j) {
+                    const uint8_t b = kg[j];
+                    og[j]       = sc * static_cast<float>(static_cast<int>(b & 0x0Fu) - 8);
+                    og[j + 16u] = sc * static_cast<float>(static_cast<int>(b >> 4) - 8);
+                }
+            } else {
+                const int8_t* kg = reinterpret_cast<const int8_t*>(row + g * 32u);
+                for (uint32_t j = 0u; j < 32u; ++j) og[j] = sc * static_cast<float>(kg[j]);
+            }
+#endif
+        }
+    }
+}
+
+template <bool UseBase2 = false, typename PageFn>
 void reduce_online_attention_impl(
     uint32_t num_kept,
     uint32_t head_dim,
@@ -1658,6 +3103,7 @@ void reduce_online_attention_impl(
     if (!allow_parallel || max_nt <= 1 || num_kept < 4u) {
         float m_t = -1e30f;
         double l_t = 0.0;
+        double s_skip = 0.0;
         alignas(32) float o_stack[256];
         std::vector<float> o_heap;
         float* o_t = o_stack;
@@ -1668,7 +3114,7 @@ void reduce_online_attention_impl(
             std::memset(o_stack, 0, static_cast<size_t>(head_dim) * sizeof(float));
         }
         for (uint32_t ki = 0u; ki < num_kept; ++ki) {
-            eval_page(ki, m_t, l_t, o_t);
+            eval_page(ki, m_t, l_t, s_skip, o_t);
         }
         if (l_t <= 0.0) {
             std::memset(out_f32, 0, static_cast<size_t>(head_dim) * sizeof(float));
@@ -1684,28 +3130,37 @@ void reduce_online_attention_impl(
     if (tl_o.size() < o_need) tl_o.resize(o_need);
     float* const o_buf = tl_o.data();
 
-    float m_arr[nexus::io::NexusSpinPool::kMaxThreads];
-    double l_arr[nexus::io::NexusSpinPool::kMaxThreads];
+    struct alignas(64) ReduceSlot {
+        float m = -1e30f;
+        double l = 0.0;
+    };
+    constexpr int32_t kMaxStackSlots = 64;
+    ReduceSlot stack_slots[kMaxStackSlots];
+    std::vector<ReduceSlot> heap_slots;
+    ReduceSlot* const slots = (max_nt <= kMaxStackSlots)
+        ? stack_slots
+        : (heap_slots.resize(static_cast<size_t>(max_nt)), heap_slots.data());
     int32_t used_nt = 1;
 
-    pool.parallel_for_tid(num_kept, [&](int32_t tid, int32_t nt, uint32_t k_beg, uint32_t k_end) {
+    pool.parallel_for_decode_tid_min(num_kept, 4u, [&](int32_t tid, int32_t nt, uint32_t k_beg, uint32_t k_end) {
         if (tid == 0) used_nt = nt;
         float* o_t = o_buf + static_cast<size_t>(tid) * head_dim;
         std::memset(o_t, 0, static_cast<size_t>(head_dim) * sizeof(float));
         float m_t = -1e30f;
         double l_t = 0.0;
+        double s_skip = 0.0;
         for (uint32_t ki = k_beg; ki < k_end; ++ki) {
-            eval_page(ki, m_t, l_t, o_t);
+            eval_page(ki, m_t, l_t, s_skip, o_t);
         }
-        m_arr[tid] = m_t;
-        l_arr[tid] = l_t;
+        slots[tid].m = m_t;
+        slots[tid].l = l_t;
     });
 
     float m_global = -1e30f;
     bool any = false;
-    for (int32_t t = 0; t < used_nt; ++t) {
-        if (l_arr[t] > 0.0) {
-            if (!any || m_arr[t] > m_global) { m_global = m_arr[t]; any = true; }
+    for (int32_t t = 0; t < max_nt; ++t) {
+        if (slots[t].l > 0.0) {
+            if (!any || slots[t].m > m_global) { m_global = slots[t].m; any = true; }
         }
     }
     if (!any) {
@@ -1715,12 +3170,14 @@ void reduce_online_attention_impl(
 
     std::memset(out_f32, 0, static_cast<size_t>(head_dim) * sizeof(float));
     double l_global = 0.0;
-    for (int32_t t = 0; t < used_nt; ++t) {
-        if (l_arr[t] <= 0.0) continue;
-        const double wt = std::exp(static_cast<double>(m_arr[t] - m_global));
-        l_global += wt * l_arr[t];
+    for (int32_t t = 0; t < max_nt; ++t) {
+        if (slots[t].l <= 0.0) continue;
+        const double diff = static_cast<double>(slots[t].m - m_global);
+        const double wt = UseBase2 ? std::exp2(diff) : std::exp(diff);
+        l_global += wt * slots[t].l;
         online_accum_f32(out_f32, static_cast<float>(wt), o_buf + static_cast<size_t>(t) * head_dim, head_dim);
     }
+    (void)used_nt;
     const float inv_l = (l_global > 0.0) ? static_cast<float>(1.0 / l_global) : 0.0f;
     for (uint32_t d = 0u; d < head_dim; ++d) out_f32[d] *= inv_l;
 }
@@ -1757,11 +3214,14 @@ int32_t paged_attn_f32_single(
     }
 
     uint32_t num_kept = 0u;
-    if (k_means_or_null != nullptr && r_pages_or_null != nullptr && eps_mass > 0.0f) {
-        const int32_t rc = cert_prune_pages_impl(
+    const bool use_cert = (k_means_or_null != nullptr && r_pages_or_null != nullptr && eps_mass > 0.0f);
+    const double eps_online = use_cert ? (0.5 * static_cast<double>(eps_mass) * 0.99) : 0.0;
+    if (use_cert) {
+        const float eps_page = 0.5f * eps_mass;
+        const int32_t rc = cert_prune_pages_with_c_impl(
             q_f32, k_means_or_null, r_pages_or_null, k_mins_or_null, k_maxs_or_null,
             page_lens_or_null, page_table_or_null, num_pages, num_phys_pages,
-            head_dim, page_size, inv_sqrt_d, eps_mass, keep_pages
+            head_dim, page_size, inv_sqrt_d, eps_page, true, keep_pages
         );
         if (rc < 0) return rc;
         num_kept = static_cast<uint32_t>(rc);
@@ -1777,33 +3237,52 @@ int32_t paged_attn_f32_single(
     if (out_kept_pages_or_null) *out_kept_pages_or_null = num_kept;
     const size_t page_stride = static_cast<size_t>(page_size) * head_dim;
 
+    // Pre-scale q once before page loop (eliminates per-token * inv_sqrt_d).
+    alignas(32) float q_sc_stack[256];
+    std::vector<float> q_sc_heap;
+    float* q_scaled = q_sc_stack;
+    if (head_dim > 256u) { q_sc_heap.resize(head_dim); q_scaled = q_sc_heap.data(); }
+    for (uint32_t d = 0u; d < head_dim; ++d) q_scaled[d] = q_f32[d] * inv_sqrt_d;
+
     reduce_online_attention_impl(num_kept, head_dim, allow_parallel, out_f32,
-        [&](uint32_t ki, float& m_t, double& l_t, float* o_t) {
+        [&](uint32_t ki, float& m_t, double& l_t, double& s_skip, float* o_t) {
             const uint32_t p = keep_pages[ki];
             const uint32_t phys_p = page_table_or_null ? page_table_or_null[p] : p;
             const uint32_t plen = page_lens_or_null ? std::min<uint32_t>(page_size, page_lens_or_null[p]) : page_size;
             const float* kp = k_pool_f32 + static_cast<size_t>(phys_p) * page_stride;
             const float* vp = v_pool_f32 + static_cast<size_t>(phys_p) * page_stride;
-
-            alignas(32) float scores[kFlashTileTok];
-            alignas(32) float weights[kFlashTileTok];
-            for (uint32_t t0 = 0u; t0 < plen; t0 += kFlashTileTok) {
-                const uint32_t tlen = std::min<uint32_t>(kFlashTileTok, plen - t0);
+#if defined(NEXUS_KV_AVX2)
+            if (ki + 1u < num_kept) {
+                const uint32_t np = keep_pages[ki + 1u];
+                const uint32_t nphys = page_table_or_null ? page_table_or_null[np] : np;
+                _mm_prefetch(reinterpret_cast<const char*>(k_pool_f32 + static_cast<size_t>(nphys) * page_stride), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(v_pool_f32 + static_cast<size_t>(nphys) * page_stride), _MM_HINT_T0);
+            }
+#endif
+            alignas(32) float scores[kFp32TileTok];
+            alignas(32) float weights[kFp32TileTok];
+            for (uint32_t t0 = 0u; t0 < plen; t0 += kFp32TileTok) {
+                const uint32_t tlen = std::min<uint32_t>(kFp32TileTok, plen - t0);
                 float m_tile = -1e30f;
                 uint32_t t = 0u;
 #if defined(NEXUS_KV_AVX2)
+                __m128 vmax4 = _mm_set1_ps(-1e30f);
                 for (; t + 4u <= tlen; t += 4u) {
-                    float d4[4];
-                    dot_f32_4tok_avx2(q_f32, kp + static_cast<size_t>(t0 + t) * head_dim, head_dim, head_dim, d4);
-                    for (uint32_t k = 0u; k < 4u; ++k) {
-                        const float sc = d4[k] * inv_sqrt_d;
-                        scores[t + k] = sc;
-                        if (sc > m_tile) m_tile = sc;
+                    if (t + 8u < tlen) {
+                        _mm_prefetch(reinterpret_cast<const char*>(kp + static_cast<size_t>(t0 + t + 4u) * head_dim), _MM_HINT_T0);
                     }
+                    float d4[4];
+                    dot_f32_4tok_avx2(q_scaled, kp + static_cast<size_t>(t0 + t) * head_dim, head_dim, head_dim, d4);
+                    const __m128 vd = _mm_loadu_ps(d4);
+                    _mm_storeu_ps(scores + t, vd);
+                    vmax4 = _mm_max_ps(vmax4, vd);
                 }
+                vmax4 = _mm_max_ps(vmax4, _mm_shuffle_ps(vmax4, vmax4, _MM_SHUFFLE(2, 3, 0, 1)));
+                vmax4 = _mm_max_ps(vmax4, _mm_shuffle_ps(vmax4, vmax4, _MM_SHUFFLE(1, 0, 3, 2)));
+                m_tile = _mm_cvtss_f32(vmax4);
 #endif
                 for (; t < tlen; ++t) {
-                    const float sc = dot_f32(q_f32, kp + static_cast<size_t>(t0 + t) * head_dim, head_dim) * inv_sqrt_d;
+                    const float sc = dot_f32(q_scaled, kp + static_cast<size_t>(t0 + t) * head_dim, head_dim);
                     scores[t] = sc;
                     if (sc > m_tile) m_tile = sc;
                 }
@@ -1811,10 +3290,15 @@ int32_t paged_attn_f32_single(
                 if (m_new > m_t) {
                     const float alpha = (l_t > 0.0) ? std::exp(m_t - m_new) : 0.0f;
                     l_t *= static_cast<double>(alpha);
+                    s_skip *= static_cast<double>(alpha);
                     scale_vec_f32(o_t, alpha, head_dim);
                     m_t = m_new;
                 }
-                l_t += static_cast<double>(compute_tile_exp_sum(scores, weights, tlen, m_t));
+                double tile_sum = 0.0;
+                if (maybe_skip_vtile_online(scores, tlen, m_tile, m_t, l_t, s_skip, eps_online, weights, tile_sum)) {
+                    continue;
+                }
+                l_t += tile_sum;
 #if defined(NEXUS_KV_AVX2)
                 accum_f32_tile_avx2(o_t, weights, vp + static_cast<size_t>(t0) * head_dim, tlen, head_dim);
 #else
@@ -1856,11 +3340,14 @@ int32_t paged_attn_bf16_single(
     }
 
     uint32_t num_kept = 0u;
-    if (k_means_or_null != nullptr && r_pages_or_null != nullptr && eps_mass > 0.0f) {
-        const int32_t rc = cert_prune_pages_impl(
+    const bool use_cert = (k_means_or_null != nullptr && r_pages_or_null != nullptr && eps_mass > 0.0f);
+    const double eps_online = use_cert ? (0.5 * static_cast<double>(eps_mass) * 0.99) : 0.0;
+    if (use_cert) {
+        const float eps_page = 0.5f * eps_mass;
+        const int32_t rc = cert_prune_pages_with_c_impl(
             q_f32, k_means_or_null, r_pages_or_null, k_mins_or_null, k_maxs_or_null,
             page_lens_or_null, page_table_or_null, num_pages, num_phys_pages,
-            head_dim, page_size, inv_sqrt_d, eps_mass, keep_pages
+            head_dim, page_size, inv_sqrt_d, eps_page, true, keep_pages
         );
         if (rc < 0) return rc;
         num_kept = static_cast<uint32_t>(rc);
@@ -1881,25 +3368,34 @@ int32_t paged_attn_bf16_single(
 
     const size_t page_stride = static_cast<size_t>(page_size) * head_dim;
 
-#if defined(NEXUS_KV_AVX2)
-    // Permute Q once for zero-shift BF16 decode across both K dot and V accumulate!
+    // Pre-scale q by inv_sqrt_d * log2(e) once before page loop (and permute for zero-shift BF16 AVX2).
+    const float q_scale = inv_sqrt_d * kLog2e;
     alignas(32) float q_perm_stack[256];
     std::vector<float> q_perm_heap;
     float* q_eff = q_perm_stack;
     if (head_dim > 256u) { q_perm_heap.resize(head_dim); q_eff = q_perm_heap.data(); }
-    permute_bf16_vec_avx2(q_f32, q_eff, head_dim);
-#else
-    const float* q_eff = q_f32;
+    for (uint32_t d = 0u; d < head_dim; ++d) q_eff[d] = q_f32[d] * q_scale;
+#if defined(NEXUS_KV_AVX2)
+    permute_bf16_vec_avx2(q_eff, q_eff, head_dim);
 #endif
 
-    reduce_online_attention_impl(num_kept, head_dim, allow_parallel, out_f32,
-        [&](uint32_t ki, float& m_t, double& l_t, float* o_t) {
+    reduce_online_attention_impl<true>(num_kept, head_dim, allow_parallel, out_f32,
+        [&](uint32_t ki, float& m_t, double& l_t, double& s_skip, float* o_t) {
             const uint32_t p = keep_pages[ki];
             const uint32_t phys_p = page_table_or_null ? page_table_or_null[p] : p;
             const uint32_t plen = page_lens_or_null ? std::min<uint32_t>(page_size, page_lens_or_null[p]) : page_size;
             const uint16_t* kp = k_pool_bf16 + static_cast<size_t>(phys_p) * page_stride;
             const uint16_t* vp = v_pool_bf16 + static_cast<size_t>(phys_p) * page_stride;
-
+#if defined(NEXUS_KV_AVX2)
+            if (ki + 1u < num_kept) {
+                const uint32_t np = keep_pages[ki + 1u];
+                const uint32_t nphys = page_table_or_null ? page_table_or_null[np] : np;
+                const char* kp_next = reinterpret_cast<const char*>(k_pool_bf16 + static_cast<size_t>(nphys) * page_stride);
+                const char* vp_next = reinterpret_cast<const char*>(v_pool_bf16 + static_cast<size_t>(nphys) * page_stride);
+                _mm_prefetch(kp_next, _MM_HINT_T0);
+                _mm_prefetch(vp_next, _MM_HINT_T0);
+            }
+#endif
             alignas(32) float scores[kFlashTileTok];
             alignas(32) float weights[kFlashTileTok];
             for (uint32_t t0 = 0u; t0 < plen; t0 += kFlashTileTok) {
@@ -1907,33 +3403,46 @@ int32_t paged_attn_bf16_single(
                 float m_tile = -1e30f;
                 uint32_t t = 0u;
 #if defined(NEXUS_KV_AVX2)
+                __m128 vmax4 = _mm_set1_ps(-1e30f);
                 for (; t + 4u <= tlen; t += 4u) {
+                    if (t + 7u < tlen) {
+                        _mm_prefetch(reinterpret_cast<const char*>(kp + static_cast<size_t>(t0 + t + 4u) * head_dim), _MM_HINT_T0);
+                    }
                     float d4[4];
                     dot_bf16_4tok_permuted_avx2(q_eff, kp + static_cast<size_t>(t0 + t) * head_dim, head_dim, head_dim, d4);
-                    for (uint32_t k = 0u; k < 4u; ++k) {
-                        const float sc = d4[k] * inv_sqrt_d;
-                        scores[t + k] = sc;
-                        if (sc > m_tile) m_tile = sc;
-                    }
+                    const __m128 vd = _mm_loadu_ps(d4);
+                    _mm_storeu_ps(scores + t, vd);
+                    vmax4 = _mm_max_ps(vmax4, vd);
                 }
+                vmax4 = _mm_max_ps(vmax4, _mm_shuffle_ps(vmax4, vmax4, _MM_SHUFFLE(2, 3, 0, 1)));
+                vmax4 = _mm_max_ps(vmax4, _mm_shuffle_ps(vmax4, vmax4, _MM_SHUFFLE(1, 0, 3, 2)));
+                m_tile = _mm_cvtss_f32(vmax4);
 #endif
                 for (; t < tlen; ++t) {
 #if defined(NEXUS_KV_AVX2)
-                    const float sc = dot_bf16_permuted_avx2(q_eff, kp + static_cast<size_t>(t0 + t) * head_dim, head_dim) * inv_sqrt_d;
+                    if (t + 4u < tlen) {
+                        _mm_prefetch(reinterpret_cast<const char*>(kp + static_cast<size_t>(t0 + t + 4u) * head_dim), _MM_HINT_T0);
+                    }
+                    const float sc = dot_bf16_permuted_avx2(q_eff, kp + static_cast<size_t>(t0 + t) * head_dim, head_dim);
 #else
-                    const float sc = dot_bf16_f32(q_eff, kp + static_cast<size_t>(t0 + t) * head_dim, head_dim) * inv_sqrt_d;
+                    const float sc = dot_bf16_f32(q_eff, kp + static_cast<size_t>(t0 + t) * head_dim, head_dim);
 #endif
                     scores[t] = sc;
                     if (sc > m_tile) m_tile = sc;
                 }
                 const float m_new = (m_tile > m_t) ? m_tile : m_t;
                 if (m_new > m_t) {
-                    const float alpha = (l_t > 0.0) ? std::exp(m_t - m_new) : 0.0f;
+                    const float alpha = (l_t > 0.0) ? fast_exp2_f32(m_t - m_new) : 0.0f;
                     l_t *= static_cast<double>(alpha);
+                    s_skip *= static_cast<double>(alpha);
                     scale_vec_f32(o_t, alpha, head_dim);
                     m_t = m_new;
                 }
-                l_t += static_cast<double>(compute_tile_exp_sum(scores, weights, tlen, m_t));
+                double tile_sum = 0.0;
+                if (maybe_skip_vtile_online_base2(scores, tlen, m_tile, m_t, l_t, s_skip, eps_online, weights, tile_sum)) {
+                    continue;
+                }
+                l_t += tile_sum;
 #if defined(NEXUS_KV_AVX2)
                 accum_bf16_tile_permuted_avx2(o_t, weights, vp + static_cast<size_t>(t0) * head_dim, tlen, head_dim);
 #else
@@ -1984,11 +3493,14 @@ int32_t paged_attn_quant_single(
     }
 
     uint32_t num_kept = 0u;
-    if (k_means_or_null != nullptr && r_pages_or_null != nullptr && eps_mass > 0.0f) {
-        const int32_t rc = cert_prune_pages_impl(
+    const bool use_cert = (k_means_or_null != nullptr && r_pages_or_null != nullptr && eps_mass > 0.0f);
+    const double eps_online = use_cert ? (0.5 * static_cast<double>(eps_mass) * 0.99) : 0.0;
+    if (use_cert) {
+        const float eps_page = 0.5f * eps_mass;
+        const int32_t rc = cert_prune_pages_with_c_impl(
             q_f32, k_means_or_null, r_pages_or_null, k_mins_or_null, k_maxs_or_null,
             page_lens_or_null, page_table_or_null, num_pages, num_phys_pages,
-            head_dim, page_size, inv_sqrt_d, eps_mass, keep_pages
+            head_dim, page_size, inv_sqrt_d, eps_page, true, keep_pages
         );
         if (rc < 0) return rc;
         num_kept = static_cast<uint32_t>(rc);
@@ -2031,10 +3543,13 @@ int32_t paged_attn_quant_single(
 #if defined(NEXUS_KV_AVX2)
     KvQueryQ8 q_q8;
     if (!k_is_q8) quantize_kv_query_q8(q_eff, head_dim, inv_sqrt_d, q_q8);
+#elif defined(NEXUS_KV_NEON)
+    KvQueryQ8 q_q8;
+    if (!k_is_q8) quantize_kv_query_q8_neon(q_eff, head_dim, inv_sqrt_d, q_q8);
 #endif
 
     reduce_online_attention_impl(num_kept, head_dim, allow_parallel, out_f32,
-        [&](uint32_t ki, float& m_t, double& l_t, float* o_t) {
+        [&](uint32_t ki, float& m_t, double& l_t, double& s_skip, float* o_t) {
             const uint32_t p = keep_pages[ki];
             const uint32_t phys_p = page_table_or_null ? page_table_or_null[p] : p;
             const uint32_t plen = page_lens_or_null ? std::min<uint32_t>(page_size, page_lens_or_null[p]) : page_size;
@@ -2042,7 +3557,14 @@ int32_t paged_attn_quant_single(
             const uint16_t* ksp = k_scales_f16 + static_cast<size_t>(phys_p) * sc_pg_elems;
             const uint8_t* vp = v_pool_q + static_cast<size_t>(phys_p) * v_pg_bytes;
             const uint16_t* vsp = v_scales_f16 + static_cast<size_t>(phys_p) * sc_pg_elems;
-
+#if defined(NEXUS_KV_AVX2)
+            if (ki + 1u < num_kept) {
+                const uint32_t np = keep_pages[ki + 1u];
+                const uint32_t nphys = page_table_or_null ? page_table_or_null[np] : np;
+                _mm_prefetch(reinterpret_cast<const char*>(k_pool_q + static_cast<size_t>(nphys) * k_pg_bytes), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(v_pool_q + static_cast<size_t>(nphys) * v_pg_bytes), _MM_HINT_T0);
+            }
+#endif
             alignas(32) float scores[kFlashTileTok];
             alignas(32) float weights[kFlashTileTok];
             for (uint32_t t0 = 0u; t0 < plen; t0 += kFlashTileTok) {
@@ -2051,6 +3573,12 @@ int32_t paged_attn_quant_single(
 #if defined(NEXUS_KV_AVX2)
                 if (!k_is_q8) {
                     dot_q4_tile_q8_avx2(
+                        q_q8, kp + static_cast<size_t>(t0) * k_tok_bytes,
+                        ksp + static_cast<size_t>(t0) * ng, tlen, head_dim, scores, m_tile);
+                } else
+#elif defined(NEXUS_KV_NEON)
+                if (!k_is_q8) {
+                    dot_q4_tile_q8_neon(
                         q_q8, kp + static_cast<size_t>(t0) * k_tok_bytes,
                         ksp + static_cast<size_t>(t0) * ng, tlen, head_dim, scores, m_tile);
                 } else
@@ -2070,10 +3598,15 @@ int32_t paged_attn_quant_single(
                 if (m_new > m_t) {
                     const float alpha = (l_t > 0.0) ? std::exp(m_t - m_new) : 0.0f;
                     l_t *= static_cast<double>(alpha);
+                    s_skip *= static_cast<double>(alpha);
                     scale_vec_f32(o_t, alpha, head_dim);
                     m_t = m_new;
                 }
-                l_t += static_cast<double>(compute_tile_exp_sum(scores, weights, tlen, m_t));
+                double tile_sum = 0.0;
+                if (maybe_skip_vtile_online(scores, tlen, m_tile, m_t, l_t, s_skip, eps_online, weights, tile_sum)) {
+                    continue;
+                }
+                l_t += tile_sum;
 #if defined(NEXUS_KV_AVX2)
                 if (!v_is_q8) {
                     accum_q4_tile_avx2(
@@ -2101,6 +3634,126 @@ int32_t paged_attn_quant_single(
         fwht_single_f32(out_f32, out_f32, head_dim);
     }
     return 0;
+}
+
+#if defined(NEXUS_KV_AVX2)
+// 4-query x 2-token FP32 K-dot (11 YMMs max, 0 spills):
+// loads each K pair (k0, k1) ONCE across 4 active queries.
+static inline void dot_f32_4q_2tok_avx2(
+    const float* __restrict q0,
+    const float* __restrict q1,
+    const float* __restrict q2,
+    const float* __restrict q3,
+    const float* __restrict k0,
+    const float* __restrict k1,
+    uint32_t dim,
+    float out[4][2]
+) noexcept {
+    __m256 a00 = _mm256_setzero_ps(), a01 = _mm256_setzero_ps();
+    __m256 a10 = _mm256_setzero_ps(), a11 = _mm256_setzero_ps();
+    __m256 a20 = _mm256_setzero_ps(), a21 = _mm256_setzero_ps();
+    __m256 a30 = _mm256_setzero_ps(), a31 = _mm256_setzero_ps();
+    uint32_t i = 0u;
+    for (; i + 8u <= dim; i += 8u) {
+        const __m256 kv0 = _mm256_loadu_ps(k0 + i);
+        const __m256 kv1 = _mm256_loadu_ps(k1 + i);
+        __m256 qv = _mm256_loadu_ps(q0 + i); a00 = _mm256_fmadd_ps(qv, kv0, a00); a01 = _mm256_fmadd_ps(qv, kv1, a01);
+        qv = _mm256_loadu_ps(q1 + i);        a10 = _mm256_fmadd_ps(qv, kv0, a10); a11 = _mm256_fmadd_ps(qv, kv1, a11);
+        qv = _mm256_loadu_ps(q2 + i);        a20 = _mm256_fmadd_ps(qv, kv0, a20); a21 = _mm256_fmadd_ps(qv, kv1, a21);
+        qv = _mm256_loadu_ps(q3 + i);        a30 = _mm256_fmadd_ps(qv, kv0, a30); a31 = _mm256_fmadd_ps(qv, kv1, a31);
+    }
+    out[0][0] = hsum256_ps(a00); out[0][1] = hsum256_ps(a01);
+    out[1][0] = hsum256_ps(a10); out[1][1] = hsum256_ps(a11);
+    out[2][0] = hsum256_ps(a20); out[2][1] = hsum256_ps(a21);
+    out[3][0] = hsum256_ps(a30); out[3][1] = hsum256_ps(a31);
+    for (; i < dim; ++i) {
+        const float f0 = k0[i];
+        const float f1 = k1[i];
+        out[0][0] += q0[i] * f0; out[0][1] += q0[i] * f1;
+        out[1][0] += q1[i] * f0; out[1][1] += q1[i] * f1;
+        out[2][0] += q2[i] * f0; out[2][1] += q2[i] * f1;
+        out[3][0] += q3[i] * f0; out[3][1] += q3[i] * f1;
+    }
+}
+
+// 4-query FP32 V accumulate (11 YMMs max, 0 spills):
+// loads each V vector ONCE across 4 active queries.
+static inline void accum_f32_4q_tile_avx2(
+    float* __restrict o0,
+    float* __restrict o1,
+    float* __restrict o2,
+    float* __restrict o3,
+    const float* __restrict w0,
+    const float* __restrict w1,
+    const float* __restrict w2,
+    const float* __restrict w3,
+    const float* __restrict v_tile,
+    uint32_t tlen,
+    uint32_t dim
+) noexcept {
+    uint32_t i0 = 0u;
+    for (; i0 + 16u <= dim; i0 += 16u) {
+        __m256 a0l = _mm256_loadu_ps(o0 + i0), a0h = _mm256_loadu_ps(o0 + i0 + 8u);
+        __m256 a1l = _mm256_loadu_ps(o1 + i0), a1h = _mm256_loadu_ps(o1 + i0 + 8u);
+        __m256 a2l = _mm256_loadu_ps(o2 + i0), a2h = _mm256_loadu_ps(o2 + i0 + 8u);
+        __m256 a3l = _mm256_loadu_ps(o3 + i0), a3h = _mm256_loadu_ps(o3 + i0 + 8u);
+        const float* vp = v_tile + i0;
+        for (uint32_t t = 0u; t < tlen; ++t, vp += dim) {
+            const __m256 vl = _mm256_loadu_ps(vp);
+            const __m256 vh = _mm256_loadu_ps(vp + 8u);
+            __m256 vw = _mm256_set1_ps(w0[t]); a0l = _mm256_fmadd_ps(vw, vl, a0l); a0h = _mm256_fmadd_ps(vw, vh, a0h);
+            vw = _mm256_set1_ps(w1[t]);        a1l = _mm256_fmadd_ps(vw, vl, a1l); a1h = _mm256_fmadd_ps(vw, vh, a1h);
+            vw = _mm256_set1_ps(w2[t]);        a2l = _mm256_fmadd_ps(vw, vl, a2l); a2h = _mm256_fmadd_ps(vw, vh, a2h);
+            vw = _mm256_set1_ps(w3[t]);        a3l = _mm256_fmadd_ps(vw, vl, a3l); a3h = _mm256_fmadd_ps(vw, vh, a3h);
+        }
+        _mm256_storeu_ps(o0 + i0, a0l); _mm256_storeu_ps(o0 + i0 + 8u, a0h);
+        _mm256_storeu_ps(o1 + i0, a1l); _mm256_storeu_ps(o1 + i0 + 8u, a1h);
+        _mm256_storeu_ps(o2 + i0, a2l); _mm256_storeu_ps(o2 + i0 + 8u, a2h);
+        _mm256_storeu_ps(o3 + i0, a3l); _mm256_storeu_ps(o3 + i0 + 8u, a3h);
+    }
+    for (; i0 + 8u <= dim; i0 += 8u) {
+        __m256 a0 = _mm256_loadu_ps(o0 + i0);
+        __m256 a1 = _mm256_loadu_ps(o1 + i0);
+        __m256 a2 = _mm256_loadu_ps(o2 + i0);
+        __m256 a3 = _mm256_loadu_ps(o3 + i0);
+        const float* vp = v_tile + i0;
+        for (uint32_t t = 0u; t < tlen; ++t, vp += dim) {
+            const __m256 vv = _mm256_loadu_ps(vp);
+            a0 = _mm256_fmadd_ps(_mm256_set1_ps(w0[t]), vv, a0);
+            a1 = _mm256_fmadd_ps(_mm256_set1_ps(w1[t]), vv, a1);
+            a2 = _mm256_fmadd_ps(_mm256_set1_ps(w2[t]), vv, a2);
+            a3 = _mm256_fmadd_ps(_mm256_set1_ps(w3[t]), vv, a3);
+        }
+        _mm256_storeu_ps(o0 + i0, a0);
+        _mm256_storeu_ps(o1 + i0, a1);
+        _mm256_storeu_ps(o2 + i0, a2);
+        _mm256_storeu_ps(o3 + i0, a3);
+    }
+    for (; i0 < dim; ++i0) {
+        float s0 = o0[i0], s1 = o1[i0], s2 = o2[i0], s3 = o3[i0];
+        const float* vp = v_tile + i0;
+        for (uint32_t t = 0u; t < tlen; ++t, vp += dim) {
+            const float fv = *vp;
+            s0 += w0[t] * fv; s1 += w1[t] * fv; s2 += w2[t] * fv; s3 += w3[t] * fv;
+        }
+        o0[i0] = s0; o1[i0] = s1; o2[i0] = s2; o3[i0] = s3;
+    }
+}
+#endif
+
+struct KvMhScratch {
+    std::vector<float> k_tile;
+    std::vector<float> v_tile;
+    std::vector<float> o_tile;
+    std::vector<float> m_tile;
+    std::vector<double> l_tile;
+    std::vector<double> s_tile;
+    std::vector<uint64_t> local_pm;
+};
+
+KvMhScratch& kv_mh_scratch() {
+    thread_local KvMhScratch s;
+    return s;
 }
 
 }  // anonymous namespace
@@ -2357,16 +4010,16 @@ NEXUS_API int32_t nexus_kv_page_stats_f32(
     *out_r_page_f32 = static_cast<float>(std::sqrt(r_max2));
 
     if (out_crc32_or_null) {
-        uint32_t crc = 0xFFFFFFFFu;
+        uint32_t crc = 0u;
         if (round_bf16) {
-            crc = kv_crc32_update(crc, reinterpret_cast<const uint8_t*>(out_k_bf16_or_null), n_elems * sizeof(uint16_t));
+            crc = nexus_crc32_ieee_update_fast(crc, reinterpret_cast<const uint8_t*>(out_k_bf16_or_null), n_elems * sizeof(uint16_t));
         } else {
-            crc = kv_crc32_update(crc, reinterpret_cast<const uint8_t*>(k_f32), n_elems * sizeof(float));
+            crc = nexus_crc32_ieee_update_fast(crc, reinterpret_cast<const uint8_t*>(k_f32), n_elems * sizeof(float));
         }
         if (v_f32_or_null && out_v_bf16_or_null) {
-            crc = kv_crc32_update(crc, reinterpret_cast<const uint8_t*>(out_v_bf16_or_null), n_elems * sizeof(uint16_t));
+            crc = nexus_crc32_ieee_update_fast(crc, reinterpret_cast<const uint8_t*>(out_v_bf16_or_null), n_elems * sizeof(uint16_t));
         }
-        *out_crc32_or_null = ~crc;
+        *out_crc32_or_null = crc;
     }
     return 0;
 }
@@ -2390,14 +4043,16 @@ NEXUS_API int32_t nexus_kv_paged_attn_bf16_f32(
     );
 }
 
-NEXUS_API int32_t nexus_kv_paged_attn_multihead_f32(
+NEXUS_API int32_t nexus_kv_paged_attn_multihead_ex_f32(
     const float* q_f32, const void* k_pool, const uint16_t* k_scales_f16_or_null,
     const void* v_pool, const uint16_t* v_scales_f16_or_null, int32_t kv_dtype, int32_t is_fwht,
     const uint32_t* page_table_or_null, const float* k_means_or_null, const float* r_pages_or_null,
     const float* k_mins_or_null, const float* k_maxs_or_null, const uint32_t* page_lens_or_null,
     uint32_t num_q_heads, uint32_t num_kv_heads, uint32_t num_q_tokens,
     uint32_t num_pages, uint32_t num_phys_pages, uint32_t page_size, uint32_t head_dim,
-    float inv_sqrt_d, float eps_mass, float* out_f32, uint64_t* out_total_kept_pages_or_null
+    float inv_sqrt_d, float eps_mass,
+    const int64_t* q_positions_or_null, int32_t causal,
+    float* out_f32, uint64_t* out_total_kept_pages_or_null
 ) {
     if (!q_f32 || !k_pool || !v_pool || !out_f32 ||
         num_q_heads == 0u || num_kv_heads == 0u || num_q_tokens == 0u ||
@@ -2424,7 +4079,10 @@ NEXUS_API int32_t nexus_kv_paged_attn_multihead_f32(
     const size_t r_h_stride = static_cast<size_t>(num_phys_pages);
     const size_t pool_toks = static_cast<size_t>(num_phys_pages) * page_size;
     const uint32_t ng = head_dim / kKvGroupSize;
+    const bool use_causal = (causal != 0);
     const bool do_prune = (k_means_or_null != nullptr && r_pages_or_null != nullptr && eps_mass > 0.0f);
+    const float eps_page = do_prune ? (0.5f * eps_mass) : 0.0f;
+    const double eps_online = do_prune ? (0.5 * static_cast<double>(eps_mass) * 0.99) : 0.0;
     const bool k_is_q8 = (kv_dtype == NEXUS_KV_K8V4 || kv_dtype == NEXUS_KV_Q8_G32);
     const bool v_is_q8 = (kv_dtype == NEXUS_KV_Q8_G32);
     const size_t k_tok_bytes = k_is_q8 ? static_cast<size_t>(head_dim) : static_cast<size_t>(head_dim / 2u);
@@ -2434,224 +4092,709 @@ NEXUS_API int32_t nexus_kv_paged_attn_multihead_f32(
     const size_t sc_pg_elems = static_cast<size_t>(page_size) * ng;
     const size_t f_pg_elems = static_cast<size_t>(page_size) * head_dim;
 
+    // Logical token positions for causal masking: token (p, t) sits at p * page_size + t.
+    int64_t total_tokens = 0;
+    if (use_causal && !q_positions_or_null) {
+        if (page_lens_or_null) {
+            for (uint32_t p = 0u; p < num_pages; ++p) {
+                const uint32_t pl = std::min<uint32_t>(page_size, page_lens_or_null[p]);
+                if (pl > 0u) total_tokens = static_cast<int64_t>(p) * page_size + pl;
+            }
+        } else {
+            total_tokens = static_cast<int64_t>(num_pages) * page_size;
+        }
+    }
+    auto get_q_pos = [q_positions_or_null, total_tokens, num_q_tokens](uint32_t qt) noexcept -> int64_t {
+        if (q_positions_or_null) return q_positions_or_null[qt];
+        if (total_tokens >= static_cast<int64_t>(num_q_tokens)) {
+            return total_tokens - static_cast<int64_t>(num_q_tokens) + static_cast<int64_t>(qt);
+        }
+        return static_cast<int64_t>(qt);
+    };
+
     auto& pool = nexus::io::nexus_global_spin_pool();
+    const uint32_t decode_cap = nexus::io::get_decode_max_m();
+    const bool use_decode_pool = (num_q_tokens <= decode_cap);
     const uint32_t nt_max = static_cast<uint32_t>(std::max<int32_t>(1, pool.num_threads()));
 
-    // Pre-prepare transformed queries once:
+    // Pre-prepare transformed & pre-scaled queries once in thread_local grow-only storage:
+    //   - All dtypes: pre-multiplied by inv_sqrt_d * log2(e) (eliminates per-token multiplies)
     //   - BF16 (AVX2): permuted Q for zero-shift unpacklo/hi
     //   - FWHT: rotated Q once (0 FWHT on K/V tokens)
-    //   - Q4-K (AVX2): Q8_0-quantized Q once
+    //   - Q4-K (AVX2/NEON): Q8_0-quantized Q once with inv_sqrt_d = 1.0f
     const uint32_t total_q = num_q_heads * num_q_tokens;
-    std::vector<float> q_prep(static_cast<size_t>(total_q) * head_dim);
-    std::vector<KvQueryQ8> q_q8_all;
-    if (kv_dtype >= NEXUS_KV_Q4_G32 && !k_is_q8) q_q8_all.resize(total_q);
+    const size_t q_prep_need = static_cast<size_t>(total_q) * head_dim;
+    thread_local std::vector<float> tl_mh_q_prep;
+    if (tl_mh_q_prep.size() < q_prep_need) tl_mh_q_prep.resize(q_prep_need);
+    float* const q_prep_ptr = tl_mh_q_prep.data();
 
-    pool.parallel_for_min(total_q, 2u, [&](uint32_t jb, uint32_t je) {
+    KvQueryQ8* q_q8_ptr = nullptr;
+#if defined(NEXUS_KV_AVX2) || defined(NEXUS_KV_NEON)
+    thread_local std::vector<KvQueryQ8> tl_mh_q_q8;
+    if (kv_dtype >= NEXUS_KV_Q4_G32 && !k_is_q8) {
+        if (tl_mh_q_q8.size() < total_q) tl_mh_q_q8.resize(total_q);
+        q_q8_ptr = tl_mh_q_q8.data();
+    }
+#endif
+
+    auto prep_q_range = [q_f32, q_prep_ptr, q_q8_ptr, kv_dtype, is_fwht, k_is_q8, head_dim, inv_sqrt_d](uint32_t jb, uint32_t je) {
+        const float q_scale = inv_sqrt_d * kLog2e;
         for (uint32_t j = jb; j < je; ++j) {
             const float* qsrc = q_f32 + static_cast<size_t>(j) * head_dim;
-            float* qdst = q_prep.data() + static_cast<size_t>(j) * head_dim;
-#if defined(NEXUS_KV_AVX2)
-            if (kv_dtype == NEXUS_KV_BF16) {
-                permute_bf16_vec_avx2(qsrc, qdst, head_dim);
-            } else
-#endif
+            float* qdst = q_prep_ptr + static_cast<size_t>(j) * head_dim;
             if (kv_dtype >= NEXUS_KV_Q4_G32 && is_fwht != 0) {
                 fwht_single_f32(qsrc, qdst, head_dim);
+                scale_vec_f32(qdst, q_scale, head_dim);
             } else {
-                std::memcpy(qdst, qsrc, static_cast<size_t>(head_dim) * sizeof(float));
+                for (uint32_t d = 0u; d < head_dim; ++d) qdst[d] = qsrc[d] * q_scale;
+#if defined(NEXUS_KV_AVX2)
+                if (kv_dtype == NEXUS_KV_BF16) {
+                    permute_bf16_vec_avx2(qdst, qdst, head_dim);
+                }
+#endif
             }
 #if defined(NEXUS_KV_AVX2)
             if (kv_dtype >= NEXUS_KV_Q4_G32 && !k_is_q8) {
-                quantize_kv_query_q8(qdst, head_dim, inv_sqrt_d, q_q8_all[j]);
+                quantize_kv_query_q8(qdst, head_dim, 1.0f, q_q8_ptr[j]);
+            }
+#elif defined(NEXUS_KV_NEON)
+            if (kv_dtype >= NEXUS_KV_Q4_G32 && !k_is_q8) {
+                quantize_kv_query_q8_neon(qdst, head_dim, 1.0f, q_q8_ptr[j]);
             }
 #endif
         }
-    });
-
-    // Optional certified pruning across all (kvh, qh_local, qt) queries in parallel.
-    // Bitmasks are stored in chunks of <= 64 queries per KV head so every page lookup is O(1).
-    const uint32_t g_words = (G_all + 63u) / 64u;
-    std::vector<uint64_t> page_q_masks;
-    std::atomic<uint64_t> total_kept{0ull};
-    std::atomic<int32_t> err_code{0};
-
-    if (do_prune) {
-        page_q_masks.assign(static_cast<size_t>(num_kv_heads) * num_pages * g_words, 0ull);
-        pool.parallel_for_min(total_q, 2u, [&](uint32_t jb, uint32_t je) {
-            uint32_t keep_stack[kPruneStackCap];
-            std::vector<uint32_t> keep_heap;
-            uint32_t* keep_pages = keep_stack;
-            if (num_pages > kPruneStackCap) { keep_heap.resize(num_pages); keep_pages = keep_heap.data(); }
-            uint64_t loc_kept = 0ull;
-            for (uint32_t job = jb; job < je; ++job) {
-                const uint32_t qh = job / num_q_tokens;
-                const uint32_t qt = job % num_q_tokens;
-                const uint32_t kvh = qh / q_group;
-                const uint32_t g_idx = (qh % q_group) * num_q_tokens + qt;
-                const float* qv = q_f32 + static_cast<size_t>(job) * head_dim;
-                const int32_t rc = cert_prune_pages_impl(
-                    qv,
-                    k_means_or_null + static_cast<size_t>(kvh) * stats_h_stride,
-                    r_pages_or_null + static_cast<size_t>(kvh) * r_h_stride,
-                    k_mins_or_null ? (k_mins_or_null + static_cast<size_t>(kvh) * stats_h_stride) : nullptr,
-                    k_maxs_or_null ? (k_maxs_or_null + static_cast<size_t>(kvh) * stats_h_stride) : nullptr,
-                    page_lens_or_null, page_table_or_null, num_pages, num_phys_pages,
-                    head_dim, page_size, inv_sqrt_d, eps_mass, keep_pages);
-                if (rc < 0) {
-                    err_code.store(rc, std::memory_order_relaxed);
-                    return;
-                }
-                loc_kept += static_cast<uint64_t>(rc);
-                const uint32_t w_idx = g_idx >> 6;
-                const uint64_t bit = 1ull << (g_idx & 63u);
-                uint64_t* base_m = page_q_masks.data() + static_cast<size_t>(kvh) * num_pages * g_words + w_idx;
-                for (int32_t i = 0; i < rc; ++i) {
-                    const uint32_t p = keep_pages[i];
-#if defined(_MSC_VER)
-                    _InterlockedOr64(reinterpret_cast<volatile __int64*>(base_m + static_cast<size_t>(p) * g_words), static_cast<__int64>(bit));
-#else
-                    __atomic_fetch_or(base_m + static_cast<size_t>(p) * g_words, bit, __ATOMIC_RELAXED);
-#endif
-                }
-            }
-            total_kept.fetch_add(loc_kept, std::memory_order_relaxed);
-        });
-        const int32_t pec = err_code.load(std::memory_order_relaxed);
-        if (pec != 0) return pec;
+    };
+    if (total_q <= 32u) {
+        prep_q_range(0u, total_q);
+    } else if (use_decode_pool) {
+        pool.parallel_for_decode_tid_min(total_q, 2u,
+            [&prep_q_range](int32_t, int32_t, uint32_t jb, uint32_t je) { prep_q_range(jb, je); });
     } else {
-        uint64_t non_empty = 0ull;
-        for (uint32_t p = 0u; p < num_pages; ++p) {
-            const uint32_t plen = page_lens_or_null ? std::min<uint32_t>(page_size, page_lens_or_null[p]) : page_size;
-            if (plen > 0u) ++non_empty;
-        }
-        total_kept.store(non_empty * static_cast<uint64_t>(total_q), std::memory_order_relaxed);
+        pool.parallel_for_min(total_q, 2u, prep_q_range);
     }
 
-    // Fused GQA FlashDecoding:
-    //   Split (kvh, page_split) across ALL CPU threads via parallel_for_min (0 dummy padding!).
-    //   Each thread loads/dequants each K/V page ONCE for ALL G queries sharing kvh (8x less KV traffic!).
-    uint32_t page_splits = (num_kv_heads < nt_max) ? ((nt_max + num_kv_heads - 1u) / num_kv_heads) : 1u;
-    if (num_pages < 4u) page_splits = 1u;
-    else if (page_splits > num_pages / 2u) page_splits = std::max<uint32_t>(1u, num_pages / 2u);
-    const uint32_t total_splits = num_kv_heads * page_splits;
+    // Sound certified pruning helper respecting causal masking:
+    //   - When causal != 0, prune ONLY strictly past full pages [0 .. bp-1] so future tokens
+    //     cannot inflate z_lb, and always keep the boundary page bp (when non-empty).
+    auto prune_single_query = [&](const float* qv, const float* km, const float* rp,
+                                  const float* kmin, const float* kmax, uint32_t qt,
+                                  uint32_t* keep_pages) -> int32_t {
+        if (!use_causal) {
+            return cert_prune_pages_impl(
+                qv, km, rp, kmin, kmax,
+                page_lens_or_null, page_table_or_null, num_pages, num_phys_pages,
+                head_dim, page_size, inv_sqrt_d, eps_page, keep_pages);
+        }
+        const int64_t q_pos = get_q_pos(qt);
+        if (q_pos < 0) return 0;
+        const uint32_t bp = std::min<uint32_t>(num_pages, static_cast<uint32_t>(q_pos / static_cast<int64_t>(page_size)));
+        int32_t rc = 0;
+        if (bp > 0u) {
+            rc = cert_prune_pages_impl(
+                qv, km, rp, kmin, kmax,
+                page_lens_or_null, page_table_or_null, bp, num_phys_pages,
+                head_dim, page_size, inv_sqrt_d, eps_page, keep_pages);
+            if (rc < 0) return rc;
+        }
+        if (bp < num_pages) {
+            const uint32_t plen_bp = page_lens_or_null ? std::min<uint32_t>(page_size, page_lens_or_null[bp]) : page_size;
+            if (plen_bp > 0u) {
+                keep_pages[rc++] = bp;
+            }
+        }
+        return rc;
+    };
 
-    const size_t split_o_elems = static_cast<size_t>(G_all) * head_dim;
-    std::vector<float> partial_o(static_cast<size_t>(total_splits) * split_o_elems, 0.0f);
-    std::vector<float> partial_m(static_cast<size_t>(total_splits) * G_all, -1e30f);
-    std::vector<double> partial_l(static_cast<size_t>(total_splits) * G_all, 0.0);
+    // Shared inner tile runner for a contiguous range [p_beg, p_end) and query indices [g_start, g_start + g_len).
+    // When pm_g_shift != 0, pm_h has 1 uint64_t word per page (g_len <= 64).
+    auto run_kv_tile_range = [&](
+        uint32_t kvh, uint32_t p_beg, uint32_t p_end,
+        uint32_t g_start, uint32_t g_len,
+        const uint64_t* pm_h, uint32_t pm_g_words, uint32_t pm_g_shift,
+        float* o_base_g, float* m_base_g, double* l_base_g, double* s_base_g,
+        float* scores, float* weights,
+        float scores4[4][kFlashTileTok], float weights4[4][kFlashTileTok],
+        std::vector<float>& tl_k_tile, std::vector<float>& tl_v_tile
+    ) {
+        (void)scores4;
+        (void)weights4;
+        const uint32_t q_tile_tok = (kv_dtype >= NEXUS_KV_Q4_G32 && G_all > 1u)
+            ? ((head_dim <= 256u) ? 32u : 16u)
+            : kFlashTileTok;
+        const uint32_t q_base_idx = kvh * G_all;
+        const size_t h_elems = pool_toks * head_dim;
+        const size_t k_hb = pool_toks * k_tok_bytes;
+        const size_t v_hb = pool_toks * v_tok_bytes;
+        const size_t sc_he = pool_toks * ng;
 
-    pool.parallel_for_min(total_splits, 2u, [&](uint32_t sb, uint32_t se) {
-        alignas(32) float scores[kFlashTileTok];
-        alignas(32) float weights[kFlashTileTok];
+        const float* kf_h = (kv_dtype == NEXUS_KV_F32) ? (static_cast<const float*>(k_pool) + static_cast<size_t>(kvh) * h_elems) : nullptr;
+        const float* vf_h = (kv_dtype == NEXUS_KV_F32) ? (static_cast<const float*>(v_pool) + static_cast<size_t>(kvh) * h_elems) : nullptr;
+        const uint16_t* kb_h = (kv_dtype == NEXUS_KV_BF16) ? (static_cast<const uint16_t*>(k_pool) + static_cast<size_t>(kvh) * h_elems) : nullptr;
+        const uint16_t* vb_h = (kv_dtype == NEXUS_KV_BF16) ? (static_cast<const uint16_t*>(v_pool) + static_cast<size_t>(kvh) * h_elems) : nullptr;
+        const uint8_t* kq_h = (kv_dtype >= NEXUS_KV_Q4_G32) ? (static_cast<const uint8_t*>(k_pool) + static_cast<size_t>(kvh) * k_hb) : nullptr;
+        const uint16_t* ks_h = (kv_dtype >= NEXUS_KV_Q4_G32) ? (k_scales_f16_or_null + static_cast<size_t>(kvh) * sc_he) : nullptr;
+        const uint8_t* vq_h = (kv_dtype >= NEXUS_KV_Q4_G32) ? (static_cast<const uint8_t*>(v_pool) + static_cast<size_t>(kvh) * v_hb) : nullptr;
+        const uint16_t* vs_h = (kv_dtype >= NEXUS_KV_Q4_G32) ? (v_scales_f16_or_null + static_cast<size_t>(kvh) * sc_he) : nullptr;
 
-        for (uint32_t s_idx = sb; s_idx < se; ++s_idx) {
-            const uint32_t kvh = s_idx / page_splits;
-            const uint32_t ps = s_idx % page_splits;
-            const uint32_t p_beg = static_cast<uint32_t>((static_cast<uint64_t>(num_pages) * ps) / page_splits);
-            const uint32_t p_end = static_cast<uint32_t>((static_cast<uint64_t>(num_pages) * (ps + 1u)) / page_splits);
-            if (p_beg >= p_end) continue;
-
-            float* o_base = partial_o.data() + static_cast<size_t>(s_idx) * split_o_elems;
-            float* m_base = partial_m.data() + static_cast<size_t>(s_idx) * G_all;
-            double* l_base = partial_l.data() + static_cast<size_t>(s_idx) * G_all;
-            const uint32_t q_base_idx = kvh * G_all;
-
-            const size_t h_elems = pool_toks * head_dim;
-            const size_t k_hb = pool_toks * k_tok_bytes;
-            const size_t v_hb = pool_toks * v_tok_bytes;
-            const size_t sc_he = pool_toks * ng;
-
-            const float* kf_h = (kv_dtype == NEXUS_KV_F32) ? (static_cast<const float*>(k_pool) + static_cast<size_t>(kvh) * h_elems) : nullptr;
-            const float* vf_h = (kv_dtype == NEXUS_KV_F32) ? (static_cast<const float*>(v_pool) + static_cast<size_t>(kvh) * h_elems) : nullptr;
-            const uint16_t* kb_h = (kv_dtype == NEXUS_KV_BF16) ? (static_cast<const uint16_t*>(k_pool) + static_cast<size_t>(kvh) * h_elems) : nullptr;
-            const uint16_t* vb_h = (kv_dtype == NEXUS_KV_BF16) ? (static_cast<const uint16_t*>(v_pool) + static_cast<size_t>(kvh) * h_elems) : nullptr;
-            const uint8_t* kq_h = (kv_dtype >= NEXUS_KV_Q4_G32) ? (static_cast<const uint8_t*>(k_pool) + static_cast<size_t>(kvh) * k_hb) : nullptr;
-            const uint16_t* ks_h = (kv_dtype >= NEXUS_KV_Q4_G32) ? (k_scales_f16_or_null + static_cast<size_t>(kvh) * sc_he) : nullptr;
-            const uint8_t* vq_h = (kv_dtype >= NEXUS_KV_Q4_G32) ? (static_cast<const uint8_t*>(v_pool) + static_cast<size_t>(kvh) * v_hb) : nullptr;
-            const uint16_t* vs_h = (kv_dtype >= NEXUS_KV_Q4_G32) ? (v_scales_f16_or_null + static_cast<size_t>(kvh) * sc_he) : nullptr;
-            const uint64_t* pm_h = do_prune ? (page_q_masks.data() + static_cast<size_t>(kvh) * num_pages * g_words) : nullptr;
-
-            for (uint32_t p = p_beg; p < p_end; ++p) {
-                const uint32_t plen = page_lens_or_null ? std::min<uint32_t>(page_size, page_lens_or_null[p]) : page_size;
-                if (plen == 0u) continue;
-                const uint64_t* pm = pm_h ? (pm_h + static_cast<size_t>(p) * g_words) : nullptr;
-                if (pm) {
-                    bool any_g = false;
-                    for (uint32_t w = 0u; w < g_words; ++w) {
-                        if (pm[w] != 0ull) { any_g = true; break; }
-                    }
-                    if (!any_g) continue;
+        for (uint32_t p = p_beg; p < p_end; ++p) {
+            const uint32_t plen = page_lens_or_null ? std::min<uint32_t>(page_size, page_lens_or_null[p]) : page_size;
+            if (plen == 0u) continue;
+            const uint64_t* pm = pm_h ? (pm_h + static_cast<size_t>(p) * pm_g_words) : nullptr;
+            uint32_t total_act = g_len;
+            if (pm) {
+                total_act = 0u;
+                for (uint32_t w = 0u; w < pm_g_words; ++w) {
+                    total_act += static_cast<uint32_t>(std::popcount(pm[w]));
                 }
-                const uint32_t phys_p = page_table_or_null ? page_table_or_null[p] : p;
+                if (total_act == 0u) continue;
+            }
+            const int64_t page_start = static_cast<int64_t>(p) * static_cast<int64_t>(page_size);
+            const uint32_t phys_p = page_table_or_null ? page_table_or_null[p] : p;
+            bool direct_q4_4q = false;
+#if defined(NEXUS_KV_AVX2) || defined(NEXUS_KV_NEON)
+            direct_q4_4q = (kv_dtype >= NEXUS_KV_Q4_G32 && !k_is_q8 && !v_is_q8 && total_act > 1u);
+#endif
+            const bool hoist_quant = (kv_dtype >= NEXUS_KV_Q4_G32 && total_act > 1u && !direct_q4_4q);
 
-                for (uint32_t t0 = 0u; t0 < plen; t0 += kFlashTileTok) {
-                    const uint32_t tlen = std::min<uint32_t>(kFlashTileTok, plen - t0);
-                    // Update every active query g against THIS loaded K/V Flash tile (tile stays hot in L1D!).
-                    for (uint32_t g = 0u; g < G_all; ++g) {
-                        if (pm && ((pm[g >> 6] >> (g & 63u)) & 1ull) == 0ull) continue;
+            for (uint32_t t0 = 0u; t0 < plen; t0 += q_tile_tok) {
+                const uint32_t tlen = std::min<uint32_t>(q_tile_tok, plen - t0);
+                const int64_t tile_start = page_start + static_cast<int64_t>(t0);
+                bool v_decoded = false;
+                const uint8_t* kp_q = nullptr;
+                const uint16_t* ksp_q = nullptr;
+                const uint8_t* vp_q = nullptr;
+                const uint16_t* vsp_q = nullptr;
+                if (hoist_quant || direct_q4_4q) {
+                    kp_q = kq_h + static_cast<size_t>(phys_p) * k_pg_bytes + static_cast<size_t>(t0) * k_tok_bytes;
+                    ksp_q = ks_h + static_cast<size_t>(phys_p) * sc_pg_elems + static_cast<size_t>(t0) * ng;
+                    vp_q = vq_h + static_cast<size_t>(phys_p) * v_pg_bytes + static_cast<size_t>(t0) * v_tok_bytes;
+                    vsp_q = vs_h + static_cast<size_t>(phys_p) * sc_pg_elems + static_cast<size_t>(t0) * ng;
+                }
+                if (hoist_quant) {
+                    const size_t tile_elems = static_cast<size_t>(tlen) * head_dim;
+                    if (tl_k_tile.size() < tile_elems) tl_k_tile.resize(tile_elems);
+                    if (tl_v_tile.size() < tile_elems) tl_v_tile.resize(tile_elems);
+                    unpack_quant_tile_f32(kp_q, ksp_q, tlen, head_dim, k_is_q8, tl_k_tile.data());
+                }
+
+                const float* kp_f = (kv_dtype == NEXUS_KV_F32)
+                    ? (kf_h + static_cast<size_t>(phys_p) * f_pg_elems + static_cast<size_t>(t0) * head_dim)
+                    : (hoist_quant ? tl_k_tile.data() : nullptr);
+                const float* vp_f = (kv_dtype == NEXUS_KV_F32)
+                    ? (vf_h + static_cast<size_t>(phys_p) * f_pg_elems + static_cast<size_t>(t0) * head_dim)
+                    : nullptr;
+                const uint16_t* kp_b = (kv_dtype == NEXUS_KV_BF16)
+                    ? (kb_h + static_cast<size_t>(phys_p) * f_pg_elems + static_cast<size_t>(t0) * head_dim)
+                    : nullptr;
+                const uint16_t* vp_b = (kv_dtype == NEXUS_KV_BF16)
+                    ? (vb_h + static_cast<size_t>(phys_p) * f_pg_elems + static_cast<size_t>(t0) * head_dim)
+                    : nullptr;
+
+                for (uint32_t g_rel = 0u; g_rel < g_len; g_rel += 64u) {
+                    uint32_t act_g[64];
+                    uint32_t n_act = 0u;
+                    const uint32_t g_abs0 = g_start + g_rel;
+                    if (pm) {
+                        const uint32_t wi = (pm_g_shift != 0u) ? (g_rel >> 6) : (g_abs0 >> 6);
+                        uint64_t mask = pm[wi];
+                        while (mask != 0ull) {
+                            const uint32_t bit_i = static_cast<uint32_t>(std::countr_zero(mask));
+                            mask &= (mask - 1ull);
+                            const uint32_t g = g_abs0 + bit_i;
+                            if (g >= g_start + g_len) break;
+                            if (!use_causal) {
+                                act_g[n_act++] = g;
+                            } else {
+                                const int64_t qp = get_q_pos(g % num_q_tokens);
+                                if (tile_start <= qp) act_g[n_act++] = g;
+                            }
+                        }
+                    } else {
+                        const uint32_t lim = std::min<uint32_t>(64u, g_len - g_rel);
+                        for (uint32_t k = 0u; k < lim; ++k) {
+                            const uint32_t g = g_abs0 + k;
+                            if (!use_causal) {
+                                act_g[n_act++] = g;
+                            } else {
+                                const int64_t qp = get_q_pos(g % num_q_tokens);
+                                if (tile_start <= qp) act_g[n_act++] = g;
+                            }
+                        }
+                    }
+                    if (n_act == 0u) continue;
+
+                    uint32_t a = 0u;
+                    auto is_batch4_full = [&](uint32_t idx) noexcept -> bool {
+                        if (!use_causal) return true;
+                        for (uint32_t qi = 0u; qi < 4u; ++qi) {
+                            const int64_t qp = get_q_pos(act_g[idx + qi] % num_q_tokens);
+                            if (qp - tile_start + 1 < static_cast<int64_t>(tlen)) return false;
+                        }
+                        return true;
+                    };
+#if defined(NEXUS_KV_AVX2) || defined(NEXUS_KV_NEON)
+                    if (kv_dtype == NEXUS_KV_BF16) {
+                        while (a + 4u <= n_act && is_batch4_full(a)) {
+                            const uint32_t gq0 = act_g[a + 0u], gq1 = act_g[a + 1u];
+                            const uint32_t gq2 = act_g[a + 2u], gq3 = act_g[a + 3u];
+                            const float* qv0 = q_prep_ptr + static_cast<size_t>(q_base_idx + gq0) * head_dim;
+                            const float* qv1 = q_prep_ptr + static_cast<size_t>(q_base_idx + gq1) * head_dim;
+                            const float* qv2 = q_prep_ptr + static_cast<size_t>(q_base_idx + gq2) * head_dim;
+                            const float* qv3 = q_prep_ptr + static_cast<size_t>(q_base_idx + gq3) * head_dim;
+                            float mt4[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+                            uint32_t t = 0u;
+                            for (; t + 2u <= tlen; t += 2u) {
+                                float d42[4][2];
+#if defined(NEXUS_KV_AVX2)
+                                dot_bf16_4q_2tok_permuted_avx2(
+                                    qv0, qv1, qv2, qv3,
+                                    kp_b + static_cast<size_t>(t) * head_dim,
+                                    kp_b + static_cast<size_t>(t + 1u) * head_dim,
+                                    head_dim, d42);
+#else
+                                dot_bf16_4q_2tok_neon(
+                                    qv0, qv1, qv2, qv3,
+                                    kp_b + static_cast<size_t>(t) * head_dim,
+                                    kp_b + static_cast<size_t>(t + 1u) * head_dim,
+                                    head_dim, d42);
+#endif
+                                for (uint32_t qi = 0u; qi < 4u; ++qi) {
+                                    scores4[qi][t + 0u] = d42[qi][0];
+                                    scores4[qi][t + 1u] = d42[qi][1];
+                                    if (d42[qi][0] > mt4[qi]) mt4[qi] = d42[qi][0];
+                                    if (d42[qi][1] > mt4[qi]) mt4[qi] = d42[qi][1];
+                                }
+                            }
+                            for (; t < tlen; ++t) {
+                                const uint16_t* kt = kp_b + static_cast<size_t>(t) * head_dim;
+#if defined(NEXUS_KV_AVX2)
+                                const float sc0 = dot_bf16_permuted_avx2(qv0, kt, head_dim);
+                                const float sc1 = dot_bf16_permuted_avx2(qv1, kt, head_dim);
+                                const float sc2 = dot_bf16_permuted_avx2(qv2, kt, head_dim);
+                                const float sc3 = dot_bf16_permuted_avx2(qv3, kt, head_dim);
+#else
+                                const float sc0 = dot_bf16_f32(qv0, kt, head_dim);
+                                const float sc1 = dot_bf16_f32(qv1, kt, head_dim);
+                                const float sc2 = dot_bf16_f32(qv2, kt, head_dim);
+                                const float sc3 = dot_bf16_f32(qv3, kt, head_dim);
+#endif
+                                scores4[0][t] = sc0; if (sc0 > mt4[0]) mt4[0] = sc0;
+                                scores4[1][t] = sc1; if (sc1 > mt4[1]) mt4[1] = sc1;
+                                scores4[2][t] = sc2; if (sc2 > mt4[2]) mt4[2] = sc2;
+                                scores4[3][t] = sc3; if (sc3 > mt4[3]) mt4[3] = sc3;
+                            }
+                            const uint32_t gqa[4] = {gq0, gq1, gq2, gq3};
+                            bool keep4[4];
+                            uint32_t keep_cnt = 0u;
+                            for (uint32_t qi = 0u; qi < 4u; ++qi) {
+                                const uint32_t gl = gqa[qi] - g_start;
+                                float* o_t = o_base_g + static_cast<size_t>(gl) * head_dim;
+                                float& m_t = m_base_g[gl];
+                                double& l_t = l_base_g[gl];
+                                double& s_skip = s_base_g[gl];
+                                const float m_new = (mt4[qi] > m_t) ? mt4[qi] : m_t;
+                                if (m_new > m_t) {
+                                    const float alpha = (l_t > 0.0) ? fast_exp2_f32(m_t - m_new) : 0.0f;
+                                    l_t *= static_cast<double>(alpha);
+                                    s_skip *= static_cast<double>(alpha);
+                                    scale_vec_f32(o_t, alpha, head_dim);
+                                    m_t = m_new;
+                                }
+                                double tile_sum = 0.0;
+                                if (maybe_skip_vtile_online_base2(scores4[qi], tlen, mt4[qi], m_t, l_t, s_skip, eps_online, weights4[qi], tile_sum)) {
+                                    keep4[qi] = false;
+                                } else {
+                                    l_t += tile_sum;
+                                    keep4[qi] = true;
+                                    ++keep_cnt;
+                                }
+                            }
+                            if (keep_cnt == 4u) {
+#if defined(NEXUS_KV_AVX2)
+                                accum_bf16_4q_tile_permuted_avx2(
+                                    o_base_g + static_cast<size_t>(gq0 - g_start) * head_dim,
+                                    o_base_g + static_cast<size_t>(gq1 - g_start) * head_dim,
+                                    o_base_g + static_cast<size_t>(gq2 - g_start) * head_dim,
+                                    o_base_g + static_cast<size_t>(gq3 - g_start) * head_dim,
+                                    weights4[0], weights4[1], weights4[2], weights4[3],
+                                    vp_b, tlen, head_dim);
+#else
+                                accum_bf16_4q_tile_neon(
+                                    o_base_g + static_cast<size_t>(gq0 - g_start) * head_dim,
+                                    o_base_g + static_cast<size_t>(gq1 - g_start) * head_dim,
+                                    o_base_g + static_cast<size_t>(gq2 - g_start) * head_dim,
+                                    o_base_g + static_cast<size_t>(gq3 - g_start) * head_dim,
+                                    weights4[0], weights4[1], weights4[2], weights4[3],
+                                    vp_b, tlen, head_dim);
+#endif
+                            } else {
+                                for (uint32_t qi = 0u; qi < 4u; ++qi) {
+                                    if (keep4[qi]) {
+#if defined(NEXUS_KV_AVX2)
+                                        accum_bf16_tile_permuted_avx2(
+                                            o_base_g + static_cast<size_t>(gqa[qi] - g_start) * head_dim,
+                                            weights4[qi], vp_b, tlen, head_dim);
+#else
+                                        accum_bf16_tile_neon(
+                                            o_base_g + static_cast<size_t>(gqa[qi] - g_start) * head_dim,
+                                            weights4[qi], vp_b, tlen, head_dim);
+#endif
+                                    }
+                                }
+                            }
+                            a += 4u;
+                        }
+                    } else if (direct_q4_4q) {
+                        while (a + 4u <= n_act && is_batch4_full(a)) {
+                            const uint32_t gq0 = act_g[a + 0u], gq1 = act_g[a + 1u];
+                            const uint32_t gq2 = act_g[a + 2u], gq3 = act_g[a + 3u];
+                            const KvQueryQ8& q0 = q_q8_ptr[q_base_idx + gq0];
+                            const KvQueryQ8& q1 = q_q8_ptr[q_base_idx + gq1];
+                            const KvQueryQ8& q2 = q_q8_ptr[q_base_idx + gq2];
+                            const KvQueryQ8& q3 = q_q8_ptr[q_base_idx + gq3];
+                            float mt4[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+                            uint32_t t = 0u;
+                            for (; t + 2u <= tlen; t += 2u) {
+                                float d42[4][2];
+#if defined(NEXUS_KV_AVX2)
+                                dot_q4_4q_2tok_q8_avx2(
+                                    q0, q1, q2, q3,
+                                    kp_q + static_cast<size_t>(t) * k_tok_bytes,
+                                    kp_q + static_cast<size_t>(t + 1u) * k_tok_bytes,
+                                    ksp_q + static_cast<size_t>(t) * ng,
+                                    ksp_q + static_cast<size_t>(t + 1u) * ng,
+                                    ng, d42);
+#else
+                                dot_q4_4q_2tok_q8_neon(
+                                    q0, q1, q2, q3,
+                                    kp_q + static_cast<size_t>(t) * k_tok_bytes,
+                                    kp_q + static_cast<size_t>(t + 1u) * k_tok_bytes,
+                                    ksp_q + static_cast<size_t>(t) * ng,
+                                    ksp_q + static_cast<size_t>(t + 1u) * ng,
+                                    ng, d42);
+#endif
+                                for (uint32_t qi = 0u; qi < 4u; ++qi) {
+                                    scores4[qi][t + 0u] = d42[qi][0];
+                                    scores4[qi][t + 1u] = d42[qi][1];
+                                    if (d42[qi][0] > mt4[qi]) mt4[qi] = d42[qi][0];
+                                    if (d42[qi][1] > mt4[qi]) mt4[qi] = d42[qi][1];
+                                }
+                            }
+                            for (; t < tlen; ++t) {
+                                const uint8_t* kt = kp_q + static_cast<size_t>(t) * k_tok_bytes;
+                                const uint16_t* kst = ksp_q + static_cast<size_t>(t) * ng;
+                                float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+                                float m_tmp = -1e30f;
+#if defined(NEXUS_KV_AVX2)
+                                dot_q4_tile_q8_avx2(q0, kt, kst, 1u, head_dim, &s0, m_tmp);
+                                dot_q4_tile_q8_avx2(q1, kt, kst, 1u, head_dim, &s1, m_tmp);
+                                dot_q4_tile_q8_avx2(q2, kt, kst, 1u, head_dim, &s2, m_tmp);
+                                dot_q4_tile_q8_avx2(q3, kt, kst, 1u, head_dim, &s3, m_tmp);
+#else
+                                dot_q4_tile_q8_neon(q0, kt, kst, 1u, head_dim, &s0, m_tmp);
+                                dot_q4_tile_q8_neon(q1, kt, kst, 1u, head_dim, &s1, m_tmp);
+                                dot_q4_tile_q8_neon(q2, kt, kst, 1u, head_dim, &s2, m_tmp);
+                                dot_q4_tile_q8_neon(q3, kt, kst, 1u, head_dim, &s3, m_tmp);
+#endif
+                                scores4[0][t] = s0; if (s0 > mt4[0]) mt4[0] = s0;
+                                scores4[1][t] = s1; if (s1 > mt4[1]) mt4[1] = s1;
+                                scores4[2][t] = s2; if (s2 > mt4[2]) mt4[2] = s2;
+                                scores4[3][t] = s3; if (s3 > mt4[3]) mt4[3] = s3;
+                            }
+                            const uint32_t gqa[4] = {gq0, gq1, gq2, gq3};
+                            bool keep4[4];
+                            uint32_t keep_cnt = 0u;
+                            for (uint32_t qi = 0u; qi < 4u; ++qi) {
+                                const uint32_t gl = gqa[qi] - g_start;
+                                float* o_t = o_base_g + static_cast<size_t>(gl) * head_dim;
+                                float& m_t = m_base_g[gl];
+                                double& l_t = l_base_g[gl];
+                                double& s_skip = s_base_g[gl];
+                                const float m_new = (mt4[qi] > m_t) ? mt4[qi] : m_t;
+                                if (m_new > m_t) {
+                                    const float alpha = (l_t > 0.0) ? fast_exp2_f32(m_t - m_new) : 0.0f;
+                                    l_t *= static_cast<double>(alpha);
+                                    s_skip *= static_cast<double>(alpha);
+                                    scale_vec_f32(o_t, alpha, head_dim);
+                                    m_t = m_new;
+                                }
+                                double tile_sum = 0.0;
+                                if (maybe_skip_vtile_online_base2(scores4[qi], tlen, mt4[qi], m_t, l_t, s_skip, eps_online, weights4[qi], tile_sum)) {
+                                    keep4[qi] = false;
+                                } else {
+                                    l_t += tile_sum;
+                                    keep4[qi] = true;
+                                    ++keep_cnt;
+                                }
+                            }
+                            if (keep_cnt == 4u) {
+#if defined(NEXUS_KV_AVX2)
+                                accum_q4_4q_tile_avx2(
+                                    o_base_g + static_cast<size_t>(gq0 - g_start) * head_dim,
+                                    o_base_g + static_cast<size_t>(gq1 - g_start) * head_dim,
+                                    o_base_g + static_cast<size_t>(gq2 - g_start) * head_dim,
+                                    o_base_g + static_cast<size_t>(gq3 - g_start) * head_dim,
+                                    weights4[0], weights4[1], weights4[2], weights4[3],
+                                    vp_q, vsp_q, tlen, ng);
+#else
+                                accum_q4_4q_tile_neon(
+                                    o_base_g + static_cast<size_t>(gq0 - g_start) * head_dim,
+                                    o_base_g + static_cast<size_t>(gq1 - g_start) * head_dim,
+                                    o_base_g + static_cast<size_t>(gq2 - g_start) * head_dim,
+                                    o_base_g + static_cast<size_t>(gq3 - g_start) * head_dim,
+                                    weights4[0], weights4[1], weights4[2], weights4[3],
+                                    vp_q, vsp_q, tlen, ng);
+#endif
+                            } else if (keep_cnt > 0u) {
+                                for (uint32_t qi = 0u; qi < 4u; ++qi) {
+                                    if (keep4[qi]) {
+#if defined(NEXUS_KV_AVX2)
+                                        accum_q4_tile_avx2(
+                                            o_base_g + static_cast<size_t>(gqa[qi] - g_start) * head_dim,
+                                            weights4[qi], vp_q, vsp_q, tlen, head_dim);
+#else
+                                        accum_q4_tile_neon(
+                                            o_base_g + static_cast<size_t>(gqa[qi] - g_start) * head_dim,
+                                            weights4[qi], vp_q, vsp_q, tlen, head_dim);
+#endif
+                                    }
+                                }
+                            }
+                            a += 4u;
+                        }
+                    } else if (kv_dtype == NEXUS_KV_F32 || hoist_quant) {
+                        while (a + 4u <= n_act && is_batch4_full(a)) {
+                            const uint32_t gq0 = act_g[a + 0u], gq1 = act_g[a + 1u];
+                            const uint32_t gq2 = act_g[a + 2u], gq3 = act_g[a + 3u];
+                            const float* qv0 = q_prep_ptr + static_cast<size_t>(q_base_idx + gq0) * head_dim;
+                            const float* qv1 = q_prep_ptr + static_cast<size_t>(q_base_idx + gq1) * head_dim;
+                            const float* qv2 = q_prep_ptr + static_cast<size_t>(q_base_idx + gq2) * head_dim;
+                            const float* qv3 = q_prep_ptr + static_cast<size_t>(q_base_idx + gq3) * head_dim;
+                            float mt4[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+                            uint32_t t = 0u;
+                            for (; t + 2u <= tlen; t += 2u) {
+                                float d42[4][2];
+#if defined(NEXUS_KV_AVX2)
+                                dot_f32_4q_2tok_avx2(
+                                    qv0, qv1, qv2, qv3,
+                                    kp_f + static_cast<size_t>(t) * head_dim,
+                                    kp_f + static_cast<size_t>(t + 1u) * head_dim,
+                                    head_dim, d42);
+#else
+                                dot_f32_4q_2tok_neon(
+                                    qv0, qv1, qv2, qv3,
+                                    kp_f + static_cast<size_t>(t) * head_dim,
+                                    kp_f + static_cast<size_t>(t + 1u) * head_dim,
+                                    head_dim, d42);
+#endif
+                                for (uint32_t qi = 0u; qi < 4u; ++qi) {
+                                    scores4[qi][t + 0u] = d42[qi][0];
+                                    scores4[qi][t + 1u] = d42[qi][1];
+                                    if (d42[qi][0] > mt4[qi]) mt4[qi] = d42[qi][0];
+                                    if (d42[qi][1] > mt4[qi]) mt4[qi] = d42[qi][1];
+                                }
+                            }
+                            for (; t < tlen; ++t) {
+                                const float* kt = kp_f + static_cast<size_t>(t) * head_dim;
+                                const float sc0 = dot_f32(qv0, kt, head_dim);
+                                const float sc1 = dot_f32(qv1, kt, head_dim);
+                                const float sc2 = dot_f32(qv2, kt, head_dim);
+                                const float sc3 = dot_f32(qv3, kt, head_dim);
+                                scores4[0][t] = sc0; if (sc0 > mt4[0]) mt4[0] = sc0;
+                                scores4[1][t] = sc1; if (sc1 > mt4[1]) mt4[1] = sc1;
+                                scores4[2][t] = sc2; if (sc2 > mt4[2]) mt4[2] = sc2;
+                                scores4[3][t] = sc3; if (sc3 > mt4[3]) mt4[3] = sc3;
+                            }
+                            const uint32_t gqa[4] = {gq0, gq1, gq2, gq3};
+                            bool keep4[4];
+                            uint32_t keep_cnt = 0u;
+                            for (uint32_t qi = 0u; qi < 4u; ++qi) {
+                                const uint32_t gl = gqa[qi] - g_start;
+                                float* o_t = o_base_g + static_cast<size_t>(gl) * head_dim;
+                                float& m_t = m_base_g[gl];
+                                double& l_t = l_base_g[gl];
+                                double& s_skip = s_base_g[gl];
+                                const float m_new = (mt4[qi] > m_t) ? mt4[qi] : m_t;
+                                if (m_new > m_t) {
+                                    const float alpha = (l_t > 0.0) ? fast_exp2_f32(m_t - m_new) : 0.0f;
+                                    l_t *= static_cast<double>(alpha);
+                                    s_skip *= static_cast<double>(alpha);
+                                    scale_vec_f32(o_t, alpha, head_dim);
+                                    m_t = m_new;
+                                }
+                                double tile_sum = 0.0;
+                                if (maybe_skip_vtile_online_base2(scores4[qi], tlen, mt4[qi], m_t, l_t, s_skip, eps_online, weights4[qi], tile_sum)) {
+                                    keep4[qi] = false;
+                                } else {
+                                    l_t += tile_sum;
+                                    keep4[qi] = true;
+                                    ++keep_cnt;
+                                }
+                            }
+                            if (keep_cnt > 0u) {
+                                if (hoist_quant && !v_decoded) {
+                                    unpack_quant_tile_f32(vp_q, vsp_q, tlen, head_dim, v_is_q8, tl_v_tile.data());
+                                    v_decoded = true;
+                                }
+                                const float* v_use = hoist_quant ? tl_v_tile.data() : vp_f;
+                                if (keep_cnt == 4u) {
+#if defined(NEXUS_KV_AVX2)
+                                    accum_f32_4q_tile_avx2(
+                                        o_base_g + static_cast<size_t>(gq0 - g_start) * head_dim,
+                                        o_base_g + static_cast<size_t>(gq1 - g_start) * head_dim,
+                                        o_base_g + static_cast<size_t>(gq2 - g_start) * head_dim,
+                                        o_base_g + static_cast<size_t>(gq3 - g_start) * head_dim,
+                                        weights4[0], weights4[1], weights4[2], weights4[3],
+                                        v_use, tlen, head_dim);
+#else
+                                    accum_f32_4q_tile_neon(
+                                        o_base_g + static_cast<size_t>(gq0 - g_start) * head_dim,
+                                        o_base_g + static_cast<size_t>(gq1 - g_start) * head_dim,
+                                        o_base_g + static_cast<size_t>(gq2 - g_start) * head_dim,
+                                        o_base_g + static_cast<size_t>(gq3 - g_start) * head_dim,
+                                        weights4[0], weights4[1], weights4[2], weights4[3],
+                                        v_use, tlen, head_dim);
+#endif
+                                } else {
+                                    for (uint32_t qi = 0u; qi < 4u; ++qi) {
+                                        if (keep4[qi]) {
+#if defined(NEXUS_KV_AVX2)
+                                            accum_f32_tile_avx2(
+                                                o_base_g + static_cast<size_t>(gqa[qi] - g_start) * head_dim,
+                                                weights4[qi], v_use, tlen, head_dim);
+#else
+                                            accum_f32_tile_neon(
+                                                o_base_g + static_cast<size_t>(gqa[qi] - g_start) * head_dim,
+                                                weights4[qi], v_use, tlen, head_dim);
+#endif
+                                        }
+                                    }
+                                }
+                            }
+                            a += 4u;
+                        }
+                    }
+#endif
+                    for (; a < n_act; ++a) {
+                        const uint32_t g = act_g[a];
+                        uint32_t eff_len = tlen;
+                        if (use_causal) {
+                            const int64_t avail = get_q_pos(g % num_q_tokens) - tile_start + 1;
+                            if (avail <= 0) continue;
+                            if (avail < static_cast<int64_t>(eff_len)) eff_len = static_cast<uint32_t>(avail);
+                        }
+                        const uint32_t gl = g - g_start;
                         const uint32_t q_global = q_base_idx + g;
-                        const float* qv = q_prep.data() + static_cast<size_t>(q_global) * head_dim;
-                        float* o_t = o_base + static_cast<size_t>(g) * head_dim;
-                        float& m_t = m_base[g];
-                        double& l_t = l_base[g];
+                        const float* qv = q_prep_ptr + static_cast<size_t>(q_global) * head_dim;
+                        float* o_t = o_base_g + static_cast<size_t>(gl) * head_dim;
+                        float& m_t = m_base_g[gl];
+                        double& l_t = l_base_g[gl];
+                        double& s_skip = s_base_g[gl];
                         float m_tile = -1e30f;
 
-                        if (kv_dtype == NEXUS_KV_F32) {
-                            const float* kp = kf_h + static_cast<size_t>(phys_p) * f_pg_elems + static_cast<size_t>(t0) * head_dim;
-                            const float* vp = vf_h + static_cast<size_t>(phys_p) * f_pg_elems + static_cast<size_t>(t0) * head_dim;
-                            for (uint32_t t = 0u; t < tlen; ++t) {
-                                const float sc = dot_f32(qv, kp + static_cast<size_t>(t) * head_dim, head_dim) * inv_sqrt_d;
-                                scores[t] = sc;
-                                if (sc > m_tile) m_tile = sc;
-                            }
-                            const float m_new = (m_tile > m_t) ? m_tile : m_t;
-                            if (m_new > m_t) {
-                                const float alpha = (l_t > 0.0) ? std::exp(m_t - m_new) : 0.0f;
-                                l_t *= static_cast<double>(alpha);
-                                scale_vec_f32(o_t, alpha, head_dim);
-                                m_t = m_new;
-                            }
-                            l_t += static_cast<double>(compute_tile_exp_sum(scores, weights, tlen, m_t));
-                            for (uint32_t t = 0u; t < tlen; ++t) {
-                                online_accum_f32(o_t, weights[t], vp + static_cast<size_t>(t) * head_dim, head_dim);
-                            }
-                        } else if (kv_dtype == NEXUS_KV_BF16) {
-                            const uint16_t* kp = kb_h + static_cast<size_t>(phys_p) * f_pg_elems + static_cast<size_t>(t0) * head_dim;
-                            const uint16_t* vp = vb_h + static_cast<size_t>(phys_p) * f_pg_elems + static_cast<size_t>(t0) * head_dim;
+                        if (kv_dtype == NEXUS_KV_F32 || hoist_quant) {
                             uint32_t t = 0u;
 #if defined(NEXUS_KV_AVX2)
-                            for (; t + 4u <= tlen; t += 4u) {
+                            for (; t + 4u <= eff_len; t += 4u) {
                                 float d4[4];
-                                dot_bf16_4tok_permuted_avx2(qv, kp + static_cast<size_t>(t) * head_dim, head_dim, head_dim, d4);
+                                dot_f32_4tok_avx2(qv, kp_f + static_cast<size_t>(t) * head_dim, head_dim, head_dim, d4);
                                 for (uint32_t k = 0u; k < 4u; ++k) {
-                                    const float sc = d4[k] * inv_sqrt_d;
-                                    scores[t + k] = sc;
-                                    if (sc > m_tile) m_tile = sc;
+                                    scores[t + k] = d4[k];
+                                    if (d4[k] > m_tile) m_tile = d4[k];
+                                }
+                            }
+#elif defined(NEXUS_KV_NEON)
+                            for (; t + 4u <= eff_len; t += 4u) {
+                                float d4[4];
+                                dot_f32_4tok_neon(qv, kp_f + static_cast<size_t>(t) * head_dim, head_dim, head_dim, d4);
+                                for (uint32_t k = 0u; k < 4u; ++k) {
+                                    scores[t + k] = d4[k];
+                                    if (d4[k] > m_tile) m_tile = d4[k];
                                 }
                             }
 #endif
-                            for (; t < tlen; ++t) {
+                            for (; t < eff_len; ++t) {
+                                const float sc = dot_f32(qv, kp_f + static_cast<size_t>(t) * head_dim, head_dim);
+                                scores[t] = sc;
+                                if (sc > m_tile) m_tile = sc;
+                            }
+                            const float m_new = (m_tile > m_t) ? m_tile : m_t;
+                            if (m_new > m_t) {
+                                const float alpha = (l_t > 0.0) ? fast_exp2_f32(m_t - m_new) : 0.0f;
+                                l_t *= static_cast<double>(alpha);
+                                s_skip *= static_cast<double>(alpha);
+                                scale_vec_f32(o_t, alpha, head_dim);
+                                m_t = m_new;
+                            }
+                            double tile_sum = 0.0;
+                            if (maybe_skip_vtile_online_base2(scores, eff_len, m_tile, m_t, l_t, s_skip, eps_online, weights, tile_sum)) {
+                                continue;
+                            }
+                            l_t += tile_sum;
+                            if (hoist_quant && !v_decoded) {
+                                unpack_quant_tile_f32(vp_q, vsp_q, tlen, head_dim, v_is_q8, tl_v_tile.data());
+                                v_decoded = true;
+                            }
+                            const float* v_use = hoist_quant ? tl_v_tile.data() : vp_f;
 #if defined(NEXUS_KV_AVX2)
-                                const float sc = dot_bf16_permuted_avx2(qv, kp + static_cast<size_t>(t) * head_dim, head_dim) * inv_sqrt_d;
+                            accum_f32_tile_avx2(o_t, weights, v_use, eff_len, head_dim);
+#elif defined(NEXUS_KV_NEON)
+                            accum_f32_tile_neon(o_t, weights, v_use, eff_len, head_dim);
 #else
-                                const float sc = dot_bf16_f32(qv, kp + static_cast<size_t>(t) * head_dim, head_dim) * inv_sqrt_d;
+                            for (uint32_t tt = 0u; tt < eff_len; ++tt) {
+                                online_accum_f32(o_t, weights[tt], v_use + static_cast<size_t>(tt) * head_dim, head_dim);
+                            }
+#endif
+                        } else if (kv_dtype == NEXUS_KV_BF16) {
+                            uint32_t t = 0u;
+#if defined(NEXUS_KV_AVX2)
+                            for (; t + 4u <= eff_len; t += 4u) {
+                                float d4[4];
+                                dot_bf16_4tok_permuted_avx2(qv, kp_b + static_cast<size_t>(t) * head_dim, head_dim, head_dim, d4);
+                                for (uint32_t k = 0u; k < 4u; ++k) {
+                                    scores[t + k] = d4[k];
+                                    if (d4[k] > m_tile) m_tile = d4[k];
+                                }
+                            }
+#elif defined(NEXUS_KV_NEON)
+                            for (; t + 4u <= eff_len; t += 4u) {
+                                float d4[4];
+                                dot_bf16_4tok_neon(qv, kp_b + static_cast<size_t>(t) * head_dim, head_dim, head_dim, d4);
+                                for (uint32_t k = 0u; k < 4u; ++k) {
+                                    scores[t + k] = d4[k];
+                                    if (d4[k] > m_tile) m_tile = d4[k];
+                                }
+                            }
+#endif
+                            for (; t < eff_len; ++t) {
+#if defined(NEXUS_KV_AVX2)
+                                const float sc = dot_bf16_permuted_avx2(qv, kp_b + static_cast<size_t>(t) * head_dim, head_dim);
+#else
+                                const float sc = dot_bf16_f32(qv, kp_b + static_cast<size_t>(t) * head_dim, head_dim);
 #endif
                                 scores[t] = sc;
                                 if (sc > m_tile) m_tile = sc;
                             }
                             const float m_new = (m_tile > m_t) ? m_tile : m_t;
                             if (m_new > m_t) {
-                                const float alpha = (l_t > 0.0) ? std::exp(m_t - m_new) : 0.0f;
+                                const float alpha = (l_t > 0.0) ? fast_exp2_f32(m_t - m_new) : 0.0f;
                                 l_t *= static_cast<double>(alpha);
+                                s_skip *= static_cast<double>(alpha);
                                 scale_vec_f32(o_t, alpha, head_dim);
                                 m_t = m_new;
                             }
-                            l_t += static_cast<double>(compute_tile_exp_sum(scores, weights, tlen, m_t));
+                            double tile_sum = 0.0;
+                            if (maybe_skip_vtile_online_base2(scores, eff_len, m_tile, m_t, l_t, s_skip, eps_online, weights, tile_sum)) {
+                                continue;
+                            }
+                            l_t += tile_sum;
 #if defined(NEXUS_KV_AVX2)
-                            accum_bf16_tile_permuted_avx2(o_t, weights, vp, tlen, head_dim);
+                            accum_bf16_tile_permuted_avx2(o_t, weights, vp_b, eff_len, head_dim);
+#elif defined(NEXUS_KV_NEON)
+                            accum_bf16_tile_neon(o_t, weights, vp_b, eff_len, head_dim);
 #else
-                            for (uint32_t tt = 0u; tt < tlen; ++tt) {
-                                accum_bf16_f32(o_t, weights[tt], vp + static_cast<size_t>(tt) * head_dim, head_dim);
+                            for (uint32_t tt = 0u; tt < eff_len; ++tt) {
+                                accum_bf16_f32(o_t, weights[tt], vp_b + static_cast<size_t>(tt) * head_dim, head_dim);
                             }
 #endif
                         } else {
@@ -2661,35 +4804,49 @@ NEXUS_API int32_t nexus_kv_paged_attn_multihead_f32(
                             const uint16_t* vsp = vs_h + static_cast<size_t>(phys_p) * sc_pg_elems + static_cast<size_t>(t0) * ng;
 #if defined(NEXUS_KV_AVX2)
                             if (!k_is_q8) {
-                                dot_q4_tile_q8_avx2(q_q8_all[q_global], kp, ksp, tlen, head_dim, scores, m_tile);
+                                dot_q4_tile_q8_avx2(q_q8_ptr[q_global], kp, ksp, eff_len, head_dim, scores, m_tile);
+                            } else
+#elif defined(NEXUS_KV_NEON)
+                            if (!k_is_q8) {
+                                dot_q4_tile_q8_neon(q_q8_ptr[q_global], kp, ksp, eff_len, head_dim, scores, m_tile);
                             } else
 #endif
                             {
-                                for (uint32_t t = 0u; t < tlen; ++t) {
-                                    const float raw_dot = k_is_q8
+                                for (uint32_t t = 0u; t < eff_len; ++t) {
+                                    const float sc = k_is_q8
                                         ? dot_q8_f32(qv, reinterpret_cast<const int8_t*>(kp + static_cast<size_t>(t) * k_tok_bytes), ksp + static_cast<size_t>(t) * ng, head_dim)
                                         : dot_q4_f32(qv, kp + static_cast<size_t>(t) * k_tok_bytes, ksp + static_cast<size_t>(t) * ng, head_dim);
-                                    const float sc = raw_dot * inv_sqrt_d;
                                     scores[t] = sc;
                                     if (sc > m_tile) m_tile = sc;
                                 }
                             }
                             const float m_new = (m_tile > m_t) ? m_tile : m_t;
                             if (m_new > m_t) {
-                                const float alpha = (l_t > 0.0) ? std::exp(m_t - m_new) : 0.0f;
+                                const float alpha = (l_t > 0.0) ? fast_exp2_f32(m_t - m_new) : 0.0f;
                                 l_t *= static_cast<double>(alpha);
+                                s_skip *= static_cast<double>(alpha);
                                 scale_vec_f32(o_t, alpha, head_dim);
                                 m_t = m_new;
                             }
-                            l_t += static_cast<double>(compute_tile_exp_sum(scores, weights, tlen, m_t));
+                            double tile_sum = 0.0;
+                            if (maybe_skip_vtile_online_base2(scores, eff_len, m_tile, m_t, l_t, s_skip, eps_online, weights, tile_sum)) {
+                                continue;
+                            }
+                            l_t += tile_sum;
 #if defined(NEXUS_KV_AVX2)
                             if (!v_is_q8) {
-                                accum_q4_tile_avx2(o_t, weights, vp, vsp, tlen, head_dim);
+                                accum_q4_tile_avx2(o_t, weights, vp, vsp, eff_len, head_dim);
                             } else {
-                                accum_q8_tile_avx2(o_t, weights, reinterpret_cast<const int8_t*>(vp), vsp, tlen, head_dim);
+                                accum_q8_tile_avx2(o_t, weights, reinterpret_cast<const int8_t*>(vp), vsp, eff_len, head_dim);
+                            }
+#elif defined(NEXUS_KV_NEON)
+                            if (!v_is_q8) {
+                                accum_q4_tile_neon(o_t, weights, vp, vsp, eff_len, head_dim);
+                            } else {
+                                accum_q8_tile_neon(o_t, weights, reinterpret_cast<const int8_t*>(vp), vsp, eff_len, head_dim);
                             }
 #else
-                            for (uint32_t t = 0u; t < tlen; ++t) {
+                            for (uint32_t t = 0u; t < eff_len; ++t) {
                                 if (v_is_q8) {
                                     online_accum_q8_f32(o_t, 1.0f, weights[t], reinterpret_cast<const int8_t*>(vp + static_cast<size_t>(t) * v_tok_bytes), vsp + static_cast<size_t>(t) * ng, head_dim);
                                 } else {
@@ -2702,10 +4859,385 @@ NEXUS_API int32_t nexus_kv_paged_attn_multihead_f32(
                 }
             }
         }
-    });
+    };
+
+    std::atomic<uint64_t> total_kept{0ull};
+    std::atomic<int32_t> err_code{0};
+
+    // Prefill direct-write mode (num_q_tokens >= 8): page_splits = 1, parallelize over (kvh, q_tile)
+    // writing directly into out_f32 using tiny per-worker scratch (eliminates 67 MiB tl_mh_po blowup!).
+    if (num_q_tokens >= 8u) {
+        uint32_t q_tile_g = 64u;
+        if (num_kv_heads < nt_max && G_all >= 16u) {
+            const uint32_t target = (G_all + nt_max - 1u) / nt_max;
+            q_tile_g = std::min<uint32_t>(64u, std::max<uint32_t>(8u, ((target + 3u) & ~3u)));
+        }
+        const uint32_t n_q_tiles = (G_all + q_tile_g - 1u) / q_tile_g;
+        const uint32_t total_jobs = num_kv_heads * n_q_tiles;
+
+        auto run_prefill_jobs = [&](uint32_t jb, uint32_t je) {
+            alignas(32) float scores[kFlashTileTok];
+            alignas(32) float weights[kFlashTileTok];
+            alignas(32) float scores4[4][kFlashTileTok];
+            alignas(32) float weights4[4][kFlashTileTok];
+            auto& _sc = kv_mh_scratch();
+            auto& tl_k_tile = _sc.k_tile;
+            auto& tl_v_tile = _sc.v_tile;
+            auto& tl_o_tile = _sc.o_tile;
+            auto& tl_m_tile = _sc.m_tile;
+            auto& tl_l_tile = _sc.l_tile;
+            auto& tl_s_tile = _sc.s_tile;
+            auto& tl_local_pm = _sc.local_pm;
+            if (tl_o_tile.size() < static_cast<size_t>(q_tile_g) * head_dim) {
+                tl_o_tile.resize(static_cast<size_t>(q_tile_g) * head_dim);
+            }
+            if (tl_m_tile.size() < q_tile_g) tl_m_tile.resize(q_tile_g);
+            if (tl_l_tile.size() < q_tile_g) tl_l_tile.resize(q_tile_g);
+            if (tl_s_tile.size() < q_tile_g) tl_s_tile.resize(q_tile_g);
+            if (do_prune && tl_local_pm.size() < num_pages) tl_local_pm.resize(num_pages);
+
+            uint64_t loc_kept = 0ull;
+            for (uint32_t job = jb; job < je; ++job) {
+                const uint32_t kvh = job / n_q_tiles;
+                const uint32_t qt_idx = job % n_q_tiles;
+                const uint32_t g_start = qt_idx * q_tile_g;
+                const uint32_t g_len = std::min<uint32_t>(q_tile_g, G_all - g_start);
+                const uint32_t q_base_idx = kvh * G_all;
+
+                const uint64_t* pm_h = nullptr;
+                if (do_prune) {
+                    std::memset(tl_local_pm.data(), 0, static_cast<size_t>(num_pages) * sizeof(uint64_t));
+                    const float* km = k_means_or_null + static_cast<size_t>(kvh) * stats_h_stride;
+                    const float* rp = r_pages_or_null + static_cast<size_t>(kvh) * r_h_stride;
+                    const float* kmin = k_mins_or_null ? (k_mins_or_null + static_cast<size_t>(kvh) * stats_h_stride) : nullptr;
+                    const float* kmax = k_maxs_or_null ? (k_maxs_or_null + static_cast<size_t>(kvh) * stats_h_stride) : nullptr;
+                    uint32_t keep_stack[kPruneStackCap];
+                    std::vector<uint32_t> keep_heap;
+                    uint32_t* keep_pages = keep_stack;
+                    if (num_pages > kPruneStackCap) { keep_heap.resize(num_pages); keep_pages = keep_heap.data(); }
+                    for (uint32_t gl = 0u; gl < g_len; ++gl) {
+                        const uint32_t g = g_start + gl;
+                        const uint32_t q_global = q_base_idx + g;
+                        const float* qv = q_f32 + static_cast<size_t>(q_global) * head_dim;
+                        const int32_t rc = prune_single_query(qv, km, rp, kmin, kmax, g % num_q_tokens, keep_pages);
+                        if (rc < 0) {
+                            err_code.store(rc, std::memory_order_relaxed);
+                            return;
+                        }
+                        loc_kept += static_cast<uint64_t>(rc);
+                        const uint64_t bit = 1ull << gl;
+                        for (int32_t i = 0; i < rc; ++i) {
+                            tl_local_pm[keep_pages[i]] |= bit;
+                        }
+                    }
+                    pm_h = tl_local_pm.data();
+                } else if (out_total_kept_pages_or_null) {
+                    if (!use_causal) {
+                        for (uint32_t p = 0u; p < num_pages; ++p) {
+                            const uint32_t pl = page_lens_or_null ? std::min<uint32_t>(page_size, page_lens_or_null[p]) : page_size;
+                            if (pl > 0u) loc_kept += static_cast<uint64_t>(g_len);
+                        }
+                    } else {
+                        for (uint32_t gl = 0u; gl < g_len; ++gl) {
+                            const int64_t qp = get_q_pos((g_start + gl) % num_q_tokens);
+                            if (qp < 0) continue;
+                            const uint32_t bp_excl = std::min<uint32_t>(num_pages, static_cast<uint32_t>(qp / static_cast<int64_t>(page_size)) + 1u);
+                            for (uint32_t p = 0u; p < bp_excl; ++p) {
+                                const uint32_t pl = page_lens_or_null ? std::min<uint32_t>(page_size, page_lens_or_null[p]) : page_size;
+                                if (pl > 0u) ++loc_kept;
+                            }
+                        }
+                    }
+                }
+
+                const size_t o_elems = static_cast<size_t>(g_len) * head_dim;
+                std::memset(tl_o_tile.data(), 0, o_elems * sizeof(float));
+                std::fill_n(tl_m_tile.data(), g_len, -1e30f);
+                std::fill_n(tl_l_tile.data(), g_len, 0.0);
+                std::fill_n(tl_s_tile.data(), g_len, 0.0);
+
+                run_kv_tile_range(
+                    kvh, 0u, num_pages, g_start, g_len,
+                    pm_h, 1u, 1u,
+                    tl_o_tile.data(), tl_m_tile.data(), tl_l_tile.data(), tl_s_tile.data(),
+                    scores, weights, scores4, weights4, tl_k_tile, tl_v_tile);
+
+                for (uint32_t gl = 0u; gl < g_len; ++gl) {
+                    const uint32_t q_global = q_base_idx + g_start + gl;
+                    float* ov = out_f32 + static_cast<size_t>(q_global) * head_dim;
+                    const double l_val = tl_l_tile[gl];
+                    if (l_val <= 0.0) {
+                        std::memset(ov, 0, static_cast<size_t>(head_dim) * sizeof(float));
+                        continue;
+                    }
+                    const float inv_l = static_cast<float>(1.0 / l_val);
+                    const float* osrc = tl_o_tile.data() + static_cast<size_t>(gl) * head_dim;
+                    for (uint32_t d = 0u; d < head_dim; ++d) ov[d] = osrc[d] * inv_l;
+#if defined(NEXUS_KV_AVX2)
+                    if (kv_dtype == NEXUS_KV_BF16) {
+                        permute_bf16_vec_avx2(ov, ov, head_dim);
+                    } else
+#endif
+                    if (kv_dtype >= NEXUS_KV_Q4_G32 && is_fwht != 0) {
+                        fwht_single_f32(ov, ov, head_dim);
+                    }
+                }
+            }
+            total_kept.fetch_add(loc_kept, std::memory_order_relaxed);
+        };
+
+        if (total_jobs <= 1u) {
+            run_prefill_jobs(0u, total_jobs);
+        } else if (use_decode_pool) {
+            pool.parallel_for_decode_tid_min(total_jobs, 1u,
+                [&run_prefill_jobs](int32_t, int32_t, uint32_t jb, uint32_t je) { run_prefill_jobs(jb, je); });
+        } else {
+            pool.parallel_for_min(total_jobs, 1u, run_prefill_jobs);
+        }
+        const int32_t pec = err_code.load(std::memory_order_relaxed);
+        if (pec != 0) return pec;
+        if (out_total_kept_pages_or_null) *out_total_kept_pages_or_null = total_kept.load(std::memory_order_relaxed);
+        return 0;
+    }
+
+    // Decode / small-M split-KV FlashDecoding path (num_q_tokens < 8).
+    const uint32_t split_nt = use_decode_pool
+        ? static_cast<uint32_t>(std::max<int32_t>(1, pool.decode_threads()))
+        : nt_max;
+    uint32_t page_splits = (num_kv_heads < split_nt) ? ((split_nt + num_kv_heads - 1u) / num_kv_heads) : 1u;
+    if (num_pages < 4u) page_splits = 1u;
+    else if (page_splits > num_pages / 2u) page_splits = std::max<uint32_t>(1u, num_pages / 2u);
+    const uint32_t total_splits = num_kv_heads * page_splits;
+
+    const uint32_t g_words = (G_all + 63u) / 64u;
+    const size_t pmask_raw_words = static_cast<size_t>(num_pages) * g_words;
+    const size_t pmask_kvh_stride = ((pmask_raw_words + 7u) & ~static_cast<size_t>(7u)) + 8u;
+    thread_local std::vector<uint64_t> tl_mh_pmasks;
+    thread_local std::vector<uint64_t> tl_mh_pmasks_priv;
+    uint64_t* pmask_ptr = nullptr;
+    const bool small_prune = (static_cast<uint64_t>(num_pages) * static_cast<uint64_t>(total_q) <= 4096ull);
+    const bool fused_prune_in_split = (do_prune && !small_prune && page_splits == 1u);
+
+    auto prune_one_kvh = [&](uint32_t kvh, uint64_t* dst_mask, uint32_t* keep_pages, uint64_t& loc_kept) -> int32_t {
+        std::memset(dst_mask, 0, pmask_raw_words * sizeof(uint64_t));
+        const float* km = k_means_or_null + static_cast<size_t>(kvh) * stats_h_stride;
+        const float* rp = r_pages_or_null + static_cast<size_t>(kvh) * r_h_stride;
+        const float* kmin = k_mins_or_null ? (k_mins_or_null + static_cast<size_t>(kvh) * stats_h_stride) : nullptr;
+        const float* kmax = k_maxs_or_null ? (k_maxs_or_null + static_cast<size_t>(kvh) * stats_h_stride) : nullptr;
+        const uint32_t qh_base = kvh * q_group;
+        for (uint32_t qhl = 0u; qhl < q_group; ++qhl) {
+            for (uint32_t qt = 0u; qt < num_q_tokens; ++qt) {
+                const uint32_t job = (qh_base + qhl) * num_q_tokens + qt;
+                const uint32_t g_idx = qhl * num_q_tokens + qt;
+                const float* qv = q_f32 + static_cast<size_t>(job) * head_dim;
+                const int32_t rc = prune_single_query(qv, km, rp, kmin, kmax, qt, keep_pages);
+                if (rc < 0) return rc;
+                loc_kept += static_cast<uint64_t>(rc);
+                const uint32_t w_idx = g_idx >> 6;
+                const uint64_t bit = 1ull << (g_idx & 63u);
+                for (int32_t i = 0; i < rc; ++i) {
+                    dst_mask[static_cast<size_t>(keep_pages[i]) * g_words + w_idx] |= bit;
+                }
+            }
+        }
+        return 0;
+    };
+
+    if (do_prune) {
+        const size_t pmask_need = static_cast<size_t>(num_kv_heads) * pmask_kvh_stride;
+        if (tl_mh_pmasks.size() < pmask_need) tl_mh_pmasks.resize(pmask_need);
+        pmask_ptr = tl_mh_pmasks.data();
+
+        if (small_prune) {
+            uint32_t keep_stack[kPruneStackCap];
+            std::vector<uint32_t> keep_heap;
+            uint32_t* keep_pages = keep_stack;
+            if (num_pages > kPruneStackCap) { keep_heap.resize(num_pages); keep_pages = keep_heap.data(); }
+            uint64_t loc_kept = 0ull;
+            for (uint32_t kvh = 0u; kvh < num_kv_heads; ++kvh) {
+                const int32_t rc = prune_one_kvh(kvh, pmask_ptr + static_cast<size_t>(kvh) * pmask_kvh_stride, keep_pages, loc_kept);
+                if (rc < 0) return rc;
+            }
+            total_kept.store(loc_kept, std::memory_order_relaxed);
+        } else if (!fused_prune_in_split) {
+            if (num_kv_heads >= 2u) {
+                auto prune_hb = [&](uint32_t hb, uint32_t he) {
+                    uint32_t keep_stack[kPruneStackCap];
+                    std::vector<uint32_t> keep_heap;
+                    uint32_t* keep_pages = keep_stack;
+                    if (num_pages > kPruneStackCap) { keep_heap.resize(num_pages); keep_pages = keep_heap.data(); }
+                    uint64_t loc_kept = 0ull;
+                    for (uint32_t kvh = hb; kvh < he; ++kvh) {
+                        const int32_t rc = prune_one_kvh(kvh, pmask_ptr + static_cast<size_t>(kvh) * pmask_kvh_stride, keep_pages, loc_kept);
+                        if (rc < 0) {
+                            err_code.store(rc, std::memory_order_relaxed);
+                            return;
+                        }
+                    }
+                    total_kept.fetch_add(loc_kept, std::memory_order_relaxed);
+                };
+                if (use_decode_pool) {
+                    pool.parallel_for_decode_tid_min(num_kv_heads, 2u,
+                        [&prune_hb](int32_t, int32_t, uint32_t hb, uint32_t he) { prune_hb(hb, he); });
+                } else {
+                    pool.parallel_for_min(num_kv_heads, 2u, prune_hb);
+                }
+            } else {
+                const size_t priv_need = static_cast<size_t>(nt_max) * pmask_kvh_stride;
+                if (tl_mh_pmasks_priv.size() < priv_need) tl_mh_pmasks_priv.resize(priv_need);
+                uint64_t* const priv_ptr = tl_mh_pmasks_priv.data();
+                std::vector<uint8_t> priv_init(static_cast<size_t>(nt_max), 0u);
+                uint8_t* const priv_init_p = priv_init.data();
+                auto prune_q_tid = [&](int32_t tid, int32_t, uint32_t jb, uint32_t je) {
+                    uint64_t* my_mask = priv_ptr + static_cast<size_t>(tid) * pmask_kvh_stride;
+                    if (!priv_init_p[tid]) {
+                        priv_init_p[tid] = 1u;
+                        std::memset(my_mask, 0, pmask_raw_words * sizeof(uint64_t));
+                    }
+                    uint32_t keep_stack[kPruneStackCap];
+                    std::vector<uint32_t> keep_heap;
+                    uint32_t* keep_pages = keep_stack;
+                    if (num_pages > kPruneStackCap) { keep_heap.resize(num_pages); keep_pages = keep_heap.data(); }
+                    uint64_t loc_kept = 0ull;
+                    for (uint32_t job = jb; job < je; ++job) {
+                        const uint32_t qh = job / num_q_tokens;
+                        const uint32_t qt = job % num_q_tokens;
+                        const uint32_t g_idx = (qh % q_group) * num_q_tokens + qt;
+                        const float* qv = q_f32 + static_cast<size_t>(job) * head_dim;
+                        const int32_t rc = prune_single_query(qv, k_means_or_null, r_pages_or_null, k_mins_or_null, k_maxs_or_null, qt, keep_pages);
+                        if (rc < 0) {
+                            err_code.store(rc, std::memory_order_relaxed);
+                            return;
+                        }
+                        loc_kept += static_cast<uint64_t>(rc);
+                        const uint32_t w_idx = g_idx >> 6;
+                        const uint64_t bit = 1ull << (g_idx & 63u);
+                        for (int32_t i = 0; i < rc; ++i) {
+                            my_mask[static_cast<size_t>(keep_pages[i]) * g_words + w_idx] |= bit;
+                        }
+                    }
+                    total_kept.fetch_add(loc_kept, std::memory_order_relaxed);
+                };
+                if (use_decode_pool) {
+                    pool.parallel_for_decode_tid_min(total_q, 2u, prune_q_tid);
+                } else {
+                    pool.parallel_for_tid_min(total_q, 2u, prune_q_tid);
+                }
+                const int32_t pec = err_code.load(std::memory_order_relaxed);
+                if (pec != 0) return pec;
+                std::memset(pmask_ptr, 0, pmask_raw_words * sizeof(uint64_t));
+                for (uint32_t t = 0u; t < nt_max; ++t) {
+                    if (!priv_init_p[t]) continue;
+                    const uint64_t* src = priv_ptr + static_cast<size_t>(t) * pmask_kvh_stride;
+                    for (size_t wi = 0u; wi < pmask_raw_words; ++wi) pmask_ptr[wi] |= src[wi];
+                }
+            }
+            const int32_t pec = err_code.load(std::memory_order_relaxed);
+            if (pec != 0) return pec;
+        }
+    } else if (out_total_kept_pages_or_null) {
+        uint64_t non_empty_total = 0ull;
+        if (!use_causal) {
+            uint64_t non_empty = 0ull;
+            for (uint32_t p = 0u; p < num_pages; ++p) {
+                const uint32_t plen = page_lens_or_null ? std::min<uint32_t>(page_size, page_lens_or_null[p]) : page_size;
+                if (plen > 0u) ++non_empty;
+            }
+            non_empty_total = non_empty * static_cast<uint64_t>(total_q);
+        } else {
+            for (uint32_t qt = 0u; qt < num_q_tokens; ++qt) {
+                const int64_t qp = get_q_pos(qt);
+                if (qp < 0) continue;
+                const uint32_t bp_excl = std::min<uint32_t>(num_pages, static_cast<uint32_t>(qp / static_cast<int64_t>(page_size)) + 1u);
+                uint64_t ne_q = 0ull;
+                for (uint32_t p = 0u; p < bp_excl; ++p) {
+                    const uint32_t plen = page_lens_or_null ? std::min<uint32_t>(page_size, page_lens_or_null[p]) : page_size;
+                    if (plen > 0u) ++ne_q;
+                }
+                non_empty_total += ne_q * static_cast<uint64_t>(num_q_heads);
+            }
+        }
+        total_kept.store(non_empty_total, std::memory_order_relaxed);
+    }
+
+    const size_t split_o_elems = static_cast<size_t>(G_all) * head_dim;
+    const size_t po_need = static_cast<size_t>(total_splits) * split_o_elems;
+    const size_t pm_need = static_cast<size_t>(total_splits) * G_all;
+    thread_local std::vector<float> tl_mh_po;
+    thread_local std::vector<float> tl_mh_pm;
+    thread_local std::vector<double> tl_mh_pl;
+    thread_local std::vector<double> tl_mh_ps;
+    if (tl_mh_po.size() < po_need) tl_mh_po.resize(po_need);
+    if (tl_mh_pm.size() < pm_need) tl_mh_pm.resize(pm_need);
+    if (tl_mh_pl.size() < pm_need) tl_mh_pl.resize(pm_need);
+    if (tl_mh_ps.size() < pm_need) tl_mh_ps.resize(pm_need);
+    float* const po_ptr = tl_mh_po.data();
+    float* const pm_ptr = tl_mh_pm.data();
+    double* const pl_ptr = tl_mh_pl.data();
+    double* const ps_ptr = tl_mh_ps.data();
+
+    auto run_split_range = [&](uint32_t sb, uint32_t se) {
+        alignas(32) float scores[kFlashTileTok];
+        alignas(32) float weights[kFlashTileTok];
+        alignas(32) float scores4[4][kFlashTileTok];
+        alignas(32) float weights4[4][kFlashTileTok];
+        auto& _sc = kv_mh_scratch();
+        auto& tl_k_tile = _sc.k_tile;
+        auto& tl_v_tile = _sc.v_tile;
+        for (uint32_t s_idx = sb; s_idx < se; ++s_idx) {
+            const uint32_t kvh = s_idx / page_splits;
+            const uint32_t ps = s_idx % page_splits;
+            const uint32_t p_beg = static_cast<uint32_t>((static_cast<uint64_t>(num_pages) * ps) / page_splits);
+            const uint32_t p_end = static_cast<uint32_t>((static_cast<uint64_t>(num_pages) * (ps + 1u)) / page_splits);
+
+            float* o_base = po_ptr + static_cast<size_t>(s_idx) * split_o_elems;
+            float* m_base = pm_ptr + static_cast<size_t>(s_idx) * G_all;
+            double* l_base = pl_ptr + static_cast<size_t>(s_idx) * G_all;
+            double* s_base = ps_ptr + static_cast<size_t>(s_idx) * G_all;
+            std::fill_n(l_base, G_all, 0.0);
+            if (p_beg >= p_end) continue;
+            std::memset(o_base, 0, split_o_elems * sizeof(float));
+            std::fill_n(m_base, G_all, -1e30f);
+            std::fill_n(s_base, G_all, 0.0);
+
+            uint64_t* const pm_h_mut = do_prune ? (pmask_ptr + static_cast<size_t>(kvh) * pmask_kvh_stride) : nullptr;
+            if (fused_prune_in_split) {
+                uint32_t keep_stack[kPruneStackCap];
+                std::vector<uint32_t> keep_heap;
+                uint32_t* keep_pages = keep_stack;
+                if (num_pages > kPruneStackCap) { keep_heap.resize(num_pages); keep_pages = keep_heap.data(); }
+                uint64_t loc_kept = 0ull;
+                const int32_t rc = prune_one_kvh(kvh, pm_h_mut, keep_pages, loc_kept);
+                if (rc < 0) {
+                    err_code.store(rc, std::memory_order_relaxed);
+                    continue;
+                }
+                total_kept.fetch_add(loc_kept, std::memory_order_relaxed);
+            }
+
+            run_kv_tile_range(
+                kvh, p_beg, p_end, 0u, G_all,
+                pm_h_mut, g_words, 0u,
+                o_base, m_base, l_base, s_base,
+                scores, weights, scores4, weights4, tl_k_tile, tl_v_tile);
+        }
+    };
+
+    if (use_decode_pool) {
+        pool.parallel_for_decode_tid_min(total_splits, 2u,
+            [&run_split_range](int32_t, int32_t, uint32_t sb, uint32_t se) { run_split_range(sb, se); });
+    } else {
+        pool.parallel_for_min(total_splits, 2u, run_split_range);
+    }
+
+    if (fused_prune_in_split) {
+        const int32_t pec = err_code.load(std::memory_order_relaxed);
+        if (pec != 0) return pec;
+    }
 
     // Cross-split float64 softmax merge + optional un-permute / FWHT inverse.
-    pool.parallel_for_min(total_q, 2u, [&](uint32_t jb, uint32_t je) {
+    auto merge_range = [out_f32, po_ptr, pm_ptr, pl_ptr,
+                        G_all, page_splits, head_dim, kv_dtype, is_fwht](uint32_t jb, uint32_t je) {
         for (uint32_t job = jb; job < je; ++job) {
             const uint32_t kvh = job / G_all;
             const uint32_t g = job % G_all;
@@ -2715,8 +5247,8 @@ NEXUS_API int32_t nexus_kv_paged_attn_multihead_f32(
             bool any = false;
             for (uint32_t ps = 0u; ps < page_splits; ++ps) {
                 const uint32_t s_idx = kvh * page_splits + ps;
-                if (partial_l[static_cast<size_t>(s_idx) * G_all + g] > 0.0) {
-                    const double ms = static_cast<double>(partial_m[static_cast<size_t>(s_idx) * G_all + g]);
+                if (pl_ptr[static_cast<size_t>(s_idx) * G_all + g] > 0.0) {
+                    const double ms = static_cast<double>(pm_ptr[static_cast<size_t>(s_idx) * G_all + g]);
                     if (!any || ms > m_global) { m_global = ms; any = true; }
                 }
             }
@@ -2728,13 +5260,13 @@ NEXUS_API int32_t nexus_kv_paged_attn_multihead_f32(
             double l_global = 0.0;
             for (uint32_t ps = 0u; ps < page_splits; ++ps) {
                 const uint32_t s_idx = kvh * page_splits + ps;
-                const double ls = partial_l[static_cast<size_t>(s_idx) * G_all + g];
+                const double ls = pl_ptr[static_cast<size_t>(s_idx) * G_all + g];
                 if (ls <= 0.0) continue;
-                const double wt = std::exp(static_cast<double>(partial_m[static_cast<size_t>(s_idx) * G_all + g]) - m_global);
+                const double wt = std::exp2(static_cast<double>(pm_ptr[static_cast<size_t>(s_idx) * G_all + g]) - m_global);
                 l_global += wt * ls;
                 online_accum_f32(
                     ov, static_cast<float>(wt),
-                    partial_o.data() + (static_cast<size_t>(s_idx) * G_all + g) * head_dim, head_dim);
+                    po_ptr + (static_cast<size_t>(s_idx) * G_all + g) * head_dim, head_dim);
             }
             const float inv_l = (l_global > 0.0) ? static_cast<float>(1.0 / l_global) : 0.0f;
             scale_vec_f32(ov, inv_l, head_dim);
@@ -2747,10 +5279,37 @@ NEXUS_API int32_t nexus_kv_paged_attn_multihead_f32(
                 fwht_single_f32(ov, ov, head_dim);
             }
         }
-    });
+    };
+    if (total_q <= 32u) {
+        merge_range(0u, total_q);
+    } else if (use_decode_pool) {
+        pool.parallel_for_decode_tid_min(total_q, 2u,
+            [&merge_range](int32_t, int32_t, uint32_t jb, uint32_t je) { merge_range(jb, je); });
+    } else {
+        pool.parallel_for_min(total_q, 2u, merge_range);
+    }
 
     if (out_total_kept_pages_or_null) *out_total_kept_pages_or_null = total_kept.load(std::memory_order_relaxed);
     return 0;
+}
+
+NEXUS_API int32_t nexus_kv_paged_attn_multihead_f32(
+    const float* q_f32, const void* k_pool, const uint16_t* k_scales_f16_or_null,
+    const void* v_pool, const uint16_t* v_scales_f16_or_null, int32_t kv_dtype, int32_t is_fwht,
+    const uint32_t* page_table_or_null, const float* k_means_or_null, const float* r_pages_or_null,
+    const float* k_mins_or_null, const float* k_maxs_or_null, const uint32_t* page_lens_or_null,
+    uint32_t num_q_heads, uint32_t num_kv_heads, uint32_t num_q_tokens,
+    uint32_t num_pages, uint32_t num_phys_pages, uint32_t page_size, uint32_t head_dim,
+    float inv_sqrt_d, float eps_mass, float* out_f32, uint64_t* out_total_kept_pages_or_null
+) {
+    return nexus_kv_paged_attn_multihead_ex_f32(
+        q_f32, k_pool, k_scales_f16_or_null,
+        v_pool, v_scales_f16_or_null, kv_dtype, is_fwht,
+        page_table_or_null, k_means_or_null, r_pages_or_null,
+        k_mins_or_null, k_maxs_or_null, page_lens_or_null,
+        num_q_heads, num_kv_heads, num_q_tokens,
+        num_pages, num_phys_pages, page_size, head_dim,
+        inv_sqrt_d, eps_mass, nullptr, 0, out_f32, out_total_kept_pages_or_null);
 }
 
 NEXUS_API int32_t nexus_attn_cert_prune_multihead_f32(
@@ -2830,6 +5389,9 @@ NEXUS_API int32_t nexus_attn_cert_prune_multihead_f32(
 // ============================================================================
 struct NexusDiskSlabHandle {
     nexus::io::NexusDirectFile file;
+#if defined(_WIN32)
+    std::vector<nexus::io::NexusDirectFile> thread_files;
+#endif
 };
 
 namespace {
@@ -2855,9 +5417,14 @@ inline uint64_t kv_read_u64_le(const uint8_t* p) noexcept {
 struct DiskKvThreadScratch {
     std::vector<uint8_t> raw;
     std::vector<uint16_t> dec;
+    std::vector<float> sw;
+    std::vector<uint64_t> g_mask;
     std::vector<double> m;
     std::vector<double> l;
     std::vector<float> o;
+    std::vector<double> m_lin;
+    std::vector<double> l_lin;
+    std::vector<float> o_lin;
 };
 
 inline DiskKvThreadScratch& disk_kv_thread_scratch() {
@@ -2887,6 +5454,16 @@ NEXUS_API NexusDiskSlabHandle* nexus_disk_slab_open(
         delete h;
         return nullptr;
     }
+#if defined(_WIN32)
+    // Open independent per-thread read handles (capped at 8) to avoid Windows handle contention/churn.
+    const int32_t nt = std::min<int32_t>(
+        8, std::max<int32_t>(1, nexus::io::nexus_global_spin_pool().num_threads()));
+    h->thread_files.resize(static_cast<size_t>(nt));
+    for (int32_t t = 0; t < nt; ++t) {
+        std::string terr;
+        h->file.open_read_clone(h->thread_files[static_cast<size_t>(t)], &terr);
+    }
+#endif
     return h;
 }
 
@@ -2894,10 +5471,11 @@ NEXUS_API void nexus_disk_slab_close(NexusDiskSlabHandle* h) {
     delete h;
 }
 
-NEXUS_API int32_t nexus_disk_kv_attend_f32(
+NEXUS_API int32_t nexus_disk_kv_attend64_masked_f32(
     const NexusDiskSlabHandle* slab,
-    const NexusDiskPageDesc* pages,
+    const NexusDiskPageDesc64* pages,
     uint32_t num_pages,
+    const uint64_t* page_q_mask_or_null,
     const float* q_f32,
     const int64_t* q_positions_or_null,
     uint32_t num_q_heads,
@@ -2928,17 +5506,22 @@ NEXUS_API int32_t nexus_disk_kv_attend_f32(
 
     uint64_t total_tokens = 0ull;
     for (uint32_t p = 0u; p < num_pages; ++p) {
-        const NexusDiskPageDesc& d = pages[p];
-        if (d.mode_id != 1u || (d.codec_id != 0u && d.codec_id != 5u && d.codec_id != 11u)) {
-            return -4; // Caller falls back cleanly to Python for unsupported modes/codecs.
+        const NexusDiskPageDesc64& d = pages[p];
+        if (d.mode_id != 1u || (d.codec_id != 0u && d.codec_id != 4u && d.codec_id != 5u && d.codec_id != 11u)) {
+            return -4;
         }
-        const uint64_t end_tok = static_cast<uint64_t>(d.start_tok) + static_cast<uint64_t>(d.num_tokens);
+        if (d.start_tok > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) - static_cast<uint64_t>(d.num_tokens)) {
+            return -1;
+        }
+        const uint64_t end_tok = d.start_tok + static_cast<uint64_t>(d.num_tokens);
         if (end_tok > total_tokens) total_tokens = end_tok;
     }
 
     const uint32_t q_group = num_q_heads / num_kv_heads;
     const uint32_t G_all = q_group * num_q_tokens;
     const uint32_t total_q = num_q_heads * num_q_tokens;
+    const uint32_t q_words = (total_q + 63u) / 64u;
+    const uint32_t g_words = (G_all + 63u) / 64u;
     const int64_t default_q_pos = static_cast<int64_t>(total_tokens);
     const int64_t max_q_pos = [&]() noexcept -> int64_t {
         if (!causal || !q_positions_or_null) return default_q_pos;
@@ -2949,300 +5532,824 @@ NEXUS_API int32_t nexus_disk_kv_attend_f32(
         return mx;
     }();
 
-    // Prepare Q once (permuted for zero-shift BF16 AVX2).
-    std::vector<float> q_prep(static_cast<size_t>(total_q) * head_dim);
+    // Pre-scale Q by inv_sqrt_d * log2(e) for fast_exp2 across ALL codecs (0, 4, 5, 11).
+    const float inv_sqrt_d_log2e = inv_sqrt_d * kLog2e;
+    const size_t q_total_elems = static_cast<size_t>(total_q) * head_dim;
+    thread_local std::vector<float> tl_disk_q_scaled;
+    thread_local std::vector<float> tl_disk_q_prep;
+    if (tl_disk_q_scaled.size() < q_total_elems) tl_disk_q_scaled.resize(q_total_elems);
+    if (tl_disk_q_prep.size() < q_total_elems) tl_disk_q_prep.resize(q_total_elems);
+    float* const q_scaled_ptr = tl_disk_q_scaled.data();
+    float* const q_prep_ptr = tl_disk_q_prep.data();
     for (uint32_t j = 0u; j < total_q; ++j) {
         const float* qsrc = q_f32 + static_cast<size_t>(j) * head_dim;
-        float* qdst = q_prep.data() + static_cast<size_t>(j) * head_dim;
+        float* qsc = q_scaled_ptr + static_cast<size_t>(j) * head_dim;
+        float* qdst = q_prep_ptr + static_cast<size_t>(j) * head_dim;
+        for (uint32_t d = 0u; d < head_dim; ++d) qsc[d] = qsrc[d] * inv_sqrt_d_log2e;
 #if defined(NEXUS_KV_AVX2)
-        permute_bf16_vec_avx2(qsrc, qdst, head_dim);
+        permute_bf16_vec_avx2(qsc, qdst, head_dim);
 #else
-        std::memcpy(qdst, qsrc, static_cast<size_t>(head_dim) * sizeof(float));
+        std::memcpy(qdst, qsc, static_cast<size_t>(head_dim) * sizeof(float));
 #endif
     }
 
+    auto page_has_active = [&](uint32_t p, int64_t& out_max_qpos) noexcept -> bool {
+        if (!page_q_mask_or_null) {
+            out_max_qpos = max_q_pos;
+            return true;
+        }
+        const uint64_t* const pm = page_q_mask_or_null + static_cast<size_t>(p) * q_words;
+        bool any = false;
+        int64_t mx = std::numeric_limits<int64_t>::min();
+        for (uint32_t w = 0u; w < q_words; ++w) {
+            uint64_t word = pm[w];
+            if (w + 1u == q_words && (total_q & 63u) != 0u) {
+                word &= (1ull << (total_q & 63u)) - 1ull;
+            }
+            if (!word) continue;
+            if (!causal || !q_positions_or_null) {
+                out_max_qpos = max_q_pos;
+                return true;
+            }
+            any = true;
+            while (word != 0ull) {
+                const uint32_t b = static_cast<uint32_t>(std::countr_zero(word));
+                word &= word - 1ull;
+                const uint32_t q_idx = (w << 6) + b;
+                const int64_t qp = q_positions_or_null[q_idx % num_q_tokens];
+                if (qp > mx) mx = qp;
+            }
+        }
+        out_max_qpos = mx;
+        return any;
+    };
+
+    auto& pool = nexus::io::nexus_global_spin_pool();
+    const int32_t max_nt = std::max<int32_t>(1, pool.num_threads());
     constexpr uint64_t kFrameHdrBytes = 40ull;
-    std::atomic<uint32_t> next_page{0u};
+    uint64_t total_est_bytes = 0ull;
+    for (uint32_t p = 0u; p < num_pages; ++p) {
+        const NexusDiskPageDesc64& desc = pages[p];
+        if (desc.num_tokens == 0u && desc.physical_bytes == 0u) continue;
+        int64_t p_max_q = max_q_pos;
+        if (!page_has_active(p, p_max_q)) continue;
+        if (causal != 0 && static_cast<int64_t>(desc.start_tok) > p_max_q) continue;
+        total_est_bytes += kFrameHdrBytes + static_cast<uint64_t>(desc.physical_bytes);
+    }
+    const size_t kMaxCoalesceBytes = static_cast<size_t>(std::min<uint64_t>(
+        1024ull * 1024ull,
+        std::max<uint64_t>(
+            64ull * 1024ull,
+            total_est_bytes / std::max<uint32_t>(1u, static_cast<uint32_t>(max_nt) * 2u))));
+    struct DiskPageRun {
+        uint32_t p_start;
+        uint32_t p_count;
+        uint64_t file_offset;
+        size_t   total_bytes;
+    };
+    std::vector<DiskPageRun> runs;
+    runs.reserve(num_pages);
+    for (uint32_t p = 0u; p < num_pages; ++p) {
+        const NexusDiskPageDesc64& desc = pages[p];
+        if (desc.num_tokens == 0u && desc.physical_bytes == 0u) continue;
+        int64_t p_max_q = max_q_pos;
+        if (!page_has_active(p, p_max_q)) continue;
+        if (causal != 0 && static_cast<int64_t>(desc.start_tok) > p_max_q) continue;
+        const uint64_t frame_bytes = kFrameHdrBytes + static_cast<uint64_t>(desc.physical_bytes);
+        if (!runs.empty()) {
+            DiskPageRun& prev = runs.back();
+            if (prev.p_start + prev.p_count == p &&
+                desc.file_offset == prev.file_offset + static_cast<uint64_t>(prev.total_bytes) &&
+                frame_bytes <= kMaxCoalesceBytes &&
+                prev.total_bytes <= kMaxCoalesceBytes - static_cast<size_t>(frame_bytes)) {
+                prev.p_count += 1u;
+                prev.total_bytes += static_cast<size_t>(frame_bytes);
+                continue;
+            }
+        }
+        runs.push_back({p, 1u, desc.file_offset, static_cast<size_t>(frame_bytes)});
+    }
+    if (runs.empty()) {
+        std::memset(out_f32, 0, static_cast<size_t>(total_q) * head_dim * sizeof(float));
+        return 0;
+    }
+
+    std::atomic<uint32_t> next_run{0u};
     std::atomic<uint64_t> bytes_read_acc{0ull};
     std::atomic<uint64_t> crc_checks_acc{0ull};
     std::atomic<uint64_t> crc_fail_1based{0ull};
-    std::atomic<int32_t> status_err{0}; // 0=ok, -1=I/O, -2=CRC/header, -4=unsupported blob
+    std::atomic<int32_t> status_err{0};
 
-    double* m_ptrs[nexus::io::NexusSpinPool::kMaxThreads] = {};
-    double* l_ptrs[nexus::io::NexusSpinPool::kMaxThreads] = {};
-    float* o_ptrs[nexus::io::NexusSpinPool::kMaxThreads] = {};
-    int32_t used_nt = 1;
+    std::vector<double*> m_ptrs(static_cast<size_t>(max_nt), nullptr);
+    std::vector<double*> l_ptrs(static_cast<size_t>(max_nt), nullptr);
+    std::vector<float*> o_ptrs(static_cast<size_t>(max_nt), nullptr);
+    std::vector<double*> m_lin_ptrs(static_cast<size_t>(max_nt), nullptr);
+    std::vector<double*> l_lin_ptrs(static_cast<size_t>(max_nt), nullptr);
+    std::vector<float*> o_lin_ptrs(static_cast<size_t>(max_nt), nullptr);
+    double** const m_ptrs_p = m_ptrs.data();
+    double** const l_ptrs_p = l_ptrs.data();
+    float** const o_ptrs_p = o_ptrs.data();
+    double** const m_lin_ptrs_p = m_lin_ptrs.data();
+    double** const l_lin_ptrs_p = l_lin_ptrs.data();
+    float** const o_lin_ptrs_p = o_lin_ptrs.data();
 
-    auto& pool = nexus::io::nexus_global_spin_pool();
-    const uint32_t max_workers = std::min<uint32_t>(
-        num_pages, static_cast<uint32_t>(std::max<int32_t>(1, pool.num_threads())));
+    const uint32_t num_runs = static_cast<uint32_t>(runs.size());
+    const DiskPageRun* const runs_ptr = runs.data();
+    const uint32_t max_workers = std::min<uint32_t>(num_runs, static_cast<uint32_t>(max_nt));
     const size_t total_o_elems = static_cast<size_t>(total_q) * head_dim;
 
-    pool.parallel_for_tid_min(max_workers, 1u, [&](int32_t tid, int32_t nt, uint32_t, uint32_t) {
-        if (tid == 0) used_nt = nt;
+    pool.parallel_for_tid_min(max_workers, 1u,
+        [slab, pages, runs_ptr, num_runs, page_q_mask_or_null, q_words, g_words,
+         q_scaled_ptr, q_prep_ptr, q_positions_or_null,
+         num_q_heads, num_kv_heads, num_q_tokens, G_all, total_q, total_o_elems, head_dim,
+         causal, default_q_pos, kFrameHdrBytes,
+         &next_run, &bytes_read_acc, &crc_checks_acc, &crc_fail_1based, &status_err,
+         m_ptrs_p, l_ptrs_p, o_ptrs_p, m_lin_ptrs_p, l_lin_ptrs_p, o_lin_ptrs_p](int32_t tid, int32_t, uint32_t, uint32_t) {
 
-        // True O(1)-RAM per-thread scratch: reused across all pages, zero cached KV pages!
-        DiskKvThreadScratch& ts = disk_kv_thread_scratch();
-        auto& tl_raw = ts.raw;
-        auto& tl_dec = ts.dec;
-        auto& tl_m = ts.m;
-        auto& tl_l = ts.l;
-        auto& tl_o = ts.o;
-
-        if (tl_m.size() < total_q) tl_m.resize(total_q);
-        if (tl_l.size() < total_q) tl_l.resize(total_q);
-        if (tl_o.size() < total_o_elems) tl_o.resize(total_o_elems);
-        std::fill_n(tl_m.data(), total_q, -1e300);
-        std::fill_n(tl_l.data(), total_q, 0.0);
-        std::memset(tl_o.data(), 0, total_o_elems * sizeof(float));
-
-        m_ptrs[tid] = tl_m.data();
-        l_ptrs[tid] = tl_l.data();
-        o_ptrs[tid] = tl_o.data();
-
-        uint64_t loc_bytes = 0ull;
-        uint64_t loc_crc = 0ull;
-        alignas(32) float scores[kFlashTileTok];
-        alignas(32) float weights[kFlashTileTok];
-
-        while (true) {
-            if (status_err.load(std::memory_order_relaxed) != 0) break;
-            const uint32_t p = next_page.fetch_add(1u, std::memory_order_relaxed);
-            if (p >= num_pages) break;
-
-            const NexusDiskPageDesc& desc = pages[p];
-            if (causal != 0 && static_cast<int64_t>(desc.start_tok) > max_q_pos) {
-                continue; // Completely invisible under causal mask (0 disk reads).
+            const nexus::io::NexusDirectFile* rfile = &slab->file;
+#if defined(_WIN32)
+            if (static_cast<size_t>(tid) < slab->thread_files.size() &&
+                slab->thread_files[static_cast<size_t>(tid)].is_open()) {
+                rfile = &slab->thread_files[static_cast<size_t>(tid)];
             }
-            if (desc.num_tokens == 0u && desc.physical_bytes == 0u) continue;
+#endif
 
-            const uint64_t frame_bytes = kFrameHdrBytes + static_cast<uint64_t>(desc.physical_bytes);
-            if (frame_bytes < kFrameHdrBytes) {
-                kv_record_first_fail(crc_fail_1based, static_cast<uint64_t>(p) + 1ull);
-                status_err.store(-2, std::memory_order_relaxed);
-                break;
-            }
-            if (tl_raw.size() < frame_bytes) tl_raw.resize(static_cast<size_t>(frame_bytes));
-            // Let read_at() perform bounds check after refreshing cached file_size_ on live appends.
-            if (!slab->file.read_at(desc.file_offset, tl_raw.data(), static_cast<size_t>(frame_bytes), nullptr)) {
-                kv_record_first_fail(crc_fail_1based, static_cast<uint64_t>(p) + 1ull);
-                status_err.store(-2, std::memory_order_relaxed);
-                break;
-            }
-            loc_bytes += frame_bytes;
-            ++loc_crc;
+            DiskKvThreadScratch& ts = disk_kv_thread_scratch();
+            auto& tl_raw = ts.raw;
+            auto& tl_dec = ts.dec;
 
-            const uint8_t* hdr = tl_raw.data();
-            const uint8_t* payload = tl_raw.data() + kFrameHdrBytes;
+            bool init_perm = false;
+            bool init_lin = false;
+            double* tl_m_ptr = nullptr;
+            double* tl_l_ptr = nullptr;
+            float* tl_o_ptr = nullptr;
+            double* tl_m_lin_ptr = nullptr;
+            double* tl_l_lin_ptr = nullptr;
+            float* tl_o_lin_ptr = nullptr;
 
-            // Validate 40B KV29 frame magic and geometry/codec fields.
-            if (std::memcmp(hdr, "KV29", 4u) != 0 ||
-                hdr[4] != desc.mode_id ||
-                hdr[5] != desc.codec_id ||
-                kv_read_u16_le(hdr + 6) != desc.num_tokens ||
-                kv_read_u32_le(hdr + 8) != num_kv_heads ||
-                kv_read_u32_le(hdr + 12) != head_dim ||
-                kv_read_u32_le(hdr + 20) != desc.physical_bytes ||
-                kv_read_u32_le(hdr + 36) != desc.payload_crc32) {
-                kv_record_first_fail(crc_fail_1based, static_cast<uint64_t>(p) + 1ull);
-                status_err.store(-2, std::memory_order_relaxed);
-                break;
-            }
-            if ((desc.flags & 1u) != 0u) {
-                // Header CRC32 = crc32(hdr[0..32] + le32(payload_crc32))
-                uint8_t hchk[36];
-                std::memcpy(hchk, hdr, 32u);
-                std::memcpy(hchk + 32u, hdr + 36u, 4u);
-                const uint32_t got_hcrc = ~kv_crc32_update(0xFFFFFFFFu, hchk, sizeof(hchk));
-                if (got_hcrc != kv_read_u32_le(hdr + 32)) {
-                    kv_record_first_fail(crc_fail_1based, static_cast<uint64_t>(p) + 1ull);
-                    status_err.store(-2, std::memory_order_relaxed);
-                    break;
+            auto ensure_perm = [&]() {
+                if (init_perm) return;
+                init_perm = true;
+                if (ts.m.size() < total_q) ts.m.resize(total_q);
+                if (ts.l.size() < total_q) ts.l.resize(total_q);
+                if (ts.o.size() < total_o_elems) ts.o.resize(total_o_elems);
+                std::fill_n(ts.m.data(), total_q, -1e300);
+                std::fill_n(ts.l.data(), total_q, 0.0);
+                std::memset(ts.o.data(), 0, total_o_elems * sizeof(float));
+                tl_m_ptr = ts.m.data();
+                tl_l_ptr = ts.l.data();
+                tl_o_ptr = ts.o.data();
+                m_ptrs_p[tid] = tl_m_ptr;
+                l_ptrs_p[tid] = tl_l_ptr;
+                o_ptrs_p[tid] = tl_o_ptr;
+            };
+            auto ensure_lin = [&]() {
+                if (init_lin) return;
+                init_lin = true;
+                if (ts.m_lin.size() < total_q) ts.m_lin.resize(total_q);
+                if (ts.l_lin.size() < total_q) ts.l_lin.resize(total_q);
+                if (ts.o_lin.size() < total_o_elems) ts.o_lin.resize(total_o_elems);
+                std::fill_n(ts.m_lin.data(), total_q, -1e300);
+                std::fill_n(ts.l_lin.data(), total_q, 0.0);
+                std::memset(ts.o_lin.data(), 0, total_o_elems * sizeof(float));
+                tl_m_lin_ptr = ts.m_lin.data();
+                tl_l_lin_ptr = ts.l_lin.data();
+                tl_o_lin_ptr = ts.o_lin.data();
+                m_lin_ptrs_p[tid] = tl_m_lin_ptr;
+                l_lin_ptrs_p[tid] = tl_l_lin_ptr;
+                o_lin_ptrs_p[tid] = tl_o_lin_ptr;
+            };
+
+            uint64_t loc_bytes = 0ull;
+            uint64_t loc_crc = 0ull;
+            alignas(32) float scores[kFlashTileTok];
+            alignas(32) float weights[kFlashTileTok];
+#if defined(NEXUS_KV_AVX2) || defined(NEXUS_KV_NEON)
+            alignas(32) float scores4[4][kFlashTileTok];
+            alignas(32) float weights4[4][kFlashTileTok];
+#endif
+            uint32_t stack_ag[256];
+            std::vector<uint32_t> heap_ag;
+            uint32_t* const active_g = (G_all <= 256u) ? stack_ag : (heap_ag.resize(G_all), heap_ag.data());
+
+            auto extract_active_kvh = [&](const uint64_t* pm, uint32_t kvh) noexcept -> uint32_t {
+                if (!pm) {
+                    for (uint32_t g = 0u; g < G_all; ++g) active_g[g] = g;
+                    return G_all;
                 }
-            }
-            const uint32_t got_pcrc = ~kv_crc32_update(0xFFFFFFFFu, payload, static_cast<size_t>(desc.physical_bytes));
-            if (got_pcrc != desc.payload_crc32) {
-                kv_record_first_fail(crc_fail_1based, static_cast<uint64_t>(p) + 1ull);
-                status_err.store(-2, std::memory_order_relaxed);
-                break;
-            }
-
-            if (desc.num_tokens == 0u) continue;
-            const uint64_t half_elems = static_cast<uint64_t>(num_kv_heads) * desc.num_tokens * head_dim;
-            const uint64_t total_elems = half_elems * 2ull;
-            const uint16_t* kv_u16 = nullptr;
-
-            if (desc.codec_id == 0u) {
-                if (static_cast<uint64_t>(desc.physical_bytes) != total_elems * sizeof(uint16_t)) {
-                    kv_record_first_fail(crc_fail_1based, static_cast<uint64_t>(p) + 1ull);
-                    status_err.store(-2, std::memory_order_relaxed);
-                    break;
+                const uint32_t bit_base = kvh * G_all;
+                uint32_t n_act = 0u;
+                for (uint32_t g0 = 0u; g0 < G_all; ) {
+                    const uint32_t abs_b = bit_base + g0;
+                    const uint32_t wi = abs_b >> 6;
+                    const uint32_t sh = abs_b & 63u;
+                    uint64_t word = pm[wi] >> sh;
+                    const uint32_t avail = std::min<uint32_t>(64u - sh, G_all - g0);
+                    if (avail < 64u) word &= (1ull << avail) - 1ull;
+                    while (word != 0ull) {
+                        const uint32_t b = static_cast<uint32_t>(std::countr_zero(word));
+                        word &= word - 1ull;
+                        active_g[n_act++] = g0 + b;
+                    }
+                    g0 += avail;
                 }
-                kv_u16 = reinterpret_cast<const uint16_t*>(payload);
-            } else if (desc.codec_id == 5u) {
-                if (desc.physical_bytes >= 8u && std::memcmp(payload, "NXRANS01", 8u) == 0) {
-                    int32_t expected = 0;
-                    status_err.compare_exchange_strong(expected, -4, std::memory_order_relaxed);
-                    break;
-                }
-                if (tl_dec.size() < total_elems) tl_dec.resize(static_cast<size_t>(total_elems));
-                uint64_t got_elems = 0ull;
-                const int32_t drc = nexus_rans_lohi_decode_bf16_ex(
-                    payload, static_cast<uint64_t>(desc.physical_bytes),
-                    tl_dec.data(), total_elems, &got_elems,
-                    /*verify_crc=*/0, /*single_thread=*/1);
-                if (drc != 0 || got_elems != total_elems) {
-                    kv_record_first_fail(crc_fail_1based, static_cast<uint64_t>(p) + 1ull);
-                    status_err.store(-2, std::memory_order_relaxed);
-                    break;
-                }
-                kv_u16 = tl_dec.data();
-            } else if (desc.codec_id == 11u) {
-                // codec_id == 11 (ZEXP_COMPACT): cleanly fall back (-4) for Python ZLIB plane codec (2)
-                if (desc.physical_bytes >= 11u && std::memcmp(payload, "NXZC3001", 8u) == 0 &&
-                    (payload[9] == 2u || payload[10] == 2u)) {
-                    int32_t expected = 0;
-                    status_err.compare_exchange_strong(expected, -4, std::memory_order_relaxed);
-                    break;
-                }
-                if (tl_dec.size() < total_elems) tl_dec.resize(static_cast<size_t>(total_elems));
-                uint64_t got_elems = 0ull;
-                const int32_t drc = nexus_zexp_compact_decode_bf16(
-                    payload, static_cast<uint64_t>(desc.physical_bytes),
-                    tl_dec.data(), total_elems, &got_elems,
-                    /*verify_crc=*/0);
-                if (drc == -9 || drc == -12) {
-                    int32_t expected = 0;
-                    status_err.compare_exchange_strong(expected, -4, std::memory_order_relaxed);
-                    break;
-                }
-                if (drc != 0 || got_elems != total_elems) {
-                    kv_record_first_fail(crc_fail_1based, static_cast<uint64_t>(p) + 1ull);
-                    status_err.store(-2, std::memory_order_relaxed);
-                    break;
-                }
-                kv_u16 = tl_dec.data();
-            } else {
-                int32_t expected = 0;
-                status_err.compare_exchange_strong(expected, -4, std::memory_order_relaxed);
-                break;
-            }
+                return n_act;
+            };
 
-            // Fused GQA FlashAttention-2 directly on BF16 [H, T, D] K then [H, T, D] V.
-            const uint32_t T = desc.num_tokens;
-            const uint16_t* k_all = kv_u16;
-            const uint16_t* v_all = kv_u16 + half_elems;
-
-            for (uint32_t kvh = 0u; kvh < num_kv_heads; ++kvh) {
-                const uint16_t* k_h = k_all + static_cast<size_t>(kvh) * T * head_dim;
-                const uint16_t* v_h = v_all + static_cast<size_t>(kvh) * T * head_dim;
-                const uint32_t q_base_idx = kvh * G_all;
-
-                for (uint32_t t0 = 0u; t0 < T; t0 += kFlashTileTok) {
-                    const uint32_t tlen = std::min<uint32_t>(kFlashTileTok, T - t0);
-                    const uint16_t* k_tile = k_h + static_cast<size_t>(t0) * head_dim;
-                    const uint16_t* v_tile = v_h + static_cast<size_t>(t0) * head_dim;
-                    const int64_t tile_start = static_cast<int64_t>(desc.start_tok) + static_cast<int64_t>(t0);
-
-                    for (uint32_t g = 0u; g < G_all; ++g) {
-                        const uint32_t qt = g % num_q_tokens;
-                        uint32_t eff_len = tlen;
-                        if (causal != 0) {
-                            const int64_t q_pos = q_positions_or_null ? q_positions_or_null[qt] : default_q_pos;
-                            if (tile_start > q_pos) continue;
-                            const int64_t avail = q_pos - tile_start + 1;
-                            if (avail < static_cast<int64_t>(eff_len)) eff_len = static_cast<uint32_t>(avail);
-                        }
-                        if (eff_len == 0u) continue;
-
-                        const uint32_t q_global = q_base_idx + g;
-                        const float* qv = q_prep.data() + static_cast<size_t>(q_global) * head_dim;
-                        float* o_t = tl_o.data() + static_cast<size_t>(q_global) * head_dim;
-                        double& m_t = tl_m[q_global];
-                        double& l_t = tl_l[q_global];
-
-                        double m_tile = -1e300;
-                        uint32_t t = 0u;
-#if defined(NEXUS_KV_AVX2)
-                        for (; t + 4u <= eff_len; t += 4u) {
-                            float d4[4];
-                            dot_bf16_4tok_permuted_avx2(qv, k_tile + static_cast<size_t>(t) * head_dim, head_dim, head_dim, d4);
-                            for (uint32_t k = 0u; k < 4u; ++k) {
-                                const float sc = d4[k] * inv_sqrt_d;
-                                scores[t + k] = sc;
-                                if (static_cast<double>(sc) > m_tile) m_tile = static_cast<double>(sc);
+            auto pack_kvh_g_mask = [&](const uint64_t* pm) -> const uint64_t* {
+                if (!pm) return nullptr;
+                const size_t need_gm = static_cast<size_t>(num_kv_heads) * g_words;
+                if (ts.g_mask.size() < need_gm) ts.g_mask.resize(need_gm);
+                std::memset(ts.g_mask.data(), 0, need_gm * sizeof(uint64_t));
+                for (uint32_t kvh = 0u; kvh < num_kv_heads; ++kvh) {
+                    uint64_t* const dst_gm = ts.g_mask.data() + static_cast<size_t>(kvh) * g_words;
+                    const uint32_t bit_base = kvh * G_all;
+                    for (uint32_t g0 = 0u; g0 < G_all; ) {
+                        const uint32_t abs_b = bit_base + g0;
+                        const uint32_t wi = abs_b >> 6;
+                        const uint32_t sh = abs_b & 63u;
+                        uint64_t word = pm[wi] >> sh;
+                        const uint32_t avail = std::min<uint32_t>(64u - sh, G_all - g0);
+                        if (avail < 64u) word &= (1ull << avail) - 1ull;
+                        if (word != 0ull) {
+                            const uint32_t dw = g0 >> 6;
+                            const uint32_t dsh = g0 & 63u;
+                            dst_gm[dw] |= word << dsh;
+                            if (dsh > 0u && dw + 1u < g_words && (dsh + avail > 64u)) {
+                                dst_gm[dw + 1u] |= word >> (64u - dsh);
                             }
                         }
-#endif
-                        for (; t < eff_len; ++t) {
+                        g0 += avail;
+                    }
+                }
+                return ts.g_mask.data();
+            };
+
+            while (true) {
+                if (status_err.load(std::memory_order_relaxed) != 0) break;
+                const uint32_t ri = next_run.fetch_add(1u, std::memory_order_relaxed);
+                if (ri >= num_runs) break;
+
+                const DiskPageRun& run = runs_ptr[ri];
+                if (tl_raw.size() < run.total_bytes) tl_raw.resize(run.total_bytes);
+                if (!rfile->read_at(run.file_offset, tl_raw.data(), run.total_bytes, nullptr)) {
+                    uint32_t fail_p = run.p_start;
+                    for (uint32_t k = 0u; k < run.p_count; ++k) {
+                        const uint32_t pp = run.p_start + k;
+                        const uint64_t fb = kFrameHdrBytes + static_cast<uint64_t>(pages[pp].physical_bytes);
+                        if (!rfile->read_at(pages[pp].file_offset, tl_raw.data(), static_cast<size_t>(fb), nullptr)) {
+                            fail_p = pp;
+                            break;
+                        }
+                    }
+                    kv_record_first_fail(crc_fail_1based, static_cast<uint64_t>(fail_p) + 1ull);
+                    status_err.store(-2, std::memory_order_relaxed);
+                    break;
+                }
+                loc_bytes += static_cast<uint64_t>(run.total_bytes);
+
+                size_t rel_off = 0u;
+                for (uint32_t k = 0u; k < run.p_count; ++k) {
+                    if (status_err.load(std::memory_order_relaxed) != 0) break;
+                    const uint32_t p = run.p_start + k;
+                    const NexusDiskPageDesc64& desc = pages[p];
+                    const uint64_t* const pm = page_q_mask_or_null
+                        ? (page_q_mask_or_null + static_cast<size_t>(p) * q_words)
+                        : nullptr;
+                    const uint64_t frame_bytes = kFrameHdrBytes + static_cast<uint64_t>(desc.physical_bytes);
+                    ++loc_crc;
+
+                    const uint8_t* hdr = tl_raw.data() + rel_off;
+                    const uint8_t* payload = hdr + kFrameHdrBytes;
+                    rel_off += static_cast<size_t>(frame_bytes);
+
+                    if (std::memcmp(hdr, "KV29", 4u) != 0 ||
+                        hdr[4] != desc.mode_id ||
+                        hdr[5] != desc.codec_id ||
+                        kv_read_u16_le(hdr + 6) != desc.num_tokens ||
+                        kv_read_u32_le(hdr + 8) != num_kv_heads ||
+                        kv_read_u32_le(hdr + 12) != head_dim ||
+                        kv_read_u32_le(hdr + 20) != desc.physical_bytes ||
+                        kv_read_u32_le(hdr + 36) != desc.payload_crc32) {
+                        kv_record_first_fail(crc_fail_1based, static_cast<uint64_t>(p) + 1ull);
+                        status_err.store(-2, std::memory_order_relaxed);
+                        break;
+                    }
+                    if ((desc.flags & 1u) != 0u) {
+                        uint8_t hchk[36];
+                        std::memcpy(hchk, hdr, 32u);
+                        std::memcpy(hchk + 32u, hdr + 36u, 4u);
+                        if (nexus_crc32_ieee_update_fast(0u, hchk, sizeof(hchk)) != kv_read_u32_le(hdr + 32)) {
+                            kv_record_first_fail(crc_fail_1based, static_cast<uint64_t>(p) + 1ull);
+                            status_err.store(-2, std::memory_order_relaxed);
+                            break;
+                        }
+                    }
+                    if (nexus_crc32_ieee_update_fast(0u, payload, static_cast<size_t>(desc.physical_bytes)) != desc.payload_crc32) {
+                        kv_record_first_fail(crc_fail_1based, static_cast<uint64_t>(p) + 1ull);
+                        status_err.store(-2, std::memory_order_relaxed);
+                        break;
+                    }
+
+                    if (desc.num_tokens == 0u) continue;
+                    const uint64_t half_elems = static_cast<uint64_t>(num_kv_heads) * desc.num_tokens * head_dim;
+                    const uint64_t total_elems = half_elems * 2ull;
+                    const uint16_t* kv_u16 = nullptr;
+
+                    if (desc.codec_id == 0u) {
+                        if (static_cast<uint64_t>(desc.physical_bytes) != total_elems * sizeof(uint16_t)) {
+                            kv_record_first_fail(crc_fail_1based, static_cast<uint64_t>(p) + 1ull);
+                            status_err.store(-2, std::memory_order_relaxed);
+                            break;
+                        }
+                        kv_u16 = reinterpret_cast<const uint16_t*>(payload);
+                    } else if (desc.codec_id == 4u) {
+                        if (desc.physical_bytes < 32u || std::memcmp(payload, "NXDB3001", 8u) != 0) {
+                            kv_record_first_fail(crc_fail_1based, static_cast<uint64_t>(p) + 1ull);
+                            status_err.store(-2, std::memory_order_relaxed);
+                            break;
+                        }
+                        if (tl_dec.size() < total_elems) tl_dec.resize(static_cast<size_t>(total_elems));
+                        uint32_t dec_h = 0u, dec_t = 0u, dec_d = 0u;
+                        // Outer KV29 payload CRC32 already verified above -> pass verify_crc=0!
+                        const int32_t drc = nexus_delta_bp_decode_bf16_ex(
+                            payload, static_cast<size_t>(desc.physical_bytes),
+                            tl_dec.data(), nullptr, static_cast<size_t>(total_elems),
+                            /*verify_crc=*/0, &dec_h, &dec_t, &dec_d);
+                        if (drc == -4 || drc == -9 || drc == -12 ||
+                            (drc != 0 && (payload[12] == 1u || payload[12] == 2u || payload[13] == 1u || payload[13] == 2u))) {
+                            int32_t expected = 0;
+                            status_err.compare_exchange_strong(expected, -4, std::memory_order_relaxed);
+                            break;
+                        }
+                        if (drc != 0 ||
+                            (dec_h != num_kv_heads && dec_h != 2u * num_kv_heads) ||
+                            dec_t != desc.num_tokens || dec_d != head_dim) {
+                            kv_record_first_fail(crc_fail_1based, static_cast<uint64_t>(p) + 1ull);
+                            status_err.store(-2, std::memory_order_relaxed);
+                            break;
+                        }
+                        kv_u16 = tl_dec.data();
+                    } else if (desc.codec_id == 5u) {
+                        if (desc.physical_bytes >= 8u && std::memcmp(payload, "NXRANS01", 8u) == 0) {
+                            int32_t expected = 0;
+                            status_err.compare_exchange_strong(expected, -4, std::memory_order_relaxed);
+                            break;
+                        }
+                        if (tl_dec.size() < total_elems) tl_dec.resize(static_cast<size_t>(total_elems));
+                        uint64_t got_elems = 0ull;
+                        const int32_t drc = nexus_rans_lohi_decode_bf16_ex(
+                            payload, static_cast<uint64_t>(desc.physical_bytes),
+                            tl_dec.data(), total_elems, &got_elems,
+                            /*verify_crc=*/0, /*single_thread=*/1);
+                        if (drc != 0 || got_elems != total_elems) {
+                            kv_record_first_fail(crc_fail_1based, static_cast<uint64_t>(p) + 1ull);
+                            status_err.store(-2, std::memory_order_relaxed);
+                            break;
+                        }
+                        kv_u16 = tl_dec.data();
+                    } else if (desc.codec_id == 11u) {
+                        if (desc.physical_bytes >= 11u && std::memcmp(payload, "NXZC3001", 8u) == 0 &&
+                            (payload[9] == 2u || payload[10] == 2u)) {
+                            int32_t expected = 0;
+                            status_err.compare_exchange_strong(expected, -4, std::memory_order_relaxed);
+                            break;
+                        }
+                        ensure_lin();
+                        const size_t need_sw = static_cast<size_t>(total_q) * desc.num_tokens;
+                        if (ts.sw.size() < need_sw) ts.sw.resize(need_sw);
+                        const uint64_t* const kvh_gm = pack_kvh_g_mask(pm);
+                        const int32_t arc = nexus_zexp_compact_attend_page_gqa_f32_u64(
+                            payload, static_cast<uint64_t>(desc.physical_bytes),
+                            q_scaled_ptr, q_positions_or_null,
+                            kvh_gm, g_words,
+                            num_q_heads, num_kv_heads, num_q_tokens,
+                            desc.num_tokens, desc.start_tok,
+                            head_dim, causal,
+                            tl_m_lin_ptr, tl_l_lin_ptr, tl_o_lin_ptr,
+                            ts.sw.data());
+                        if (arc == 0) continue;
+                        if (arc != -4) {
+                            kv_record_first_fail(crc_fail_1based, static_cast<uint64_t>(p) + 1ull);
+                            status_err.store(-2, std::memory_order_relaxed);
+                            break;
+                        }
+                        if (tl_dec.size() < total_elems) tl_dec.resize(static_cast<size_t>(total_elems));
+                        uint64_t got_elems = 0ull;
+                        const int32_t drc = nexus_zexp_compact_decode_bf16(
+                            payload, static_cast<uint64_t>(desc.physical_bytes),
+                            tl_dec.data(), total_elems, &got_elems,
+                            /*verify_crc=*/0);
+                        if (drc == -9 || drc == -12) {
+                            int32_t expected = 0;
+                            status_err.compare_exchange_strong(expected, -4, std::memory_order_relaxed);
+                            break;
+                        }
+                        if (drc != 0 || got_elems != total_elems) {
+                            kv_record_first_fail(crc_fail_1based, static_cast<uint64_t>(p) + 1ull);
+                            status_err.store(-2, std::memory_order_relaxed);
+                            break;
+                        }
+                        kv_u16 = tl_dec.data();
+                    } else {
+                        int32_t expected = 0;
+                        status_err.compare_exchange_strong(expected, -4, std::memory_order_relaxed);
+                        break;
+                    }
+
+                    // Fused masked GQA FlashAttention-2 (base-2 exp2 + per-query eff_len4[4] on causal boundary tiles!)
+                    ensure_perm();
+                    const uint32_t T = desc.num_tokens;
+                    const uint16_t* k_all = kv_u16;
+                    const uint16_t* v_all = kv_u16 + half_elems;
+
+                    for (uint32_t kvh = 0u; kvh < num_kv_heads; ++kvh) {
+                        const uint32_t n_act = extract_active_kvh(pm, kvh);
+                        if (n_act == 0u) continue;
+                        const uint16_t* k_h = k_all + static_cast<size_t>(kvh) * T * head_dim;
+                        const uint16_t* v_h = v_all + static_cast<size_t>(kvh) * T * head_dim;
+                        const uint32_t q_base_idx = kvh * G_all;
+
+                        for (uint32_t t0 = 0u; t0 < T; t0 += kFlashTileTok) {
+                            const uint32_t tlen = std::min<uint32_t>(kFlashTileTok, T - t0);
+                            const uint16_t* k_tile = k_h + static_cast<size_t>(t0) * head_dim;
+                            const uint16_t* v_tile = v_h + static_cast<size_t>(t0) * head_dim;
+                            const int64_t tile_start = static_cast<int64_t>(desc.start_tok) + static_cast<int64_t>(t0);
+
+                            uint32_t ai = 0u;
+#if defined(NEXUS_KV_AVX2) || defined(NEXUS_KV_NEON)
+                            for (; ai + 4u <= n_act; ai += 4u) {
+                                uint32_t eff_len4[4];
+                                uint32_t q_g4[4];
+                                uint32_t max_eff = 0u;
+                                uint32_t min_eff = tlen;
+                                for (uint32_t qi = 0u; qi < 4u; ++qi) {
+                                    const uint32_t g = active_g[ai + qi];
+                                    q_g4[qi] = q_base_idx + g;
+                                    uint32_t el = tlen;
+                                    if (causal != 0) {
+                                        const uint32_t qt = g % num_q_tokens;
+                                        const int64_t q_pos = q_positions_or_null ? q_positions_or_null[qt] : default_q_pos;
+                                        if (tile_start > q_pos) {
+                                            el = 0u;
+                                        } else {
+                                            const int64_t avail = q_pos - tile_start + 1;
+                                            if (avail < static_cast<int64_t>(el)) el = static_cast<uint32_t>(avail);
+                                        }
+                                    }
+                                    eff_len4[qi] = el;
+                                    if (el > max_eff) max_eff = el;
+                                    if (el < min_eff) min_eff = el;
+                                }
+                                if (max_eff == 0u) continue;
+
+                                const float* qv0 = q_prep_ptr + static_cast<size_t>(q_g4[0]) * head_dim;
+                                const float* qv1 = q_prep_ptr + static_cast<size_t>(q_g4[1]) * head_dim;
+                                const float* qv2 = q_prep_ptr + static_cast<size_t>(q_g4[2]) * head_dim;
+                                const float* qv3 = q_prep_ptr + static_cast<size_t>(q_g4[3]) * head_dim;
+                                uint32_t t = 0u;
+                                for (; t + 2u <= max_eff; t += 2u) {
+                                    float d42[4][2];
 #if defined(NEXUS_KV_AVX2)
-                            const float sc = dot_bf16_permuted_avx2(qv, k_tile + static_cast<size_t>(t) * head_dim, head_dim) * inv_sqrt_d;
+                                    dot_bf16_4q_2tok_permuted_avx2(
+                                        qv0, qv1, qv2, qv3,
+                                        k_tile + static_cast<size_t>(t) * head_dim,
+                                        k_tile + static_cast<size_t>(t + 1u) * head_dim,
+                                        head_dim, d42);
 #else
-                            const float sc = dot_bf16_f32(qv, k_tile + static_cast<size_t>(t) * head_dim, head_dim) * inv_sqrt_d;
+                                    dot_bf16_4q_2tok_neon(
+                                        qv0, qv1, qv2, qv3,
+                                        k_tile + static_cast<size_t>(t) * head_dim,
+                                        k_tile + static_cast<size_t>(t + 1u) * head_dim,
+                                        head_dim, d42);
 #endif
-                            scores[t] = sc;
-                            if (static_cast<double>(sc) > m_tile) m_tile = static_cast<double>(sc);
-                        }
-                        const double m_new = (m_tile > m_t) ? m_tile : m_t;
-                        if (m_new > m_t) {
-                            const double alpha = (l_t > 0.0) ? std::exp(m_t - m_new) : 0.0;
-                            l_t *= alpha;
-                            scale_vec_f32(o_t, static_cast<float>(alpha), head_dim);
-                            m_t = m_new;
-                        }
-                        l_t += static_cast<double>(compute_tile_exp_sum(scores, weights, eff_len, static_cast<float>(m_t)));
+                                    for (uint32_t qi = 0u; qi < 4u; ++qi) {
+                                        scores4[qi][t + 0u] = d42[qi][0];
+                                        scores4[qi][t + 1u] = d42[qi][1];
+                                    }
+                                }
+                                for (; t < max_eff; ++t) {
+                                    const uint16_t* kt = k_tile + static_cast<size_t>(t) * head_dim;
 #if defined(NEXUS_KV_AVX2)
-                        accum_bf16_tile_permuted_avx2(o_t, weights, v_tile, eff_len, head_dim);
+                                    scores4[0][t] = dot_bf16_permuted_avx2(qv0, kt, head_dim);
+                                    scores4[1][t] = dot_bf16_permuted_avx2(qv1, kt, head_dim);
+                                    scores4[2][t] = dot_bf16_permuted_avx2(qv2, kt, head_dim);
+                                    scores4[3][t] = dot_bf16_permuted_avx2(qv3, kt, head_dim);
 #else
-                        for (uint32_t tt = 0u; tt < eff_len; ++tt) {
-                            accum_bf16_f32(o_t, weights[tt], v_tile + static_cast<size_t>(tt) * head_dim, head_dim);
-                        }
+                                    scores4[0][t] = dot_bf16_f32(qv0, kt, head_dim);
+                                    scores4[1][t] = dot_bf16_f32(qv1, kt, head_dim);
+                                    scores4[2][t] = dot_bf16_f32(qv2, kt, head_dim);
+                                    scores4[3][t] = dot_bf16_f32(qv3, kt, head_dim);
 #endif
+                                }
+                                for (uint32_t qi = 0u; qi < 4u; ++qi) {
+                                    const uint32_t el = eff_len4[qi];
+                                    if (el == 0u) continue;
+                                    double mt = -1e300;
+                                    for (uint32_t tt = 0u; tt < el; ++tt) {
+                                        if (static_cast<double>(scores4[qi][tt]) > mt) mt = static_cast<double>(scores4[qi][tt]);
+                                    }
+                                    const uint32_t q_global = q_g4[qi];
+                                    float* o_t = tl_o_ptr + static_cast<size_t>(q_global) * head_dim;
+                                    double& m_t = tl_m_ptr[q_global];
+                                    double& l_t = tl_l_ptr[q_global];
+                                    const double m_new = (mt > m_t) ? mt : m_t;
+                                    if (m_new > m_t) {
+                                        const double alpha = (l_t > 0.0) ? static_cast<double>(fast_exp2_f32(static_cast<float>(m_t - m_new))) : 0.0;
+                                        l_t *= alpha;
+                                        scale_vec_f32(o_t, static_cast<float>(alpha), head_dim);
+                                        m_t = m_new;
+                                    }
+                                    l_t += static_cast<double>(compute_tile_exp2_sum(scores4[qi], weights4[qi], el, static_cast<float>(m_t)));
+                                }
+                                // Safe 4Q V-FMA on [0..min_eff) (zero 0*NaN risk past causal boundary!)
+                                if (min_eff > 0u) {
+#if defined(NEXUS_KV_AVX2)
+                                    accum_bf16_4q_tile_permuted_avx2(
+                                        tl_o_ptr + static_cast<size_t>(q_g4[0]) * head_dim,
+                                        tl_o_ptr + static_cast<size_t>(q_g4[1]) * head_dim,
+                                        tl_o_ptr + static_cast<size_t>(q_g4[2]) * head_dim,
+                                        tl_o_ptr + static_cast<size_t>(q_g4[3]) * head_dim,
+                                        weights4[0], weights4[1], weights4[2], weights4[3],
+                                        v_tile, min_eff, head_dim);
+#else
+                                    accum_bf16_4q_tile_neon(
+                                        tl_o_ptr + static_cast<size_t>(q_g4[0]) * head_dim,
+                                        tl_o_ptr + static_cast<size_t>(q_g4[1]) * head_dim,
+                                        tl_o_ptr + static_cast<size_t>(q_g4[2]) * head_dim,
+                                        tl_o_ptr + static_cast<size_t>(q_g4[3]) * head_dim,
+                                        weights4[0], weights4[1], weights4[2], weights4[3],
+                                        v_tile, min_eff, head_dim);
+#endif
+                                }
+                                if (min_eff < max_eff) {
+                                    for (uint32_t qi = 0u; qi < 4u; ++qi) {
+                                        if (eff_len4[qi] > min_eff) {
+                                            const uint32_t tail_len = eff_len4[qi] - min_eff;
+                                            float* o_t = tl_o_ptr + static_cast<size_t>(q_g4[qi]) * head_dim;
+#if defined(NEXUS_KV_AVX2)
+                                            accum_bf16_tile_permuted_avx2(
+                                                o_t, weights4[qi] + min_eff,
+                                                v_tile + static_cast<size_t>(min_eff) * head_dim,
+                                                tail_len, head_dim);
+#elif defined(NEXUS_KV_NEON)
+                                            accum_bf16_tile_neon(
+                                                o_t, weights4[qi] + min_eff,
+                                                v_tile + static_cast<size_t>(min_eff) * head_dim,
+                                                tail_len, head_dim);
+#else
+                                            for (uint32_t tt = 0u; tt < tail_len; ++tt) {
+                                                accum_bf16_f32(
+                                                    o_t, weights4[qi][min_eff + tt],
+                                                    v_tile + static_cast<size_t>(min_eff + tt) * head_dim,
+                                                    head_dim);
+                                            }
+#endif
+                                        }
+                                    }
+                                }
+                            }
+#endif
+                            for (; ai < n_act; ++ai) {
+                                const uint32_t g = active_g[ai];
+                                const uint32_t qt = g % num_q_tokens;
+                                uint32_t eff_len = tlen;
+                                if (causal != 0) {
+                                    const int64_t q_pos = q_positions_or_null ? q_positions_or_null[qt] : default_q_pos;
+                                    if (tile_start > q_pos) continue;
+                                    const int64_t avail = q_pos - tile_start + 1;
+                                    if (avail < static_cast<int64_t>(eff_len)) eff_len = static_cast<uint32_t>(avail);
+                                }
+                                if (eff_len == 0u) continue;
+
+                                const uint32_t q_global = q_base_idx + g;
+                                const float* qv = q_prep_ptr + static_cast<size_t>(q_global) * head_dim;
+                                float* o_t = tl_o_ptr + static_cast<size_t>(q_global) * head_dim;
+                                double& m_t = tl_m_ptr[q_global];
+                                double& l_t = tl_l_ptr[q_global];
+
+                                double m_tile = -1e300;
+                                uint32_t t = 0u;
+#if defined(NEXUS_KV_AVX2)
+                                for (; t + 4u <= eff_len; t += 4u) {
+                                    float d4[4];
+                                    dot_bf16_4tok_permuted_avx2(qv, k_tile + static_cast<size_t>(t) * head_dim, head_dim, head_dim, d4);
+                                    for (uint32_t kk = 0u; kk < 4u; ++kk) {
+                                        const float sc = d4[kk];
+                                        scores[t + kk] = sc;
+                                        if (static_cast<double>(sc) > m_tile) m_tile = static_cast<double>(sc);
+                                    }
+                                }
+#elif defined(NEXUS_KV_NEON)
+                                for (; t + 4u <= eff_len; t += 4u) {
+                                    float d4[4];
+                                    dot_bf16_4tok_neon(qv, k_tile + static_cast<size_t>(t) * head_dim, head_dim, head_dim, d4);
+                                    for (uint32_t kk = 0u; kk < 4u; ++kk) {
+                                        const float sc = d4[kk];
+                                        scores[t + kk] = sc;
+                                        if (static_cast<double>(sc) > m_tile) m_tile = static_cast<double>(sc);
+                                    }
+                                }
+#endif
+                                for (; t < eff_len; ++t) {
+#if defined(NEXUS_KV_AVX2)
+                                    const float sc = dot_bf16_permuted_avx2(qv, k_tile + static_cast<size_t>(t) * head_dim, head_dim);
+#else
+                                    const float sc = dot_bf16_f32(qv, k_tile + static_cast<size_t>(t) * head_dim, head_dim);
+#endif
+                                    scores[t] = sc;
+                                    if (static_cast<double>(sc) > m_tile) m_tile = static_cast<double>(sc);
+                                }
+                                const double m_new = (m_tile > m_t) ? m_tile : m_t;
+                                if (m_new > m_t) {
+                                    const double alpha = (l_t > 0.0) ? static_cast<double>(fast_exp2_f32(static_cast<float>(m_t - m_new))) : 0.0;
+                                    l_t *= alpha;
+                                    scale_vec_f32(o_t, static_cast<float>(alpha), head_dim);
+                                    m_t = m_new;
+                                }
+                                l_t += static_cast<double>(compute_tile_exp2_sum(scores, weights, eff_len, static_cast<float>(m_t)));
+#if defined(NEXUS_KV_AVX2)
+                                accum_bf16_tile_permuted_avx2(o_t, weights, v_tile, eff_len, head_dim);
+#elif defined(NEXUS_KV_NEON)
+                                accum_bf16_tile_neon(o_t, weights, v_tile, eff_len, head_dim);
+#else
+                                for (uint32_t tt = 0u; tt < eff_len; ++tt) {
+                                    accum_bf16_f32(o_t, weights[tt], v_tile + static_cast<size_t>(tt) * head_dim, head_dim);
+                                }
+#endif
+                            }
+                        }
                     }
                 }
             }
-        }
-        bytes_read_acc.fetch_add(loc_bytes, std::memory_order_relaxed);
-        crc_checks_acc.fetch_add(loc_crc, std::memory_order_relaxed);
-    });
+            bytes_read_acc.fetch_add(loc_bytes, std::memory_order_relaxed);
+            crc_checks_acc.fetch_add(loc_crc, std::memory_order_relaxed);
+        });
 
     if (out_bytes_read_or_null) *out_bytes_read_or_null = bytes_read_acc.load(std::memory_order_relaxed);
     if (out_crc_checks_or_null) *out_crc_checks_or_null = crc_checks_acc.load(std::memory_order_relaxed);
-    const uint64_t fail_pg = crc_fail_1based.load(std::memory_order_relaxed);
-    if (out_crc_fail_page_or_null) *out_crc_fail_page_or_null = fail_pg;
+    if (out_crc_fail_page_or_null) *out_crc_fail_page_or_null = crc_fail_1based.load(std::memory_order_relaxed);
 
     const int32_t err = status_err.load(std::memory_order_relaxed);
     if (err != 0) return err;
 
-    // Cross-thread float64 softmax merge + single BF16 involution un-permute.
-    for (uint32_t job = 0u; job < total_q; ++job) {
-        float* ov = out_f32 + static_cast<size_t>(job) * head_dim;
-        double m_global = -1e300;
-        bool any = false;
-        for (int32_t t = 0; t < used_nt; ++t) {
-            if (l_ptrs[t] && l_ptrs[t][job] > 0.0) {
-                if (!any || m_ptrs[t][job] > m_global) { m_global = m_ptrs[t][job]; any = true; }
+    // Cross-thread base-2 float64 softmax merge (parallelized when total_q * max_nt >= 256).
+    auto merge_range = [&](uint32_t jb, uint32_t je) {
+        alignas(32) float perm_stack[256];
+        std::vector<float> perm_heap;
+        float* perm_tmp = perm_stack;
+        if (head_dim > 256u) { perm_heap.resize(head_dim); perm_tmp = perm_heap.data(); }
+        for (uint32_t job = jb; job < je; ++job) {
+            float* ov = out_f32 + static_cast<size_t>(job) * head_dim;
+            double m_global = -1e300;
+            bool any_perm = false;
+            bool any_lin = false;
+            for (int32_t t = 0; t < max_nt; ++t) {
+                if (l_ptrs[t] && l_ptrs[t][job] > 0.0) {
+                    if ((!any_perm && !any_lin) || m_ptrs[t][job] > m_global) m_global = m_ptrs[t][job];
+                    any_perm = true;
+                }
+                if (l_lin_ptrs[t] && l_lin_ptrs[t][job] > 0.0) {
+                    if ((!any_perm && !any_lin) || m_lin_ptrs[t][job] > m_global) m_global = m_lin_ptrs[t][job];
+                    any_lin = true;
+                }
+            }
+            if (!any_perm && !any_lin) {
+                std::memset(ov, 0, static_cast<size_t>(head_dim) * sizeof(float));
+                continue;
+            }
+            std::memset(ov, 0, static_cast<size_t>(head_dim) * sizeof(float));
+            double l_global = 0.0;
+            if (any_lin && !any_perm) {
+                for (int32_t t = 0; t < max_nt; ++t) {
+                    if (!l_lin_ptrs[t] || l_lin_ptrs[t][job] <= 0.0) continue;
+                    const double wt = std::exp2(m_lin_ptrs[t][job] - m_global);
+                    l_global += wt * l_lin_ptrs[t][job];
+                    online_accum_f32(ov, static_cast<float>(wt), o_lin_ptrs[t] + static_cast<size_t>(job) * head_dim, head_dim);
+                }
+                const float inv_l = (l_global > 0.0) ? static_cast<float>(1.0 / l_global) : 0.0f;
+                scale_vec_f32(ov, inv_l, head_dim);
+            } else if (any_perm && !any_lin) {
+                for (int32_t t = 0; t < max_nt; ++t) {
+                    if (!l_ptrs[t] || l_ptrs[t][job] <= 0.0) continue;
+                    const double wt = std::exp2(m_ptrs[t][job] - m_global);
+                    l_global += wt * l_ptrs[t][job];
+                    online_accum_f32(ov, static_cast<float>(wt), o_ptrs[t] + static_cast<size_t>(job) * head_dim, head_dim);
+                }
+                const float inv_l = (l_global > 0.0) ? static_cast<float>(1.0 / l_global) : 0.0f;
+                scale_vec_f32(ov, inv_l, head_dim);
+#if defined(NEXUS_KV_AVX2)
+                permute_bf16_vec_avx2(ov, ov, head_dim);
+#endif
+            } else {
+                std::memset(perm_tmp, 0, static_cast<size_t>(head_dim) * sizeof(float));
+                for (int32_t t = 0; t < max_nt; ++t) {
+                    if (l_lin_ptrs[t] && l_lin_ptrs[t][job] > 0.0) {
+                        const double wt = std::exp2(m_lin_ptrs[t][job] - m_global);
+                        l_global += wt * l_lin_ptrs[t][job];
+                        online_accum_f32(ov, static_cast<float>(wt), o_lin_ptrs[t] + static_cast<size_t>(job) * head_dim, head_dim);
+                    }
+                    if (l_ptrs[t] && l_ptrs[t][job] > 0.0) {
+                        const double wt = std::exp2(m_ptrs[t][job] - m_global);
+                        l_global += wt * l_ptrs[t][job];
+                        online_accum_f32(perm_tmp, static_cast<float>(wt), o_ptrs[t] + static_cast<size_t>(job) * head_dim, head_dim);
+                    }
+                }
+#if defined(NEXUS_KV_AVX2)
+                permute_bf16_vec_avx2(perm_tmp, perm_tmp, head_dim);
+#endif
+                online_accum_f32(ov, 1.0f, perm_tmp, head_dim);
+                const float inv_l = (l_global > 0.0) ? static_cast<float>(1.0 / l_global) : 0.0f;
+                scale_vec_f32(ov, inv_l, head_dim);
             }
         }
-        if (!any) {
-            std::memset(ov, 0, static_cast<size_t>(head_dim) * sizeof(float));
-            continue;
-        }
-        std::memset(ov, 0, static_cast<size_t>(head_dim) * sizeof(float));
-        double l_global = 0.0;
-        for (int32_t t = 0; t < used_nt; ++t) {
-            if (!l_ptrs[t] || l_ptrs[t][job] <= 0.0) continue;
-            const double wt = std::exp(m_ptrs[t][job] - m_global);
-            l_global += wt * l_ptrs[t][job];
-            online_accum_f32(ov, static_cast<float>(wt), o_ptrs[t] + static_cast<size_t>(job) * head_dim, head_dim);
-        }
-        const float inv_l = (l_global > 0.0) ? static_cast<float>(1.0 / l_global) : 0.0f;
-        scale_vec_f32(ov, inv_l, head_dim);
-#if defined(NEXUS_KV_AVX2)
-        permute_bf16_vec_avx2(ov, ov, head_dim);
-#endif
+    };
+
+    if (static_cast<uint64_t>(total_q) * static_cast<uint64_t>(max_nt) >= 256ull && max_nt > 1 && total_q >= 2u) {
+        pool.parallel_for_min(total_q, 2u, merge_range);
+    } else {
+        merge_range(0u, total_q);
     }
     return 0;
+}
+
+NEXUS_API int32_t nexus_disk_kv_attend64_f32(
+    const NexusDiskSlabHandle* slab,
+    const NexusDiskPageDesc64* pages,
+    uint32_t num_pages,
+    const float* q_f32,
+    const int64_t* q_positions_or_null,
+    uint32_t num_q_heads,
+    uint32_t num_kv_heads,
+    uint32_t num_q_tokens,
+    uint32_t head_dim,
+    float inv_sqrt_d,
+    int32_t causal,
+    float* out_f32,
+    uint64_t* out_bytes_read_or_null,
+    uint64_t* out_crc_checks_or_null,
+    uint64_t* out_crc_fail_page_or_null
+) {
+    return nexus_disk_kv_attend64_masked_f32(
+        slab, pages, num_pages, nullptr,
+        q_f32, q_positions_or_null,
+        num_q_heads, num_kv_heads, num_q_tokens, head_dim,
+        inv_sqrt_d, causal, out_f32,
+        out_bytes_read_or_null, out_crc_checks_or_null, out_crc_fail_page_or_null);
+}
+
+NEXUS_API int32_t nexus_disk_kv_attend_f32(
+    const NexusDiskSlabHandle* slab,
+    const NexusDiskPageDesc* pages,
+    uint32_t num_pages,
+    const float* q_f32,
+    const int64_t* q_positions_or_null,
+    uint32_t num_q_heads,
+    uint32_t num_kv_heads,
+    uint32_t num_q_tokens,
+    uint32_t head_dim,
+    float inv_sqrt_d,
+    int32_t causal,
+    float* out_f32,
+    uint64_t* out_bytes_read_or_null,
+    uint64_t* out_crc_checks_or_null,
+    uint64_t* out_crc_fail_page_or_null
+) {
+    if (num_pages == 0u) {
+        return nexus_disk_kv_attend64_f32(
+            slab, nullptr, 0u, q_f32, q_positions_or_null,
+            num_q_heads, num_kv_heads, num_q_tokens, head_dim,
+            inv_sqrt_d, causal, out_f32,
+            out_bytes_read_or_null, out_crc_checks_or_null, out_crc_fail_page_or_null);
+    }
+    if (!pages) {
+        if (out_bytes_read_or_null) *out_bytes_read_or_null = 0ull;
+        if (out_crc_checks_or_null) *out_crc_checks_or_null = 0ull;
+        if (out_crc_fail_page_or_null) *out_crc_fail_page_or_null = 0ull;
+        return -1;
+    }
+    NexusDiskPageDesc64 stack_d64[256];
+    std::vector<NexusDiskPageDesc64> heap_d64;
+    NexusDiskPageDesc64* const d64 = (num_pages <= 256u)
+        ? stack_d64
+        : (heap_d64.resize(num_pages), heap_d64.data());
+    for (uint32_t p = 0u; p < num_pages; ++p) {
+        const NexusDiskPageDesc& s = pages[p];
+        NexusDiskPageDesc64& d = d64[p];
+        d.file_offset = s.file_offset;
+        d.start_tok = static_cast<uint64_t>(s.start_tok);
+        d.physical_bytes = s.physical_bytes;
+        d.num_tokens = s.num_tokens;
+        d.payload_crc32 = s.payload_crc32;
+        d.mode_id = s.mode_id;
+        d.codec_id = s.codec_id;
+        d.flags = s.flags;
+    }
+    return nexus_disk_kv_attend64_f32(
+        slab, d64, num_pages, q_f32, q_positions_or_null,
+        num_q_heads, num_kv_heads, num_q_tokens, head_dim,
+        inv_sqrt_d, causal, out_f32,
+        out_bytes_read_or_null, out_crc_checks_or_null, out_crc_fail_page_or_null);
 }
 
 }  // extern "C"

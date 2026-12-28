@@ -55,8 +55,11 @@ public final class ColgramAiWebSearch {
             "<a[^>]*class=\"result__a\"[^>]*href=\"([^\"]+)\"[^>]*>(.*?)</a>[\\s\\S]*?"
                     + "(?:<a[^>]*class=\"result__snippet\"[^>]*>(.*?)</a>|<div[^>]*class=\"result__snippet\"[^>]*>(.*?)</div>)",
             Pattern.CASE_INSENSITIVE);
-    private static final Pattern DDG_LITE_LINK = Pattern.compile(
-            "<a[^>]*class='result-link'[^>]*href=\"([^\"]+)\"[^>]*>(.*?)</a>",
+    private static final Pattern DDG_LITE_LINK_CLS_FIRST = Pattern.compile(
+            "<a[^>]*class=['\"]result-link['\"][^>]*href=['\"]([^'\"]+)['\"][^>]*>(.*?)</a>",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern DDG_LITE_LINK_HREF_FIRST = Pattern.compile(
+            "<a[^>]*href=['\"]([^'\"]+)['\"][^>]*class=['\"]result-link['\"][^>]*>(.*?)</a>",
             Pattern.CASE_INSENSITIVE);
     private static final Pattern TAG_STRIP = Pattern.compile("<[^>]+>");
     private static final Pattern SCRIPT_STYLE_STRIP = Pattern.compile(
@@ -67,8 +70,10 @@ public final class ColgramAiWebSearch {
     private static final Pattern XML_TITLE = Pattern.compile("(?is)<title>(.*?)</title>");
     private static final Pattern XML_LINK = Pattern.compile("(?is)<link>(.*?)</link>");
     private static final Pattern XML_DESC = Pattern.compile("(?is)<description>(.*?)</description>");
-    private static final Pattern WIKI_GEN_BLOCK = Pattern.compile(
-            "\"title\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"[\\s\\S]*?\"extract\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"[\\s\\S]*?\"fullurl\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"");
+    private static final Pattern JSON_PAGE_TITLE = Pattern.compile("\"title\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"");
+    private static final Pattern JSON_PAGE_EXTRACT = Pattern.compile("\"extract\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"");
+    private static final Pattern JSON_PAGE_FULLURL = Pattern.compile("\"fullurl\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"");
+    private static final Pattern JSON_PAGES_OBJ = Pattern.compile("\"pages\"\\s*:\\s*\\{");
     private static final Pattern HN_ITEM = Pattern.compile(
             "\"title\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"[\\s\\S]*?\"url\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"");
     private static final Pattern WIKI_ITEM_TITLE = Pattern.compile(
@@ -188,9 +193,10 @@ public final class ColgramAiWebSearch {
             return Collections.emptyList();
         }
         int limit = Math.max(1, Math.min(8, maxResults));
-        boolean isFinance = looksLikeFinanceQuery(query);
+        boolean isFinance = looksLikeFinanceQuery(rawQuery) || looksLikeFinanceQuery(query);
+        boolean isWeather = looksLikeWeatherQuery(rawQuery) || looksLikeWeatherQuery(query);
         boolean isNews = looksLikeNewsQuery(query);
-        String cacheKey = (isFinance ? rawQuery.trim() : query).toLowerCase(Locale.ROOT)
+        String cacheKey = ((isFinance || isWeather) ? rawQuery.trim() : query).toLowerCase(Locale.ROOT)
                 + "|" + limit + "|" + (fetchTopPages ? 1 : 0);
         List<SearchHit> cached = getCachedSearch(cacheKey);
         if (cached != null) {
@@ -200,14 +206,26 @@ public final class ColgramAiWebSearch {
         Map<String, SearchHit> merged = new LinkedHashMap<>();
         boolean cyrillic = containsCyrillic(query);
 
-        // 0. Instant deterministic calculations & live market feeds when query asks math / crypto / FX.
+        // 0. Instant deterministic calculations & live market/weather feeds when applicable.
         SearchHit mathHit = tryEvalMathAsHit(rawQuery);
         if (mathHit != null) {
             merged.put(mathHit.url, mathHit);
         }
 
+        // Fast-path: live structured Weather via Open-Meteo (geocoding + forecast, keyless!).
+        if (isWeather) {
+            List<SearchHit> liveWeather = fetchLiveWeatherHits(rawQuery);
+            if (!liveWeather.isEmpty()) {
+                addAllUnique(merged, liveWeather);
+                List<SearchHit> fastOut = new ArrayList<>(merged.values());
+                if (fastOut.size() > limit) fastOut = new ArrayList<>(fastOut.subList(0, limit));
+                putCachedSearch(cacheKey, fastOut, CACHE_TTL_NEWS_MS);
+                return fastOut;
+            }
+        }
+
         // Fast-path: for currency / crypto conversion queries, fetch ONLY live structured market/FX APIs
-        // so we never waste 25 seconds scraping unrelated SEO pages or flooding the model with noise.
+        // (CoinGecko -> Binance -> OKX, open.er-api -> CBR -> Frankfurter) — zero noisy SEO pages!
         if (isFinance) {
             List<SearchHit> liveFin = fetchLiveFinanceHits(rawQuery);
             if (!liveFin.isEmpty()) {
@@ -286,12 +304,7 @@ public final class ColgramAiWebSearch {
             engineCtx.cancelAll();
         }
 
-        List<SearchHit> filtered = new ArrayList<>();
-        for (SearchHit hit : merged.values()) {
-            if (!isLowQualityHit(hit)) {
-                filtered.add(hit);
-            }
-        }
+        List<SearchHit> filtered = filterAndRankHits(new ArrayList<>(merged.values()), query, rawQuery);
         List<SearchHit> out = filtered;
         if (out.size() > limit) {
             out = new ArrayList<>(out.subList(0, limit));
@@ -307,6 +320,7 @@ public final class ColgramAiWebSearch {
                 if (!"Live Market".equals(hit.source)
                         && !"Live FX".equals(hit.source)
                         && !"Live News".equals(hit.source)
+                        && !"Live Weather".equals(hit.source)
                         && !"Instant Math".equals(hit.source)
                         && !"Calculator".equals(hit.source)
                         && hit.url.startsWith("http")
@@ -338,11 +352,19 @@ public final class ColgramAiWebSearch {
         return out;
     }
 
+    private static final Pattern CLEAN_QUERY_PREFIX = Pattern.compile(
+            "(?iu)^(?:привет|ку|хай|здаров|колити|koliti|пожалуйста|плиз|подскажи|скажи|дай|покажи|напиши|назови|проверь|найди в интернете|найди в сети|найди в гугле|найди|поищи|загугли|посмотри в инете|посмотри|узнай в инете|узнай|мне|актуальный|актуальная|актуальное|актуальную|текущий|текущая|текущее|свежий|свежая|свежие|что такое|кто такой|кто такая|расскажи про|расскажи о|объясни|какой сегодня|какая сегодня|какой сейчас|какой|какая|сколько сейчас стоит|сколько стоит|поч[её]м|search|find|lookup|tell me|give me|show me|what is|who is|current|latest)[,!?:\\s]+");
+
     public static String cleanSearchQuery(String raw) {
         if (raw == null) return "";
         String s = raw.replace('\n', ' ').replace('\r', ' ').trim();
-        s = s.replaceFirst("(?iu)^(?:найди в интернете|найди|поищи|загугли|посмотри в инете|узнай в инете|узнай|что такое|кто такой|кто такая|расскажи про|расскажи о|объясни|какой сегодня|какой|сколько сейчас стоит|сколько стоит|search|find|lookup|what is|who is)\\s+", "");
+        for (int pass = 0; pass < 6; pass++) {
+            String next = CLEAN_QUERY_PREFIX.matcher(s).replaceFirst("").trim();
+            if (next.equals(s)) break;
+            s = next;
+        }
         s = s.replaceFirst("(?iu)\\s+(?:и напиши ответ.*|и вставь в ввод.*|и ответь в чат.*)$", "");
+        s = s.replaceAll("[?!]+$", "").trim();
         if (s.length() > 160) {
             s = s.substring(0, 160).trim();
         }
@@ -395,16 +417,27 @@ public final class ColgramAiWebSearch {
     private static List<SearchHit> fetchLiveNewsHits(String query, boolean cyrillic, int limit, SearchCtx ctx) {
         List<SearchHit> out = new ArrayList<>();
         String l = query.toLowerCase(Locale.ROOT);
-        boolean wantsIt = l.contains("it") || l.contains("ит") || l.contains("технолог") || l.contains("ии") || l.contains("ai");
-        if (wantsIt) {
-            String habr = fetchTextWithTtl("https://habr.com/ru/rss/news/?fl=ru", ctx, CACHE_TTL_NEWS_MS);
-            out.addAll(parseNewsRssXml(habr, "Habr", Math.min(3, limit)));
+        // Topic-aware Google News RSS search first when user asks about a specific topic!
+        String topic = query.replaceAll("(?iu)(?:^|\\s)(?:главные|последние|свежие|актуальные|сегодня|сегодняшние|новости|новость|про|о|об|в мире|за сегодня|news|headlines|today|latest|about)(?:\\s|$)", " ")
+                .replaceAll("\\s+", " ").trim();
+        if (topic.length() >= 2) {
+            String topicUrl = cyrillic
+                    ? "https://news.google.com/rss/search?q=" + urlEncode(topic) + "&hl=ru&gl=RU&ceid=RU:ru"
+                    : "https://news.google.com/rss/search?q=" + urlEncode(topic) + "&hl=en-US&gl=US&ceid=US:en";
+            out.addAll(parseNewsRssXml(fetchTextWithTtl(topicUrl, ctx, CACHE_TTL_NEWS_MS), "Google News", limit));
         }
-        String gnewsUrl = cyrillic
-                ? "https://news.google.com/rss?hl=ru&gl=RU&ceid=RU:ru"
-                : "https://news.google.com/rss?hl=en-US&gl=US&ceid=US:en";
-        String gnews = fetchTextWithTtl(gnewsUrl, ctx, CACHE_TTL_NEWS_MS);
-        out.addAll(parseNewsRssXml(gnews, "Google News", Math.max(2, limit - out.size())));
+        boolean wantsIt = l.contains("it") || l.contains("ит") || l.contains("технолог") || l.contains("ии") || l.contains("ai");
+        if (wantsIt && out.size() < limit) {
+            String habr = fetchTextWithTtl("https://habr.com/ru/rss/news/?fl=ru", ctx, CACHE_TTL_NEWS_MS);
+            out.addAll(parseNewsRssXml(habr, "Habr", Math.min(3, limit - out.size())));
+        }
+        if (out.size() < limit) {
+            String gnewsUrl = cyrillic
+                    ? "https://news.google.com/rss?hl=ru&gl=RU&ceid=RU:ru"
+                    : "https://news.google.com/rss?hl=en-US&gl=US&ceid=US:en";
+            String gnews = fetchTextWithTtl(gnewsUrl, ctx, CACHE_TTL_NEWS_MS);
+            out.addAll(parseNewsRssXml(gnews, "Google News", Math.max(2, limit - out.size())));
+        }
         if (out.size() > limit) {
             return new ArrayList<>(out.subList(0, limit));
         }
@@ -432,21 +465,63 @@ public final class ColgramAiWebSearch {
     }
 
     private static final Pattern STRICT_CRYPTO_TOKEN = Pattern.compile(
-            "(?iu)(?:^|[^a-zа-яё0-9_])(btc|bitcoin|биткоин\\p{L}*|eth|ethereum|эфириум\\p{L}*|toncoin|usdt|крипт\\p{L}*)(?:$|[^a-zа-яё0-9_])");
+            "(?iu)(?:^|[^a-zа-яё0-9_])(btc|bitcoin|биткоин\\p{L}*|биток|битка|битку|eth|ethereum|эфириум\\p{L}*|эфира|эфир(?!\\s+(?:в|на|прям))|toncoin|тонкоин\\p{L}*|usdt|юсдт|тезер\\p{L}*|sol|solana|солан\\p{L}*|notcoin|ноткоин\\p{L}*|dogs|догс|bnb|бнб|xrp|рипл\\p{L}*|doge|dogecoin|догкоин\\p{L}*|доги|trx|tron|трон\\p{L}*|ltc|litecoin|лайткоин\\p{L}*|ada|cardano|avax|dot|polkadot|link|chainlink|shib|pepe|sui|apt|aptos|крипт\\p{L}*)(?:$|[^a-zа-яё0-9_])");
     private static final Pattern STRICT_FIAT_TOKEN = Pattern.compile(
-            "(?iu)(?:^|[^a-zа-яё0-9_])(usd|eur|rub|доллар\\p{L}*|бакс\\p{L}*|евро|рубл\\p{L}*|руб|валют\\p{L}*)(?:$|[^a-zа-яё0-9_])");
+            "(?iu)(?:^|[^a-zа-яё0-9_])(usd|eur|rub|cny|kzt|gbp|try|uah|byn|aed|доллар\\p{L}*|бакс\\p{L}*|евро|рубл\\p{L}*|руб|юан\\p{L}*|тенг\\p{L}*|фунт\\p{L}*|лир[аыуе]?|гривн\\p{L}*|дирхам\\p{L}*|валют\\p{L}*)(?:$|[^a-zа-яё0-9_])");
     private static final Pattern STRICT_TON_CRYPTO = Pattern.compile(
-            "(?iu)(?:^|[^a-zа-яё0-9_])ton(?:$|[^a-zа-яё0-9_])");
+            "(?iu)(?:^|[^a-zа-яё0-9_])(ton|toncoin|тонкоин\\p{L}*|тон[ауе]?)(?:$|[^a-zа-яё0-9_])");
+    private static final Pattern STRICT_COIN_CONTEXT = Pattern.compile(
+            "(?iu)(?:^|[^a-zа-яё0-9_])(монет\\p{L}*|крипт\\p{L}*|коин\\p{L}*|токен\\p{L}*|курс\\p{L}*|цен[аыуе]|стоимост\\p{L}*|скок\\s+стоит|сколько\\s+стоит|поч[её]м|котировк\\p{L}*)(?:$|[^a-zа-яё0-9_])");
     private static final Pattern STRICT_MONEY_SIGN = Pattern.compile(
             "(?:\\$\\s*[0-9]|[0-9]\\s*\\$|€\\s*[0-9]|[0-9]\\s*€|₽\\s*[0-9]|[0-9]\\s*₽)");
     private static final Pattern STRICT_RATE_WORD = Pattern.compile(
-            "(?iu)(?:^|[^a-zа-яё0-9_])(курс[ауеы]?|обменн\\p{L}*|котировк\\p{L}*|цб\\s*рф|сколько\\s+стоит|скок\\s+стоит|переведи\\s+[0-9]|конверт\\p{L}*)(?:$|[^a-zа-яё0-9_])");
+            "(?iu)(?:^|[^a-zа-яё0-9_])(курс[ауеы]?|обменн\\p{L}*|котировк\\p{L}*|цб\\s*рф|сколько\\s+стоит|скок\\s+стоит|поч[её]м|цен[аыуе]\\s+на|переведи\\s+[0-9]|конверт\\p{L}*)(?:$|[^a-zа-яё0-9_])");
     private static final Pattern NON_FINANCE_COURSE_PHRASE = Pattern.compile(
-            "(?iu)(?:в\\s+курсе|курс[аеу]?\\s+(?:обучен|програм|лекц|молод|python|java|истор|математ|англ|дизайн|лечен|антибиотик)|(?:перв|втор|трет|четверт|пят)\\p{L}*\\s+курс)");
+            "(?iu)(?:в\\s+курсе|курс[аеу]?\\s+(?:обучен|програм|лекц|молод|python|java|истор|математ|англ|дизайн|лечен|антибиотик)|(?:перв|втор|трет|четверт|пят)\\p{L}*\\s+курс|прям\\p{L}*\\s+эфир)");
+    private static final Pattern NON_CRYPTO_TON_PHRASE = Pattern.compile(
+            "(?iu)(?:тон\\s+(?:кожи|лица|голоса|речи|разговор|сообщени)|смени\\s+тон|хорош\\p{L}*\\s+тон|плох\\p{L}*\\s+тон|в\\s+тон)");
+    private static final Pattern WEATHER_QUERY_PAT = Pattern.compile(
+            "(?iu)(?:^|[^a-zа-яё0-9_])(погод\\p{L}*|прогноз\\s+погод\\p{L}*|температур\\p{L}*\\s+в|weather|forecast)(?:$|[^a-zа-яё0-9_])");
+
+    private static final String[][] COIN_CATALOG = {
+            {"the-open-network", "TON", "Toncoin", "тонкоин|toncoin|ton"},
+            {"bitcoin", "BTC", "Bitcoin", "биткоин|биток|битка|битку|bitcoin|btc"},
+            {"ethereum", "ETH", "Ethereum", "эфириум|эфира|эфир|ethereum|eth"},
+            {"tether", "USDT", "Tether", "юсдт|тезер|tether|usdt"},
+            {"solana", "SOL", "Solana", "солан|solana|sol"},
+            {"notcoin", "NOT", "Notcoin", "ноткоин|notcoin|not"},
+            {"dogs-2", "DOGS", "DOGS", "догс|dogs"},
+            {"binancecoin", "BNB", "BNB", "бнб|binancecoin|bnb"},
+            {"ripple", "XRP", "XRP", "рипл|ripple|xrp"},
+            {"dogecoin", "DOGE", "Dogecoin", "догкоин|доги|dogecoin|doge"},
+            {"tron", "TRX", "TRON", "трон|tron|trx"},
+            {"litecoin", "LTC", "Litecoin", "лайткоин|litecoin|ltc"},
+            {"cardano", "ADA", "Cardano", "cardano|ada"},
+            {"avalanche-2", "AVAX", "Avalanche", "avalanche|avax"},
+            {"polkadot", "DOT", "Polkadot", "polkadot|dot"},
+            {"chainlink", "LINK", "Chainlink", "chainlink|link"},
+            {"shiba-inu", "SHIB", "Shiba Inu", "shiba|shib"},
+            {"pepe", "PEPE", "Pepe", "pepe"},
+            {"sui", "SUI", "Sui", "sui"},
+            {"aptos", "APT", "Aptos", "aptos|apt"},
+    };
+
+    public static boolean looksLikeWeatherQuery(String q) {
+        if (q == null || q.trim().isEmpty()) return false;
+        return WEATHER_QUERY_PAT.matcher(q.trim()).find();
+    }
 
     public static boolean looksLikeFinanceQuery(String q) {
         if (q == null || q.trim().isEmpty()) return false;
         String s = q.trim();
+        String ls = s.toLowerCase(Locale.ROOT);
+        if ((ls.contains("прямой эфир") || ls.contains("прямом эфире") || ls.contains("в эфире"))
+                && !STRICT_RATE_WORD.matcher(s).find()
+                && !STRICT_COIN_CONTEXT.matcher(s).find()
+                && !STRICT_FIAT_TOKEN.matcher(s).find()
+                && !STRICT_MONEY_SIGN.matcher(s).find()) {
+            return false;
+        }
         if (NON_FINANCE_COURSE_PHRASE.matcher(s).find()
                 && !STRICT_CRYPTO_TOKEN.matcher(s).find()
                 && !STRICT_FIAT_TOKEN.matcher(s).find()
@@ -457,35 +532,216 @@ public final class ColgramAiWebSearch {
         boolean hasFiat = STRICT_FIAT_TOKEN.matcher(s).find();
         boolean hasMoneySign = STRICT_MONEY_SIGN.matcher(s).find();
         boolean hasRateWord = STRICT_RATE_WORD.matcher(s).find();
-        boolean hasTonWithRate = STRICT_TON_CRYPTO.matcher(s).find()
-                && (hasRateWord || hasFiat || hasCrypto || hasMoneySign);
-        if (hasTonWithRate) return true;
-        if (hasCrypto && (hasRateWord || hasFiat || hasMoneySign || s.length() <= 32)) return true;
+        boolean hasCoinCtx = STRICT_COIN_CONTEXT.matcher(s).find();
+        boolean hasTonWord = STRICT_TON_CRYPTO.matcher(s).find() && !NON_CRYPTO_TON_PHRASE.matcher(s).find();
+        if (hasTonWord && (hasRateWord || hasCoinCtx || hasFiat || hasCrypto || hasMoneySign)) {
+            return true;
+        }
+        if (hasCrypto && (hasRateWord || hasCoinCtx || hasFiat || hasMoneySign || s.length() <= 32)) return true;
         if (hasFiat && (hasRateWord || hasMoneySign || extractQueryAmount(s) > 0)) return true;
         if (hasMoneySign && (hasRateWord || hasFiat || hasCrypto)) return true;
         return false;
     }
 
+    private static List<String[]> matchRequestedCoins(String query) {
+        List<String[]> matched = new ArrayList<>();
+        if (query == null || query.trim().isEmpty()) return matched;
+        String lq = query.toLowerCase(Locale.ROOT);
+        for (String[] coin : COIN_CATALOG) {
+            String patStr = "(?iu)(?:^|[^a-zа-яё0-9_])(?:" + coin[3] + ")(?:$|[^a-zа-яё0-9_])";
+            if ("TON".equals(coin[1])) {
+                if (STRICT_TON_CRYPTO.matcher(lq).find() && !NON_CRYPTO_TON_PHRASE.matcher(lq).find()) {
+                    matched.add(coin);
+                }
+            } else if ("ETH".equals(coin[1])) {
+                if (Pattern.compile(patStr).matcher(lq).find() && !lq.contains("прямой эфир") && !lq.contains("прямом эфире")) {
+                    matched.add(coin);
+                }
+            } else if (Pattern.compile(patStr).matcher(lq).find()) {
+                matched.add(coin);
+            }
+        }
+        return matched;
+    }
+
     private static List<SearchHit> fetchLiveFinanceHits(String query) {
         List<SearchHit> out = new ArrayList<>();
         if (query == null || query.trim().isEmpty()) return out;
-        boolean wantsCrypto = STRICT_CRYPTO_TOKEN.matcher(query).find()
+        List<String[]> matchedCoins = matchRequestedCoins(query);
+        boolean wantsCrypto = !matchedCoins.isEmpty()
+                || STRICT_CRYPTO_TOKEN.matcher(query).find()
                 || (STRICT_TON_CRYPTO.matcher(query).find() && looksLikeFinanceQuery(query));
         boolean wantsFiat = STRICT_FIAT_TOKEN.matcher(query).find()
                 || STRICT_MONEY_SIGN.matcher(query).find()
-                || query.toLowerCase(Locale.ROOT).contains("usdt");
+                || query.toLowerCase(Locale.ROOT).contains("usdt")
+                || wantsCrypto;
+
+        double usdRub = -1.0;
         if (wantsFiat) {
             String fx = fetchTextWithTtl("https://open.er-api.com/v6/latest/USD", null, CACHE_TTL_FINANCE_MS);
-            out.addAll(parseExchangeRateJson(fx, query));
+            List<SearchHit> fxHits = parseExchangeRateJson(fx, query);
+            if (!fx.isEmpty()) usdRub = parseDoubleSafe(extractJsonNumber(fx, "RUB"));
+            if (fxHits.isEmpty()) {
+                String cbr = fetchTextWithTtl("https://www.cbr-xml-daily.ru/daily_json.js", null, CACHE_TTL_FINANCE_MS);
+                fxHits = parseCbrDailyJson(cbr, query);
+                if (!cbr.isEmpty() && usdRub <= 0) {
+                    usdRub = extractCbrRate(cbr, "USD");
+                }
+            }
+            if (fxHits.isEmpty()) {
+                String ff = fetchTextWithTtl("https://api.frankfurter.app/latest?from=USD&to=EUR,CNY,GBP,TRY", null, CACHE_TTL_FINANCE_MS);
+                fxHits = parseExchangeRateJson(ff, query);
+            }
+            if (!wantsCrypto || STRICT_FIAT_TOKEN.matcher(query).find() || STRICT_MONEY_SIGN.matcher(query).find()) {
+                out.addAll(fxHits);
+            }
         }
         if (wantsCrypto) {
+            StringBuilder ids = new StringBuilder();
+            if (!matchedCoins.isEmpty()) {
+                for (int i = 0; i < matchedCoins.size(); i++) {
+                    if (i > 0) ids.append(',');
+                    ids.append(matchedCoins.get(i)[0]);
+                }
+            } else {
+                ids.append("bitcoin,ethereum,the-open-network,tether");
+            }
             String cg = fetchTextWithTtl(
-                    "https://api.coingecko.com/api/v3/simple/price?ids=bitcoin,ethereum,the-open-network,tether&vs_currencies=usd,rub,eur",
+                    "https://api.coingecko.com/api/v3/simple/price?ids=" + ids
+                            + "&vs_currencies=usd,rub&include_24hr_change=true",
                     null,
                     CACHE_TTL_FINANCE_MS);
-            out.addAll(parseCoinGeckoPriceJson(cg, query));
+            List<SearchHit> cgHits = parseCoinGeckoPriceJson(cg, query);
+            if (!cgHits.isEmpty()) {
+                out.addAll(cgHits);
+            } else {
+                // Resilient keyless fallback: Binance -> OKX (immune to CoinGecko 429 on shared/WARP IPs!).
+                List<String[]> targets = matchedCoins.isEmpty()
+                        ? Collections.singletonList(COIN_CATALOG[0]) : matchedCoins;
+                StringBuilder fb = new StringBuilder();
+                String dateStamp = currentDateRu();
+                String sourceUsed = "";
+                for (String[] coin : targets) {
+                    String sym = coin[1];
+                    if ("USDT".equals(sym)) {
+                        fb.append("USDT: $1.00");
+                        if (usdRub > 0) fb.append(" (~").append(formatAdaptivePrice(usdRub)).append(" RUB)");
+                        fb.append(". ");
+                        continue;
+                    }
+                    String bn = fetchTextWithTtl("https://api.binance.com/api/v3/ticker/24hr?symbol=" + sym + "USDT", null, CACHE_TTL_FINANCE_MS);
+                    SearchHit bnHit = parseBinanceTickerJson(bn, sym, coin[2], usdRub);
+                    if (bnHit != null) {
+                        if (fb.length() > 0) fb.append(' ');
+                        fb.append(bnHit.snippet);
+                        sourceUsed = "Binance";
+                        continue;
+                    }
+                    String okx = fetchTextWithTtl("https://www.okx.com/api/v5/market/ticker?instId=" + sym + "-USDT", null, CACHE_TTL_FINANCE_MS);
+                    SearchHit okxHit = parseOkxTickerJson(okx, sym, coin[2], usdRub);
+                    if (okxHit != null) {
+                        if (fb.length() > 0) fb.append(' ');
+                        fb.append(okxHit.snippet);
+                        sourceUsed = "OKX";
+                    }
+                }
+                if (fb.length() > 0) {
+                    String txt = fb.toString().trim() + " (актуально на " + dateStamp
+                            + (sourceUsed.isEmpty() ? "" : ", " + sourceUsed) + ").";
+                    SearchHit hit = new SearchHit("Актуальный курс криптовалюты (" + dateStamp + ")",
+                            "https://www.binance.com/", txt, "Live Market");
+                    hit.pageExcerpt = txt;
+                    out.add(hit);
+                }
+            }
         }
         return out;
+    }
+
+    public static SearchHit parseBinanceTickerJson(String json, String ticker, String coinName, double usdRub) {
+        if (json == null || json.isEmpty()) return null;
+        double price = parseDoubleSafe(extractJsonStringOrNumber(json, "lastPrice"));
+        if (price <= 0 || !Double.isFinite(price)) return null;
+        double chg = parseDoubleSafe(extractJsonStringOrNumber(json, "priceChangePercent"));
+        StringBuilder sb = new StringBuilder();
+        sb.append(coinName).append(" (").append(ticker).append("): $").append(formatAdaptivePrice(price));
+        if (usdRub > 0) {
+            sb.append(" (~").append(formatAdaptivePrice(price * usdRub)).append(" RUB)");
+        }
+        if (Double.isFinite(chg) && Math.abs(chg) < 1000.0) {
+            sb.append(String.format(Locale.US, ", 24ч: %+.2f%%", chg));
+        }
+        sb.append('.');
+        SearchHit h = new SearchHit(coinName + " (" + ticker + ")", "https://www.binance.com/en/trade/" + ticker + "_USDT", sb.toString(), "Live Market");
+        h.pageExcerpt = sb.toString();
+        return h;
+    }
+
+    public static SearchHit parseOkxTickerJson(String json, String ticker, String coinName, double usdRub) {
+        if (json == null || json.isEmpty()) return null;
+        double last = parseDoubleSafe(extractJsonStringOrNumber(json, "last"));
+        if (last <= 0 || !Double.isFinite(last)) return null;
+        double open = parseDoubleSafe(extractJsonStringOrNumber(json, "open24h"));
+        StringBuilder sb = new StringBuilder();
+        sb.append(coinName).append(" (").append(ticker).append("): $").append(formatAdaptivePrice(last));
+        if (usdRub > 0) {
+            sb.append(" (~").append(formatAdaptivePrice(last * usdRub)).append(" RUB)");
+        }
+        if (open > 0) {
+            double pct = ((last - open) / open) * 100.0;
+            sb.append(String.format(Locale.US, ", 24ч: %+.2f%%", pct));
+        }
+        sb.append('.');
+        SearchHit h = new SearchHit(coinName + " (" + ticker + ")", "https://www.okx.com/trade-spot/" + ticker.toLowerCase(Locale.ROOT) + "-usdt", sb.toString(), "Live Market");
+        h.pageExcerpt = sb.toString();
+        return h;
+    }
+
+    private static double extractCbrRate(String json, String code) {
+        if (json == null || json.isEmpty()) return -1.0;
+        Matcher m = Pattern.compile("\"" + Pattern.quote(code) + "\"\\s*:\\s*\\{([^}]*)\\}").matcher(json);
+        if (!m.find()) return -1.0;
+        String body = m.group(1);
+        double val = parseDoubleSafe(extractJsonNumber(body, "Value"));
+        double nom = parseDoubleSafe(extractJsonNumber(body, "Nominal"));
+        if (val <= 0) return -1.0;
+        return (nom > 0) ? (val / nom) : val;
+    }
+
+    public static List<SearchHit> parseCbrDailyJson(String json, String query) {
+        List<SearchHit> hits = new ArrayList<>();
+        if (json == null || json.isEmpty()) return hits;
+        double usd = extractCbrRate(json, "USD");
+        double eur = extractCbrRate(json, "EUR");
+        double cny = extractCbrRate(json, "CNY");
+        double kzt = extractCbrRate(json, "KZT");
+        double gbp = extractCbrRate(json, "GBP");
+        double trl = extractCbrRate(json, "TRY");
+        if (usd <= 0 && eur <= 0) return hits;
+        String dateStamp = currentDateRu();
+        StringBuilder sb = new StringBuilder();
+        double amt = extractQueryAmount(query);
+        String lq = query == null ? "" : query.toLowerCase(Locale.ROOT);
+        if (amt > 0 && usd > 0) {
+            boolean fromEur = lq.contains("евро") || lq.contains("eur") || lq.contains("€");
+            if (fromEur && eur > 0) {
+                sb.append(formatCompactNum(amt)).append(" EUR = ").append(formatAdaptivePrice(amt * eur)).append(" RUB. ");
+            } else {
+                sb.append(formatCompactNum(amt)).append(" USD = ").append(formatAdaptivePrice(amt * usd)).append(" RUB. ");
+            }
+        }
+        if (usd > 0) sb.append("1 USD = ").append(formatMoney2(usd)).append(" RUB. ");
+        if (eur > 0) sb.append("1 EUR = ").append(formatMoney2(eur)).append(" RUB. ");
+        if (cny > 0) sb.append("1 CNY = ").append(formatMoney2(cny)).append(" RUB. ");
+        if (gbp > 0) sb.append("1 GBP = ").append(formatMoney2(gbp)).append(" RUB. ");
+        if (trl > 0) sb.append("1 TRY = ").append(formatMoney2(trl)).append(" RUB. ");
+        if (kzt > 0) sb.append("1 KZT = ").append(formatAdaptivePrice(kzt)).append(" RUB. ");
+        sb.append("Источник: ЦБ РФ (").append(dateStamp).append(").");
+        String txt = sb.toString().trim();
+        SearchHit h = new SearchHit("Курс валют ЦБ РФ (" + dateStamp + ")", "https://www.cbr.ru/", txt, "Live FX");
+        h.pageExcerpt = txt;
+        hits.add(h);
+        return hits;
     }
 
     public static List<SearchHit> parseCoinGeckoPriceJson(String json, String query) {
@@ -494,34 +750,38 @@ public final class ColgramAiWebSearch {
         String dateStamp = currentDateRu();
         StringBuilder sb = new StringBuilder();
         double amt = extractQueryAmount(query);
-        String lq = query == null ? "" : query.toLowerCase(Locale.ROOT);
+        List<String[]> matched = matchRequestedCoins(query);
         if (amt > 0) {
-            String coinId = lq.contains("btc") || lq.contains("биткоин") ? "bitcoin"
-                    : (lq.contains("eth") || lq.contains("эфир") ? "ethereum"
-                    : (lq.contains("ton") ? "the-open-network"
-                    : (lq.contains("usdt") ? "tether" : "")));
-            if (!coinId.isEmpty()) {
+            String[] chosen = matched.isEmpty() ? null : matched.get(0);
+            if (chosen != null) {
+                String coinId = chosen[0];
+                String ticker = chosen[1];
                 double rubRate = extractCoinCurrencyRate(json, coinId, "rub");
                 double usdRate = extractCoinCurrencyRate(json, coinId, "usd");
-                String ticker = "bitcoin".equals(coinId) ? "BTC"
-                        : ("ethereum".equals(coinId) ? "ETH"
-                        : ("the-open-network".equals(coinId) ? "TON" : "USDT"));
+                String lq = query == null ? "" : query.toLowerCase(Locale.ROOT);
                 if (rubRate > 0 && (lq.contains("руб") || lq.contains("rub") || lq.contains("₽"))) {
                     sb.append("Точный расчёт на ").append(dateStamp).append(": ")
                             .append(formatCompactNum(amt)).append(' ').append(ticker)
-                            .append(" = ").append(formatMoney2(amt * rubRate)).append(" RUB (1 ")
-                            .append(ticker).append(" = ").append(formatMoney2(rubRate)).append(" RUB). ");
+                            .append(" = ").append(formatAdaptivePrice(amt * rubRate)).append(" RUB (1 ")
+                            .append(ticker).append(" = ").append(formatAdaptivePrice(rubRate)).append(" RUB). ");
                 } else if (usdRate > 0) {
                     sb.append("Точный расчёт на ").append(dateStamp).append(": ")
                             .append(formatCompactNum(amt)).append(' ').append(ticker)
-                            .append(" = $").append(formatMoney2(amt * usdRate)).append(" USD. ");
+                            .append(" = $").append(formatAdaptivePrice(amt * usdRate)).append(" USD. ");
                 }
             }
         }
-        appendCoin(sb, json, "bitcoin", "BTC");
-        appendCoin(sb, json, "ethereum", "ETH");
-        appendCoin(sb, json, "the-open-network", "TON");
-        appendCoin(sb, json, "tether", "USDT");
+        String[][] toShow = matched.isEmpty()
+                ? new String[][]{COIN_CATALOG[1], COIN_CATALOG[2], COIN_CATALOG[0], COIN_CATALOG[3]}
+                : matched.toArray(new String[0][]);
+        for (String[] coin : toShow) {
+            appendCoin(sb, json, coin[0], coin[1]);
+        }
+        if (sb.length() == 0) {
+            for (String[] coin : COIN_CATALOG) {
+                appendCoin(sb, json, coin[0], coin[1]);
+            }
+        }
         if (sb.length() > 0) {
             sb.append("Дата курса: ").append(dateStamp).append('.');
             String txt = sb.toString().trim();
@@ -537,23 +797,23 @@ public final class ColgramAiWebSearch {
         if (!m.find()) return -1.0;
         String num = extractJsonNumber(m.group(1), cur);
         if (num.isEmpty()) return -1.0;
-        try {
-            return Double.parseDouble(num);
-        } catch (Throwable ignored) {
-            return -1.0;
-        }
+        return parseDoubleSafe(num);
     }
 
     private static void appendCoin(StringBuilder sb, String json, String id, String label) {
         Matcher m = Pattern.compile("\"" + Pattern.quote(id) + "\"\\s*:\\s*\\{([^}]*)\\}").matcher(json);
         if (!m.find()) return;
         String body = m.group(1);
-        String usd = roundDecimalString(extractJsonNumber(body, "usd"));
-        String rub = roundDecimalString(extractJsonNumber(body, "rub"));
-        if (usd.isEmpty() && rub.isEmpty()) return;
+        double usdVal = parseDoubleSafe(extractJsonNumber(body, "usd"));
+        double rubVal = parseDoubleSafe(extractJsonNumber(body, "rub"));
+        double chgVal = parseDoubleSafe(extractJsonNumber(body, "usd_24h_change"));
+        if (usdVal <= 0 && rubVal <= 0) return;
         sb.append(label).append(": ");
-        if (!usd.isEmpty()) sb.append('$').append(usd);
-        if (!rub.isEmpty()) sb.append(" / ").append(rub).append(" RUB");
+        if (usdVal > 0) sb.append('$').append(formatAdaptivePrice(usdVal));
+        if (rubVal > 0) sb.append(" / ").append(formatAdaptivePrice(rubVal)).append(" RUB");
+        if (Double.isFinite(chgVal) && chgVal > -100.0 && chgVal < 1000.0 && !extractJsonNumber(body, "usd_24h_change").isEmpty()) {
+            sb.append(String.format(Locale.US, " (24ч: %+.2f%%)", chgVal));
+        }
         sb.append(". ");
     }
 
@@ -658,9 +918,19 @@ public final class ColgramAiWebSearch {
         }
     }
 
+    public static String formatAdaptivePrice(double val) {
+        if (!Double.isFinite(val)) return "";
+        double abs = Math.abs(val);
+        if (abs >= 100.0) return String.format(Locale.US, "%.2f", val);
+        if (abs >= 1.0) return String.format(Locale.US, "%.2f", val);
+        if (abs >= 0.01) return String.format(Locale.US, "%.4f", val).replaceAll("0+$", "").replaceAll("\\.$", "");
+        if (abs >= 0.0001) return String.format(Locale.US, "%.6f", val).replaceAll("0+$", "").replaceAll("\\.$", "");
+        return String.format(Locale.US, "%.8f", val).replaceAll("0+$", "").replaceAll("\\.$", "");
+    }
+
     private static String roundDecimalString(String raw) {
         double v = parseDoubleSafe(raw);
-        return v > 0 ? formatMoney2(v) : raw;
+        return v > 0 ? formatAdaptivePrice(v) : raw;
     }
 
     private static String formatMoney2(double val) {
@@ -674,9 +944,110 @@ public final class ColgramAiWebSearch {
         return String.format(Locale.US, "%.4f", val).replaceAll("0+$", "").replaceAll("\\.$", "");
     }
 
-    private static String extractJsonNumber(String block, String key) {
-        Matcher m = Pattern.compile("\"" + Pattern.quote(key) + "\"\\s*:\\s*([0-9]+(?:\\.[0-9]+)?)").matcher(block);
+    static String extractJsonNumber(String block, String key) {
+        Matcher m = Pattern.compile("\"" + Pattern.quote(key) + "\"\\s*:\\s*(-?[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)").matcher(block);
         return m.find() ? m.group(1) : "";
+    }
+
+    private static String extractJsonStringOrNumber(String block, String key) {
+        Matcher m = Pattern.compile("\"" + Pattern.quote(key) + "\"\\s*:\\s*\"?(-?[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)\"?").matcher(block);
+        return m.find() ? m.group(1) : "";
+    }
+
+    public static String extractWeatherCity(String query) {
+        if (query == null) return "";
+        String s = cleanSearchQuery(query)
+                .replaceAll("(?iu)(?:^|\\s)(?:погода|погоды|погоду|погоде|прогноз|температура|какая|сейчас|сегодня|завтра|на завтра|в городе|г\\.|в|во|weather|forecast|today|tomorrow|in)(?=\\s|$)", " ")
+                .replaceAll("[?!.,]+", " ")
+                .replaceAll("\\s+", " ").trim();
+        if (s.isEmpty()) return "";
+        String low = s.toLowerCase(Locale.ROOT);
+        if (low.equals("питер") || low.equals("питере") || low.equals("спб") || low.startsWith("санкт-петербург")) return "Санкт-Петербург";
+        if (low.startsWith("москв")) return "Москва";
+        if (low.startsWith("казан")) return "Казань";
+        if (low.startsWith("новосибирск")) return "Новосибирск";
+        if (low.startsWith("екатеринбург") || low.equals("екб")) return "Екатеринбург";
+        if (low.startsWith("нижнем новгород") || low.startsWith("нижнего новгород")) return "Нижний Новгород";
+        if (low.startsWith("краснодар")) return "Краснодар";
+        if (low.startsWith("ростов")) return "Ростов-на-Дону";
+        if (low.startsWith("минск")) return "Минск";
+        if (low.startsWith("киев")) return "Киев";
+        if (low.startsWith("алмат")) return "Алматы";
+        if (low.startsWith("астан")) return "Астана";
+        if (low.startsWith("ташкент")) return "Ташкент";
+        if (low.startsWith("дуба")) return "Дубай";
+        if (low.startsWith("стамбул")) return "Стамбул";
+        if (low.startsWith("лондон")) return "Лондон";
+        // Strip Russian prepositional ending -е for other single-word cities >= 5 chars (e.g. "Самаре" -> "Самара", "Омске" -> "Омск").
+        if (!s.contains(" ") && s.length() >= 5 && low.endsWith("е") && !low.endsWith("ье")) {
+            return s.substring(0, s.length() - 1);
+        }
+        return s;
+    }
+
+    private static List<SearchHit> fetchLiveWeatherHits(String rawQuery) {
+        String city = extractWeatherCity(rawQuery);
+        if (city.isEmpty()) return Collections.emptyList();
+        String geoJson = fetchTextWithTtl(
+                "https://geocoding-api.open-meteo.com/v1/search?name=" + urlEncode(city) + "&count=1&language=ru&format=json",
+                null, CACHE_TTL_SEARCH_MS);
+        if (geoJson == null || geoJson.isEmpty()) return Collections.emptyList();
+        double lat = parseDoubleSafe(extractJsonNumber(geoJson, "latitude"));
+        double lon = parseDoubleSafe(extractJsonNumber(geoJson, "longitude"));
+        String name = matchGroup1(JSON_PAGE_TITLE, geoJson);
+        if (name.isEmpty()) {
+            Matcher nm = Pattern.compile("\"name\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"").matcher(geoJson);
+            if (nm.find()) name = unescapeJsonString(nm.group(1));
+        }
+        if (!Double.isFinite(lat) || !Double.isFinite(lon) || (lat == 0 && lon == 0)) {
+            return Collections.emptyList();
+        }
+        String fcUrl = String.format(Locale.US,
+                "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f&current=temperature_2m,apparent_temperature,relative_humidity_2m,wind_speed_10m,weather_code&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max&forecast_days=2&timezone=auto",
+                lat, lon);
+        String fcJson = fetchTextWithTtl(fcUrl, null, CACHE_TTL_NEWS_MS);
+        SearchHit wh = parseOpenMeteoWeatherJson(fcJson, name.isEmpty() ? city : name);
+        return wh == null ? Collections.emptyList() : Collections.singletonList(wh);
+    }
+
+    public static SearchHit parseOpenMeteoWeatherJson(String json, String cityLabel) {
+        if (json == null || json.isEmpty()) return null;
+        int curIdx = json.indexOf("\"current\"");
+        if (curIdx < 0) return null;
+        String curSlice = json.substring(curIdx, Math.min(json.length(), curIdx + 360));
+        String tNow = extractJsonNumber(curSlice, "temperature_2m");
+        if (tNow.isEmpty()) return null;
+        String tFeel = extractJsonNumber(curSlice, "apparent_temperature");
+        String hum = extractJsonNumber(curSlice, "relative_humidity_2m");
+        String wind = extractJsonNumber(curSlice, "wind_speed_10m");
+        String codeStr = extractJsonNumber(curSlice, "weather_code");
+        int wmo = -1;
+        try { if (!codeStr.isEmpty()) wmo = Integer.parseInt(codeStr); } catch (Throwable ignored) {}
+        String desc = wmoCodeToRu(wmo);
+        StringBuilder sb = new StringBuilder();
+        sb.append(cityLabel).append(": ").append(tNow).append("°C");
+        if (!tFeel.isEmpty()) sb.append(" (ощущается как ").append(tFeel).append("°C)");
+        if (!desc.isEmpty()) sb.append(", ").append(desc);
+        if (!hum.isEmpty()) sb.append(", влажность ").append(hum).append('%');
+        if (!wind.isEmpty()) sb.append(", ветер ").append(wind).append(" км/ч");
+        sb.append('.');
+        SearchHit h = new SearchHit("Погода: " + cityLabel, "https://open-meteo.com/", sb.toString(), "Live Weather");
+        h.pageExcerpt = sb.toString();
+        return h;
+    }
+
+    private static String wmoCodeToRu(int code) {
+        if (code == 0) return "ясно";
+        if (code == 1 || code == 2) return "переменная облачность";
+        if (code == 3) return "пасмурно";
+        if (code == 45 || code == 48) return "туман";
+        if (code >= 51 && code <= 57) return "морось";
+        if (code >= 61 && code <= 67) return "дождь";
+        if (code >= 71 && code <= 77) return "снег";
+        if (code >= 80 && code <= 82) return "ливень";
+        if (code >= 85 && code <= 86) return "снегопад";
+        if (code >= 95) return "гроза";
+        return "";
     }
 
     public static List<SearchHit> parseBingRssXml(String xml, int limit) {
@@ -697,18 +1068,42 @@ public final class ColgramAiWebSearch {
     public static List<SearchHit> parseWikipediaGeneratorJson(String jsonText, String wikiHost, int limit) {
         List<SearchHit> results = new ArrayList<>();
         if (jsonText == null || jsonText.isEmpty()) return results;
-        Matcher m = WIKI_GEN_BLOCK.matcher(jsonText);
-        while (m.find() && results.size() < limit) {
-            String title = unescapeJsonString(m.group(1)).trim();
-            String extract = cleanHtmlText(unescapeJsonString(m.group(2)));
-            String url = unescapeJsonString(m.group(3)).trim();
-            if (title.isEmpty()) continue;
-            if (url.isEmpty()) {
-                url = "https://" + wikiHost + "/wiki/" + urlEncode(title.replace(' ', '_'));
+        // Key-order independent page object scan inside "pages": { ... }
+        Matcher pm = JSON_PAGES_OBJ.matcher(jsonText);
+        int start = pm.find() ? pm.end() : 0;
+        int pos = start;
+        while (pos < jsonText.length() && results.size() < limit) {
+            int objStart = jsonText.indexOf('{', pos);
+            if (objStart < 0) break;
+            int depth = 0;
+            int objEnd = -1;
+            boolean inStr = false;
+            for (int i = objStart; i < jsonText.length(); i++) {
+                char c = jsonText.charAt(i);
+                if (c == '\\' && inStr) { i++; continue; }
+                if (c == '"') inStr = !inStr;
+                else if (!inStr) {
+                    if (c == '{') depth++;
+                    else if (c == '}') {
+                        depth--;
+                        if (depth == 0) { objEnd = i; break; }
+                    }
+                }
             }
-            SearchHit hit = new SearchHit(title + " — Википедия", url, extract, "Wikipedia");
-            hit.pageExcerpt = extract;
-            results.add(hit);
+            if (objEnd < 0) break;
+            String block = jsonText.substring(objStart, objEnd + 1);
+            String title = matchGroup1(JSON_PAGE_TITLE, block).trim();
+            String extract = cleanHtmlText(matchGroup1(JSON_PAGE_EXTRACT, block));
+            String url = matchGroup1(JSON_PAGE_FULLURL, block).trim();
+            if (!title.isEmpty() && (!extract.isEmpty() || !url.isEmpty())) {
+                if (url.isEmpty()) {
+                    url = "https://" + wikiHost + "/wiki/" + urlEncode(title.replace(' ', '_'));
+                }
+                SearchHit hit = new SearchHit(title + " — Википедия", url, extract, "Wikipedia");
+                hit.pageExcerpt = extract;
+                results.add(hit);
+            }
+            pos = objEnd + 1;
         }
         return results;
     }
@@ -754,12 +1149,21 @@ public final class ColgramAiWebSearch {
     public static List<SearchHit> parseDuckDuckGoLite(String html, int limit) {
         List<SearchHit> results = new ArrayList<>();
         if (html == null || html.isEmpty()) return results;
-        Matcher m = DDG_LITE_LINK.matcher(html);
-        while (m.find() && results.size() < limit) {
-            String href = unwrapDuckDuckGoHref(unescapeHtml(m.group(1)));
-            String title = cleanHtmlText(m.group(2));
+        Matcher m1 = DDG_LITE_LINK_CLS_FIRST.matcher(html);
+        while (m1.find() && results.size() < limit) {
+            String href = unwrapDuckDuckGoHref(unescapeHtml(m1.group(1)));
+            String title = cleanHtmlText(m1.group(2));
             if (title.isEmpty() || href.isEmpty()) continue;
             results.add(new SearchHit(title, href, "", "DuckDuckGo Lite"));
+        }
+        if (results.isEmpty()) {
+            Matcher m2 = DDG_LITE_LINK_HREF_FIRST.matcher(html);
+            while (m2.find() && results.size() < limit) {
+                String href = unwrapDuckDuckGoHref(unescapeHtml(m2.group(1)));
+                String title = cleanHtmlText(m2.group(2));
+                if (title.isEmpty() || href.isEmpty()) continue;
+                results.add(new SearchHit(title, href, "", "DuckDuckGo Lite"));
+            }
         }
         return results;
     }
@@ -863,7 +1267,8 @@ public final class ColgramAiWebSearch {
         Matcher pm = PARAGRAPH_SPLIT.matcher(body);
         while (pm.find() && sb.length() < maxChars) {
             String line = cleanHtmlText(pm.group(1));
-            if (line.length() < 36 || isBoilerplateNoise(line)) continue;
+            boolean hasMetric = line.length() >= 8 && line.matches(".*(?:[0-9]|\\$|€|₽|%|USD|RUB|EUR|TON|BTC|ETH|°C).*");
+            if ((line.length() < 36 && !hasMetric) || isBoilerplateNoise(line)) continue;
             if (sb.length() > 0) sb.append('\n');
             sb.append(line);
         }
@@ -881,11 +1286,83 @@ public final class ColgramAiWebSearch {
         return res;
     }
 
+    private static boolean isStructuredLiveSource(SearchHit hit) {
+        return hit != null && ("Live Market".equals(hit.source) || "Live FX".equals(hit.source)
+                || "Live News".equals(hit.source) || "Live Weather".equals(hit.source)
+                || "Calculator".equals(hit.source));
+    }
+
+    private static final String[] LYRICS_SPAM_MARKERS = {
+            "detkisait.ru", "text-pesni", "teksty-pesen", "genius.com", "azlyrics.com",
+            "amdm.ru", "megalyrics", "txtsong", "musixmatch", "pesni.guru", "karaoke.ru"
+    };
+    private static final Set<String> QUERY_STOP_WORDS = new java.util.HashSet<>(java.util.Arrays.asList(
+            "что", "как", "где", "когда", "кто", "это", "или", "для", "про", "при", "под", "над",
+            "все", "всё", "мне", "мой", "твой", "его", "ее", "её", "их", "есть", "быть", "дай",
+            "скажи", "покажи", "найди", "напиши", "подскажи", "сегодня", "сейчас", "актуальный",
+            "актуальная", "актуальное", "текущий", "новый", "последний", "the", "and", "for", "with"
+    ));
+
+    public static List<SearchHit> filterAndRankHits(List<SearchHit> hits, String cleanedQuery, String rawQuery) {
+        if (hits == null || hits.isEmpty()) return Collections.emptyList();
+        String rq = (rawQuery == null ? "" : rawQuery).toLowerCase(Locale.ROOT);
+        boolean wantsLyrics = rq.contains("песн") || rq.contains("текст песни") || rq.contains("аккорд") || rq.contains("lyrics");
+
+        List<String> qTerms = new ArrayList<>();
+        String[] parts = (cleanedQuery == null ? "" : cleanedQuery).toLowerCase(Locale.ROOT).split("[^a-zа-яё0-9]+");
+        for (String p : parts) {
+            if (p.length() >= 2 && !QUERY_STOP_WORDS.contains(p)) {
+                qTerms.add(p.length() >= 5 ? p.substring(0, 4) : p);
+            }
+        }
+
+        final class ScoredHit {
+            final SearchHit hit;
+            final int score;
+            final int origIdx;
+            ScoredHit(SearchHit h, int s, int idx) { this.hit = h; this.score = s; this.origIdx = idx; }
+        }
+        List<ScoredHit> scored = new ArrayList<>();
+        for (int i = 0; i < hits.size(); i++) {
+            SearchHit hit = hits.get(i);
+            if (isLowQualityHit(hit)) continue;
+            if (!isStructuredLiveSource(hit) && !wantsLyrics) {
+                String uLow = hit.url.toLowerCase(Locale.ROOT);
+                boolean isLyricsJunk = false;
+                for (String m : LYRICS_SPAM_MARKERS) {
+                    if (uLow.contains(m)) { isLyricsJunk = true; break; }
+                }
+                if (isLyricsJunk) continue;
+            }
+            if (isStructuredLiveSource(hit)) {
+                scored.add(new ScoredHit(hit, 1000 - i, i));
+                continue;
+            }
+            String titleLow = hit.title.toLowerCase(Locale.ROOT);
+            String bodyLow = (hit.snippet + " " + hit.pageExcerpt).toLowerCase(Locale.ROOT);
+            int overlap = 0;
+            for (String qt : qTerms) {
+                if (titleLow.contains(qt)) overlap += 3;
+                else if (bodyLow.contains(qt)) overlap += 1;
+            }
+            // Drop zero-overlap generic search noise (e.g. "Мама, дай пять!" for TON coin queries!).
+            if (!qTerms.isEmpty() && overlap == 0 && !"Wikipedia".equals(hit.source)) {
+                continue;
+            }
+            scored.add(new ScoredHit(hit, overlap, i));
+        }
+        Collections.sort(scored, (a, b) -> {
+            int cmp = Integer.compare(b.score, a.score);
+            return cmp != 0 ? cmp : Integer.compare(a.origIdx, b.origIdx);
+        });
+        List<SearchHit> out = new ArrayList<>(scored.size());
+        for (ScoredHit sh : scored) out.add(sh.hit);
+        return out;
+    }
+
     public static boolean isLowQualityHit(SearchHit hit) {
         if (hit == null) return true;
-        if ("Live Market".equals(hit.source) || "Live FX".equals(hit.source)
-                || "Live News".equals(hit.source) || "Calculator".equals(hit.source)
-                || "Wikipedia".equals(hit.source)) {
+        if (isStructuredLiveSource(hit) || "Wikipedia".equals(hit.source)) {
             return false;
         }
         String urlLow = hit.url.toLowerCase(Locale.ROOT);
@@ -956,7 +1433,12 @@ public final class ColgramAiWebSearch {
         for (int i = 0; i < hits.size() && sb.length() < cap; i++) {
             SearchHit h = hits.get(i);
             if (h == null) continue;
-            String body = !h.pageExcerpt.isEmpty() ? h.pageExcerpt : h.snippet;
+            String body;
+            if (!h.snippet.isEmpty() && !h.pageExcerpt.isEmpty() && !h.pageExcerpt.contains(h.snippet)) {
+                body = h.snippet + " " + h.pageExcerpt;
+            } else {
+                body = !h.pageExcerpt.isEmpty() ? h.pageExcerpt : h.snippet;
+            }
             if (body.isEmpty()) body = h.title;
             int remaining = cap - sb.length();
             if (remaining < 48) break;
@@ -1169,12 +1651,20 @@ public final class ColgramAiWebSearch {
                 }
                 conn = (HttpURLConnection) url.openConnection(effectiveProxy);
                 conn.setInstanceFollowRedirects(false);
+                // Set timeouts BEFORE ColgramPinnedConnection.create() so the copied connection inherits them!
+                conn.setRequestMethod("GET");
+                conn.setConnectTimeout(SEARCH_CONNECT_TIMEOUT_MS);
+                conn.setReadTimeout(SEARCH_READ_TIMEOUT_MS);
                 if (conn instanceof HttpsURLConnection) {
                     InetAddress via = null;
-                    try {
-                        via = ColgramDohResolver.resolveOrNull(url.getHost());
-                    } catch (Throwable ignored) {}
-                    if (via != null || effectiveProxy.type() == Proxy.Type.SOCKS) {
+                    if (effectiveProxy.type() != Proxy.Type.SOCKS) {
+                        try {
+                            via = ColgramDohResolver.resolveOrNull(url.getHost());
+                        } catch (Throwable ignored) {}
+                    }
+                    boolean hasSysVpn = false;
+                    try { hasSysVpn = ColgramDpiBypass.activeSystemDpiVpn() != null; } catch (Throwable ignored) {}
+                    if (via != null || effectiveProxy.type() == Proxy.Type.SOCKS || hasSysVpn) {
                         conn = ColgramPinnedConnection.create((HttpsURLConnection) conn, url, via, effectiveProxy);
                     } else if (ColgramLocalTranslator.shouldFailClosedWhenUnpinned(via, effectiveProxy)) {
                         conn.disconnect();
@@ -1187,11 +1677,11 @@ public final class ColgramAiWebSearch {
                         return "";
                     }
                 }
-                conn.setRequestMethod("GET");
                 conn.setConnectTimeout(SEARCH_CONNECT_TIMEOUT_MS);
                 conn.setReadTimeout(SEARCH_READ_TIMEOUT_MS);
                 conn.setRequestProperty("User-Agent", ColgramPolymorphicStealth.pickBrowserUserAgent());
                 conn.setRequestProperty("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,application/json;q=0.8,*/*;q=0.7");
+                conn.setRequestProperty("Accept-Language", "ru-RU,ru;q=0.9,en;q=0.8");
                 int code = conn.getResponseCode();
                 if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
                     String loc = conn.getHeaderField("Location");

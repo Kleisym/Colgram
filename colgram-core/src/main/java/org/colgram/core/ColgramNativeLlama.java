@@ -16,12 +16,7 @@ public final class ColgramNativeLlama {
 
     static {
         try {
-            // ARM64 libcolgram_llama.so links OpenMP (libomp.so); preload explicitly on older Android linkers.
-            try {
-                System.loadLibrary("omp");
-            } catch (UnsatisfiedLinkError | SecurityException ignored) {
-                // x86_64 builds do not require libomp.so
-            }
+            // Pure-NEXUS v39.0 ECLIPSE uses NexusSpinPool (zero OpenMP dependency); libomp.so stays packaged for ABI compat.
             System.loadLibrary("colgram_llama");
             libraryLoaded = true;
         } catch (UnsatisfiedLinkError | SecurityException t) {

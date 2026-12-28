@@ -238,7 +238,10 @@ class Cg30ArchivePinContractsTest(unittest.TestCase):
         self.assertIn('"colgramLocalPins_f1"', mc)
         self.assertIn('"colgramLocalPinsMigratedV2"', mc)
         self.assertIn('.remove("colgramLocalPins")', mc)
-        self.assertNotIn('getString("colgramLocalPins"', mc)
+        self.assertEqual(1, mc.count('getString("colgramLocalPins"'))
+        migrate_fn = _extract_method(mc, "private void colgramEnsureLocalPinsMigratedLocked()")
+        self.assertIn('getString("colgramLocalPins", "")', migrate_fn)
+        self.assertIn('putString("colgramLocalPins_f0",', migrate_fn)
         self.assertNotIn('putString("colgramLocalPins"', mc)
         # perf #1 compatibility preserved verbatim
         self.assertIn("synchronized (colgramLocalPinsLock) {\n            colgramCachedLocalPins = null;\n        }", mc)
@@ -265,6 +268,7 @@ class Cg30ArchivePinContractsTest(unittest.TestCase):
         self.assertNotIn("if (error != null && pin) {", pin_dialog_fn)
         self.assertIn("colgramSetLocalPin(pinFolderId, dialogId, true);", pin_dialog_fn)
         self.assertIn("colgramSetLocalPin(folderId, dialogId, true);", pin_dialog_fn)
+        self.assertNotIn("else if (taskId != -1 && colgramPinLocalOnly)", pin_dialog_fn)
         # CG24 S2 Pass-2 markers preserved
         self.assertIn("// Colgram S2: clear local pin on server success", pin_dialog_fn)
         self.assertIn(
@@ -278,29 +282,42 @@ class Cg30ArchivePinContractsTest(unittest.TestCase):
         self.assertIn("colgramReapplyLocalPinsForFolder(1);", reapply_fn)
 
         reapply_folder_fn = _extract_method(mc, "private void colgramReapplyLocalPinsForFolder(int folderId)")
-        self.assertIn("serverPinnedCount >= serverCap", reapply_folder_fn)
-        self.assertIn("sd.folder_id == folderId", reapply_folder_fn)
+        self.assertIn("COLGRAM_CG78_REAPPLY_NO_WIPE = 1", reapply_folder_fn)
+        self.assertIn("d.folder_id == folderId", reapply_folder_fn)
         self.assertIn("colgramIsDialogUnknown(id)", reapply_folder_fn)
         self.assertIn("if (minServerPinned != Integer.MAX_VALUE && minServerPinned <= k) {", reapply_folder_fn)
+        self.assertIn("getMessagesStorage().setDialogsPinned(repairedDids, repairedNums);", reapply_folder_fn)
 
         load_pinned_fn = _extract_method(mc, "public void loadPinnedDialogs(final int folderId,")
         self.assertIn("// Colgram S2: prune server-owned pins from colgramLocalPins", load_pinned_fn)
-        self.assertIn("if (!colgramIsBotUser && colgramServerPinnedCount < colgramCap)", load_pinned_fn)
-        self.assertIn("colgramClearLocalPin(localPinId);", load_pinned_fn)
+        self.assertIn("COLGRAM_CG78_LOAD_PINNED_NO_WIPE = 1", load_pinned_fn)
+        self.assertNotIn("if (!colgramIsBotUser && colgramServerPinnedCount < colgramCap)", load_pinned_fn)
+        self.assertIn("unpinAllDialogsExceptNew(colgramKeepPinnedIds, folderId);", load_pinned_fn)
         self.assertIn("colgramIsDialogUnknown(localPinId)", load_pinned_fn)
 
-        save_order_fn = _extract_method(mc, "private void colgramSaveLocalPinOrder(int folderId, ArrayList<Long> orderedDids)")
+        save_order_fn = _extract_method(mc, "private void colgramSaveLocalPinOrder(int folderId, ArrayList<Long> orderedDids, java.util.Set<Long> serverOrderIds)")
         self.assertIn("// Colgram S2: overflow-only local pin order", save_order_fn)
         self.assertIn("colgramLocalPinIds(normFolder)", save_order_fn)
         self.assertIn("colgramPersistLocalPins(normFolder, updated);", save_order_fn)
+        self.assertIn("!serverOrderIds.contains(id)", save_order_fn)
         self.assertNotIn("d.folder_id != folderId", save_order_fn)
 
-        # --- Fix 5: reorderPinnedDialogs archive cap & no promotion of local/wrong-folder/unknown dialogs ---
+        # --- Fix 5: reorderPinnedDialogs archive cap & promote valid dialogs + exact serverOrderIds ---
         reorder_fn = _extract_method(mc, "public void reorderPinnedDialogs(int folderId,")
         self.assertIn("int serverPinCap = colgramServerPinCap(folderId);", reorder_fn)
         self.assertNotIn("int serverPinCap = getUserConfig().isPremium() ? 10 : 5;", reorder_fn)
         self.assertIn("if (dialog.folder_id != folderId || colgramIsDialogUnknown(dialog.id))", reorder_fn)
-        self.assertIn("!localOnlyPins.contains(dialog.id)", reorder_fn)
+        self.assertNotIn("!localOnlyPins.contains(dialog.id)", reorder_fn)
+        self.assertIn("colgramSaveLocalPinOrder(folderId, dids, colgramServerOrderIds);", reorder_fn)
+
+        # --- Fix 5b (CG78): SQLite & in-memory pin preservation + Undo + preview menu ---
+        self.assertIn("COLGRAM_CG78_KEEP_SQLITE_PIN = 1", ms)
+        self.assertIn("COLGRAM_CG78_PROC_DIALOGS_KEEP_PIN = 1", mc)
+        self.assertIn("COLGRAM_CG78_FILTERS_KEEP_PIN = 1", mc)
+        self.assertIn("COLGRAM_CG78_UNDO_RESTORE_PIN = 1", mc)
+        self.assertIn("COLGRAM_CG78_REAPPLY_PINS_BEFORE_PAUSE = 1", mc)
+        self.assertIn("if (filter != null && !isDialogPinned(dialog)) {", da)
+        self.assertNotIn("if (filter != null && isDialogPinned(dialog)) {", da)
 
         cap_fn = _extract_method(mc, "private int colgramServerPinCap(int folderId)")
         self.assertIn("folderId == 1", cap_fn)
@@ -340,8 +357,8 @@ class Cg30ArchivePinContractsTest(unittest.TestCase):
 
         # --- Fix 8: Custom folder pins (FilterCreateActivity, MessagesController, DialogsAdapter) ---
         self.assertNotIn("int serverPinCap = fragment.getUserConfig().isPremium() ? 10 : 5;", fc)
-        self.assertIn("messagesController.config.dialogFiltersPinnedLimitPremium.get()", fc)
-        self.assertIn("messagesController.config.dialogFiltersPinnedLimitDefault.get()", fc)
+        self.assertIn("messagesController.config.dialogFiltersChatsLimitPremium.get()", fc)
+        self.assertIn("messagesController.config.dialogFiltersChatsLimitDefault.get()", fc)
         self.assertIn("messagesController.colgramGetServerFolderPinCap()", fc)
 
         set_folder_fn = _extract_method(mc, "public void colgramSetFolderPinned(int filterId, LongSparseIntArray pinnedDialogs)")
@@ -351,7 +368,8 @@ class Cg30ArchivePinContractsTest(unittest.TestCase):
 
         apply_folder_fn = _extract_method(mc, "public void colgramApplyFolderLocalPins(DialogFilter filter)")
         self.assertIn("// Colgram S2: overflow-only apply folder pins", apply_folder_fn)
-        self.assertIn("boolean pruneNonSecret = !isBotUser && serverPinCount < serverCap;", apply_folder_fn)
+        self.assertIn("COLGRAM_CG78_FOLDER_APPLY_NO_PRUNE = 1", apply_folder_fn)
+        self.assertNotIn("boolean pruneNonSecret = !isBotUser && serverPinCount < serverCap;", apply_folder_fn)
         self.assertIn("boolean excludeArchived = (filter.flags & DIALOG_FILTER_FLAG_EXCLUDE_ARCHIVED) != 0;", apply_folder_fn)
         self.assertIn("if (excludeArchived && d != null && d.folder_id == 1)", apply_folder_fn)
 

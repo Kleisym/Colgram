@@ -1112,6 +1112,7 @@ public class ColgramProxyManager {
             lastAppliedLocalDpiPort = -1;
             lastApplyAt = 0L;
             colgramResetProxySignatureCached();
+            persistProxyEnabledStateAllAccounts(ctx, false);
             ensureLocalBaseRoute(ctx);
             proxySelectionStatus = "Прокси недоступен · переключено на локальный обход (NetPulse V2)";
             notifyProxySettingsChanged();
@@ -1864,20 +1865,66 @@ public class ColgramProxyManager {
         if (caps == null || !caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) {
             return false;
         }
-        int ownerClass = classifyVpnOwnerUid(caps);
-        if (ownerClass > 0) {
-            return true;
+        if (ColgramDpiBypass.isSubscriptionVpnActive() || isOwnWarpVpnActuallyOwned(appContext)) {
+            return false;
         }
+        int ownerClass = classifyVpnOwnerUid(caps);
         if (ownerClass < 0) {
             return false;
         }
-        // Fail-closed when ownerClass == 0 (redacted ownerUid <= 0 or API < 30):
-        // only claim ownership if Colgram holds a live, non-revoked own TUN/service.
-        if (hasOwnLiveNonRevokedTun(appContext)) {
-            return true;
-        }
         String st = ColgramCallSocksTunnel.systemDpiStatus(appContext);
-        return "running".equals(st) && ColgramDpiBypass.activeSystemDpiVpn() != null;
+        boolean sysDpiActive = ColgramDpiBypass.activeSystemDpiVpn() != null
+                || "starting".equals(st) || "running".equals(st) || "stopping".equals(st);
+        if (ownerClass > 0) {
+            return sysDpiActive;
+        }
+        // Fail-closed when ownerClass == 0 (redacted ownerUid <= 0 or API < 30):
+        // only claim ownership if Colgram holds a live, non-revoked System-DPI TUN/service.
+        return sysDpiActive && (hasOwnLiveNonRevokedTun(appContext)
+                || ("running".equals(st) && ColgramDpiBypass.activeSystemDpiVpn() != null));
+    }
+
+    public static void onSubscriptionVpnStateChanged(Context context, boolean active) {
+        final Context ctx = context != null ? context.getApplicationContext() : appContext;
+        if (ctx != null) appContext = ctx;
+        ColgramDpiBypass.setSubscriptionVpnActive(active);
+        invalidateSystemVpnCache();
+        ColgramDpiBypass.invalidateOverlayVpnCache();
+        if (active) {
+            if (isNetPulseV2()) {
+                try { org.colgram.core.net.MasqueH2Engine.setSuspendedForExternalVpn(true); } catch (Throwable ignored) {}
+                try { org.colgram.core.net.MasqueTlsDialer.setActivePhysicalNetwork(null, 0L); } catch (Throwable ignored) {}
+            }
+            if (ctx != null && shouldDetachLocalBaseForOverlay(ctx)) {
+                detachLocalBaseRouteForOverlay(ctx, "subscription-vpn-up");
+            }
+            executor.execute(() -> tgnetSoftResume("subscription-vpn-up"));
+        } else {
+            if (ctx != null && !hasSystemVpn(ctx) && !isWarpActivelyOwningRoute()) {
+                if (isNetPulseV2()) {
+                    try { org.colgram.core.net.MasqueH2Engine.setSuspendedForExternalVpn(false); } catch (Throwable ignored) {}
+                }
+                Runnable restore = () -> {
+                    if (!ColgramDpiBypass.isSubscriptionVpnActive() && !shouldDetachLocalBaseForOverlay(ctx)) {
+                        ensureLocalBaseRoute(ctx);
+                    }
+                    executor.execute(() -> tgnetSoftResume("subscription-vpn-down"));
+                };
+                if (mainHandler != null && Looper.myLooper() != Looper.getMainLooper()) {
+                    mainHandler.post(restore);
+                } else {
+                    restore.run();
+                }
+            }
+        }
+    }
+
+    private static void persistProxyEnabledStateAllAccounts(Context ctx, boolean enabled) {
+        if (ctx == null) return;
+        for (int account = 0; account < colgramAccountSlots; account++) {
+            ctx.getSharedPreferences(account == 0 ? "mainconfig" : "mainconfig" + account, Context.MODE_PRIVATE)
+                    .edit().putBoolean("proxy_enabled", enabled).apply();
+        }
     }
 
     private static final java.util.concurrent.ConcurrentHashMap<Network, android.net.NetworkCapabilities> CACHED_PHYSICAL_CAPS =
@@ -2162,6 +2209,9 @@ public class ColgramProxyManager {
             if (caps == null || !caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) {
                 return false;
             }
+            if (ColgramDpiBypass.isSubscriptionVpnActive()) {
+                return true;
+            }
             int ownerClass = classifyVpnOwnerUid(caps);
             if (ownerClass > 0) {
                 return false;
@@ -2198,7 +2248,9 @@ public class ColgramProxyManager {
                 updateTransportCapabilities(manager, null);
                 lastActiveNetworkHandle = -1L;
             }
-            org.colgram.core.net.MasqueH2Engine.setSuspendedForExternalVpn(false);
+            if (!ColgramDpiBypass.isSubscriptionVpnActive()) {
+                org.colgram.core.net.MasqueH2Engine.setSuspendedForExternalVpn(false);
+            }
             if (!ColgramWarpMasqueTunnel.isStartingOrUp() && !ColgramWarpTunnel.isUp()) {
                 org.colgram.core.net.MasqueH2Engine.setSuspendedForWarpTun(false);
             }
@@ -2515,7 +2567,8 @@ public class ColgramProxyManager {
                         if (thirdPartyVpnNow != lastThirdPartyVpnActive) {
                             initialNetworkSeen = true;
                             defaultNetworkLost = false;
-                            if (!thirdPartyVpnNow && !queryLiveThirdPartyVpn(manager)) {
+                            if (!thirdPartyVpnNow && !queryLiveThirdPartyVpn(manager)
+                                    && !ColgramDpiBypass.isSubscriptionVpnActive()) {
                                 // Live ConnectivityManager already confirms non-VPN: self-heal stale
                                 // lastThirdPartyVpnActive = true immediately and do NOT swallow this
                                 // physical recovery callback.
@@ -2701,7 +2754,8 @@ public class ColgramProxyManager {
                             boolean thirdPartyVpnNow = isThirdPartyVpnCaps(caps);
                             if (thirdPartyVpnNow != lastThirdPartyVpnActive) {
                                 initialNetworkSeen = true;
-                                if (!thirdPartyVpnNow && !queryLiveThirdPartyVpn(manager)) {
+                                if (!thirdPartyVpnNow && !queryLiveThirdPartyVpn(manager)
+                                        && !ColgramDpiBypass.isSubscriptionVpnActive()) {
                                     clearStaleThirdPartyVpnIfConfirmedOff();
                                     lastSystemVpnCheckedAtMs = 0L;
                                     lastSystemVpnResult = false;
@@ -5024,6 +5078,7 @@ public class ColgramProxyManager {
     }
 
     private static boolean isOwnSystemDpiActive(Context ctx) {
+        if (ColgramDpiBypass.isSubscriptionVpnActive()) return false;
         return ColgramDpiBypass.activeSystemDpiVpn() != null
                 || (ctx != null && (ColgramCallSocksTunnel.isSystemDpiStartingOrRunning(ctx)
                         || "stopping".equals(ColgramCallSocksTunnel.systemDpiStatus(ctx))));
@@ -5032,6 +5087,7 @@ public class ColgramProxyManager {
     private static boolean hasThirdPartyVpn(Context ctx) {
         Boolean testOvr = testExternalVpnOverride;
         if (testOvr != null) return testOvr;
+        if (ColgramDpiBypass.isSubscriptionVpnActive()) return true;
         if (ctx == null) return false;
         boolean sysVpn = hasSystemVpn(ctx);
         return hasThirdPartyVpnCached(!sysVpn && isOwnSystemDpiActive(ctx), sysVpn);
@@ -5040,6 +5096,7 @@ public class ColgramProxyManager {
     private static boolean hasThirdPartyVpnCached(boolean ownSystemDpi, boolean sysVpn) {
         Boolean testOvr = testExternalVpnOverride;
         if (testOvr != null) return testOvr;
+        if (ColgramDpiBypass.isSubscriptionVpnActive()) return true;
         if (ownSystemDpi) return false;
         return NetworkCallbackBridge.lastThirdPartyVpnActive || sysVpn;
     }
@@ -5698,12 +5755,24 @@ public class ColgramProxyManager {
             // dialing sessions intact and only soft-resume if stalled.
             if (!tgConnected) {
                 executor.execute(() -> {
+                    if (isNetPulseV2()) {
+                        try { org.colgram.core.net.MasqueH2Engine.onWakePulse(); } catch (Throwable ignored) {}
+                    }
                     if (!isTelegramConnected() && !ColgramDpiBypass.hasRecentRxWithin(5_000L)) {
                         tgnetSoftResume("system-dpi-transition");
                     }
                 });
             }
             return;
+        }
+        if (isNetPulseV2()) {
+            try {
+                org.colgram.core.net.MasqueH2Engine.onNetworkChanged(
+                        !defaultNetworkLost, ColgramDpiBypass.isCellularNetwork(), true);
+                if (!tgConnected) {
+                    org.colgram.core.net.MasqueH2Engine.onWakePulse();
+                }
+            } catch (Throwable ignored) {}
         }
         ColgramDpiBypass.closeAllActiveSessions();
         ColgramTelegramWsBridge.drainPrewarmedPool();
@@ -5733,10 +5802,22 @@ public class ColgramProxyManager {
     }
 
     public static boolean canUseLocalBypassForProxy(Context context, String host) {
-        return host != null && !host.isEmpty() && !isLoopbackHost(host)
-                && ColgramDpiBypass.isBound()
-                && !hasSystemVpn(context)
-                && !ColgramDpiBypass.isOverlayVpnActive();
+        if (host == null || host.isEmpty() || isLoopbackHost(host)) return false;
+        if (!ColgramDpiBypass.isBound() || hasSystemVpn(context) || ColgramDpiBypass.isOverlayVpnActive()) {
+            return false;
+        }
+        if (isNetPulseV2()) {
+            try {
+                return org.colgram.core.net.MasqueH2Engine.isConnected();
+            } catch (Throwable ignored) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    public static boolean canPreferLocalBypassOnly(Context context, String host) {
+        return !isNetPulseV2() && canUseLocalBypassForProxy(context, host);
     }
 
     private static boolean hasSystemVpn(Context context) {
@@ -8066,7 +8147,7 @@ public class ColgramProxyManager {
                 && canUseLocalBypassForProxy(appContext, item.address)
                 && (viaBypassRetry
                     || item.reachability == ProxyItem.Reachability.VIA_LOCAL_BYPASS
-                    || ColgramDpiBypass.isBound());
+                    || canPreferLocalBypassOnly(appContext, item.address));
         ColgramLocalTcpFront openedFront = null;
         if (forceBypass) {
             try {
@@ -11021,11 +11102,36 @@ public static void reportProxyFailure() {
         if (!isLoopbackFrontAlive(proxy)) return false;
         int clampedMs = Math.max(50, Math.min(1_500, timeoutMs));
         if (proxy.type == 2) {
-            if (proxy.address == null || proxy.address.trim().isEmpty() || proxy.port <= 0) return false;
-            return testProxy(proxy.address, proxy.port, clampedMs) >= 0;
+            if (proxy.address == null || proxy.address.trim().isEmpty()) return false;
+            String webAddr = proxy.address.trim();
+            if (webAddr.startsWith("wss://")) webAddr = webAddr.substring(6);
+            else if (webAddr.startsWith("ws://")) webAddr = webAddr.substring(5);
+            else if (webAddr.startsWith("https://")) webAddr = webAddr.substring(8);
+            int slash = webAddr.indexOf('/');
+            String hostOnly = slash > 0 ? webAddr.substring(0, slash) : webAddr;
+            int effectivePort = proxy.port > 0 ? proxy.port : 443;
+            int colon = hostOnly.lastIndexOf(':');
+            if (colon > 0 && hostOnly.indexOf(']') < colon) {
+                try {
+                    int parsed = Integer.parseInt(hostOnly.substring(colon + 1));
+                    if (parsed > 0 && parsed <= 65535) {
+                        effectivePort = parsed;
+                        hostOnly = hostOnly.substring(0, colon);
+                    }
+                } catch (NumberFormatException ignored) {}
+            }
+            if (hostOnly.isEmpty()) return false;
+            return testProxy(hostOnly, effectivePort, clampedMs) >= 0;
         }
         if (proxy.reachability == ProxyItem.Reachability.VIA_LOCAL_BYPASS) {
             if (!ColgramDpiBypass.isBound()) return false;
+            if (isNetPulseV2()) {
+                try {
+                    if (!org.colgram.core.net.MasqueH2Engine.isConnected()) return false;
+                } catch (Throwable ignored) {
+                    return false;
+                }
+            }
             int loopbackPort = proxy.baseFront != null && proxy.baseFront.port() > 0
                     ? proxy.baseFront.port()
                     : ColgramDpiBypass.activePort();
@@ -11103,9 +11209,10 @@ public static void reportProxyFailure() {
                 fastProxyProbeFailures.set(1);
                 fails = 1;
             }
-            if (fails < 2) {
+            int requiredFails = (!ColgramConfig.isAutoProxyEnabled() && !active.autoSelected) ? 3 : 2;
+            if (fails < requiredFails) {
                 Log.i(TAG, "active proxy " + active.address + ":" + active.port
-                        + " failed 1 fast probe on " + reason + "; awaiting second failure before failover");
+                        + " failed " + fails + "/" + requiredFails + " fast probe(s) on " + reason);
                 return;
             }
             fastProxyProbeFailures.set(0);
@@ -11158,6 +11265,7 @@ public static void reportProxyFailure() {
                     if (currentActiveProxy != active || isWarpActivelyOwningRoute()) return;
                     currentActiveProxy = null;
                     lastAppliedLocalDpiPort = -1;
+                    persistProxyEnabledStateAllAccounts(ctx, false);
                     ensureLocalBaseRoute(ctx);
                     proxySelectionStatus = "Прокси недоступен · переключено на локальный обход (WSS/DPI)";
                     notifyProxySettingsChanged();
@@ -11540,9 +11648,10 @@ public static void reportProxyFailure() {
         final long routeEpoch;
         long deadline;
         boolean graceDrainExtended = false;
-        final long network = networkProbeEpoch.get();
+        long network = networkProbeEpoch.get();
         final long started = SystemClock.elapsedRealtime();
         final ProxyItem requested;
+        final boolean explicit;
         final java.util.Set<ProxyItem> nativeAttempted = new java.util.HashSet<>();
         final java.util.Set<ProxyItem> guestAttempted = new java.util.HashSet<>();
         final java.util.Set<ProxyItem> protocolTargets = new java.util.HashSet<>();
@@ -11568,9 +11677,14 @@ public static void reportProxyFailure() {
         volatile long lastSortAt;
 
         ProxySelection(long token, long routeEpoch, ProxyItem requested) {
+            this(token, routeEpoch, requested, true);
+        }
+
+        ProxySelection(long token, long routeEpoch, ProxyItem requested, boolean explicit) {
             this.token = token;
             this.routeEpoch = routeEpoch;
             this.requested = requested;
+            this.explicit = explicit;
             this.deadline = started + PROXY_SELECTION_TIMEOUT_MS;
             // Allow isolated 5-lane :colgram_proxy_probe (with true IPC CANCEL + bypass-first)
             // for MTProto/SOCKS5 selection even when logged in so selectPublicProxy never piles
@@ -11583,6 +11697,7 @@ public static void reportProxyFailure() {
             token = -1L;
             routeEpoch = -1L;
             requested = null;
+            explicit = false;
             deadline = started + (manualCatalogScanRequested ? MANUAL_CATALOG_CHECK_WINDOW_MS : BACKGROUND_PROXY_CHECK_WINDOW_MS);
             guestEligible = true;
             catalogOnly = true;
@@ -11972,8 +12087,8 @@ public static void reportProxyFailure() {
 
     static boolean shouldPreferBypassForBackgroundProbe(ProxyItem candidate, long probeNetworkEpoch) {
         if (candidate == null) return false;
-        boolean localBypassReady = ColgramDpiBypass.isBound()
-                && canUseLocalBypassForProxy(appContext, candidate.address);
+        if (isNetPulseV2()) return false;
+        boolean localBypassReady = canPreferLocalBypassOnly(appContext, candidate.address);
         return shouldPreferBypassForProtocolProbe(candidate, probeNetworkEpoch, localBypassReady);
     }
 
@@ -11997,7 +12112,8 @@ public static void reportProxyFailure() {
     private static boolean startBackgroundGuestProbe(ProxySelection selection, ProxyItem source, ProxyItem candidate) {
         final String endpoint = probeEndpoint(candidate);
         final boolean hadDirectTcp = candidate.reachability == ProxyItem.Reachability.DIRECT;
-        final boolean preferBypass = shouldPreferBypassForBackgroundProbe(candidate, selection.network);
+        final boolean preferBypass = (selection.requested == null || !isNetPulseV2())
+                && shouldPreferBypassForBackgroundProbe(candidate, selection.network);
         final boolean allowBypassHop = allowLocalBypassInCurrentCatalogScan();
         final ColgramGuestProxyProbe.RouteResult routeCallback = (time, reason, viaLocalBypass) -> {
                     if (backgroundProxySelection != selection) return;
@@ -12160,6 +12276,14 @@ public static void reportProxyFailure() {
             finishBackgroundProxyCheck(backgroundProxySelection, BACKGROUND_PROXY_BUSY_RETRY_MS);
         }
         cancelProxySelection();
+        final boolean hadSubVpn = ColgramDpiBypass.isSubscriptionVpnActive();
+        final String sysDpiSt = ColgramCallSocksTunnel.systemDpiStatus(ctx);
+        final boolean hadSysDpi = ColgramDpiBypass.activeSystemDpiVpn() != null
+                || "running".equals(sysDpiSt) || "starting".equals(sysDpiSt);
+        final boolean hadWarpToStop = explicit && (ColgramConfig.isWarpEnabled()
+                || ColgramWarpTunnel.isUp()
+                || ColgramWarpTunnel.isReconnecting());
+        final boolean hadOverlayToStop = explicit && (hadWarpToStop || hadSubVpn || hadSysDpi);
         if (explicit) {
             ColgramConfig.setAutoProxyEnabled(false);
             ColgramConfig.setDcRemapEnabled(false);
@@ -12168,12 +12292,9 @@ public static void reportProxyFailure() {
             ColgramDpiBypass.startImmediately();
             dcRemapItem = null;
             ColgramDcRemap.stop();
-            boolean stoppingWarpForProxy = ColgramConfig.isWarpEnabled()
-                    || ColgramWarpTunnel.isUp()
-                    || ColgramWarpTunnel.isReconnecting();
             ColgramConfig.setWarpEnabled(false);
             ColgramWarpTunnel.cancelPendingStart();
-            if (stoppingWarpForProxy) {
+            if (hadOverlayToStop) {
                 selfInitiatedWarpStopRouteEpoch = routeEpoch;
                 selfInitiatedWarpStopSuppressUntilMs = safeClockMs() + SELF_WARP_STOP_EPOCH_SUPPRESS_MS;
             }
@@ -12183,21 +12304,56 @@ public static void reportProxyFailure() {
                         .getMethod("stopProfile", Context.class, String.class)
                         .invoke(null, ctx, ColgramSubscriptionStore.profileLocation(ctx));
             } catch (Throwable ignored) { }
-            executor.execute(() -> {
-                if (ColgramRouteEpoch.isCurrent(routeEpoch)) ColgramWarpTunnel.bringDown(ctx);
-            });
+            // Keep the old saved identity, but release a stale active route while checking.
+            disableProxy(ctx);
+            setUserProxyDisabled(false);
+        } else {
+            // Cold-start restore: never wipe persisted proxy_enabled=true before verification finishes.
+            ProxyItem old = currentActiveProxy;
+            currentActiveProxy = null;
+            lastAppliedLocalDpiPort = -1;
+            lastApplyAt = 0L;
+            if (old != null && old.baseFront != null) { old.baseFront.close(); old.baseFront = null; }
         }
-        // Keep the old saved identity, but release a stale active route while checking.
-        disableProxy(ctx);
-        setUserProxyDisabled(false);
-        ProxySelection selection = new ProxySelection(proxySelectionGate.begin(), routeEpoch, requested);
+        final ProxySelection selection = new ProxySelection(proxySelectionGate.begin(), routeEpoch, requested, explicit);
         proxySelection = selection;
-        proxySelectionStatus = "Проверяю прокси (до 25 с)";
+        proxySelectionStatus = hadOverlayToStop ? "Останавливаю VPN…" : "Проверяю прокси (до 25 с)";
         selection.timeout = () -> finishProxySelection(selection, null,
                 "Рабочий прокси не найден за 25 с; прокси выключен");
         selection.tick = () -> proxySelectionTick(selection);
         mainHandler.postDelayed(selection.timeout, PROXY_SELECTION_TIMEOUT_MS);
         notifyProxySettingsChanged();
+        if (hadOverlayToStop) {
+            executor.execute(() -> {
+                if (!ColgramRouteEpoch.isCurrent(routeEpoch)) return;
+                if (hadWarpToStop) {
+                    try { ColgramWarpTunnel.bringDown(ctx); } catch (Throwable ignored) {}
+                }
+                if (hadSysDpi) {
+                    try { ColgramCallSocksTunnel.awaitStopped(ctx, 1200L); } catch (Throwable ignored) {}
+                }
+                long waitEnd = SystemClock.elapsedRealtime() + 1500L;
+                while (ColgramRouteEpoch.isCurrent(routeEpoch) && SystemClock.elapsedRealtime() < waitEnd) {
+                    if (!ColgramWarpTunnel.isUp() && !ColgramDpiBypass.isSubscriptionVpnActive()) break;
+                    try { Thread.sleep(50L); } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+                }
+                mainHandler.post(() -> {
+                    if (!selectionIsCurrent(selection) || !ColgramRouteEpoch.isCurrent(routeEpoch)) return;
+                    selection.network = networkProbeEpoch.get();
+                    proxySelectionStatus = "Проверяю прокси (до 25 с)";
+                    notifyProxySettingsChanged();
+                    if (requested == null) {
+                        if (verifiedPool.isEmpty()) initVerifiedPool();
+                        executor.execute(() -> fetchAndVerifyAllSources(true));
+                    }
+                    proxySelectionTick(selection);
+                });
+            });
+            return;
+        }
         if (requested == null) {
             if (verifiedPool.isEmpty()) initVerifiedPool();
             executor.execute(() -> fetchAndVerifyAllSources(true));
@@ -12666,7 +12822,8 @@ public static void reportProxyFailure() {
                 || candidate.type == 2) return false;
         final String endpoint = probeEndpoint(candidate);
         final boolean hadDirectTcp = candidate.reachability == ProxyItem.Reachability.DIRECT;
-        final boolean preferBypass = shouldPreferBypassForBackgroundProbe(candidate, selection.network);
+        final boolean preferBypass = (selection.requested == null || !isNetPulseV2())
+                && shouldPreferBypassForBackgroundProbe(candidate, selection.network);
         boolean started = ColgramGuestProxyProbe.checkThroughBase(appContext, candidate.address, candidate.port,
                 candidate.user, candidate.password, candidate.secret, selection.requested == null, preferBypass,
                 (time, reason, viaLocalBypass) -> mainHandler.post(() -> {
@@ -12797,8 +12954,17 @@ public static void reportProxyFailure() {
                     setUserProxyDisabled(true);
                 }
             } else {
-                proxySelectionStatus = failure + ". " + selectionProgress(selection);
-                setUserProxyDisabled(true);
+                if (selection.explicit) {
+                    proxySelectionStatus = failure + ". " + selectionProgress(selection);
+                    setUserProxyDisabled(true);
+                } else {
+                    // Cold-start transient failure: keep saved manual proxy enabled on disk and
+                    // temporarily route over local bypass until next network wake.
+                    proxySelectionStatus = "Сохранённый прокси временно недоступен · активен локальный обход";
+                    if (appContext != null && !shouldDetachLocalBaseForOverlay(appContext)) {
+                        ensureLocalBaseRoute(appContext);
+                    }
+                }
             }
             Log.i(TAG, "PROXY_DIAG outcome=" + (currentActiveProxy == chosen && chosen != null ? "enabled" : "disabled")
                     + " " + selectionDiagnostic(selection));

@@ -109,14 +109,15 @@ void NexusQwen3VlVision::unload() noexcept {
     if (map_base_ && map_len_ > 0) { ::munmap(map_base_, map_len_); map_base_ = nullptr; map_len_ = 0; }
     if (map_fd_ >= 0) { ::close(map_fd_); map_fd_ = -1; }
 #endif
-    blocks_.clear();
-    patch_w0_.clear();
-    patch_b_.clear();
-    pos_embd_.clear();
-    post_ln_w_.clear();
-    post_ln_b_.clear();
-    mm0_b_.clear();
-    mm2_b_.clear();
+    blocks_.clear(); std::vector<BlockWeights>().swap(blocks_);
+    patch_w0_.clear(); std::vector<float>().swap(patch_w0_);
+    patch_b_.clear(); std::vector<float>().swap(patch_b_);
+    pos_embd_.clear(); std::vector<float>().swap(pos_embd_);
+    post_ln_w_.clear(); std::vector<float>().swap(post_ln_w_);
+    post_ln_b_.clear(); std::vector<float>().swap(post_ln_b_);
+    mm0_b_.clear(); std::vector<float>().swap(mm0_b_);
+    mm2_b_.clear(); std::vector<float>().swap(mm2_b_);
+    gguf_.reset();
     loaded_ = false;
 }
 
@@ -252,6 +253,7 @@ bool NexusQwen3VlVision::load(const std::string& path, std::string* err) {
         }
     }
 
+    gguf_.reset();
     loaded_ = true;
     return true;
 }

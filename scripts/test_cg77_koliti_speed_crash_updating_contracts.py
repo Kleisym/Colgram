@@ -111,14 +111,14 @@ class TestCg77KolitiSpeedCrashUpdatingContracts(unittest.TestCase):
             self.assertEqual(0, p.read_bytes().count(b"\r"), f"{p.name} must stay pure LF")
 
         io_h = _read_lf(IO_HPP)
-        self.assertIn("kBarrierSpinIters = 16384u;", io_h)
-        self.assertIn("kDefaultIdleSpinIters = 8192u;", io_h)
+        self.assertIn("kDefaultBarrierSpinUs", io_h)
+        self.assertIn("kDefaultIdleSpinUs", io_h)
         self.assertIn("struct SpinPoolActiveGuard", io_h)
         self.assertIn("is_big_pinned()", io_h)
         self.assertIn("is_homogeneous_active()", io_h)
-        self.assertIn("park_cv_", io_h)
-        self.assertIn("gen_state_", io_h)
-        self.assertIn("little_cores_", io_h)
+        self.assertIn("park_gen_", io_h)
+        self.assertIn("FUTEX_WAIT_PRIVATE", io_h)
+        self.assertIn("little_cpu_ids_", io_h)
 
         tok_h = _read_lf(TOK_HPP)
         self.assertIn("struct FlatSvMap", tok_h)
@@ -138,7 +138,7 @@ class TestCg77KolitiSpeedCrashUpdatingContracts(unittest.TestCase):
         self.assertNotIn("vaddvq_s32", gemm[q6_idx:q6_end], "dot_q6_k_q8_k_nr4 must not emit vaddvq_s32 stalls")
 
         nx = _read_lf(NEXUS_CPP)
-        self.assertIn("NEXUS-v33", nx)
+        self.assertIn("NEXUS-v39", nx)
         self.assertIn("SpinPoolActiveGuard spin_guard;", nx)
         self.assertNotIn("MADV_SEQUENTIAL", nx)
         self.assertNotIn("MADV_WILLNEED", nx)

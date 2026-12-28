@@ -190,7 +190,20 @@ public final class ColgramLocalTcpFront implements AutoCloseable {
                     return;
                 }
             } else {
-                target.connect(new InetSocketAddress(host, targetPort), 4500);
+                String cleanHost = host.trim();
+                if (cleanHost.startsWith("[") && cleanHost.endsWith("]") && cleanHost.length() > 2) {
+                    cleanHost = cleanHost.substring(1, cleanHost.length() - 1);
+                }
+                String dialHost = cleanHost;
+                if (!ColgramDohResolver.isIpLiteral(cleanHost) && !ColgramDohResolver.isLoopbackHost(cleanHost)) {
+                    try {
+                        InetAddress doh = ColgramDohResolver.resolveOrNull(cleanHost);
+                        if (doh != null && doh.getHostAddress() != null && !doh.getHostAddress().isEmpty()) {
+                            dialHost = doh.getHostAddress();
+                        }
+                    } catch (Throwable ignored) {}
+                }
+                target.connect(new InetSocketAddress(dialHost, targetPort), 4500);
             }
             if (closed) return;
             try {

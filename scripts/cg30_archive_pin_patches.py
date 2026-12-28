@@ -299,6 +299,110 @@ def _patch_messages_storage(repo_path: str, patch_file_eol=None) -> None:
     )
 
 
+    # CG78: Preserve SQLite dialogs.pinned across check=0/2/3 writes for both server-pinned
+    #       (TL_dialog never carries pinnedNum) and locally pinned overflow dialogs.
+    _upgrade_or_patch(
+        ms_path,
+        [
+            (
+                "                    } else if (check == 2) {\n"
+                '                        cursor = database.queryFinalized("SELECT pinned FROM dialogs WHERE did = " + dialog.id);\n'
+                "                        if (cursor.next()) {\n"
+                "                            exists = true;\n"
+                "                            if (dialog.pinned) {\n"
+                "                                dialog.pinnedNum = cursor.intValue(0);\n"
+                "                            }\n"
+                "                        }\n"
+                "                        cursor.dispose();\n"
+                "                        cursor = null;\n"
+                "                    } else if (check == 3) {\n"
+                "                        int mid = 0;\n"
+                '                        cursor = database.queryFinalized("SELECT last_mid FROM dialogs WHERE did = " + dialog.id);\n'
+                "                        if (cursor.next()) {\n"
+                "                            mid = cursor.intValue(0);\n"
+                "                        }\n"
+                "                        cursor.dispose();\n"
+                "                        cursor = null;\n"
+                "                        if (mid < 0) {\n"
+                "                            continue;\n"
+                "                        }\n"
+                "                    }"
+            ),
+        ],
+        (
+            "                    } else if (check == 2) {\n"
+            '                        cursor = database.queryFinalized("SELECT pinned FROM dialogs WHERE did = " + dialog.id);\n'
+            "                        if (cursor.next()) {\n"
+            "                            exists = true;\n"
+            "                            if (dialog.pinned) {\n"
+            "                                dialog.pinnedNum = cursor.intValue(0);\n"
+            "                            }\n"
+            "                        }\n"
+            "                        cursor.dispose();\n"
+            "                        cursor = null;\n"
+            "                    } else if (check == 3) {\n"
+            "                        int mid = 0;\n"
+            '                        cursor = database.queryFinalized("SELECT last_mid FROM dialogs WHERE did = " + dialog.id);\n'
+            "                        if (cursor.next()) {\n"
+            "                            mid = cursor.intValue(0);\n"
+            "                        }\n"
+            "                        cursor.dispose();\n"
+            "                        cursor = null;\n"
+            "                        if (mid < 0) {\n"
+            "                            continue;\n"
+            "                        }\n"
+            "                    }"
+        ),
+        (
+            "                    } else if (check == 2) {\n"
+            "                        // COLGRAM_CG78_KEEP_SQLITE_PIN = 1\n"
+            '                        cursor = database.queryFinalized("SELECT pinned FROM dialogs WHERE did = " + dialog.id);\n'
+            "                        if (cursor.next()) {\n"
+            "                            exists = true;\n"
+            "                            int colgramExistingPin = cursor.intValue(0);\n"
+            "                            if (colgramExistingPin > 0 && (dialog.pinned || getMessagesController().colgramIsLocalPinned(dialog.folder_id, dialog.id))) {\n"
+            "                                dialog.pinned = true;\n"
+            "                                dialog.pinnedNum = colgramExistingPin;\n"
+            "                            }\n"
+            "                        }\n"
+            "                        cursor.dispose();\n"
+            "                        cursor = null;\n"
+            "                    } else if (check == 3) {\n"
+            "                        int mid = 0;\n"
+            "                        int colgramExistingPin = 0;\n"
+            '                        cursor = database.queryFinalized("SELECT last_mid, pinned FROM dialogs WHERE did = " + dialog.id);\n'
+            "                        if (cursor.next()) {\n"
+            "                            mid = cursor.intValue(0);\n"
+            "                            colgramExistingPin = cursor.intValue(1);\n"
+            "                        }\n"
+            "                        cursor.dispose();\n"
+            "                        cursor = null;\n"
+            "                        if (mid < 0) {\n"
+            "                            continue;\n"
+            "                        }\n"
+            "                        if (dialog.pinnedNum == 0 && colgramExistingPin > 0 && (dialog.pinned || getMessagesController().colgramIsLocalPinned(dialog.folder_id, dialog.id))) {\n"
+            "                            dialog.pinned = true;\n"
+            "                            dialog.pinnedNum = colgramExistingPin;\n"
+            "                        }\n"
+            "                    } else if (check == 0 && dialog.pinnedNum == 0 && (dialog.pinned || getMessagesController().colgramIsLocalPinned(dialog.folder_id, dialog.id))) {\n"
+            '                        cursor = database.queryFinalized("SELECT pinned FROM dialogs WHERE did = " + dialog.id);\n'
+            "                        if (cursor.next()) {\n"
+            "                            int colgramExistingPin = cursor.intValue(0);\n"
+            "                            if (colgramExistingPin > 0) {\n"
+            "                                dialog.pinned = true;\n"
+            "                                dialog.pinnedNum = colgramExistingPin;\n"
+            "                            }\n"
+            "                        }\n"
+            "                        cursor.dispose();\n"
+            "                        cursor = null;\n"
+            "                    }"
+        ),
+        "MessagesStorage.putDialogsInternal preserve pinnedNum on check=0/2/3 (CG78)",
+        patch_file_eol=patch_file_eol,
+        marker="COLGRAM_CG78_KEEP_SQLITE_PIN = 1",
+    )
+
+
 def _patch_messages_controller(repo_path: str, patch_file_eol=None) -> None:
     mc_path = os.path.join(
         repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "MessagesController.java"
@@ -322,61 +426,104 @@ def _patch_messages_controller(repo_path: str, patch_file_eol=None) -> None:
         marker="colgramPendingUnknownDialogs = new java.util.concurrent.ConcurrentHashMap<>();",
     )
 
-    # Upgrade pre-13.4.6 colgramGetServerFolderPinCap() to read config.dialogFiltersPinnedLimit*.get()
-    if "public int colgramGetServerFolderPinCap()" in _read_norm(mc_path)[0]:
-        _eol_replace(
+    # Upgrade pre-13.4.6 or CG72 colgramGetServerFolderPinCap() to read config.dialogFiltersChatsLimit*.get()
+    _mc_cap_norm = _read_norm(mc_path)[0]
+    if "public int colgramGetServerFolderPinCap()" in _mc_cap_norm and "COLGRAM_CG78_FOLDER_CAP_CHATS = 1" not in _mc_cap_norm:
+        _upgrade_or_patch(
             mc_path,
+            [
+                "        int configured = getUserConfig().isPremium() ? config.dialogFiltersPinnedLimitPremium.get() : config.dialogFiltersPinnedLimitDefault.get();",
+            ],
             "        int configured = getUserConfig().isPremium() ? dialogFiltersPinnedLimitPremium : dialogFiltersPinnedLimitDefault;",
-            "        int configured = getUserConfig().isPremium() ? config.dialogFiltersPinnedLimitPremium.get() : config.dialogFiltersPinnedLimitDefault.get();",
-            "MessagesController.colgramGetServerFolderPinCap use AppGlobalConfig (CG72)",
+            "        int configured = getUserConfig().isPremium() ? config.dialogFiltersChatsLimitPremium.get() : config.dialogFiltersChatsLimitDefault.get();",
+            "MessagesController.colgramGetServerFolderPinCap use AppGlobalConfig (CG78)",
             patch_file_eol=patch_file_eol,
-            marker="config.dialogFiltersPinnedLimitPremium.get()",
+            marker="config.dialogFiltersChatsLimitPremium.get()",
         )
 
-    # 2. Capture real server dialog_filters_pinned_limit_* from appConfig while keeping unlimited UI pins
+    # 2. Keep custom-folder server pin cap at 100/200 (dialog_filters_chats_limit_*), NOT 5/10
+    #    (dialog_filters_pinned_limit_* is the All Chats limit in Telegram!).
     _mc_appcfg_norm, _ = _read_norm(mc_path)
     _mc_134_switch = (
         "            switch (value.key) {\n"
         '                case "lite_app_options": {'
     )
-    if _mc_134_switch in _mc_appcfg_norm or (
-        "colgramServerFilterPinLimitDefault = realLim;" in _mc_appcfg_norm
-        and 'case "lite_app_options": {' in _mc_appcfg_norm
-    ):
-        _eol_replace(
+    _mc_134_cg30 = (
+        "            switch (value.key) {\n"
+        '                case "dialog_filters_pinned_limit_default": {\n'
+        "                    if (value.value instanceof TLRPC.TL_jsonNumber) {\n"
+        "                        TLRPC.TL_jsonNumber number = (TLRPC.TL_jsonNumber) value.value;\n"
+        "                        int realLim = (int) number.value;\n"
+        "                        if (realLim > 0 && realLim < 1000) {\n"
+        "                            colgramServerFilterPinLimitDefault = realLim;\n"
+        "                        }\n"
+        '                        editor.putInt("dialogFiltersPinnedLimitDefault", 10000); // Colgram: keep unlimited pins\n'
+        "                        changed = true;\n"
+        "                    }\n"
+        "                    break;\n"
+        "                }\n"
+        '                case "dialog_filters_pinned_limit_premium": {\n'
+        "                    if (value.value instanceof TLRPC.TL_jsonNumber) {\n"
+        "                        TLRPC.TL_jsonNumber number = (TLRPC.TL_jsonNumber) value.value;\n"
+        "                        int realLim = (int) number.value;\n"
+        "                        if (realLim > 0 && realLim < 1000) {\n"
+        "                            colgramServerFilterPinLimitPremium = realLim;\n"
+        "                        }\n"
+        '                        editor.putInt("dialogFiltersPinnedLimitPremium", 10000); // Colgram: keep unlimited pins\n'
+        "                        changed = true;\n"
+        "                    }\n"
+        "                    break;\n"
+        "                }\n"
+        '                case "lite_app_options": {'
+    )
+    _mc_134_cg78 = (
+        "            switch (value.key) {\n"
+        "                // COLGRAM_CG78_FOLDER_PIN_CAP = 1\n"
+        '                case "dialog_filters_pinned_limit_default": {\n'
+        "                    if (value.value instanceof TLRPC.TL_jsonNumber) {\n"
+        '                        editor.putInt("dialogFiltersPinnedLimitDefault", 10000); // Colgram: keep unlimited pins\n'
+        "                        changed = true;\n"
+        "                    }\n"
+        "                    break;\n"
+        "                }\n"
+        '                case "dialog_filters_pinned_limit_premium": {\n'
+        "                    if (value.value instanceof TLRPC.TL_jsonNumber) {\n"
+        '                        editor.putInt("dialogFiltersPinnedLimitPremium", 10000); // Colgram: keep unlimited pins\n'
+        "                        changed = true;\n"
+        "                    }\n"
+        "                    break;\n"
+        "                }\n"
+        '                case "dialog_filters_chats_limit_default": {\n'
+        "                    if (value.value instanceof TLRPC.TL_jsonNumber) {\n"
+        "                        TLRPC.TL_jsonNumber number = (TLRPC.TL_jsonNumber) value.value;\n"
+        "                        int realLim = (int) number.value;\n"
+        "                        if (realLim >= 50 && realLim < 1000) {\n"
+        "                            colgramServerFilterPinLimitDefault = realLim;\n"
+        "                        }\n"
+        "                    }\n"
+        "                    break;\n"
+        "                }\n"
+        '                case "dialog_filters_chats_limit_premium": {\n'
+        "                    if (value.value instanceof TLRPC.TL_jsonNumber) {\n"
+        "                        TLRPC.TL_jsonNumber number = (TLRPC.TL_jsonNumber) value.value;\n"
+        "                        int realLim = (int) number.value;\n"
+        "                        if (realLim >= 50 && realLim < 1000) {\n"
+        "                            colgramServerFilterPinLimitPremium = realLim;\n"
+        "                        }\n"
+        "                    }\n"
+        "                    break;\n"
+        "                }\n"
+        '                case "lite_app_options": {'
+    )
+    if _mc_134_switch in _mc_appcfg_norm or _mc_134_cg30 in _mc_appcfg_norm or "COLGRAM_CG78_FOLDER_PIN_CAP = 1" in _mc_appcfg_norm:
+        _upgrade_or_patch(
             mc_path,
+            [_mc_134_cg30],
             _mc_134_switch,
-            (
-                "            switch (value.key) {\n"
-                '                case "dialog_filters_pinned_limit_default": {\n'
-                "                    if (value.value instanceof TLRPC.TL_jsonNumber) {\n"
-                "                        TLRPC.TL_jsonNumber number = (TLRPC.TL_jsonNumber) value.value;\n"
-                "                        int realLim = (int) number.value;\n"
-                "                        if (realLim > 0 && realLim < 1000) {\n"
-                "                            colgramServerFilterPinLimitDefault = realLim;\n"
-                "                        }\n"
-                '                        editor.putInt("dialogFiltersPinnedLimitDefault", 10000); // Colgram: keep unlimited pins\n'
-                "                        changed = true;\n"
-                "                    }\n"
-                "                    break;\n"
-                "                }\n"
-                '                case "dialog_filters_pinned_limit_premium": {\n'
-                "                    if (value.value instanceof TLRPC.TL_jsonNumber) {\n"
-                "                        TLRPC.TL_jsonNumber number = (TLRPC.TL_jsonNumber) value.value;\n"
-                "                        int realLim = (int) number.value;\n"
-                "                        if (realLim > 0 && realLim < 1000) {\n"
-                "                            colgramServerFilterPinLimitPremium = realLim;\n"
-                "                        }\n"
-                '                        editor.putInt("dialogFiltersPinnedLimitPremium", 10000); // Colgram: keep unlimited pins\n'
-                "                        changed = true;\n"
-                "                    }\n"
-                "                    break;\n"
-                "                }\n"
-                '                case "lite_app_options": {'
-            ),
-            "MessagesController.loadAppConfig capture real server filter pin limits (CG30)",
+            _mc_134_cg78,
+            "MessagesController.loadAppConfig keep custom folder pin cap 100/200 (CG78)",
             patch_file_eol=patch_file_eol,
-            marker="colgramServerFilterPinLimitDefault = realLim;",
+            marker="COLGRAM_CG78_FOLDER_PIN_CAP = 1",
         )
     else:
         _eol_replace(
@@ -406,13 +553,10 @@ def _patch_messages_controller(repo_path: str, patch_file_eol=None) -> None:
                 "                }"
             ),
             (
+                "                // COLGRAM_CG78_FOLDER_PIN_CAP = 1\n"
                 '                case "dialog_filters_pinned_limit_default": {\n'
                 "                    if (value.value instanceof TLRPC.TL_jsonNumber) {\n"
                 "                        TLRPC.TL_jsonNumber number = (TLRPC.TL_jsonNumber) value.value;\n"
-                "                        int realLim = (int) number.value;\n"
-                "                        if (realLim > 0 && realLim < 1000) {\n"
-                "                            colgramServerFilterPinLimitDefault = realLim;\n"
-                "                        }\n"
                 "                        if (number.value != dialogFiltersPinnedLimitDefault && dialogFiltersPinnedLimitDefault < 10000) { // Colgram: keep unlimited pins\n"
                 "                            dialogFiltersPinnedLimitDefault = 10000;\n"
                 '                            editor.putInt("dialogFiltersPinnedLimitDefault", dialogFiltersPinnedLimitDefault);\n'
@@ -424,10 +568,6 @@ def _patch_messages_controller(repo_path: str, patch_file_eol=None) -> None:
                 '                case "dialog_filters_pinned_limit_premium": {\n'
                 "                    if (value.value instanceof TLRPC.TL_jsonNumber) {\n"
                 "                        TLRPC.TL_jsonNumber number = (TLRPC.TL_jsonNumber) value.value;\n"
-                "                        int realLim = (int) number.value;\n"
-                "                        if (realLim > 0 && realLim < 1000) {\n"
-                "                            colgramServerFilterPinLimitPremium = realLim;\n"
-                "                        }\n"
                 "                        if (number.value != dialogFiltersPinnedLimitPremium && dialogFiltersPinnedLimitPremium < 10000) { // Colgram: keep unlimited pins\n"
                 "                            dialogFiltersPinnedLimitPremium = 10000;\n"
                 '                            editor.putInt("dialogFiltersPinnedLimitPremium", dialogFiltersPinnedLimitPremium);\n'
@@ -437,9 +577,9 @@ def _patch_messages_controller(repo_path: str, patch_file_eol=None) -> None:
                 "                    break;\n"
                 "                }"
             ),
-            "MessagesController.loadAppConfig capture real server filter pin limits (CG30)",
+            "MessagesController.loadAppConfig keep custom folder pin cap 100/200 (CG78)",
             patch_file_eol=patch_file_eol,
-            marker="colgramServerFilterPinLimitDefault = realLim;",
+            marker="COLGRAM_CG78_FOLDER_PIN_CAP = 1",
         )
 
     # 3. Clear unknown-dialog retry tracking in cleanup()
@@ -475,23 +615,67 @@ def _patch_messages_controller(repo_path: str, patch_file_eol=None) -> None:
         marker="colgramClearLocalPin(did);\n            getMediaDataController().uninstallShortcut(",
     )
 
-    # 5. Clear local pin on addDialogToFolder() (both fresh move and pending-task replay)
+    # 5. Clear local pin on addDialogToFolder() only when NOT restoring a pin (pinnedNum == 0)
+    _upgrade_or_patch(
+        mc_path,
+        [
+            (
+                "                added = true;\n"
+                "                colgramClearLocalPin(dialogId);\n"
+                "                dialog.folder_id = folderId;\n"
+                "                if (pinnedNum > 0) {"
+            ),
+        ],
+        (
+            "                added = true;\n"
+            "                dialog.folder_id = folderId;\n"
+            "                if (pinnedNum > 0) {"
+        ),
+        (
+            "                added = true;\n"
+            "                if (pinnedNum <= 0) {\n"
+            "                    colgramClearLocalPin(dialogId);\n"
+            "                }\n"
+            "                dialog.folder_id = folderId;\n"
+            "                if (pinnedNum > 0) {"
+        ),
+        "MessagesController.addDialogToFolder preserve pin on Undo restore (CG78)",
+        patch_file_eol=patch_file_eol,
+        marker="if (pinnedNum <= 0) {\n                    colgramClearLocalPin(dialogId);",
+    )
+    # Track undo-restored pinned dialogs so SQLite & server keep the restored pin after setDialogsFolderId
     _eol_replace(
         mc_path,
         (
-            "                added = true;\n"
-            "                dialog.folder_id = folderId;\n"
-            "                if (pinnedNum > 0) {"
+            "            getMessagesStorage().setDialogsFolderId(null, req.folder_peers, 0, folderId);\n"
+            "        }\n"
+            "        return folderCreated == null ? 0 : (folderCreated[0] ? 2 : 1);"
         ),
         (
-            "                added = true;\n"
-            "                colgramClearLocalPin(dialogId);\n"
-            "                dialog.folder_id = folderId;\n"
-            "                if (pinnedNum > 0) {"
+            "            getMessagesStorage().setDialogsFolderId(null, req.folder_peers, 0, folderId);\n"
+            "            // COLGRAM_CG78_UNDO_RESTORE_PIN = 1\n"
+            "            if (taskId == 0 && pinnedNum > 0 && dialogIds != null && !dialogIds.isEmpty()) {\n"
+            "                ArrayList<Long> colgramUndoDids = new ArrayList<>();\n"
+            "                ArrayList<Integer> colgramUndoNums = new ArrayList<>();\n"
+            "                for (int a = 0, N = dialogIds.size(); a < N; a++) {\n"
+            "                    long uDid = dialogIds.get(a);\n"
+            "                    TLRPC.Dialog uDlg = dialogs_dict.get(uDid);\n"
+            "                    if (uDlg != null && uDlg.pinned && uDlg.pinnedNum > 0 && uDlg.folder_id == folderId) {\n"
+            "                        colgramUndoDids.add(uDid);\n"
+            "                        colgramUndoNums.add(uDlg.pinnedNum);\n"
+            "                    }\n"
+            "                }\n"
+            "                if (!colgramUndoDids.isEmpty()) {\n"
+            "                    getMessagesStorage().setDialogsPinned(colgramUndoDids, colgramUndoNums);\n"
+            "                    reorderPinnedDialogs(folderId, null, 0);\n"
+            "                }\n"
+            "            }\n"
+            "        }\n"
+            "        return folderCreated == null ? 0 : (folderCreated[0] ? 2 : 1);"
         ),
-        "MessagesController.addDialogToFolder clear local pin on folder move (CG30)",
+        "MessagesController.addDialogToFolder restore SQLite & server pin on Undo swipe-archive (CG78)",
         patch_file_eol=patch_file_eol,
-        marker="added = true;\n                colgramClearLocalPin(dialogId);\n                dialog.folder_id = folderId;",
+        marker="COLGRAM_CG78_UNDO_RESTORE_PIN = 1",
     )
     _eol_replace(
         mc_path,
@@ -749,18 +933,34 @@ def _patch_messages_controller(repo_path: str, patch_file_eol=None) -> None:
         patch_file_eol=patch_file_eol,
         marker="COLGRAM_CG68_FETCH_FOLDER_SAFE_REMOVE = 1",
     )
-    # CG68: Keep hasArchivedChats accurate in sortDialogs even when mainInterfacePaused == true
-    _eol_replace(
+    # CG68/CG78: Reapply local pins even when paused & keep hasArchivedChats accurate
+    _upgrade_or_patch(
         mc_path,
+        [
+            (
+                "    public void sortDialogs(LongSparseArray<TLRPC.Chat> chatsDict) {\n"
+                "        // COLGRAM_CG68_SORT_DIALOGS_ARCHIVE_PAUSED = 1\n"
+                "        if (chatsDict == null && ApplicationLoader.mainInterfacePaused) {\n"
+                "            if (dialogs_dict.get(DialogObject.makeFolderDialogId(1)) != null) {\n"
+                "                hasArchivedChats = true;\n"
+                "            }\n"
+                "            return;\n"
+                "        }\n"
+                "        colgramReapplyLocalPins();"
+            ),
+        ],
         (
             "    public void sortDialogs(LongSparseArray<TLRPC.Chat> chatsDict) {\n"
             "        if (chatsDict == null && ApplicationLoader.mainInterfacePaused) {\n"
             "            return;\n"
-            "        }"
+            "        }\n"
+            "        colgramReapplyLocalPins();"
         ),
         (
             "    public void sortDialogs(LongSparseArray<TLRPC.Chat> chatsDict) {\n"
             "        // COLGRAM_CG68_SORT_DIALOGS_ARCHIVE_PAUSED = 1\n"
+            "        // COLGRAM_CG78_REAPPLY_PINS_BEFORE_PAUSE = 1\n"
+            "        colgramReapplyLocalPins();\n"
             "        if (chatsDict == null && ApplicationLoader.mainInterfacePaused) {\n"
             "            if (dialogs_dict.get(DialogObject.makeFolderDialogId(1)) != null) {\n"
             "                hasArchivedChats = true;\n"
@@ -768,9 +968,54 @@ def _patch_messages_controller(repo_path: str, patch_file_eol=None) -> None:
             "            return;\n"
             "        }"
         ),
-        "MessagesController.sortDialogs keep hasArchivedChats accurate while paused (CG68)",
+        "MessagesController.sortDialogs reapply local pins before paused early-return (CG78)",
         patch_file_eol=patch_file_eol,
-        marker="COLGRAM_CG68_SORT_DIALOGS_ARCHIVE_PAUSED = 1",
+        marker="COLGRAM_CG78_REAPPLY_PINS_BEFORE_PAUSE = 1",
+    )
+    # CG78: Preserve existing pinnedNum in processLoadedDialogs and processLoadedDialogFilters
+    _eol_replace(
+        mc_path,
+        (
+            "                        currentDialog.pinned = value.pinned;\n"
+            "                        currentDialog.pinnedNum = value.pinnedNum;"
+        ),
+        (
+            "                        // COLGRAM_CG78_PROC_DIALOGS_KEEP_PIN = 1\n"
+            "                        if (value.pinned) {\n"
+            "                            currentDialog.pinned = true;\n"
+            "                            if (value.pinnedNum > 0) {\n"
+            "                                currentDialog.pinnedNum = value.pinnedNum;\n"
+            "                            }\n"
+            "                        } else if (!colgramIsLocalPinned(currentDialog.folder_id, key)) {\n"
+            "                            currentDialog.pinned = false;\n"
+            "                            currentDialog.pinnedNum = 0;\n"
+            "                        }"
+        ),
+        "MessagesController.processLoadedDialogs preserve pinnedNum & local pins (CG78)",
+        patch_file_eol=patch_file_eol,
+        marker="COLGRAM_CG78_PROC_DIALOGS_KEEP_PIN = 1",
+    )
+    _eol_replace(
+        mc_path,
+        (
+            "                            currentDialog.pinned = newDialog.pinned;\n"
+            "                            currentDialog.pinnedNum = newDialog.pinnedNum;"
+        ),
+        (
+            "                            // COLGRAM_CG78_FILTERS_KEEP_PIN = 1\n"
+            "                            if (newDialog.pinned) {\n"
+            "                                currentDialog.pinned = true;\n"
+            "                                if (newDialog.pinnedNum > 0) {\n"
+            "                                    currentDialog.pinnedNum = newDialog.pinnedNum;\n"
+            "                                }\n"
+            "                            } else if (!colgramIsLocalPinned(currentDialog.folder_id, key)) {\n"
+            "                                currentDialog.pinned = false;\n"
+            "                                currentDialog.pinnedNum = 0;\n"
+            "                            }"
+        ),
+        "MessagesController.processLoadedDialogFilters preserve pinnedNum & local pins (CG78)",
+        patch_file_eol=patch_file_eol,
+        marker="COLGRAM_CG78_FILTERS_KEEP_PIN = 1",
     )
 
     # 8. Define DIALOGS_LOAD_TYPE_ALL = 0 & propagate value.folder_id onto currentDialog in processLoadedDialogs()
@@ -811,9 +1056,103 @@ def _patch_messages_controller(repo_path: str, patch_file_eol=None) -> None:
     )
 
     # 9. Fix reorderPinnedDialogs(): archive serverPinCap (100/200), folder_id & unknown guard,
-    #    and never promote local-only overflow pins into req.order (force=true).
-    _eol_replace(
+    #    promote top serverPinCap valid dialogs into req.order, and pass exact serverOrderIds
+    #    to colgramSaveLocalPinOrder() so local overflow and server pins never desync.
+    _reorder_cg30_shape = (
+        "            int size = 0;\n"
+        "            ArrayList<Long> dids = new ArrayList<>();\n"
+        "            ArrayList<Integer> pinned = new ArrayList<>();\n"
+        "            int serverPinCap = colgramServerPinCap(folderId);\n"
+        "            TLRPC.User meUser = getUserConfig().getCurrentUser();\n"
+        "            boolean isBotUser = meUser != null && meUser.bot;\n"
+        "            java.util.LinkedHashSet<Long> localOnlyPins = colgramLocalPinIds(folderId);\n"
+        "            for (int a = 0, N = dialogs.size(); a < N; a++) {\n"
+        "                TLRPC.Dialog dialog = dialogs.get(a);\n"
+        "                if (dialog instanceof TLRPC.TL_dialogFolder) {\n"
+        "                    continue;\n"
+        "                }\n"
+        "                if (!dialog.pinned) {\n"
+        "                    if (dialog.id != promoDialogId) {\n"
+        "                        break;\n"
+        "                    }\n"
+        "                    continue;\n"
+        "                }\n"
+        "                if (dialog.folder_id != folderId || colgramIsDialogUnknown(dialog.id)) {\n"
+        "                    continue;\n"
+        "                }\n"
+        "                dids.add(dialog.id);\n"
+        "                pinned.add(dialog.pinnedNum);\n"
+        "                if (!isBotUser && !DialogObject.isEncryptedDialog(dialog.id)\n"
+        "                        && !localOnlyPins.contains(dialog.id)\n"
+        "                        && req.order.size() < serverPinCap) {\n"
+        "                    TLRPC.InputPeer inputPeer = getInputPeer(dialog.id);\n"
+        "                    TLRPC.Chat chat = getMessagesController().getChat(-dialog.id);\n"
+        "                    if (ChatObject.isCommunity(chat)) {\n"
+        "                        TLRPC.TL_inputDialogPeerCommunity inputDialogPeerCommunity = new TLRPC.TL_inputDialogPeerCommunity();\n"
+        "                        inputDialogPeerCommunity.community = getMessagesController().getInputChannel(chat.id);\n"
+        "                        req.order.add(inputDialogPeerCommunity);\n"
+        "                        size += inputDialogPeerCommunity.getObjectSize();\n"
+        "                    } else if (!(inputPeer instanceof TLRPC.TL_inputPeerEmpty)) {\n"
+        "                        TLRPC.TL_inputDialogPeer inputDialogPeer = new TLRPC.TL_inputDialogPeer();\n"
+        "                        inputDialogPeer.peer = inputPeer;\n"
+        "                        req.order.add(inputDialogPeer);\n"
+        "                        size += inputDialogPeer.getObjectSize();\n"
+        "                    }\n"
+        "                }\n"
+        "            }\n"
+        "            getMessagesStorage().setDialogsPinned(dids, pinned);\n"
+        "            colgramSaveLocalPinOrder(folderId, dids);"
+    )
+    _reorder_cg78 = (
+        "            // COLGRAM_CG78_REORDER_PROMOTE = 1\n"
+        "            int size = 0;\n"
+        "            ArrayList<Long> dids = new ArrayList<>();\n"
+        "            ArrayList<Integer> pinned = new ArrayList<>();\n"
+        "            java.util.HashSet<Long> colgramServerOrderIds = new java.util.HashSet<>();\n"
+        "            int serverPinCap = colgramServerPinCap(folderId);\n"
+        "            TLRPC.User meUser = getUserConfig().getCurrentUser();\n"
+        "            boolean isBotUser = meUser != null && meUser.bot;\n"
+        "            for (int a = 0, N = dialogs.size(); a < N; a++) {\n"
+        "                TLRPC.Dialog dialog = dialogs.get(a);\n"
+        "                if (dialog instanceof TLRPC.TL_dialogFolder) {\n"
+        "                    continue;\n"
+        "                }\n"
+        "                if (!dialog.pinned) {\n"
+        "                    if (dialog.id != promoDialogId) {\n"
+        "                        break;\n"
+        "                    }\n"
+        "                    continue;\n"
+        "                }\n"
+        "                if (dialog.folder_id != folderId || colgramIsDialogUnknown(dialog.id)) {\n"
+        "                    continue;\n"
+        "                }\n"
+        "                dids.add(dialog.id);\n"
+        "                pinned.add(dialog.pinnedNum);\n"
+        "                if (!isBotUser && !DialogObject.isEncryptedDialog(dialog.id)\n"
+        "                        && req.order.size() < serverPinCap) {\n"
+        "                    TLRPC.InputPeer inputPeer = getInputPeer(dialog.id);\n"
+        "                    TLRPC.Chat chat = getMessagesController().getChat(-dialog.id);\n"
+        "                    if (ChatObject.isCommunity(chat)) {\n"
+        "                        TLRPC.TL_inputDialogPeerCommunity inputDialogPeerCommunity = new TLRPC.TL_inputDialogPeerCommunity();\n"
+        "                        inputDialogPeerCommunity.community = getMessagesController().getInputChannel(chat.id);\n"
+        "                        req.order.add(inputDialogPeerCommunity);\n"
+        "                        colgramServerOrderIds.add(dialog.id);\n"
+        "                        size += inputDialogPeerCommunity.getObjectSize();\n"
+        "                    } else if (!(inputPeer instanceof TLRPC.TL_inputPeerEmpty)) {\n"
+        "                        TLRPC.TL_inputDialogPeer inputDialogPeer = new TLRPC.TL_inputDialogPeer();\n"
+        "                        inputDialogPeer.peer = inputPeer;\n"
+        "                        req.order.add(inputDialogPeer);\n"
+        "                        colgramServerOrderIds.add(dialog.id);\n"
+        "                        size += inputDialogPeer.getObjectSize();\n"
+        "                    }\n"
+        "                }\n"
+        "            }\n"
+        "            getMessagesStorage().setDialogsPinned(dids, pinned);\n"
+        "            colgramSaveLocalPinOrder(folderId, dids, colgramServerOrderIds);"
+    )
+    _upgrade_or_patch(
         mc_path,
+        [_reorder_cg30_shape],
         (
             "            int size = 0;\n"
             "            ArrayList<Long> dids = new ArrayList<>();\n"
@@ -849,54 +1188,14 @@ def _patch_messages_controller(repo_path: str, patch_file_eol=None) -> None:
             "                        size += inputDialogPeer.getObjectSize();\n"
             "                    }\n"
             "                }\n"
-            "            }"
+            "            }\n"
+            "            getMessagesStorage().setDialogsPinned(dids, pinned);\n"
+            "            colgramSaveLocalPinOrder(folderId, dids);"
         ),
-        (
-            "            int size = 0;\n"
-            "            ArrayList<Long> dids = new ArrayList<>();\n"
-            "            ArrayList<Integer> pinned = new ArrayList<>();\n"
-            "            int serverPinCap = colgramServerPinCap(folderId);\n"
-            "            TLRPC.User meUser = getUserConfig().getCurrentUser();\n"
-            "            boolean isBotUser = meUser != null && meUser.bot;\n"
-            "            java.util.LinkedHashSet<Long> localOnlyPins = colgramLocalPinIds(folderId);\n"
-            "            for (int a = 0, N = dialogs.size(); a < N; a++) {\n"
-            "                TLRPC.Dialog dialog = dialogs.get(a);\n"
-            "                if (dialog instanceof TLRPC.TL_dialogFolder) {\n"
-            "                    continue;\n"
-            "                }\n"
-            "                if (!dialog.pinned) {\n"
-            "                    if (dialog.id != promoDialogId) {\n"
-            "                        break;\n"
-            "                    }\n"
-            "                    continue;\n"
-            "                }\n"
-            "                if (dialog.folder_id != folderId || colgramIsDialogUnknown(dialog.id)) {\n"
-            "                    continue;\n"
-            "                }\n"
-            "                dids.add(dialog.id);\n"
-            "                pinned.add(dialog.pinnedNum);\n"
-            "                if (!isBotUser && !DialogObject.isEncryptedDialog(dialog.id)\n"
-            "                        && !localOnlyPins.contains(dialog.id)\n"
-            "                        && req.order.size() < serverPinCap) {\n"
-            "                    TLRPC.InputPeer inputPeer = getInputPeer(dialog.id);\n"
-            "                    TLRPC.Chat chat = getMessagesController().getChat(-dialog.id);\n"
-            "                    if (ChatObject.isCommunity(chat)) {\n"
-            "                        TLRPC.TL_inputDialogPeerCommunity inputDialogPeerCommunity = new TLRPC.TL_inputDialogPeerCommunity();\n"
-            "                        inputDialogPeerCommunity.community = getMessagesController().getInputChannel(chat.id);\n"
-            "                        req.order.add(inputDialogPeerCommunity);\n"
-            "                        size += inputDialogPeerCommunity.getObjectSize();\n"
-            "                    } else if (!(inputPeer instanceof TLRPC.TL_inputPeerEmpty)) {\n"
-            "                        TLRPC.TL_inputDialogPeer inputDialogPeer = new TLRPC.TL_inputDialogPeer();\n"
-            "                        inputDialogPeer.peer = inputPeer;\n"
-            "                        req.order.add(inputDialogPeer);\n"
-            "                        size += inputDialogPeer.getObjectSize();\n"
-            "                    }\n"
-            "                }\n"
-            "            }"
-        ),
-        "MessagesController.reorderPinnedDialogs fix archive cap & block local/wrong-folder/unknown promotion (CG30)",
+        _reorder_cg78,
+        "MessagesController.reorderPinnedDialogs promote top serverPinCap & sync serverOrderIds (CG78)",
         patch_file_eol=patch_file_eol,
-        marker="java.util.LinkedHashSet<Long> localOnlyPins = colgramLocalPinIds(folderId);",
+        marker="COLGRAM_CG78_REORDER_PROMOTE = 1",
     )
 
     # 10. Per-folder colgramLocalPins_f0 / colgramLocalPins_f1 + one-time colgramLocalPinsMigratedV2 wipe +
@@ -1197,7 +1496,7 @@ def _patch_messages_controller(repo_path: str, patch_file_eol=None) -> None:
     )
 
     _local_pins_cg30 = (
-        "    // Colgram CG30: folder-isolated local overflow pins (f0 Main / f1 Archive) with legacy wipe\n"
+        "    // Colgram CG30/CG78: folder-isolated local overflow pins (f0 Main / f1 Archive) with legacy migration\n"
         "    private final Object colgramLocalPinsLock = new Object();\n"
         "    private volatile SparseArray<java.util.LinkedHashSet<Long>> colgramCachedLocalPins;\n"
         "    private final SparseArray<LongSparseIntArray> colgramCachedFolderPins = new SparseArray<>();\n"
@@ -1218,11 +1517,16 @@ def _patch_messages_controller(repo_path: str, patch_file_eol=None) -> None:
         "    }\n"
         "\n"
         "    public int colgramGetServerFolderPinCap() {\n"
-        "        int configured = getUserConfig().isPremium() ? config.dialogFiltersPinnedLimitPremium.get() : config.dialogFiltersPinnedLimitDefault.get();\n"
-        "        if (configured > 0 && configured < 1000) {\n"
+        "        // COLGRAM_CG78_FOLDER_CAP_CHATS = 1\n"
+        "        int configured = getUserConfig().isPremium() ? config.dialogFiltersChatsLimitPremium.get() : config.dialogFiltersChatsLimitDefault.get();\n"
+        "        if (configured >= 50 && configured < 1000) {\n"
         "            return configured;\n"
         "        }\n"
         "        return getUserConfig().isPremium() ? colgramServerFilterPinLimitPremium : colgramServerFilterPinLimitDefault;\n"
+        "    }\n"
+        "\n"
+        "    public boolean colgramIsLocalPinned(int folderId, long dialogId) {\n"
+        "        return colgramLocalPinIds(folderId).contains(dialogId);\n"
         "    }\n"
         "\n"
         "    private boolean colgramIsDialogUnknown(long dialogId) {\n"
@@ -1234,10 +1538,27 @@ def _patch_messages_controller(repo_path: str, patch_file_eol=None) -> None:
         "            return;\n"
         "        }\n"
         '        if (!mainPreferences.getBoolean("colgramLocalPinsMigratedV2", false)) {\n'
-        "            mainPreferences.edit()\n"
-        '                    .remove("colgramLocalPins")\n'
-        '                    .putBoolean("colgramLocalPinsMigratedV2", true)\n'
-        "                    .apply();\n"
+        "            SharedPreferences.Editor ed = mainPreferences.edit();\n"
+        '            String legacy = mainPreferences.getString("colgramLocalPins", "");\n'
+        '            String existingF0 = mainPreferences.getString("colgramLocalPins_f0", "");\n'
+        "            if (legacy != null && !legacy.isEmpty() && (existingF0 == null || existingF0.isEmpty())) {\n"
+        "                StringBuilder migrated = new StringBuilder();\n"
+        '                for (String s : legacy.split(",")) {\n'
+        "                    if (s == null || s.isEmpty()) continue;\n"
+        "                    try {\n"
+        "                        long lid = Long.parseLong(s.trim());\n"
+        "                        if (lid != 0) {\n"
+        "                            if (migrated.length() > 0) migrated.append(',');\n"
+        "                            migrated.append(lid);\n"
+        "                        }\n"
+        "                    } catch (Exception ignore) {\n"
+        "                    }\n"
+        "                }\n"
+        "                if (migrated.length() > 0) {\n"
+        '                    ed.putString("colgramLocalPins_f0", migrated.toString());\n'
+        "                }\n"
+        "            }\n"
+        '            ed.remove("colgramLocalPins").putBoolean("colgramLocalPinsMigratedV2", true).apply();\n'
         "        }\n"
         "    }\n"
         "\n"
@@ -1358,6 +1679,10 @@ def _patch_messages_controller(repo_path: str, patch_file_eol=None) -> None:
         "    }\n"
         "\n"
         "    private void colgramSaveLocalPinOrder(int folderId, ArrayList<Long> orderedDids) {\n"
+        "        colgramSaveLocalPinOrder(folderId, orderedDids, null);\n"
+        "    }\n"
+        "\n"
+        "    private void colgramSaveLocalPinOrder(int folderId, ArrayList<Long> orderedDids, java.util.Set<Long> serverOrderIds) {\n"
         "        // Colgram S2: overflow-only local pin order\n"
         "        if (mainPreferences == null) {\n"
         "            return;\n"
@@ -1380,6 +1705,10 @@ def _patch_messages_controller(repo_path: str, patch_file_eol=None) -> None:
         "                    if (d != null && d.folder_id != normFolder) continue;\n"
         "                    if (isBotPinUser || DialogObject.isEncryptedDialog(id)) {\n"
         "                        updated.add(id);\n"
+        "                    } else if (serverOrderIds != null) {\n"
+        "                        if (!serverOrderIds.contains(id)) {\n"
+        "                            updated.add(id);\n"
+        "                        }\n"
         "                    } else {\n"
         "                        serverCount++;\n"
         "                        if (serverCount > serverPinCap) {\n"
@@ -1402,9 +1731,183 @@ def _patch_messages_controller(repo_path: str, patch_file_eol=None) -> None:
         [_local_pins_cg24_shape, _local_pins_perf4_shape],
         _local_pins_raw010_shape,
         _local_pins_cg30,
-        "MessagesController per-folder colgramLocalPins_f0/f1 + V2 legacy wipe + colgramClearLocalPin (CG30)",
+        "MessagesController per-folder colgramLocalPins_f0/f1 + V2 legacy migration + colgramClearLocalPin (CG78)",
         patch_file_eol=patch_file_eol,
         marker='mainPreferences.getBoolean("colgramLocalPinsMigratedV2", false)',
+    )
+    _mc_lp_norm, _ = _read_norm(mc_path)
+    if "COLGRAM_CG78_FOLDER_CAP_CHATS = 1" not in _mc_lp_norm:
+        _eol_replace(
+            mc_path,
+            (
+                "    public int colgramGetServerFolderPinCap() {\n"
+                "        int configured = getUserConfig().isPremium() ? config.dialogFiltersChatsLimitPremium.get() : config.dialogFiltersChatsLimitDefault.get();\n"
+                "        if (configured > 0 && configured < 1000) {\n"
+                "            return configured;\n"
+                "        }\n"
+                "        return getUserConfig().isPremium() ? colgramServerFilterPinLimitPremium : colgramServerFilterPinLimitDefault;\n"
+                "    }\n"
+                "\n"
+                "    private boolean colgramIsDialogUnknown(long dialogId) {\n"
+                "        return getMessagesStorage().isUnknownDialog(dialogId) || colgramPendingUnknownDialogs.containsKey(dialogId);\n"
+                "    }\n"
+                "\n"
+                "    private void colgramEnsureLocalPinsMigratedLocked() {\n"
+                "        if (mainPreferences == null) {\n"
+                "            return;\n"
+                "        }\n"
+                '        if (!mainPreferences.getBoolean("colgramLocalPinsMigratedV2", false)) {\n'
+                "            mainPreferences.edit()\n"
+                '                    .remove("colgramLocalPins")\n'
+                '                    .putBoolean("colgramLocalPinsMigratedV2", true)\n'
+                "                    .apply();\n"
+                "        }\n"
+                "    }"
+            ),
+            (
+                "    public int colgramGetServerFolderPinCap() {\n"
+                "        // COLGRAM_CG78_FOLDER_CAP_CHATS = 1\n"
+                "        int configured = getUserConfig().isPremium() ? config.dialogFiltersChatsLimitPremium.get() : config.dialogFiltersChatsLimitDefault.get();\n"
+                "        if (configured >= 50 && configured < 1000) {\n"
+                "            return configured;\n"
+                "        }\n"
+                "        return getUserConfig().isPremium() ? colgramServerFilterPinLimitPremium : colgramServerFilterPinLimitDefault;\n"
+                "    }\n"
+                "\n"
+                "    public boolean colgramIsLocalPinned(int folderId, long dialogId) {\n"
+                "        return colgramLocalPinIds(folderId).contains(dialogId);\n"
+                "    }\n"
+                "\n"
+                "    private boolean colgramIsDialogUnknown(long dialogId) {\n"
+                "        return getMessagesStorage().isUnknownDialog(dialogId) || colgramPendingUnknownDialogs.containsKey(dialogId);\n"
+                "    }\n"
+                "\n"
+                "    private void colgramEnsureLocalPinsMigratedLocked() {\n"
+                "        if (mainPreferences == null) {\n"
+                "            return;\n"
+                "        }\n"
+                '        if (!mainPreferences.getBoolean("colgramLocalPinsMigratedV2", false)) {\n'
+                "            SharedPreferences.Editor ed = mainPreferences.edit();\n"
+                '            String legacy = mainPreferences.getString("colgramLocalPins", "");\n'
+                '            String existingF0 = mainPreferences.getString("colgramLocalPins_f0", "");\n'
+                "            if (legacy != null && !legacy.isEmpty() && (existingF0 == null || existingF0.isEmpty())) {\n"
+                "                StringBuilder migrated = new StringBuilder();\n"
+                '                for (String s : legacy.split(",")) {\n'
+                "                    if (s == null || s.isEmpty()) continue;\n"
+                "                    try {\n"
+                "                        long lid = Long.parseLong(s.trim());\n"
+                "                        if (lid != 0) {\n"
+                "                            if (migrated.length() > 0) migrated.append(',');\n"
+                "                            migrated.append(lid);\n"
+                "                        }\n"
+                "                    } catch (Exception ignore) {\n"
+                "                    }\n"
+                "                }\n"
+                "                if (migrated.length() > 0) {\n"
+                '                    ed.putString("colgramLocalPins_f0", migrated.toString());\n'
+                "                }\n"
+                "            }\n"
+                '            ed.remove("colgramLocalPins").putBoolean("colgramLocalPinsMigratedV2", true).apply();\n'
+                "        }\n"
+                "    }"
+            ),
+            "MessagesController CG78 folder pin cap 100/200, colgramIsLocalPinned & legacy migration",
+            patch_file_eol=patch_file_eol,
+            marker="COLGRAM_CG78_FOLDER_CAP_CHATS = 1",
+        )
+    _eol_replace(
+        mc_path,
+        (
+            "    private void colgramSaveLocalPinOrder(int folderId, ArrayList<Long> orderedDids) {\n"
+            "        // Colgram S2: overflow-only local pin order\n"
+            "        if (mainPreferences == null) {\n"
+            "            return;\n"
+            "        }\n"
+            "        int normFolder = colgramNormalizePinFolderId(folderId);\n"
+            "        TLRPC.User mePinUser = getUserConfig().getCurrentUser();\n"
+            "        boolean isBotPinUser = mePinUser != null && mePinUser.bot;\n"
+            "        int serverPinCap = colgramServerPinCap(normFolder);\n"
+            "        synchronized (colgramLocalPinsLock) {\n"
+            "            colgramEnsureLocalPinsMigratedLocked();\n"
+            "            java.util.LinkedHashSet<Long> existingSet = colgramLocalPinIds(normFolder);\n"
+            "            java.util.LinkedHashSet<Long> updated = new java.util.LinkedHashSet<>();\n"
+            "            int serverCount = 0;\n"
+            "            if (orderedDids != null) {\n"
+            "                for (int i = 0; i < orderedDids.size(); i++) {\n"
+            "                    Long id = orderedDids.get(i);\n"
+            "                    if (id == null) continue;\n"
+            "                    if (colgramIsDialogUnknown(id)) continue;\n"
+            "                    TLRPC.Dialog d = dialogs_dict.get(id);\n"
+            "                    if (d != null && d.folder_id != normFolder) continue;\n"
+            "                    if (isBotPinUser || DialogObject.isEncryptedDialog(id)) {\n"
+            "                        updated.add(id);\n"
+            "                    } else {\n"
+            "                        serverCount++;\n"
+            "                        if (serverCount > serverPinCap) {\n"
+            "                            updated.add(id);\n"
+            "                        }\n"
+            "                    }\n"
+            "                }\n"
+            "            }\n"
+            "            if (updated.equals(existingSet)) {\n"
+            "                return;\n"
+            "            }\n"
+            "            colgramUpdateCachedLocalPinsLocked(normFolder, updated);\n"
+            "            colgramPersistLocalPins(normFolder, updated);\n"
+            "        }\n"
+            "    }"
+        ),
+        (
+            "    private void colgramSaveLocalPinOrder(int folderId, ArrayList<Long> orderedDids) {\n"
+            "        colgramSaveLocalPinOrder(folderId, orderedDids, null);\n"
+            "    }\n"
+            "\n"
+            "    private void colgramSaveLocalPinOrder(int folderId, ArrayList<Long> orderedDids, java.util.Set<Long> serverOrderIds) {\n"
+            "        // Colgram S2: overflow-only local pin order\n"
+            "        if (mainPreferences == null) {\n"
+            "            return;\n"
+            "        }\n"
+            "        int normFolder = colgramNormalizePinFolderId(folderId);\n"
+            "        TLRPC.User mePinUser = getUserConfig().getCurrentUser();\n"
+            "        boolean isBotPinUser = mePinUser != null && mePinUser.bot;\n"
+            "        int serverPinCap = colgramServerPinCap(normFolder);\n"
+            "        synchronized (colgramLocalPinsLock) {\n"
+            "            colgramEnsureLocalPinsMigratedLocked();\n"
+            "            java.util.LinkedHashSet<Long> existingSet = colgramLocalPinIds(normFolder);\n"
+            "            java.util.LinkedHashSet<Long> updated = new java.util.LinkedHashSet<>();\n"
+            "            int serverCount = 0;\n"
+            "            if (orderedDids != null) {\n"
+            "                for (int i = 0; i < orderedDids.size(); i++) {\n"
+            "                    Long id = orderedDids.get(i);\n"
+            "                    if (id == null) continue;\n"
+            "                    if (colgramIsDialogUnknown(id)) continue;\n"
+            "                    TLRPC.Dialog d = dialogs_dict.get(id);\n"
+            "                    if (d != null && d.folder_id != normFolder) continue;\n"
+            "                    if (isBotPinUser || DialogObject.isEncryptedDialog(id)) {\n"
+            "                        updated.add(id);\n"
+            "                    } else if (serverOrderIds != null) {\n"
+            "                        if (!serverOrderIds.contains(id)) {\n"
+            "                            updated.add(id);\n"
+            "                        }\n"
+            "                    } else {\n"
+            "                        serverCount++;\n"
+            "                        if (serverCount > serverPinCap) {\n"
+            "                            updated.add(id);\n"
+            "                        }\n"
+            "                    }\n"
+            "                }\n"
+            "            }\n"
+            "            if (updated.equals(existingSet)) {\n"
+            "                return;\n"
+            "            }\n"
+            "            colgramUpdateCachedLocalPinsLocked(normFolder, updated);\n"
+            "            colgramPersistLocalPins(normFolder, updated);\n"
+            "        }\n"
+            "    }"
+        ),
+        "MessagesController.colgramSaveLocalPinOrder align with exact serverOrderIds (CG78)",
+        patch_file_eol=patch_file_eol,
+        marker="private void colgramSaveLocalPinOrder(int folderId, ArrayList<Long> orderedDids, java.util.Set<Long> serverOrderIds)",
     )
 
     # 11. Per-folder colgramReapplyLocalPins(): cap-gated, folder-scoped shift, never touch unknown dialogs.
@@ -1501,6 +2004,67 @@ def _patch_messages_controller(repo_path: str, patch_file_eol=None) -> None:
         "    }\n"
         "\n"
         "    private void colgramReapplyLocalPinsForFolder(int folderId) {\n"
+        "        // COLGRAM_CG78_REAPPLY_NO_WIPE = 1\n"
+        "        java.util.LinkedHashSet<Long> set = colgramLocalPinIds(folderId);\n"
+        "        if (set.isEmpty()) {\n"
+        "            return;\n"
+        "        }\n"
+        "        int minServerPinned = Integer.MAX_VALUE;\n"
+        "        for (int i = 0, sz = allDialogs.size(); i < sz; i++) {\n"
+        "            TLRPC.Dialog sd = allDialogs.get(i);\n"
+        "            if (sd != null && sd.pinned && sd.folder_id == folderId && !(sd instanceof TLRPC.TL_dialogFolder)) {\n"
+        "                if (sd.pinnedNum > 0 && sd.pinnedNum < minServerPinned) {\n"
+        "                    minServerPinned = sd.pinnedNum;\n"
+        "                }\n"
+        "            }\n"
+        "        }\n"
+        "        java.util.ArrayList<TLRPC.Dialog> overflow = null;\n"
+        "        for (Long id : set) {\n"
+        "            if (id == null) continue;\n"
+        "            if (colgramIsDialogUnknown(id)) continue;\n"
+        "            TLRPC.Dialog d = dialogs_dict.get(id);\n"
+        "            if (d != null && d.folder_id == folderId && !(d instanceof TLRPC.TL_dialogFolder) && !d.pinned) {\n"
+        "                if (overflow == null) overflow = new java.util.ArrayList<>();\n"
+        "                overflow.add(d);\n"
+        "            }\n"
+        "        }\n"
+        "        if (overflow == null || overflow.isEmpty()) {\n"
+        "            return;\n"
+        "        }\n"
+        "        int k = overflow.size();\n"
+        "        ArrayList<Long> repairedDids = new ArrayList<>(k);\n"
+        "        ArrayList<Integer> repairedNums = new ArrayList<>(k);\n"
+        "        if (minServerPinned != Integer.MAX_VALUE && minServerPinned <= k) {\n"
+        "            int shift = (k + 1) - minServerPinned;\n"
+        "            for (int i = 0, sz = allDialogs.size(); i < sz; i++) {\n"
+        "                TLRPC.Dialog sd = allDialogs.get(i);\n"
+        "                if (sd != null && sd.pinned && sd.folder_id == folderId && !(sd instanceof TLRPC.TL_dialogFolder)) {\n"
+        "                    sd.pinnedNum += shift;\n"
+        "                    repairedDids.add(sd.id);\n"
+        "                    repairedNums.add(sd.pinnedNum);\n"
+        "                }\n"
+        "            }\n"
+        "        }\n"
+        "        for (int i = 0; i < k; i++) {\n"
+        "            TLRPC.Dialog od = overflow.get(i);\n"
+        "            od.pinned = true;\n"
+        "            od.pinnedNum = k - i;\n"
+        "            repairedDids.add(od.id);\n"
+        "            repairedNums.add(od.pinnedNum);\n"
+        "        }\n"
+        "        if (!repairedDids.isEmpty()) {\n"
+        "            getMessagesStorage().setDialogsPinned(repairedDids, repairedNums);\n"
+        "        }\n"
+        "    }"
+    )
+
+    _reapply_cg30_prev = (
+        "    private void colgramReapplyLocalPins() {\n"
+        "        colgramReapplyLocalPinsForFolder(0);\n"
+        "        colgramReapplyLocalPinsForFolder(1);\n"
+        "    }\n"
+        "\n"
+        "    private void colgramReapplyLocalPinsForFolder(int folderId) {\n"
         "        java.util.LinkedHashSet<Long> set = colgramLocalPinIds(folderId);\n"
         "        if (set.isEmpty()) {\n"
         "            return;\n"
@@ -1559,12 +2123,12 @@ def _patch_messages_controller(repo_path: str, patch_file_eol=None) -> None:
 
     _upgrade_or_patch(
         mc_path,
-        [_reapply_cg24_shape, _reapply_perf5_shape],
+        [_reapply_cg30_prev, _reapply_cg24_shape, _reapply_perf5_shape],
         _reapply_raw010_shape,
         _reapply_cg30,
-        "MessagesController.colgramReapplyLocalPins per-folder cap-gated & unknown-safe (CG30)",
+        "MessagesController.colgramReapplyLocalPins always reapply & persist to SQLite (CG78)",
         patch_file_eol=patch_file_eol,
-        marker="private void colgramReapplyLocalPinsForFolder(int folderId)",
+        marker="COLGRAM_CG78_REAPPLY_NO_WIPE = 1",
     )
 
     # 12. Fix custom folder pins: colgramSetFolderPinned & colgramApplyFolderLocalPins.
@@ -1780,19 +2344,14 @@ def _patch_messages_controller(repo_path: str, patch_file_eol=None) -> None:
         "                serverPinCount++;\n"
         "            }\n"
         "        }\n"
+        "        // COLGRAM_CG78_FOLDER_APPLY_NO_PRUNE = 1\n"
         "        boolean excludeArchived = (filter.flags & DIALOG_FILTER_FLAG_EXCLUDE_ARCHIVED) != 0;\n"
-        "        boolean pruneNonSecret = !isBotUser && serverPinCount < serverCap;\n"
         "        LongSparseIntArray remaining = null;\n"
         "        boolean pruned = false;\n"
         "        for (int i = 0; i < n; i++) {\n"
         "            long did = cached.keyAt(i);\n"
         "            int savedIdx = cached.valueAt(i);\n"
-        "            boolean isSecret = DialogObject.isEncryptedDialog(did);\n"
         "            if (filter.pinnedDialogs.indexOfKey(did) >= 0) {\n"
-        "                pruned = true;\n"
-        "                continue;\n"
-        "            }\n"
-        "            if (pruneNonSecret && !isSecret) {\n"
         "                pruned = true;\n"
         "                continue;\n"
         "            }\n"
@@ -1840,9 +2399,46 @@ def _patch_messages_controller(repo_path: str, patch_file_eol=None) -> None:
         [_folder_pins_cg24_shape],
         _folder_pins_perf_shape,
         _folder_pins_cg30,
-        "MessagesController custom folder pins cap (100/200), prune below cap & exclude-archived guard (CG30)",
+        "MessagesController custom folder pins cap (100/200) & exclude-archived guard (CG78)",
         patch_file_eol=patch_file_eol,
         marker="boolean excludeArchived = (filter.flags & DIALOG_FILTER_FLAG_EXCLUDE_ARCHIVED) != 0;",
+    )
+    _eol_replace(
+        mc_path,
+        (
+            "        boolean excludeArchived = (filter.flags & DIALOG_FILTER_FLAG_EXCLUDE_ARCHIVED) != 0;\n"
+            "        boolean pruneNonSecret = !isBotUser && serverPinCount < serverCap;\n"
+            "        LongSparseIntArray remaining = null;\n"
+            "        boolean pruned = false;\n"
+            "        for (int i = 0; i < n; i++) {\n"
+            "            long did = cached.keyAt(i);\n"
+            "            int savedIdx = cached.valueAt(i);\n"
+            "            boolean isSecret = DialogObject.isEncryptedDialog(did);\n"
+            "            if (filter.pinnedDialogs.indexOfKey(did) >= 0) {\n"
+            "                pruned = true;\n"
+            "                continue;\n"
+            "            }\n"
+            "            if (pruneNonSecret && !isSecret) {\n"
+            "                pruned = true;\n"
+            "                continue;\n"
+            "            }"
+        ),
+        (
+            "        // COLGRAM_CG78_FOLDER_APPLY_NO_PRUNE = 1\n"
+            "        boolean excludeArchived = (filter.flags & DIALOG_FILTER_FLAG_EXCLUDE_ARCHIVED) != 0;\n"
+            "        LongSparseIntArray remaining = null;\n"
+            "        boolean pruned = false;\n"
+            "        for (int i = 0; i < n; i++) {\n"
+            "            long did = cached.keyAt(i);\n"
+            "            int savedIdx = cached.valueAt(i);\n"
+            "            if (filter.pinnedDialogs.indexOfKey(did) >= 0) {\n"
+            "                pruned = true;\n"
+            "                continue;\n"
+            "            }"
+        ),
+        "MessagesController.colgramApplyFolderLocalPins remove cold-start pruneNonSecret wipe (CG78)",
+        patch_file_eol=patch_file_eol,
+        marker="COLGRAM_CG78_FOLDER_APPLY_NO_PRUNE = 1",
     )
 
     # 13. Fix pinDialog(): folder-scoped local pin for bots/secret chats, clear on unpin,
@@ -1851,6 +2447,16 @@ def _patch_messages_controller(repo_path: str, patch_file_eol=None) -> None:
     _upgrade_or_patch(
         mc_path,
         [
+            (
+                "        dialog.pinned = pin;\n"
+                "        TLRPC.User colgramPinMe = getUserConfig().getCurrentUser();\n"
+                "        boolean colgramPinLocalOnly = (colgramPinMe != null && colgramPinMe.bot) || DialogObject.isEncryptedDialog(dialogId);\n"
+                "        if (!pin) {\n"
+                "            colgramClearLocalPin(dialogId);\n"
+                "        } else if (taskId != -1 && colgramPinLocalOnly) {\n"
+                "            colgramSetLocalPin(folderId, dialogId, true);\n"
+                "        }"
+            ),
             (
                 "        dialog.pinned = pin;\n"
                 "        TLRPC.User colgramPinMe = getUserConfig().getCurrentUser();\n"
@@ -1870,13 +2476,13 @@ def _patch_messages_controller(repo_path: str, patch_file_eol=None) -> None:
             "        boolean colgramPinLocalOnly = (colgramPinMe != null && colgramPinMe.bot) || DialogObject.isEncryptedDialog(dialogId);\n"
             "        if (!pin) {\n"
             "            colgramClearLocalPin(dialogId);\n"
-            "        } else if (taskId != -1 && colgramPinLocalOnly) {\n"
+            "        } else if (colgramPinLocalOnly) {\n"
             "            colgramSetLocalPin(folderId, dialogId, true);\n"
             "        }"
         ),
-        "MessagesController.pinDialog folder-scoped bot/secret local pin & clear on unpin (CG30)",
+        "MessagesController.pinDialog folder-scoped bot/secret local pin & clear on unpin (CG78)",
         patch_file_eol=patch_file_eol,
-        marker="colgramSetLocalPin(folderId, dialogId, true);",
+        marker="} else if (colgramPinLocalOnly) {\n            colgramSetLocalPin(folderId, dialogId, true);",
     )
 
     _upgrade_or_patch(
@@ -2018,7 +2624,7 @@ def _patch_messages_controller(repo_path: str, patch_file_eol=None) -> None:
         "                    }"
     )
 
-    _load_pinned_cg30 = (
+    _load_pinned_cg30_prev = (
         "                    // Colgram S2: prune server-owned pins from colgramLocalPins and place true overflow pins strictly below server pins\n"
         "                    TLRPC.User colgramPinUser = getUserConfig().getCurrentUser();\n"
         "                    boolean colgramIsBotUser = colgramPinUser != null && colgramPinUser.bot;\n"
@@ -2085,14 +2691,67 @@ def _patch_messages_controller(repo_path: str, patch_file_eol=None) -> None:
         "                    }"
     )
 
+    _load_pinned_cg78 = (
+        "                    // Colgram S2: prune server-owned pins from colgramLocalPins and place true overflow pins strictly below server pins\n"
+        "                    // COLGRAM_CG78_LOAD_PINNED_NO_WIPE = 1\n"
+        "                    java.util.ArrayList<TLRPC.Dialog> overflowPinned = new java.util.ArrayList<>();\n"
+        "                    java.util.ArrayList<Long> colgramKeepPinnedIds = new java.util.ArrayList<>(pinnedDialogs);\n"
+        "                    java.util.LinkedHashSet<Long> folderLocalPins = new java.util.LinkedHashSet<>(colgramLocalPinIds(folderId));\n"
+        "                    for (Long localPinId : folderLocalPins) {\n"
+        "                        if (localPinId == null) continue;\n"
+        "                        if (pinnedDialogs.contains(localPinId)) {\n"
+        "                            colgramClearLocalPin(localPinId);\n"
+        "                            continue;\n"
+        "                        }\n"
+        "                        if (!colgramKeepPinnedIds.contains(localPinId)) {\n"
+        "                            colgramKeepPinnedIds.add(localPinId);\n"
+        "                        }\n"
+        "                        if (colgramIsDialogUnknown(localPinId)) {\n"
+        "                            continue;\n"
+        "                        }\n"
+        "                        TLRPC.Dialog ld = dialogs_dict.get(localPinId);\n"
+        "                        if (ld != null && ld.folder_id == folderId && !(ld instanceof TLRPC.TL_dialogFolder)) {\n"
+        "                            overflowPinned.add(ld);\n"
+        "                        }\n"
+        "                    }\n"
+        "                    if (!overflowPinned.isEmpty()) {\n"
+        "                        int kOver = overflowPinned.size();\n"
+        "                        for (int sIdx = 0; sIdx < pinnedDialogs.size(); sIdx++) {\n"
+        "                            TLRPC.Dialog sd = dialogs_dict.get(pinnedDialogs.get(sIdx));\n"
+        "                            if (sd != null && sd.pinned && sd.folder_id == folderId) {\n"
+        "                                sd.pinnedNum += kOver;\n"
+        "                                localDids.add(sd.id);\n"
+        "                                localNums.add(sd.pinnedNum);\n"
+        "                            }\n"
+        "                        }\n"
+        "                        for (int oIdx = 0; oIdx < kOver; oIdx++) {\n"
+        "                            TLRPC.Dialog ld = overflowPinned.get(oIdx);\n"
+        "                            pinnedDialogs.add(ld.id);\n"
+        "                            ld.pinned = true;\n"
+        "                            ld.pinnedNum = kOver - oIdx;\n"
+        "                            localDids.add(ld.id);\n"
+        "                            localNums.add(ld.pinnedNum);\n"
+        "                            changed = true;\n"
+        "                        }\n"
+        "                    }"
+    )
+
     _upgrade_or_patch(
         mc_path,
-        [_load_pinned_cg24_shape],
+        [_load_pinned_cg30_prev, _load_pinned_cg24_shape],
         _load_pinned_raw010_shape,
-        _load_pinned_cg30,
-        "MessagesController.loadPinnedDialogs prune non-secret local pins when below serverPinCap (CG30)",
+        _load_pinned_cg78,
+        "MessagesController.loadPinnedDialogs stop mass-wipe & protect unloaded local pins (CG78)",
         patch_file_eol=patch_file_eol,
-        marker="if (!colgramIsBotUser && colgramServerPinnedCount < colgramCap)",
+        marker="COLGRAM_CG78_LOAD_PINNED_NO_WIPE = 1",
+    )
+    _eol_replace(
+        mc_path,
+        "                    getMessagesStorage().unpinAllDialogsExceptNew(pinnedDialogs, folderId);",
+        "                    getMessagesStorage().unpinAllDialogsExceptNew(colgramKeepPinnedIds, folderId);",
+        "MessagesController.loadPinnedDialogs pass colgramKeepPinnedIds to unpinAllDialogsExceptNew (CG78)",
+        patch_file_eol=patch_file_eol,
+        marker="unpinAllDialogsExceptNew(colgramKeepPinnedIds, folderId);",
     )
 
     # 15. Clear local pins in applyFoldersUpdates() whenever server moves a dialog between folders
@@ -2169,6 +2828,17 @@ def _patch_dialogs_activity(repo_path: str, patch_file_eol=None) -> None:
     )
 
 
+    # CG78: Fix inverted preview-menu pin guard inside Custom Folders
+    _eol_replace(
+        da_path,
+        "                    if (filter != null && isDialogPinned(dialog)) {",
+        "                    if (filter != null && !isDialogPinned(dialog)) {",
+        "DialogsActivity preview pin fix inverted !isDialogPinned guard (CG78)",
+        patch_file_eol=patch_file_eol,
+        marker="if (filter != null && !isDialogPinned(dialog)) {",
+    )
+
+
 def _patch_filter_create_activity(repo_path: str, patch_file_eol=None) -> None:
     fc_path = os.path.join(
         repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "FilterCreateActivity.java"
@@ -2176,10 +2846,21 @@ def _patch_filter_create_activity(repo_path: str, patch_file_eol=None) -> None:
     if not os.path.isfile(fc_path):
         return
 
-    # Use real folder pinned limit (dialogFiltersPinnedLimitDefault/Premium -> 100/200) instead of hardcoded 5/10
+    # Use real folder pinned limit (dialogFiltersChatsLimitDefault/Premium = 100/200, NOT 5/10!)
     _upgrade_or_patch(
         fc_path,
         [
+            (
+                "            int rawFolderPinLimit = fragment.getUserConfig().isPremium()\n"
+                "                    ? messagesController.config.dialogFiltersPinnedLimitPremium.get()\n"
+                "                    : messagesController.config.dialogFiltersPinnedLimitDefault.get();\n"
+                "            int serverPinCap = (rawFolderPinLimit > 0 && rawFolderPinLimit < 1000)\n"
+                "                    ? rawFolderPinLimit\n"
+                "                    : messagesController.colgramGetServerFolderPinCap();\n"
+                "            if (pinArray.size() > serverPinCap) {\n"
+                "                pinArray = new ArrayList<>(pinArray.subList(0, serverPinCap));\n"
+                "            }"
+            ),
             (
                 "            int rawFolderPinLimit = fragment.getUserConfig().isPremium()\n"
                 "                    ? messagesController.dialogFiltersPinnedLimitPremium\n"
@@ -2194,18 +2875,18 @@ def _patch_filter_create_activity(repo_path: str, patch_file_eol=None) -> None:
         ),
         (
             "            int rawFolderPinLimit = fragment.getUserConfig().isPremium()\n"
-            "                    ? messagesController.config.dialogFiltersPinnedLimitPremium.get()\n"
-            "                    : messagesController.config.dialogFiltersPinnedLimitDefault.get();\n"
-            "            int serverPinCap = (rawFolderPinLimit > 0 && rawFolderPinLimit < 1000)\n"
+            "                    ? messagesController.config.dialogFiltersChatsLimitPremium.get()\n"
+            "                    : messagesController.config.dialogFiltersChatsLimitDefault.get();\n"
+            "            int serverPinCap = (rawFolderPinLimit >= 50 && rawFolderPinLimit < 1000)\n"
             "                    ? rawFolderPinLimit\n"
             "                    : messagesController.colgramGetServerFolderPinCap();\n"
             "            if (pinArray.size() > serverPinCap) {\n"
             "                pinArray = new ArrayList<>(pinArray.subList(0, serverPinCap));\n"
             "            }"
         ),
-        "FilterCreateActivity.saveFilterToServer use real folder pin limit 100/200 instead of 5/10 (CG30)",
+        "FilterCreateActivity.saveFilterToServer use real folder pin limit 100/200 (dialogFiltersChatsLimit*) (CG78)",
         patch_file_eol=patch_file_eol,
-        marker="messagesController.config.dialogFiltersPinnedLimitPremium.get()",
+        marker="messagesController.config.dialogFiltersChatsLimitPremium.get()",
     )
 
 

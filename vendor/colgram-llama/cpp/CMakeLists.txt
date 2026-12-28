@@ -1,23 +1,34 @@
 cmake_minimum_required(VERSION 3.22.1)
-project(colgram_nexus VERSION 32.0.0 LANGUAGES C CXX)
+project(colgram_nexus VERSION 39.0.0 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# 100% Pure-NEXUS Native Inference Engine (ZERO llama.cpp / ggml / mtmd dependencies!)
+# 100% Pure-NEXUS v39.0 ECLIPSE Native Inference Engine (ZERO llama.cpp / ggml / mtmd dependencies!)
 set(NEXUS_CORE_SOURCES
     nexus/nexus_guard.cpp
     nexus/nexus_nexter.cpp
     nexus/nexus_kv_kernels.cpp
     nexus/nexus_quant_kernels.cpp
     nexus/nexus_xplane.cpp
+    nexus/nexus_sam.cpp
     nexus/nexus_gemm_ext.cpp
     nexus/nexus_bpe_tokenizer.cpp
     nexus/nexus_qwen3vl_vision.cpp
     nexus/nexus_engine.cpp
 )
+
+set(NEXUS_ARM64_I8MM_ENABLED OFF)
+if(ANDROID_ABI STREQUAL "arm64-v8a")
+    set_source_files_properties(nexus/nexus_quant_i8mm.cpp PROPERTIES
+        COMPILE_OPTIONS "-O3;-DNDEBUG;-march=armv8.2-a+dotprod+fp16+i8mm"
+        COMPILE_DEFINITIONS "NEXUS_ENABLE_I8MM_KERNELS=1;NEXUS_BUILD_DLL"
+    )
+    list(APPEND NEXUS_CORE_SOURCES nexus/nexus_quant_i8mm.cpp)
+    set(NEXUS_ARM64_I8MM_ENABLED ON)
+endif()
 
 add_library(nexus_core STATIC ${NEXUS_CORE_SOURCES})
 
@@ -27,6 +38,9 @@ target_include_directories(nexus_core PUBLIC
 
 target_compile_features(nexus_core PUBLIC cxx_std_20)
 target_compile_definitions(nexus_core PRIVATE NEXUS_BUILD_DLL)
+if(NEXUS_ARM64_I8MM_ENABLED)
+    target_compile_definitions(nexus_core PRIVATE NEXUS_ENABLE_I8MM_KERNELS=1)
+endif()
 set_target_properties(nexus_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 add_library(colgram_llama SHARED
@@ -44,17 +58,21 @@ target_link_libraries(colgram_llama PRIVATE
     log
 )
 
-target_link_options(colgram_llama PRIVATE -Wl,-z,max-page-size=16384)
+target_link_options(colgram_llama PRIVATE
+    -Wl,-z,max-page-size=16384
+    -Wl,--gc-sections
+    -Wl,--exclude-libs,ALL
+)
 
 if(ANDROID_ABI STREQUAL "arm64-v8a")
-    set(NEXUS_ARCH_FLAGS -O3 -DNDEBUG -march=armv8.2-a+dotprod+fp16)
+    set(NEXUS_ARCH_FLAGS -O3 -DNDEBUG -march=armv8.2-a+dotprod+fp16 -ffunction-sections -fdata-sections)
     target_compile_options(nexus_core PRIVATE ${NEXUS_ARCH_FLAGS})
     target_compile_options(colgram_llama PRIVATE ${NEXUS_ARCH_FLAGS})
 elseif(ANDROID_ABI STREQUAL "x86_64")
-    set(NEXUS_ARCH_FLAGS -O3 -DNDEBUG -msse4.2 -mavx -mavx2 -mfma -mf16c -mbmi2)
+    set(NEXUS_ARCH_FLAGS -O3 -DNDEBUG -msse4.2 -mavx -mavx2 -mfma -mf16c -mbmi2 -ffunction-sections -fdata-sections)
     target_compile_options(nexus_core PRIVATE ${NEXUS_ARCH_FLAGS})
     target_compile_options(colgram_llama PRIVATE ${NEXUS_ARCH_FLAGS})
 else()
-    target_compile_options(nexus_core PRIVATE -O3 -DNDEBUG)
-    target_compile_options(colgram_llama PRIVATE -O3 -DNDEBUG)
+    target_compile_options(nexus_core PRIVATE -O3 -DNDEBUG -ffunction-sections -fdata-sections)
+    target_compile_options(colgram_llama PRIVATE -O3 -DNDEBUG -ffunction-sections -fdata-sections)
 endif()

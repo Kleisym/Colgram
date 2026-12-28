@@ -6669,11 +6669,22 @@ public class ColgramDpiBypass {
         return rawFailed > 0 || wsPreferredOrWorked;
     }
 
+    private static volatile boolean subscriptionVpnActive = false;
+
+    public static void setSubscriptionVpnActive(boolean active) {
+        subscriptionVpnActive = active;
+        invalidateOverlayVpnCache();
+    }
+
+    public static boolean isSubscriptionVpnActive() {
+        return subscriptionVpnActive;
+    }
+
     public static boolean isOverlayVpnActive() {
-        // Bypass DPI/WSS handling ONLY when WARP or an EXTERNAL Android VPN is active on the
-        // default network (NetworkCapabilities.TRANSPORT_VPN), excluding our own whole-device
-        // local DPI VPN across starting/running/stopping states. NEVER scan NetworkInterface for tun*/ppp*/wg*.
-        if (ColgramWarpTunnel.isConnected()) return true;
+        // Bypass DPI/WSS handling ONLY when WARP, Subscription VPN, or an EXTERNAL Android VPN is
+        // active on the default network (NetworkCapabilities.TRANSPORT_VPN), excluding our own
+        // whole-device local DPI VPN across starting/running/stopping states.
+        if (subscriptionVpnActive || ColgramWarpTunnel.isConnected()) return true;
         long now = safeElapsedRealtime();
         long prevCheck = lastTunCheckAt;
         if (prevCheck > 0L && now >= prevCheck && (now - prevCheck) < 1000L) return cachedTunUp;
@@ -6699,17 +6710,17 @@ public class ColgramDpiBypass {
                             } catch (Throwable ignored) {}
                         }
                         if (ownerClass > 0) {
-                            hasTransportVpn = false;
+                            hasTransportVpn = subscriptionVpnActive || ColgramWarpTunnel.isUp();
                         } else if (ownerClass < 0) {
                             hasTransportVpn = true;
                         } else {
                             // ownerUid <= 0 (redacted on API 30+ or unavailable on API < 30):
                             // treat as external unless Colgram's own live non-revoked VPN/service is active.
                             String sysSt = ColgramCallSocksTunnel.systemDpiStatus(ctx);
-                            boolean ownLive = activeSystemDpiVpn != null
+                            boolean ownLive = !subscriptionVpnActive && (activeSystemDpiVpn != null
                                     || "starting".equals(sysSt)
                                     || "running".equals(sysSt)
-                                    || "stopping".equals(sysSt);
+                                    || "stopping".equals(sysSt));
                             hasTransportVpn = !ownLive;
                         }
                     }

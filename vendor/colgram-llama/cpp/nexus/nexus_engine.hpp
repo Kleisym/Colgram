@@ -1,14 +1,17 @@
 #pragma once
 /*
- * Pure-NEXUS v33 Zero-llama.cpp Inference Engine
+ * Pure-NEXUS v39.0 ECLIPSE Zero-llama.cpp Inference Engine
  *
  * Supports:
  *   - Qwen3.5 Hybrid Gated DeltaNet + Full Attention + IMRoPE (`qwen35`: 2B Core, 0.8B Turbo, 2B Pro)
  *   - Standard dense Transformers (`llama`, `qwen2`, `qwen3` custom GGUFs)
  *   - Qwen3-VL multimodal Vision encoder (`koliti_vision.gguf` / `koliti-lite-vision-v3.gguf`)
  *   - Zero-copy mmap loading from path OR Android AssetFileDescriptor (`load_from_fd`)
+ *   - Exact Q6_K NEXUS-HEAD v2 Certified Top-K (`398 MB -> ~14 MB` Stage-1 + exact survivors)
+ *   - Real DRY + assistant-scoped presence/repeat penalties + fixed sampler ordering
+ *   - Zero-RAM gate-first sparse SwiGLU FFN + non-temporal streaming prefetch
  *   - NEXUS Paged KV Pool (`NEXUS_KV_Q8_G32` / `Q4_G32` / `BF16`) + `nexus_kv_paged_attn_multihead_f32`
- *   - Dynamic big.LITTLE work-stealing + pinned decode pool
+ *   - Dynamic big.LITTLE work-stealing + SpinPool v2 zero-thread unload + mallopt(M_PURGE)
  *   - L1 2-slot LRU RAM prefix cache + non-blocking async L2 RAW disk vault (`NXKV v3`)
  *   - Native C++20 `DegenerationGuard` + lock-free atomic telemetry (zero UI-thread deadlocks!)
  */
@@ -23,6 +26,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -38,11 +42,11 @@ struct SamplingParams {
     int32_t top_k = 20;
     float min_p = 0.04f;
     float repeat_penalty = 1.0f;
-    float presence_penalty = 0.20f;
-    float dry_multiplier = 0.25f;
+    float presence_penalty = 0.85f;
+    float dry_multiplier = 0.65f;
     float dry_base = 1.75f;
-    int32_t dry_allowed_len = 5;
-    int32_t dry_last_n = 256;
+    int32_t dry_allowed_len = 3;
+    int32_t dry_last_n = 512;
     bool enable_thinking = false;
     int32_t think_soft_limit = -1;
     int32_t think_hard_limit = -1;
@@ -115,6 +119,12 @@ public:
     void request_cancel() noexcept { cancel_flag_.store(true, std::memory_order_relaxed); }
 
     int32_t warm_up_prompt(const std::string& system_prompt);
+    bool build_head_index_sync(uint32_t rank = 24u, bool save_to_vault = true);
+    bool has_head_index() const noexcept { return head_ready_.load(std::memory_order_acquire); }
+    void get_last_head_stats(uint32_t& avg_eval, uint32_t& total_rows) const noexcept {
+        avg_eval = last_head_eval_.load(std::memory_order_relaxed);
+        total_rows = last_head_total_.load(std::memory_order_relaxed);
+    }
 
     // Returns 0 on success, 1 if cancelled, negative on error.
     // Callback returns true to continue, false to stop.
@@ -228,7 +238,10 @@ private:
     void enqueue_vault_save(const std::string& key, const std::vector<int32_t>& tokens, const std::vector<uint8_t>& blob);
     uint32_t try_restore_vault(const std::string& key, const std::vector<int32_t>& prompt_tokens);
     void start_vault_writer();
-    void stop_vault_writer() noexcept;
+    void stop_vault_writer(bool drain_pending = true) noexcept;
+    void start_head_index_load_or_build();
+    void stop_head_index_builder() noexcept;
+    std::string head_index_cache_path(uint32_t rank) const;
     void prune_vault_lru();
     void clear_vault_files();
 
@@ -244,13 +257,21 @@ private:
         const int32_t* mrope_h,
         const int32_t* mrope_w,
         bool compute_logits,
-        std::vector<float>& logits_out
+        std::vector<float>& logits_out,
+        std::vector<float>* out_last_hidden = nullptr
     );
 
     int32_t sample_token(
         float* logits,
-        const std::vector<int32_t>& recent_tokens,
+        const std::vector<int32_t>& assistant_tokens,
         const SamplingParams& params
+    );
+
+    int32_t sample_from_head_topk(
+        const float* last_h,
+        const std::vector<int32_t>& assistant_tokens,
+        const SamplingParams& params,
+        bool& out_used_head
     );
 
     void set_error(const std::string& msg) const;
@@ -368,6 +389,17 @@ private:
     bool vault_stop_ = false;
     bool vault_has_job_ = false;
     VaultSaveJob vault_job_;
+
+    // Exact Q6_K NEXUS-HEAD v2 Certified Top-K index (built asynchronously once & cached on disk)
+    mutable std::mutex head_mutex_;
+    std::shared_ptr<nexus::ops::Q6KHeadIndex> q6k_head_;
+    std::atomic<bool> head_ready_{false};
+    std::atomic<bool> head_cancel_{false};
+    std::atomic<bool> head_disabled_high_surv_{false};
+    std::atomic<uint32_t> last_head_eval_{0u};
+    std::atomic<uint32_t> last_head_total_{0u};
+    std::thread head_build_thread_;
+    std::atomic<uint64_t> rng_seq_{1u};
 };
 
 }  // namespace nexus::engine

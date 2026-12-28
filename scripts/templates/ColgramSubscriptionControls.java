@@ -410,8 +410,11 @@ final class ColgramSubscriptionControls {
 
     static void stopStoredProfile(Context context) {
         String status = serviceStatus(context);
-        if ("starting".equals(status) || "running".equals(status))
+        if ("starting".equals(status) || "running".equals(status)) {
             ColgramVpnService.stopProfile(context, ColgramSubscriptionStore.profileLocation(context));
+        } else {
+            ColgramDpiBypass.setSubscriptionVpnActive(false);
+        }
     }
 
     private void startSubscriptionTunnel(Context context) {
@@ -447,7 +450,13 @@ final class ColgramSubscriptionControls {
                             ColgramConfig.setIpv6BypassEnabled(false);
                             if (ColgramProxyManager.isDcRemapActive()) ColgramProxyManager.applyDcRemap(false);
                             ColgramProxyManager.disableProxy(context);
-                            ColgramVpnService.start(context, profile);
+                            ColgramDpiBypass.setSubscriptionVpnActive(true);
+                            try {
+                                ColgramVpnService.start(context, profile);
+                            } catch (Throwable startErr) {
+                                ColgramDpiBypass.setSubscriptionVpnActive(false);
+                                throw startErr;
+                            }
                         });
                     } catch (Throwable failed) {
                         report(label("Не удалось запустить VPN подписки", "Could not start the subscription VPN"));

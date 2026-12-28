@@ -1,6 +1,6 @@
 #pragma once
 /*
- * NEXUS v28.0 OMNI-SINGULARITY Native C++20 Engine (nexus_core)
+ * NEXUS v35.0 QUASAR Native C++20 Engine (nexus_core)
  *
  * Bit-Exact Progressive BF16 Engine:
  *   - BF16-X4  (q=2, p=1, G=32): 4.25 bpw Core + exact Plane B (~11.0-11.9 bpw total)
@@ -20,12 +20,17 @@
  *   - Native SIMD FWHT, KV-Turbo Q4/Q8 page quant & hybrid sphere+AABB Flash-Paged Attention
  *   - Nexter v5.0 ZEXP-SM, NXAR v2 4-way Barrett rANS(lo|hi), entropy probe, radix, bitmap & Elias-Fano
  *   - In-place O(a) zero-allocation tree KV compaction
+ *   - v33.0 NOVA: big.LITTLE topology & core policy, fused ZEXP-COMPACT attention,
+ *     bounded-RAM NXST3301 state codec, llama.cpp/ggml bridge, async L1-RAM state vault,
+ *     and hybrid SSM/recurrent speculative auto-gate
  */
 
 #include <stdint.h>
 #include <stddef.h>
 
-#ifdef _WIN32
+#ifdef NEXUS_STATIC
+  #define NEXUS_API
+#elif defined(_WIN32)
   #ifdef NEXUS_BUILD_DLL
     #define NEXUS_API __declspec(dllexport)
   #else
@@ -47,16 +52,11 @@ typedef enum NexusMode {
 } NexusMode;
 
 typedef enum NexusQuantType {
-    NEXUS_QTYPE_F32    = 0,
-    NEXUS_QTYPE_F16    = 1,
-    NEXUS_QTYPE_Q4_0   = 2,
-    NEXUS_QTYPE_Q4_1   = 3,
-    NEXUS_QTYPE_Q8_0   = 8,
-    NEXUS_QTYPE_Q4_K   = 12,
-    NEXUS_QTYPE_Q5_K   = 13,
-    NEXUS_QTYPE_Q6_K   = 14,
-    NEXUS_QTYPE_IQ4_XS = 23,
-    NEXUS_QTYPE_BF16   = 30
+    NEXUS_QTYPE_Q4_0     = 2,
+    NEXUS_QTYPE_Q8_0     = 8,
+    NEXUS_QTYPE_Q4_K     = 12,
+    NEXUS_QTYPE_IQ4_XS   = 23,
+    NEXUS_QTYPE_Q4_0_4X4 = 100
 } NexusQuantType;
 
 typedef struct NexusMatrixHandle NexusMatrixHandle;
@@ -236,6 +236,19 @@ NEXUS_API int32_t nexus_kv_compact_inplace(
  * ============================================================================ */
 
 NEXUS_API uint64_t nexus_quant_row_bytes(int32_t qtype, uint32_t cols);
+NEXUS_API size_t nexus_quant_mat_bytes(int32_t qtype, uint32_t rows, uint32_t cols);
+NEXUS_API int32_t nexus_quant_repack_q4_0_to_4x4(
+    const void* src_q4_0,
+    uint32_t rows,
+    uint32_t cols,
+    void* dst_4x4
+);
+NEXUS_API int32_t nexus_quant_unpack_4x4_to_q4_0(
+    const void* src_4x4,
+    uint32_t rows,
+    uint32_t cols,
+    void* dst_q4_0
+);
 
 NEXUS_API int32_t nexus_quant_pack_f32(
     int32_t qtype,
@@ -298,6 +311,12 @@ NEXUS_API int32_t nexus_sparse_ffn_f32(
 /* ============================================================================
  * v28.0 Nexter v5.0 Hyper-Storage & Zero-Loss Kernels
  * ============================================================================ */
+
+NEXUS_API int32_t nexus_f32_to_bf16_u16(
+    const float* src,
+    uint64_t count,
+    uint16_t* dst
+);
 
 NEXUS_API int32_t nexus_zexp_split_bf16(
     const uint16_t* src_bf16,
@@ -547,6 +566,17 @@ NEXUS_API int32_t nexus_kv_paged_attn_multihead_f32(
     uint32_t num_pages, uint32_t num_phys_pages, uint32_t page_size, uint32_t head_dim,
     float inv_sqrt_d, float eps_mass, float* out_f32, uint64_t* out_total_kept_pages_or_null);
 
+NEXUS_API int32_t nexus_kv_paged_attn_multihead_ex_f32(
+    const float* q_f32, const void* k_pool, const uint16_t* k_scales_f16_or_null,
+    const void* v_pool, const uint16_t* v_scales_f16_or_null, int32_t kv_dtype, int32_t is_fwht,
+    const uint32_t* page_table_or_null, const float* k_means_or_null, const float* r_pages_or_null,
+    const float* k_mins_or_null, const float* k_maxs_or_null, const uint32_t* page_lens_or_null,
+    uint32_t num_q_heads, uint32_t num_kv_heads, uint32_t num_q_tokens,
+    uint32_t num_pages, uint32_t num_phys_pages, uint32_t page_size, uint32_t head_dim,
+    float inv_sqrt_d, float eps_mass,
+    const int64_t* q_positions_or_null, int32_t causal,
+    float* out_f32, uint64_t* out_total_kept_pages_or_null);
+
 /* Multi-head GQA certified page pruning union bitmask.
  * Writes out_kv_page_mask[num_kv_heads, (num_pages + 63) / 64] where bit p is 1 if any
  * mapped (q_head, q_token) retains page p; *out_total_kept_or_null receives total set bits.
@@ -625,6 +655,16 @@ NEXUS_API int32_t nexus_bitmap_contains_and_rank_batch(
     uint32_t* out_inc_ranks
 );
 
+NEXUS_API int32_t nexus_bitmap_contains_and_rank_batch_u64(
+    const uint64_t* words,
+    size_t n_words,
+    const uint64_t* rank9_dir_or_null,
+    const uint64_t* queries,
+    size_t num_queries,
+    uint8_t* out_hits,
+    uint64_t* out_inc_ranks
+);
+
 /* Native C++20 DegenerationGuard (100% parity with nexus/guard.py). */
 typedef enum NexusGuardReason {
     NEXUS_GUARD_OK = 0,
@@ -687,7 +727,7 @@ NEXUS_API int32_t nexus_guard_check_logits_f32(
 );
 
 /* Native O(1)-RAM Fused Disk-KV Slab Streaming FlashAttention-2 (zero cached pages).
- * Supports mode_id == 1 (bf16_exact) with codec_id in {0=RAW, 5=NXAR_RANS_LOHI, 11=ZEXP_COMPACT}.
+ * Supports mode_id == 1 (bf16_exact) with codec_id in {0=RAW, 4=DELTA_BP, 5=NXAR_RANS_LOHI, 11=ZEXP_COMPACT}.
  * Returns 0 on success, -2 on CRC32/header integrity failure (with 1-based *out_crc_fail_page_or_null),
  * -4 on unsupported mode_id/codec_id (caller falls back to Python), -1 on invalid args / I/O error.
  */
@@ -700,7 +740,7 @@ typedef struct NexusDiskPageDesc {
     uint32_t start_tok;      /* logical starting token index for causal mask */
     uint32_t payload_crc32;  /* expected IEEE CRC32 of payload */
     uint8_t  mode_id;        /* 1=bf16_exact, 2=fp32_exact, 3=fwht_q4, 4=k8v4, 5=int8, 6=fp16 */
-    uint8_t  codec_id;       /* 0=RAW, 5=NXAR_RANS_LOHI, 11=ZEXP_COMPACT */
+    uint8_t  codec_id;       /* 0=RAW, 4=DELTA_BP, 5=NXAR_RANS_LOHI, 11=ZEXP_COMPACT */
     uint16_t flags;          /* bit0: verify 40B KV29 header CRC32 */
 } NexusDiskPageDesc;
 
@@ -726,6 +766,709 @@ NEXUS_API int32_t nexus_disk_kv_attend_f32(
     uint64_t* out_bytes_read_or_null,
     uint64_t* out_crc_checks_or_null,
     uint64_t* out_crc_fail_page_or_null
+);
+
+/* ============================================================================
+ * v32.0 AETHER C-ABI Extensions
+ * ============================================================================ */
+
+NEXUS_API uint32_t nexus_crc32_ieee_update_fast(uint32_t seed_crc, const uint8_t* data, size_t len);
+NEXUS_API int32_t nexus_gemm_f32(const float* w_f32, uint32_t rows, uint32_t cols, const float* x_f32, uint32_t M, float* y_f32);
+NEXUS_API int32_t nexus_rmsnorm_f32(const float* x, const float* weight, uint32_t M, uint32_t dim, float eps, float* out);
+NEXUS_API int32_t nexus_rope_inplace_f32(float* x, uint32_t n_heads, uint32_t seq_len, uint32_t head_dim, uint32_t pos_offset, float theta_base);
+NEXUS_API int32_t nexus_swiglu_act_f32(const float* gate, const float* up, size_t n, float* out);
+NEXUS_API int32_t nexus_delta_bp_encode_bf16(const uint16_t* src_bf16, uint32_t n_heads, uint32_t seq_len, uint32_t head_dim, uint8_t* dst, size_t dst_cap, size_t* out_bytes);
+NEXUS_API int32_t nexus_delta_bp_decode_bf16(const uint8_t* src, size_t src_bytes, uint16_t* dst_bf16, size_t dst_elems, uint32_t* out_n_heads, uint32_t* out_seq_len, uint32_t* out_head_dim);
+
+/* ============================================================================
+ * v33.0 NOVA C-ABI Extensions
+ * ============================================================================ */
+
+typedef enum NexusCorePolicy {
+    NEXUS_CORE_POLICY_AUTO     = 0, /* Big/P-cores for decode (M<=4), all cores for prefill */
+    NEXUS_CORE_POLICY_BIG_ONLY = 1, /* Restrict pool to performance (big/P) cores */
+    NEXUS_CORE_POLICY_ALL      = 2  /* Use all logical cores */
+} NexusCorePolicy;
+
+typedef struct NexusCpuTopology {
+    uint32_t total_cores;
+    uint32_t big_cores;
+    uint32_t little_cores;
+    uint32_t is_heterogeneous;
+    uint32_t max_freq_mhz;
+    uint32_t min_freq_mhz;
+    int32_t  active_policy;
+    uint32_t decode_threads;
+} NexusCpuTopology;
+
+NEXUS_API int32_t nexus_get_cpu_topology(NexusCpuTopology* out_topo);
+NEXUS_API int32_t nexus_set_core_policy(int32_t policy);
+NEXUS_API int32_t nexus_get_core_policy(void);
+NEXUS_API int32_t nexus_set_decode_max_m(uint32_t max_m);
+NEXUS_API uint32_t nexus_get_decode_max_m(void);
+
+/* Fused in-register NXZC3001 decode -> direct FP32 K-dot + V-FMA FlashAttention-2 update.
+ * Returns 0 on success, -4 if unsupported/fallback to decode+attend, <0 on corruption/error.
+ */
+NEXUS_API int32_t nexus_zexp_compact_attend_page_bf16_f32(
+    const uint8_t* payload,
+    uint64_t payload_bytes,
+    const float* q_scaled_f32,
+    const int64_t* q_positions_or_null,
+    uint32_t num_q_heads,
+    uint32_t num_kv_heads,
+    uint32_t num_q_tokens,
+    uint32_t page_tokens,
+    uint32_t start_tok,
+    uint32_t head_dim,
+    int32_t causal,
+    double* io_m,
+    double* io_l,
+    float* io_o
+);
+
+/* Bounded-RAM (<= 2 MiB scratch) ROI-gated state blob codec ("NXST3301", 24B header).
+ * Runs <10us 8 KiB micro-probe first; if projected gain < min_gain_pct (default 15%),
+ * immediately emits zero-copy RAW passthrough (0 scratch allocs).
+ * Returns written bytes (>0) or negative error code.
+ */
+NEXUS_API int64_t nexus_state_compress_fast(
+    const uint8_t* src,
+    uint64_t src_bytes,
+    uint8_t* dst,
+    uint64_t dst_cap,
+    uint32_t min_gain_pct,
+    uint64_t* out_bytes
+);
+
+NEXUS_API int32_t nexus_state_decompress_fast(
+    const uint8_t* src,
+    uint64_t src_bytes,
+    uint8_t* dst,
+    uint64_t dst_cap,
+    uint64_t* out_bytes,
+    int32_t verify_crc
+);
+
+/* Releases grow-only thread/global scratch arenas in nexus_nexter (mobile memory trim). */
+NEXUS_API void nexus_nexter_trim_scratch(void);
+
+/* Drop-in llama.cpp / ggml graph compute bridge (exact upstream ggml_type IDs). */
+typedef enum NexusGgmlType {
+    NEXUS_GGML_TYPE_F32      = 0,
+    NEXUS_GGML_TYPE_Q4_0     = 2,
+    NEXUS_GGML_TYPE_Q8_0     = 8,
+    NEXUS_GGML_TYPE_Q4_K     = 12,
+    NEXUS_GGML_TYPE_IQ4_XS   = 23,
+    NEXUS_GGML_TYPE_BF16     = 30,
+    NEXUS_GGML_TYPE_Q4_0_4X4 = 100
+} NexusGgmlType;
+
+/* Returns 1 if executed by NEXUS kernels, 0 if unsupported (caller falls back to ggml-cpu), <0 on error. */
+NEXUS_API int32_t nexus_ggml_try_mul_mat_f32(
+    int32_t ggml_w_type,
+    const void* w_data,
+    uint32_t N,
+    uint32_t K,
+    const float* x_f32,
+    uint32_t M,
+    float* y_f32
+);
+
+NEXUS_API int32_t nexus_ggml_try_rms_norm_f32(
+    const float* x_f32,
+    const float* weight_or_null,
+    uint32_t M,
+    uint32_t dim,
+    float eps,
+    float* out_f32
+);
+
+NEXUS_API int32_t nexus_ggml_try_swiglu_f32(
+    const float* gate_f32,
+    const float* up_f32,
+    size_t n,
+    float* out_f32
+);
+
+/* Gate-first activation-sparse Q4_0 SwiGLU FFN drop-in bridge for llama.cpp/ggml.
+ * Returns 1 if executed by NEXUS, 0 if hidden%32 != 0 (fallback), <0 on error.
+ */
+NEXUS_API int32_t nexus_ggml_try_sparse_ffn_q4_0_f32(
+    const void* w_gate_q4,
+    const void* w_up_q4,
+    const void* w_down_cols_q4,
+    const float* up_row_norms_or_null,
+    uint32_t hidden,
+    uint32_t inter,
+    const float* x_f32,
+    uint32_t M,
+    float tau_gate,
+    float tau_out,
+    float* y_f32,
+    uint64_t* out_active_neurons_or_null
+);
+
+NEXUS_API int32_t nexus_ggml_supports_type(int32_t ggml_w_type);
+
+NEXUS_API int32_t nexus_ggml_try_head_topk_bf16x(
+    const NexusMatrixHandle* lm_head,
+    const float* x_f32,
+    uint32_t M,
+    uint32_t topk,
+    int32_t* out_ids,
+    float* out_scores,
+    NexusHeadStats* out_stats_or_null
+);
+
+/* Native C/C++ Async L1-RAM + Background RAW State Vault (zero TTFT stall, zero blocking fsync). */
+typedef struct NexusAsyncVaultHandle NexusAsyncVaultHandle;
+
+typedef struct NexusAsyncVaultStats {
+    uint64_t l1_hits;
+    uint64_t disk_hits;
+    uint64_t misses;
+    uint64_t async_writes_queued;
+    uint64_t async_writes_completed;
+    uint64_t l1_bytes_used;
+    uint64_t l1_budget_bytes;
+    uint64_t raw_bypass_count;
+    uint64_t compressed_count;
+} NexusAsyncVaultStats;
+
+NEXUS_API NexusAsyncVaultHandle* nexus_async_vault_open(
+    const char* dir_utf8,
+    uint64_t l1_budget_bytes,
+    uint32_t min_compress_gain_pct
+);
+NEXUS_API void nexus_async_vault_close(NexusAsyncVaultHandle* h);
+NEXUS_API int32_t nexus_async_vault_put_async(
+    NexusAsyncVaultHandle* h,
+    uint64_t key_id,
+    const uint8_t* data,
+    uint64_t len
+);
+NEXUS_API int64_t nexus_async_vault_get(
+    NexusAsyncVaultHandle* h,
+    uint64_t key_id,
+    uint8_t* dst,
+    uint64_t dst_cap,
+    int32_t* out_from_l1_or_null
+);
+NEXUS_API int32_t nexus_async_vault_flush(NexusAsyncVaultHandle* h, int32_t do_fsync);
+NEXUS_API void nexus_async_vault_stats(const NexusAsyncVaultHandle* h, NexusAsyncVaultStats* out);
+
+/* Hardware & Architecture-Aware Speculative Auto-Gate (C/JNI). */
+typedef struct NexusSpecGateConfig {
+    uint32_t has_recurrent_state; /* 1 for Mamba/DeltaNet/RWKV/hybrid SSM -> returns 0 */
+    uint64_t ssm_state_bytes;     /* > 1 MiB -> returns 0 */
+    uint32_t max_draft_len;
+    float    min_net_speedup;     /* default 1.04 */
+} NexusSpecGateConfig;
+
+/* Returns recommended draft length K (0 = bypass speculation & set n_rs_seq=0). */
+NEXUS_API int32_t nexus_spec_recommend_draft_len(
+    const NexusSpecGateConfig* cfg,
+    float ema_m1_ms,
+    float ema_verify_ms,
+    float ema_emitted_tokens
+);
+
+/* ============================================================================
+ * v37.0 SOLARIS C-ABI Extensions
+ * ============================================================================ */
+
+/* Shared process-wide spinpool ABI for dynamic lookup by nexus_cloud.dll */
+typedef void (*NexusPoolTaskFn)(void* ctx, uint32_t begin, uint32_t end, uint32_t tid);
+NEXUS_API uint32_t nexus_pool_num_threads_v1(void);
+NEXUS_API void     nexus_pool_parallel_for_v1(
+    uint32_t total,
+    uint32_t min_chunk,
+    NexusPoolTaskFn fn,
+    void* ctx
+);
+
+/* Runtime SIMD ISA capability probes */
+NEXUS_API int32_t nexus_isa_has_avx_vnni(void);
+NEXUS_API int32_t nexus_isa_has_avx512_vnni(void);
+NEXUS_API int32_t nexus_isa_has_i8mm(void);
+
+/* Certified Q4_0 NEXUS-HEAD Top-K bridge (zero [M, V] allocation on Fast-Path A). */
+typedef struct NexusQ4HeadIndex NexusQ4HeadIndex;
+
+NEXUS_API NexusQ4HeadIndex* nexus_q4_head_index_build(
+    const void* w_q4_0,
+    uint32_t vocab_size,
+    uint32_t cols,
+    uint32_t low_rank_r
+);
+NEXUS_API void nexus_q4_head_index_free(NexusQ4HeadIndex* idx);
+
+NEXUS_API int32_t nexus_head_q4_0_certified_topk(
+    const void* w_q4_0,
+    uint32_t vocab_size,
+    uint32_t cols,
+    const NexusQ4HeadIndex* idx_or_null,
+    const float* x_f32,
+    uint32_t M,
+    uint32_t topk,
+    int32_t* out_ids,
+    float* out_scores,
+    NexusHeadStats* out_stats_or_null
+);
+
+NEXUS_API int32_t nexus_ggml_try_head_topk_q4_0(
+    const void* w_q4_0,
+    uint32_t vocab_size,
+    uint32_t cols,
+    const NexusQ4HeadIndex* idx_or_null,
+    const float* x_f32,
+    uint32_t M,
+    uint32_t topk,
+    int32_t* out_ids,
+    float* out_scores,
+    NexusHeadStats* out_stats_or_null
+);
+
+/* C++20 Flat SoA Suffix Automaton (SAM) Drafter (KL == 0 proposal source). */
+typedef struct NexusSamProposal {
+    uint32_t out_len;
+    uint32_t matched_len;
+    uint32_t period;
+    uint32_t rollovers;
+} NexusSamProposal;
+
+typedef struct NexusSamHandle NexusSamHandle;
+
+NEXUS_API NexusSamHandle* nexus_sam_create(uint32_t max_tokens);
+NEXUS_API void            nexus_sam_free(NexusSamHandle* h);
+NEXUS_API void            nexus_sam_reset(NexusSamHandle* h, int32_t reset_rollovers);
+NEXUS_API int32_t         nexus_sam_extend_one(NexusSamHandle* h, int64_t tok, int32_t max_ep_steps);
+NEXUS_API int32_t         nexus_sam_extend_batch(NexusSamHandle* h, const int64_t* toks, uint32_t count);
+NEXUS_API int32_t         nexus_sam_propose_with_period(
+    const NexusSamHandle* h,
+    const int64_t* suffix_or_null,
+    uint32_t suffix_len,
+    uint32_t max_len,
+    uint32_t min_match,
+    int32_t  is_live_tail,
+    int64_t* out_tokens,
+    NexusSamProposal* out_meta
+);
+NEXUS_API uint32_t        nexus_sam_len(const NexusSamHandle* h);
+NEXUS_API uint32_t        nexus_sam_rollovers(const NexusSamHandle* h);
+NEXUS_API uint32_t        nexus_sam_get_tail(const NexusSamHandle* h, int64_t* out_tokens, uint32_t max_count);
+
+/* Native C++20 crash-safe disk_context slab compactor (KV29 / NXKI2900 / NXCM2900). */
+#pragma pack(push, 1)
+typedef struct NexusVaultLiveEntry {
+    uint64_t page_id;        /* off 0:  != 0 */
+    uint64_t old_offset;     /* off 8:  KV29 frame offset in context.nxkv */
+    uint32_t layer_idx;      /* off 16: low 24 bits in WAL envelope */
+    uint32_t logical_bytes;  /* off 20 */
+    uint32_t physical_bytes; /* off 24 */
+    uint32_t payload_crc32;  /* off 28 */
+    uint32_t num_kv_heads;   /* off 32 */
+    uint32_t head_dim;       /* off 36 */
+    uint16_t num_tokens;     /* off 40 */
+    uint16_t pin_count;      /* off 42: clamped to [0, 65535] */
+    uint8_t  mode_id;        /* off 44 */
+    uint8_t  codec_id;       /* off 45 */
+    uint16_t reserved;       /* off 46: 0 */
+} NexusVaultLiveEntry;       /* 48 B exact */
+#pragma pack(pop)
+
+typedef struct NexusVaultCompactStats {
+    uint64_t old_slab_bytes;
+    uint64_t new_slab_bytes;
+    uint64_t new_wal_bytes;
+    uint64_t reclaimed_bytes;
+    uint64_t dedup_frames;
+    uint32_t wal_crc32;
+    uint32_t reserved;
+    uint64_t fail_page_id;
+} NexusVaultCompactStats;
+
+#define NEXUS_COMPACT_FLAG_VERIFY_CRC 1u
+#define NEXUS_COMPACT_FLAG_FSYNC      2u
+#define NEXUS_COMPACT_FLAG_COMMIT     4u
+
+/* Returns: 0=ok, -1=arg/IO error, -2=KV29 CRC/identity fail,
+ * -3=partial replace AFTER slab replaced (compact.commit preserved), -4=disk/tmp fail (vault untouched). */
+NEXUS_API int32_t nexus_vault_compact_slab(
+    const char* vault_dir_utf8,
+    const NexusVaultLiveEntry* entries,
+    uint32_t num_entries,
+    uint32_t flags,
+    uint64_t* out_new_offsets,
+    NexusVaultCompactStats* out_stats
+);
+
+/* 64-bit start_tok Disk-KV descriptor (32 B exact, zero padding). */
+typedef struct NexusDiskPageDesc64 {
+    uint64_t file_offset;    /* off 0  */
+    uint64_t start_tok;      /* off 8  */
+    uint32_t physical_bytes; /* off 16 */
+    uint32_t num_tokens;     /* off 20 */
+    uint32_t payload_crc32;  /* off 24 */
+    uint8_t  mode_id;        /* off 28 */
+    uint8_t  codec_id;       /* off 29 */
+    uint16_t flags;          /* off 30 */
+} NexusDiskPageDesc64;       /* 32 B exact */
+
+NEXUS_API int32_t nexus_disk_kv_attend64_f32(
+    const NexusDiskSlabHandle* slab,
+    const NexusDiskPageDesc64* pages,
+    uint32_t num_pages,
+    const float* q_f32,
+    const int64_t* q_positions_or_null,
+    uint32_t num_q_heads,
+    uint32_t num_kv_heads,
+    uint32_t num_q_tokens,
+    uint32_t head_dim,
+    float inv_sqrt_d,
+    int32_t causal,
+    float* out_f32,
+    uint64_t* out_bytes_read_or_null,
+    uint64_t* out_crc_checks_or_null,
+    uint64_t* out_crc_fail_page_or_null
+);
+
+NEXUS_API int32_t nexus_zexp_compact_attend_page_bf16_f32_u64(
+    const uint8_t* payload,
+    uint64_t payload_bytes,
+    const float* q_scaled_f32,
+    const int64_t* q_positions_or_null,
+    uint32_t num_q_heads,
+    uint32_t num_kv_heads,
+    uint32_t num_q_tokens,
+    uint32_t page_tokens,
+    uint64_t start_tok,
+    uint32_t head_dim,
+    int32_t causal,
+    double* io_m,
+    double* io_l,
+    float* io_o
+);
+
+/* ============================================================================
+ * v38.0 HELIOS C-ABI Extensions
+ * ============================================================================ */
+
+NEXUS_API void nexus_pool_set_idle_spin_us_v1(uint64_t spin_us);
+NEXUS_API void nexus_pool_park_v1(void);
+
+#define NEXUS_Q4_HEAD_MODE_ORTHO          1u
+#define NEXUS_Q4_HEAD_MODE_OUTLIER_GROUPS 2u
+
+NEXUS_API NexusQ4HeadIndex* nexus_q4_head_index_build_v2(
+    const void* w_q4_0,
+    uint32_t vocab_size,
+    uint32_t cols,
+    uint32_t low_rank_r,
+    uint32_t mode_flags
+);
+
+NEXUS_API int32_t nexus_head_q4_0_4x4_certified_topk(
+    const void* w_q4_0_4x4,
+    uint32_t vocab_size,
+    uint32_t cols,
+    const float* x_f32,
+    uint32_t M,
+    uint32_t topk,
+    int32_t* out_ids,
+    float* out_scores,
+    NexusHeadStats* out_stats_or_null
+);
+
+NEXUS_API int32_t nexus_ggml_try_head_topk_q4_0_4x4(
+    const void* w_q4_0_4x4,
+    uint32_t vocab_size,
+    uint32_t cols,
+    const float* x_f32,
+    uint32_t M,
+    uint32_t topk,
+    int32_t* out_ids,
+    float* out_scores,
+    NexusHeadStats* out_stats_or_null
+);
+
+NEXUS_API int32_t nexus_spec_verify_tree_greedy_f32(
+    const int32_t* parents,
+    const int32_t* token_ids,
+    uint32_t num_nodes,
+    const float* logits_f32,
+    uint32_t vocab,
+    int32_t* out_emitted,
+    uint32_t* out_emitted_len,
+    int32_t* out_accepted_nodes,
+    uint32_t* out_accepted_len
+);
+
+#define NEXUS_COMPACT_FLAG_ALLOW_TRUNCATE 8u
+
+/* ============================================================================
+ * v39.0 ECLIPSE C-ABI Extensions
+ * ============================================================================ */
+
+/* (1) Guided lock-free work-stealing shared pool ABI v2 */
+#define NEXUS_POOL_FLAG_DECODE      1u
+#define NEXUS_POOL_FLAG_GUIDED      2u
+#define NEXUS_POOL_FLAG_ALLOW_STEAL 4u
+
+typedef void (*NexusPoolStealTaskFn)(
+    void* ctx,
+    uint32_t begin,
+    uint32_t end,
+    uint32_t tid,
+    uint32_t nt
+);
+
+NEXUS_API uint64_t nexus_pool_get_idle_spin_us_v1(void);
+NEXUS_API uint32_t nexus_pool_decode_threads_v2(void);
+NEXUS_API void nexus_pool_parallel_for_steal_v2(
+    uint32_t total,
+    uint32_t min_par_items,
+    uint32_t grain,
+    uint32_t max_threads,
+    uint32_t flags,
+    NexusPoolStealTaskFn fn,
+    void* ctx
+);
+
+/* (2) Fused Q4_0_4X4 Gate+Up+SwiGLU / QKV & zero-extra-RAM in-place/streaming repack */
+#define NEXUS_FFN_ACT_EXACT_SILU 0u
+#define NEXUS_FFN_ACT_FAST_SILU  1u
+
+typedef int32_t (*NexusStreamReadFn)(void* ctx, uint64_t off, uint64_t len, void* dst);
+
+NEXUS_API int32_t nexus_q4_0_4x4_gate_up_swiglu_f32(
+    const void* w_gate_4x4,
+    const void* w_up_4x4,
+    uint32_t inter,
+    uint32_t hidden,
+    const float* x_f32,
+    uint32_t M,
+    uint32_t act_flags,
+    float* out_h_f32
+);
+
+NEXUS_API int32_t nexus_q4_0_4x4_qkv_f32(
+    const void* w_q_4x4, uint32_t n_q,
+    const void* w_k_4x4, uint32_t n_k,
+    const void* w_v_4x4, uint32_t n_v,
+    uint32_t hidden,
+    const float* x_f32,
+    uint32_t M,
+    float* out_q_f32,
+    float* out_k_f32,
+    float* out_v_f32
+);
+
+NEXUS_API int32_t nexus_quant_repack_q4_0_to_4x4_inplace(void* buf, uint32_t rows, uint32_t cols);
+NEXUS_API int32_t nexus_quant_unpack_4x4_to_q4_0_inplace(void* buf, uint32_t rows, uint32_t cols);
+NEXUS_API int32_t nexus_quant_stream_q4_0_to_4x4(
+    NexusStreamReadFn read_fn,
+    void* read_ctx,
+    uint32_t rows,
+    uint32_t cols,
+    void* dst_4x4
+);
+
+NEXUS_API int32_t nexus_sparse_ffn_q4_0_4x4_v2(
+    const void* w_gate_4x4,
+    const void* w_up_4x4,
+    const void* w_down_cols_q4_0,
+    const float* up_row_norms_or_null,
+    uint32_t hidden,
+    uint32_t inter,
+    const float* x_f32,
+    uint32_t M,
+    float tau_gate,
+    float tau_out,
+    float* y_f32,
+    uint64_t* out_active_neurons
+);
+
+/* (3) Q4_0_4X4 indexed HEAD v2 (hybrid ORTHO + OUTLIER_GROUPS, 0 extra weight RAM) */
+NEXUS_API NexusQ4HeadIndex* nexus_q4_head_index_build_4x4_v2(
+    const void* w_q4_0_4x4,
+    uint32_t vocab_size,
+    uint32_t cols,
+    uint32_t low_rank_r,
+    uint32_t mode_flags
+);
+
+NEXUS_API int32_t nexus_head_q4_0_4x4_certified_topk_v2(
+    const void* w_q4_0_4x4,
+    uint32_t vocab_size,
+    uint32_t cols,
+    const NexusQ4HeadIndex* idx_or_null,
+    const float* x_f32,
+    uint32_t M,
+    uint32_t topk,
+    int32_t* out_ids,
+    float* out_scores,
+    NexusHeadStats* out_stats_or_null
+);
+
+/* (4) NXAR v8 encode flags, DELTA_BP_EX pred_mask + verify_crc, incremental compact, masked GQA disk attn */
+#define NEXUS_NXAR_ENC_FORCE_V8  1u
+#define NEXUS_NXAR_ENC_FAST_HIST 2u
+
+NEXUS_API int64_t nexus_rans_lohi_encode_bf16_ex(
+    const uint16_t* src_bf16,
+    uint64_t count,
+    uint8_t* out_buf,
+    uint64_t out_cap,
+    uint32_t flags
+);
+
+#define NEXUS_DB_PRED_MASK_P3 (1u << 3)
+#define NEXUS_DB_PRED_MASK_P4 (1u << 4)
+
+NEXUS_API int32_t nexus_delta_bp_encode_bf16_ex(
+    const uint16_t* k_bf16,
+    const uint16_t* v_bf16_or_null,
+    uint32_t n_heads_k,
+    uint32_t seq_len,
+    uint32_t head_dim,
+    uint32_t pred_mask,
+    uint8_t* dst,
+    size_t dst_cap,
+    size_t* out_bytes
+);
+
+NEXUS_API int32_t nexus_delta_bp_decode_bf16_ex(
+    const uint8_t* src,
+    size_t src_bytes,
+    uint16_t* dst_k_bf16,
+    uint16_t* dst_v_bf16_or_null,
+    size_t dst_elems_total,
+    int32_t verify_crc,
+    uint32_t* out_n_heads,
+    uint32_t* out_seq_len,
+    uint32_t* out_head_dim
+);
+
+#define NEXUS_COMPACT_FLAG_COPY_ONLY 16u
+
+typedef struct NexusVaultCopyCursor {
+    uint64_t next_unique_idx;
+    uint64_t tmp_write_offset;
+    uint64_t max_chunk_bytes;
+    uint64_t done;
+} NexusVaultCopyCursor;
+
+NEXUS_API int32_t nexus_vault_compact_copy_step(
+    const char* vault_dir_utf8,
+    const NexusVaultLiveEntry* entries,
+    uint32_t num_entries,
+    uint32_t flags,
+    NexusVaultCopyCursor* io_cursor,
+    uint64_t* out_new_offsets,
+    NexusVaultCompactStats* out_stats
+);
+
+NEXUS_API int32_t nexus_disk_kv_attend64_masked_f32(
+    const NexusDiskSlabHandle* slab,
+    const NexusDiskPageDesc64* pages,
+    uint32_t num_pages,
+    const uint64_t* page_q_mask_or_null,
+    const float* q_f32,
+    const int64_t* q_positions_or_null,
+    uint32_t num_q_heads,
+    uint32_t num_kv_heads,
+    uint32_t num_q_tokens,
+    uint32_t head_dim,
+    float inv_sqrt_d,
+    int32_t causal,
+    float* out_f32,
+    uint64_t* out_bytes_read_or_null,
+    uint64_t* out_crc_checks_or_null,
+    uint64_t* out_crc_fail_page_or_null
+);
+
+NEXUS_API int32_t nexus_zexp_compact_attend_page_gqa_f32_u64(
+    const uint8_t* payload,
+    uint64_t payload_bytes,
+    const float* q_scaled_log2e_f32,
+    const int64_t* q_positions_or_null,
+    const uint64_t* kvh_g_mask_or_null,
+    uint32_t g_words,
+    uint32_t num_q_heads,
+    uint32_t num_kv_heads,
+    uint32_t num_q_tokens,
+    uint32_t page_tokens,
+    uint64_t start_tok,
+    uint32_t head_dim,
+    int32_t causal,
+    double* io_m,
+    double* io_l,
+    float* io_o,
+    float* scratch_sw_or_null
+);
+
+/* (5) Native C++20 multi-branch SpecTree builder (SAM + Jacobi + n-gram + top-K, strict KL == 0) */
+#define NEXUS_TREE_SRC_SAM       (1u << 0)
+#define NEXUS_TREE_SRC_HYPER_NG  (1u << 1)
+#define NEXUS_TREE_SRC_JACOBI    (1u << 2)
+#define NEXUS_TREE_SRC_HEAD_TOPK (1u << 3)
+
+typedef struct NexusSpecTreeBuf {
+    int32_t  token_ids[64];
+    int32_t  parents[64];
+    uint8_t  depths[64];
+    uint8_t  is_sam[64];
+    uint8_t  src_mask[64];
+    uint8_t  pad[64];
+    uint64_t anc_masks[64];
+    float    node_probs[64];
+    uint32_t num_nodes;
+    uint32_t sam_period;
+    uint32_t sam_match_len;
+    uint32_t reserved;
+} NexusSpecTreeBuf;
+
+NEXUS_API int32_t nexus_spec_jacobi_record(
+    NexusSamHandle* h,
+    const int64_t* toks,
+    uint32_t count,
+    uint32_t max_win
+);
+
+NEXUS_API int32_t nexus_spec_ngram_record(
+    NexusSamHandle* h,
+    const int64_t* toks,
+    uint32_t count
+);
+
+NEXUS_API int32_t nexus_spec_build_tree(
+    const NexusSamHandle* h,
+    int64_t root_tok,
+    const int64_t* suffix_or_null,
+    uint32_t suffix_len,
+    int32_t is_live_tail,
+    uint32_t max_nodes,
+    uint32_t max_depth,
+    uint32_t cyclic_jump_nodes,
+    uint32_t cyclic_jump_depth,
+    const int32_t* head_topk_ids_or_null,
+    const float* head_topk_probs_or_null,
+    uint32_t head_topk_len,
+    NexusSpecTreeBuf* out_tree
+);
+
+NEXUS_API int32_t nexus_spec_verify_tree_exact_f32(
+    const NexusSpecTreeBuf* tree,
+    const float* logits_f32,
+    uint32_t vocab,
+    float temperature,
+    uint64_t rng_seed,
+    int32_t* out_emitted,
+    uint32_t* out_emitted_len,
+    int32_t* out_accepted_nodes,
+    uint32_t* out_accepted_len
 );
 
 #ifdef __cplusplus

@@ -1,5 +1,5 @@
 /*
- * Pure-NEXUS v32 Zero-llama.cpp Android JNI Bridge (libcolgram_llama.so)
+ * Pure-NEXUS v39.0 ECLIPSE Zero-llama.cpp Android JNI Bridge (libcolgram_llama.so)
  *
  * ZERO llama.cpp / ggml / mtmd dependencies!
  * CRITICAL ANR FIX:
@@ -33,7 +33,7 @@ nexus::engine::NexusEngine * g_engine = nullptr;
 void ensure_backend_initialized() {
     std::call_once(g_backend_once, []() {
         g_engine = new nexus::engine::NexusEngine();
-        LOGI("NEXUS v32 Pure Native Engine initialized (Zero-llama, ISA=%s)", nexus_isa_name());
+        LOGI("NEXUS v39.0 ECLIPSE Pure Native Engine initialized (Zero-llama, ISA=%s)", nexus_isa_name());
     });
 }
 
@@ -190,8 +190,8 @@ jint generate_dispatch(
     sp.top_k = static_cast<int32_t>(topK);
     sp.min_p = static_cast<float>(minP);
     sp.repeat_penalty = (repeatPenalty100 > 100) ? (static_cast<float>(repeatPenalty100) / 100.0f) : 1.0f;
-    sp.presence_penalty = presencePenalty >= 0.0f ? static_cast<float>(presencePenalty) : 0.20f;
-    sp.dry_multiplier = dryMultiplier >= 0.0f ? static_cast<float>(dryMultiplier) : 0.25f;
+    sp.presence_penalty = presencePenalty >= 0.0f ? static_cast<float>(presencePenalty) : 0.85f;
+    sp.dry_multiplier = dryMultiplier >= 0.0f ? static_cast<float>(dryMultiplier) : 0.65f;
     sp.enable_thinking = (enableThinking != JNI_FALSE);
 
     jmethodID onTokenMethod = nullptr;
@@ -234,7 +234,7 @@ extern "C" {
 // 100% LOCK-FREE: safe to call from Android Main UI thread during active generation!
 JNIEXPORT jstring JNICALL
 Java_org_colgram_core_ColgramNativeLlama_nativeGetSystemInfo(JNIEnv * env, jclass /*clazz*/) {
-    std::string info = std::string("NEXUS v32 Pure Native (Zero-llama) | ") + nexus_isa_name() + " | big.LITTLE dynamic";
+    std::string info = std::string("NEXUS v39.0 ECLIPSE Pure Native (Zero-llama) | ") + nexus_isa_name() + " | big.LITTLE dynamic";
     return utf8_to_jstring(env, info);
 }
 
@@ -272,7 +272,7 @@ Java_org_colgram_core_ColgramNativeLlama_nativeGetNexusStats(JNIEnv * env, jclas
         ensure_backend_initialized();
         return utf8_to_jstring(env, g_engine->get_stats_string());
     } catch (...) {
-        return utf8_to_jstring(env, "NEXUS v32");
+        return utf8_to_jstring(env, "NEXUS v39");
     }
 }
 
@@ -362,7 +362,7 @@ Java_org_colgram_core_ColgramNativeLlama_nativeGenerateEx(
         JNIEnv * env, jclass /*clazz*/,
         jstring jSessionId, jstring jSystemPrompt, jobjectArray jHistoryPairs, jstring jUserPrompt,
         jobjectArray jImagePaths, jint maxTokens, jint thinkSoftLimit, jint thinkHardLimit,
-        jfloat temperature, jfloat topP, jint topK, jfloat minP, jint repeatPenalty100,
+        jfloat temperature, jfloat topP, jfloat minP, jint topK, jint repeatPenalty100,
         jfloat presencePenalty, jfloat dryMultiplier, jboolean enableThinking, jobject jCallback) {
     try {
         return generate_dispatch(env, jSessionId, jSystemPrompt, jHistoryPairs, jUserPrompt, jImagePaths,

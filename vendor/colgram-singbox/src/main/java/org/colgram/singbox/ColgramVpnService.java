@@ -75,6 +75,7 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
     private volatile long generation = -1L;
     private volatile boolean tunEstablished;
     private volatile boolean tunHasIpv6;
+    private volatile boolean subscriptionTunActive;
     private volatile boolean foregroundPromoted;
     private static volatile java.lang.reflect.Method dohSetPhysicalIpv6Method;
     private static volatile boolean dohSetPhysicalIpv6LookedUp;
@@ -1074,9 +1075,16 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
 
     private void releaseResources(boolean waitForServerClose) {
         boolean wasSystemDpi;
+        boolean wasSubscription;
         final CommandServer serverToClose;
         synchronized (resourceLock) {
             wasSystemDpi = (tunEstablished || appProfileAttached) && "colgram-system-dpi".equals(profilePath);
+            wasSubscription = subscriptionTunActive
+                    || (profilePath != null
+                            && !"colgram-system-dpi".equals(profilePath)
+                            && !"colgram-call-socks".equals(profilePath)
+                            && !"colgram-call-dpi".equals(profilePath));
+            subscriptionTunActive = false;
             tunEstablished = false;
             tunHasIpv6 = false;
             syncPhysicalIpv6ToDohResolver(null);
@@ -1136,6 +1144,9 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
             }
         }
         invalidateSystemVpnCachesViaCore();
+        if (wasSubscription) {
+            notifySubscriptionVpnStateChangedViaCore(false);
+        }
         if (wasSystemDpi && systemDpiTransitionEnded.compareAndSet(false, true)) {
             notifySystemDpiTransitionViaCore(false);
         }
@@ -1209,6 +1220,14 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
         } catch (Throwable ignored) {}
         invalidateSystemVpnCachesViaCore();
         persistSystemDpiEnabledViaCore(this, false);
+        if (subscriptionTunActive
+                || (profilePath != null
+                        && !"colgram-system-dpi".equals(profilePath)
+                        && !"colgram-call-socks".equals(profilePath)
+                        && !"colgram-call-dpi".equals(profilePath))) {
+            subscriptionTunActive = false;
+            notifySubscriptionVpnStateChangedViaCore(false);
+        }
         if ("colgram-system-dpi".equals(profilePath)
                 && systemDpiTransitionEnded.compareAndSet(false, true)) {
             notifySystemDpiTransitionViaCore(false);
@@ -1689,6 +1708,14 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
         } catch (Throwable ignored) {}
     }
 
+    private void notifySubscriptionVpnStateChangedViaCore(boolean active) {
+        try {
+            Class.forName("org.colgram.core.ColgramProxyManager")
+                    .getMethod("onSubscriptionVpnStateChanged", Context.class, boolean.class)
+                    .invoke(null, getApplicationContext(), active);
+        } catch (Throwable ignored) {}
+    }
+
     private static android.net.Network findBestPhysicalNetwork(android.net.ConnectivityManager cm) {
         if (cm == null) return null;
         try {
@@ -2005,6 +2032,9 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
                 tunHasIpv6 = hasIpv6Routes;
                 if (systemDpi) {
                     systemDpiTransitionEnded.set(false);
+                } else if (!appOnly) {
+                    subscriptionTunActive = true;
+                    notifySubscriptionVpnStateChangedViaCore(true);
                 }
                 if (physical != null) {
                     physicalNetworkObserved = true;

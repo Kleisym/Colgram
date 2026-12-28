@@ -129,9 +129,6 @@ public final class ColgramGlobalOrbController {
         this.activity = activity;
         this.overlayHost = overlayHost;
         this.orbView = new ColgramAiOrbView(activity);
-        if (activity != null) {
-            org.colgram.core.ColgramAiChatStore.initAsync(activity.getApplicationContext());
-        }
 
         orbView.setOnOrbClickListener(this::openAssistantSheet);
         orbView.setOnOrbLongClickListener(() -> {
@@ -417,6 +414,7 @@ public final class ColgramGlobalOrbController {
         if (anchorFrag != null) {
             if (org.colgram.core.ColgramBuildFlags.KOLITI_ENABLED) {
                 try {
+                    org.colgram.core.ColgramAiChatStore.initAsync(activity.getApplicationContext());
                     org.colgram.core.ColgramAiEngine.ActiveGenerationSnapshot active =
                             org.colgram.core.ColgramAiEngine.getInstance().getActiveGeneration();
                     if (active != null && active.running && active.sessionId != null && !active.sessionId.isEmpty()) {

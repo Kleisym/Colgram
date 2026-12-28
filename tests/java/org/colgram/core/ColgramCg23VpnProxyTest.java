@@ -233,16 +233,23 @@ public final class ColgramCg23VpnProxyTest {
         ColgramProxyManager.ProxyItem mt = new ColgramProxyManager.ProxyItem("1.2.3.4", 443, "ee00112233", 1);
         mt.reachability = ColgramProxyManager.ProxyItem.Reachability.DIRECT;
         long testEpoch = 999_001L;
-        check(!ColgramProxyManager.shouldPreferBypassForBackgroundProbe(mt, testEpoch),
-                "Fresh network epoch should not immediately prefer bypass for DIRECT MTProto");
-        ColgramProxyManager.recordDirectMtprotoProbeOutcome(testEpoch, true, false, false, false);
-        check(ColgramProxyManager.shouldPreferBypassForBackgroundProbe(mt, testEpoch),
-                "CG26: >= 1 direct MTProto DPI reset must switch subsequent probes to bypass-first immediately");
-        check(!ColgramProxyManager.shouldPreferBypassForBackgroundProbe(mt, testEpoch + 1L),
-                "Network epoch change must reset bypass-first preference");
-        ColgramProxyManager.recordDirectMtprotoProbeOutcome(testEpoch, true, false, true, false);
-        check(!ColgramProxyManager.shouldPreferBypassForBackgroundProbe(mt, testEpoch),
-                "Direct MTProto success must clear bypass-first preference");
+        boolean prevV2 = ColgramConfig.isNetPulseMobileV2Enabled();
+        try {
+            ColgramConfig.setNetPulseMobileV2Enabled(true);
+            ColgramProxyManager.recordDirectMtprotoProbeOutcome(testEpoch, true, false, false, false);
+            check(!ColgramProxyManager.shouldPreferBypassForBackgroundProbe(mt, testEpoch),
+                    "CG78: NetPulse V2 must never prefer local bypass (MASQUE double-tunnel) for background probes");
+            ColgramConfig.setNetPulseMobileV2Enabled(false);
+            check(ColgramProxyManager.shouldPreferBypassForBackgroundProbe(mt, testEpoch),
+                    "CG26: >= 1 direct MTProto DPI reset must switch subsequent V1 probes to bypass-first immediately");
+            check(!ColgramProxyManager.shouldPreferBypassForBackgroundProbe(mt, testEpoch + 1L),
+                    "Network epoch change must reset bypass-first preference");
+            ColgramProxyManager.recordDirectMtprotoProbeOutcome(testEpoch, true, false, true, false);
+            check(!ColgramProxyManager.shouldPreferBypassForBackgroundProbe(mt, testEpoch),
+                    "Direct MTProto success must clear bypass-first preference");
+        } finally {
+            ColgramConfig.setNetPulseMobileV2Enabled(prevV2);
+        }
 
         // CG26: both automatic and manual catalog discovery route through dedicated bounded CATALOG_BYPASS_SLOTS lane
         check(ColgramProxyManager.shouldAllowLocalBypassForCatalogProbe(false, false),

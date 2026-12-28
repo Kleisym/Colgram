@@ -82,7 +82,7 @@ private:
             }
             return h ? h : 1ULL;
         }
-        void clear() noexcept { slots.clear(); mask = 0; arena = nullptr; }
+        void clear() noexcept { std::vector<Entry>().swap(slots); mask = 0; arena = nullptr; }
         void init(size_t count, const char* base) {
             size_t cap = 16u;
             while (cap < count * 2u) cap <<= 1u;

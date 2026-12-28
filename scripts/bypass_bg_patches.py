@@ -7249,11 +7249,16 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         }""",
         "ProxyListActivity.java migrate VPN permission toast to ColgramUiKit.showNotice",
     )
-    _patch_eol_variants(
-        eol_patch_fn,
-        proxy_act,
-        [
-            """            if (position == useProxyRow) {
+    _pla_cg78_done = False
+    if os.path.isfile(proxy_act):
+        with open(proxy_act, "r", encoding="utf-8", errors="ignore") as _pla_f:
+            _pla_cg78_done = "COLGRAM_CG78_USE_PROXY_SAVED = 1" in _pla_f.read()
+    if not _pla_cg78_done:
+        _patch_eol_variants(
+            eol_patch_fn,
+            proxy_act,
+            [
+                """            if (position == useProxyRow) {
                 if (colgramRemoteProxyEnabled() || org.colgram.core.ColgramProxyManager.isProxySelectionPending()) {
                     org.colgram.core.ColgramProxyManager.onStockProxyToggle(false);
                     useProxySettings = false;
@@ -7278,8 +7283,8 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                 SharedConfig.ProxyInfo info = proxyList.get(position - proxyStartRow);
                 colgramSubscription.stopForAlternativeRoute(getContext());
                 cancelWarpFromProxyScreen();"""
-        ],
-        """            if (position == useProxyRow) {
+            ],
+            """            if (position == useProxyRow) {
                 boolean turnOff = colgramRemoteProxyEnabled() || org.colgram.core.ColgramProxyManager.isProxySelectionPending();
                 useProxySettings = !turnOff;
                 if (view instanceof TextCheckCell) {
@@ -7313,8 +7318,8 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                 if (org.colgram.core.ColgramConfig.isWarpEnabled() || warpOperationsGate.isPending()) {
                     cancelWarpFromProxyScreen();
                 }""",
-        "ProxyListActivity.java make useProxyRow toggle instant/animated and guard WARP teardown",
-    )
+            "ProxyListActivity.java make useProxyRow toggle instant/animated and guard WARP teardown",
+        )
     _patch_eol_variants(
         eol_patch_fn,
         proxy_act,

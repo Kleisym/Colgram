@@ -89,6 +89,35 @@ public final class ColgramProxyPolicyTest {
             deadlineRejected = true;
         }
         check(deadlineRejected, "expired per-feed deadline stops before reading");
+        // CG78 Track 6 JVM checks: Subscription VPN overlay state, V2 bypass preference, and WEB proxy liveness.
+        boolean prevSubVpn = ColgramDpiBypass.isSubscriptionVpnActive();
+        try {
+            ColgramDpiBypass.setSubscriptionVpnActive(true);
+            check(ColgramDpiBypass.isSubscriptionVpnActive(), "subscription VPN active flag true");
+            check(ColgramDpiBypass.isOverlayVpnActive(), "subscription VPN treated as overlay VPN");
+            ColgramDpiBypass.setSubscriptionVpnActive(false);
+            check(!ColgramDpiBypass.isSubscriptionVpnActive(), "subscription VPN active flag cleared");
+        } finally {
+            ColgramDpiBypass.setSubscriptionVpnActive(prevSubVpn);
+        }
+        boolean prevV2 = ColgramConfig.isNetPulseMobileV2Enabled();
+        try {
+            ColgramConfig.setNetPulseMobileV2Enabled(true);
+            check(!ColgramProxyManager.canPreferLocalBypassOnly(null, "1.2.3.4"),
+                    "NetPulse V2 never prefers local bypass only for external proxy checks");
+        } finally {
+            ColgramConfig.setNetPulseMobileV2Enabled(prevV2);
+        }
+        try (java.net.ServerSocket ss = new java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"))) {
+            int localPort = ss.getLocalPort();
+            ColgramProxyManager.ProxyItem webOpen =
+                    new ColgramProxyManager.ProxyItem("wss://127.0.0.1:" + localPort + "/ws/tg", 0, "sec", 2);
+            check(ColgramProxyManager.isActiveRemoteProxyReachableFast(webOpen, 500),
+                    "WEB proxy with port==0 and wss://.../path is probed on embedded port");
+            ss.close();
+            check(!ColgramProxyManager.isActiveRemoteProxyReachableFast(webOpen, 500),
+                    "closed WEB proxy endpoint reports unreachable");
+        }
         System.out.println("PASS ColgramProxyPolicyTest checks=" + checks);
     }
 }

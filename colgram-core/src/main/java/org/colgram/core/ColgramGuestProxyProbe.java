@@ -73,9 +73,8 @@ public final class ColgramGuestProxyProbe {
             } catch (java.net.UnknownHostException invalid) { return false; }
         }
         final boolean bypassEligible = !ColgramDohResolver.isLoopbackHost(host)
-                && ColgramDpiBypass.isBound()
                 && !ColgramProxyManager.hasExternalSystemVpn(context)
-                && !ColgramDpiBypass.isOverlayVpnActive();
+                && ColgramProxyManager.canUseLocalBypassForProxy(context, host);
         if (shouldPreferLocalBypass(preferLocalBypassOnly, bypassEligible)) {
             final ColgramLocalTcpFront bypassFront;
             try { bypassFront = new ColgramLocalTcpFront(host, port, true); }
@@ -98,9 +97,8 @@ public final class ColgramGuestProxyProbe {
                     directFront.close();
                     boolean retryBypass = time <= 0
                             && !ColgramDohResolver.isLoopbackHost(host)
-                            && ColgramDpiBypass.isBound()
                             && !ColgramProxyManager.hasExternalSystemVpn(context)
-                            && !ColgramDpiBypass.isOverlayVpnActive();
+                            && ColgramProxyManager.canUseLocalBypassForProxy(context, host);
                     if (!retryBypass) {
                         result.complete(time, reason, false);
                         return;

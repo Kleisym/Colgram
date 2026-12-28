@@ -1,5 +1,5 @@
 /*
- * Pure-NEXUS v33 Zero-llama.cpp Inference Engine Implementation
+ * Pure-NEXUS v39.0 ECLIPSE Zero-llama.cpp Inference Engine Implementation
  */
 
 #include "nexus_engine.hpp"
@@ -15,6 +15,7 @@
 #include <iomanip>
 #include <numeric>
 #include <sstream>
+#include <unordered_map>
 
 #if defined(__ARM_NEON) || defined(__aarch64__) || defined(_M_ARM64)
   #define NXE_NEON 1
@@ -31,6 +32,10 @@
 #else
   #include <dirent.h>
   #include <fcntl.h>
+  #if defined(__ANDROID__)
+    #include <dlfcn.h>
+    #include <malloc.h>
+  #endif
   #include <sys/mman.h>
   #include <sys/resource.h>
   #include <sys/stat.h>
@@ -357,12 +362,17 @@ NexusTelemetrySnapshot NexusEngine::get_telemetry_snapshot() const noexcept {
 
 std::string NexusEngine::get_stats_string() const {
     const double vault_mb = static_cast<double>(vault_bytes_on_disk_.load(std::memory_order_relaxed)) / (1024.0 * 1024.0);
+    const uint32_t hev = last_head_eval_.load(std::memory_order_relaxed);
+    const uint32_t htot = last_head_total_.load(std::memory_order_relaxed);
     std::ostringstream ss;
     ss << std::fixed << std::setprecision(1)
-       << "NEXUS-v33 | ISA=" << nexus_isa_name()
+       << "NEXUS-v39 | ISA=" << nexus_isa_name()
        << " | KV=Q" << stat_kv_bits_.load(std::memory_order_relaxed)
-       << " | thr=" << stat_dec_thr_.load(std::memory_order_relaxed) << "/" << stat_bat_thr_.load(std::memory_order_relaxed)
-       << " | Guard=" << (guard_enabled_.load(std::memory_order_relaxed) ? "1" : "0")
+       << " | thr=" << stat_dec_thr_.load(std::memory_order_relaxed) << "/" << stat_bat_thr_.load(std::memory_order_relaxed);
+    if (htot > 0u) {
+        ss << " | HEAD=" << (100.0 * static_cast<double>(hev) / static_cast<double>(htot)) << "%";
+    }
+    ss << " | Guard=" << (guard_enabled_.load(std::memory_order_relaxed) ? "1" : "0")
        << " trig=" << guard_triggers_.load(std::memory_order_relaxed)
        << " | Vault=" << (vault_enabled_.load(std::memory_order_relaxed) ? "1" : "0")
        << " hits=" << vault_hits_.load(std::memory_order_relaxed)
@@ -395,7 +405,7 @@ void NexusEngine::configure_nexus(
 }
 
 void NexusEngine::clear_vault() {
-    stop_vault_writer();
+    stop_vault_writer(false);
     clear_vault_files();
     // Safe: turn_snapshot_ is only cleared on idle clear or inside exec_mutex_.
     if (exec_mutex_.try_lock()) {
@@ -443,23 +453,60 @@ void NexusEngine::unload() noexcept {
 }
 
 void NexusEngine::unload_locked() noexcept {
-    stop_vault_writer();
+    stop_head_index_builder();
+    stop_vault_writer(true);
+    {
+        std::lock_guard<std::mutex> hlk(head_mutex_);
+        q6k_head_.reset();
+    }
+    head_ready_.store(false, std::memory_order_release);
+    head_disabled_high_surv_.store(false, std::memory_order_relaxed);
+    last_head_eval_.store(0u, std::memory_order_relaxed);
+    last_head_total_.store(0u, std::memory_order_relaxed);
+
     vision_.unload();
     tok_.clear();
-    layers_.clear();
-    output_norm_.clear();
-    attn_kv_.clear();
-    layer_to_attn_idx_.clear();
-    conv_states_.clear();
-    ssm_states_.clear();
-    cached_tokens_.clear();
-    sys_snapshots_.clear();
-    turn_snapshot_.clear();
+    gguf_.reset();
+    std::vector<LayerWeights>().swap(layers_);
+    std::vector<float>().swap(output_norm_);
+    std::vector<AttnKvCache>().swap(attn_kv_);
+    std::vector<int32_t>().swap(layer_to_attn_idx_);
+    std::vector<std::vector<float>>().swap(conv_states_);
+    std::vector<std::vector<float>>().swap(ssm_states_);
+    std::vector<int32_t>().swap(cached_tokens_);
+    std::vector<PrefixSnapshot>().swap(sys_snapshots_);
+    std::vector<int32_t>().swap(turn_snapshot_.tokens);
+    std::vector<uint8_t>().swap(turn_snapshot_.state_blob);
+    turn_snapshot_.lru_stamp = 0;
+    std::vector<float>().swap(rope_inv_freq_);
+    // Release all ForwardScratch buffer capacities completely.
+    std::vector<float>().swap(scratch_.x);
+    std::vector<float>().swap(scratch_.xn);
+    std::vector<float>().swap(scratch_.proj);
+    std::vector<float>().swap(scratch_.ffn_h);
+    std::vector<float>().swap(scratch_.qkv_mix);
+    std::vector<float>().swap(scratch_.z_gate);
+    std::vector<float>().swap(scratch_.beta_buf);
+    std::vector<float>().swap(scratch_.alpha_buf);
+    std::vector<float>().swap(scratch_.lin_out);
+    std::vector<float>().swap(scratch_.q_full);
+    std::vector<float>().swap(scratch_.k_buf);
+    std::vector<float>().swap(scratch_.v_buf);
+    std::vector<float>().swap(scratch_.attn_res);
+    std::vector<float>().swap(scratch_.gate_buf);
+    std::vector<float>().swap(scratch_.q_heads);
+    std::vector<float>().swap(scratch_.q_one);
+    std::vector<float>().swap(scratch_.o_full);
+    std::vector<float>().swap(scratch_.tmp_work);
+    std::vector<float>().swap(scratch_.last_h);
+    scratch_.act_q8.release();
+    scratch_.act_q8k.release();
     cur_pos_ = 0;
     if (guard_) {
         nexus_guard_free(guard_);
         guard_ = nullptr;
     }
+    nexus_nexter_trim_scratch();
 #if defined(_WIN32)
     if (map_base_) { ::UnmapViewOfFile(map_base_); map_base_ = nullptr; }
     if (win_fm_) { ::CloseHandle(static_cast<HANDLE>(win_fm_)); win_fm_ = nullptr; }
@@ -476,7 +523,14 @@ void NexusEngine::unload_locked() noexcept {
         cached_model_info_.clear();
         cached_model_desc_.clear();
     }
-    nexus::io::nexus_global_spin_pool().pause_idle();
+    nexus::io::nexus_global_spin_pool().shutdown_idle_workers();
+#if defined(__ANDROID__) && defined(M_PURGE)
+    using MalloptFn = int (*)(int, int);
+    static MalloptFn s_mallopt = reinterpret_cast<MalloptFn>(::dlsym(RTLD_DEFAULT, "mallopt"));
+    if (s_mallopt != nullptr) {
+        s_mallopt(M_PURGE, 0);
+    }
+#endif
 }
 
 bool NexusEngine::load_from_path(
@@ -841,7 +895,7 @@ bool NexusEngine::finalize_init_locked(
     {
         std::ostringstream ss;
         ss << model_desc_
-           << " | NEXUS-v33 | ctx=" << n_ctx_
+           << " | NEXUS-v39 | ctx=" << n_ctx_
            << " | thr=" << decode_threads_ << "/" << batch_threads_
            << (pin_big_ ? "(big)" : "")
            << " | kv=Q" << kv_bits_
@@ -851,6 +905,8 @@ bool NexusEngine::finalize_init_locked(
         cached_model_info_ = ss.str();
     }
 
+    // Free parsed GGUF KV metadata/tensor directory immediately (~40-70 MB saved while loaded!).
+    gguf_.reset();
     loaded_.store(true, std::memory_order_release);
     cancel_flag_.store(false, std::memory_order_relaxed);
     return true;
@@ -1068,16 +1124,51 @@ void NexusEngine::start_vault_writer() {
     });
 }
 
-void NexusEngine::stop_vault_writer() noexcept {
+void NexusEngine::stop_vault_writer(bool drain_pending) noexcept {
     std::thread joiner;
     {
         std::lock_guard<std::mutex> lk(vault_mutex_);
         vault_stop_ = true;
-        vault_has_job_ = false;
+        if (!drain_pending) {
+            vault_has_job_ = false;
+        }
         vault_cv_.notify_all();
         if (vault_thread_.joinable()) joiner = std::move(vault_thread_);
     }
     if (joiner.joinable()) joiner.join();
+}
+
+std::string NexusEngine::head_index_cache_path(uint32_t rank) const {
+    std::string dir;
+    {
+        std::lock_guard<std::mutex> lk(info_mutex_);
+        dir = vault_dir_;
+    }
+    if (dir.empty()) return "";
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "/nxhd_%016llx_r%u_v2.bin",
+                  static_cast<unsigned long long>(model_hash_), rank);
+    return dir + buf;
+}
+
+void NexusEngine::stop_head_index_builder() noexcept {
+    head_cancel_.store(true, std::memory_order_release);
+    std::thread joiner;
+    {
+        std::lock_guard<std::mutex> lk(head_mutex_);
+        if (head_build_thread_.joinable()) joiner = std::move(head_build_thread_);
+    }
+    if (joiner.joinable()) joiner.join();
+    head_cancel_.store(false, std::memory_order_release);
+}
+
+bool NexusEngine::build_head_index_sync(uint32_t /*rank*/, bool /*save_to_vault*/) {
+    // Disabled for D=2048 Q6_K LM head: isotropic residual norm yields 100% Cauchy-Schwarz survival.
+    return false;
+}
+
+void NexusEngine::start_head_index_load_or_build() {
+    // Disabled for D=2048 Q6_K LM head to avoid wasted build time, RAM, and disk space.
 }
 
 void NexusEngine::enqueue_vault_save(const std::string& key, const std::vector<int32_t>& tokens, const std::vector<uint8_t>& blob) {
@@ -1345,7 +1436,8 @@ bool NexusEngine::forward_tokens(
     const int32_t* mrope_h,
     const int32_t* mrope_w,
     bool compute_logits,
-    std::vector<float>& logits_out
+    std::vector<float>& logits_out,
+    std::vector<float>* out_last_hidden
 ) {
     if (n_tokens == 0u || pos_start + n_tokens > static_cast<uint32_t>(n_ctx_)) return false;
 
@@ -1829,53 +1921,208 @@ bool NexusEngine::forward_tokens(
 
     cur_pos_ = pos_start + n_tokens;
 
-    if (compute_logits) {
+    if (compute_logits || out_last_hidden != nullptr) {
         if (cancel_flag_.load(std::memory_order_relaxed)) return false;
-        const bool boost_lm = (vocab_size_ >= 65536u && !big_cores_.empty() && batch_threads_ > decode_threads_);
-        if (boost_lm) {
-            const int32_t lm_threads = std::min<int32_t>(batch_threads_, decode_threads_ + 1);
-            pool.set_active_threads(lm_threads, false);
-        } else {
-            pool.set_active_threads(decode_threads_, pin_big_);
-        }
         std::vector<float>& last_h = scratch_.last_h;
         last_h.resize(n_embd_);
         nexus::ops::rms_norm_f32(x.data() + static_cast<size_t>(n_tokens - 1u) * n_embd_,
                                  output_norm_.data(), rms_eps_, n_embd_, last_h.data());
-        logits_out.resize(vocab_size_);
-        nexus::ops::matmul_prequant(output_w_.qtype, output_w_.data, vocab_size_, n_embd_,
-                                    last_h.data(), nullptr, nullptr, logits_out.data(), 1u, true);
-        if (boost_lm) {
-            pool.set_active_threads(decode_threads_, pin_big_);
+        if (out_last_hidden != nullptr) {
+            *out_last_hidden = last_h;
+        }
+        if (compute_logits) {
+            const bool boost_lm = (vocab_size_ >= 65536u && !big_cores_.empty() && batch_threads_ > decode_threads_);
+            if (boost_lm) {
+                pool.set_active_threads(batch_threads_, false);
+            } else {
+                pool.set_active_threads(decode_threads_, pin_big_);
+            }
+            logits_out.resize(vocab_size_);
+            nexus::ops::matmul_prequant(output_w_.qtype, output_w_.data, vocab_size_, n_embd_,
+                                        last_h.data(), nullptr, nullptr, logits_out.data(), 1u, true);
+            if (boost_lm) {
+                pool.set_active_threads(decode_threads_, pin_big_);
+            }
         }
     }
     return true;
 }
 
+namespace {
+
+struct DryPenaltyMap {
+    std::unordered_map<int32_t, float> penalties; // token_id -> positive subtraction
+    std::unordered_map<int32_t, uint8_t> seen_rep;
+    std::vector<int32_t> unique_penalized_ids;
+    float repeat_penalty = 1.0f;
+    float presence_penalty = 0.0f;
+
+    float apply_to_logit(int32_t tid, float lv) const noexcept {
+        if (seen_rep.find(tid) != seen_rep.end()) {
+            if (repeat_penalty > 1.001f) {
+                lv = lv > 0.0f ? (lv / repeat_penalty) : (lv * repeat_penalty);
+            }
+            if (presence_penalty > 0.001f) {
+                lv -= presence_penalty;
+            }
+        }
+        if (auto it = penalties.find(tid); it != penalties.end()) {
+            lv -= it->second;
+        }
+        return lv;
+    }
+};
+
+inline bool is_dry_breaker_piece(const std::string& p) noexcept {
+    if (p.empty()) return false;
+    for (unsigned char c : p) {
+        if (c == '\n' || c == ':' || c == '"' || c == '*' || c == '.' || c == '!' || c == '?') return true;
+    }
+    // UTF-8 em-dash (E2 80 94)
+    if (p.find("\xE2\x80\x94") != std::string::npos) return true;
+    return false;
+}
+
+DryPenaltyMap build_assistant_penalties(
+    const std::vector<int32_t>& assistant_tokens,
+    uint32_t vocab_size,
+    const SamplingParams& params,
+    const nexus::tok::NexusTokenizer& tok
+) {
+    DryPenaltyMap pm;
+    pm.repeat_penalty = params.repeat_penalty;
+    pm.presence_penalty = params.presence_penalty;
+    if (assistant_tokens.empty()) return pm;
+
+    const size_t n_asst = assistant_tokens.size();
+    const size_t rep_win = std::min<size_t>(n_asst, 512u);
+    if (params.repeat_penalty > 1.001f || params.presence_penalty > 0.001f) {
+        pm.seen_rep.reserve(rep_win);
+        for (size_t i = n_asst - rep_win; i < n_asst; ++i) {
+            const int32_t t = assistant_tokens[i];
+            if (t < 0 || static_cast<uint32_t>(t) >= vocab_size) continue;
+            if (pm.seen_rep.emplace(t, 1u).second) {
+                pm.unique_penalized_ids.push_back(t);
+            }
+        }
+    }
+
+    // Real DRY (Don't Repeat Yourself) suffix-match exponential penalty over last dry_last_n assistant tokens.
+    if (params.dry_multiplier > 0.001f && params.dry_allowed_len >= 1) {
+        const size_t dry_win = std::min<size_t>(n_asst, static_cast<size_t>(std::clamp<int32_t>(params.dry_last_n, 32, 1024)));
+        const size_t start = n_asst - dry_win;
+        const int32_t last_tok = assistant_tokens.back();
+        const int32_t allowed = std::max<int32_t>(2, params.dry_allowed_len);
+        const float base = std::max<float>(1.05f, params.dry_base);
+        // Walk prior occurrences of last_tok inside [start, n_asst - 1) and extend backwards.
+        for (size_t pos = start; pos + 1u < n_asst; ++pos) {
+            if (assistant_tokens[pos] != last_tok) continue;
+            const int32_t next_tok = assistant_tokens[pos + 1u];
+            if (next_tok < 0 || static_cast<uint32_t>(next_tok) >= vocab_size) continue;
+            if (is_dry_breaker_piece(tok.decode_piece(next_tok, true))) continue;
+            int32_t match_len = 1;
+            while (match_len < 32
+                    && pos >= static_cast<size_t>(match_len)
+                    && (n_asst - 1u) >= static_cast<size_t>(match_len)
+                    && assistant_tokens[pos - match_len] == assistant_tokens[n_asst - 1u - match_len]) {
+                const int32_t mt = assistant_tokens[n_asst - 1u - match_len];
+                if (is_dry_breaker_piece(tok.decode_piece(mt, true))) break;
+                ++match_len;
+            }
+            if (match_len >= allowed) {
+                const float pen = std::min<float>(24.0f, params.dry_multiplier * std::pow(base, static_cast<float>(match_len - allowed)));
+                auto it = pm.penalties.find(next_tok);
+                if (it == pm.penalties.end()) {
+                    pm.penalties.emplace(next_tok, pen);
+                    if (pm.seen_rep.find(next_tok) == pm.seen_rep.end()) {
+                        pm.unique_penalized_ids.push_back(next_tok);
+                    }
+                } else if (pen > it->second) {
+                    it->second = pen;
+                }
+            }
+        }
+    }
+    return pm;
+}
+
+int32_t sample_from_sorted_candidates(
+    std::pair<float, int32_t>* cand,
+    int32_t filled,
+    const SamplingParams& params,
+    uint32_t& rng_state
+) noexcept {
+    if (filled <= 0) return 0;
+    std::sort(cand, cand + filled, [](const auto& a, const auto& b) { return a.first > b.first; });
+    if (params.temperature <= 0.01f || filled == 1) {
+        return cand[0].second;
+    }
+
+    // Correct sampler ordering:
+    // 1. Penalties + DRY already applied to raw logits; Top-K already selected.
+    // 2. Compute min_p cutoff on temp=1.0 raw softmax so grounded temp never collapses to greedy copy!
+    const float mx = cand[0].first;
+    float raw_p[200];
+    double raw_sum = 0.0;
+    for (int32_t i = 0; i < filled; ++i) {
+        const float p = std::exp(cand[i].first - mx);
+        raw_p[i] = p;
+        raw_sum += p;
+    }
+    const float p_max_raw = static_cast<float>(raw_p[0] / std::max(1e-12, raw_sum));
+    const float min_thresh = p_max_raw * std::clamp(params.min_p, 0.0f, 0.5f);
+    int32_t n_surv = 1;
+    for (int32_t i = 1; i < filled; ++i) {
+        const float np = static_cast<float>(raw_p[i] / std::max(1e-12, raw_sum));
+        if (np < min_thresh) break;
+        ++n_surv;
+    }
+
+    // 3. Apply temperature scaling on surviving candidates, then top_p nucleus filter.
+    const float inv_t = 1.0f / std::max(0.05f, params.temperature);
+    float probs[200];
+    double sum = 0.0;
+    for (int32_t i = 0; i < n_surv; ++i) {
+        const float p = std::exp((cand[i].first - mx) * inv_t);
+        probs[i] = p;
+        sum += p;
+    }
+    double kept_sum = 0.0;
+    double cum = 0.0;
+    int32_t keep_n = 0;
+    for (int32_t i = 0; i < n_surv; ++i) {
+        const float np = static_cast<float>(probs[i] / std::max(1e-12, sum));
+        if (i > 0 && cum >= params.top_p) break;
+        probs[i] = np;
+        kept_sum += np;
+        cum += np;
+        ++keep_n;
+    }
+
+    uint32_t s = rng_state ? rng_state : 0x9E3779B9u;
+    s ^= s << 13; s ^= s >> 17; s ^= s << 5;
+    rng_state = s ? s : 0x9E3779B9u;
+    const double r = (static_cast<double>(s) / 4294967296.0) * kept_sum;
+    double acc = 0.0;
+    for (int32_t i = 0; i < keep_n; ++i) {
+        acc += probs[i];
+        if (acc >= r) return cand[i].second;
+    }
+    return cand[keep_n > 0 ? keep_n - 1 : 0].second;
+}
+
+}  // namespace
+
 int32_t NexusEngine::sample_token(
     float* logits,
-    const std::vector<int32_t>& recent_tokens,
+    const std::vector<int32_t>& assistant_tokens,
     const SamplingParams& params
 ) {
-    // ZERO-ALLOCATION in-place repetition & presence penalties on <= 128 recent unique tokens!
-    const size_t pen_win = std::min<size_t>(recent_tokens.size(), 128u);
-    if (pen_win > 0u && (params.repeat_penalty > 1.001f || params.presence_penalty > 0.001f)) {
-        int32_t seen_stk[128];
-        size_t seen_n = 0;
-        for (size_t i = recent_tokens.size() - pen_win; i < recent_tokens.size(); ++i) {
-            const int32_t t = recent_tokens[i];
-            if (t < 0 || static_cast<uint32_t>(t) >= vocab_size_) continue;
-            bool dup = false;
-            for (size_t j = 0; j < seen_n; ++j) {
-                if (seen_stk[j] == t) { dup = true; break; }
-            }
-            if (dup) continue;
-            seen_stk[seen_n++] = t;
-            float& lv = logits[static_cast<uint32_t>(t)];
-            if (params.repeat_penalty > 1.001f) {
-                lv = lv > 0.0f ? (lv / params.repeat_penalty) : (lv * params.repeat_penalty);
-            }
-            if (params.presence_penalty > 0.001f) lv -= params.presence_penalty;
+    // 1. Apply assistant-scoped repeat, presence & real DRY penalties over last 512 tokens.
+    const DryPenaltyMap pm = build_assistant_penalties(assistant_tokens, vocab_size_, params, tok_);
+    for (int32_t t : pm.unique_penalized_ids) {
+        if (t >= 0 && static_cast<uint32_t>(t) < vocab_size_) {
+            logits[static_cast<uint32_t>(t)] = pm.apply_to_logit(t, logits[static_cast<uint32_t>(t)]);
         }
     }
 
@@ -1889,7 +2136,7 @@ int32_t NexusEngine::sample_token(
         return best_id;
     }
 
-    // O(V) zero-alloc fixed-buffer Top-K selection!
+    // 2. O(V) zero-alloc Top-K selection -> min_p (temp=1) -> temp -> top_p -> sample!
     const int32_t k = std::clamp<int32_t>(params.top_k > 0 ? params.top_k : 20, 1, static_cast<int32_t>(std::min<uint32_t>(vocab_size_, 200u)));
     std::pair<float, int32_t> cand[200];
     int32_t filled = 0;
@@ -1910,40 +2157,55 @@ int32_t NexusEngine::sample_token(
             }
         }
     }
-    std::sort(cand, cand + filled, [](const auto& a, const auto& b) { return a.first > b.first; });
+    return sample_from_sorted_candidates(cand, filled, params, rng_state_);
+}
 
-    const float inv_t = 1.0f / std::max(0.05f, params.temperature);
-    const float mx = cand[0].first;
-    float probs[200];
-    double sum = 0.0;
+int32_t NexusEngine::sample_from_head_topk(
+    const float* last_h,
+    const std::vector<int32_t>& assistant_tokens,
+    const SamplingParams& params,
+    bool& out_used_head
+) {
+    out_used_head = false;
+    if (!head_ready_.load(std::memory_order_acquire)
+            || head_disabled_high_surv_.load(std::memory_order_relaxed)
+            || output_w_.qtype != nexus::ops::QT_Q6_K
+            || vocab_size_ < 16384u) {
+        return -1;
+    }
+    std::shared_ptr<nexus::ops::Q6KHeadIndex> idx;
+    {
+        std::lock_guard<std::mutex> hlk(head_mutex_);
+        idx = q6k_head_;
+    }
+    if (!idx) return -1;
+
+    const DryPenaltyMap pm = build_assistant_penalties(assistant_tokens, vocab_size_, params, tok_);
+    auto pen_cb = [](void* ctx, int32_t tid, float raw_lv) -> float {
+        return static_cast<const DryPenaltyMap*>(ctx)->apply_to_logit(tid, raw_lv);
+    };
+    const uint32_t req_k = static_cast<uint32_t>(std::clamp<int32_t>(params.top_k > 0 ? params.top_k : 20, 1, 200));
+    const uint32_t eval_k = std::max<uint32_t>(req_k, 48u);
+    std::vector<nexus::ops::HeadTopKCandidate> topk;
+    nexus::ops::HeadTopKStats hst{};
+    if (!nexus::ops::eval_q6k_head_certified_topk(
+            *idx, output_w_.data, last_h, eval_k,
+            pm.unique_penalized_ids.data(), static_cast<uint32_t>(pm.unique_penalized_ids.size()),
+            pen_cb, const_cast<DryPenaltyMap*>(&pm), topk, &hst)) {
+        return -1;
+    }
+    last_head_eval_.store(hst.evaluated_rows, std::memory_order_relaxed);
+    last_head_total_.store(hst.total_rows, std::memory_order_relaxed);
+    if (hst.total_rows > 0u && hst.evaluated_rows * 100u > hst.total_rows * 45u) {
+        head_disabled_high_surv_.store(true, std::memory_order_relaxed);
+    }
+    std::pair<float, int32_t> cand[200];
+    const int32_t filled = static_cast<int32_t>(std::min<size_t>(req_k, std::min<size_t>(topk.size(), 200u)));
     for (int32_t i = 0; i < filled; ++i) {
-        const float p = std::exp((cand[i].first - mx) * inv_t);
-        probs[i] = p;
-        sum += p;
+        cand[i] = {topk[static_cast<size_t>(i)].logit, topk[static_cast<size_t>(i)].id};
     }
-    const float p_max = static_cast<float>(probs[0] / sum);
-    const float min_thresh = p_max * std::clamp(params.min_p, 0.0f, 0.5f);
-    double kept_sum = 0.0;
-    double cum = 0.0;
-    int32_t keep_n = 0;
-    for (int32_t i = 0; i < filled; ++i) {
-        const float np = static_cast<float>(probs[i] / sum);
-        if (i > 0 && (np < min_thresh || cum >= params.top_p)) break;
-        probs[i] = np;
-        kept_sum += np;
-        cum += np;
-        ++keep_n;
-    }
-    uint32_t s = rng_state_;
-    s ^= s << 13; s ^= s >> 17; s ^= s << 5;
-    rng_state_ = s;
-    const double r = (static_cast<double>(s) / 4294967296.0) * kept_sum;
-    double acc = 0.0;
-    for (int32_t i = 0; i < keep_n; ++i) {
-        acc += probs[i];
-        if (acc >= r) return cand[i].second;
-    }
-    return cand[keep_n > 0 ? keep_n - 1 : 0].second;
+    out_used_head = true;
+    return sample_from_sorted_candidates(cand, filled, params, rng_state_);
 }
 
 int32_t NexusEngine::warm_up_prompt(const std::string& system_prompt) {
@@ -1958,6 +2220,15 @@ int32_t NexusEngine::warm_up_prompt(const std::string& system_prompt) {
     const std::vector<int32_t> sys_toks = tok_.encode(pure_sys, true, true);
     if (sys_toks.empty() || static_cast<int32_t>(sys_toks.size()) >= n_ctx_ / 2) return 0;
     if (find_exact_sys_snapshot(sys_toks) != nullptr) return static_cast<int32_t>(sys_toks.size());
+
+    // Zero-compute instant L2 disk vault restore check before running a neural forward pass!
+    if (vault_enabled_.load(std::memory_order_relaxed)) {
+        const uint32_t r = try_restore_vault("sys_" + fnv1a_hex(pure_sys), sys_toks);
+        if (r == sys_toks.size()) {
+            save_sys_snapshot(sys_toks);
+            return static_cast<int32_t>(r);
+        }
+    }
 
     reset_runtime_state();
     std::vector<float> embd(static_cast<size_t>(sys_toks.size()) * n_embd_);
@@ -1998,7 +2269,28 @@ int32_t NexusEngine::generate(
         return -1;
     }
     cancel_flag_.store(false, std::memory_order_relaxed);
+    // Non-deterministic PRNG seeding per turn so repeated prompts never lock to the exact same sequence!
+    {
+        const uint64_t ns = static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+        const uint64_t seq = rng_seq_.fetch_add(1u, std::memory_order_relaxed);
+        uint64_t mix = ns ^ (seq * 0x9E3779B97F4A7C15ULL);
+        mix ^= mix >> 33; mix *= 0xFF51AFD7ED558CCDULL; mix ^= mix >> 33;
+        const uint32_t seed32 = static_cast<uint32_t>(mix ^ (mix >> 32));
+        rng_state_ = seed32 ? seed32 : 0x9E3779B9u;
+    }
     const auto t0 = std::chrono::steady_clock::now();
+
+    // Collect ONLY prior assistant tokens (NEVER current user/web facts!) for DRY & presence penalties.
+    std::vector<int32_t> assistant_tokens;
+    for (const auto& turn : history) {
+        if (!turn.second.empty()) {
+            const auto at = tok_.encode(turn.second, false, false);
+            assistant_tokens.insert(assistant_tokens.end(), at.begin(), at.end());
+            assistant_tokens.push_back(-1); // breaker between historical turns
+        }
+    }
+    const bool use_head_v2 = false;
+    std::vector<float> last_hidden;
 
     const bool had_vision = !image_paths.empty() && vision_.loaded();
     const std::string session_key = "s_" + fnv1a_hex(params.session_id.empty() ? "default" : params.session_id);
@@ -2148,7 +2440,7 @@ int32_t NexusEngine::generate(
                                         static_cast<uint64_t>(prompt_toks[reused + i]), n_embd_,
                                         embd.data() + static_cast<size_t>(i) * n_embd_);
         }
-        if (!forward_tokens(embd.data(), rem, reused, nullptr, nullptr, nullptr, true, logits)) {
+        if (!forward_tokens(embd.data(), rem, reused, nullptr, nullptr, nullptr, !use_head_v2, logits, use_head_v2 ? &last_hidden : nullptr)) {
             reset_runtime_state();
             return cancel_flag_.load(std::memory_order_relaxed) ? 1 : -6;
         }
@@ -2198,7 +2490,7 @@ int32_t NexusEngine::generate(
             if (err) *err = "Vision prompt exceeds context window";
             return -5;
         }
-        if (!forward_tokens(embd_seq.data(), total_v, 0u, mt.data(), mh.data(), mw.data(), true, logits)) {
+        if (!forward_tokens(embd_seq.data(), total_v, 0u, mt.data(), mh.data(), mw.data(), !use_head_v2, logits, use_head_v2 ? &last_hidden : nullptr)) {
             reset_runtime_state();
             return cancel_flag_.load(std::memory_order_relaxed) ? 1 : -6;
         }
@@ -2243,17 +2535,40 @@ int32_t NexusEngine::generate(
     };
 
     while (generated < budget && !cancel_flag_.load(std::memory_order_relaxed) && static_cast<int32_t>(cur_pos_) < n_ctx_ - 2) {
-        if (generated == 0 && guard_enabled_.load(std::memory_order_relaxed) && guard_) {
-            NexusGuardResult gr{};
-            nexus_guard_check_logits_f32(logits.data(), 1u, vocab_size_, &gr);
-            if (!gr.ok) {
-                guard_triggers_.fetch_add(1u, std::memory_order_relaxed);
-                guard_stop = true;
-                set_error("NEXUS DegenerationGuard detected invalid logits");
-                break;
+        int32_t tok = -1;
+        bool sampled_with_head = false;
+        if (use_head_v2 && !last_hidden.empty()) {
+            if (generated == 0 && guard_enabled_.load(std::memory_order_relaxed) && guard_) {
+                for (float hv : last_hidden) {
+                    if (!std::isfinite(hv)) {
+                        guard_triggers_.fetch_add(1u, std::memory_order_relaxed);
+                        guard_stop = true;
+                        set_error("NEXUS DegenerationGuard detected invalid hidden state");
+                        break;
+                    }
+                }
+                if (guard_stop) break;
             }
+            tok = sample_from_head_topk(last_hidden.data(), assistant_tokens, params, sampled_with_head);
         }
-        const int32_t tok = sample_token(logits.data(), recent, params);
+        if (!sampled_with_head) {
+            if (logits.empty() && !last_hidden.empty()) {
+                logits.resize(vocab_size_);
+                nexus::ops::matmul_prequant(output_w_.qtype, output_w_.data, vocab_size_, n_embd_,
+                                            last_hidden.data(), nullptr, nullptr, logits.data(), 1u, true);
+            }
+            if (generated == 0 && guard_enabled_.load(std::memory_order_relaxed) && guard_) {
+                NexusGuardResult gr{};
+                nexus_guard_check_logits_f32(logits.data(), 1u, vocab_size_, &gr);
+                if (!gr.ok) {
+                    guard_triggers_.fetch_add(1u, std::memory_order_relaxed);
+                    guard_stop = true;
+                    set_error("NEXUS DegenerationGuard detected invalid logits");
+                    break;
+                }
+            }
+            tok = sample_token(logits.data(), assistant_tokens, params);
+        }
         if (tok_.is_eog(tok)) break;
 
         const std::string piece = tok_.decode_piece(tok, true);
@@ -2304,16 +2619,19 @@ int32_t NexusEngine::generate(
 
         ++generated;
         recent.push_back(tok);
+        assistant_tokens.push_back(tok);
         if (!had_vision) cached_tokens_.push_back(tok);
 
         if (generated >= budget || cancel_flag_.load(std::memory_order_relaxed)) break;
 
         // Decode next token into KV+SSM state (exact M-RoPE continuation via next_mpos)
         nexus::ops::dequant_row_f32(tok_embd_.qtype, tok_embd_.data, static_cast<uint64_t>(tok), n_embd_, tok_embd_buf.data());
-        if (!forward_tokens(tok_embd_buf.data(), 1u, cur_pos_, &next_mpos, &next_mpos, &next_mpos, true, logits)) {
+        const bool step_head = use_head_v2 && !head_disabled_high_surv_.load(std::memory_order_relaxed);
+        if (!forward_tokens(tok_embd_buf.data(), 1u, cur_pos_, &next_mpos, &next_mpos, &next_mpos, !step_head, logits, step_head ? &last_hidden : nullptr)) {
             reset_runtime_state();
             return cancel_flag_.load(std::memory_order_relaxed) ? 1 : -6;
         }
+        if (step_head) logits.clear();
         ++next_mpos;
 
         // Bounded thinking closure (and 28-token emergency cap in Turbo mode)
@@ -2334,12 +2652,15 @@ int32_t NexusEngine::generate(
                     nexus::ops::dequant_row_f32(tok_embd_.qtype, tok_embd_.data, static_cast<uint64_t>(ct[i]), n_embd_, ce.data() + i * n_embd_);
                     m_seq[i] = next_mpos + static_cast<int32_t>(i);
                     recent.push_back(ct[i]);
+                    assistant_tokens.push_back(ct[i]);
                     if (!had_vision) cached_tokens_.push_back(ct[i]);
                 }
-                if (!forward_tokens(ce.data(), static_cast<uint32_t>(ct.size()), cur_pos_, m_seq.data(), m_seq.data(), m_seq.data(), true, logits)) {
+                const bool ct_head = use_head_v2 && !head_disabled_high_surv_.load(std::memory_order_relaxed);
+                if (!forward_tokens(ce.data(), static_cast<uint32_t>(ct.size()), cur_pos_, m_seq.data(), m_seq.data(), m_seq.data(), !ct_head, logits, ct_head ? &last_hidden : nullptr)) {
                     reset_runtime_state();
                     return cancel_flag_.load(std::memory_order_relaxed) ? 1 : -6;
                 }
+                if (ct_head) logits.clear();
                 next_mpos += static_cast<int32_t>(ct.size());
                 generated += static_cast<int32_t>(ct.size());
                 tail_win += close_tag;

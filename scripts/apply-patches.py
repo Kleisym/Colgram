@@ -24565,6 +24565,21 @@ def main():
     inject_cg74_media_reliability_patches(target_repo, eol_patch_fn=_patch_file_eol)
     from cg74_ghost_read_patches import apply as inject_cg74_ghost_read_patches
     inject_cg74_ghost_read_patches(target_repo, eol_patch_fn=_patch_file_eol)
+    from cg78_pin_and_proxy_patches import apply as inject_cg78_pin_and_proxy_patches
+    inject_cg78_pin_and_proxy_patches(target_repo, eol_patch_fn=_patch_file_eol)
+    _cg78_use_proxy_miss = "ProxyListActivity.java make useProxyRow toggle instant/animated and guard WARP teardown"
+    if _cg78_use_proxy_miss in PATCH_MISSES:
+        _pla_file = os.path.join(target_repo, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "ProxyListActivity.java")
+        if os.path.exists(_pla_file):
+            with open(_pla_file, "r", encoding="utf-8", errors="ignore") as _f:
+                _pla_txt = _f.read()
+            if (
+                "COLGRAM_CG78_USE_PROXY_SAVED = 1" in _pla_txt
+                and "COLGRAM_CG78_NODE_WARP_RESET = 1" in _pla_txt
+                and "COLGRAM_CG78_ROTATION_GUARD = 1" in _pla_txt
+            ):
+                PATCH_MISSES[:] = [m for m in PATCH_MISSES if m != _cg78_use_proxy_miss]
+                print(f" [=] Already patched (CG78 saved-proxy restore & WARP UI reset): {_cg78_use_proxy_miss}")
     _cg65_mc_superseded = (
         ("MessagesController.getChannelDifference seed observed presence & pre-filter mentions before UI dispatch (CG30)", "COLGRAM_CG65_ANTIPING_CHDIFF_CHATS = 1"),
         ("MessagesController.getDifference seed observed presence & pre-filter mentions before UI dispatch (CG30)", "COLGRAM_CG65_ANTIPING_DIFF_CHATS_CALL = 1"),

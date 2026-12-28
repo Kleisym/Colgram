@@ -2821,11 +2821,10 @@ public class ColgramSettingsActivity extends BaseFragment {
                 org.colgram.core.ColgramCallSocksTunnel.awaitStopped(context, 3000L);
                 ColgramConfig.setDcRemapEnabled(false);
                 ColgramConfig.setIpv6BypassEnabled(false);
-                ColgramProxyManager.ensureLocalBaseRoute(context);
                 ColgramProxyManager.applyDcRemap(false);
                 ColgramProxyManager.ProxyItem currentRoute = ColgramProxyManager.getCurrentActiveProxy();
                 if (currentRoute != null && !currentRoute.isLocalDpi()) {
-                    ColgramProxyManager.disableProxy(context);
+                    ColgramProxyManager.disableProxySync(context);
                     ColgramProxyManager.notifyProxySettingsChanged();
                 }
                 if (!warpRequested(token) || !ColgramRouteEpoch.isCurrent(routeEpoch)) {
@@ -3011,6 +3010,10 @@ public class ColgramSettingsActivity extends BaseFragment {
                 if (!org.colgram.core.ColgramCallSocksTunnel.awaitStopped(app, 6000L)) {
                     err = "VPN_TEARDOWN_TIMEOUT";
                 } else {
+                    if (ColgramProxyManager.isExternalRemoteProxyActive()) {
+                        ColgramProxyManager.disableProxySync(app);
+                        ColgramProxyManager.notifyProxySettingsChanged();
+                    }
                     org.colgram.core.ColgramCallSocksTunnel.startSystemDpi(app);
                     for (int i = 0; i < 80; i++) {
                         String curSt = org.colgram.core.ColgramCallSocksTunnel.systemDpiStatus(app);

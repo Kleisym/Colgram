@@ -143,6 +143,7 @@ public final class ColgramKolitiVoice {
     private static Runnable dismissGraceUnloadTask;
 
     private static final AtomicInteger SPEAK_GEN_SEQ = new AtomicInteger(0);
+    private static final java.util.concurrent.atomic.AtomicLong voiceEpoch = new java.util.concurrent.atomic.AtomicLong(0L);
     private static final Object SHERPA_LOCK = new Object();
     private static Object sherpaTtsInstance;
     private static String sherpaLoadedLang = "";
@@ -773,6 +774,7 @@ public final class ColgramKolitiVoice {
 
     /** Releases Sherpa TTS, Sherpa ASR, and Android TextToSpeech immediately on UI_HIDDEN / BACKGROUND trim. */
     public static void unloadOnBackgroundOrTrim() {
+        voiceEpoch.incrementAndGet();
         cancelDismissGraceUnload();
         synchronized (PLAYER_LOCK) {
             if (activeListener == null) {
@@ -835,13 +837,23 @@ public final class ColgramKolitiVoice {
         if (ctx == null || !ColgramAiConfig.isVoiceOverEnabled(ctx)) return;
         final Context app = ctx.getApplicationContext();
         if (ColgramAiConfig.hasVoiceCloneServer(app)) return;
+        final long myEpoch = voiceEpoch.get();
         IO_EXEC.execute(() -> {
             try {
+                if (voiceEpoch.get() != myEpoch) return;
                 File refFile = resolveOrExportVoiceReference(app, defaultVoiceSampleRawId);
                 ColgramVoiceTimbreDsp.VoiceProfile prof = getOrAnalyzeReferenceProfile(refFile);
+                if (voiceEpoch.get() != myEpoch) return;
                 boolean isRu = !"en".equalsIgnoreCase(preferredLang);
                 String voiceKey = selectSherpaVoiceKey(isRu, prof);
-                ensureSherpaTtsLoadedLocked(app, voiceKey);
+                synchronized (SHERPA_LOCK) {
+                    if (voiceEpoch.get() != myEpoch) return;
+                    ensureSherpaTtsLoadedLocked(app, voiceKey);
+                    if (voiceEpoch.get() != myEpoch && !ttsPlaybackActive) {
+                        releaseSherpaLocked();
+                        return;
+                    }
+                }
                 scheduleSherpaIdleUnload();
             } catch (Throwable ignored) {}
         });
@@ -1938,10 +1950,22 @@ public final class ColgramKolitiVoice {
     public static void warmUpOfflineAsrAsync(Context ctx) {
         if (ctx == null) return;
         final Context app = ctx.getApplicationContext();
+        final long myEpoch = voiceEpoch.get();
         ASR_EXEC.execute(() -> {
             try {
+                if (voiceEpoch.get() != myEpoch) return;
                 synchronized (ASR_LOCK) {
+                    if (voiceEpoch.get() != myEpoch) return;
                     if (!ensureSherpaAsrLoadedLocked(app)) return;
+                    if (voiceEpoch.get() != myEpoch && !isRecording()) {
+                        if (sherpaAsrInstance != null) {
+                            try {
+                                sherpaAsrInstance.getClass().getMethod("release").invoke(sherpaAsrInstance);
+                            } catch (Throwable ignored) {}
+                            sherpaAsrInstance = null;
+                        }
+                        return;
+                    }
                 }
                 scheduleAsrIdleUnload();
             } catch (Throwable ignored) {}

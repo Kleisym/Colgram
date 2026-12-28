@@ -295,7 +295,8 @@ public final class ColgramCg59RegressionTest {
                 "completeWarpAttempt(token, context, error);");
         check(startWarpBlock.contains("ColgramProxyManager.ProxyItem currentRoute = ColgramProxyManager.getCurrentActiveProxy();")
                         && startWarpBlock.contains("if (currentRoute != null && !currentRoute.isLocalDpi())")
-                        && startWarpBlock.contains("ColgramProxyManager.disableProxy(context);"),
+                        && (startWarpBlock.contains("ColgramProxyManager.disableProxySync(context);")
+                                || startWarpBlock.contains("ColgramProxyManager.disableProxy(context);")),
                 "startWarpTunnel must skip disableProxy when current route is already local DPI");
     }
 

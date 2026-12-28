@@ -1261,14 +1261,14 @@ public final class ColgramAiAgentTools {
         String l = query.toLowerCase(Locale.ROOT).trim();
         if (l.length() < 4) return false;
         if (hasMessagingCueWithWriteVerb(query, l)) return true;
+        // Do NOT flip needToolGuide=true on pure price/weather/news/knowledge queries (preserves KV prefix cache!).
         return containsAny(l,
                 "чат", "диалог", "сообщени", "переписк", "избранн", "лс ", "контакт", "канал", "отправ",
                 "прочитай", "посмотри что", "кто писал", "список чатов", "найди в чат", "поищи в чат", "где писали", "когда писали",
                 "настройк", "тему", "тема ", "темную", "тёмную", "светлую", "кибер", "невидимк", "антиудал", "анти-удал",
                 "антиспам", "прокси", "обход", "warp", "защитник", "почт", "плагин", "обои", "открой ", "включи ", "выключи ",
-                "найди в инет", "найди в сети", "загугли", "поищи ", "погода", "новости", "курс ", "сколько стоит",
                 "запомни", "не забудь", "забудь", "меня зовут", "http://", "https://",
-                "remember", "forget", "open ", "send ", "message ", "search ", "theme", "settings", "proxy");
+                "remember", "forget", "open ", "send ", "message ", "theme", "settings", "proxy");
     }
 
     /** Removes raw [[TOOL:...]] and native {@code <tool_call>...</tool_call>} tags from user-visible text. */

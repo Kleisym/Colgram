@@ -172,16 +172,16 @@ void NexusTokenizer::clear() noexcept {
     bos_id_ = -1;
     eos_id_ = -1;
     pad_id_ = -1;
-    pre_type_.clear();
-    chat_template_.clear();
-    tok_arena_.clear();
-    merge_arena_.clear();
-    id_to_token_.clear();
-    id_to_type_.clear();
-    id_is_eog_.clear();
+    std::string().swap(pre_type_);
+    std::string().swap(chat_template_);
+    std::string().swap(tok_arena_);
+    std::string().swap(merge_arena_);
+    std::vector<std::string>().swap(id_to_token_);
+    std::vector<uint8_t>().swap(id_to_type_);
+    std::vector<uint8_t>().swap(id_is_eog_);
     token_to_id_.clear();
-    special_to_id_.clear();
-    special_sorted_.clear();
+    std::unordered_map<std::string, int32_t>().swap(special_to_id_);
+    std::vector<std::pair<std::string, int32_t>>().swap(special_sorted_);
     merge_ranks_.clear();
 }
 
@@ -681,8 +681,12 @@ std::string NexusTokenizer::format_chat_prompt(
         p += turn.second + "<|im_end|>\n";
     }
     p += "<|im_start|>user\n" + user_prompt + "<|im_end|>\n<|im_start|>assistant\n";
-    if (!enable_thinking && token_to_id_.find("</think>") >= 0) {
-        p += "<think>\n\n</think>\n\n";
+    if (token_to_id_.find("</think>") >= 0) {
+        if (enable_thinking) {
+            p += "<think>\n";
+        } else {
+            p += "<think>\n\n</think>\n\n";
+        }
     }
     return p;
 }

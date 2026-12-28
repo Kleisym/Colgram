@@ -5,6 +5,7 @@ import android.content.Context;
 import android.content.res.AssetFileDescriptor;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 
 import java.util.ArrayList;
 import java.util.Iterator;
@@ -280,6 +281,7 @@ public final class ColgramAiEngine {
                 new LinkedBlockingQueue<>(),
                 r -> {
                     Thread t = new Thread(r, "colgram-ai-worker");
+                    t.setDaemon(true);
                     t.setPriority(Thread.NORM_PRIORITY);
                     return t;
                 });
@@ -310,8 +312,20 @@ public final class ColgramAiEngine {
     private final AtomicBoolean warmUpQueued = new AtomicBoolean(false);
     private final AtomicBoolean warmingUp = new AtomicBoolean(false);
     private final AtomicBoolean pendingReloadAfterGen = new AtomicBoolean(false);
+    private final AtomicBoolean pendingUnloadAfterBgGen = new AtomicBoolean(false);
+    private volatile long idleUnloadDeadlineElapsedMs = 0L;
+    private volatile boolean cryoListenerRegistered = false;
+    private final ColgramCryoPulse.TierListener cryoTierListener = (prev, next) -> {
+        if (next != null && (next.tier == ColgramCryoPulse.CryoTier.T4_CRYO_LIGHT_SLEEP
+                || next.tier == ColgramCryoPulse.CryoTier.T5_CRYO_DEEP_SLEEP)) {
+            unloadIfIdleInBackground();
+        }
+    };
 
-    private final Runnable idleUnloadTask = this::unloadModelAsync;
+    private final Runnable idleUnloadTask = () -> {
+        idleUnloadDeadlineElapsedMs = 0L;
+        unloadModelAsync();
+    };
 
     private ColgramAiEngine() {}
 
@@ -399,7 +413,14 @@ public final class ColgramAiEngine {
                 this.appCtxRef = app != null ? app : ctx;
             } catch (Throwable ignored) {}
         }
-        if (!busy.get()) return;
+        if (!busy.get()) {
+            if (idleUnloadDeadlineElapsedMs > 0L
+                    && SystemClock.elapsedRealtime() >= idleUnloadDeadlineElapsedMs
+                    && modelLoaded) {
+                unloadModelAsync();
+            }
+            return;
+        }
         final ActiveGenerationSnapshot updated;
         synchronized (activeGenLock) {
             ActiveGenerationSnapshot cur = activeGeneration.get();
@@ -543,11 +564,35 @@ public final class ColgramAiEngine {
         }
     }
 
+    private void registerCryoListenerIfNeeded() {
+        if (cryoListenerRegistered) return;
+        synchronized (this) {
+            if (cryoListenerRegistered) return;
+            try {
+                ColgramCryoPulse.addTierListener(cryoTierListener);
+                cryoListenerRegistered = true;
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private void unregisterCryoListener() {
+        if (!cryoListenerRegistered) return;
+        synchronized (this) {
+            if (!cryoListenerRegistered) return;
+            try {
+                ColgramCryoPulse.removeTierListener(cryoTierListener);
+            } catch (Throwable ignored) {}
+            cryoListenerRegistered = false;
+        }
+    }
+
     public void unloadModelAsync() {
         if (busy.get()) {
             pendingReloadAfterGen.set(true);
             return;
         }
+        idleUnloadDeadlineElapsedMs = 0L;
+        if (mainHandler != null) mainHandler.removeCallbacks(idleUnloadTask);
         worker.execute(() -> {
             if (busy.get()) {
                 pendingReloadAfterGen.set(true);
@@ -560,6 +605,8 @@ public final class ColgramAiEngine {
             loadedWithVision = false;
             loadedModelKey = "";
             loadedCtxBudget = 0;
+            pendingUnloadAfterBgGen.set(false);
+            unregisterCryoListener();
             if (appCtxRef != null) {
                 ColgramAiModelManager.cleanupLazyVisionCache(appCtxRef);
             }
@@ -567,7 +614,10 @@ public final class ColgramAiEngine {
     }
 
     public void unloadModelForceAsync() {
+        idleUnloadDeadlineElapsedMs = 0L;
+        if (mainHandler != null) mainHandler.removeCallbacks(idleUnloadTask);
         pendingReloadAfterGen.set(false);
+        pendingUnloadAfterBgGen.set(false);
         cancelCurrent();
         worker.execute(() -> {
             if (ColgramNativeLlama.isLoaded() && modelLoaded) {
@@ -577,6 +627,7 @@ public final class ColgramAiEngine {
             loadedWithVision = false;
             loadedModelKey = "";
             loadedCtxBudget = 0;
+            unregisterCryoListener();
             if (appCtxRef != null) {
                 ColgramAiModelManager.cleanupLazyVisionCache(appCtxRef);
             }
@@ -585,13 +636,16 @@ public final class ColgramAiEngine {
 
     /**
      * Releases idle local GGUF memory when the app goes into deep background or the OS trims memory,
-     * keeping background RSS tiny (~80 MB) so OEM killers never terminate Colgram 24/7 sync.
+     * keeping background RSS tiny (~80 MB) and 0 native worker threads so Koliti draws 0% standby power.
      */
     public void unloadIfIdleInBackground() {
         ColgramAiChatStore.flushPendingSavesAsync();
         if (modelLoaded && !busy.get()) {
             unloadModelAsync();
+        } else if (modelLoaded && busy.get()) {
+            pendingUnloadAfterBgGen.set(true);
         } else if (!modelLoaded && !busy.get() && appCtxRef != null) {
+            unregisterCryoListener();
             worker.execute(() -> ColgramAiModelManager.cleanupLazyVisionCache(appCtxRef));
         }
     }
@@ -711,6 +765,7 @@ public final class ColgramAiEngine {
                     loadedWithVision = false;
                     loadedModelKey = baseKey;
                     loadedCtxBudget = ctxBudget;
+                    registerCryoListenerIfNeeded();
                 }
                 if (!busy.get() && modelLoaded) {
                     String baseSys = ColgramAiContextEngine.buildSystemPrompt(
@@ -758,7 +813,9 @@ public final class ColgramAiEngine {
                 } catch (Throwable ignored) {}
             }
         }
-        mainHandler.removeCallbacks(idleUnloadTask);
+        idleUnloadDeadlineElapsedMs = 0L;
+        pendingUnloadAfterBgGen.set(false);
+        if (mainHandler != null) mainHandler.removeCallbacks(idleUnloadTask);
         final ActiveGenerationSnapshot initSnap = new ActiveGenerationSnapshot(
                 myReqId,
                 req.sessionId,
@@ -800,7 +857,9 @@ public final class ColgramAiEngine {
                     finalizeActiveSnapshot(myReqId, null);
                     busy.set(false);
                     releaseBgNotification(safeCtx);
-                    if (pendingReloadAfterGen.compareAndSet(true, false)) {
+                    boolean unloadNow = pendingReloadAfterGen.compareAndSet(true, false);
+                    boolean unloadBg = pendingUnloadAfterBgGen.compareAndSet(true, false);
+                    if (unloadNow || unloadBg) {
                         unloadModelAsync();
                     } else {
                         scheduleIdleUnload(safeCtx);
@@ -1007,6 +1066,10 @@ public final class ColgramAiEngine {
         String fetchedWeb = ColgramAiWebSearch.formatHitsForPrompt(webHits, 2400);
         if (!fetchedWeb.isEmpty()) {
             webSb.append(fetchedWeb);
+        } else if (plan.shouldSearchWeb && verifiedMath == null
+                && !ColgramAiAgentTools.looksLikeSettingsStatusQuery(req.userQuery)) {
+            webSb.append("Веб-поиск: свежих подтверждённых данных из сети получить не удалось. "
+                    + "Не выдумывай цифры, курсы, погоду или даты — честно скажи, что актуальных данных сейчас нет.\n");
         }
         String webBlock = webSb.toString().trim();
         List<ColgramAiContextEngine.ConversationTurn> history = snapshotHistory();
@@ -1107,6 +1170,7 @@ public final class ColgramAiEngine {
         loadedWithVision = !mmprojArg.isEmpty();
         loadedModelKey = targetBaseKey;
         loadedCtxBudget = ctxBudget;
+        registerCryoListenerIfNeeded();
         return true;
     }
 
@@ -1284,16 +1348,28 @@ public final class ColgramAiEngine {
 
         float temp;
         float topP;
+        float presencePenalty;
+        float dryMultiplier;
+        int repPen100;
         float clampedUserTemp = Math.max(0.15f, Math.min(1.10f, st.baseTemp));
         if (useThinkingThisStep) {
-            temp = st.strictGrounded ? Math.min(clampedUserTemp, 0.55f) : clampedUserTemp;
+            temp = st.strictGrounded ? Math.min(clampedUserTemp, 0.58f) : clampedUserTemp;
             topP = 0.95f;
+            presencePenalty = 0.45f;
+            dryMultiplier = 0.50f;
+            repPen100 = 102;
         } else if (st.strictGrounded || step > 0) {
-            temp = Math.min(clampedUserTemp, 0.40f);
-            topP = 0.85f;
+            temp = Math.min(clampedUserTemp, 0.58f);
+            topP = 0.88f;
+            presencePenalty = 0.85f;
+            dryMultiplier = 0.65f;
+            repPen100 = 104;
         } else {
             temp = clampedUserTemp;
             topP = 0.88f;
+            presencePenalty = 1.15f;
+            dryMultiplier = 0.70f;
+            repPen100 = 105;
         }
         int softLim = useThinkingThisStep ? st.thinkSoftLimit : -1;
         int hardLim = useThinkingThisStep ? st.thinkHardLimit : -1;
@@ -1301,7 +1377,8 @@ public final class ColgramAiEngine {
         final boolean[] streamedVisibleThisStep = {false};
         String effectiveStepRaw = runNativeGenerationStep(
                 reqId, st.sessionId, st.sysPrompt, stepHistory, st.currentStepPrompt, stepImgs,
-                stepMaxTokens, softLim, hardLim, temp, topP, 100, useThinkingThisStep, st.showThinking,
+                stepMaxTokens, softLim, hardLim, temp, topP, repPen100, presencePenalty, dryMultiplier,
+                useThinkingThisStep, st.showThinking,
                 listener, streamedVisibleThisStep);
         boolean effectiveUsedThinking = useThinkingThisStep;
         if (cancelled.get() || requestSeq.get() != reqId) {
@@ -1338,8 +1415,10 @@ public final class ColgramAiEngine {
         if (step == 0 && stepText.isEmpty() && useThinkingThisStep && !cancelled.get()) {
             String retryRaw = runNativeGenerationStep(
                     reqId, st.sessionId, st.sysPrompt, stepHistory, st.currentStepPrompt, stepImgs,
-                    640, -1, -1, st.strictGrounded ? Math.min(clampedUserTemp, 0.40f) : clampedUserTemp,
-                    0.88f, 100, false, st.showThinking, listener, streamedVisibleThisStep);
+                    640, -1, -1, st.strictGrounded ? Math.min(clampedUserTemp, 0.58f) : clampedUserTemp,
+                    0.88f, st.strictGrounded ? 104 : 105,
+                    st.strictGrounded ? 0.85f : 1.15f, st.strictGrounded ? 0.65f : 0.70f,
+                    false, st.showThinking, listener, streamedVisibleThisStep);
             if (!cancelled.get() && retryRaw != null) {
                 effectiveStepRaw = retryRaw;
                 effectiveUsedThinking = false;
@@ -1354,7 +1433,7 @@ public final class ColgramAiEngine {
             String retryRaw = runNativeGenerationStep(
                     reqId, st.sessionId, st.sysPrompt, null, st.currentStepPrompt, stepImgs,
                     640, -1, -1, Math.max(0.65f, Math.min(1.05f, clampedUserTemp + 0.08f)),
-                    0.90f, 100, false, st.showThinking, listener, streamedVisibleThisStep);
+                    0.90f, 105, 1.15f, 0.70f, false, st.showThinking, listener, streamedVisibleThisStep);
             if (!cancelled.get() && retryRaw != null) {
                 String retried = ColgramAiContextEngine.stripThinkingTags(retryRaw, st.showThinking, false);
                 if (!retried.isEmpty()) {
@@ -1642,6 +1721,8 @@ public final class ColgramAiEngine {
             float temp,
             float topP,
             int repPen100,
+            float presencePenalty,
+            float dryMultiplier,
             boolean useNativeThinking,
             boolean showThinking,
             ResponseListener listener,
@@ -1672,7 +1753,6 @@ public final class ColgramAiEngine {
         };
 
         float minP = useNativeThinking ? 0.02f : 0.04f;
-        float presencePenalty = useNativeThinking ? 0.15f : 0.25f;
         int genRc = ColgramNativeLlama.nativeGenerateEx(
                 sessionId,
                 sysPrompt,
@@ -1688,7 +1768,7 @@ public final class ColgramAiEngine {
                 20,
                 repPen100,
                 presencePenalty,
-                0.25f,
+                dryMultiplier,
                 useNativeThinking,
                 piece -> {
                     if (cancelled.get() || requestSeq.get() != reqId) return false;
@@ -1971,16 +2051,48 @@ public final class ColgramAiEngine {
     private void scheduleIdleUnload(Context ctx) {
         int sec = ColgramAiConfig.getIdleUnloadSeconds(ctx);
         if (sec > 0 && modelLoaded) {
-            boolean fg = safeIsAppInForeground();
-            long delaySec = fg ? Math.max(sec, 240) : sec;
+            long delayMs = sec * 1000L;
+            idleUnloadDeadlineElapsedMs = SystemClock.elapsedRealtime() + delayMs;
+            if (mainHandler != null) {
+                mainHandler.removeCallbacks(idleUnloadTask);
+                mainHandler.postDelayed(idleUnloadTask, delayMs);
+            }
+        }
+    }
+
+    public void onSheetDismissed(Context ctx) {
+        if (ctx != null && appCtxRef == null) {
+            try {
+                Context app = ctx.getApplicationContext();
+                appCtxRef = app != null ? app : ctx;
+            } catch (Throwable ignored) {}
+        }
+        if (!modelLoaded) return;
+        if (busy.get()) {
+            pendingUnloadAfterBgGen.set(true);
+            return;
+        }
+        long delayMs = 15_000L;
+        idleUnloadDeadlineElapsedMs = SystemClock.elapsedRealtime() + delayMs;
+        if (mainHandler != null) {
             mainHandler.removeCallbacks(idleUnloadTask);
-            mainHandler.postDelayed(idleUnloadTask, delaySec * 1000L);
+            mainHandler.postDelayed(idleUnloadTask, delayMs);
         }
     }
 
     public void scheduleBackgroundGraceUnload(long graceMs) {
-        if (modelLoaded && !busy.get()) {
-            long delay = Math.max(5_000L, graceMs);
+        if (!modelLoaded) return;
+        if (graceMs <= 0L) {
+            unloadIfIdleInBackground();
+            return;
+        }
+        if (busy.get()) {
+            pendingUnloadAfterBgGen.set(true);
+            return;
+        }
+        long delay = Math.max(5_000L, graceMs);
+        idleUnloadDeadlineElapsedMs = SystemClock.elapsedRealtime() + delay;
+        if (mainHandler != null) {
             mainHandler.removeCallbacks(idleUnloadTask);
             mainHandler.postDelayed(idleUnloadTask, delay);
         }

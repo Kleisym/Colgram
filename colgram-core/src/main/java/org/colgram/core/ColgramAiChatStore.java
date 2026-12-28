@@ -306,6 +306,28 @@ public final class ColgramAiChatStore {
         appendMessage(sessionId, role, text, footer, null);
     }
 
+    public static boolean removeTrailingUnansweredUserMessage(String sessionId, String expectedText) {
+        if (sessionId == null || sessionId.isEmpty()) return false;
+        String cleanExp = expectedText == null ? "" : expectedText.trim();
+        synchronized (LOCK) {
+            ChatSession target = null;
+            for (ChatSession s : sessions) {
+                if (s.id.equals(sessionId)) {
+                    target = s;
+                    break;
+                }
+            }
+            if (target == null || target.messages.isEmpty()) return false;
+            ChatMessage last = target.messages.get(target.messages.size() - 1);
+            if (!"user".equals(last.role)) return false;
+            if (!cleanExp.isEmpty() && !cleanExp.equals(last.text.trim())) return false;
+            target.messages.remove(target.messages.size() - 1);
+            target.updatedAtMs = System.currentTimeMillis();
+            saveLocked();
+            return true;
+        }
+    }
+
     public static void appendMessage(String sessionId, String role, String text, String footer, List<String> mediaPaths) {
         boolean hasText = text != null && !text.trim().isEmpty();
         boolean hasMedia = mediaPaths != null && !mediaPaths.isEmpty();
@@ -326,6 +348,16 @@ public final class ColgramAiChatStore {
                 target = getOrCreateActiveSession();
             }
             long now = System.currentTimeMillis();
+            // Dedup consecutive identical unanswered user messages (prevents double "ку" bubbles on double-tap/retry).
+            if ("user".equals(role) && !hasMedia && !target.messages.isEmpty()) {
+                ChatMessage last = target.messages.get(target.messages.size() - 1);
+                if ("user".equals(last.role)
+                        && (last.mediaPaths == null || last.mediaPaths.isEmpty())
+                        && cleanText.equals(last.text.trim())
+                        && (now - last.timestampMs < 60_000L)) {
+                    return;
+                }
+            }
             if ("user".equals(role) && (target.messages.isEmpty() || "Новый чат".equals(target.title))) {
                 target.title = makeAutoTitle(hasText ? cleanText : "Изображение");
             }

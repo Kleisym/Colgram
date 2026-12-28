@@ -370,6 +370,20 @@ public final class ColgramAiContextEngine {
         return pairs;
     }
 
+    private static String normalizePrefixForParrot(String s) {
+        if (s == null) return "";
+        StringBuilder sb = new StringBuilder(64);
+        for (int i = 0; i < s.length() && sb.length() < 60; i++) {
+            char ch = Character.toLowerCase(s.charAt(i));
+            if (Character.isLetterOrDigit(ch)) {
+                sb.append(ch);
+            } else if (ch == ' ' && sb.length() > 0 && sb.charAt(sb.length() - 1) != ' ') {
+                sb.append(' ');
+            }
+        }
+        return sb.toString().trim();
+    }
+
     public static boolean isParrotRepeatOfHistory(
             String candidateReply,
             String currentQuery,
@@ -379,14 +393,24 @@ public final class ColgramAiContextEngine {
             return false;
         }
         String normCand = candidateReply.trim().toLowerCase(Locale.ROOT);
+        String normCandPrefix = normalizePrefixForParrot(candidateReply);
         String normQ = currentQuery == null ? "" : currentQuery.trim().toLowerCase(Locale.ROOT);
         for (int i = history.size() - 1; i >= Math.max(0, history.size() - 3); i--) {
             ConversationTurn t = history.get(i);
             if (t == null) continue;
             String prevAns = t.assistantReply.trim().toLowerCase(Locale.ROOT);
             String prevQ = t.userQuery.trim().toLowerCase(Locale.ROOT);
-            if (!prevAns.isEmpty() && prevAns.equals(normCand) && !prevQ.equals(normQ)) {
+            if (prevAns.isEmpty() || prevQ.equals(normQ)) continue;
+            if (prevAns.equals(normCand)) {
                 return true;
+            }
+            // Catch template/greeting opening-prefix parroting (>= 42 normalized chars).
+            if (normCandPrefix.length() >= 42) {
+                String prevPrefix = normalizePrefixForParrot(t.assistantReply);
+                if (prevPrefix.length() >= 42
+                        && normCandPrefix.substring(0, 42).equals(prevPrefix.substring(0, 42))) {
+                    return true;
+                }
             }
         }
         return false;
@@ -431,8 +455,25 @@ public final class ColgramAiContextEngine {
         return false;
     }
 
+    private static final Pattern CASUAL_FILLER_WORD_BOUNDARY = Pattern.compile(
+            "(?iu)(?:^|[^\\p{L}\\p{N}_])(привет|ку|здравствуй|хай|здаров|доброе утро|добрый день|добрый вечер|hello|hi|hey|как дела|кто ты|ты кто|что ты умеешь|что умеешь|спасибо|благодарю|пока|ок|окей|ладно|круто|молодец|спой|песн\\p{L}*|анекдот|шутк\\p{L}*|стих\\p{L}*|сказк\\p{L}*)(?:$|[^\\p{L}\\p{N}_])");
+    private static final Pattern TEMPORAL_QUERY_PAT = Pattern.compile(
+            "(?iu)(?:^|[^\\p{L}\\p{N}_])(сегодня|сейчас|завтра|вчера|который час|сколько времен|какое число|какой день|дата|время|погод\\p{L}*|прогноз\\p{L}*|температур\\p{L}*|новост\\p{L}*|курс\\p{L}*|цена\\p{L}*|цены|стоимост\\p{L}*|актуальн\\p{L}*|свеж\\p{L}*|текущ\\p{L}*|котировк\\p{L}*|поч[её]м|сколько стоит|монет\\p{L}*|today|now|weather|news|price|rate)(?:$|[^\\p{L}\\p{N}_])");
+
     private static boolean looksLikeOpenKnowledgeQuestion(String l, boolean hasActiveChat) {
         if (l == null || l.isEmpty()) return false;
+        // Check finance / live-info queries FIRST so words like "покажи", "токен", "привет, курс тона"
+        // are NEVER blocked by the casual filler denylist!
+        if (ColgramAiWebSearch.looksLikeFinanceQuery(l) || ColgramAiWebSearch.looksLikeWeatherQuery(l)) {
+            return true;
+        }
+        if (containsAny(l,
+                "погод", "прогноз", "температур", "новост", "что нового в мире", "главные события",
+                "актуальн", "в 2026", "в 2025", "сегодня в мире", "кто сейчас президент", "когда выйдет",
+                "когда вышел", "кто выиграл", "последняя версия", "что случилось", "цена ",
+                "цены ", "стоимост", "сколько стоит", "почём", "почем", "котировк", "дата выхода", "википед")) {
+            return true;
+        }
         if (isCasualGreetingOrTopicReset(l)) {
             return false;
         }
@@ -440,28 +481,14 @@ public final class ColgramAiContextEngine {
                 "напиши код", "код на ", "python", "java", "c++", "rust", "kotlin", "javascript",
                 "typescript", "sql", "html", "css", "указател", "reference", "pointer", "массив",
                 "функци", "класс ", "объект", "компил", "алгоритм");
-        // Casual chat, coding, creative writing & pure math go directly to local Koliti Core Ultra!
-        if (containsAny(l,
-                "привет", "здравствуй", "хай", "здаров", "доброе утро", "добрый день", "добрый вечер",
-                "hello", "hi ", "hey", "как дела", "кто ты", "ты кто", "что ты умеешь", "что умеешь",
-                "спасибо", "благодарю", "пока", "ок", "ладно", "круто", "молодец", "спой", "песн",
-                "реши ", "придумай", "анекдот", "шутк", "стих", "сказк", "перепиши", "улучши текст", "исправь ошиб")
-                || looksLikeCoding) {
+        if (looksLikeCoding || containsAny(l, "реши ", "придумай", "перепиши", "улучши текст", "исправь ошиб")) {
             return false;
         }
         if (containsAny(l, "чаты", "диалог", "сообщени", "кто писал", "сводка")) {
             return false;
         }
-        if (ColgramAiWebSearch.looksLikeFinanceQuery(l)) {
-            return true;
-        }
-        // Only trigger automatic live web search for genuine live/current-event/price/release queries.
-        if (containsAny(l,
-                "погода", "новости", "что нового в мире", "главные события", "актуальн",
-                "в 2026", "в 2025", "сегодня в мире", "кто сейчас президент", "когда выйдет", "когда вышел",
-                "кто выиграл", "последняя версия", "что случилось", "курс ", "цена ",
-                "сколько стоит", "дата выхода", "википед")) {
-            return true;
+        if (CASUAL_FILLER_WORD_BOUNDARY.matcher(l).find()) {
+            return false;
         }
         return l.contains("ссылк") && !containsAny(l, "память", "ссылка в", "ссылку в", "переменн", "null", "ref");
     }
@@ -626,11 +653,10 @@ public final class ColgramAiContextEngine {
             return "Ты — Koliti, опытный Python-архитектор плагинов Colgram.\n" + ColgramAiAgentTools.pluginAuthoringGuide();
         }
         // Stable byte-identical persona across standard chat turns for 100% KV+SSM prefix reuse.
-        String base = "Ты — Koliti, умный и живой ИИ-ассистент в Colgram. "
-                + "Отвечай на языке пользователя: кратко на простое, подробно, с примерами — на сложное и техническое. "
-                + "Будь точен в коде и расчётах; LaTeX ($...$) — только для формул. "
-                + "Честно признавай неуверенность. "
-                + "Для черновика верни ТОЛЬКО готовый текст.";
+        String base = "Ты — Koliti, живой и умный ассистент в Colgram. "
+                + "Отвечай на языке пользователя естественно и по делу: на приветствие — 1 короткой фразой (напр. «Привет! Чем помочь?»), без анкет и разбора слова; "
+                + "на вопрос — сразу по сути. Не повторяй прошлые ответы. "
+                + "Формулы пиши в $...$, для черновика верни ТОЛЬКО готовый текст.";
         if (!includeToolGuide) {
             return base;
         }
@@ -961,7 +987,6 @@ public final class ColgramAiContextEngine {
             List<ConversationTurn> history
     ) {
         String cleanQuery = userQuery == null ? "" : userQuery.trim();
-        String nowStamp = new java.text.SimpleDateFormat("dd.MM.yyyy HH:mm", Locale.US).format(new java.util.Date());
         String effectiveWeb = webContext == null ? "" : webContext;
         String dirBlock = dialogDirectory == null ? "" : dialogDirectory.trim();
         String docBlock = attachedDocContext == null ? "" : attachedDocContext.trim();
@@ -974,6 +999,11 @@ public final class ColgramAiContextEngine {
                 || !memBlock.isEmpty()
                 || attachedFramesCount > 0
                 || (history != null && !history.isEmpty());
+        if (!hasExtra && !TEMPORAL_QUERY_PAT.matcher(cleanQuery).find()) {
+            // Bare casual turn ("ку", "привет"): zero timestamp noise!
+            return cleanQuery;
+        }
+        String nowStamp = new java.text.SimpleDateFormat("EEE, dd.MM.yyyy HH:mm (z)", new Locale("ru", "RU")).format(new java.util.Date());
         StringBuilder sb = new StringBuilder();
         // Current timestamp always lives in user metadata (never system prompt) to preserve 100% KV prefix caching.
         sb.append("[Сейчас: ").append(nowStamp).append("]\n");
@@ -1014,7 +1044,9 @@ public final class ColgramAiContextEngine {
             sb.append("### Другие чаты:\n").append(crossChatContext).append("\n\n");
         }
         if (!effectiveWeb.isEmpty()) {
-            sb.append("### Данные из сети:\n").append(effectiveWeb).append("\n\n");
+            sb.append("[Справка автопоиска — пользователь этого блока не видит и не присылал. ")
+              .append("Используй только релевантные факты и числа для прямого ответа; нерелевантное игнорируй]:\n")
+              .append(effectiveWeb).append("\n\n");
         }
         if (!docBlock.isEmpty()) {
             sb.append("### Прикреплённые документы:\n").append(docBlock).append("\n\n");
@@ -1027,7 +1059,7 @@ public final class ColgramAiContextEngine {
                 sb.append("изображение (").append(attachedFramesCount).append(")\n\n");
             }
         }
-        sb.append(cleanQuery);
+        sb.append("Вопрос пользователя:\n").append(cleanQuery);
         String result = sb.toString().trim();
         return attachedFramesCount > 0 ? sanitizeMediaMarker(result) : result;
     }

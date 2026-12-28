@@ -426,6 +426,11 @@ public class ColgramForegroundService extends Service {
                     aiCls.getMethod("unloadIfIdleInBackground").invoke(aiInst);
                 }
             } catch (Throwable ignored) {}
+            try {
+                Class.forName("org.colgram.core.ColgramKolitiVoice")
+                        .getMethod("unloadOnBackgroundOrTrim")
+                        .invoke(null);
+            } catch (Throwable ignored) {}
         }
         if (level >= TRIM_MEMORY_UI_HIDDEN) {
             Handler h = handler;
@@ -887,6 +892,8 @@ public class ColgramForegroundService extends Service {
                         app.startService(i);
                     }
                 } catch (Throwable t) {
+                    releaseKolitiWakeLock();
+                    kolitiNotificationActive = false;
                     Log.w(TAG, "updateKolitiNotification start refused: " + t.getMessage());
                 }
             }

@@ -39,8 +39,13 @@ constexpr uint32_t kTokCap = 512u;
 constexpr uint32_t kTokMask = kTokCap - 1u;
 constexpr uint32_t kNgramLen = 16u;
 constexpr uint32_t kNgramRingCap = 241u;    // 256 - 16 + 1
-constexpr uint32_t kNgramTableCap = 512u;
-constexpr uint32_t kNgramTableMask = kNgramTableCap - 1u;
+constexpr uint32_t kNgramWinBack = 240u;    // max previous 16-grams in 256-token window
+constexpr uint32_t kNgramHashRingCap = 256u;
+constexpr uint32_t kNgramHashRingMask = kNgramHashRingCap - 1u;
+constexpr uint32_t kNgramBucketCap = 512u;
+constexpr uint32_t kNgramBucketMask = kNgramBucketCap - 1u;
+constexpr uint32_t kLastSeenCap = 1024u;
+constexpr uint32_t kLastSeenMask = kLastSeenCap - 1u;
 constexpr uint32_t kWin128Cap = 128u;
 constexpr uint32_t kWin128Mask = kWin128Cap - 1u;
 
@@ -216,17 +221,40 @@ inline uint64_t splitmix64(uint64_t x) noexcept {
     return x ^ (x >> 31);
 }
 
-inline uint64_t hash_ngram16(const int64_t* p) noexcept {
-    uint64_t h = 0xCBF29CE484222325ull;
-    for (uint32_t i = 0u; i < kNgramLen; ++i) {
-        h ^= splitmix64(static_cast<uint64_t>(p[i]) + static_cast<uint64_t>(i) * 0x9E3779B185EBCA87ull);
-        h *= 0x100000001B3ull;
-    }
-    return h ? h : 1ull;
+inline uint64_t mix_tok64(int64_t t) noexcept {
+    return splitmix64(static_cast<uint64_t>(t));
+}
+
+inline uint32_t finalize_ngram_hash32(uint64_t roll_h) noexcept {
+    const uint32_t h32 = static_cast<uint32_t>(roll_h ^ (roll_h >> 32));
+    return h32 ? h32 : 1u;
+}
+
+inline uint32_t last_seen_slot(int64_t tid) noexcept {
+    const uint32_t u = static_cast<uint32_t>(tid);
+    return (u ^ (u >> 10)) & kLastSeenMask;
 }
 
 inline bool eq_ngram16(const int64_t* a, const int64_t* b) noexcept {
+#if defined(NEXUS_GD_AVX2)
+    // 4 x 256-bit (8x epi32 per register) comparison + vptest exact equality
+    const __m256i e0 = _mm256_cmpeq_epi32(
+        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + 0)),
+        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + 0)));
+    const __m256i e1 = _mm256_cmpeq_epi32(
+        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + 4)),
+        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + 4)));
+    const __m256i e2 = _mm256_cmpeq_epi32(
+        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + 8)),
+        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + 8)));
+    const __m256i e3 = _mm256_cmpeq_epi32(
+        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + 12)),
+        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + 12)));
+    const __m256i all = _mm256_and_si256(_mm256_and_si256(e0, e1), _mm256_and_si256(e2, e3));
+    return _mm256_testc_si256(all, _mm256_set1_epi32(-1)) != 0;
+#else
     return std::memcmp(a, b, kNgramLen * sizeof(int64_t)) == 0;
+#endif
 }
 
 inline void clear_result(NexusGuardResult* out) noexcept {
@@ -270,12 +298,14 @@ struct NexusGuardHandle {
     int64_t  tok_buf[kTokCap * 2u] = {};
     uint32_t len_buf[kTokCap * 2u] = {};
 
-    // Open-addressed rolling 16-gram hash table (6 KiB + 2.4 KiB ring = 8.4 KiB)
-    uint64_t ng_hash[kNgramTableCap] = {};
-    uint16_t ng_start[kNgramTableCap] = {};
-    uint16_t ng_count[kNgramTableCap] = {};
-    uint64_t ng_ring_hash[kNgramRingCap] = {};
-    uint16_t ng_ring_start[kNgramRingCap] = {};
+    // Zero-false-negative period-64 prefilter (4 KiB L1D-resident)
+    uint32_t last_seen[kLastSeenCap] = {};
+
+    // Zero-deletion 4-timestamp bucket 16-gram filter + doubled hash ring (10.6 KiB)
+    uint32_t ng_b_steps[kNgramBucketCap][4] = {};
+    uint8_t  ng_b_idx[kNgramBucketCap] = {};
+    uint32_t ng_ring_h[kNgramHashRingCap * 2u] = {};
+    uint64_t mix_ring[kNgramLen] = {};
 
     // Rolling 128-char density window (128 B): 0=other, 1=pipe, 2=alnum
     uint8_t  win128[kWin128Cap] = {};
@@ -285,8 +315,8 @@ struct NexusGuardHandle {
     uint32_t tok_count = 0u;
     uint32_t run_len   = 0u;
     int64_t  last_tid  = 0;
-    uint32_t ng_ring_head  = 0u;
-    uint32_t ng_ring_count = 0u;
+    uint64_t ng_roll_h = 0ull;
+    uint32_t cur_step  = 0u;
 
     // Character FSM scalars
     uint32_t consec_ws           = 0u;
@@ -306,14 +336,20 @@ struct NexusGuardHandle {
     uint64_t tokens_observed     = 0u;
     uint64_t chars_observed      = 0u;
 
+    NexusGuardHandle() noexcept = default;
+
     void reset_state(bool reset_stats) noexcept {
         tok_head = 0u;
         tok_count = 0u;
         run_len = 0u;
         last_tid = 0;
-        ng_ring_head = 0u;
-        ng_ring_count = 0u;
-        std::memset(ng_count, 0, sizeof(ng_count));
+        ng_roll_h = 0ull;
+        cur_step = 0u;
+        std::memset(last_seen, 0, sizeof(last_seen));
+        std::memset(ng_b_steps, 0, sizeof(ng_b_steps));
+        std::memset(ng_b_idx, 0, sizeof(ng_b_idx));
+        std::memset(ng_ring_h, 0, sizeof(ng_ring_h));
+        std::memset(mix_ring, 0, sizeof(mix_ring));
 
         consec_ws = 0u;
         consec_newlines = 0u;
@@ -343,18 +379,50 @@ struct NexusGuardHandle {
         return total;
     }
 
+    // Re-base 32-bit step timestamps without losing a single window entry (once per 2^32 tokens).
+    inline uint32_t handle_step_wrap(uint32_t slot_idx, uint32_t last_idx, uint32_t prev_count) noexcept {
+        std::memset(last_seen, 0, sizeof(last_seen));
+        std::memset(ng_b_steps, 0, sizeof(ng_b_steps));
+        std::memset(ng_b_idx, 0, sizeof(ng_b_idx));
+        const uint32_t keep_p = std::min<uint32_t>(prev_count, 64u);
+        for (uint32_t d = keep_p; d >= 1u; --d) {
+            last_seen[last_seen_slot(tok_buf[last_idx - d])] = 257u - d;
+        }
+        const uint32_t keep_ng = (prev_count >= kNgramLen)
+            ? std::min<uint32_t>(prev_count + 1u - kNgramLen, kNgramWinBack)
+            : 0u;
+        const uint32_t h_end = (slot_idx & kNgramHashRingMask) + kNgramHashRingCap;
+        for (uint32_t d = keep_ng; d >= 1u; --d) {
+            const uint32_t pb = ng_ring_h[h_end - d] & kNgramBucketMask;
+            ng_b_steps[pb][ng_b_idx[pb]] = 257u - d;
+            ng_b_idx[pb] = static_cast<uint8_t>((ng_b_idx[pb] + 1u) & 3u);
+        }
+        return 257u;
+    }
+
     // Build bitmask where bit (p - 1) is 1 iff tok_buf[last_idx - p] == last (for p = 2..64).
-    inline uint64_t build_period_eq_mask(uint32_t last_idx, int64_t last) const noexcept {
+    inline uint64_t build_period_eq_mask(uint32_t last_idx, int64_t last, uint32_t tc) const noexcept {
         uint64_t pmask = 0ull;
-        if (tok_count >= 65u) {
+        if (tc >= 65u) {
             const int64_t* const base = tok_buf + (last_idx - 64u);
 #if defined(NEXUS_GD_AVX2)
             const __m256i v_last = _mm256_set1_epi64x(last);
-            for (int c = 15; c >= 0; --c) {
-                const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(base + c * 4));
-                const __m256i eq = _mm256_cmpeq_epi64(v, v_last);
-                const uint32_t m4 = static_cast<uint32_t>(_mm256_movemask_pd(_mm256_castsi256_pd(eq)));
-                pmask |= static_cast<uint64_t>(kRev4[m4]) << ((15 - c) * 4);
+            // 4-group OR-tree pre-check: skips movemask on non-matching 16-token blocks (0 spills).
+            for (int g = 12; g >= 0; g -= 4) {
+                const __m256i e0 = _mm256_cmpeq_epi64(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(base + (g + 0) * 4)), v_last);
+                const __m256i e1 = _mm256_cmpeq_epi64(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(base + (g + 1) * 4)), v_last);
+                const __m256i e2 = _mm256_cmpeq_epi64(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(base + (g + 2) * 4)), v_last);
+                const __m256i e3 = _mm256_cmpeq_epi64(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(base + (g + 3) * 4)), v_last);
+                const __m256i any4 = _mm256_or_si256(_mm256_or_si256(e0, e1), _mm256_or_si256(e2, e3));
+                if (_mm256_testz_si256(any4, any4)) continue;
+                const uint32_t m0 = static_cast<uint32_t>(_mm256_movemask_pd(_mm256_castsi256_pd(e0)));
+                const uint32_t m1 = static_cast<uint32_t>(_mm256_movemask_pd(_mm256_castsi256_pd(e1)));
+                const uint32_t m2 = static_cast<uint32_t>(_mm256_movemask_pd(_mm256_castsi256_pd(e2)));
+                const uint32_t m3 = static_cast<uint32_t>(_mm256_movemask_pd(_mm256_castsi256_pd(e3)));
+                pmask |= static_cast<uint64_t>(kRev4[m3]) << ((15 - (g + 3)) * 4);
+                pmask |= static_cast<uint64_t>(kRev4[m2]) << ((15 - (g + 2)) * 4);
+                pmask |= static_cast<uint64_t>(kRev4[m1]) << ((15 - (g + 1)) * 4);
+                pmask |= static_cast<uint64_t>(kRev4[m0]) << ((15 - (g + 0)) * 4);
             }
 #else
             for (uint32_t p = 2u; p <= 64u; ++p) {
@@ -363,7 +431,7 @@ struct NexusGuardHandle {
 #endif
             return pmask;
         }
-        const uint32_t max_p = std::min<uint32_t>(64u, tok_count - 1u);
+        const uint32_t max_p = std::min<uint32_t>(64u, tc - 1u);
         for (uint32_t p = 2u; p <= max_p; ++p) {
             if (tok_buf[last_idx - p] == last) pmask |= (1ull << (p - 1u));
         }
@@ -382,62 +450,64 @@ struct NexusGuardHandle {
         return true;
     }
 
-    inline uint16_t ngram16_insert_and_evict(uint16_t new_start_ring, const int64_t* ng_ptr) noexcept {
-        // Evict oldest 16-gram if ring is full (241 entries).
-        // Oldest entry is 241 steps old (tokens at [n-257 .. n-242]), intact inside 512-entry mirror!
-        if (ng_ring_count == kNgramRingCap) {
-            const uint64_t old_h = ng_ring_hash[ng_ring_head];
-            const uint16_t old_s = ng_ring_start[ng_ring_head];
-            uint32_t slot = static_cast<uint32_t>(old_h) & kNgramTableMask;
-            while (ng_count[slot] != 0u) {
-                if (ng_hash[slot] == old_h && eq_ngram16(tok_buf + ng_start[slot], tok_buf + old_s)) {
-                    ng_count[slot] -= 1u;
-                    if (ng_count[slot] == 0u) {
-                        // Backward-shift deletion: zero tombstones, constant load factor
-                        uint32_t hole = slot;
-                        uint32_t cur = (hole + 1u) & kNgramTableMask;
-                        while (ng_count[cur] != 0u) {
-                            const uint32_t ideal = static_cast<uint32_t>(ng_hash[cur]) & kNgramTableMask;
-                            const uint32_t dist_cur = (cur - ideal) & kNgramTableMask;
-                            const uint32_t dist_hole = (cur - hole) & kNgramTableMask;
-                            if (dist_cur >= dist_hole) {
-                                ng_hash[hole] = ng_hash[cur];
-                                ng_start[hole] = ng_start[cur];
-                                ng_count[hole] = ng_count[cur];
-                                hole = cur;
-                            }
-                            cur = (cur + 1u) & kNgramTableMask;
-                        }
-                        ng_count[hole] = 0u;
-                    }
-                    break;
+    // Exact 16-gram count inside the valid window [1..min(240, prev_count+1-16)] via AVX2 hash scan.
+    inline uint16_t ngram16_count_window(
+        uint32_t slot_idx,
+        uint32_t last_idx,
+        uint32_t prev_count,
+        uint32_t ng_h,
+        uint32_t step
+    ) noexcept {
+        const uint32_t h_slot = slot_idx & kNgramHashRingMask;
+        const uint32_t h_end = h_slot + kNgramHashRingCap;
+        const uint32_t bucket = ng_h & kNgramBucketMask;
+        const uint8_t b_i = ng_b_idx[bucket];
+        const uint32_t t_old = ng_b_steps[bucket][b_i];
+        ng_b_steps[bucket][b_i] = step;
+        ng_b_idx[bucket] = static_cast<uint8_t>((b_i + 1u) & 3u);
+
+        ng_ring_h[h_slot] = ng_h;
+        ng_ring_h[h_end] = ng_h;
+
+        // Zero-false-negative gate: 4 prior hits inside [step-240, step-1] require t_old >= step-240.
+        if (t_old == 0u || (step - t_old) > kNgramWinBack) {
+            return 1u;
+        }
+
+        const uint32_t max_back = std::min<uint32_t>(kNgramWinBack, prev_count + 1u - kNgramLen);
+        if (max_back < 4u) return 1u;
+
+        const uint32_t ng_start_pos = last_idx + 1u - kNgramLen;
+        const int64_t* const ng_ptr = tok_buf + ng_start_pos;
+        const uint32_t* const h_base = ng_ring_h + (h_end - max_back);
+        uint16_t matches = 0u;
+        uint32_t off = 0u;
+
+#if defined(NEXUS_GD_AVX2)
+        const __m256i vh = _mm256_set1_epi32(static_cast<int>(ng_h));
+        for (; off + 8u <= max_back; off += 8u) {
+            const __m256i eq = _mm256_cmpeq_epi32(
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(h_base + off)), vh);
+            uint32_t mm = static_cast<uint32_t>(_mm256_movemask_ps(_mm256_castsi256_ps(eq)));
+            while (mm != 0u) {
+                const uint32_t bit = static_cast<uint32_t>(std::countr_zero(mm));
+                mm &= (mm - 1u);
+                const uint32_t d = max_back - (off + bit);
+                if (eq_ngram16(tok_buf + (ng_start_pos - d), ng_ptr)) {
+                    ++matches;
                 }
-                slot = (slot + 1u) & kNgramTableMask;
             }
-        } else {
-            ++ng_ring_count;
         }
-
-        const uint64_t h = hash_ngram16(ng_ptr);
-        ng_ring_hash[ng_ring_head] = h;
-        ng_ring_start[ng_ring_head] = new_start_ring;
-        ng_ring_head = (ng_ring_head + 1u);
-        if (ng_ring_head == kNgramRingCap) ng_ring_head = 0u;
-
-        uint32_t slot = static_cast<uint32_t>(h) & kNgramTableMask;
-        while (ng_count[slot] != 0u) {
-            if (ng_hash[slot] == h && eq_ngram16(tok_buf + ng_start[slot], ng_ptr)) {
-                // Keep ng_start pointing to the MOST RECENT valid copy inside tok_buf
-                ng_start[slot] = new_start_ring;
-                ng_count[slot] += 1u;
-                return ng_count[slot];
+#endif
+        for (; off < max_back; ++off) {
+            if (h_base[off] == ng_h) {
+                const uint32_t d = max_back - off;
+                if (eq_ngram16(tok_buf + (ng_start_pos - d), ng_ptr)) {
+                    ++matches;
+                }
             }
-            slot = (slot + 1u) & kNgramTableMask;
         }
-        ng_hash[slot] = h;
-        ng_start[slot] = new_start_ring;
-        ng_count[slot] = 1u;
-        return 1u;
+        return static_cast<uint16_t>(matches + 1u);
     }
 
     inline bool observe_one_impl(
@@ -445,20 +515,43 @@ struct NexusGuardHandle {
         bool has_token,
         const uint8_t* utf8,
         uint32_t utf8_len,
-        NexusGuardResult* out
+        NexusGuardResult* out,
+        bool clear_out
     ) noexcept {
-        clear_result(out);
-        const uint32_t delta_chars = (utf8 && utf8_len > 0u) ? count_utf8_chars(utf8, utf8_len) : 0u;
+        if (clear_out) clear_result(out);
+        uint32_t slot_idx = 0u;
+        uint32_t last_idx = 0u;
 
         if (has_token) {
-            const uint32_t slot_idx = tok_head;
+            slot_idx = tok_head;
+            last_idx = slot_idx + kTokCap;
+            const uint32_t prev_count = tok_count;
+            ++cur_step;
+            if (cur_step == 0u) {
+                cur_step = handle_step_wrap(slot_idx, last_idx, prev_count);
+            }
+            const uint32_t ls_slot = last_seen_slot(tid);
+            const uint32_t prev_seen = last_seen[ls_slot];
+            last_seen[ls_slot] = cur_step;
+
             tok_buf[slot_idx] = tid;
-            tok_buf[slot_idx + kTokCap] = tid;
-            len_buf[slot_idx] = delta_chars;
-            len_buf[slot_idx + kTokCap] = delta_chars;
+            tok_buf[last_idx] = tid;
+            len_buf[slot_idx] = 0u;
+            len_buf[last_idx] = 0u;
             tok_head = (tok_head + 1u) & kTokMask;
             if (tok_count < kTokCap) ++tok_count;
             ++tokens_observed;
+
+            // O(1) cyclic-XOR rolling 16-gram hash (1 splitmix64 per token via mix_ring[16])
+            const uint64_t m_in = mix_tok64(tid);
+            const uint32_t mr_idx = slot_idx & (kNgramLen - 1u);
+            if (prev_count >= kNgramLen) {
+                const uint64_t m_out = mix_ring[mr_idx];
+                ng_roll_h = std::rotl(ng_roll_h, 1) ^ std::rotl(m_out, kNgramLen) ^ m_in;
+            } else {
+                ng_roll_h = std::rotl(ng_roll_h, 1) ^ m_in;
+            }
+            mix_ring[mr_idx] = m_in;
 
             if (tok_count == 1u) {
                 run_len = 1u;
@@ -469,11 +562,11 @@ struct NexusGuardHandle {
             }
             last_tid = tid;
 
-            // Contiguous newest index in [512, 1023]
-            const uint32_t last_idx = slot_idx + kTokCap;
-
             // 1a. Period-1 O(1) single-token repeat
             if (run_len >= max_rep_single) {
+                const uint32_t cur_chars = (utf8 && utf8_len > 0u) ? count_utf8_chars(utf8, utf8_len) : 0u;
+                len_buf[slot_idx] = cur_chars;
+                len_buf[last_idx] = cur_chars;
                 const uint32_t trim_tok = max_rep_single - 1u;
                 ++degeneration_events;
                 fail_result(
@@ -488,8 +581,9 @@ struct NexusGuardHandle {
             }
 
             // 1b. Multi-scale periodic loop detection (exact ascending order: 2..8, then 9..64)
-            if (tok_count >= 2u * max_rep_short || tok_count >= 9u * max_rep_long) {
-                const uint64_t pmask = build_period_eq_mask(last_idx, tid);
+            if (prev_seen != 0u && (cur_step - prev_seen) <= 64u &&
+                (tok_count >= 2u * max_rep_short || tok_count >= 9u * max_rep_long)) {
+                const uint64_t pmask = build_period_eq_mask(last_idx, tid, tok_count);
 
                 uint64_t short_mask = pmask & 0xFEull;  // bits 1..7 -> p = 2..8
                 while (short_mask != 0ull) {
@@ -498,6 +592,9 @@ struct NexusGuardHandle {
                     const uint32_t p = bit + 1u;
                     if (tok_count < p * max_rep_short) break;
                     if (verify_periodic(last_idx, p, max_rep_short)) {
+                        const uint32_t cur_chars = (utf8 && utf8_len > 0u) ? count_utf8_chars(utf8, utf8_len) : 0u;
+                        len_buf[slot_idx] = cur_chars;
+                        len_buf[last_idx] = cur_chars;
                         const uint32_t trim_tok = p * (max_rep_short - 1u);
                         ++degeneration_events;
                         fail_result(
@@ -519,6 +616,9 @@ struct NexusGuardHandle {
                     const uint32_t p = bit + 1u;
                     if (tok_count < p * max_rep_long) break;
                     if (verify_periodic(last_idx, p, max_rep_long)) {
+                        const uint32_t cur_chars = (utf8 && utf8_len > 0u) ? count_utf8_chars(utf8, utf8_len) : 0u;
+                        len_buf[slot_idx] = cur_chars;
+                        len_buf[last_idx] = cur_chars;
                         const uint32_t trim_tok = p * (max_rep_long - 1u);
                         ++degeneration_events;
                         fail_result(
@@ -536,10 +636,12 @@ struct NexusGuardHandle {
 
             // 1c. Rolling 16-gram phrase appearing >= 5 times within last 256 tokens
             if (tok_count >= kNgramLen) {
-                const uint32_t ng_start_pos = last_idx + 1u - kNgramLen;
-                const uint16_t ng_start_ring = static_cast<uint16_t>(ng_start_pos & kTokMask);
-                const uint16_t cnt_new = ngram16_insert_and_evict(ng_start_ring, tok_buf + ng_start_pos);
+                const uint32_t ng_h = finalize_ngram_hash32(ng_roll_h);
+                const uint16_t cnt_new = ngram16_count_window(slot_idx, last_idx, prev_count, ng_h, cur_step);
                 if (cnt_new >= 5u) {
+                    const uint32_t cur_chars = (utf8 && utf8_len > 0u) ? count_utf8_chars(utf8, utf8_len) : 0u;
+                    len_buf[slot_idx] = cur_chars;
+                    len_buf[last_idx] = cur_chars;
                     ++degeneration_events;
                     fail_result(
                         out,
@@ -554,12 +656,32 @@ struct NexusGuardHandle {
             }
         }
 
-        // 2. Regex-free O(1) whitespace / newline / table-struct / empty-table / pipe-density FSM
+        // 2. Single-pass regex-free O(1) character FSM (4-cycle ASCII-alnum fast path in steady state)
+        uint32_t delta_chars = 0u;
         if (utf8 && utf8_len > 0u) {
-            chars_observed += static_cast<uint64_t>(delta_chars);
             uint32_t pos = 0u;
             while (pos < utf8_len) {
-                const uint8_t b0 = utf8[pos];
+                uint8_t b0 = utf8[pos];
+                if (win_len == kWin128Cap && b0 < 0x80u && (kAsciiLut[b0] & kCharAlnum) != 0u) {
+                    consec_ws = 0u;
+                    consec_newlines = 0u;
+                    consec_table_struct = 0u;
+                    consec_table_pipes = 0u;
+                    line_has_alnum = 1u;
+                    do {
+                        const uint8_t ev = win128[win_head];
+                        win_pipes -= (ev & 1u);
+                        win_alnum += static_cast<uint32_t>(1u - (ev >> 1));
+                        win128[win_head] = 2u;
+                        win_head = (win_head + 1u) & kWin128Mask;
+                        ++delta_chars;
+                        ++pos;
+                        if (pos >= utf8_len) break;
+                        b0 = utf8[pos];
+                    } while (b0 < 0x80u && (kAsciiLut[b0] & kCharAlnum) != 0u);
+                    if (pos >= utf8_len) break;
+                }
+
                 uint32_t cp = 0u;
                 uint8_t flags = 0u;
                 if (b0 < 0x80u) {
@@ -570,6 +692,7 @@ struct NexusGuardHandle {
                     cp = decode_utf8_next(utf8, utf8_len, pos);
                     flags = classify_unicode_cp(cp);
                 }
+                ++delta_chars;
 
                 const bool is_ws     = (flags & kCharWs) != 0u;
                 const bool is_nl     = (flags & kCharNl) != 0u;
@@ -616,38 +739,195 @@ struct NexusGuardHandle {
                 else if (code == 2u) ++win_alnum;
 
                 if (consec_ws >= max_consec_ws) {
+                    const uint32_t total_chars = (pos < utf8_len) ? (delta_chars + count_utf8_chars(utf8 + pos, utf8_len - pos)) : delta_chars;
+                    chars_observed += static_cast<uint64_t>(total_chars);
+                    if (has_token) { len_buf[slot_idx] = total_chars; len_buf[last_idx] = total_chars; }
                     ++degeneration_events;
                     fail_result(out, NEXUS_GUARD_WS_COLLAPSE, consec_ws, 1u,
                                 static_cast<int64_t>(consec_ws), static_cast<int64_t>(max_consec_ws));
                     return false;
                 }
                 if (consec_newlines >= 20u) {
+                    const uint32_t total_chars = (pos < utf8_len) ? (delta_chars + count_utf8_chars(utf8 + pos, utf8_len - pos)) : delta_chars;
+                    chars_observed += static_cast<uint64_t>(total_chars);
+                    if (has_token) { len_buf[slot_idx] = total_chars; len_buf[last_idx] = total_chars; }
                     ++degeneration_events;
                     fail_result(out, NEXUS_GUARD_NL_COLLAPSE, consec_newlines, 1u,
                                 static_cast<int64_t>(consec_newlines), 20);
                     return false;
                 }
                 if (consec_table_struct >= 64u && consec_table_pipes >= 8u) {
+                    const uint32_t total_chars = (pos < utf8_len) ? (delta_chars + count_utf8_chars(utf8 + pos, utf8_len - pos)) : delta_chars;
+                    chars_observed += static_cast<uint64_t>(total_chars);
+                    if (has_token) { len_buf[slot_idx] = total_chars; len_buf[last_idx] = total_chars; }
                     ++degeneration_events;
                     fail_result(out, NEXUS_GUARD_TABLE_STRUCT, consec_table_struct, 1u,
                                 static_cast<int64_t>(consec_table_struct), static_cast<int64_t>(consec_table_pipes));
                     return false;
                 }
                 if (empty_table_rows >= max_empty_table_rows) {
+                    const uint32_t total_chars = (pos < utf8_len) ? (delta_chars + count_utf8_chars(utf8 + pos, utf8_len - pos)) : delta_chars;
+                    chars_observed += static_cast<uint64_t>(total_chars);
+                    if (has_token) { len_buf[slot_idx] = total_chars; len_buf[last_idx] = total_chars; }
                     ++degeneration_events;
-                    fail_result(out, NEXUS_GUARD_EMPTY_TABLE_ROWS, delta_chars, 1u,
+                    fail_result(out, NEXUS_GUARD_EMPTY_TABLE_ROWS, total_chars, 1u,
                                 static_cast<int64_t>(empty_table_rows), static_cast<int64_t>(max_empty_table_rows));
                     return false;
                 }
                 // Exact parity with (win_alnum / 128.0) < 0.08 -> win_alnum < 11
                 if (win_len == kWin128Cap && win_pipes >= 24u && win_alnum < 11u) {
+                    const uint32_t total_chars = (pos < utf8_len) ? (delta_chars + count_utf8_chars(utf8 + pos, utf8_len - pos)) : delta_chars;
+                    chars_observed += static_cast<uint64_t>(total_chars);
+                    if (has_token) { len_buf[slot_idx] = total_chars; len_buf[last_idx] = total_chars; }
                     ++degeneration_events;
-                    fail_result(out, NEXUS_GUARD_PIPE_DENSITY, delta_chars, 1u,
+                    fail_result(out, NEXUS_GUARD_PIPE_DENSITY, total_chars, 1u,
                                 static_cast<int64_t>(win_pipes), static_cast<int64_t>(win_alnum));
                     return false;
                 }
             }
+            chars_observed += static_cast<uint64_t>(delta_chars);
         }
+        if (has_token) {
+            len_buf[slot_idx] = delta_chars;
+            len_buf[last_idx] = delta_chars;
+        }
+        return true;
+    }
+
+    // Register-hoisted steady-state token-only batch loop (70-110+ M tok/s, zero UTF-8 overhead).
+    inline bool observe_tokens_only_batch(
+        const int64_t* tids,
+        uint32_t num_tokens,
+        NexusGuardResult* out
+    ) noexcept {
+        uint32_t l_head   = tok_head;
+        uint32_t l_count  = tok_count;
+        uint32_t l_run    = run_len;
+        int64_t  l_last   = last_tid;
+        uint64_t l_roll   = ng_roll_h;
+        uint32_t l_step   = cur_step;
+        uint64_t l_obs    = tokens_observed;
+        const uint32_t m_single = max_rep_single;
+        const uint32_t m_short  = max_rep_short;
+        const uint32_t m_long   = max_rep_long;
+        const uint32_t short_gate = 2u * m_short;
+        const uint32_t long_gate  = 9u * m_long;
+
+        for (uint32_t i = 0u; i < num_tokens; ++i) {
+            const int64_t tid = tids[i];
+            const uint32_t slot_idx = l_head;
+            const uint32_t last_idx = slot_idx + kTokCap;
+            const uint32_t prev_count = l_count;
+
+            ++l_step;
+            if (l_step == 0u) [[unlikely]] {
+                l_step = handle_step_wrap(slot_idx, last_idx, prev_count);
+            }
+            const uint32_t ls_slot = last_seen_slot(tid);
+            const uint32_t prev_seen = last_seen[ls_slot];
+            last_seen[ls_slot] = l_step;
+
+            tok_buf[slot_idx] = tid;
+            tok_buf[last_idx] = tid;
+            len_buf[slot_idx] = 0u;
+            len_buf[last_idx] = 0u;
+            l_head = (slot_idx + 1u) & kTokMask;
+            l_count += (l_count < kTokCap) ? 1u : 0u;
+            ++l_obs;
+
+            const uint64_t m_in = mix_tok64(tid);
+            const uint32_t mr_idx = slot_idx & (kNgramLen - 1u);
+            if (prev_count >= kNgramLen) {
+                const uint64_t m_out = mix_ring[mr_idx];
+                l_roll = std::rotl(l_roll, 1) ^ std::rotl(m_out, kNgramLen) ^ m_in;
+            } else {
+                l_roll = std::rotl(l_roll, 1) ^ m_in;
+            }
+            mix_ring[mr_idx] = m_in;
+
+            l_run = (l_count != 1u && tid == l_last) ? (l_run + 1u) : 1u;
+            l_last = tid;
+
+            if (l_run >= m_single) [[unlikely]] {
+                tok_head = l_head; tok_count = l_count; run_len = l_run;
+                last_tid = l_last; ng_roll_h = l_roll; cur_step = l_step;
+                tokens_observed = l_obs;
+                const uint32_t trim_tok = m_single - 1u;
+                ++degeneration_events;
+                fail_result(out, NEXUS_GUARD_REPEAT_SINGLE,
+                            trim_chars_for_tokens(last_idx, trim_tok), trim_tok,
+                            tid, static_cast<int64_t>(l_run));
+                out->trigger_index = i;
+                return false;
+            }
+
+            if (prev_seen != 0u && (l_step - prev_seen) <= 64u &&
+                (l_count >= short_gate || l_count >= long_gate)) [[unlikely]] {
+                const uint64_t pmask = build_period_eq_mask(last_idx, tid, l_count);
+                uint64_t short_mask = pmask & 0xFEull;
+                while (short_mask != 0ull) {
+                    const uint32_t bit = static_cast<uint32_t>(std::countr_zero(short_mask));
+                    short_mask &= (short_mask - 1ull);
+                    const uint32_t p = bit + 1u;
+                    if (l_count < p * m_short) break;
+                    if (verify_periodic(last_idx, p, m_short)) {
+                        tok_head = l_head; tok_count = l_count; run_len = l_run;
+                        last_tid = l_last; ng_roll_h = l_roll; cur_step = l_step;
+                        tokens_observed = l_obs;
+                        const uint32_t trim_tok = p * (m_short - 1u);
+                        ++degeneration_events;
+                        fail_result(out, NEXUS_GUARD_REPEAT_SHORT,
+                                    trim_chars_for_tokens(last_idx, trim_tok), trim_tok,
+                                    static_cast<int64_t>(p), static_cast<int64_t>(m_short));
+                        out->trigger_index = i;
+                        return false;
+                    }
+                }
+                uint64_t long_mask = pmask & ~0xFFull;
+                while (long_mask != 0ull) {
+                    const uint32_t bit = static_cast<uint32_t>(std::countr_zero(long_mask));
+                    long_mask &= (long_mask - 1ull);
+                    const uint32_t p = bit + 1u;
+                    if (l_count < p * m_long) break;
+                    if (verify_periodic(last_idx, p, m_long)) {
+                        tok_head = l_head; tok_count = l_count; run_len = l_run;
+                        last_tid = l_last; ng_roll_h = l_roll; cur_step = l_step;
+                        tokens_observed = l_obs;
+                        const uint32_t trim_tok = p * (m_long - 1u);
+                        ++degeneration_events;
+                        fail_result(out, NEXUS_GUARD_REPEAT_LONG,
+                                    trim_chars_for_tokens(last_idx, trim_tok), trim_tok,
+                                    static_cast<int64_t>(p), static_cast<int64_t>(m_long));
+                        out->trigger_index = i;
+                        return false;
+                    }
+                }
+            }
+
+            if (l_count >= kNgramLen) {
+                const uint32_t ng_h = finalize_ngram_hash32(l_roll);
+                const uint16_t cnt_new = ngram16_count_window(slot_idx, last_idx, prev_count, ng_h, l_step);
+                if (cnt_new >= 5u) [[unlikely]] {
+                    tok_head = l_head; tok_count = l_count; run_len = l_run;
+                    last_tid = l_last; ng_roll_h = l_roll; cur_step = l_step;
+                    tokens_observed = l_obs;
+                    ++degeneration_events;
+                    fail_result(out, NEXUS_GUARD_REPEAT_NGRAM16,
+                                trim_chars_for_tokens(last_idx, kNgramLen), kNgramLen,
+                                tid, static_cast<int64_t>(cnt_new));
+                    out->trigger_index = i;
+                    return false;
+                }
+            }
+        }
+
+        tok_head = l_head;
+        tok_count = l_count;
+        run_len = l_run;
+        last_tid = l_last;
+        ng_roll_h = l_roll;
+        cur_step = l_step;
+        tokens_observed = l_obs;
         return true;
     }
 };
@@ -690,7 +970,7 @@ NEXUS_API int32_t nexus_guard_observe_one(
 ) {
     if (!h || !out) return -1;
     if (utf8_len > 0u && !utf8) return -1;
-    (void)h->observe_one_impl(token_id, has_token != 0, utf8, utf8_len, out);
+    (void)h->observe_one_impl(token_id, has_token != 0, utf8, utf8_len, out, true);
     return 0;
 }
 
@@ -707,6 +987,12 @@ NEXUS_API int32_t nexus_guard_observe_batch(
     if (num_tokens == 0u) return 0;
     if (utf8_concat_or_null != nullptr && utf8_offsets_or_null == nullptr) return -1;
 
+    // Steady-state register-hoisted token-only fast path (zero UTF-8 branches).
+    if (token_ids_or_null != nullptr && utf8_concat_or_null == nullptr) {
+        (void)h->observe_tokens_only_batch(token_ids_or_null, num_tokens, out);
+        return 0;
+    }
+
     for (uint32_t i = 0u; i < num_tokens; ++i) {
         const bool has_tok = (token_ids_or_null != nullptr);
         const int64_t tid = has_tok ? token_ids_or_null[i] : 0;
@@ -719,7 +1005,7 @@ NEXUS_API int32_t nexus_guard_observe_batch(
             ptr = utf8_concat_or_null + o0;
             len = o1 - o0;
         }
-        if (!h->observe_one_impl(tid, has_tok, ptr, len, out)) {
+        if (!h->observe_one_impl(tid, has_tok, ptr, len, out, false)) {
             out->trigger_index = i;
             return 0;
         }
@@ -741,36 +1027,58 @@ NEXUS_API int32_t nexus_guard_check_logits_f32(
         return 0;
     }
 
+    // Fused single-pass AVX2 sweep: NaN/Inf + constant-row detection simultaneously
     const uint64_t total = static_cast<uint64_t>(num_rows) * static_cast<uint64_t>(vocab);
-
-    // 1. Check ALL values finite (IEEE-754 exponent != 0xFF -> neither Inf nor NaN)
     uint64_t bad_count = 0u;
     uint64_t first_bad = 0u;
     bool found_bad = false;
-    uint64_t i = 0u;
+    int64_t first_const_row = -1;
 
 #if defined(NEXUS_GD_AVX2)
     const __m256i exp_mask = _mm256_set1_epi32(0x7F800000);
-    for (; i + 8u <= total; i += 8u) {
-        const __m256i vi = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(logits + i));
-        const __m256i bad = _mm256_cmpeq_epi32(_mm256_and_si256(vi, exp_mask), exp_mask);
-        if (!_mm256_testz_si256(bad, bad)) {
-            const uint32_t mm = static_cast<uint32_t>(_mm256_movemask_ps(_mm256_castsi256_ps(bad)));
-            if (!found_bad) {
-                found_bad = true;
-                first_bad = i + static_cast<uint64_t>(std::countr_zero(mm));
-            }
-            bad_count += static_cast<uint64_t>(std::popcount(mm));
-        }
-    }
 #endif
-    for (; i < total; ++i) {
-        if (!std::isfinite(logits[i])) {
-            if (!found_bad) {
-                found_bad = true;
-                first_bad = i;
+    for (uint32_t r = 0u; r < num_rows; ++r) {
+        const float* row = logits + static_cast<uint64_t>(r) * static_cast<uint64_t>(vocab);
+        const uint64_t row_base = static_cast<uint64_t>(r) * static_cast<uint64_t>(vocab);
+        const float v0_s = row[0];
+        bool all_eq = (vocab > 1u) && (first_const_row < 0) && !found_bad;
+        uint32_t c = 0u;
+
+#if defined(NEXUS_GD_AVX2)
+        const __m256 v0 = _mm256_set1_ps(v0_s);
+        for (; c + 8u <= vocab; c += 8u) {
+            const __m256i vi = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(row + c));
+            const __m256i bad = _mm256_cmpeq_epi32(_mm256_and_si256(vi, exp_mask), exp_mask);
+            if (!_mm256_testz_si256(bad, bad)) {
+                const uint32_t mm = static_cast<uint32_t>(_mm256_movemask_ps(_mm256_castsi256_ps(bad)));
+                if (!found_bad) {
+                    found_bad = true;
+                    first_bad = row_base + static_cast<uint64_t>(c) + static_cast<uint64_t>(std::countr_zero(mm));
+                }
+                bad_count += static_cast<uint64_t>(std::popcount(mm));
+                all_eq = false;
+            } else if (all_eq) {
+                const __m256 vf = _mm256_castsi256_ps(vi);
+                const __m256 neq = _mm256_cmp_ps(vf, v0, _CMP_NEQ_OQ);
+                if (_mm256_movemask_ps(neq) != 0) all_eq = false;
             }
-            ++bad_count;
+        }
+#endif
+        for (; c < vocab; ++c) {
+            const float val = row[c];
+            if (!std::isfinite(val)) {
+                if (!found_bad) {
+                    found_bad = true;
+                    first_bad = row_base + static_cast<uint64_t>(c);
+                }
+                ++bad_count;
+                all_eq = false;
+            } else if (all_eq && val != v0_s) {
+                all_eq = false;
+            }
+        }
+        if (all_eq && first_const_row < 0) {
+            first_const_row = static_cast<int64_t>(r);
         }
     }
 
@@ -780,40 +1088,11 @@ NEXUS_API int32_t nexus_guard_check_logits_f32(
         out->trigger_index = static_cast<uint32_t>(first_bad / static_cast<uint64_t>(vocab));
         return 0;
     }
-
-    // 2. Constant row check (vocab > 1; IEEE == matches -0.0f == +0.0f)
-    if (vocab > 1u) {
-        for (uint32_t r = 0u; r < num_rows; ++r) {
-            const float* row = logits + static_cast<uint64_t>(r) * static_cast<uint64_t>(vocab);
-            const float v0_s = row[0];
-            bool all_eq = true;
-            uint32_t c = 1u;
-#if defined(NEXUS_GD_AVX2)
-            const __m256 v0 = _mm256_set1_ps(v0_s);
-            for (; c + 8u <= vocab; c += 8u) {
-                const __m256 v = _mm256_loadu_ps(row + c);
-                const __m256 neq = _mm256_cmp_ps(v, v0, _CMP_NEQ_OQ);
-                if (_mm256_movemask_ps(neq) != 0) {
-                    all_eq = false;
-                    break;
-                }
-            }
-#endif
-            if (all_eq) {
-                for (; c < vocab; ++c) {
-                    if (row[c] != v0_s) {
-                        all_eq = false;
-                        break;
-                    }
-                }
-            }
-            if (all_eq) {
-                fail_result(out, NEXUS_GUARD_CONST_LOGITS, 0u, 0u,
-                            static_cast<int64_t>(r), static_cast<int64_t>(vocab));
-                out->trigger_index = r;
-                return 0;
-            }
-        }
+    if (first_const_row >= 0) {
+        fail_result(out, NEXUS_GUARD_CONST_LOGITS, 0u, 0u,
+                    first_const_row, static_cast<int64_t>(vocab));
+        out->trigger_index = static_cast<uint32_t>(first_const_row);
+        return 0;
     }
 
     return 0;
