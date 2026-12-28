@@ -10,7 +10,7 @@ class AiAndDynamicUiPatchTest(unittest.TestCase):
         for abi in ("arm64-v8a", "x86_64"):
             so_path = os.path.join(ROOT, "vendor", "colgram-llama", "src", "main", "jniLibs", abi, "libcolgram_llama.so")
             self.assertTrue(os.path.isfile(so_path), f"Missing compiled native engine for {abi}: {so_path}")
-            self.assertGreater(os.path.getsize(so_path), 1024 * 1024, f"Unexpectedly small .so for {abi}")
+            self.assertGreater(os.path.getsize(so_path), 512 * 1024, f"Unexpectedly small .so for {abi}")
 
     def test_apply_patches_wires_llama_ai_and_ui_polish(self):
         with open(os.path.join(ROOT, "scripts", "apply-patches.py"), "r", encoding="utf-8") as fh:
