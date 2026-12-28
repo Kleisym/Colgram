@@ -71,6 +71,7 @@ public final class ColgramGlobalOrbController {
     private float lastChatInputBottomPx = 0f;
     private boolean lastKeyboardOpen = false;
     private boolean rememberedSnappedRight = false;
+    private final org.colgram.core.ColgramAiEngine.GenerationObserver generationObserver;
 
     private int deferredLayoutRetries = 0;
     private long cachedSpringStepMs = 16L;
@@ -204,6 +205,51 @@ public final class ColgramGlobalOrbController {
         try {
             overlayHost.getViewTreeObserver().addOnGlobalLayoutListener(keyboardListener);
         } catch (Throwable ignored) {}
+        if (org.colgram.core.ColgramBuildFlags.KOLITI_ENABLED) {
+            this.generationObserver = new org.colgram.core.ColgramAiEngine.GenerationObserver() {
+                @Override
+                public void onGenerationUpdated(org.colgram.core.ColgramAiEngine.ActiveGenerationSnapshot snap) {
+                    AndroidUtilities.runOnUIThread(() -> {
+                        if (detached || orbView == null) return;
+                        if (snap != null && snap.running) {
+                            orbView.setState(parseOrbState(snap.orbStateName));
+                        } else {
+                            orbView.setState(ColgramAiOrbView.State.IDLE);
+                        }
+                        orbView.setUnreadCount(org.colgram.core.ColgramAiChatStore.getTotalUnreadCount());
+                    });
+                }
+
+                @Override
+                public void onGenerationCompleted(String sessionId, long boundDialogId, String sessionTitle,
+                                                  String userQuery, String finalText, String footerInfo,
+                                                  boolean stoppedByUser, boolean backgrounded) {
+                    AndroidUtilities.runOnUIThread(() -> {
+                        if (detached || orbView == null) return;
+                        orbView.setState(ColgramAiOrbView.State.IDLE);
+                        orbView.setUnreadCount(org.colgram.core.ColgramAiChatStore.getTotalUnreadCount());
+                        if (!hostPaused && backgrounded && !stoppedByUser && activity != null && !activity.isFinishing()) {
+                            android.widget.Toast.makeText(activity, "Колити ответил — нажмите на сферу", android.widget.Toast.LENGTH_SHORT).show();
+                        }
+                    });
+                }
+
+                @Override
+                public void onGenerationFailed(String sessionId, long boundDialogId, String errorMessage, boolean backgrounded) {
+                    AndroidUtilities.runOnUIThread(() -> {
+                        if (detached || orbView == null) return;
+                        orbView.setState(ColgramAiOrbView.State.IDLE);
+                        orbView.setUnreadCount(org.colgram.core.ColgramAiChatStore.getTotalUnreadCount());
+                    });
+                }
+            };
+            try {
+                org.colgram.core.ColgramAiEngine.getInstance().addGenerationObserver(this.generationObserver);
+            } catch (Throwable ignored) {}
+            syncOrbWithEngineState();
+        } else {
+            this.generationObserver = null;
+        }
         // NOTE: Embedded Koliti GGUF weights (~1.5 GB) are unpacked lazily on first AI use,
         // never on cold start, so startup & Intro/Login stay instant with zero flash I/O stalls.
     }
@@ -235,6 +281,11 @@ public final class ColgramGlobalOrbController {
     private void detachInternal() {
         if (detached) return;
         detached = true;
+        if (org.colgram.core.ColgramBuildFlags.KOLITI_ENABLED && generationObserver != null) {
+            try {
+                org.colgram.core.ColgramAiEngine.getInstance().removeGenerationObserver(generationObserver);
+            } catch (Throwable ignored) {}
+        }
         if (springAnimator != null) {
             springAnimator.cancel();
             springAnimator = null;
@@ -290,6 +341,13 @@ public final class ColgramGlobalOrbController {
     public void setHostPaused(boolean paused) {
         this.hostPaused = paused;
         if (detached) return;
+        if (paused && org.colgram.core.ColgramBuildFlags.KOLITI_ENABLED) {
+            try {
+                if (org.colgram.core.ColgramAiEngine.getInstance().isBusy()) {
+                    org.colgram.core.ColgramAiEngine.getInstance().onAppPausedWhileGenerating(activity);
+                }
+            } catch (Throwable ignored) {}
+        }
         if (paused && springAnimator != null) {
             springAnimator.cancel();
             springAnimator = null;
@@ -298,8 +356,33 @@ public final class ColgramGlobalOrbController {
             orbView.setHostPaused(paused);
         }
         if (!paused) {
+            syncOrbWithEngineState();
             scheduleRelayout();
         }
+    }
+
+    private void syncOrbWithEngineState() {
+        if (!org.colgram.core.ColgramBuildFlags.KOLITI_ENABLED || orbView == null) return;
+        try {
+            org.colgram.core.ColgramAiEngine.ActiveGenerationSnapshot snap =
+                    org.colgram.core.ColgramAiEngine.getInstance().getActiveGeneration();
+            if (snap != null && snap.running) {
+                orbView.setState(parseOrbState(snap.orbStateName));
+            } else {
+                orbView.setState(ColgramAiOrbView.State.IDLE);
+            }
+            orbView.setUnreadCount(org.colgram.core.ColgramAiChatStore.getTotalUnreadCount());
+        } catch (Throwable ignored) {}
+    }
+
+    private static ColgramAiOrbView.State parseOrbState(String name) {
+        if (name == null || name.isEmpty() || "IDLE".equals(name)) {
+            return ColgramAiOrbView.State.IDLE;
+        }
+        if ("VISION".equals(name)) return ColgramAiOrbView.State.VISION;
+        if ("SEARCHING".equals(name)) return ColgramAiOrbView.State.SEARCHING;
+        if ("FLYING".equals(name)) return ColgramAiOrbView.State.FLYING;
+        return ColgramAiOrbView.State.THINKING;
     }
 
     public void scheduleRelayout() {
@@ -332,6 +415,21 @@ public final class ColgramGlobalOrbController {
         ChatActivity chat = ColgramAiChatBridge.resolveActiveChat(top);
         BaseFragment anchorFrag = top != null ? top : LaunchActivity.getSafeLastFragment();
         if (anchorFrag != null) {
+            if (org.colgram.core.ColgramBuildFlags.KOLITI_ENABLED && chat == null) {
+                try {
+                    org.colgram.core.ColgramAiEngine.ActiveGenerationSnapshot active =
+                            org.colgram.core.ColgramAiEngine.getInstance().getActiveGeneration();
+                    if (active != null && active.running && active.sessionId != null && !active.sessionId.isEmpty()) {
+                        ColgramAiSheet.showForSession(anchorFrag, null, orbView, active.sessionId);
+                        return;
+                    }
+                    String latestUnread = org.colgram.core.ColgramAiChatStore.getLatestUnreadSessionId();
+                    if (latestUnread != null && !latestUnread.isEmpty()) {
+                        ColgramAiSheet.showForSession(anchorFrag, null, orbView, latestUnread);
+                        return;
+                    }
+                } catch (Throwable ignored) {}
+            }
             ColgramAiSheet.show(anchorFrag, chat, orbView);
         }
     }

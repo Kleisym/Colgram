@@ -199,6 +199,9 @@ public final class ColgramAiSheet {
     private Runnable pendingWelcomeRunnable;
     private boolean embeddedUnpackRequested = false;
     private final ColgramAiModelManager.DownloadObserver downloadObserver;
+    private ColgramAiEngine.GenerationObserver liveGenerationObserver;
+    private Runnable liveStreamFlushRunnable;
+    private View activeLiveBannerView;
 
     private static Activity resolveValidActivity(BaseFragment parentFragment) {
         Activity act = (parentFragment != null && parentFragment.getParentActivity() != null)
@@ -212,7 +215,18 @@ public final class ColgramAiSheet {
 
     public static ColgramAiSheet show(BaseFragment parentFragment, ChatActivity chatActivity, ColgramAiOrbView orbView) {
         if (resolveValidActivity(parentFragment) == null) return null;
-        return new ColgramAiSheet(parentFragment, chatActivity, orbView, null, null, null, null, false);
+        return new ColgramAiSheet(parentFragment, chatActivity, orbView, null, null, null, null, false, null);
+    }
+
+    public static ColgramAiSheet showForSession(
+            BaseFragment parentFragment,
+            ChatActivity chatActivity,
+            ColgramAiOrbView orbView,
+            String targetSessionId
+    ) {
+        if (resolveValidActivity(parentFragment) == null) return null;
+        String sid = (targetSessionId != null && !targetSessionId.trim().isEmpty()) ? targetSessionId.trim() : null;
+        return new ColgramAiSheet(parentFragment, chatActivity, orbView, null, null, null, null, sid != null, sid);
     }
 
     public static ColgramAiSheet showWithQuickPrompt(
@@ -222,7 +236,7 @@ public final class ColgramAiSheet {
             String autoPrompt
     ) {
         if (resolveValidActivity(parentFragment) == null) return null;
-        return new ColgramAiSheet(parentFragment, chatActivity, orbView, autoPrompt, null, null, null, false);
+        return new ColgramAiSheet(parentFragment, chatActivity, orbView, autoPrompt, null, null, null, false, null);
     }
 
     public static ColgramAiSheet showWithAttachment(
@@ -249,7 +263,7 @@ public final class ColgramAiSheet {
             String prefillPrompt
     ) {
         if (resolveValidActivity(parentFragment) == null) return null;
-        return new ColgramAiSheet(parentFragment, chatActivity, orbView, null, filePaths, displayNames, prefillPrompt, true);
+        return new ColgramAiSheet(parentFragment, chatActivity, orbView, null, filePaths, displayNames, prefillPrompt, true, null);
     }
 
     public static boolean handleActivityResult(Activity act, int requestCode, int resultCode, Intent data) {
@@ -366,7 +380,8 @@ public final class ColgramAiSheet {
             List<String> initialAttachPaths,
             List<String> initialAttachNames,
             String prefillPrompt,
-            boolean skipWelcome
+            boolean skipWelcome,
+            String targetSessionId
     ) {
         this.parentFragment = parentFragment;
         this.chatActivity = chatActivity != null ? chatActivity : ColgramAiChatBridge.resolveActiveChat(parentFragment);
@@ -701,8 +716,19 @@ public final class ColgramAiSheet {
         detectedUserLang = ColgramAiChatBridge.detectUserLanguage(initAccount, this.chatActivity);
         long openDialogId = this.chatActivity != null ? this.chatActivity.getDialogId() : 0L;
         String openChatTitle = this.chatActivity != null ? ColgramAiChatBridge.resolveChatTitle(this.chatActivity) : "";
-        activeSession = ColgramAiChatStore.getOrCreateSessionForDialog(openDialogId, openChatTitle);
-        attachActiveChatContext = (openDialogId != 0L && activeSession.boundDialogId == openDialogId);
+        ColgramAiChatStore.ChatSession matchedTarget = null;
+        if (targetSessionId != null && !targetSessionId.isEmpty()) {
+            for (ColgramAiChatStore.ChatSession s : ColgramAiChatStore.listSessions()) {
+                if (s != null && targetSessionId.equals(s.id)) {
+                    matchedTarget = ColgramAiChatStore.switchSession(targetSessionId);
+                    break;
+                }
+            }
+        }
+        activeSession = matchedTarget != null
+                ? matchedTarget
+                : ColgramAiChatStore.getOrCreateSessionForDialog(openDialogId, openChatTitle);
+        attachActiveChatContext = false;
         boolean shouldWelcomeAudio = !skipWelcome
                 && activeSession != null && activeSession.messages.isEmpty()
                 && (autoPrompt == null || autoPrompt.trim().isEmpty())
@@ -856,8 +882,9 @@ public final class ColgramAiSheet {
                     root.removeCallbacks(pendingWelcomeRunnable);
                     pendingWelcomeRunnable = null;
                 }
-                if (busyGenerating) {
-                    ColgramAiEngine.getInstance().cancelCurrent();
+                removeLiveObserver();
+                if (busyGenerating || ColgramAiEngine.getInstance().isBusy()) {
+                    ColgramAiEngine.getInstance().detachSheetUi(activeSession != null ? activeSession.id : "");
                     busyGenerating = false;
                 }
                 if (ColgramAiActivity.pendingSheetForMedia == ColgramAiSheet.this) {
@@ -885,7 +912,6 @@ public final class ColgramAiSheet {
                 ColgramKolitiVoice.stopAll();
                 ColgramKolitiVoice.scheduleDismissGraceUnload(25_000L);
                 ColgramAiChatStore.flushPendingSavesAsync();
-                setOrbState(ColgramAiOrbView.State.IDLE);
             }
         };
         final android.content.DialogInterface.OnDismissListener dismissListener = d -> cleanupAction.run();
@@ -932,6 +958,9 @@ public final class ColgramAiSheet {
             promptInput.setSelection(formattedPrefill.length());
         }
 
+        if (!ColgramAiEngine.getInstance().isBusy()) {
+            ColgramAiEngine.getInstance().warmUpAsync(act);
+        }
         if (autoPrompt != null && !autoPrompt.trim().isEmpty()) {
             root.post(() -> {
                 if (!cleanedUp.get() && sheet.isShowing()) {
@@ -939,7 +968,6 @@ public final class ColgramAiSheet {
                 }
             });
         } else {
-            // Defer LLM warm-up until first keystroke or Send so opening history / mis-taps stay 0-load.
             if (shouldWelcomeAudio) {
                 pendingWelcomeRunnable = () -> {
                     pendingWelcomeRunnable = null;
@@ -964,18 +992,18 @@ public final class ColgramAiSheet {
         GradientDrawable bg = new GradientDrawable();
         bg.setCornerRadius(dp(999));
         if (this.chatActivity != null && attachActiveChatContext) {
-            String t = shorten(ColgramAiChatBridge.resolveChatTitle(this.chatActivity), 22);
-            contextPill.setText("● Контекст: " + t + "  ×");
+            String t = shorten(ColgramAiChatBridge.resolveChatTitle(this.chatActivity), 18);
+            contextPill.setText("● Чат: вкл (" + t + ")");
             contextPill.setTextColor(isDark ? 0xFFFDA4AF : 0xFFBE123C);
             bg.setColor(isDark ? 0x22E11D48 : 0x16E11D48);
             bg.setStroke(dp(1), 0x4CE11D48);
         } else if (this.chatActivity != null) {
-            contextPill.setText("○ Свободный чат • подключить «" + shorten(ColgramAiChatBridge.resolveChatTitle(this.chatActivity), 16) + "»");
+            contextPill.setText("○ Авто (чат)");
             contextPill.setTextColor(cTextSecondary);
             bg.setColor(cChipBg);
             bg.setStroke(dp(1), cBorder);
         } else {
-            contextPill.setText("○ Свободный чат (изолированный контекст)");
+            contextPill.setText("○ Свободный чат");
             contextPill.setTextColor(cTextSecondary);
             bg.setColor(cChipBg);
             bg.setStroke(dp(1), cBorder);
@@ -984,14 +1012,17 @@ public final class ColgramAiSheet {
     }
 
     private void startNewChatSession(Activity act) {
+        removeLiveObserver();
         if (busyGenerating) {
-            ColgramAiEngine.getInstance().cancelCurrent();
+            ColgramAiEngine.getInstance().detachSheetUi(activeSession != null ? activeSession.id : "");
             setBusyUi(false);
         }
         // New chat is 100% clean & isolated from previous Koliti chats and unrelated Telegram chats!
         activeSession = ColgramAiChatStore.createNewSession("Новый чат", 0L, "");
         attachActiveChatContext = false;
-        ColgramAiEngine.getInstance().clearHistory();
+        ColgramAiEngine.getInstance().setHistoryForSession(
+                activeSession != null ? activeSession.id : "",
+                Collections.emptyList());
         updateHeaderForSession();
         updateContextPillUi();
         updateVoiceOverPillUi(act);
@@ -1006,14 +1037,43 @@ public final class ColgramAiSheet {
     }
 
     private void renderActiveSessionMessages() {
+        removeLiveObserver();
+        activeLiveBannerView = null;
         messagesContainer.removeAllViews();
         emptyStateView = null;
+        if (activeSession != null) {
+            ColgramAiChatStore.clearSessionUnread(activeSession.id);
+            Activity curAct = resolveValidActivity(parentFragment);
+            if (curAct != null) {
+                org.colgram.core.ColgramNotificationCenter.cancelKolitiReplyNotification(curAct);
+            }
+            if (orbView != null) {
+                orbView.setUnreadCount(ColgramAiChatStore.getTotalUnreadCount());
+            }
+        }
+        ColgramAiEngine.ActiveGenerationSnapshot live = ColgramAiEngine.getInstance().getActiveGeneration();
+        boolean liveForThisSession = live != null && live.running && activeSession != null
+                && live.sessionId != null && live.sessionId.equals(activeSession.id);
+        boolean liveForOtherSession = live != null && live.running && !liveForThisSession;
+
+        List<ColgramAiContextEngine.ConversationTurn> turns =
+                (activeSession == null || activeSession.messages.isEmpty())
+                        ? Collections.emptyList()
+                        : ColgramAiChatStore.toConversationTurns(activeSession, 10);
+        ColgramAiEngine.getInstance().setHistoryForSession(activeSession != null ? activeSession.id : "", turns);
+
+        if (liveForOtherSession) {
+            addOtherSessionLiveBanner(live);
+        }
+
         if (activeSession == null || activeSession.messages.isEmpty()) {
-            ColgramAiEngine.getInstance().clearHistory();
-            addHeroEmptyState();
+            if (liveForThisSession) {
+                attachToLiveGeneration(live);
+            } else {
+                addHeroEmptyState();
+            }
             return;
         }
-        ColgramAiEngine.getInstance().setHistory(ColgramAiChatStore.toConversationTurns(activeSession, 10));
         for (int i = 0; i < activeSession.messages.size(); i++) {
             ColgramAiChatStore.ChatMessage m = activeSession.messages.get(i);
             String audioTag = findKolitiAudioTag(m.mediaPaths);
@@ -1032,7 +1092,245 @@ public final class ColgramAiSheet {
                 addAssistantBubble(m.text, m.footer, true, false, prevUser);
             }
         }
+        if (liveForThisSession) {
+            attachToLiveGeneration(live);
+        }
         scrollToBottomSmooth();
+    }
+
+    private void removeLiveObserver() {
+        if (liveStreamFlushRunnable != null) {
+            messagesContainer.removeCallbacks(liveStreamFlushRunnable);
+            liveStreamFlushRunnable = null;
+        }
+        if (liveGenerationObserver != null) {
+            try {
+                ColgramAiEngine.getInstance().removeGenerationObserver(liveGenerationObserver);
+            } catch (Throwable ignored) {}
+            liveGenerationObserver = null;
+        }
+    }
+
+    private void addOtherSessionLiveBanner(ColgramAiEngine.ActiveGenerationSnapshot live) {
+        Activity act = resolveValidActivity(parentFragment);
+        if (act == null || live == null) return;
+        LinearLayout banner = new LinearLayout(act);
+        banner.setOrientation(LinearLayout.HORIZONTAL);
+        banner.setGravity(Gravity.CENTER_VERTICAL);
+        banner.setPadding(dp(12), dp(9), dp(10), dp(9));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(isDark ? 0x2238BDF8 : 0x160284C7);
+        bg.setCornerRadius(dp(14));
+        bg.setStroke(dp(1), isDark ? 0x5538BDF8 : 0x440284C7);
+        banner.setBackground(bg);
+
+        String title = (live.sessionTitle != null && !live.sessionTitle.trim().isEmpty())
+                ? live.sessionTitle.trim() : "Другой чат";
+        TextView tv = new TextView(act);
+        tv.setText("Колити генерирует в «" + shorten(title, 24) + "»…");
+        tv.setTextColor(cTextPrimary);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f);
+        tv.setTypeface(AndroidUtilities.bold());
+        tv.setMaxLines(1);
+        tv.setEllipsize(TextUtils.TruncateAt.END);
+        banner.addView(tv, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f, 0, 0, 8, 0));
+
+        TextView goBtn = new TextView(act);
+        goBtn.setText("Перейти");
+        goBtn.setTextColor(Color.WHITE);
+        goBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f);
+        goBtn.setTypeface(AndroidUtilities.bold());
+        goBtn.setPadding(dp(10), dp(5), dp(10), dp(5));
+        GradientDrawable goBg = new GradientDrawable();
+        goBg.setColor(cAccent);
+        goBg.setCornerRadius(dp(999));
+        goBtn.setBackground(goBg);
+        ColgramMenuChrome.attachSpringPress(goBtn);
+        final String targetSid = live.sessionId;
+        goBtn.setOnClickListener(v -> {
+            if (targetSid == null || targetSid.isEmpty()) return;
+            ColgramAiChatStore.ChatSession switched = ColgramAiChatStore.switchSession(targetSid);
+            if (switched != null) {
+                activeSession = switched;
+                attachActiveChatContext = false;
+                updateHeaderForSession();
+                updateContextPillUi();
+                renderActiveSessionMessages();
+            }
+        });
+        banner.addView(goBtn, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, 0, 0, 6, 0));
+
+        TextView stopBtn = new TextView(act);
+        stopBtn.setText("Стоп");
+        stopBtn.setTextColor(isDark ? 0xFFFDA4AF : 0xFFBE123C);
+        stopBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f);
+        stopBtn.setTypeface(AndroidUtilities.bold());
+        stopBtn.setPadding(dp(10), dp(5), dp(10), dp(5));
+        GradientDrawable stopBg = new GradientDrawable();
+        stopBg.setColor(isDark ? 0x26F43F5E : 0x16E11D48);
+        stopBg.setCornerRadius(dp(999));
+        stopBg.setStroke(dp(1), 0x44E11D48);
+        stopBtn.setBackground(stopBg);
+        ColgramMenuChrome.attachSpringPress(stopBtn);
+        stopBtn.setOnClickListener(v -> {
+            ColgramAiEngine.getInstance().cancelCurrent();
+            if (activeLiveBannerView != null) {
+                messagesContainer.removeView(activeLiveBannerView);
+                activeLiveBannerView = null;
+            }
+            setOrbState(ColgramAiOrbView.State.IDLE);
+            Activity curAct = resolveValidActivity(parentFragment);
+            if (curAct != null) {
+                statusLine.setText(ColgramAiEngine.getInstance().buildStatusSummary(curAct));
+            }
+        });
+        banner.addView(stopBtn, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT));
+
+        activeLiveBannerView = banner;
+        messagesContainer.addView(banner, 0, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 2, 0, 8));
+    }
+
+    private void attachToLiveGeneration(ColgramAiEngine.ActiveGenerationSnapshot live) {
+        if (live == null || activeSession == null) return;
+        final String sid = activeSession.id;
+        final long myLiveReqId = live.reqId;
+        activeRequestSeq = myLiveReqId;
+
+        final View[] liveRowRef = new View[1];
+        final TextView[] liveAnsRef = new TextView[1];
+        final TextView[] liveFootRef = new TextView[1];
+        final LinearLayout[] liveActRef = new LinearLayout[1];
+        final View[] liveWaveRef = new View[1];
+        boolean hasInitialText = live.accumulatedText != null && !live.accumulatedText.isEmpty();
+        createStreamingAssistantCard(liveRowRef, liveAnsRef, liveFootRef, liveActRef, liveWaveRef, !hasInitialText);
+        if (hasInitialText) {
+            liveAnsRef[0].setVisibility(View.VISIBLE);
+            liveAnsRef[0].setAlpha(1f);
+            liveAnsRef[0].setText(hasMarkdownOrMathMarkers(live.accumulatedText)
+                    ? formatMarkdownSpans(live.accumulatedText)
+                    : live.accumulatedText);
+        }
+        setBusyUi(true);
+        if (live.stageLabel != null && !live.stageLabel.isEmpty()) {
+            statusLine.setText(live.stageLabel);
+        }
+        setOrbState(parseOrbState(live.orbStateName));
+        ColgramAiEngine.getInstance().attachSheetUi(sid);
+
+        final String[] pendingLiveText = {null};
+        final boolean[] flushScheduled = {false};
+        final long[] lastMdFormatMs = {0L};
+        final Runnable flushRunnable = () -> {
+            flushScheduled[0] = false;
+            if (cleanedUp.get() || !sheet.isShowing() || activeSession == null || !sid.equals(activeSession.id)) return;
+            String snap = pendingLiveText[0];
+            if (snap == null) return;
+            pendingLiveText[0] = null;
+            stopThinkingPulse();
+            if (liveWaveRef[0] != null && liveWaveRef[0].getVisibility() != View.GONE) {
+                liveWaveRef[0].setVisibility(View.GONE);
+            }
+            if (liveAnsRef[0].getVisibility() != View.VISIBLE) {
+                liveAnsRef[0].setVisibility(View.VISIBLE);
+                liveAnsRef[0].setAlpha(1f);
+            }
+            long now = android.os.SystemClock.uptimeMillis();
+            if (hasMarkdownOrMathMarkers(snap) && (now - lastMdFormatMs[0] >= 220L)) {
+                lastMdFormatMs[0] = now;
+                liveAnsRef[0].setText(formatMarkdownSpans(snap));
+            } else {
+                liveAnsRef[0].setText(snap);
+            }
+            scrollToBottomIfNearBottom();
+        };
+        liveStreamFlushRunnable = flushRunnable;
+
+        liveGenerationObserver = new ColgramAiEngine.GenerationObserver() {
+            @Override
+            public void onGenerationUpdated(ColgramAiEngine.ActiveGenerationSnapshot snap) {
+                AndroidUtilities.runOnUIThread(() -> {
+                    if (cleanedUp.get() || !sheet.isShowing() || activeSession == null || snap == null
+                            || !sid.equals(snap.sessionId)) {
+                        return;
+                    }
+                    if (!snap.running) return;
+                    if (snap.stageLabel != null && !snap.stageLabel.isEmpty()) {
+                        statusLine.setText(snap.stageLabel);
+                    }
+                    setOrbState(parseOrbState(snap.orbStateName));
+                    Activity curAct = resolveValidActivity(parentFragment);
+                    if (snap.isThinking && curAct != null && !ColgramAiConfig.isThinkingEnabled(curAct)) {
+                        statusLine.setText("Думаю…");
+                        return;
+                    }
+                    if (snap.accumulatedText != null && !snap.accumulatedText.isEmpty()) {
+                        pendingLiveText[0] = snap.accumulatedText;
+                        if (!flushScheduled[0]) {
+                            flushScheduled[0] = true;
+                            messagesContainer.postOnAnimation(flushRunnable);
+                        }
+                    }
+                });
+            }
+
+            @Override
+            public void onGenerationCompleted(String sessionId, long boundDialogId, String sessionTitle,
+                                              String userQuery, String finalText, String footerInfo,
+                                              boolean stoppedByUser, boolean backgrounded) {
+                AndroidUtilities.runOnUIThread(() -> {
+                    if (cleanedUp.get() || !sheet.isShowing() || activeSession == null || !sid.equals(sessionId)) {
+                        return;
+                    }
+                    removeLiveObserver();
+                    stopThinkingPulse();
+                    if (liveWaveRef[0] != null) liveWaveRef[0].setVisibility(View.GONE);
+                    liveAnsRef[0].setVisibility(View.VISIBLE);
+                    liveAnsRef[0].setAlpha(1f);
+                    setBusyUi(false);
+                    setOrbState(ColgramAiOrbView.State.IDLE);
+                    String body = finalText == null ? "" : finalText;
+                    liveAnsRef[0].setText(formatMarkdownSpans(body));
+                    lastFooterTelemetry = footerInfo == null ? "" : footerInfo;
+                    Activity curAct = resolveValidActivity(parentFragment);
+                    applyTelemetryFooter(liveFootRef[0], footerInfo, curAct);
+                    if (curAct != null) {
+                        statusLine.setText(ColgramAiEngine.getInstance().buildStatusSummary(curAct));
+                    }
+                    populateAnswerActions(liveActRef[0], body, false, false, userQuery);
+                    scrollToBottomSmooth();
+                });
+            }
+
+            @Override
+            public void onGenerationFailed(String sessionId, long boundDialogId, String errorMessage, boolean backgrounded) {
+                AndroidUtilities.runOnUIThread(() -> {
+                    if (cleanedUp.get() || !sheet.isShowing() || activeSession == null || !sid.equals(sessionId)) {
+                        return;
+                    }
+                    removeLiveObserver();
+                    stopThinkingPulse();
+                    if (liveWaveRef[0] != null) liveWaveRef[0].setVisibility(View.GONE);
+                    liveAnsRef[0].setVisibility(View.VISIBLE);
+                    liveAnsRef[0].setAlpha(1f);
+                    setBusyUi(false);
+                    setOrbState(ColgramAiOrbView.State.IDLE);
+                    String msg = (errorMessage != null && !errorMessage.isEmpty()) ? errorMessage : "Ошибка генерации";
+                    statusLine.setText(msg);
+                    liveAnsRef[0].setText(msg);
+                });
+            }
+        };
+        ColgramAiEngine.getInstance().addGenerationObserver(liveGenerationObserver);
+    }
+
+    private static ColgramAiOrbView.State parseOrbState(String name) {
+        if (name == null || name.isEmpty() || "IDLE".equals(name)) {
+            return ColgramAiOrbView.State.IDLE;
+        }
+        if ("VISION".equals(name)) return ColgramAiOrbView.State.VISION;
+        if ("SEARCHING".equals(name)) return ColgramAiOrbView.State.SEARCHING;
+        if ("FLYING".equals(name)) return ColgramAiOrbView.State.FLYING;
+        return ColgramAiOrbView.State.THINKING;
     }
 
     private void addHeroEmptyState() {
@@ -1159,7 +1457,7 @@ public final class ColgramAiSheet {
                 ColgramAiChatStore.deleteSession(s.id);
                 if (activeSession != null && activeSession.id.equals(s.id)) {
                     activeSession = ColgramAiChatStore.getOrCreateActiveSession();
-                    attachActiveChatContext = (chatActivity != null && activeSession.boundDialogId == chatActivity.getDialogId());
+                    attachActiveChatContext = false;
                     updateHeaderForSession();
                     updateContextPillUi();
                     renderActiveSessionMessages();
@@ -1171,13 +1469,13 @@ public final class ColgramAiSheet {
 
             ColgramMenuChrome.attachSpringPress(row);
             row.setOnClickListener(v -> {
+                removeLiveObserver();
                 if (busyGenerating) {
-                    ColgramAiEngine.getInstance().cancelCurrent();
+                    ColgramAiEngine.getInstance().detachSheetUi(activeSession != null ? activeSession.id : "");
                     setBusyUi(false);
                 }
                 activeSession = ColgramAiChatStore.switchSession(s.id);
-                attachActiveChatContext = (chatActivity != null && activeSession.boundDialogId != 0L
-                        && activeSession.boundDialogId == chatActivity.getDialogId());
+                attachActiveChatContext = false;
                 updateHeaderForSession();
                 updateContextPillUi();
                 renderActiveSessionMessages();
@@ -1216,6 +1514,7 @@ public final class ColgramAiSheet {
             messagesContainer.removeView(emptyStateView);
             emptyStateView = null;
         }
+        removeLiveObserver();
 
         List<String> mediaCopy = new ArrayList<>(attachedPaths);
         attachedPaths.clear();
@@ -1248,19 +1547,22 @@ public final class ColgramAiSheet {
                 ? chatActivity.getCurrentAccount()
                 : (parentFragment != null ? parentFragment.getCurrentAccount() : UserConfig.selectedAccount);
         long dialogId = chatActivity != null ? chatActivity.getDialogId() : 0L;
-        boolean linkThisChat = chatActivity != null && attachActiveChatContext;
+        boolean hasChat = chatActivity != null;
+        boolean forceChat = hasChat && attachActiveChatContext;
         final String activeSessionId = activeSession != null ? activeSession.id : "";
+        final String activeSessionTitle = activeSession != null ? activeSession.title : "";
+        final long activeBoundDialogId = activeSession != null ? activeSession.boundDialogId : 0L;
 
-        // Lightweight pre-plan (<0.05ms in-memory) so non-linked free chats do ZERO extra queries.
-        // When the user explicitly linked the current Telegram chat, ALWAYS attach its context!
+        // Lightweight pre-plan (<0.05ms in-memory) so generic messages inside a chat do not dump
+        // thousands of characters automatically; planAutonomousIntent auto-attaches when relevant.
         ColgramAiContextEngine.IntentPlan prePlan = ColgramAiContextEngine.planAutonomousIntent(
                 query,
                 ColgramAiContextEngine.AssistantMode.AUTO,
                 !mediaCopy.isEmpty(),
-                linkThisChat,
+                hasChat,
                 false
         );
-        boolean needActiveChat = linkThisChat;
+        boolean needActiveChat = forceChat || (hasChat && prePlan.shouldUseActiveChatContext);
         boolean needCrossChat = prePlan.shouldIncludeCrossChat && ColgramAiConfig.isCrossChatRagEnabled(act);
         boolean needDialogDir = ColgramAiAgentTools.queryNeedsDialogDirectory(query, "")
                 || queryContainsPronounRef(query);
@@ -1273,7 +1575,7 @@ public final class ColgramAiSheet {
         List<ColgramAiContextEngine.ChatSnippet> crossSnippets = needCrossChat
                 ? ColgramAiChatBridge.collectCrossChatSnippets(account, dialogId, 45)
                 : new ArrayList<>();
-        List<String> recentMedia = (linkThisChat && prePlan.shouldAutoGrabMedia)
+        List<String> recentMedia = (needActiveChat && prePlan.shouldAutoGrabMedia)
                 ? ColgramAiChatBridge.collectRecentChatMediaPaths(chatActivity, 2)
                 : new ArrayList<>();
         String dialogDirectory = needDialogDir
@@ -1285,9 +1587,11 @@ public final class ColgramAiSheet {
         final boolean[] directActionFired = {false};
         final boolean[] songChosenByLlm = {false};
         final String[] deliveredChatTarget = {""};
+        final long[] engineReqIdRef = {0L};
         final String[] pendingStreamText = {null};
         final boolean[] streamUiFlushScheduled = {false};
         final boolean[] firstTokenRendered = {false};
+        final long[] lastMdFormatMs = {0L};
         final Runnable streamUiFlushRunnable = () -> {
             streamUiFlushScheduled[0] = false;
             if (cleanedUp.get() || !sheet.isShowing() || activeRequestSeq != myReqSeq) return;
@@ -1302,8 +1606,9 @@ public final class ColgramAiSheet {
                 answerViewRef[0].setVisibility(View.VISIBLE);
                 answerViewRef[0].setAlpha(1f);
             }
-            // During active streaming, avoid expensive full-document regex re-spans unless markdown/math exists
-            if (hasMarkdownOrMathMarkers(snap)) {
+            long nowMs = android.os.SystemClock.uptimeMillis();
+            if (hasMarkdownOrMathMarkers(snap) && (nowMs - lastMdFormatMs[0] >= 220L)) {
+                lastMdFormatMs[0] = nowMs;
                 answerViewRef[0].setText(formatMarkdownSpans(snap));
             } else {
                 answerViewRef[0].setText(snap);
@@ -1336,6 +1641,9 @@ public final class ColgramAiSheet {
         final ColgramAiEngine.ResponseListener responseListener = new ColgramAiEngine.ResponseListener() {
             @Override
             public void onPlanResolved(ColgramAiContextEngine.IntentPlan plan) {
+                if (engineReqIdRef[0] == 0L) {
+                    engineReqIdRef[0] = ColgramAiEngine.getInstance().getCurrentRequestId();
+                }
                 if (cleanedUp.get() || activeRequestSeq != myReqSeq) return;
                 resolvedPlanHolder[0] = plan;
                 if (plan.resolvedMode == ColgramAiContextEngine.AssistantMode.VISION) {
@@ -1401,6 +1709,9 @@ public final class ColgramAiSheet {
 
             @Override
             public void onStage(String stageLabel) {
+                if (engineReqIdRef[0] == 0L) {
+                    engineReqIdRef[0] = ColgramAiEngine.getInstance().getCurrentRequestId();
+                }
                 if (cleanedUp.get() || !sheet.isShowing() || activeRequestSeq != myReqSeq) return;
                 statusLine.setText(stageLabel);
             }
@@ -1431,7 +1742,7 @@ public final class ColgramAiSheet {
                     streamUiFlushRunnable.run();
                 } else if (!streamUiFlushScheduled[0]) {
                     streamUiFlushScheduled[0] = true;
-                    messagesContainer.postDelayed(streamUiFlushRunnable, 55L);
+                    messagesContainer.postOnAnimation(streamUiFlushRunnable);
                 }
             }
 
@@ -1450,6 +1761,11 @@ public final class ColgramAiSheet {
                 if (cleanedUp.get() || !sheet.isShowing()) {
                     return;
                 }
+                long myEngineReqId = engineReqIdRef[0] != 0L
+                        ? engineReqIdRef[0]
+                        : ColgramAiEngine.getInstance().getCurrentRequestId();
+                boolean canPersistReply = myEngineReqId <= 0L
+                        || ColgramAiEngine.getInstance().markReplyPersisted(myEngineReqId);
                 ColgramAiContextEngine.IntentPlan plan = resolvedPlanHolder[0];
 
                 if (songChosenByLlm[0]) {
@@ -1461,7 +1777,7 @@ public final class ColgramAiSheet {
                             : "Ладно, держи мою фирменную песню!";
                     String songFooter = "Koliti • Фирменная песня";
                     lastFooterTelemetry = footerInfo == null ? "" : footerInfo;
-                    if (activeSession != null) {
+                    if (activeSession != null && canPersistReply) {
                         ColgramAiChatStore.appendMessage(activeSession.id, "assistant", caption, songFooter,
                                 java.util.Collections.singletonList(ColgramKolitiVoice.MEDIA_TAG_SONG));
                     }
@@ -1475,7 +1791,7 @@ public final class ColgramAiSheet {
                     statusLine.setText(plan.intentSummary);
                     answerViewRef[0].setText(formatMarkdownSpans(finalText));
                     footerViewRef[0].setText(footerInfo);
-                    if (activeSession != null) {
+                    if (activeSession != null && canPersistReply) {
                         ColgramAiChatStore.appendMessage(activeSession.id, "assistant", finalText, footerInfo);
                     }
                     sheet.dismiss();
@@ -1504,7 +1820,7 @@ public final class ColgramAiSheet {
                 answerViewRef[0].setText(formatMarkdownSpans(displayBody));
                 lastFooterTelemetry = footerInfo == null ? "" : footerInfo;
                 applyTelemetryFooter(footerViewRef[0], footerInfo, act);
-                if (activeSession != null) {
+                if (activeSession != null && canPersistReply) {
                     ColgramAiChatStore.appendMessage(activeSession.id, "assistant", displayBody, footerInfo);
                 }
                 populateAnswerActions(cardActionsRef[0], displayBody, autoInsertDraft,
@@ -1569,14 +1885,17 @@ public final class ColgramAiSheet {
                         crossSnippets,
                         mediaCopy,
                         false,
-                        linkThisChat,
-                        linkThisChat,
+                        hasChat,
+                        forceChat,
                         recentMedia,
                         dialogDirectory,
                         toolExecutor,
                         activeSessionId
                 );
+                req.sessionTitle = activeSessionTitle;
+                req.boundDialogId = activeBoundDialogId;
                 ColgramAiEngine.getInstance().runRequest(act, req, responseListener);
+                engineReqIdRef[0] = ColgramAiEngine.getInstance().getCurrentRequestId();
             });
         } else {
             ColgramAiEngine.Request req = new ColgramAiEngine.Request(
@@ -1588,14 +1907,17 @@ public final class ColgramAiSheet {
                     crossSnippets,
                     mediaCopy,
                     false,
-                    linkThisChat,
-                    linkThisChat,
+                    hasChat,
+                    forceChat,
                     recentMedia,
                     dialogDirectory,
                     toolExecutor,
                     activeSessionId
             );
+            req.sessionTitle = activeSessionTitle;
+            req.boundDialogId = activeBoundDialogId;
             ColgramAiEngine.getInstance().runRequest(act, req, responseListener);
+            engineReqIdRef[0] = ColgramAiEngine.getInstance().getCurrentRequestId();
         }
     }
 

@@ -7,7 +7,10 @@ import android.os.Handler;
 import android.os.Looper;
 
 import java.util.ArrayList;
+import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -66,6 +69,67 @@ public final class ColgramAiEngine {
         void onError(String message);
     }
 
+    public static final class ActiveGenerationSnapshot {
+        public final long reqId;
+        public final String sessionId;
+        public final long boundDialogId;
+        public final String sessionTitle;
+        public final String userQuery;
+        public final String stageLabel;
+        public final String accumulatedText;
+        public final boolean isThinking;
+        public final boolean running;
+        public final boolean backgrounded;
+        public final long startedAtMs;
+        public final String orbStateName;
+
+        public ActiveGenerationSnapshot(
+                long reqId,
+                String sessionId,
+                long boundDialogId,
+                String sessionTitle,
+                String userQuery,
+                String stageLabel,
+                String accumulatedText,
+                boolean isThinking,
+                boolean running,
+                boolean backgrounded,
+                long startedAtMs,
+                String orbStateName
+        ) {
+            this.reqId = reqId;
+            this.sessionId = sessionId == null ? "" : sessionId;
+            this.boundDialogId = boundDialogId;
+            this.sessionTitle = sessionTitle == null ? "" : sessionTitle;
+            this.userQuery = userQuery == null ? "" : userQuery;
+            this.stageLabel = stageLabel == null ? "" : stageLabel;
+            this.accumulatedText = accumulatedText == null ? "" : accumulatedText;
+            this.isThinking = isThinking;
+            this.running = running;
+            this.backgrounded = backgrounded;
+            this.startedAtMs = startedAtMs;
+            this.orbStateName = orbStateName == null ? "IDLE" : orbStateName;
+        }
+    }
+
+    public interface GenerationObserver {
+        void onGenerationUpdated(ActiveGenerationSnapshot snapshot);
+        void onGenerationCompleted(
+                String sessionId,
+                long boundDialogId,
+                String sessionTitle,
+                String userQuery,
+                String finalText,
+                String footerInfo,
+                boolean stoppedByUser,
+                boolean backgrounded);
+        void onGenerationFailed(
+                String sessionId,
+                long boundDialogId,
+                String errorMessage,
+                boolean backgrounded);
+    }
+
     public static final class Request {
         public final String userQuery;
         public final ColgramAiContextEngine.AssistantMode mode;
@@ -81,6 +145,8 @@ public final class ColgramAiEngine {
         public final String dialogDirectory;
         public final ToolExecutor toolExecutor;
         public final String sessionId;
+        public String sessionTitle = "";
+        public long boundDialogId = 0L;
 
         public Request(
                 String userQuery,
@@ -225,7 +291,16 @@ public final class ColgramAiEngine {
     private final AtomicBoolean cancelled = new AtomicBoolean(false);
     private final AtomicLong requestSeq = new AtomicLong(0L);
     private final List<ColgramAiContextEngine.ConversationTurn> conversationMemory = new ArrayList<>();
+    private final List<ColgramAiContextEngine.ConversationTurn> nativeRenderedTurns = new ArrayList<>();
+    private String activeNativeSessionId = "";
+    private String activeNativeSysPrompt = "";
     private volatile String lastReferencedChatTarget = "";
+
+    private final CopyOnWriteArrayList<GenerationObserver> generationObservers = new CopyOnWriteArrayList<>();
+    private final Object activeGenLock = new Object();
+    private final AtomicReference<ActiveGenerationSnapshot> activeGeneration = new AtomicReference<>(null);
+    private final LinkedHashSet<Long> persistedReplyReqIds = new LinkedHashSet<>();
+    private final AtomicLong lastBgNotifUpdateMs = new AtomicLong(0L);
 
     private volatile String loadedModelKey = "";
     private volatile int loadedCtxBudget = 0;
@@ -233,6 +308,7 @@ public final class ColgramAiEngine {
     private volatile boolean modelLoaded = false;
     private volatile Context appCtxRef = null;
     private final AtomicBoolean warmUpQueued = new AtomicBoolean(false);
+    private final AtomicBoolean warmingUp = new AtomicBoolean(false);
 
     private final Runnable idleUnloadTask = this::unloadModelAsync;
 
@@ -250,14 +326,142 @@ public final class ColgramAiEngine {
         return modelLoaded;
     }
 
+    public void addGenerationObserver(GenerationObserver observer) {
+        if (observer != null) {
+            generationObservers.addIfAbsent(observer);
+        }
+    }
+
+    public void removeGenerationObserver(GenerationObserver observer) {
+        if (observer != null) {
+            generationObservers.remove(observer);
+        }
+    }
+
+    public ActiveGenerationSnapshot getActiveGeneration() {
+        return activeGeneration.get();
+    }
+
+    public boolean isGeneratingForSession(String sessionId) {
+        ActiveGenerationSnapshot snap = activeGeneration.get();
+        if (snap == null || !snap.running) return false;
+        if (sessionId == null || sessionId.isEmpty()) return true;
+        return sessionId.equals(snap.sessionId);
+    }
+
+    public long getCurrentRequestId() {
+        return requestSeq.get();
+    }
+
+    public void detachSheetUi(String sessionId) {
+        final ActiveGenerationSnapshot updated;
+        synchronized (activeGenLock) {
+            ActiveGenerationSnapshot cur = activeGeneration.get();
+            if (cur == null || !cur.running) return;
+            if (sessionId != null && !sessionId.isEmpty() && !sessionId.equals(cur.sessionId)) return;
+            if (cur.backgrounded) {
+                updated = cur;
+            } else {
+                updated = copySnapshot(cur, cur.stageLabel, cur.accumulatedText, cur.isThinking, true, true, cur.orbStateName);
+                activeGeneration.set(updated);
+            }
+        }
+        notifyObserversUpdated(updated);
+        engageBgNotification(appCtxRef, updated, true);
+    }
+
+    public void attachSheetUi(String sessionId) {
+        final ActiveGenerationSnapshot updated;
+        synchronized (activeGenLock) {
+            ActiveGenerationSnapshot cur = activeGeneration.get();
+            if (cur == null || !cur.running) return;
+            if (sessionId != null && !sessionId.isEmpty() && !sessionId.equals(cur.sessionId)) return;
+            if (!cur.backgrounded) {
+                updated = cur;
+            } else {
+                updated = copySnapshot(cur, cur.stageLabel, cur.accumulatedText, cur.isThinking, true, false, cur.orbStateName);
+                activeGeneration.set(updated);
+            }
+        }
+        notifyObserversUpdated(updated);
+        if (safeIsAppInForeground()) {
+            releaseBgNotification(appCtxRef);
+        }
+    }
+
+    public void onAppPausedWhileGenerating(Context ctx) {
+        if (ctx != null) {
+            try {
+                Context app = ctx.getApplicationContext();
+                this.appCtxRef = app != null ? app : ctx;
+            } catch (Throwable ignored) {}
+        }
+        if (!busy.get()) return;
+        final ActiveGenerationSnapshot updated;
+        synchronized (activeGenLock) {
+            ActiveGenerationSnapshot cur = activeGeneration.get();
+            if (cur == null || !cur.running) return;
+            updated = cur.backgrounded
+                    ? cur
+                    : copySnapshot(cur, cur.stageLabel, cur.accumulatedText, cur.isThinking, true, true, cur.orbStateName);
+            activeGeneration.set(updated);
+        }
+        notifyObserversUpdated(updated);
+        engageBgNotification(ctx != null ? ctx : appCtxRef, updated, true);
+    }
+
+    public boolean markReplyPersisted(long reqId) {
+        if (reqId <= 0L) return false;
+        synchronized (persistedReplyReqIds) {
+            if (reqId < requestSeq.get() - 32L) {
+                return false;
+            }
+            if (persistedReplyReqIds.contains(reqId)) {
+                return false;
+            }
+            persistedReplyReqIds.add(reqId);
+            while (persistedReplyReqIds.size() > 32) {
+                Iterator<Long> it = persistedReplyReqIds.iterator();
+                if (it.hasNext()) {
+                    it.next();
+                    it.remove();
+                } else {
+                    break;
+                }
+            }
+            return true;
+        }
+    }
+
     public synchronized void clearHistory() {
         conversationMemory.clear();
+        nativeRenderedTurns.clear();
+        activeNativeSessionId = "";
+        activeNativeSysPrompt = "";
         lastReferencedChatTarget = "";
         clearNativeMemoryAsync();
     }
 
     public synchronized void setHistory(List<ColgramAiContextEngine.ConversationTurn> turns) {
+        applyHistoryLocked("", turns);
+    }
+
+    public synchronized void setHistoryForSession(String sessionId, List<ColgramAiContextEngine.ConversationTurn> turns) {
+        String normId = sessionId == null ? "" : sessionId.trim();
+        if (isGeneratingForSession(normId)) {
+            return;
+        }
+        if (!normId.isEmpty() && normId.equals(activeNativeSessionId) && historyMatches(conversationMemory, turns)) {
+            return;
+        }
+        applyHistoryLocked(normId, turns);
+    }
+
+    private void applyHistoryLocked(String sessionId, List<ColgramAiContextEngine.ConversationTurn> turns) {
         conversationMemory.clear();
+        nativeRenderedTurns.clear();
+        activeNativeSessionId = sessionId == null ? "" : sessionId;
+        activeNativeSysPrompt = "";
         lastReferencedChatTarget = "";
         if (turns != null) {
             int start = Math.max(0, turns.size() - MAX_MEMORY_TURNS);
@@ -280,6 +484,26 @@ public final class ColgramAiEngine {
             }
         }
         clearNativeMemoryAsync();
+    }
+
+    private static boolean historyMatches(
+            List<ColgramAiContextEngine.ConversationTurn> current,
+            List<ColgramAiContextEngine.ConversationTurn> incoming
+    ) {
+        int inSize = incoming == null ? 0 : incoming.size();
+        int inStart = Math.max(0, inSize - MAX_MEMORY_TURNS);
+        int trimmedSize = inSize - inStart;
+        if (current.size() != trimmedSize) return false;
+        for (int i = 0; i < trimmedSize; i++) {
+            ColgramAiContextEngine.ConversationTurn a = current.get(i);
+            ColgramAiContextEngine.ConversationTurn b = incoming.get(inStart + i);
+            if (a == null && b == null) continue;
+            if (a == null || b == null) return false;
+            if (!a.userQuery.equals(b.userQuery) || !a.assistantReply.equals(b.assistantReply)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private void clearNativeMemoryAsync() {
@@ -426,6 +650,7 @@ public final class ColgramAiEngine {
         final Context ctx = appCtx.getApplicationContext();
         this.appCtxRef = ctx;
         worker.execute(() -> {
+            warmingUp.set(true);
             try {
                 if (busy.get()) return;
                 ColgramAiModelManager.ResolvedModelPaths paths = ColgramAiModelManager.resolveActiveModel(ctx);
@@ -456,7 +681,7 @@ public final class ColgramAiEngine {
                 }
                 if (!busy.get() && modelLoaded) {
                     String baseSys = ColgramAiContextEngine.buildSystemPrompt(
-                            ColgramAiContextEngine.AssistantMode.CHAT, false, false, true);
+                            ColgramAiContextEngine.AssistantMode.CHAT, false, false, false);
                     try {
                         ColgramNativeLlama.nativeWarmUpPrompt(baseSys);
                     } catch (Throwable ignored) {}
@@ -464,6 +689,7 @@ public final class ColgramAiEngine {
                 }
             } catch (Throwable ignored) {
             } finally {
+                warmingUp.set(false);
                 warmUpQueued.set(false);
             }
         });
@@ -490,24 +716,45 @@ public final class ColgramAiEngine {
         final Context safeCtx = appCtx.getApplicationContext();
         this.appCtxRef = safeCtx;
         final long myReqId = requestSeq.incrementAndGet();
-        cancelCurrent();
+        if (busy.get()) {
+            cancelCurrent();
+        }
         mainHandler.removeCallbacks(idleUnloadTask);
+        final ActiveGenerationSnapshot initSnap = new ActiveGenerationSnapshot(
+                myReqId,
+                req.sessionId,
+                req.boundDialogId,
+                req.sessionTitle,
+                req.userQuery,
+                "Подготовка…",
+                "",
+                false,
+                true,
+                false,
+                System.currentTimeMillis(),
+                "THINKING");
+        synchronized (activeGenLock) {
+            activeGeneration.set(initSnap);
+        }
+        notifyObserversUpdated(initSnap);
 
         worker.execute(() -> {
             if (requestSeq.get() != myReqId) return;
             busy.set(true);
             cancelled.set(false);
             try {
-                executeInternal(appCtx.getApplicationContext(), req, listener, myReqId);
+                executeInternal(safeCtx, req, listener, myReqId);
             } catch (Throwable t) {
                 if (requestSeq.get() == myReqId) {
                     String msg = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
-                    postFor(myReqId, () -> listener.onError("Ошибка AI: " + msg));
+                    deliverError(safeCtx, req, listener, myReqId, "Ошибка AI: " + msg);
                 }
             } finally {
                 if (requestSeq.get() == myReqId) {
+                    finalizeActiveSnapshot(myReqId, null);
                     busy.set(false);
-                    scheduleIdleUnload(appCtx.getApplicationContext());
+                    releaseBgNotification(safeCtx);
+                    scheduleIdleUnload(safeCtx);
                 }
             }
         });
@@ -528,12 +775,12 @@ public final class ColgramAiEngine {
                 loadedModelKey = "";
                 loadedCtxBudget = 0;
             }
-            postFor(reqId, () -> listener.onStage(upgradeEmbedded ? "Обновление ядра Koliti…" : "Подготовка ядра Koliti…"));
+            emitStage(reqId, listener, upgradeEmbedded ? "Обновление ядра Koliti…" : "Подготовка ядра Koliti…");
             paths = ColgramAiModelManager.ensureEmbeddedReadySync(ctx, new ColgramAiModelManager.DownloadListener() {
                 @Override
                 public void onProgress(String phase, long downloadedBytes, long totalBytes, double speedMbPerSec) {
                     int pct = totalBytes > 0 ? (int) Math.min(100L, (downloadedBytes * 100L) / totalBytes) : 0;
-                    postFor(reqId, () -> listener.onStage(phase + " • " + pct + "%"));
+                    emitStage(reqId, listener, phase + " • " + pct + "%");
                 }
                 @Override
                 public void onComplete(boolean success, String message) {}
@@ -549,7 +796,7 @@ public final class ColgramAiEngine {
                 if (!direct.uiAction.isEmpty()) {
                     postFor(reqId, () -> listener.onDirectUiAction(direct.uiAction));
                 }
-                postFor(reqId, () -> listener.onFinished(direct.replyMessage, "Koliti • Управление Colgram", false));
+                deliverFinished(ctx, req, listener, reqId, direct.replyMessage, "Koliti • Управление Colgram", false, false);
                 return;
             }
         }
@@ -563,20 +810,20 @@ public final class ColgramAiEngine {
                 ColgramAiConfig.isWebSearchEnabled(ctx) || req.forceWebSearch
         );
         postFor(reqId, () -> listener.onPlanResolved(plan));
-        postFor(reqId, () -> listener.onStage(nativeAvailable ? "Koliti отвечает…" : plan.intentSummary));
+        emitStage(reqId, listener, nativeAvailable ? "Koliti отвечает…" : plan.intentSummary);
 
         // Only short-circuit bare ACTION labels if native neural model is absent.
         if (!nativeAvailable && plan.resolvedMode == ColgramAiContextEngine.AssistantMode.ACTION && !plan.inAppAction.isEmpty()) {
             String msg = plan.intentSummary;
             recordTurn(req.userQuery, msg);
-            postFor(reqId, () -> listener.onFinished(msg, "Koliti • Действие", false));
+            deliverFinished(ctx, req, listener, reqId, msg, "Koliti • Действие", false, false);
             return;
         }
 
         // 1. Live Web Search & Readable Excerpt Fetch (filtered & passed straight to Koliti)
         List<ColgramAiWebSearch.SearchHit> webHits = new ArrayList<>();
         if ((plan.shouldSearchWeb || req.forceWebSearch) && !cancelled.get()) {
-            postFor(reqId, () -> listener.onStage("Ищу и проверяю данные в сети…"));
+            emitStage(reqId, listener, "Ищу и проверяю данные в сети…");
             webHits = ColgramAiWebSearch.search(req.userQuery, 4, true);
             final List<ColgramAiWebSearch.SearchHit> hitsFinal = webHits;
             if (!hitsFinal.isEmpty()) {
@@ -584,7 +831,7 @@ public final class ColgramAiEngine {
             }
         }
         if (cancelled.get() || requestSeq.get() != reqId) {
-            postFor(reqId, () -> listener.onError("Отменено"));
+            deliverError(ctx, req, listener, reqId, "Отменено");
             return;
         }
 
@@ -600,11 +847,11 @@ public final class ColgramAiEngine {
         List<String> attachmentErrors = new ArrayList<>();
         boolean hasVideoGrid = false;
         if (!rawMedia.isEmpty()) {
-            postFor(reqId, () -> listener.onStage("Подготавливаю вложения…"));
+            emitStage(reqId, listener, "Подготавливаю вложения…");
             for (String rawPath : rawMedia) {
                 if (cancelled.get() || requestSeq.get() != reqId) {
                     if (requestSeq.get() == reqId) {
-                        postFor(reqId, () -> listener.onError("Отменено"));
+                        deliverError(ctx, req, listener, reqId, "Отменено");
                     }
                     return;
                 }
@@ -635,13 +882,13 @@ public final class ColgramAiEngine {
             }
         }
         if (cancelled.get() || requestSeq.get() != reqId) {
-            postFor(reqId, () -> listener.onError("Отменено"));
+            deliverError(ctx, req, listener, reqId, "Отменено");
             return;
         }
 
         if (!rawMedia.isEmpty() && processedImagePaths.isEmpty() && docTextSb.length() == 0 && !attachmentErrors.isEmpty()) {
             final String errText = String.join("\n", attachmentErrors);
-            postFor(reqId, () -> listener.onError(errText));
+            deliverError(ctx, req, listener, reqId, errText);
             return;
         }
 
@@ -649,9 +896,9 @@ public final class ColgramAiEngine {
         final boolean visionCapable = paths.hasVision() || bundledVisionAvailable;
         if (nativeAvailable && !processedImagePaths.isEmpty() && !visionCapable) {
             if (docTextSb.length() == 0) {
-                postFor(reqId, () -> listener.onError(
+                deliverError(ctx, req, listener, reqId,
                         "Модуль Vision для анализа фото, видео и PDF не установлен. "
-                                + "Откройте Koliti Studio и загрузите Vision-модуль для активной модели."));
+                                + "Откройте Koliti Studio и загрузите Vision-модуль для активной модели.");
                 return;
             }
             processedImagePaths.clear();
@@ -667,7 +914,7 @@ public final class ColgramAiEngine {
         long totalRamMb = queryTotalRamMb(ctx);
         boolean needsVision = !processedImagePaths.isEmpty() && visionCapable;
         if (nativeAvailable && needsVision && !paths.hasVision() && bundledVisionAvailable) {
-            postFor(reqId, () -> listener.onStage("Подготовка Vision-модуля…"));
+            emitStage(reqId, listener, "Подготовка Vision-модуля…");
             String lazyVis = ColgramAiModelManager.ensureLazyVisionExtracted(ctx);
             if (!lazyVis.isEmpty()) {
                 paths = paths.withMmprojPath(lazyVis);
@@ -733,18 +980,19 @@ public final class ColgramAiEngine {
             String reason = !ColgramNativeLlama.isLoaded()
                     ? (" (" + ColgramNativeLlama.getLoadError() + ")")
                     : (!paths.isReady() ? " (модель не распакована — проверьте память устройства)" : "");
-            postFor(reqId, () -> listener.onError("Локальное ядро Koliti не загружено" + reason + "."));
+            deliverError(ctx, req, listener, reqId, "Локальное ядро Koliti не загружено" + reason + ".");
             return;
         }
         recordTurn(req.userQuery, answer);
         final String finalAnswer = answer;
         final String finalFooter = plan.intentSummary + (webHits.isEmpty() ? "" : " • Источников: " + webHits.size());
-        postFor(reqId, () -> listener.onFinished(finalAnswer, finalFooter, false));
+        deliverFinished(ctx, req, listener, reqId, finalAnswer, finalFooter, false, false);
     }
 
     private static final class NativeRunState {
         String sysPrompt;
         String currentStepPrompt;
+        String initialStepPrompt = "";
         String[] imgArr;
         int baseMaxTokens;
         int thinkSoftLimit = -1;
@@ -756,8 +1004,14 @@ public final class ColgramAiEngine {
         boolean allowTools;
         boolean includeDirectory;
         boolean remoteTargetOverride;
+        boolean hadVision;
+        boolean hadToolActions;
+        boolean usedMultiStep;
+        boolean usedParrotRetry;
         String sessionId = "";
+        String rawFinalAnswerForCache = "";
         ColgramAiAgentTools.NaturalSendIntent naturalSend;
+        final List<String> initialHistoryPairs = new ArrayList<>();
         final List<String> agentLoopHistory = new ArrayList<>();
         final List<String> verifiedConfirmations = new ArrayList<>();
         String finalText = "";
@@ -767,6 +1021,7 @@ public final class ColgramAiEngine {
 
     private boolean ensureNativeModelInitialized(
             Context ctx,
+            Request req,
             ColgramAiModelManager.ResolvedModelPaths paths,
             int ctxBudget,
             boolean needsVision,
@@ -786,7 +1041,7 @@ public final class ColgramAiEngine {
             return true;
         }
 
-        postFor(reqId, () -> listener.onStage(needsVision ? "Подключаю модуль Vision…" : "Запуск Koliti Core…"));
+        emitStage(reqId, listener, needsVision ? "Подключаю модуль Vision…" : "Запуск Koliti Core…");
         String mmprojArg = (needsVision && paths.hasVision()) ? paths.mmprojPath : "";
         int rc = initNativeModelWithFallback(ctx, paths, mmprojArg, ctxBudget, threads, kvBits, flash);
         if (rc != 0) {
@@ -795,7 +1050,7 @@ public final class ColgramAiEngine {
             loadedModelKey = "";
             loadedCtxBudget = 0;
             String err = ColgramNativeLlama.nativeGetLastError();
-            postFor(reqId, () -> listener.onError("Не удалось загрузить Koliti Core: " + err));
+            deliverError(ctx, req, listener, reqId, "Не удалось загрузить Koliti Core: " + err);
             return false;
         }
         modelLoaded = true;
@@ -848,11 +1103,14 @@ public final class ColgramAiEngine {
 
         boolean isSongAsk = !st.remoteTargetOverride && !effectiveLocalDraft
                 && ColgramKolitiVoice.isSingSongRequest(req.userQuery);
-        // Keep system prompt + tool guide byte-identical in standard chat mode so KV prefix stays 100% cached.
+        // Compact persona by default (~95 tok); inject tool guide (~340 tok) only when tools/chat/draft are relevant.
         boolean standardChatMode = plan.resolvedMode != ColgramAiContextEngine.AssistantMode.PLUGIN;
+        boolean needToolGuide = standardChatMode && (st.remoteTargetOverride || effectiveLocalDraft || isSongAsk
+                || st.includeDirectory || hasChatCtx || ColgramAiAgentTools.queryAllowsToolCalls(req.userQuery));
         st.allowTools = standardChatMode;
+        st.hadVision = !processedImagePaths.isEmpty();
         st.sessionId = req.sessionId != null ? req.sessionId : "";
-        st.sysPrompt = ColgramAiContextEngine.buildSystemPrompt(plan.resolvedMode, hasChatCtx, hasWebCtx, standardChatMode);
+        st.sysPrompt = ColgramAiContextEngine.buildSystemPrompt(plan.resolvedMode, hasChatCtx, hasWebCtx, needToolGuide);
         String memoryBlock = "";
         if (ColgramAiConfig.isLongTermMemoryEnabled(ctx)) {
             ColgramAiMemoryStore.captureExplicitCue(ctx, req.userQuery);
@@ -879,20 +1137,50 @@ public final class ColgramAiEngine {
         st.currentStepPrompt = ColgramAiContextEngine.buildUserPrompt(
                 effectiveQuery, req.activeChatTitle, activeBlock, crossBlock, webBlock,
                 dirForPrompt, docBlock, memoryBlock, processedImagePaths.size(), hasVideoGrid, null);
+        st.initialStepPrompt = st.currentStepPrompt;
 
-        String[] baseHistoryPairs = plan.resolvedMode == ColgramAiContextEngine.AssistantMode.PLUGIN
-                ? null
-                : ColgramAiContextEngine.buildCleanHistoryPairs(history, req.userQuery);
-        if (baseHistoryPairs == null && !history.isEmpty()) {
-            try {
-                ColgramNativeLlama.nativeClearMemory();
-            } catch (Throwable ignored) {}
+        List<ColgramAiContextEngine.ConversationTurn> nativeReuse = null;
+        synchronized (this) {
+            if (!st.sessionId.isEmpty() && !st.sessionId.equals(activeNativeSessionId)) {
+                nativeRenderedTurns.clear();
+                activeNativeSysPrompt = "";
+                activeNativeSessionId = st.sessionId;
+            }
+            if (plan.resolvedMode != ColgramAiContextEngine.AssistantMode.PLUGIN
+                    && !st.sessionId.isEmpty()
+                    && st.sessionId.equals(activeNativeSessionId)
+                    && !nativeRenderedTurns.isEmpty()
+                    && nativeRenderedTurns.size() <= history.size()
+                    && st.sysPrompt.equals(activeNativeSysPrompt)) {
+                nativeReuse = new ArrayList<>(nativeRenderedTurns);
+            }
         }
-        if (baseHistoryPairs != null) {
-            for (String hp : baseHistoryPairs) {
-                st.agentLoopHistory.add(processedImagePaths.isEmpty()
-                        ? hp
-                        : ColgramAiContextEngine.sanitizeMediaMarker(hp));
+        if (nativeReuse != null) {
+            for (ColgramAiContextEngine.ConversationTurn t : nativeReuse) {
+                String u = processedImagePaths.isEmpty() ? t.userQuery : ColgramAiContextEngine.sanitizeMediaMarker(t.userQuery);
+                String a = processedImagePaths.isEmpty() ? t.assistantReply : ColgramAiContextEngine.sanitizeMediaMarker(t.assistantReply);
+                st.agentLoopHistory.add(u);
+                st.agentLoopHistory.add(a);
+                st.initialHistoryPairs.add(u);
+                st.initialHistoryPairs.add(a);
+            }
+        } else {
+            String[] baseHistoryPairs = plan.resolvedMode == ColgramAiContextEngine.AssistantMode.PLUGIN
+                    ? null
+                    : ColgramAiContextEngine.buildCleanHistoryPairs(history, req.userQuery);
+            if (baseHistoryPairs == null && !history.isEmpty()) {
+                try {
+                    ColgramNativeLlama.nativeClearMemory();
+                } catch (Throwable ignored) {}
+            }
+            if (baseHistoryPairs != null) {
+                for (String hp : baseHistoryPairs) {
+                    String s = processedImagePaths.isEmpty()
+                            ? hp
+                            : ColgramAiContextEngine.sanitizeMediaMarker(hp);
+                    st.agentLoopHistory.add(s);
+                    st.initialHistoryPairs.add(s);
+                }
             }
         }
 
@@ -936,6 +1224,9 @@ public final class ColgramAiEngine {
             NativeRunState st,
             int step
     ) {
+        if (step > 0) {
+            st.usedMultiStep = true;
+        }
         boolean useThinkingThisStep = (step == 0) && st.baseNativeThinking;
         String[] stepHistory = st.agentLoopHistory.isEmpty() ? null : st.agentLoopHistory.toArray(new String[0]);
         String[] stepImgs = (step == 0) ? st.imgArr : null;
@@ -958,43 +1249,55 @@ public final class ColgramAiEngine {
         int hardLim = useThinkingThisStep ? st.thinkHardLimit : -1;
 
         final boolean[] streamedVisibleThisStep = {false};
-        String stepRaw = runNativeGenerationStep(
+        String effectiveStepRaw = runNativeGenerationStep(
                 reqId, st.sessionId, st.sysPrompt, stepHistory, st.currentStepPrompt, stepImgs,
                 stepMaxTokens, softLim, hardLim, temp, topP, 100, useThinkingThisStep, st.showThinking,
                 listener, streamedVisibleThisStep);
+        boolean effectiveUsedThinking = useThinkingThisStep;
         if (cancelled.get() || requestSeq.get() != reqId) {
             if (requestSeq.get() == reqId) {
-                String partialClean = stepRaw == null ? ""
+                String partialClean = effectiveStepRaw == null ? ""
                         : ColgramAiAgentTools.stripToolTags(
-                                ColgramAiContextEngine.stripThinkingTags(stepRaw, st.showThinking, useThinkingThisStep));
+                                ColgramAiContextEngine.stripThinkingTags(effectiveStepRaw, st.showThinking, useThinkingThisStep));
+                synchronized (this) {
+                    nativeRenderedTurns.clear();
+                    activeNativeSysPrompt = "";
+                }
                 if (!partialClean.isEmpty()) {
                     recordTurn(req.userQuery, partialClean);
-                    postFor(reqId, () -> listener.onFinished(partialClean, "Koliti • Остановлено", true));
+                    deliverFinished(ctx, req, listener, reqId, partialClean, "Koliti • Остановлено", true, true);
                 } else {
-                    postFor(reqId, () -> listener.onError("Генерация остановлена"));
+                    deliverError(ctx, req, listener, reqId, "Генерация остановлена");
                 }
             }
             st.aborted = true;
             return false;
         }
-        if (stepRaw == null) {
+        if (effectiveStepRaw == null) {
             String err = ColgramNativeLlama.nativeGetLastError();
-            postFor(reqId, () -> listener.onError("Ошибка генерации: " + err));
+            synchronized (this) {
+                nativeRenderedTurns.clear();
+                activeNativeSysPrompt = "";
+            }
+            deliverError(ctx, req, listener, reqId, "Ошибка генерации: " + err);
             st.aborted = true;
             return false;
         }
 
-        String stepText = ColgramAiContextEngine.stripThinkingTags(stepRaw, st.showThinking, useThinkingThisStep);
+        String stepText = ColgramAiContextEngine.stripThinkingTags(effectiveStepRaw, st.showThinking, useThinkingThisStep);
         if (step == 0 && stepText.isEmpty() && useThinkingThisStep && !cancelled.get()) {
             String retryRaw = runNativeGenerationStep(
                     reqId, st.sessionId, st.sysPrompt, stepHistory, st.currentStepPrompt, stepImgs,
                     640, -1, -1, st.strictGrounded ? Math.min(clampedUserTemp, 0.40f) : clampedUserTemp,
                     0.88f, 100, false, st.showThinking, listener, streamedVisibleThisStep);
             if (!cancelled.get() && retryRaw != null) {
+                effectiveStepRaw = retryRaw;
+                effectiveUsedThinking = false;
                 stepText = ColgramAiContextEngine.stripThinkingTags(retryRaw, st.showThinking, false);
             }
         }
         if (step == 0 && !cancelled.get() && ColgramAiContextEngine.isParrotRepeatOfHistory(stepText, req.userQuery, history)) {
+            st.usedParrotRetry = true;
             try {
                 ColgramNativeLlama.nativeClearMemory();
             } catch (Throwable ignored) {}
@@ -1004,13 +1307,21 @@ public final class ColgramAiEngine {
                     0.90f, 100, false, st.showThinking, listener, streamedVisibleThisStep);
             if (!cancelled.get() && retryRaw != null) {
                 String retried = ColgramAiContextEngine.stripThinkingTags(retryRaw, st.showThinking, false);
-                if (!retried.isEmpty()) stepText = retried;
+                if (!retried.isEmpty()) {
+                    effectiveStepRaw = retryRaw;
+                    effectiveUsedThinking = false;
+                    stepText = retried;
+                }
             }
         }
 
         if (stepText.isEmpty()) {
             if (step == 0) {
-                postFor(reqId, () -> listener.onError("Модель вернула пустой ответ — попробуй переформулировать запрос."));
+                synchronized (this) {
+                    nativeRenderedTurns.clear();
+                    activeNativeSysPrompt = "";
+                }
+                deliverError(ctx, req, listener, reqId, "Модель вернула пустой ответ — попробуй переформулировать запрос.");
                 st.aborted = true;
             }
             return false;
@@ -1019,12 +1330,16 @@ public final class ColgramAiEngine {
         List<String> toolActions = st.allowTools
                 ? ColgramAiAgentTools.extractToolActions(stepText)
                 : java.util.Collections.emptyList();
+        if (!toolActions.isEmpty()) {
+            st.hadToolActions = true;
+        }
         String visibleProse = ColgramAiAgentTools.stripToolTags(stepText);
 
         if (toolActions.isEmpty() && st.remoteTargetOverride
                 && ColgramAiAgentTools.looksLikeOfflineOrCannotSendRefusal(visibleProse)
                 && step < MAX_AGENT_STEPS - 1) {
-            postFor(reqId, () -> listener.onStage("Уточняю отправку в «" + st.naturalSend.target + "»…"));
+            emitStage(reqId, listener, "Уточняю отправку в «" + st.naturalSend.target + "»…");
+            st.usedMultiStep = true;
             st.agentLoopHistory.add(st.currentStepPrompt);
             st.agentLoopHistory.add(stepText);
             st.currentStepPrompt = "В Telegram сообщения доставляются собеседнику даже если он не в сети. "
@@ -1075,16 +1390,18 @@ public final class ColgramAiEngine {
             }
 
             if (needsNextLlmTurn && step < MAX_AGENT_STEPS - 1) {
+                st.usedMultiStep = true;
                 st.agentLoopHistory.add(st.currentStepPrompt);
                 st.agentLoopHistory.add(stepText);
                 st.currentStepPrompt = "Результат инструментов:\n" + observationsForNextTurn
                         + "\n\nИспользуй эти реальные данные, чтобы дать точный финальный ответ пользователю"
                         + " (или выполни действие через [[TOOL:...]], если задача ещё не завершена).";
-                postFor(reqId, () -> listener.onStage("Koliti анализирует данные…"));
+                emitStage(reqId, listener, "Koliti анализирует данные…");
                 return true;
             }
         }
 
+        st.rawFinalAnswerForCache = ColgramAiContextEngine.stripThinkingTags(effectiveStepRaw, false, effectiveUsedThinking);
         st.finalText = visibleProse;
         return false;
     }
@@ -1107,10 +1424,10 @@ public final class ColgramAiEngine {
             String verifiedMath,
             List<ColgramAiContextEngine.ConversationTurn> history
     ) {
-        if (!ensureNativeModelInitialized(ctx, paths, ctxBudget, needsVision, listener, reqId)) {
+        if (!ensureNativeModelInitialized(ctx, req, paths, ctxBudget, needsVision, listener, reqId)) {
             return;
         }
-        postFor(reqId, () -> listener.onStage("Koliti отвечает…"));
+        emitStage(reqId, listener, "Koliti отвечает…");
         NativeRunState st = buildNativeRunState(
                 ctx, req, plan, processedImagePaths, hasVideoGrid,
                 activeBlock, crossBlock, webBlock, docBlock, verifiedMath, history);
@@ -1152,10 +1469,38 @@ public final class ColgramAiEngine {
             }
         }
         recordTurn(req.userQuery, finalText);
+        synchronized (this) {
+            if (!st.usedMultiStep
+                    && !st.hadVision
+                    && !st.hadToolActions
+                    && plan.resolvedMode != ColgramAiContextEngine.AssistantMode.PLUGIN
+                    && !st.sessionId.isEmpty()
+                    && !st.rawFinalAnswerForCache.isEmpty()) {
+                nativeRenderedTurns.clear();
+                if (!st.usedParrotRetry) {
+                    for (int i = 0; i + 1 < st.initialHistoryPairs.size(); i += 2) {
+                        nativeRenderedTurns.add(new ColgramAiContextEngine.ConversationTurn(
+                                st.initialHistoryPairs.get(i),
+                                st.initialHistoryPairs.get(i + 1)));
+                    }
+                }
+                nativeRenderedTurns.add(new ColgramAiContextEngine.ConversationTurn(
+                        st.initialStepPrompt,
+                        st.rawFinalAnswerForCache));
+                while (nativeRenderedTurns.size() > MAX_MEMORY_TURNS) {
+                    nativeRenderedTurns.remove(0);
+                }
+                activeNativeSessionId = st.sessionId;
+                activeNativeSysPrompt = st.sysPrompt;
+            } else {
+                nativeRenderedTurns.clear();
+                activeNativeSysPrompt = "";
+            }
+        }
         String timings = ColgramNativeLlama.nativeGetLastTimings();
         String footer = paths.displayName + (timings.isEmpty() ? "" : " • " + timings);
         final String outFinal = finalText;
-        postFor(reqId, () -> listener.onFinished(outFinal, footer, true));
+        deliverFinished(ctx, req, listener, reqId, outFinal, footer, true, false);
     }
 
     private boolean runFallbackActionSafetyNet(
@@ -1265,7 +1610,14 @@ public final class ColgramAiEngine {
             if (cancelled.get() || requestSeq.get() != reqId) return;
             StreamDelta snap = pendingDelta.getAndSet(null);
             if (snap != null) {
-                listener.onTokenDelta(snap.text, snap.thinking);
+                ActiveGenerationSnapshot updated = updateActiveSnapshotText(reqId, snap.text, snap.thinking);
+                try {
+                    listener.onTokenDelta(snap.text, snap.thinking);
+                } catch (Throwable ignored) {}
+                if (updated != null) {
+                    notifyObserversUpdatedNow(updated);
+                    engageBgNotification(appCtxRef, updated, false);
+                }
             }
         };
 
@@ -1292,9 +1644,9 @@ public final class ColgramAiEngine {
                     if (cancelled.get() || requestSeq.get() != reqId) return false;
                     rawAccum.append(piece);
                     long now = System.currentTimeMillis();
-                    // Emit token #1 immediately (0ms wait) and coalesce subsequent UI ticks at ~50ms
-                    // so mainHandler never backs up and native decode never stalls!
-                    if (lastEmit[0] == 0L || now - lastEmit[0] >= 50L) {
+                    // Emit token #1 immediately (0ms wait) and coalesce subsequent UI ticks at ~24ms
+                    // so streaming feels instant while mainHandler never backs up!
+                    if (lastEmit[0] == 0L || now - lastEmit[0] >= 24L) {
                         lastEmit[0] = now;
                         int rawLen = rawAccum.length();
                         int scanFrom = Math.max(0, scanState[0] - 8);
@@ -1321,13 +1673,13 @@ public final class ColgramAiEngine {
                         if (thinkingNow && !showThinking) {
                             if (!announcedThinking[0]) {
                                 announcedThinking[0] = true;
-                                postFor(reqId, () -> listener.onStage("Размышляю…"));
+                                emitStage(reqId, listener, "Размышляю…");
                             }
                             return true;
                         }
                         if (!thinkingNow && announcedThinking[0] && !announcedAnswering[0]) {
                             announcedAnswering[0] = true;
-                            postFor(reqId, () -> listener.onStage("Koliti отвечает…"));
+                            emitStage(reqId, listener, "Koliti отвечает…");
                         }
 
                         String baseVisible;
@@ -1429,7 +1781,7 @@ public final class ColgramAiEngine {
         if (ta.startsWith("WEB_SEARCH:")) {
             String query = ta.substring("WEB_SEARCH:".length()).trim();
             if (query.isEmpty()) return null;
-            postFor(reqId, () -> listener.onStage("Ищу в сети: " + query + "…"));
+            emitStage(reqId, listener, "Ищу в сети: " + query + "…");
             List<ColgramAiWebSearch.SearchHit> hits = ColgramAiWebSearch.search(query, 4, true);
             if (!hits.isEmpty()) {
                 postFor(reqId, () -> listener.onWebHits(hits));
@@ -1441,7 +1793,7 @@ public final class ColgramAiEngine {
         if (ta.startsWith("FETCH_URL:")) {
             String url = ta.substring("FETCH_URL:".length()).trim();
             if (url.isEmpty()) return null;
-            postFor(reqId, () -> listener.onStage("Читаю страницу…"));
+            emitStage(reqId, listener, "Читаю страницу…");
             String summary = ColgramAiWebSearch.fetchUrlReadableSummary(url, 2400);
             return new ToolResult(!summary.isEmpty(), true, false, "FETCH_URL", "",
                     summary.isEmpty() ? "Не удалось безопасно прочитать указанный URL." : summary);
@@ -1467,7 +1819,7 @@ public final class ColgramAiEngine {
         if (ta.startsWith("SEARCH_MESSAGES:")) {
             String p = ta.substring("SEARCH_MESSAGES:".length());
             String qTxt = p.contains("|") ? p.substring(0, p.indexOf('|')).trim() : p.trim();
-            postFor(reqId, () -> listener.onStage("Ищу в сообщениях: " + qTxt + "…"));
+            emitStage(reqId, listener, "Ищу в сообщениях: " + qTxt + "…");
         }
         if ("GET_SETTINGS".equals(ta)) {
             return new ToolResult(true, true, false, "GET_SETTINGS", "",
@@ -1492,17 +1844,17 @@ public final class ColgramAiEngine {
         if (ta.startsWith("READ_CHAT:")) {
             String p = ta.substring("READ_CHAT:".length());
             String tName = p.contains("|") ? p.substring(0, p.indexOf('|')).trim() : p.trim();
-            postFor(reqId, () -> listener.onStage("Читаю чат «" + tName + "»…"));
+            emitStage(reqId, listener, "Читаю чат «" + tName + "»…");
         } else if ("LIST_CHATS".equals(ta)) {
-            postFor(reqId, () -> listener.onStage("Проверяю список чатов…"));
+            emitStage(reqId, listener, "Проверяю список чатов…");
         } else if (ta.startsWith("SEND_TO_CHAT:")) {
             String p = ta.substring("SEND_TO_CHAT:".length());
             String tName = p.contains("|") ? p.substring(0, p.indexOf('|')).trim() : p.trim();
-            postFor(reqId, () -> listener.onStage("Отправляю сообщение в «" + tName + "»…"));
+            emitStage(reqId, listener, "Отправляю сообщение в «" + tName + "»…");
         } else if (ta.startsWith("DRAFT_TO_CHAT:")) {
             String p = ta.substring("DRAFT_TO_CHAT:".length());
             String tName = p.contains("|") ? p.substring(0, p.indexOf('|')).trim() : p.trim();
-            postFor(reqId, () -> listener.onStage("Подготавливаю черновик для «" + tName + "»…"));
+            emitStage(reqId, listener, "Подготавливаю черновик для «" + tName + "»…");
         }
         if (req.toolExecutor != null) {
             return req.toolExecutor.executeTool(ta);
@@ -1535,12 +1887,16 @@ public final class ColgramAiEngine {
     private int resolveEffectiveContext(Context ctx, long totalRamMb, int imageCount, int docChars) {
         int override = ColgramAiConfig.getContextSizeOverride(ctx);
         if (imageCount > 0 || docChars > 2000) {
-            return computeVisionContextBudget(override, imageCount, docChars);
+            int visionBudget = computeVisionContextBudget(override, imageCount, docChars);
+            if (modelLoaded && loadedCtxBudget > 0) {
+                return Math.max(loadedCtxBudget, visionBudget);
+            }
+            return visionBudget;
         }
         if (override >= 1024) {
             return override;
         }
-        return ColgramAiModels.recommendContextForTotalRamMb(totalRamMb);
+        return Math.min(ColgramAiModels.recommendContextForTotalRamMb(totalRamMb), 4096);
     }
 
     private int resolveThreads(Context ctx) {
@@ -1565,8 +1921,232 @@ public final class ColgramAiEngine {
     private void scheduleIdleUnload(Context ctx) {
         int sec = ColgramAiConfig.getIdleUnloadSeconds(ctx);
         if (sec > 0 && modelLoaded) {
+            boolean fg = safeIsAppInForeground();
+            long delaySec = fg ? Math.max(sec, 240) : sec;
             mainHandler.removeCallbacks(idleUnloadTask);
-            mainHandler.postDelayed(idleUnloadTask, sec * 1000L);
+            mainHandler.postDelayed(idleUnloadTask, delaySec * 1000L);
+        }
+    }
+
+    public void scheduleBackgroundGraceUnload(long graceMs) {
+        if (modelLoaded && !busy.get()) {
+            long delay = Math.max(5_000L, graceMs);
+            mainHandler.removeCallbacks(idleUnloadTask);
+            mainHandler.postDelayed(idleUnloadTask, delay);
+        }
+    }
+
+    private static ActiveGenerationSnapshot copySnapshot(
+            ActiveGenerationSnapshot base,
+            String stageLabel,
+            String accumulatedText,
+            boolean isThinking,
+            boolean running,
+            boolean backgrounded,
+            String orbStateName
+    ) {
+        return new ActiveGenerationSnapshot(
+                base.reqId,
+                base.sessionId,
+                base.boundDialogId,
+                base.sessionTitle,
+                base.userQuery,
+                stageLabel,
+                accumulatedText,
+                isThinking,
+                running,
+                backgrounded,
+                base.startedAtMs,
+                orbStateName);
+    }
+
+    private static String resolveOrbStateForStage(String stageLabel, boolean thinking, boolean running) {
+        if (!running) return "IDLE";
+        if (stageLabel != null) {
+            if (stageLabel.contains("Ищу") || stageLabel.contains("Читаю страницу")) return "SEARCHING";
+            if (stageLabel.contains("Vision") || stageLabel.contains("вложения") || stageLabel.contains("изображ")) return "VISION";
+        }
+        return thinking ? "THINKING" : "THINKING";
+    }
+
+    private static String buildBgTitle(ActiveGenerationSnapshot snap) {
+        if (snap != null && snap.sessionTitle != null && !snap.sessionTitle.trim().isEmpty()) {
+            return "Koliti · " + snap.sessionTitle.trim();
+        }
+        return "Koliti готовит ответ";
+    }
+
+    private static String buildBgDetail(ActiveGenerationSnapshot snap) {
+        if (snap == null) return "Генерация ответа…";
+        if (snap.accumulatedText != null && !snap.accumulatedText.isEmpty() && !snap.isThinking) {
+            return "Печатает ответ (" + snap.accumulatedText.length() + " симв.)…";
+        }
+        if (snap.stageLabel != null && !snap.stageLabel.isEmpty()) {
+            return snap.stageLabel;
+        }
+        return "Думает…";
+    }
+
+    private static String buildNotificationPreview(String text) {
+        if (text == null) return "";
+        String clean = text.replaceAll("\\s+", " ").trim();
+        return clean.length() <= 160 ? clean : clean.substring(0, 159).trim() + "…";
+    }
+
+    private static boolean safeIsAppInForeground() {
+        try {
+            return ColgramUiBridge.isAppInForeground();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private void engageBgNotification(Context ctx, ActiveGenerationSnapshot snap, boolean force) {
+        if (snap == null || !snap.running || !snap.backgrounded) return;
+        long now = System.currentTimeMillis();
+        long prev = lastBgNotifUpdateMs.get();
+        if (!force && now - prev < 1500L) return;
+        if (!force && !lastBgNotifUpdateMs.compareAndSet(prev, now)) return;
+        if (force) lastBgNotifUpdateMs.set(now);
+        Context target = ctx != null ? ctx : appCtxRef;
+        try {
+            ColgramForegroundService.updateKolitiNotification(
+                    target, true, buildBgTitle(snap), buildBgDetail(snap), this::cancelCurrent);
+        } catch (Throwable ignored) {}
+    }
+
+    private void releaseBgNotification(Context ctx) {
+        lastBgNotifUpdateMs.set(0L);
+        Context target = ctx != null ? ctx : appCtxRef;
+        try {
+            ColgramForegroundService.updateKolitiNotification(target, false, null, null, null);
+        } catch (Throwable ignored) {}
+    }
+
+    private ActiveGenerationSnapshot updateActiveSnapshotText(long reqId, String accumulatedText, boolean isThinking) {
+        synchronized (activeGenLock) {
+            ActiveGenerationSnapshot cur = activeGeneration.get();
+            if (cur == null || cur.reqId != reqId || !cur.running) return null;
+            String orb = resolveOrbStateForStage(cur.stageLabel, isThinking, true);
+            ActiveGenerationSnapshot updated = copySnapshot(
+                    cur, cur.stageLabel, accumulatedText, isThinking, true, cur.backgrounded, orb);
+            activeGeneration.set(updated);
+            return updated;
+        }
+    }
+
+    private boolean finalizeActiveSnapshot(long reqId, String finalText) {
+        final ActiveGenerationSnapshot updated;
+        final boolean wasBackgrounded;
+        synchronized (activeGenLock) {
+            ActiveGenerationSnapshot cur = activeGeneration.get();
+            if (cur == null || cur.reqId != reqId || !cur.running) {
+                return cur != null && cur.reqId == reqId && cur.backgrounded;
+            }
+            wasBackgrounded = cur.backgrounded;
+            String textOut = finalText != null ? finalText : cur.accumulatedText;
+            updated = copySnapshot(cur, "", textOut, false, false, cur.backgrounded, "IDLE");
+            activeGeneration.set(updated);
+        }
+        notifyObserversUpdated(updated);
+        return wasBackgrounded;
+    }
+
+    private void emitStage(long reqId, ResponseListener listener, String stageLabel) {
+        ActiveGenerationSnapshot updated = null;
+        synchronized (activeGenLock) {
+            ActiveGenerationSnapshot cur = activeGeneration.get();
+            if (cur != null && cur.reqId == reqId && cur.running) {
+                String orb = resolveOrbStateForStage(stageLabel, cur.isThinking, true);
+                updated = copySnapshot(cur, stageLabel, cur.accumulatedText, cur.isThinking, true, cur.backgrounded, orb);
+                activeGeneration.set(updated);
+            }
+        }
+        final ActiveGenerationSnapshot snapForUi = updated;
+        postFor(reqId, () -> {
+            listener.onStage(stageLabel);
+            if (snapForUi != null) {
+                notifyObserversUpdatedNow(snapForUi);
+            }
+        });
+        if (updated != null) {
+            engageBgNotification(appCtxRef, updated, false);
+        }
+    }
+
+    private void deliverFinished(
+            Context ctx,
+            Request req,
+            ResponseListener listener,
+            long reqId,
+            String outFinal,
+            String footer,
+            boolean usedLocalModel,
+            boolean stoppedByUser
+    ) {
+        final boolean wasBackgrounded = finalizeActiveSnapshot(reqId, outFinal);
+        final Context notifCtx = ctx != null ? ctx : appCtxRef;
+        postFor(reqId, () -> {
+            try {
+                listener.onFinished(outFinal, footer, usedLocalModel);
+            } catch (Throwable ignored) {}
+            if (markReplyPersisted(reqId)
+                    && outFinal != null && !outFinal.trim().isEmpty()
+                    && req.sessionId != null && !req.sessionId.isEmpty()) {
+                ColgramAiChatStore.appendMessage(req.sessionId, "assistant", outFinal, footer);
+                ColgramAiChatStore.flushPendingSavesAsync();
+                if (wasBackgrounded && !stoppedByUser) {
+                    ColgramAiChatStore.markSessionUnread(req.sessionId);
+                    String title = (req.sessionTitle != null && !req.sessionTitle.trim().isEmpty())
+                            ? req.sessionTitle.trim() : "Koliti";
+                    String preview = buildNotificationPreview(outFinal);
+                    try {
+                        ColgramNotificationCenter.notifyKolitiReply(
+                                notifCtx, req.sessionId, req.boundDialogId, title, preview);
+                    } catch (Throwable ignored) {}
+                }
+            }
+            for (GenerationObserver obs : generationObservers) {
+                try {
+                    obs.onGenerationCompleted(
+                            req.sessionId, req.boundDialogId, req.sessionTitle, req.userQuery,
+                            outFinal, footer, stoppedByUser, wasBackgrounded);
+                } catch (Throwable ignored) {}
+            }
+        });
+    }
+
+    private void deliverError(
+            Context ctx,
+            Request req,
+            ResponseListener listener,
+            long reqId,
+            String errorMessage
+    ) {
+        final boolean wasBackgrounded = finalizeActiveSnapshot(reqId, null);
+        postFor(reqId, () -> {
+            try {
+                listener.onError(errorMessage);
+            } catch (Throwable ignored) {}
+            for (GenerationObserver obs : generationObservers) {
+                try {
+                    obs.onGenerationFailed(req.sessionId, req.boundDialogId, errorMessage, wasBackgrounded);
+                } catch (Throwable ignored) {}
+            }
+        });
+    }
+
+    private void notifyObserversUpdated(ActiveGenerationSnapshot snap) {
+        if (snap == null || generationObservers.isEmpty()) return;
+        mainHandler.post(() -> notifyObserversUpdatedNow(snap));
+    }
+
+    private void notifyObserversUpdatedNow(ActiveGenerationSnapshot snap) {
+        if (snap == null || generationObservers.isEmpty()) return;
+        for (GenerationObserver obs : generationObservers) {
+            try {
+                obs.onGenerationUpdated(snap);
+            } catch (Throwable ignored) {}
         }
     }
 

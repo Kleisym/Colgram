@@ -39,6 +39,10 @@ public final class ColgramNotificationCenter {
     public static final String CHANNEL_DEFAULT = "colgram_smart_default";
     public static final String CHANNEL_SILENT = "colgram_smart_silent";
     public static final String GROUP_KEY = "org.colgram.SMART_EVENTS";
+    public static final String EXTRA_OPEN_KOLITI = "colgram_open_koliti";
+    public static final String EXTRA_KOLITI_SESSION_ID = "colgram_koliti_session_id";
+    public static final String EXTRA_KOLITI_DIALOG_ID = "colgram_koliti_dialog_id";
+    public static final int KOLITI_REPLY_NOTIFY_ID = 772901;
 
     private static final int SUMMARY_NOTIFICATION_ID = 77200;
     private static final int EVENT_NOTIFICATION_ID_BASE = 77201;
@@ -514,6 +518,113 @@ public final class ColgramNotificationCenter {
                     effectiveSound,
                     effectiveVib,
                     appLocked);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /**
+     * Posts a local notification when Koliti completes a background reply. Mirrors
+     * {@link #notifyVipPresence} by bypassing {@code masterEnabled == false} while honoring
+     * OS notification permission, quiet hours, and passcode/secret-chat redaction.
+     */
+    public static void notifyKolitiReply(
+            Context ctx,
+            String sessionId,
+            long boundDialogId,
+            String title,
+            String preview) {
+        try {
+            Context resolved = resolveContext(ctx);
+            if (resolved == null) return;
+            try {
+                ColgramNotificationPrefs.init(resolved);
+            } catch (Throwable ignored) {}
+            if (!areAndroidNotificationsEnabled(resolved) || !hasPostNotificationsPermission(resolved)) {
+                return;
+            }
+            int hourOfDay = Calendar.getInstance().get(Calendar.HOUR_OF_DAY);
+            boolean inQuiet = ColgramNotificationPrefs.isInQuietHours(
+                    hourOfDay,
+                    ColgramNotificationPrefs.isQuietHoursEnabled(),
+                    ColgramNotificationPrefs.getQuietStartHour(),
+                    ColgramNotificationPrefs.getQuietEndHour());
+            if (inQuiet && ColgramNotificationPrefs.isQuietSuppressCompletely()) {
+                return;
+            }
+            int effectiveStyle = inQuiet
+                    ? ColgramNotificationPrefs.STYLE_SILENT
+                    : ColgramNotificationPrefs.STYLE_DEFAULT;
+            boolean effectiveSound = !inQuiet && ColgramNotificationPrefs.isSoundEnabled();
+            int effectiveVib = !inQuiet
+                    ? ColgramNotificationPrefs.getVibrationMode()
+                    : ColgramNotificationPrefs.VIBRATION_OFF;
+
+            boolean appLocked = isAppPasscodeLocked();
+            boolean encrypted = isEncryptedDialog(boundDialogId);
+            String cleanTitle = cleanText(title);
+            if (cleanTitle.isEmpty()) cleanTitle = "Колити";
+            String cleanPreview = cleanText(preview);
+            if (cleanPreview.isEmpty()) cleanPreview = "Ответ готов";
+            String[] safePair = redactForPrivacy(boundDialogId, cleanTitle, cleanPreview, appLocked);
+            String finalTitle = (appLocked || encrypted) ? "Колити" : safePair[0];
+            String finalBody = (appLocked || encrypted) ? "Ответ готов" : safePair[1];
+
+            NotificationManager nm = (NotificationManager) resolved.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null) return;
+            if (Build.VERSION.SDK_INT >= 26) {
+                ensureBaseChannels(resolved);
+            }
+
+            Intent open = new Intent();
+            open.setClassName(resolved.getPackageName(), "org.telegram.ui.LaunchActivity");
+            open.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            open.putExtra(EXTRA_OPEN_KOLITI, true);
+            if (sessionId != null && !sessionId.isEmpty()) {
+                open.putExtra(EXTRA_KOLITI_SESSION_ID, sessionId);
+            }
+            open.putExtra(EXTRA_KOLITI_DIALOG_ID, boundDialogId);
+
+            PendingIntent contentIntent = null;
+            try {
+                int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+                if (Build.VERSION.SDK_INT >= 23) {
+                    piFlags |= PendingIntent.FLAG_IMMUTABLE;
+                }
+                contentIntent = PendingIntent.getActivity(resolved, KOLITI_REPLY_NOTIFY_ID, open, piFlags);
+            } catch (Throwable ignored) {}
+
+            int smallIcon = resolveSmallIcon(resolved);
+            Notification.Builder builder = createBuilder(resolved, CHANNEL_DEFAULT);
+            builder.setSmallIcon(smallIcon)
+                    .setContentTitle(finalTitle)
+                    .setContentText(finalBody)
+                    .setAutoCancel(true)
+                    .setWhen(System.currentTimeMillis())
+                    .setShowWhen(true)
+                    .setCategory(Notification.CATEGORY_STATUS)
+                    .setStyle(new Notification.BigTextStyle().bigText(finalBody));
+            if (contentIntent != null) {
+                builder.setContentIntent(contentIntent);
+            }
+            applyLegacyAlerting(builder, effectiveStyle, effectiveSound, effectiveVib);
+            int lockscreenMode = (appLocked || encrypted)
+                    ? ColgramNotificationPrefs.LOCKSCREEN_HIDDEN
+                    : ColgramNotificationPrefs.getLockscreenMode();
+            applyLockscreenPrivacy(resolved, builder, CHANNEL_DEFAULT, smallIcon, finalTitle, finalBody, lockscreenMode);
+            nm.notify(KOLITI_REPLY_NOTIFY_ID, builder.build());
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** Dismisses any active Koliti completed-reply notification safely. */
+    public static void cancelKolitiReplyNotification(Context ctx) {
+        try {
+            Context resolved = resolveContext(ctx);
+            if (resolved == null) return;
+            NotificationManager nm = (NotificationManager) resolved.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null) {
+                nm.cancel(KOLITI_REPLY_NOTIFY_ID);
+            }
         } catch (Throwable ignored) {
         }
     }

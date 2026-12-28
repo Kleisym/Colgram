@@ -61,9 +61,14 @@ public class ColgramForegroundService extends Service {
     private static final int NOTIFICATION_ID = 771001;
     public static final String ACTION_DOZE_KEEPALIVE = "org.colgram.action.DOZE_KEEPALIVE";
     public static final String ACTION_PAUSE_BROADCAST = "org.colgram.action.PAUSE_BROADCAST";
+    public static final String ACTION_STOP_KOLITI = "org.colgram.action.STOP_KOLITI";
     static final String EXTRA_BOOT_ORIGIN = "colgram_boot_origin";
+    private static final String EXTRA_OPEN_KOLITI = "colgram_open_koliti";
     private static final int DOZE_KEEPALIVE_REQUEST_CODE = 771009;
     private static final int PAUSE_BROADCAST_REQUEST_CODE = 771011;
+    private static final int STOP_KOLITI_REQUEST_CODE = 771005;
+    private static final int OPEN_KOLITI_REQUEST_CODE = 771006;
+    private static final long KOLITI_WAKELOCK_MAX_MS = 240_000L;
     /** Bot Doze keepalive interval (15m, bot accounts only). */
     private static final long DOZE_KEEPALIVE_INTERVAL_MS = 900_000L;
     /** Always-background non-FGS Doze keepalive interval (30m, setAndAllowWhileIdle). */
@@ -207,6 +212,12 @@ public class ColgramForegroundService extends Service {
     private static volatile boolean broadcastNotificationActive = false;
     private static volatile String broadcastNotificationTitle = null;
     private static volatile String broadcastNotificationDetail = null;
+    private static volatile boolean kolitiNotificationActive = false;
+    private static volatile String kolitiNotificationTitle = null;
+    private static volatile String kolitiNotificationDetail = null;
+    private static volatile Runnable kolitiStopAction = null;
+    private static volatile PowerManager.WakeLock kolitiWakeLock = null;
+    private static final Object KOLITI_WL_LOCK = new Object();
     private static final ThreadLocal<android.content.BroadcastReceiver.PendingResult> PENDING_DOZE_RESULT =
             new ThreadLocal<>();
     private static volatile long lastDefenderSweepAtMs = 0L;
@@ -288,6 +299,11 @@ public class ColgramForegroundService extends Service {
         broadcastNotificationActive = false;
         broadcastNotificationTitle = null;
         broadcastNotificationDetail = null;
+        kolitiNotificationActive = false;
+        kolitiNotificationTitle = null;
+        kolitiNotificationDetail = null;
+        kolitiStopAction = null;
+        releaseKolitiWakeLock();
         synchronized (SMART_PULSE_LOCK) {
             smartPulsePrefsLoaded = false;
             smartPulseSilentDropStreak = 0;
@@ -448,9 +464,10 @@ public class ColgramForegroundService extends Service {
             ColgramConfig.init(app);
         } catch (Throwable ignored) {}
         final boolean pauseAction = intent != null && ACTION_PAUSE_BROADCAST.equals(intent.getAction());
+        final boolean stopKolitiAction = intent != null && ACTION_STOP_KOLITI.equals(intent.getAction());
         final String bootOrigin = intent != null ? intent.getStringExtra(EXTRA_BOOT_ORIGIN) : null;
         final boolean startStickyNullIntent = (intent == null);
-        if (!pauseAction && !shouldPinNotificationNow(app)) {
+        if (!pauseAction && !stopKolitiAction && !shouldPinNotificationNow(app)) {
             stopAndRemoveForeground(startId);
             return START_NOT_STICKY;
         }
@@ -464,6 +481,26 @@ public class ColgramForegroundService extends Service {
             ensureSmartPulseObserversRegistered(app);
             if (startStickyNullIntent) {
                 observeUnexpectedRestartIfNeeded(app, true);
+            }
+            if (stopKolitiAction) {
+                Runnable stopCb = kolitiStopAction;
+                kolitiStopAction = null;
+                kolitiNotificationActive = false;
+                kolitiNotificationTitle = null;
+                kolitiNotificationDetail = null;
+                releaseKolitiWakeLock();
+                if (stopCb != null) {
+                    try {
+                        stopCb.run();
+                    } catch (Throwable t) {
+                        Log.w(TAG, "koliti stop callback failed: " + t.getMessage());
+                    }
+                }
+                if (!shouldPinNotificationNow(app)) {
+                    stopAndRemoveForeground(startId);
+                    return;
+                }
+                refreshServiceNotification();
             }
             if (pauseAction) {
                 invokePauseOrStopBroadcastFromNotification();
@@ -527,6 +564,11 @@ public class ColgramForegroundService extends Service {
     public void onTimeout(int startId, int fgsType) {
         Log.i(TAG, "foreground quota timeout reached (type=" + fgsType + "), entering cooldown and stopping safely");
         fgsCooldownUntilMs = safeElapsedRealtime() + FGS_TIMEOUT_COOLDOWN_MS;
+        kolitiNotificationActive = false;
+        kolitiNotificationTitle = null;
+        kolitiNotificationDetail = null;
+        kolitiStopAction = null;
+        releaseKolitiWakeLock();
         stopHeartbeat();
         foregroundStarted = false;
         serviceRunning = false;
@@ -550,6 +592,7 @@ public class ColgramForegroundService extends Service {
     public void onDestroy() {
         serviceDestroyed = true;
         latestStartId = -1;
+        releaseKolitiWakeLock();
         HandlerThread wt;
         synchronized (heartbeatLock) {
             stopHeartbeatLocked();
@@ -690,6 +733,53 @@ public class ColgramForegroundService extends Service {
                     }
                 }
             } catch (Throwable ignored) {}
+        } else if (kolitiNotificationActive) {
+            String kTitle = kolitiNotificationTitle;
+            String kDetail = kolitiNotificationDetail;
+            String safeTitle = (kTitle != null && !kTitle.trim().isEmpty()) ? kTitle.trim() : "Колити";
+            String safeDetail = (kDetail != null && !kDetail.trim().isEmpty()) ? kDetail.trim() : "Генерирует ответ в фоне…";
+            b.setContentTitle(safeTitle);
+            b.setContentText(safeDetail);
+            b.setSmallIcon(android.R.drawable.stat_notify_sync);
+            b.setOngoing(true);
+            b.setShowWhen(false);
+            if (Build.VERSION.SDK_INT >= 16) {
+                b.setPriority(Notification.PRIORITY_LOW);
+            }
+            if (Build.VERSION.SDK_INT >= 21) {
+                b.setVisibility(Notification.VISIBILITY_PUBLIC);
+            }
+            try {
+                Intent openKoliti = new Intent(this, Class.forName("org.telegram.ui.LaunchActivity"));
+                openKoliti.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                openKoliti.putExtra(EXTRA_OPEN_KOLITI, true);
+                int kFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+                if (Build.VERSION.SDK_INT >= 23) {
+                    kFlags |= PendingIntent.FLAG_IMMUTABLE;
+                }
+                PendingIntent kPi = PendingIntent.getActivity(this, OPEN_KOLITI_REQUEST_CODE, openKoliti, kFlags);
+                if (kPi != null) {
+                    pi = kPi;
+                }
+            } catch (Throwable ignored) {}
+            try {
+                Intent stopIntent = new Intent(this, ColgramForegroundService.class);
+                stopIntent.setAction(ACTION_STOP_KOLITI);
+                int sFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+                if (Build.VERSION.SDK_INT >= 23) {
+                    sFlags |= PendingIntent.FLAG_IMMUTABLE;
+                }
+                PendingIntent stopPi = PendingIntent.getService(
+                        this, STOP_KOLITI_REQUEST_CODE, stopIntent, sFlags);
+                if (stopPi != null) {
+                    if (Build.VERSION.SDK_INT >= 23) {
+                        b.addAction(new Notification.Action.Builder(
+                                android.R.drawable.ic_menu_close_clear_cancel, "Стоп", stopPi).build());
+                    } else if (Build.VERSION.SDK_INT >= 16) {
+                        b.addAction(android.R.drawable.ic_menu_close_clear_cancel, "Стоп", stopPi);
+                    }
+                }
+            } catch (Throwable ignored) {}
         } else {
             b.setContentTitle("Colgram");
             b.setContentText(resolveIdleNotificationText(hasConfiguredBotTokens(this)));
@@ -730,6 +820,92 @@ public class ColgramForegroundService extends Service {
             return;
         }
         inst.refreshServiceNotification();
+    }
+
+    private static void acquireKolitiWakeLock(Context ctx) {
+        if (ctx == null) return;
+        synchronized (KOLITI_WL_LOCK) {
+            try {
+                if (kolitiWakeLock == null) {
+                    PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
+                    if (pm == null) return;
+                    PowerManager.WakeLock wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "colgram:koliti_gen");
+                    wl.setReferenceCounted(false);
+                    kolitiWakeLock = wl;
+                }
+                kolitiWakeLock.acquire(KOLITI_WAKELOCK_MAX_MS);
+            } catch (Throwable t) {
+                Log.w(TAG, "acquireKolitiWakeLock failed: " + t.getMessage());
+            }
+        }
+    }
+
+    private static void releaseKolitiWakeLock() {
+        PowerManager.WakeLock wl;
+        synchronized (KOLITI_WL_LOCK) {
+            wl = kolitiWakeLock;
+            kolitiWakeLock = null;
+        }
+        if (wl != null) {
+            try {
+                if (wl.isHeld()) {
+                    wl.release();
+                }
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    /**
+     * Shows or clears a short-lived foreground notification and bounded partial wake lock while
+     * Koliti finishes an active generation in the background. Safe across Android 12-16 FGS limits.
+     */
+    public static void updateKolitiNotification(Context ctx, boolean active, String title, String detail, Runnable onStop) {
+        Context app = null;
+        if (ctx != null) {
+            app = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+            cachedAppContext = app;
+        } else {
+            app = cachedAppContext;
+        }
+        if (active) {
+            kolitiNotificationActive = true;
+            kolitiNotificationTitle = title;
+            kolitiNotificationDetail = detail;
+            kolitiStopAction = onStop;
+            acquireKolitiWakeLock(app);
+            ColgramForegroundService inst = activeInstance;
+            if (inst != null && inst.foregroundStarted) {
+                inst.refreshServiceNotification();
+                return;
+            }
+            if (app != null) {
+                try {
+                    Intent i = new Intent(app, ColgramForegroundService.class);
+                    if (Build.VERSION.SDK_INT >= 26) {
+                        app.startForegroundService(i);
+                    } else {
+                        app.startService(i);
+                    }
+                } catch (Throwable t) {
+                    Log.w(TAG, "updateKolitiNotification start refused: " + t.getMessage());
+                }
+            }
+        } else {
+            releaseKolitiWakeLock();
+            kolitiNotificationActive = false;
+            kolitiNotificationTitle = null;
+            kolitiNotificationDetail = null;
+            kolitiStopAction = null;
+            ColgramForegroundService inst = activeInstance;
+            if (inst == null || !inst.foregroundStarted) {
+                return;
+            }
+            if (!inst.shouldPinNotificationNow(inst)) {
+                inst.stopAndRemoveForeground(-1);
+                return;
+            }
+            inst.refreshServiceNotification();
+        }
     }
 
     private void refreshServiceNotification() {
@@ -803,7 +979,7 @@ public class ColgramForegroundService extends Service {
         boolean hasBots = hasConfiguredBotTokens(app);
         boolean hasBroadcast = broadcastNotificationActive || ColgramColemailerEngine.isBackgroundBroadcastActive();
         boolean optIn = ColgramConfig.isPinnedBackgroundNotificationEnabled();
-        if (!shouldRunPinnedForegroundService(alwaysBg, hasBots, hasBroadcast, optIn)) {
+        if (!kolitiNotificationActive && !shouldRunPinnedForegroundService(alwaysBg, hasBots, hasBroadcast, optIn)) {
             ColgramForegroundService inst = activeInstance;
             if (inst != null) {
                 inst.stopAndRemoveForeground(-1);
@@ -1317,6 +1493,9 @@ public class ColgramForegroundService extends Service {
     }
 
     private boolean shouldPinNotificationNow(Context ctx) {
+        if (kolitiNotificationActive) {
+            return true;
+        }
         boolean alwaysBg = ColgramConfig.isAlwaysBackgroundEnabled();
         boolean hasBots = hasConfiguredBotTokens(ctx);
         boolean hasBroadcast = broadcastNotificationActive || ColgramColemailerEngine.isBackgroundBroadcastActive();
@@ -3310,7 +3489,7 @@ public class ColgramForegroundService extends Service {
         boolean hasBots = hasConfiguredBotTokens(app);
         boolean hasBroadcast = broadcastNotificationActive || ColgramColemailerEngine.isBackgroundBroadcastActive();
         boolean optIn = ColgramConfig.isPinnedBackgroundNotificationEnabled();
-        if (!shouldRunPinnedForegroundService(alwaysBg, hasBots, hasBroadcast, optIn)) {
+        if (!kolitiNotificationActive && !shouldRunPinnedForegroundService(alwaysBg, hasBots, hasBroadcast, optIn)) {
             return;
         }
         long now = safeElapsedRealtime();

@@ -1416,10 +1416,10 @@ public class ColgramAiActivity extends BaseFragment {
                     c.setTextAndValueAndCheck("FlashAttention + Zero-Copy mmap", "Ускоряет большой контекст и снижает нагрев", ColgramAiConfig.isFlashAttentionEnabled(mContext), true, true);
                 } else if (position == nexusSamRow) {
                     ColgramMenuChrome.applyCheckIcon(c, ColgramMenuChrome.COLOR_EMERALD, R.drawable.msg_speed_fast);
-                    c.setTextAndValueAndCheck("SAM Speculative Drafting", "Спекулятивное ускорение без потери точности (KL=0)", ColgramAiConfig.isNexusSamDraftEnabled(mContext), true, true);
+                    c.setTextAndValueAndCheck("SAM Speculative Drafter (эксперим. — только для флагманов)", "Спекулятивное ускорение KL=0 на мощных флагманских CPU", ColgramAiConfig.isNexusSamDraftEnabled(mContext), true, true);
                 } else if (position == nexusVaultRow) {
                     ColgramMenuChrome.applyCheckIcon(c, ColgramMenuChrome.COLOR_BLUE, R.drawable.msg_folders);
-                    c.setTextAndValueAndCheck("Disk Context Vault (0 B RAM)", "Сжатый кэш сессий на диске с автоочисткой LRU (64 МБ)", ColgramAiConfig.isNexusDiskVaultEnabled(mContext), true, true);
+                    c.setTextAndValueAndCheck("NEXUS L2 Async Vault (без задержки старта)", "Асинхронный дисковый кэш KV-сессий с автоочисткой LRU (64 МБ)", ColgramAiConfig.isNexusDiskVaultEnabled(mContext), true, true);
                 } else if (position == nexusGuardRow) {
                     ColgramMenuChrome.applyCheckIcon(c, ColgramMenuChrome.COLOR_AMBER, R.drawable.msg_info);
                     c.setTextAndValueAndCheck("DegenerationGuard", "Остановка зацикливания, пустых таблиц и NaN-логитов", ColgramAiConfig.isNexusGuardEnabled(mContext), true, true);

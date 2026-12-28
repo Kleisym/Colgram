@@ -387,7 +387,7 @@ public final class ColgramAiConfig {
     }
 
     public static boolean isNexusSamDraftEnabled(Context ctx) {
-        return ctx == null || ColgramConfig.safeGetBoolean(prefs(ctx), KEY_NEXUS_SAM_DRAFT, true);
+        return ctx != null && ColgramConfig.safeGetBoolean(prefs(ctx), KEY_NEXUS_SAM_DRAFT, false);
     }
 
     public static void setNexusSamDraftEnabled(Context ctx, boolean enabled) {

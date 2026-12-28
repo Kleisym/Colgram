@@ -57,6 +57,7 @@ public final class ColgramAiChatStore {
         public String boundChatTitle;
         public long createdAtMs;
         public long updatedAtMs;
+        public volatile int unreadCount = 0;
         public final List<ChatMessage> messages = new java.util.concurrent.CopyOnWriteArrayList<>();
 
         public List<ChatMessage> getMessagesSnapshot() {
@@ -65,6 +66,7 @@ public final class ColgramAiChatStore {
 
         private ChatSession snapshotCopy() {
             ChatSession copy = new ChatSession(id, title, boundDialogId, boundChatTitle, createdAtMs, updatedAtMs);
+            copy.unreadCount = this.unreadCount;
             copy.messages.addAll(messages);
             return copy;
         }
@@ -354,8 +356,69 @@ public final class ColgramAiChatStore {
             ChatSession cur = getOrCreateActiveSession();
             cur.messages.clear();
             cur.title = "Новый чат";
+            cur.unreadCount = 0;
             cur.updatedAtMs = System.currentTimeMillis();
             saveLocked();
+        }
+    }
+
+    public static int markSessionUnread(String sessionId) {
+        if (sessionId == null || sessionId.isEmpty()) return 0;
+        synchronized (LOCK) {
+            for (ChatSession s : sessions) {
+                if (s.id.equals(sessionId)) {
+                    int next = Math.max(0, s.unreadCount) + 1;
+                    s.unreadCount = next;
+                    s.updatedAtMs = System.currentTimeMillis();
+                    sortSessionsLocked();
+                    saveLocked();
+                    return next;
+                }
+            }
+            return 0;
+        }
+    }
+
+    public static boolean clearSessionUnread(String sessionId) {
+        if (sessionId == null || sessionId.isEmpty()) return false;
+        synchronized (LOCK) {
+            for (ChatSession s : sessions) {
+                if (s.id.equals(sessionId)) {
+                    if (s.unreadCount > 0) {
+                        s.unreadCount = 0;
+                        saveLocked();
+                        return true;
+                    }
+                    return false;
+                }
+            }
+            return false;
+        }
+    }
+
+    public static int getTotalUnreadCount() {
+        synchronized (LOCK) {
+            int total = 0;
+            for (ChatSession s : sessions) {
+                if (s.unreadCount > 0) {
+                    total += s.unreadCount;
+                }
+            }
+            return total;
+        }
+    }
+
+    public static String getLatestUnreadSessionId() {
+        synchronized (LOCK) {
+            String bestId = "";
+            long bestUpdated = Long.MIN_VALUE;
+            for (ChatSession s : sessions) {
+                if (s.unreadCount > 0 && s.updatedAtMs >= bestUpdated) {
+                    bestUpdated = s.updatedAtMs;
+                    bestId = s.id;
+                }
+            }
+            return bestId;
         }
     }
 
@@ -452,6 +515,7 @@ public final class ColgramAiChatStore {
                             asString(o.get("boundChatTitle"), ""),
                             asLong(o.get("createdAt"), 0L),
                             asLong(o.get("updatedAt"), 0L));
+                    s.unreadCount = (int) Math.max(0L, asLong(o.get("u"), 0L));
                     Object rawMsgs = o.get("messages");
                     if (rawMsgs instanceof List) {
                         for (Object mi : (List<Object>) rawMsgs) {
@@ -553,6 +617,9 @@ public final class ColgramAiChatStore {
                 appendJsonString(sb, s.boundChatTitle);
                 sb.append(",\"createdAt\":").append(s.createdAtMs);
                 sb.append(",\"updatedAt\":").append(s.updatedAtMs);
+                if (s.unreadCount > 0) {
+                    sb.append(",\"u\":").append(s.unreadCount);
+                }
                 sb.append(",\"messages\":[");
                 for (int j = 0; j < s.messages.size(); j++) {
                     if (j > 0) sb.append(',');

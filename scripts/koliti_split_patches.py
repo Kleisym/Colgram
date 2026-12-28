@@ -64,6 +64,15 @@ public final class ColgramAiSheet {
         return null;
     }
 
+    public static ColgramAiSheet showForSession(
+            BaseFragment parentFragment,
+            ChatActivity chatActivity,
+            ColgramAiOrbView orbView,
+            String targetSessionId
+    ) {
+        return null;
+    }
+
     public static ColgramAiSheet showWithAttachment(
             BaseFragment parentFragment,
             ChatActivity chatActivity,
@@ -1237,6 +1246,45 @@ def _configure_koliti_activity_and_perm_routing(repo_path: str, eol_patch_fn) ->
         eol_patch_fn,
     )
 
+    old_deep_link_call = (
+        "        if (handleColgramDeepLink(intent)) {\n"
+        "            return true;\n"
+        "        }"
+    )
+    new_deep_link_call = (
+        "        if (handleColgramDeepLink(intent)) {\n"
+        "            return true;\n"
+        "        }\n"
+        "        // colgram-cg75-open-koliti-extra\n"
+        "        if (org.colgram.core.ColgramBuildFlags.KOLITI_ENABLED\n"
+        "                && intent != null\n"
+        '                && intent.getBooleanExtra("colgram_open_koliti", false)) {\n'
+        '            final String kolitiSessionId = intent.getStringExtra("colgram_koliti_session_id");\n'
+        '            intent.removeExtra("colgram_open_koliti");\n'
+        '            intent.removeExtra("colgram_koliti_session_id");\n'
+        '            intent.removeExtra("colgram_koliti_dialog_id");\n'
+        "            if (actionBarLayout != null && actionBarLayout.getFragmentStack().isEmpty()) {\n"
+        "                presentFragment(UserConfig.getActivatedAccountsCount() > 0 ? new MainTabsActivity() : new IntroActivity());\n"
+        "            }\n"
+        "            AndroidUtilities.runOnUIThread(() -> {\n"
+        "                if (isFinishing() || isDestroyed()) return;\n"
+        "                org.telegram.ui.ActionBar.BaseFragment anchorFrag = actionBarLayout != null ? actionBarLayout.getLastFragment() : getSafeLastFragment();\n"
+        "                if (anchorFrag != null) {\n"
+        "                    ColgramAiSheet.showForSession(anchorFrag, null, null, kolitiSessionId);\n"
+        "                }\n"
+        "            }, 120L);\n"
+        "            return true;\n"
+        "        }"
+    )
+    _apply_first_matching_eol(
+        launch_path,
+        (old_deep_link_call,),
+        new_deep_link_call,
+        "LaunchActivity.handleIntent open Koliti notification extra (CG75)",
+        "handleColgramDeepLink(intent)",
+        eol_patch_fn,
+    )
+
     chat_path = os.path.join(
         repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "ChatActivity.java"
     )
@@ -1531,10 +1579,11 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn, koliti_enabled: bool = Tr
                 "ApplicationLoader onTrimMemory Koliti voice unload",
             )
         _al_ui_hidden_marker = "// colgram-cg64-trim-ui-hidden-koliti"
+        _al_cg75_marker = "// colgram-cg75-trim-grace-koliti"
         _al_ui_hidden_anchor = (
             "            if (level >= TRIM_MEMORY_COMPLETE || level == TRIM_MEMORY_RUNNING_CRITICAL) {"
         )
-        _al_ui_hidden_block = (
+        _al_old_ui_hidden_block = (
             "            " + _al_ui_hidden_marker + "\n"
             "            if (level >= TRIM_MEMORY_UI_HIDDEN || level == TRIM_MEMORY_BACKGROUND) {\n"
             "                if (org.colgram.core.ColgramBuildFlags.KOLITI_ENABLED) {\n"
@@ -1552,13 +1601,53 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn, koliti_enabled: bool = Tr
             "            }\n"
             + _al_ui_hidden_anchor
         )
-        if _al_ui_hidden_marker not in _al_norm and _al_ui_hidden_anchor in _al_norm:
-            eol_patch_fn(
-                app_loader,
-                _al_ui_hidden_anchor,
-                _al_ui_hidden_block,
-                "ApplicationLoader onTrimMemory UI_HIDDEN/BACKGROUND Koliti unload (CG64)",
-            )
+        _al_cg75_block = (
+            "            " + _al_cg75_marker + "\n"
+            "            if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_MODERATE\n"
+            "                    || level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) {\n"
+            "                if (org.colgram.core.ColgramBuildFlags.KOLITI_ENABLED) {\n"
+            "                    try {\n"
+            '                        Class<?> engineCls = Class.forName("org.colgram.core.ColgramAiEngine");\n'
+            '                        Object engine = engineCls.getMethod("getInstance").invoke(null);\n'
+            "                        if (engine != null) {\n"
+            '                            engineCls.getMethod("unloadIfIdleInBackground").invoke(engine);\n'
+            "                        }\n"
+            "                    } catch (Throwable ignored) {}\n"
+            "                    try {\n"
+            '                        Class.forName("org.colgram.core.ColgramKolitiVoice").getMethod("unloadOnBackgroundOrTrim").invoke(null);\n'
+            "                    } catch (Throwable ignored) {}\n"
+            "                }\n"
+            "            } else if (level == android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {\n"
+            "                if (org.colgram.core.ColgramBuildFlags.KOLITI_ENABLED) {\n"
+            "                    try {\n"
+            '                        Class<?> engineCls = Class.forName("org.colgram.core.ColgramAiEngine");\n'
+            '                        Object engine = engineCls.getMethod("getInstance").invoke(null);\n'
+            "                        if (engine != null) {\n"
+            '                            engineCls.getMethod("scheduleBackgroundGraceUnload", long.class).invoke(engine, 45_000L);\n'
+            "                        }\n"
+            "                    } catch (Throwable ignored) {}\n"
+            "                    try {\n"
+            '                        Class.forName("org.colgram.core.ColgramKolitiVoice").getMethod("unloadOnBackgroundOrTrim").invoke(null);\n'
+            "                    } catch (Throwable ignored) {}\n"
+            "                }\n"
+            "            }\n"
+            + _al_ui_hidden_anchor
+        )
+        if _al_cg75_marker not in _al_norm:
+            if _al_old_ui_hidden_block in _al_norm:
+                eol_patch_fn(
+                    app_loader,
+                    _al_old_ui_hidden_block,
+                    _al_cg75_block,
+                    "ApplicationLoader onTrimMemory UI_HIDDEN grace unload upgrade (CG75)",
+                )
+            elif _al_ui_hidden_anchor in _al_norm:
+                eol_patch_fn(
+                    app_loader,
+                    _al_ui_hidden_anchor,
+                    _al_cg75_block,
+                    "ApplicationLoader onTrimMemory MODERATE/UI_HIDDEN grace unload (CG75)",
+                )
     for rel_path, label, target, replacement in _GATE_PATCH_SPECS:
         full_path = os.path.join(repo_path, *rel_path.split("/"))
         eol_patch_fn(full_path, target, replacement, label)

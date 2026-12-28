@@ -51,6 +51,9 @@ public final class ColgramAiOrbView extends View {
     private final Paint arcPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint sheenPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint pulsePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint badgePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint badgeRingPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private int unreadBadgeCount = 0;
 
     private final RectF arcRect = new RectF();
     private final RectF sheenRect = new RectF();
@@ -114,6 +117,12 @@ public final class ColgramAiOrbView extends View {
         pulsePaint.setStyle(Paint.Style.STROKE);
         pulsePaint.setStrokeWidth(dp(1.35f));
 
+        badgePaint.setStyle(Paint.Style.FILL);
+        badgePaint.setColor(0xFFE11D48);
+        badgeRingPaint.setStyle(Paint.Style.STROKE);
+        badgeRingPaint.setStrokeWidth(dp(1.6f));
+        badgeRingPaint.setColor(0xFF0F172A);
+
         reloadCustomAvatar();
         applyDesignConfig();
     }
@@ -166,6 +175,8 @@ public final class ColgramAiOrbView extends View {
         cachedPaletteSecondary = cachedCustomAccent != 0
                 ? pal.accentSecondary
                 : 0xFFF59E0B;
+        badgePaint.setColor(cachedCustomAccent != 0 ? cachedCustomAccent : 0xFFE11D48);
+        badgeRingPaint.setColor(pal.dark ? 0xFF0F172A : 0xFFFFFFFF);
         reloadCustomAvatar();
         invalidate();
     }
@@ -192,6 +203,13 @@ public final class ColgramAiOrbView extends View {
         wakeDx[0] = Math.max(-dp(16), Math.min(dp(16), -vx * 0.20f));
         wakeDy[0] = Math.max(-dp(16), Math.min(dp(16), -vy * 0.20f));
         syncAnimatorState();
+        invalidate();
+    }
+
+    public void setUnreadCount(int count) {
+        int clamped = Math.max(0, count);
+        if (this.unreadBadgeCount == clamped) return;
+        this.unreadBadgeCount = clamped;
         invalidate();
     }
 
@@ -526,6 +544,15 @@ public final class ColgramAiOrbView extends View {
         arcPaint.setColor(withAlpha(accentMain, state == State.IDLE ? 0xD8 : 0xFF));
         float sweepDeg = state == State.IDLE ? 74f : 138f;
         canvas.drawArc(arcRect, phase * 360f - 40f, sweepDeg, false, arcPaint);
+
+        // 6. Unread completed-reply badge dot (top-right of 40dp lens; zero allocations, zero idle animators)
+        if (unreadBadgeCount > 0) {
+            float dotR = Math.max(dp(4.6f), baseR * 0.24f);
+            float bx = cx + baseR * 0.72f;
+            float by = cy - baseR * 0.72f;
+            canvas.drawCircle(bx, by, dotR, badgePaint);
+            canvas.drawCircle(bx, by, dotR, badgeRingPaint);
+        }
     }
 
     private static int withAlpha(int color, int alpha) {

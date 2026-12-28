@@ -748,25 +748,96 @@ public final class ColgramAiAgentTools {
                 || normalizedAction.startsWith("FETCH_URL:");
     }
 
+    private static final Pattern SEND_VERB_RECIPIENT = Pattern.compile(
+            "(?iu)(?:^|\\s)(?:напиши|написать|скажи|сказать)\\s+(@?[\\p{L}\\p{Nd}_.-]{2,34})");
+
+    private static final String[] NON_RECIPIENT_DIRECTORY_WORDS = {
+            "код", "кода", "скрипт", "текст", "стих", "стихи", "стихотворение", "шутку", "анекдот",
+            "рассказ", "сказку", "басню", "плагин", "ответ", "письмо", "программу", "функцию",
+            "метод", "класс", "интерфейс", "структуру", "статью", "пост", "твит", "резюме", "обзор",
+            "список", "план", "запрос", "формулу", "эссе", "реферат", "сочинение", "комментарий",
+            "отзыв", "пример", "инструкцию", "гайд", "отчёт", "отчет", "анализ", "перевод", "песню",
+            "песенку", "куплет", "припев", "приветствие", "поздравление", "историю", "рецепт",
+            "конспект", "доклад", "сценку", "заметку", "памятку", "таблицу", "схему", "конфиг",
+            "тест", "тесты", "уравнение", "задачу", "решение", "алгоритм", "парсер", "бот", "бота",
+            "сайт", "страницу", "компонент", "модуль", "сервис", "приложение", "игру", "заголовок",
+            "описание", "био", "речь", "тост", "слоган", "документацию", "коммит", "макрос", "регулярку",
+            "диалог", "монолог", "интервью", "презентацию", "новость", "чеклист", "чек-лист",
+            "readme", "dockerfile", "makefile", "regex", "cmake", "gradle", "powershell",
+            "python", "python3", "java", "kotlin", "rust", "javascript", "typescript", "golang",
+            "js", "ts", "py", "go", "sh", "php", "ruby", "swift", "dart", "html", "css", "sql",
+            "json", "yaml", "xml", "csv", "md", "markdown", "bash", "c++", "c#",
+            "на", "в", "во", "о", "об", "обо", "про", "как", "что", "кто", "где", "когда", "почему",
+            "зачем", "сколько", "какой", "какая", "какое", "какие", "какую", "каким", "для", "по",
+            "из", "от", "до", "при", "под", "над", "между", "через", "около", "после", "перед",
+            "вместо", "кроме", "без", "с", "со", "и", "или", "но", "да", "нет", "ок", "окей",
+            "мне", "нам", "себе", "сам", "тут", "здесь", "там", "сюда", "сейчас", "уже", "снова",
+            "опять", "еще", "ещё", "это", "эту", "этот", "этого", "эти", "что-нибудь", "что-то",
+            "вежливый", "короткий", "красивый", "смешной", "простой", "простую", "простое",
+            "подробный", "быстрый", "новый", "новую", "новое", "хороший", "хорошую", "хорошее",
+            "небольшой", "небольшую", "сложный", "сложную", "сложное", "длинный", "длинную",
+            "пожалуйста", "плиз", "плз", "быстро", "кратко", "подробно", "пошагово", "коротко",
+            "просто", "понятно", "ясно", "прямо", "честно", "правду", "точно", "привет", "пока",
+            "спасибо", "пару", "два", "три", "несколько", "своими", "словами", "по-русски", "по-английски"
+    };
+
+    private static boolean isNonRecipientWordForDirectory(String token) {
+        if (token == null || token.trim().isEmpty()) return true;
+        String t = token.trim().toLowerCase(Locale.ROOT);
+        if (t.length() < 2) return true;
+        if (t.startsWith("по-")) return true;
+        for (String bad : NON_RECIPIENT_DIRECTORY_WORDS) {
+            if (t.equals(bad)) return true;
+        }
+        return !isValidCrossChatTarget(t);
+    }
+
+    private static boolean hasMessagingCueWithWriteVerb(String q, String l) {
+        if (!containsAny(l, "напиши", "написать", "скажи ", "сказать ")) return false;
+        if (containsAny(l,
+                "в чат", "в лс", "сообщени", "смс", "контакту", "переписк",
+                "и спроси", "и узнай", "попроси", "напомни", "поздравь",
+                "ему", "ей", "него", "нее", "неё", "туда")) {
+            return true;
+        }
+        Matcher m = SEND_VERB_RECIPIENT.matcher(q);
+        while (m.find()) {
+            String tok = cleanChatTarget(m.group(1));
+            if (tok.startsWith("@")) return true;
+            if (!isNonRecipientWordForDirectory(tok)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /**
      * Detects whether the user query references Telegram chats, contacts, messaging, or reading dialogs,
-     * so Koliti injects the live dialog directory ONLY when relevant (keeping coding/math prompts fast & clean).
+     * so Koliti injects the live dialog directory ONLY when relevant (keeping coding/math/creative prompts fast & clean).
      */
     public static boolean queryNeedsDialogDirectory(String rawQuery, String lastReferencedTarget) {
         if (rawQuery == null || rawQuery.trim().isEmpty()) return false;
         String q = rawQuery.trim();
         String l = q.toLowerCase(Locale.ROOT);
-        if (q.contains("@")) return true;
+        if (Pattern.compile("(?:^|\\s)@[A-Za-z0-9_]{3,}").matcher(q).find()) return true;
         if (containsAny(l,
-                "напиши", "написать", "отправ", "скинь", "скинуть", "передай", "передать", "спроси у", "узнай у",
-                "скажи ", "в чат", "в чате", "открой чат", "перейди в", "прочитай чат", "что писал", "что написал",
-                "что ответил", "список чат", "мои чаты", "какие чаты", "избранн", "сообщени", "диалог", "контакт",
-                "посмотри в чате", "в лс", "личк", "message ", "send to ", "ask ")) {
+                "отправ", "перешл", "перешли", "скинь", "скинуть", "передай", "передать",
+                "спроси у", "узнай у", "в чат", "в чате", "открой чат", "перейди в",
+                "покажи чат", "прочитай чат", "прочитай переписк", "кто писал", "что писал",
+                "что написал", "что ответил", "список чат", "мои чаты", "какие чаты",
+                "избранн", "сообщени", "диалог", "контакт", "посмотри в чате", "в лс", "личк",
+                "message to ", "send to ", "dm ", "ask ")) {
             return true;
         }
-        if (lastReferencedTarget != null && !lastReferencedTarget.isEmpty()
-                && containsAny(l, "ему", "ей", "него", "нее", "неё", "туда", "ещё раз", "еще раз", "повтори")) {
+        if (hasMessagingCueWithWriteVerb(q, l)) {
             return true;
+        }
+        if (lastReferencedTarget != null && !lastReferencedTarget.isEmpty()) {
+            String lastLow = lastReferencedTarget.toLowerCase(Locale.ROOT);
+            if (l.contains(lastLow)
+                    || containsAny(l, "ему", "ей", "него", "нее", "неё", "туда", "ещё раз", "еще раз", "повтори")) {
+                return true;
+            }
         }
         return false;
     }
@@ -1178,14 +1249,20 @@ public final class ColgramAiAgentTools {
      * (e.g. "ку", "че?", "объясни..."). Only returns true when the user genuinely asked to interact with
      * Telegram chats/contacts, Colgram settings/theme/screens, or live web search.
      */
+    /** Convenience 1-arg overload for deciding whether a user query may warrant the compact tool guide. */
+    public static boolean queryAllowsToolCalls(String query) {
+        return queryAllowsToolCalls(query, false, false);
+    }
+
     public static boolean queryAllowsToolCalls(String query, boolean remoteTargetOverride, boolean includeDirectory) {
         if (remoteTargetOverride || includeDirectory) return true;
         if (query == null) return false;
         if (ColgramKolitiVoice.isSingSongRequest(query)) return true;
         String l = query.toLowerCase(Locale.ROOT).trim();
         if (l.length() < 4) return false;
+        if (hasMessagingCueWithWriteVerb(query, l)) return true;
         return containsAny(l,
-                "чат", "диалог", "сообщени", "переписк", "избранн", "лс ", "контакт", "канал", "напиши ", "отправ",
+                "чат", "диалог", "сообщени", "переписк", "избранн", "лс ", "контакт", "канал", "отправ",
                 "прочитай", "посмотри что", "кто писал", "список чатов", "найди в чат", "поищи в чат", "где писали", "когда писали",
                 "настройк", "тему", "тема ", "темную", "тёмную", "светлую", "кибер", "невидимк", "антиудал", "анти-удал",
                 "антиспам", "прокси", "обход", "warp", "защитник", "почт", "плагин", "обои", "открой ", "включи ", "выключи ",
