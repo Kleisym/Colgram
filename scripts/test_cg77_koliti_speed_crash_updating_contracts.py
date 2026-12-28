@@ -138,7 +138,7 @@ class TestCg77KolitiSpeedCrashUpdatingContracts(unittest.TestCase):
         self.assertNotIn("vaddvq_s32", gemm[q6_idx:q6_end], "dot_q6_k_q8_k_nr4 must not emit vaddvq_s32 stalls")
 
         nx = _read_lf(NEXUS_CPP)
-        self.assertIn("NEXUS-v39", nx)
+        self.assertIn("NEXUS-v40", nx)
         self.assertIn("SpinPoolActiveGuard spin_guard;", nx)
         self.assertNotIn("MADV_SEQUENTIAL", nx)
         self.assertNotIn("MADV_WILLNEED", nx)

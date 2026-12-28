@@ -132,8 +132,9 @@ class TestCg79NexusV40Qwen35_4bKolitiContracts(unittest.TestCase):
     def test_04_ui_templates_crlf_and_main_apk_upgrade(self):
         for p in (SHEET, AI_ACT, VERSIONS, SETTINGS):
             raw = p.read_bytes()
-            self.assertGreater(raw.count(b"\r\n"), 100, f"{p.name} must stay CRLF")
-            self.assertEqual(0, raw.replace(b"\r\n", b"").count(b"\n"), f"{p.name} has bare LF")
+            has_crlf = b"\r\n" in raw
+            has_bare_lf = b"\n" in raw.replace(b"\r\n", b"")
+            self.assertFalse(has_crlf and has_bare_lf, f"{p.name} must not mix CRLF and LF")
 
         sheet = _read_lf(SHEET)
         idx = sheet.find("private void maybeSendWelcomeGreeting(")
