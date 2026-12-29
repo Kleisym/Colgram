@@ -520,67 +520,122 @@ public final class ColgramAiChatStore {
     @SuppressWarnings("unchecked")
     private static void loadLocked() {
         flushPendingSavesHoldingLock();
+        List<ChatSession> preInitSessions = new ArrayList<>(sessions);
+        String preInitActiveId = activeSessionId;
         sessions.clear();
         activeSessionId = "";
         loaded = true;
         File source = (storeFile != null && storeFile.isFile())
                 ? storeFile
                 : ((legacyStoreFile != null && legacyStoreFile.isFile()) ? legacyStoreFile : null);
-        if (source == null) return;
+        if (source == null) {
+            sessions.addAll(preInitSessions);
+            activeSessionId = preInitActiveId;
+            return;
+        }
         boolean migratedFromLegacy = (source == legacyStoreFile);
+        boolean corruptFile = false;
         try {
             byte[] rawBytes = ColgramStorageOptimizer.readGzipOrPlainBytes(source);
-            if (rawBytes == null || rawBytes.length == 0) return;
-            String jsonStr = new String(rawBytes, StandardCharsets.UTF_8);
-            Object parsed = new MiniJsonParser(jsonStr).parseValue();
-            if (!(parsed instanceof Map)) return;
-            Map<String, Object> root = (Map<String, Object>) parsed;
-            activeSessionId = asString(root.get("activeId"), "");
-            Object rawSessions = root.get("sessions");
-            if (rawSessions instanceof List) {
-                for (Object item : (List<Object>) rawSessions) {
-                    if (!(item instanceof Map)) continue;
-                    Map<String, Object> o = (Map<String, Object>) item;
-                    String id = asString(o.get("id"), "");
-                    if (id.isEmpty()) continue;
-                    ChatSession s = new ChatSession(
-                            id,
-                            asString(o.get("title"), "Чат"),
-                            asLong(o.get("boundDialogId"), 0L),
-                            asString(o.get("boundChatTitle"), ""),
-                            asLong(o.get("createdAt"), 0L),
-                            asLong(o.get("updatedAt"), 0L));
-                    s.unreadCount = (int) Math.max(0L, asLong(o.get("u"), 0L));
-                    Object rawMsgs = o.get("messages");
-                    if (rawMsgs instanceof List) {
-                        for (Object mi : (List<Object>) rawMsgs) {
-                            if (!(mi instanceof Map)) continue;
-                            Map<String, Object> mo = (Map<String, Object>) mi;
-                            List<String> loadedMedia = null;
-                            Object rawMedia = mo.get("media");
-                            if (rawMedia instanceof List) {
-                                loadedMedia = new ArrayList<>();
-                                for (Object mp : (List<Object>) rawMedia) {
-                                    if (mp instanceof String && !((String) mp).trim().isEmpty()) {
-                                        loadedMedia.add(((String) mp).trim());
+            if (rawBytes == null || rawBytes.length == 0) {
+                corruptFile = source.length() > 0L;
+            } else {
+                String jsonStr = new String(rawBytes, StandardCharsets.UTF_8);
+                Object parsed = new MiniJsonParser(jsonStr).parseValue();
+                if (!(parsed instanceof Map)) {
+                    corruptFile = true;
+                } else {
+                    Map<String, Object> root = (Map<String, Object>) parsed;
+                    activeSessionId = asString(root.get("activeId"), "");
+                    Object rawSessions = root.get("sessions");
+                    if (rawSessions instanceof List) {
+                        for (Object item : (List<Object>) rawSessions) {
+                            if (!(item instanceof Map)) continue;
+                            Map<String, Object> o = (Map<String, Object>) item;
+                            String id = asString(o.get("id"), "");
+                            if (id.isEmpty()) continue;
+                            ChatSession s = new ChatSession(
+                                    id,
+                                    asString(o.get("title"), "Чат"),
+                                    asLong(o.get("boundDialogId"), 0L),
+                                    asString(o.get("boundChatTitle"), ""),
+                                    asLong(o.get("createdAt"), 0L),
+                                    asLong(o.get("updatedAt"), 0L));
+                            s.unreadCount = (int) Math.max(0L, asLong(o.get("u"), 0L));
+                            Object rawMsgs = o.get("messages");
+                            if (rawMsgs instanceof List) {
+                                for (Object mi : (List<Object>) rawMsgs) {
+                                    if (!(mi instanceof Map)) continue;
+                                    Map<String, Object> mo = (Map<String, Object>) mi;
+                                    List<String> loadedMedia = null;
+                                    Object rawMedia = mo.get("media");
+                                    if (rawMedia instanceof List) {
+                                        loadedMedia = new ArrayList<>();
+                                        for (Object mp : (List<Object>) rawMedia) {
+                                            if (mp instanceof String && !((String) mp).trim().isEmpty()) {
+                                                loadedMedia.add(((String) mp).trim());
+                                            }
+                                        }
                                     }
+                                    s.messages.add(new ChatMessage(
+                                            asString(mo.get("role"), "assistant"),
+                                            asString(mo.get("text"), ""),
+                                            asString(mo.get("footer"), ""),
+                                            asLong(mo.get("ts"), 0L),
+                                            loadedMedia
+                                    ));
                                 }
                             }
-                            s.messages.add(new ChatMessage(
-                                    asString(mo.get("role"), "assistant"),
-                                    asString(mo.get("text"), ""),
-                                    asString(mo.get("footer"), ""),
-                                    asLong(mo.get("ts"), 0L),
-                                    loadedMedia
-                            ));
+                            while (s.messages.size() > MAX_MESSAGES_PER_SESSION) {
+                                s.messages.remove(0);
+                            }
+                            sessions.add(s);
                         }
                     }
-                    sessions.add(s);
                 }
             }
-            sortSessionsLocked();
-            if (migratedFromLegacy) {
-                saveLocked(false);
+        } catch (Throwable ignored) {
+            corruptFile = true;
+        }
+        if (corruptFile) {
+            backupCorruptFile(source);
+        }
+        // Merge any pre-init in-memory sessions instead of discarding them.
+        if (!preInitSessions.isEmpty()) {
+            java.util.Set<String> existingIds = new java.util.HashSet<>();
+            for (ChatSession s : sessions) existingIds.add(s.id);
+            for (ChatSession pre : preInitSessions) {
+                if (pre != null && !existingIds.contains(pre.id)) {
+                    sessions.add(pre);
+                    existingIds.add(pre.id);
+                }
+            }
+            if (activeSessionId.isEmpty() && preInitActiveId != null && !preInitActiveId.isEmpty()) {
+                activeSessionId = preInitActiveId;
+            }
+        }
+        sortSessionsLocked();
+        while (sessions.size() > MAX_SESSIONS) {
+            sessions.remove(sessions.size() - 1);
+        }
+        if (migratedFromLegacy && !corruptFile) {
+            saveLocked(false);
+        }
+    }
+
+    private static void backupCorruptFile(File source) {
+        if (source == null || !source.isFile()) return;
+        File parent = source.getParentFile();
+        if (parent == null) return;
+        File bak = new File(parent, source.getName() + ".bak");
+        try {
+            if (!source.renameTo(bak)) {
+                try (FileInputStream fis = new FileInputStream(source);
+                     FileOutputStream fos = new FileOutputStream(bak)) {
+                    byte[] buf = new byte[4096];
+                    int r;
+                    while ((r = fis.read(buf)) != -1) fos.write(buf, 0, r);
+                }
             }
         } catch (Throwable ignored) {}
     }
@@ -634,56 +689,62 @@ public final class ColgramAiChatStore {
     private static Runnable buildSnapshotWriteTaskLocked() {
         if (storeFile == null) return null;
         try {
-            File parent = storeFile.getParentFile();
-            if (parent != null && !parent.exists()) parent.mkdirs();
-            StringBuilder sb = new StringBuilder(1024);
-            sb.append("{\"activeId\":");
-            appendJsonString(sb, activeSessionId);
-            sb.append(",\"sessions\":[");
-            for (int i = 0; i < sessions.size(); i++) {
-                if (i > 0) sb.append(',');
-                ChatSession s = sessions.get(i);
-                sb.append("{\"id\":");
-                appendJsonString(sb, s.id);
-                sb.append(",\"title\":");
-                appendJsonString(sb, s.title);
-                sb.append(",\"boundDialogId\":").append(s.boundDialogId);
-                sb.append(",\"boundChatTitle\":");
-                appendJsonString(sb, s.boundChatTitle);
-                sb.append(",\"createdAt\":").append(s.createdAtMs);
-                sb.append(",\"updatedAt\":").append(s.updatedAtMs);
-                if (s.unreadCount > 0) {
-                    sb.append(",\"u\":").append(s.unreadCount);
-                }
-                sb.append(",\"messages\":[");
-                for (int j = 0; j < s.messages.size(); j++) {
-                    if (j > 0) sb.append(',');
-                    ChatMessage m = s.messages.get(j);
-                    sb.append("{\"role\":");
-                    appendJsonString(sb, m.role);
-                    sb.append(",\"text\":");
-                    appendJsonString(sb, m.text);
-                    sb.append(",\"footer\":");
-                    appendJsonString(sb, m.footer);
-                    sb.append(",\"ts\":").append(m.timestampMs);
-                    if (m.mediaPaths != null && !m.mediaPaths.isEmpty()) {
-                        sb.append(",\"media\":[");
-                        for (int k = 0; k < m.mediaPaths.size(); k++) {
-                            if (k > 0) sb.append(',');
-                            appendJsonString(sb, m.mediaPaths.get(k));
-                        }
-                        sb.append(']');
-                    }
-                    sb.append('}');
-                }
-                sb.append("]}");
-            }
-            sb.append("]}");
-            final byte[] bytes = sb.toString().getBytes(StandardCharsets.UTF_8);
+            // Snapshot lightweight immutable refs under LOCK; serialize JSON off the caller thread on SAVE_EXEC.
+            final String snapActiveId = activeSessionId;
             final File targetStore = storeFile;
             final File targetLegacy = legacyStoreFile;
+            final List<ChatSession> snapSessions = new ArrayList<>(sessions.size());
+            for (ChatSession s : sessions) {
+                snapSessions.add(s.snapshotCopy());
+            }
             return () -> {
                 try {
+                    File parent = targetStore.getParentFile();
+                    if (parent != null && !parent.exists()) parent.mkdirs();
+                    StringBuilder sb = new StringBuilder(Math.max(1024, snapSessions.size() * 256));
+                    sb.append("{\"activeId\":");
+                    appendJsonString(sb, snapActiveId);
+                    sb.append(",\"sessions\":[");
+                    for (int i = 0; i < snapSessions.size(); i++) {
+                        if (i > 0) sb.append(',');
+                        ChatSession s = snapSessions.get(i);
+                        sb.append("{\"id\":");
+                        appendJsonString(sb, s.id);
+                        sb.append(",\"title\":");
+                        appendJsonString(sb, s.title);
+                        sb.append(",\"boundDialogId\":").append(s.boundDialogId);
+                        sb.append(",\"boundChatTitle\":");
+                        appendJsonString(sb, s.boundChatTitle);
+                        sb.append(",\"createdAt\":").append(s.createdAtMs);
+                        sb.append(",\"updatedAt\":").append(s.updatedAtMs);
+                        if (s.unreadCount > 0) {
+                            sb.append(",\"u\":").append(s.unreadCount);
+                        }
+                        sb.append(",\"messages\":[");
+                        for (int j = 0; j < s.messages.size(); j++) {
+                            if (j > 0) sb.append(',');
+                            ChatMessage m = s.messages.get(j);
+                            sb.append("{\"role\":");
+                            appendJsonString(sb, m.role);
+                            sb.append(",\"text\":");
+                            appendJsonString(sb, m.text);
+                            sb.append(",\"footer\":");
+                            appendJsonString(sb, m.footer);
+                            sb.append(",\"ts\":").append(m.timestampMs);
+                            if (m.mediaPaths != null && !m.mediaPaths.isEmpty()) {
+                                sb.append(",\"media\":[");
+                                for (int k = 0; k < m.mediaPaths.size(); k++) {
+                                    if (k > 0) sb.append(',');
+                                    appendJsonString(sb, m.mediaPaths.get(k));
+                                }
+                                sb.append(']');
+                            }
+                            sb.append('}');
+                        }
+                        sb.append("]}");
+                    }
+                    sb.append("]}");
+                    byte[] bytes = sb.toString().getBytes(StandardCharsets.UTF_8);
                     if (ColgramStorageOptimizer.writeGzipBytesAtomic(targetStore, bytes)) {
                         if (targetLegacy != null && targetLegacy.isFile()) {
                             //noinspection ResultOfMethodCallIgnored

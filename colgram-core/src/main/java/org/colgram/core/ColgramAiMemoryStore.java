@@ -49,8 +49,26 @@ public final class ColgramAiMemoryStore {
 
     private static final Object LOCK = new Object();
     private static final List<MemoryFact> FACTS = new ArrayList<>();
+    private static final java.util.concurrent.ExecutorService IO_EXEC = createIoExecutor();
     private static File storeFile;
     private static boolean loaded;
+
+    private static java.util.concurrent.ExecutorService createIoExecutor() {
+        java.util.concurrent.ThreadPoolExecutor pool = new java.util.concurrent.ThreadPoolExecutor(
+                1,
+                1,
+                30L,
+                java.util.concurrent.TimeUnit.SECONDS,
+                new java.util.concurrent.LinkedBlockingQueue<>(),
+                r -> {
+                    Thread t = new Thread(r, "koliti-memory-store-io");
+                    t.setDaemon(true);
+                    t.setPriority(Thread.NORM_PRIORITY - 1);
+                    return t;
+                });
+        pool.allowCoreThreadTimeOut(true);
+        return pool;
+    }
 
     private static final Pattern TOKEN_PAT = Pattern.compile("[\\p{L}\\p{Nd}_]+");
     private static final Pattern RU_NAME = Pattern.compile(
@@ -61,11 +79,41 @@ public final class ColgramAiMemoryStore {
             "(?iu)(?:^|[,.;!?\\s])(?:запомни|не\\s+забудь)(?:\\s*,?\\s*что|\\s*[:\\-])?\\s+([^\\n!?]{4,220})");
     private static final Pattern EN_REMEMBER = Pattern.compile(
             "(?iu)(?:^|[,.;!?\\s])remember(?:\\s*,?\\s*that|\\s*[:\\-])?\\s+([^\\n!?]{4,220})");
+    private static final Set<String> INVALID_NAME_WORDS = new java.util.HashSet<>(java.util.Arrays.asList(
+            "как", "что", "не", "li", "на", "в", "во", "к", "ко", "по", "о", "об", "обо",
+            "из", "от", "до", "для", "с", "со", "у", "за", "про", "при", "под", "над",
+            "и", "а", "но", "или", "да", "нет", "же", "ли", "бы", "это", "тут", "там",
+            "меня", "тебя", "его", "ее", "её", "их", "мы", "вы", "он", "она", "они",
+            "все", "всё", "никто", "ничего", "привет", "пока", "друзья", "коллеги",
+            "брат", "друг", "подруга", "сегодня", "завтра", "сейчас", "зовут", "user", "the", "a", "an"
+    ));
 
     private ColgramAiMemoryStore() {}
 
+    public static void initAsync(Context ctx) {
+        if (ctx == null) return;
+        final File dir;
+        try {
+            Context app = ctx.getApplicationContext();
+            dir = (app != null ? app : ctx).getFilesDir();
+        } catch (Throwable ignored) {
+            return;
+        }
+        initAsync(dir);
+    }
+
+    public static void initAsync(final File dir) {
+        if (dir == null) return;
+        IO_EXEC.execute(() -> {
+            try {
+                init(dir);
+            } catch (Throwable ignored) {}
+        });
+    }
+
     public static void init(File dir) {
         if (dir == null) return;
+        flushPendingWrites();
         synchronized (LOCK) {
             if (!dir.exists()) {
                 //noinspection ResultOfMethodCallIgnored
@@ -299,12 +347,20 @@ public final class ColgramAiMemoryStore {
 
     public static void clearAll(Context ctx) {
         ensureLoaded(ctx);
+        final File target;
         synchronized (LOCK) {
             FACTS.clear();
-            if (storeFile != null && storeFile.exists()) {
-                //noinspection ResultOfMethodCallIgnored
-                storeFile.delete();
-            }
+            target = storeFile;
+        }
+        if (target != null) {
+            IO_EXEC.execute(() -> {
+                try {
+                    if (target.exists()) {
+                        //noinspection ResultOfMethodCallIgnored
+                        target.delete();
+                    }
+                } catch (Throwable ignored) {}
+            });
         }
     }
 
@@ -324,15 +380,18 @@ public final class ColgramAiMemoryStore {
         if (userMessage == null || userMessage.trim().length() < 5) return null;
         String msg = userMessage.trim();
         String low = msg.toLowerCase(Locale.ROOT);
-        // Never capture questions asking about memory or forgetting commands.
+        // Never capture questions asking about memory, forgetting commands, or messaging commands.
         if (low.startsWith("как меня") || low.startsWith("забудь") || low.startsWith("forget ")
-                || low.startsWith("что ты помнишь") || low.startsWith("what do you remember")) {
+                || low.startsWith("что ты помнишь") || low.startsWith("what do you remember")
+                || low.startsWith("напиши ") || low.startsWith("отправь ") || low.startsWith("передай ")
+                || low.startsWith("скинь ") || low.startsWith("скажи ") || low.startsWith("спроси у ")
+                || low.startsWith("send ") || low.startsWith("message ") || low.startsWith("dm ")) {
             return null;
         }
 
         Matcher ruName = RU_NAME.matcher(msg);
         if (ruName.find()) {
-            String name = cleanCuePayload(ruName.group(1));
+            String name = normalizeCapturedName(cleanCuePayload(ruName.group(1)));
             if (isValidCapturedName(name)) {
                 String fact = "Имя пользователя: " + name;
                 rememberFact(ctx, fact, "profile");
@@ -341,7 +400,7 @@ public final class ColgramAiMemoryStore {
         }
         Matcher enName = EN_NAME.matcher(msg);
         if (enName.find()) {
-            String name = cleanCuePayload(enName.group(1));
+            String name = normalizeCapturedName(cleanCuePayload(enName.group(1)));
             if (isValidCapturedName(name)) {
                 String fact = "User name: " + name;
                 rememberFact(ctx, fact, "profile");
@@ -367,10 +426,30 @@ public final class ColgramAiMemoryStore {
         return null;
     }
 
+    private static String normalizeCapturedName(String raw) {
+        if (raw == null) return "";
+        String s = raw.trim();
+        int sp = s.indexOf(' ');
+        if (sp > 0) {
+            String w1 = s.substring(0, sp).trim();
+            String w2 = s.substring(sp + 1).trim();
+            if (INVALID_NAME_WORDS.contains(w2.toLowerCase(Locale.ROOT))) {
+                return w1;
+            }
+        }
+        return s;
+    }
+
     private static boolean isValidCapturedName(String name) {
         if (name == null || name.length() < 2 || name.length() > 40) return false;
-        String l = name.toLowerCase(Locale.ROOT);
-        return !"как".equals(l) && !"что".equals(l) && !"не".equals(l) && !"li".equals(l);
+        String[] parts = name.trim().split("\\s+");
+        for (String part : parts) {
+            String pl = part.toLowerCase(Locale.ROOT);
+            if (pl.length() < 2 || INVALID_NAME_WORDS.contains(pl)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static String cleanCuePayload(String raw) {
@@ -438,15 +517,22 @@ public final class ColgramAiMemoryStore {
 
     private static void saveLocked() {
         if (storeFile == null) return;
-        File parent = storeFile.getParentFile();
+        final File target = storeFile;
+        final List<MemoryFact> snapshot = new ArrayList<>(FACTS);
+        IO_EXEC.execute(() -> writeSnapshotToDisk(target, snapshot));
+    }
+
+    private static void writeSnapshotToDisk(File target, List<MemoryFact> snapshot) {
+        if (target == null) return;
+        File parent = target.getParentFile();
         if (parent != null && !parent.exists()) {
             //noinspection ResultOfMethodCallIgnored
             parent.mkdirs();
         }
-        StringBuilder json = new StringBuilder(Math.max(128, FACTS.size() * 96));
+        StringBuilder json = new StringBuilder(Math.max(128, snapshot.size() * 96));
         json.append('[');
-        for (int i = 0; i < FACTS.size(); i++) {
-            MemoryFact f = FACTS.get(i);
+        for (int i = 0; i < snapshot.size(); i++) {
+            MemoryFact f = snapshot.get(i);
             if (i > 0) json.append(',');
             json.append("{\"c\":\"").append(jsonEscape(f.category))
                     .append("\",\"t\":\"").append(jsonEscape(f.text))
@@ -454,20 +540,21 @@ public final class ColgramAiMemoryStore {
         }
         json.append(']');
 
-        File tmp = new File(storeFile.getParentFile(), storeFile.getName() + ".tmp");
+        File tmp = new File(target.getParentFile(), target.getName() + ".tmp");
         try {
             try (FileOutputStream fos = new FileOutputStream(tmp);
                  GZIPOutputStream gzos = new GZIPOutputStream(new BufferedOutputStream(fos))) {
                 gzos.write(json.toString().getBytes(StandardCharsets.UTF_8));
                 gzos.finish();
             }
-            if (storeFile.exists() && !tmp.renameTo(storeFile)) {
-                //noinspection ResultOfMethodCallIgnored
-                storeFile.delete();
-                if (!tmp.renameTo(storeFile)) {
-                    // Fallback copy if rename fails across filesystems
+            if (!tmp.renameTo(target)) {
+                if (target.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    target.delete();
+                }
+                if (!tmp.renameTo(target)) {
                     try (FileInputStream fis = new FileInputStream(tmp);
-                         FileOutputStream fos = new FileOutputStream(storeFile)) {
+                         FileOutputStream fos = new FileOutputStream(target)) {
                         byte[] buf = new byte[4096];
                         int r;
                         while ((r = fis.read(buf)) != -1) fos.write(buf, 0, r);
@@ -475,9 +562,6 @@ public final class ColgramAiMemoryStore {
                     //noinspection ResultOfMethodCallIgnored
                     tmp.delete();
                 }
-            } else if (!storeFile.exists()) {
-                //noinspection ResultOfMethodCallIgnored
-                tmp.renameTo(storeFile);
             }
         } catch (Throwable ignored) {
             if (tmp.exists()) {
@@ -487,10 +571,14 @@ public final class ColgramAiMemoryStore {
         }
     }
 
-    private static final Pattern JSON_OBJ_PAT = Pattern.compile("\\{([^{}]*)\\}");
-    private static final Pattern JSON_STR_C = Pattern.compile("\"c\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"");
-    private static final Pattern JSON_STR_T = Pattern.compile("\"t\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"");
-    private static final Pattern JSON_NUM_TS = Pattern.compile("\"ts\"\\s*:\\s*([0-9]+)");
+    private static void flushPendingWrites() {
+        if ("koliti-memory-store-io".equals(Thread.currentThread().getName())) {
+            return;
+        }
+        try {
+            IO_EXEC.submit(() -> {}).get(2_000L, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (Throwable ignored) {}
+    }
 
     private static void loadLocked() {
         FACTS.clear();
@@ -509,26 +597,106 @@ public final class ColgramAiMemoryStore {
                 baos.write(buf, 0, n);
             }
             String json = new String(baos.toByteArray(), StandardCharsets.UTF_8);
-            Matcher objM = JSON_OBJ_PAT.matcher(json);
-            while (objM.find() && FACTS.size() < MAX_FACTS) {
-                String body = objM.group(1);
-                Matcher mc = JSON_STR_C.matcher(body);
-                Matcher mt = JSON_STR_T.matcher(body);
-                Matcher mts = JSON_NUM_TS.matcher(body);
-                if (!mt.find()) continue;
-                String cat = mc.find() ? jsonUnescape(mc.group(1)) : "fact";
-                String text = sanitizeFact(jsonUnescape(mt.group(1)));
-                long ts = 0L;
-                if (mts.find()) {
-                    try { ts = Long.parseLong(mts.group(1)); } catch (NumberFormatException ignored) {}
-                }
-                if (!text.isEmpty()) {
-                    FACTS.add(new MemoryFact(cat, text, ts));
-                }
-            }
+            parseFactsJsonArray(json, FACTS);
         } catch (Throwable ignored) {
             FACTS.clear();
         }
+    }
+
+    private static void parseFactsJsonArray(String json, List<MemoryFact> out) {
+        if (json == null || json.isEmpty()) return;
+        int[] idx = {0};
+        skipWs(json, idx);
+        if (idx[0] >= json.length() || json.charAt(idx[0]) != '[') return;
+        idx[0]++;
+        while (idx[0] < json.length() && out.size() < MAX_FACTS) {
+            skipWs(json, idx);
+            if (idx[0] >= json.length()) break;
+            char c = json.charAt(idx[0]);
+            if (c == ']') break;
+            if (c == ',') { idx[0]++; continue; }
+            if (c != '{') break;
+            idx[0]++;
+            String cat = "fact";
+            String text = "";
+            long ts = 0L;
+            while (idx[0] < json.length()) {
+                skipWs(json, idx);
+                if (idx[0] >= json.length()) break;
+                char oc = json.charAt(idx[0]);
+                if (oc == '}') { idx[0]++; break; }
+                if (oc == ',') { idx[0]++; continue; }
+                if (oc != '"') break;
+                String key = readJsonString(json, idx);
+                skipWs(json, idx);
+                if (idx[0] >= json.length() || json.charAt(idx[0]) != ':') break;
+                idx[0]++;
+                skipWs(json, idx);
+                if (idx[0] >= json.length()) break;
+                char vc = json.charAt(idx[0]);
+                if (vc == '"') {
+                    String val = readJsonString(json, idx);
+                    if ("c".equals(key)) cat = val;
+                    else if ("t".equals(key)) text = sanitizeFact(val);
+                } else {
+                    int numStart = idx[0];
+                    while (idx[0] < json.length()) {
+                        char nc = json.charAt(idx[0]);
+                        if (nc == ',' || nc == '}' || nc == ' ' || nc == '\t' || nc == '\r' || nc == '\n') break;
+                        idx[0]++;
+                    }
+                    if ("ts".equals(key)) {
+                        try { ts = Long.parseLong(json.substring(numStart, idx[0]).trim()); } catch (NumberFormatException ignored) {}
+                    }
+                }
+            }
+            if (!text.isEmpty()) {
+                out.add(new MemoryFact(cat, text, ts));
+            }
+        }
+    }
+
+    private static void skipWs(String s, int[] idx) {
+        while (idx[0] < s.length()) {
+            char c = s.charAt(idx[0]);
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') idx[0]++;
+            else break;
+        }
+    }
+
+    private static String readJsonString(String s, int[] idx) {
+        if (idx[0] >= s.length() || s.charAt(idx[0]) != '"') return "";
+        idx[0]++;
+        StringBuilder sb = new StringBuilder();
+        while (idx[0] < s.length()) {
+            char c = s.charAt(idx[0]++);
+            if (c == '"') return sb.toString();
+            if (c == '\\' && idx[0] < s.length()) {
+                char nxt = s.charAt(idx[0]++);
+                switch (nxt) {
+                    case '"': sb.append('"'); break;
+                    case '\\': sb.append('\\'); break;
+                    case '/': sb.append('/'); break;
+                    case 'n': sb.append('\n'); break;
+                    case 'r': sb.append('\r'); break;
+                    case 't': sb.append('\t'); break;
+                    case 'b': sb.append('\b'); break;
+                    case 'f': sb.append('\f'); break;
+                    case 'u':
+                        if (idx[0] + 4 <= s.length()) {
+                            try {
+                                sb.append((char) Integer.parseInt(s.substring(idx[0], idx[0] + 4), 16));
+                                idx[0] += 4;
+                            } catch (NumberFormatException ignored) {}
+                        }
+                        break;
+                    default: sb.append(nxt); break;
+                }
+            } else {
+                sb.append(c);
+            }
+        }
+        return sb.toString();
     }
 
     private static String jsonEscape(String s) {

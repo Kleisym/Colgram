@@ -257,7 +257,11 @@ class Cg44TgnetSpeedContractsTest(unittest.TestCase):
             dc = _read_norm(work / "TMessagesProj/src/main/java/org/telegram/messenger/DownloadController.java")
             self.assertIn("// colgram-cg44-strict-saver-dl", dc)
             self.assertIn("// colgram-cg44-downloadcontroller-trafficsaver", dc)
-            self.assertIn("ColgramTrafficSaver.shouldBlockAutoDownload(", dc)
+            self.assertTrue(
+                "ColgramTrafficSaver.canBlockAutoDownload(" in dc
+                or "ColgramTrafficSaver.shouldBlockAutoDownload(" in dc,
+                "DownloadController must call ColgramTrafficSaver auto-download blocker",
+            )
 
             fl = _read_norm(work / "TMessagesProj/src/main/java/org/telegram/messenger/FileLoader.java")
             self.assertIn("// colgram-cg44-fileloader-trafficsaver", fl)

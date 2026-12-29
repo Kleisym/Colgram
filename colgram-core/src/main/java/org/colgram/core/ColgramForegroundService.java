@@ -465,17 +465,10 @@ public class ColgramForegroundService extends Service {
         }
         serviceRunning = true;
         final Context app = getApplicationContext() != null ? getApplicationContext() : this;
-        try {
-            ColgramConfig.init(app);
-        } catch (Throwable ignored) {}
         final boolean pauseAction = intent != null && ACTION_PAUSE_BROADCAST.equals(intent.getAction());
         final boolean stopKolitiAction = intent != null && ACTION_STOP_KOLITI.equals(intent.getAction());
         final String bootOrigin = intent != null ? intent.getStringExtra(EXTRA_BOOT_ORIGIN) : null;
         final boolean startStickyNullIntent = (intent == null);
-        if (!pauseAction && !stopKolitiAction && !shouldPinNotificationNow(app)) {
-            stopAndRemoveForeground(startId);
-            return START_NOT_STICKY;
-        }
         Handler h = ensureWorkerThread();
         h.post(() -> {
             try {
@@ -884,6 +877,17 @@ public class ColgramForegroundService extends Service {
                 return;
             }
             if (app != null) {
+                if (Build.VERSION.SDK_INT >= 31
+                        && !ColgramUiBridge.isForegroundOrLaunching()
+                        && !ColgramPowerGuard.isBatteryExemptionGranted(app)) {
+                    releaseKolitiWakeLock();
+                    kolitiNotificationActive = false;
+                    kolitiNotificationTitle = null;
+                    kolitiNotificationDetail = null;
+                    kolitiStopAction = null;
+                    Log.w(TAG, "updateKolitiNotification start skipped on API 31+ background without exemption");
+                    return;
+                }
                 try {
                     Intent i = new Intent(app, ColgramForegroundService.class);
                     if (Build.VERSION.SDK_INT >= 26) {
@@ -894,6 +898,9 @@ public class ColgramForegroundService extends Service {
                 } catch (Throwable t) {
                     releaseKolitiWakeLock();
                     kolitiNotificationActive = false;
+                    kolitiNotificationTitle = null;
+                    kolitiNotificationDetail = null;
+                    kolitiStopAction = null;
                     Log.w(TAG, "updateKolitiNotification start refused: " + t.getMessage());
                 }
             }

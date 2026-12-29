@@ -3300,7 +3300,8 @@ public class ColgramHookHandler {
                         : null;
                 boolean copiedOk = sandboxCopy != null;
                 if (sandboxCopy == null) sandboxCopy = prev.localPath;
-                if (sandboxCopy != null && !sandboxCopy.isEmpty()) {
+                if (sandboxCopy != null && !sandboxCopy.isEmpty()
+                        && isMessageMarkedDeleted(acc, dialogId, messageId)) {
                     ColgramInfiniteStorage.promoteDeletedMediaToPermanentPin(ctx, acc, dialogId, messageId, sandboxCopy);
                 }
                 final String finalCopy = sandboxCopy;
@@ -3625,7 +3626,7 @@ public class ColgramHookHandler {
         if (!ColgramConfig.isEditHistoryEnabled() || appContext == null) return;
         if (dialogId == 0 || messageId == 0) return;
         int acc = resolveAccountOrSelected(account);
-        if (localPath != null && !localPath.isEmpty()) {
+        if (localPath != null && !localPath.isEmpty() && isMessageMarkedDeleted(acc, dialogId, messageId)) {
             ColgramInfiniteStorage.promoteDeletedMediaToPermanentPin(appContext, acc, dialogId, messageId, localPath);
         }
         ColgramDatabase.getInstance(appContext).saveMediaRevision(
@@ -3693,10 +3694,12 @@ public class ColgramHookHandler {
             final String fp = finalPath;
             final long sz = actualSize;
             final boolean vf = verifiedFile;
-            if (fp != null && !fp.isEmpty()) {
-                ColgramInfiniteStorage.promoteDeletedMediaToPermanentPin(ctx, acc, dialogId, messageId, fp);
-            } else if (sourcePath != null && !sourcePath.isEmpty()) {
-                ColgramInfiniteStorage.promoteDeletedMediaToPermanentPin(ctx, acc, dialogId, messageId, sourcePath);
+            if (isMessageMarkedDeleted(acc, dialogId, messageId)) {
+                if (fp != null && !fp.isEmpty()) {
+                    ColgramInfiniteStorage.promoteDeletedMediaToPermanentPin(ctx, acc, dialogId, messageId, fp);
+                } else if (sourcePath != null && !sourcePath.isEmpty()) {
+                    ColgramInfiniteStorage.promoteDeletedMediaToPermanentPin(ctx, acc, dialogId, messageId, sourcePath);
+                }
             }
             ColgramCryoWriteCoalescer.enqueueMediaRevision(
                     ctx, acc, dialogId, messageId, mediaType, fp, fileName, sz,
@@ -3743,7 +3746,9 @@ public class ColgramHookHandler {
         mediaCopyExecutor.execute(() -> {
             String sandbox = colgramCopyRevisionFile(downloadedSourcePath, fileName);
             if (sandbox != null) {
-                ColgramInfiniteStorage.promoteDeletedMediaToPermanentPin(ctx, acc, dialogId, messageId, sandbox);
+                if (isMessageMarkedDeleted(acc, dialogId, messageId)) {
+                    ColgramInfiniteStorage.promoteDeletedMediaToPermanentPin(ctx, acc, dialogId, messageId, sandbox);
+                }
                 long sz = fileSize;
                 try {
                     long len = new File(sandbox).length();

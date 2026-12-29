@@ -1261,6 +1261,9 @@ public final class ColgramAiModelManager {
         if (!"https".equalsIgnoreCase(proto) && !"http".equalsIgnoreCase(proto)) {
             throw new IOException("Unsupported redirect protocol: " + proto);
         }
+        if ("https".equalsIgnoreCase(base.getProtocol()) && !"https".equalsIgnoreCase(proto)) {
+            throw new IOException("Refusing insecure HTTPS to HTTP redirect downgrade");
+        }
         return resolved.toString();
     }
 
@@ -1669,6 +1672,9 @@ public final class ColgramAiModelManager {
     }
 
     private static void renameSafe(File src, File dst) throws IOException {
+        if (src.renameTo(dst)) {
+            return;
+        }
         if (dst.exists() && !dst.delete()) {
             throw new IOException("Не удалось заменить файл " + dst.getName());
         }

@@ -173,7 +173,7 @@ class TestCg46BootConflictContracts(unittest.TestCase):
             "filterOtherTgAppsRow",
             "isExcludeStockTelegramFromVpn()",
             "isFilterOtherTelegramAppsEnabled()",
-            "if (batteryAutostartRow >= 0) listAdapter.notifyItemChanged(batteryAutostartRow);",
+            "if (batteryAutostartRow >= 0) safeNotifyItemChanged(batteryAutostartRow);",
             "int networkAdvCount = 16;",
         ):
             self.assertIn(sym, settings, f"ColgramSettingsActivity missing {sym}")

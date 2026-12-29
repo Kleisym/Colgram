@@ -165,7 +165,7 @@ public final class ColgramUiBridge {
                         }
                         try { ColgramProxyManager.onAppBackgrounded(); } catch (Throwable ignored) {}
                         try { ColgramForegroundService.onAppBackgrounded(); } catch (Throwable ignored) {}
-                        unloadKolitiIfEnabled();
+                        scheduleKolitiGraceUnloadIfEnabled();
                         triggerBackgroundDurabilityDrain(activity);
                         try { ColgramPersistentBackup.scheduleAutoBackup(activity); } catch (Throwable ignored) {}
                         try { ColgramStorageCapEnforcer.onAppBackgrounded(activity); } catch (Throwable ignored) {}
@@ -191,8 +191,14 @@ public final class ColgramUiBridge {
                 app.registerComponentCallbacks(new ComponentCallbacks2() {
                     @Override
                     public void onTrimMemory(int level) {
-                        if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+                        if (level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE
+                                || level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) {
                             unloadKolitiIfEnabled();
+                            triggerBackgroundDurabilityDrain(appRef);
+                        } else if (level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+                            scheduleKolitiGraceUnloadIfEnabled();
+                            triggerBackgroundDurabilityDrain(appRef);
+                        } else if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
                             triggerBackgroundDurabilityDrain(appRef);
                         }
                     }
@@ -211,6 +217,23 @@ public final class ColgramUiBridge {
         } catch (Throwable t) {
             Log.w(TAG, "could not register activity lifecycle callbacks: " + t.getMessage());
         }
+    }
+
+    /** Reflectively schedules a grace unload for idle Koliti LLM weights on UI hide without coupling Main builds. */
+    private static void scheduleKolitiGraceUnloadIfEnabled() {
+        if (!ColgramBuildFlags.KOLITI_ENABLED) return;
+        try {
+            Class<?> aiCls = Class.forName("org.colgram.core.ColgramAiEngine");
+            Object aiInst = aiCls.getMethod("getInstance").invoke(null);
+            if (aiInst != null) {
+                aiCls.getMethod("scheduleBackgroundGraceUnload", long.class).invoke(aiInst, 15_000L);
+            }
+        } catch (Throwable ignored) {}
+        try {
+            Class.forName("org.colgram.core.ColgramKolitiVoice")
+                    .getMethod("unloadOnBackgroundOrTrim")
+                    .invoke(null);
+        } catch (Throwable ignored) {}
     }
 
     /** Reflectively releases idle Koliti LLM/voice weights on background/trim without coupling Main builds. */

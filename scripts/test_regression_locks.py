@@ -236,7 +236,12 @@ class Cg12FixLocksTest(unittest.TestCase):
         sg = _read(CORE / "ColgramSpamGuard.java")
         diag = _extract_method(sg[sg.rfind("public static SpamReport diagnose("):], "public static SpamReport diagnose(")
         self.assertIn("if (viaBot && isPing)", diag)
-        self.assertIn("isPing && (cf & CF_GHOST) != 0 && hasStrictOrSuspiciousGhostChars(text)", diag)
+        self.assertTrue(
+            "isPing && (cf & CF_GHOST) != 0 && hasStrictOrSuspiciousGhostChars(text)" in diag
+            or ("(cf & CF_GHOST) != 0 && hasStrictOrSuspiciousGhostChars(text)" in diag
+                and "if (isPing && hasInvisible)" in diag),
+            "ghost-char invisible ping check missing from ColgramSpamGuard.diagnose",
+        )
 
         cfg = _read(CORE / "ColgramConfig.java")
         self.assertIn("colgram_pre_v4_unlimited_optin", cfg)

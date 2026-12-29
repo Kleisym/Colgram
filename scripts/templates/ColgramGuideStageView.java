@@ -116,28 +116,17 @@ public final class ColgramGuideStageView extends View {
     private static final int MAX_IDLE_CYCLES = 2;
     private static final float STATIC_KEYFRAME_PHASE = 0.68f;
 
-    /** Shared process-wide cache of the REAL Professor Koliti drawable (always R.drawable.koliti_avatar). */
-    private static volatile Bitmap cachedRealKolitiBitmap;
-
+    /** Delegates Koliti avatar caching to ColgramAeroStyler (single shared bitmap, respects KOLITI_ENABLED). */
     static void ensureRealKolitiBitmap(Context ctx) {
         if (ctx == null) return;
-        Bitmap cur = cachedRealKolitiBitmap;
-        if (cur != null && !cur.isRecycled()) return;
         try {
             Context appCtx = ctx.getApplicationContext();
-            if (appCtx == null) appCtx = ctx;
-            BitmapFactory.Options opts = new BitmapFactory.Options();
-            opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
-            Bitmap decoded = BitmapFactory.decodeResource(appCtx.getResources(), R.drawable.koliti_avatar, opts);
-            if (decoded != null && !decoded.isRecycled()) {
-                cachedRealKolitiBitmap = decoded;
-            }
+            ColgramAeroStyler.loadKolitiAvatarBitmap(appCtx != null ? appCtx : ctx);
         } catch (Throwable ignored) {}
     }
 
     static Bitmap getCachedRealKolitiBitmap() {
-        Bitmap cur = cachedRealKolitiBitmap;
-        return (cur != null && !cur.isRecycled()) ? cur : null;
+        return ColgramAeroStyler.loadKolitiAvatarBitmap(org.telegram.messenger.ApplicationLoader.applicationContext);
     }
 
     private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -2487,7 +2476,8 @@ public final class ColgramGuideStageView extends View {
         capPath.addCircle(cx, cy, r, Path.Direction.CW);
         c.clipPath(capPath);
 
-        Bitmap realBmp = getCachedRealKolitiBitmap();
+        Bitmap realBmp = ColgramAeroStyler.loadKolitiAvatarBitmap(
+                getContext() != null ? getContext().getApplicationContext() : null);
         if (realBmp != null && !realBmp.isRecycled()) {
             bitmapPaint.setAlpha(255);
             bitmapPaint.setColorFilter(null);

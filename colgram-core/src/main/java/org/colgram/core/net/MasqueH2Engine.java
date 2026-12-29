@@ -63,7 +63,7 @@ public final class MasqueH2Engine {
 
     private static final int SERVER_BACKLOG = 128;
     private static final int MAX_WORKERS = 128;
-    private static final int MAX_IO_WORKERS = 192;
+    private static final int MAX_IO_WORKERS = MAX_WORKERS * 2;
     private static final long WORKER_IDLE_TIMEOUT_S = 30L;
     private static final int MAX_DIAL_WORKERS = 24;
     private static final long ENROL_BUDGET_MS = 8_000L;
@@ -3518,30 +3518,35 @@ public final class MasqueH2Engine {
                 activeFlow.abort("engine-stop");
                 return;
             }
-            rxPool.execute(() -> {
-                byte[] rxBuf = rentCopyBuf32k();
-                try {
-                    InputStream fIn = activeFlow.getInputStream();
-                    while (true) {
-                        int n = fIn.read(rxBuf, 0, rxBuf.length);
-                        if (n < 0) break;
-                        if (n > 0) {
-                            out.write(rxBuf, 0, n);
+            try {
+                rxPool.execute(() -> {
+                    byte[] rxBuf = rentCopyBuf32k();
+                    try {
+                        InputStream fIn = activeFlow.getInputStream();
+                        while (true) {
+                            int n = fIn.read(rxBuf, 0, rxBuf.length);
+                            if (n < 0) break;
+                            if (n > 0) {
+                                out.write(rxBuf, 0, n);
+                            }
                         }
+                    } catch (Throwable ignored) {
+                    } finally {
+                        returnCopyBuf32k(rxBuf);
+                        if (!activeFlow.isOpen()) {
+                            abortSocketFast(client);
+                        } else {
+                            try {
+                                client.shutdownOutput();
+                            } catch (Throwable ignored) {}
+                        }
+                        done.countDown();
                     }
-                } catch (Throwable ignored) {
-                } finally {
-                    returnCopyBuf32k(rxBuf);
-                    if (!activeFlow.isOpen()) {
-                        abortSocketFast(client);
-                    } else {
-                        try {
-                            client.shutdownOutput();
-                        } catch (Throwable ignored) {}
-                    }
-                    done.countDown();
-                }
-            });
+                });
+            } catch (RejectedExecutionException rej) {
+                activeFlow.abort("rx-rejected");
+                return;
+            }
 
             OutputStream fOut = activeFlow.getOutputStream();
             byte[] txBuf = rentCopyBuf32k();
@@ -3871,7 +3876,7 @@ public final class MasqueH2Engine {
             }
             boolean c1Open = isCarrierOpen(slot1);
             boolean wantBgReconnect = (safeIsAlwaysBackgroundEnabled() || safeIsAppInForeground())
-                    && state == State.UNREACHABLE && nextReconnectAtMs > now;
+                    && state == State.UNREACHABLE && nextReconnectAtMs > 0L;
             if (!c0Open && online && !isSuspended() && (foreground || hasAnyFlow || wantBgReconnect) && !slot0DialInFlight) {
                 boolean cooldownOk = lastCarrierFailMs == 0L
                         || (now >= lastCarrierFailMs && (now - lastCarrierFailMs) >= CARRIER_FAIL_COOLDOWN_MS);
@@ -3898,7 +3903,7 @@ public final class MasqueH2Engine {
                 nextDelayMs = Math.max(FAST_TIMER_MS, Math.min(Math.min(minFlowDelayMs, minCarrierDelayMs), capMs));
             } else {
                 long deadlineMs = Math.min(minFlowDelayMs, minCarrierDelayMs);
-                if (!c0Open && online && !isSuspended() && (foreground || hasAnyFlow)) {
+                if (!c0Open && online && !isSuspended() && (foreground || hasAnyFlow || wantBgReconnect)) {
                     long reconnectRem = 0L;
                     if (nextReconnectAtMs > now) {
                         reconnectRem = nextReconnectAtMs - now;

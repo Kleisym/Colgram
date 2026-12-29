@@ -1490,7 +1490,7 @@ def _patch_bg_metered_traffic_diet(repo_path: str, eol_patch_fn) -> None:
         ),
         "DownloadController.processDownloadObjects pause on background metered diet",
         eol_patch_fn,
-        marker="if (objects.isEmpty() || isColgramBackgroundMeteredDietActive())",
+        marker=("if (objects.isEmpty() || isColgramBackgroundMeteredDietActive())", "// colgram-cg47-antidelete-bg-dl-seal"),
     )
 
     # 1c. DownloadController.newDownloadObjectsAvailable: early-return on background metered diet
@@ -1509,7 +1509,7 @@ def _patch_bg_metered_traffic_diet(repo_path: str, eol_patch_fn) -> None:
         ),
         "DownloadController.newDownloadObjectsAvailable pause on background metered diet",
         eol_patch_fn,
-        marker="protected void newDownloadObjectsAvailable(int downloadMask) {\n        if (isColgramBackgroundMeteredDietActive())",
+        marker=("protected void newDownloadObjectsAvailable(int downloadMask) {\n        if (isColgramBackgroundMeteredDietActive())", "// colgram-cg47-newdl-antidelete-bg"),
     )
 
     # 3. DownloadController.isColgramStoryTrafficBlocked: pause background cellular story preloading
@@ -1765,7 +1765,7 @@ def _patch_bg_metered_traffic_diet(repo_path: str, eol_patch_fn) -> None:
         ),
         "MessagesController.updateTimerProc skip shortPollChannels while mainInterfacePaused",
         eol_patch_fn,
-        marker="if (!ApplicationLoader.mainInterfacePaused && shortPollChannels.size() != 0)",
+        marker=("if (!ApplicationLoader.mainInterfacePaused && shortPollChannels.size() != 0)", "// colgram-cg45-responsive-short-poll", "// colgram-cg47-short-poll-fg-only"),
     )
     _eol_replace(
         mc_path,

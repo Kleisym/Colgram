@@ -1542,15 +1542,10 @@ public final class ColgramPersistentBackup {
             new File(dbDir, "colgram_vault.db-wal").delete();
             //noinspection ResultOfMethodCallIgnored
             new File(dbDir, "colgram_vault.db-shm").delete();
-            if (target.exists() && !target.delete()) {
-                // fallback handled by atomicReplaceFile
-            }
-            if (!tmp.renameTo(target)) {
-                if (!ColgramStorageOptimizer.atomicReplaceFile(tmp, target)) {
-                    //noinspection ResultOfMethodCallIgnored
-                    tmp.delete();
-                    throw new java.io.IOException("Failed to install restored colgram_vault.db");
-                }
+            if (!ColgramStorageOptimizer.atomicReplaceFile(tmp, target)) {
+                //noinspection ResultOfMethodCallIgnored
+                tmp.delete();
+                throw new java.io.IOException("Failed to install restored colgram_vault.db");
             }
         }
     }
@@ -1872,18 +1867,17 @@ public final class ColgramPersistentBackup {
         File tmp = new File(parent, target.getName() + ".cgtmp");
         try (FileOutputStream fos = new FileOutputStream(tmp)) {
             fos.write(data);
+            fos.flush();
             fos.getFD().sync();
+        } catch (Throwable err) {
+            //noinspection ResultOfMethodCallIgnored
+            tmp.delete();
+            throw err;
         }
-        if (target.exists() && !target.delete()) {
-            // fallback direct overwrite below
-        }
-        if (!tmp.renameTo(target)) {
-            try (FileOutputStream fos = new FileOutputStream(target)) {
-                fos.write(data);
-                fos.getFD().sync();
-            } finally {
-                if (tmp.exists()) tmp.delete();
-            }
+        if (!ColgramStorageOptimizer.atomicReplaceFile(tmp, target)) {
+            //noinspection ResultOfMethodCallIgnored
+            tmp.delete();
+            throw new java.io.IOException("Failed to replace " + target.getName());
         }
     }
 }

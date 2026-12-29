@@ -24,6 +24,17 @@
 namespace nexus::ops {
 namespace {
 
+thread_local ActQ8_0Buf g_tl_matmul_q8;
+thread_local ActQ8_KBuf g_tl_matmul_q8k;
+thread_local ActQ8_0Buf g_tl_swiglu_q8;
+thread_local ActQ8_KBuf g_tl_swiglu_q8k;
+thread_local std::vector<float> g_tl_conv_out;
+thread_local std::vector<float> g_tl_gdn_o_all;
+thread_local std::vector<float> g_tl_gdn_q_blk;
+thread_local std::vector<float> g_tl_gdn_k_blk;
+thread_local std::vector<float> g_tl_gdn_v_blk;
+thread_local ActQ8_KBuf g_tl_head_q8k;
+
 inline void nxo_prefetch(const void* ptr) noexcept {
 #if defined(__GNUC__) || defined(__clang__)
     __builtin_prefetch(ptr, 0, 1);
@@ -3863,8 +3874,8 @@ bool matmul_prequant(
     const uint64_t rb = row_bytes(qtype, cols);
     if (rb == 0u) return false;
 
-    thread_local ActQ8_0Buf local_q8;
-    thread_local ActQ8_KBuf local_q8k;
+    ActQ8_0Buf& local_q8 = g_tl_matmul_q8;
+    ActQ8_KBuf& local_q8k = g_tl_matmul_q8k;
     const ActQ8_0Buf* use_q8 = nullptr;
     const ActQ8_KBuf* use_q8k = nullptr;
 
@@ -4123,8 +4134,8 @@ bool fused_gate_up_swiglu(
 
     const bool need8 = needs_q8_0(qtype_gate) || needs_q8_0(qtype_up);
     const bool needk = needs_q8_k(qtype_gate) || needs_q8_k(qtype_up);
-    thread_local ActQ8_0Buf local_q8;
-    thread_local ActQ8_KBuf local_q8k;
+    ActQ8_0Buf& local_q8 = g_tl_swiglu_q8;
+    ActQ8_KBuf& local_q8k = g_tl_swiglu_q8k;
     const ActQ8_0Buf* use_q8 = nullptr;
     const ActQ8_KBuf* use_q8k = nullptr;
     if (need8) {
@@ -4529,7 +4540,7 @@ void qwen35_gdn_step_tokens(
     const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
 
     // Step 1: Causal Conv1D + SiLU for all tokens & channels -> store convolved stream.
-    thread_local std::vector<float> conv_out;
+    std::vector<float>& conv_out = g_tl_conv_out;
     conv_out.resize(static_cast<size_t>(n_tokens) * conv_channels);
     float* const conv_ptr = conv_out.data();
     auto& pool = nexus::io::nexus_global_spin_pool();
@@ -4659,7 +4670,11 @@ void qwen35_gdn_step_tokens(
         }
         // Multi-token prefill: L1D-resident kTChunk=16 tiling + contiguous v_blk + algebraic single-store fusion!
         constexpr uint32_t kTChunk = 16u;
-        thread_local std::vector<float> o_all, q_blk_dyn, k_blk_dyn, v_blk_dyn;
+        std::vector<float>& o_all = g_tl_gdn_o_all;
+        std::vector<float>& q_blk_dyn = g_tl_gdn_q_blk;
+        std::vector<float>& k_blk_dyn = g_tl_gdn_k_blk;
+        std::vector<float>& v_blk_dyn = g_tl_gdn_v_blk;
+        (void)q_blk_dyn; (void)k_blk_dyn; (void)v_blk_dyn;
         o_all.resize(static_cast<size_t>(n_tokens) * head_dim);
         for (uint32_t hv = h0; hv < h1; ++hv) {
             const uint32_t hk = hv % n_k_heads;
@@ -5280,7 +5295,7 @@ bool eval_q6k_head_certified_topk(
     // Pre-quantize x once for fast exact dot_q6_k_q8_k on Stage-2 survivors.
     // Use exact FP32 dot product for exact Stage-2 parity (0 quantization error vs brute force!).
     // Wait: using q8_k matches matmul_prequant(QT_Q6_K, ...) BIT-EXACTLY!
-    thread_local ActQ8_KBuf x_q8k_tl;
+    ActQ8_KBuf& x_q8k_tl = g_tl_head_q8k;
     quantize_act_q8_k(x_f32, 1u, D, x_q8k_tl);
     const ActQ8_KBlock* xk = x_q8k_tl.blocks.data();
     // Q8_K activation quantization introduces at most ~0.5% relative error vs exact FP32 x.
@@ -5406,6 +5421,19 @@ bool eval_q6k_head_certified_topk(
         stats->used_fallback = false;
     }
     return !out_topk.empty();
+}
+
+void trim_thread_local_scratch() noexcept {
+    g_tl_matmul_q8.release();
+    g_tl_matmul_q8k.release();
+    g_tl_swiglu_q8.release();
+    g_tl_swiglu_q8k.release();
+    std::vector<float>().swap(g_tl_conv_out);
+    std::vector<float>().swap(g_tl_gdn_o_all);
+    std::vector<float>().swap(g_tl_gdn_q_blk);
+    std::vector<float>().swap(g_tl_gdn_k_blk);
+    std::vector<float>().swap(g_tl_gdn_v_blk);
+    g_tl_head_q8k.release();
 }
 
 }  // namespace nexus::ops

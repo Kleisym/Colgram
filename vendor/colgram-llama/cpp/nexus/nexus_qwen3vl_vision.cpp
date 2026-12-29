@@ -234,10 +234,14 @@ bool NexusQwen3VlVision::load(const std::string& path, std::string* err) {
     for (uint32_t il = 0; il < n_layer_; ++il) {
         const std::string p = "v.blk." + std::to_string(il) + ".";
         BlockWeights& b = blocks_[il];
-        read_f32_vec(p + "ln1.weight", b.ln1_w, true);
-        read_f32_vec(p + "ln1.bias", b.ln1_b, true);
-        read_f32_vec(p + "ln2.weight", b.ln2_w, true);
-        read_f32_vec(p + "ln2.bias", b.ln2_b, true);
+        if (!read_f32_vec(p + "ln1.weight", b.ln1_w, true)
+                || !read_f32_vec(p + "ln1.bias", b.ln1_b, true)
+                || !read_f32_vec(p + "ln2.weight", b.ln2_w, true)
+                || !read_f32_vec(p + "ln2.bias", b.ln2_b, true)) {
+            if (err) *err = "Missing vision layer norm tensor at layer " + std::to_string(il);
+            unload();
+            return false;
+        }
         read_f32_vec(p + "attn_qkv.bias", b.qkv_b, false);
         read_f32_vec(p + "attn_out.bias", b.attn_out_b, false);
         read_f32_vec(p + "ffn_up.bias", b.ffn_up_b, false);

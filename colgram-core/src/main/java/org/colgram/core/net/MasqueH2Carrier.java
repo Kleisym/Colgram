@@ -1491,22 +1491,40 @@ public final class MasqueH2Carrier {
     /** Returns false for pure TCP ACKs (no payload, no SYN/FIN) so download ACKs do not arm silence ping. */
     private static boolean isReplyExpectingPacket(byte[] pkt, int off, int len) {
         if (pkt == null || len < 20 || off < 0 || off + len > pkt.length) return true;
-        int verIhl = pkt[off] & 0xFF;
-        if ((verIhl >>> 4) != 4) return true;
-        int ihl = (verIhl & 0x0F) * 4;
-        if (ihl < 20 || len < ihl) return true;
-        int proto = pkt[off + 9] & 0xFF;
-        if (proto != 6) return true;
-        if (len < ihl + 14) return true;
-        int totalLen = ((pkt[off + 2] & 0xFF) << 8) | (pkt[off + 3] & 0xFF);
-        int ipLen = (totalLen >= ihl && totalLen <= len) ? totalLen : len;
-        int tcpOff = off + ihl;
-        int tcpHdrLen = ((pkt[tcpOff + 12] & 0xF0) >>> 4) * 4;
-        if (tcpHdrLen < 20) return true;
-        int flags = pkt[tcpOff + 13] & 0xFF;
-        if ((flags & 0x03) != 0) return true; // SYN or FIN expects peer reply
-        int payloadLen = ipLen - ihl - tcpHdrLen;
-        return payloadLen > 0;
+        int ver = (pkt[off] & 0xFF) >>> 4;
+        if (ver == 4) {
+            int ihl = (pkt[off] & 0x0F) * 4;
+            if (ihl < 20 || len < ihl) return true;
+            int proto = pkt[off + 9] & 0xFF;
+            if (proto != 6) return true;
+            if (len < ihl + 14) return true;
+            int totalLen = ((pkt[off + 2] & 0xFF) << 8) | (pkt[off + 3] & 0xFF);
+            int ipLen = (totalLen >= ihl && totalLen <= len) ? totalLen : len;
+            int tcpOff = off + ihl;
+            int tcpHdrLen = ((pkt[tcpOff + 12] & 0xF0) >>> 4) * 4;
+            if (tcpHdrLen < 20) return true;
+            int flags = pkt[tcpOff + 13] & 0xFF;
+            if ((flags & 0x03) != 0) return true; // SYN or FIN expects peer reply
+            int payloadLen = ipLen - ihl - tcpHdrLen;
+            return payloadLen > 0;
+        }
+        if (ver == 6) {
+            if (len < 40) return true;
+            int proto = pkt[off + 6] & 0xFF;
+            if (proto != 6) return true;
+            if (len < 40 + 14) return true;
+            int v6Pay = ((pkt[off + 4] & 0xFF) << 8) | (pkt[off + 5] & 0xFF);
+            if (v6Pay <= 0) return true;
+            int ipPayloadLen = (v6Pay <= len - 40) ? v6Pay : (len - 40);
+            int tcpOff = off + 40;
+            int tcpHdrLen = ((pkt[tcpOff + 12] & 0xF0) >>> 4) * 4;
+            if (tcpHdrLen < 20) return true;
+            int flags = pkt[tcpOff + 13] & 0xFF;
+            if ((flags & 0x03) != 0) return true; // SYN or FIN expects peer reply
+            int payloadLen = ipPayloadLen - tcpHdrLen;
+            return payloadLen > 0;
+        }
+        return true;
     }
 
     private boolean hasPendingDataLocked() {

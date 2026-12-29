@@ -3499,60 +3499,8 @@ def inject_hooks(repo_path):
             return CONVERGED if c == orig else c.replace("\n", nl)
         patch_file(media_dc, mdc_bot_replacer, None, "MediaDataController Bot Featured Stickers Guard")
 
-    qr_activity = os.path.join(repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "QrActivity.java")
-    if os.path.exists(qr_activity):
-        def qr_bot_replacer(content):
-            nl = "\r\n" if "\r\n" in content else "\n"
-            c = content.replace("\r\n", "\n")
-            orig = c
-            old_u = """                    userfullname = UserObject.getUserName(user);
-                    if (phoneIsPublic()) {"""
-            new_u = """                    userfullname = UserObject.getUserName(user);
-                    boolean isBotTarget = user.bot || (getUserConfig().getCurrentUser() != null && getUserConfig().getCurrentUser().bot);
-                    if (isBotTarget) {
-                        username = "bot";
-                    } else if (phoneIsPublic()) {"""
-            if "isBotTarget" not in c and old_u in c:
-                c = c.replace(old_u, new_u, 1)
-
-            old_themes = """        fragmentView.postDelayed(() -> {
-            firstOpen = false;
-            if (cachedThemes == null || cachedThemes.isEmpty()) {"""
-            new_themes = """        fragmentView.postDelayed(() -> {
-            firstOpen = false;
-            boolean isBotSelf = getUserConfig().getCurrentUser() != null && getUserConfig().getCurrentUser().bot;
-            if (isBotSelf) {
-                List<EmojiThemes> localThemes = ChatThemeController.getInstance(currentAccount)
-                        .getEmojiThemes(ChatThemeController.THEME_LIST_WITH_DEFAULT | ChatThemeController.THEME_LIST_WITH_EMOJI);
-                if (localThemes == null || localThemes.isEmpty()) {
-                    localThemes = java.util.Collections.singletonList(homeTheme);
-                }
-                onDataLoaded(localThemes);
-                return;
-            }
-            if (cachedThemes == null || cachedThemes.isEmpty()) {"""
-            if "isBotSelf" not in c and old_themes in c:
-                c = c.replace(old_themes, new_themes, 1)
-
-            old_err = """                    @Override
-                    public void onError(TLRPC.TL_error error) {
-                        Toast.makeText(getParentActivity(), error.text, Toast.LENGTH_SHORT).show();
-                        onDataLoaded(java.util.Collections.singletonList(homeTheme));
-                    }"""
-            new_err = """                    @Override
-                    public void onError(TLRPC.TL_error error) {
-                        String errText = error != null && error.text != null ? error.text : "";
-                        if (!errText.contains("BOT_")) {
-                            if (getParentActivity() != null && !errText.isEmpty()) {
-                                Toast.makeText(getParentActivity(), errText, Toast.LENGTH_SHORT).show();
-                            }
-                        }
-                        onDataLoaded(java.util.Collections.singletonList(homeTheme));
-                    }"""
-            if '!errText.contains("BOT_")' not in c and old_err in c:
-                c = c.replace(old_err, new_err, 1)
-            return CONVERGED if c == orig else c.replace("\n", nl)
-        patch_file(qr_activity, qr_bot_replacer, None, "QrActivity Bot Themes & Error Toast Guard")
+    # QrActivity.java was replaced in Telegram 13.4.6 by org.telegram.ui.QrShare.*.
+    # Bot guards for QrShareServer (requestToken/loadTheme/saveTheme) live in cg81_audit_fixes_patches.py.
 
     contacts_ctrl = os.path.join(repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "ContactsController.java")
     if os.path.exists(contacts_ctrl):
@@ -4294,8 +4242,8 @@ def inject_hooks(repo_path):
         )
         patch_file(
             login_activity_file,
-            "getNotificationCenter().addObserver(this, NotificationCenter.newSuggestionsAvailable);",
-            "getNotificationCenter().addObserver(this, NotificationCenter.newSuggestionsAvailable);\n        NotificationCenter.getGlobalInstance().addObserver(this, NotificationCenter.proxySettingsChanged);",
+            "getNotificationCenter().addWeakObserver(this, NotificationCenter.newSuggestionsAvailable);",
+            "getNotificationCenter().addWeakObserver(this, NotificationCenter.newSuggestionsAvailable);\n        NotificationCenter.getGlobalInstance().addWeakObserver(this, NotificationCenter.proxySettingsChanged);",
             "LoginActivity Observes Global Proxy Changes"
         )
         patch_file(
@@ -4527,10 +4475,25 @@ def inject_hooks(repo_path):
         # this run rewrites that exact line — so the span could never match once that patch
         # had done its job, and this fix silently stopped applying. Only the background is
         # this patch's business.
+        def intro_bg_updater(content):
+            if (
+                "fragmentView.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite));" in content
+                or "fragmentView.setBackgroundColor(pal.sheetBgBottom);" in content
+            ):
+                return CONVERGED
+            target = "        fragmentView.setBackgroundColor(0xFF000000);\n"
+            if target not in content:
+                return content
+            return content.replace(
+                target,
+                "        fragmentView.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite));\n",
+                1,
+            )
+
         patch_file(
             intro_file,
-            '        fragmentView.setBackgroundColor(0xFF000000);\n',
-            '        fragmentView.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite));\n',
+            intro_bg_updater,
+            None,
             "IntroActivity updateColors Keeps Themed Background"
         )
 
@@ -5433,10 +5396,31 @@ def inject_hooks(repo_path):
     # Custom themes with a gradient but no pattern file fall back to the same SVG through a
     # different line, and bake it into a cache file. Covered so the doodles cannot reappear for
     # anyone using an .attheme.
+    def theme_cached_wallpaper_injector(content):
+        if "COLGRAM_WALLPAPER_CACHED_PATCH = 1" in content:
+            return CONVERGED
+        for old_line, new_line in (
+            (
+                "patternBitmap = SvgHelper.getBitmap(R.raw.default_pattern, w, h, Color.WHITE, 1f, SvgHelper.ScaleMode.ByWidth);",
+                "patternBitmap = org.colgram.core.ColgramWallpaper.create(w, h); // COLGRAM_WALLPAPER_CACHED_PATCH = 1",
+            ),
+            (
+                "mask = SvgHelper.getBitmap(R.raw.default_pattern, w, h, Color.BLACK, 1f, SvgHelper.ScaleMode.ByWidth);",
+                "mask = org.colgram.core.ColgramWallpaper.create(w, h); // COLGRAM_WALLPAPER_CACHED_PATCH = 1",
+            ),
+            (
+                "mask = SvgHelper.getBitmap(R.raw.default_pattern, w, h, Color.WHITE, 1f, SvgHelper.ScaleMode.ByWidth);",
+                "mask = org.colgram.core.ColgramWallpaper.create(w, h); // COLGRAM_WALLPAPER_CACHED_PATCH = 1",
+            ),
+        ):
+            if old_line in content:
+                return content.replace(old_line, new_line, 1)
+        return content
+
     patch_file(
         theme_file,
-        "patternBitmap = SvgHelper.getBitmap(R.raw.default_pattern, w, h, Color.WHITE, 1f, SvgHelper.ScaleMode.ByWidth);",
-        "patternBitmap = org.colgram.core.ColgramWallpaper.create(w, h); // COLGRAM_WALLPAPER_CACHED_PATCH = 1",
+        theme_cached_wallpaper_injector,
+        None,
         "Theme Colgram Wallpaper Baked For Custom Themes"
     )
 
@@ -8712,18 +8696,8 @@ def inject_zero_perm_pip_patches(repo_path):
     """Allow PiP and Mini App floating windows to open in-app when overlay permission is missing."""
     comp_dir = os.path.join(repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "Components")
 
-    pip_overlay = os.path.join(comp_dir, "PipVideoOverlay.java")
-    pip_target = (
-        "        windowManager = (WindowManager) (inAppOnly ? activity : ApplicationLoader.applicationContext).getSystemService(Context.WINDOW_SERVICE);\n\n"
-        "        windowLayoutParams = PipUtils.createWindowLayoutParams(context, inAppOnly);"
-    )
-    pip_inject = (
-        "        boolean useActivityWindow = inAppOnly || (activity != null && !AndroidUtilities.checkInlinePermissions(context));\n"
-        "        windowManager = (WindowManager) (useActivityWindow && activity != null ? activity : ApplicationLoader.applicationContext).getSystemService(Context.WINDOW_SERVICE);\n\n"
-        "        windowLayoutParams = PipUtils.createWindowLayoutParams(context, useActivityWindow);"
-    )
-    if os.path.exists(pip_overlay):
-        patch_file(pip_overlay, pip_target, pip_inject, "PipVideoOverlay zero-permission in-app fallback")
+    # PipVideoOverlay.java was replaced in Telegram 13.4.6 by org.telegram.utils.pip.FloatingHost.
+    # FLAG_SECURE bypass for FloatingHost lives in cg81_audit_fixes_patches.py.
 
     embed_sheet = os.path.join(comp_dir, "EmbedBottomSheet.java")
     embed_target_13 = (
@@ -8906,38 +8880,48 @@ def inject_reliability_and_backup_patches(repo_path):
     # 4. Local Bypass: wake & screen-on stale-socket recovery hook
     screen_rx = os.path.join(tg_msg, "ScreenReceiver.java")
     if os.path.exists(screen_rx):
-        patch_file(
-            screen_rx,
-            "            ConnectionsManager.getInstance(UserConfig.selectedAccount).setAppPaused(false, true);\n"
-            "            ApplicationLoader.isScreenOn = true;\n"
-            "        }",
-            "            ConnectionsManager.getInstance(UserConfig.selectedAccount).setAppPaused(false, true);\n"
-            "            ApplicationLoader.isScreenOn = true;\n"
-            "            try {\n"
-            "                org.colgram.core.ColgramProxyManager.onScreenTurnedOn();\n"
-            "            } catch (Throwable ignored) {}\n"
-            "        }",
-            "ScreenReceiver ColgramProxyManager.onScreenTurnedOn hook",
-        )
+        with open(screen_rx, "r", encoding="utf-8", errors="ignore") as _srf:
+            _sr_src = _srf.read()
+        if "// colgram-cg64-screen-on-cryocore" in _sr_src:
+            print(" [=] Already patched (CG64 screen-on cryocore): ScreenReceiver ColgramProxyManager.onScreenTurnedOn hook")
+        else:
+            patch_file(
+                screen_rx,
+                "            ConnectionsManager.getInstance(UserConfig.selectedAccount).setAppPaused(false, true);\n"
+                "            ApplicationLoader.isScreenOn = true;\n"
+                "        }",
+                "            ConnectionsManager.getInstance(UserConfig.selectedAccount).setAppPaused(false, true);\n"
+                "            ApplicationLoader.isScreenOn = true;\n"
+                "            try {\n"
+                "                org.colgram.core.ColgramProxyManager.onScreenTurnedOn();\n"
+                "            } catch (Throwable ignored) {}\n"
+                "        }",
+                "ScreenReceiver ColgramProxyManager.onScreenTurnedOn hook",
+            )
 
     # 5. Anti-Logout: initialize ColgramConfig before initConnection spoof & guard Bot accounts in onLogout
     conn_mgr = os.path.join(tg_net, "ConnectionsManager.java")
     if os.path.exists(conn_mgr):
-        patch_file(
-            conn_mgr,
-            "        try {\n"
-            "            systemLangCode = LocaleController.getSystemLocaleStringIso639().toLowerCase();\n"
-            "            langCode = LocaleController.getLocaleStringIso639().toLowerCase();\n"
-            "            deviceModel = org.colgram.core.ColgramConfig.getSpoofDeviceModel();",
-            "        try {\n"
-            "            try {\n"
-            "                org.colgram.core.ColgramConfig.init(ApplicationLoader.applicationContext);\n"
-            "            } catch (Throwable ignored) {}\n"
-            "            systemLangCode = LocaleController.getSystemLocaleStringIso639().toLowerCase();\n"
-            "            langCode = LocaleController.getLocaleStringIso639().toLowerCase();\n"
-            "            deviceModel = org.colgram.core.ColgramConfig.getSpoofDeviceModel();",
-            "ConnectionsManager eager ColgramConfig.init before spoof device read",
-        )
+        with open(conn_mgr, "r", encoding="utf-8", errors="ignore") as _cmf:
+            _cm_src = _cmf.read()
+        if "org.colgram.core.ColgramConfig.init(ApplicationLoader.applicationContext);" in _cm_src:
+            print(" [=] Already patched: ConnectionsManager eager ColgramConfig.init before spoof device read")
+        else:
+            patch_file(
+                conn_mgr,
+                "        try {\n"
+                "            systemLangCode = LocaleController.getSystemLocaleStringIso639().toLowerCase();\n"
+                "            langCode = LocaleController.getLocaleStringIso639().toLowerCase();\n"
+                "            deviceModel = org.colgram.core.ColgramConfig.getSpoofDeviceModel();",
+                "        try {\n"
+                "            try {\n"
+                "                org.colgram.core.ColgramConfig.init(ApplicationLoader.applicationContext);\n"
+                "            } catch (Throwable ignored) {}\n"
+                "            systemLangCode = LocaleController.getSystemLocaleStringIso639().toLowerCase();\n"
+                "            langCode = LocaleController.getLocaleStringIso639().toLowerCase();\n"
+                "            deviceModel = org.colgram.core.ColgramConfig.getSpoofDeviceModel();",
+                "ConnectionsManager eager ColgramConfig.init before spoof device read",
+            )
         patch_file(
             conn_mgr,
             "    public static void onLogout(final int currentAccount) {\n"
@@ -24530,15 +24514,6 @@ def main():
     inject_cg47_ui_storage_traffic_patches(target_repo)
     inject_cg47_ghost_hardening_patches(target_repo)
     inject_cg47_seal_net_news_patches(target_repo)
-    _cg28_short_poll_miss = "MessagesController.updateTimerProc skip shortPollChannels while mainInterfacePaused"
-    if _cg28_short_poll_miss in PATCH_MISSES:
-        _mc_file = os.path.join(target_repo, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "MessagesController.java")
-        if os.path.exists(_mc_file):
-            with open(_mc_file, "r", encoding="utf-8", errors="ignore") as _f:
-                _cg28_mc_text = _f.read()
-                if "// colgram-cg45-responsive-short-poll" in _cg28_mc_text or "// colgram-cg47-short-poll-fg-only" in _cg28_mc_text:
-                    PATCH_MISSES[:] = [m for m in PATCH_MISSES if m != _cg28_short_poll_miss]
-                    print(f" [=] Already patched (CG45/CG47 responsive shortPollChannels): {_cg28_short_poll_miss}")
     inject_cg48_startup_freeze_patches(target_repo)
     inject_cg50_fg_perf_patches(target_repo)
     inject_cg52_webview_proxy_gate_patch(target_repo)
@@ -24567,6 +24542,8 @@ def main():
     inject_cg74_ghost_read_patches(target_repo, eol_patch_fn=_patch_file_eol)
     from cg78_pin_and_proxy_patches import apply as inject_cg78_pin_and_proxy_patches
     inject_cg78_pin_and_proxy_patches(target_repo, eol_patch_fn=_patch_file_eol)
+    from cg81_audit_fixes_patches import apply as inject_cg81_audit_fixes_patches
+    inject_cg81_audit_fixes_patches(target_repo, eol_patch_fn=_patch_file_eol)
     _cg78_use_proxy_miss = "ProxyListActivity.java make useProxyRow toggle instant/animated and guard WARP teardown"
     if _cg78_use_proxy_miss in PATCH_MISSES:
         _pla_file = os.path.join(target_repo, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "ProxyListActivity.java")

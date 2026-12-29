@@ -1129,7 +1129,7 @@ public final class ColgramMasqueVpnService extends VpnService {
             if (oldTun != null) {
                 try { oldTun.close(); } catch (Throwable ignored) {}
             }
-            closeResourcesAsync(oldV2, oldTunOut, null, "reconnect");
+            closeResourcesAsync(oldV2, null, null, "reconnect");
         }
         final long attempt = ++generation;
         final String bind;
@@ -1262,7 +1262,7 @@ public final class ColgramMasqueVpnService extends VpnService {
             if (oldTun != null) {
                 try { oldTun.close(); } catch (Throwable ignored) {}
             }
-            closeResourcesAsync(oldV2, oldTunOut, null, "reconnect");
+            closeResourcesAsync(oldV2, null, null, "reconnect");
             synchronized (ColgramMasqueVpnService.this) {
                 if (userStopped || cleanupScheduled.get() || generation != nextAttempt) return;
                 Log.i(TAG, "reconnecting WARP tunnel (" + reason + ", attempt=" + failuresSnapshot
@@ -2271,10 +2271,10 @@ public final class ColgramMasqueVpnService extends VpnService {
                     builder.addRoute("0.0.0.0", 0);
                     if (android.os.Build.VERSION.SDK_INT >= 33) {
                         builder.excludeRoute(new android.net.IpPrefix(edgeAddr, 32));
+                        v4EdgeExcluded = true;
                     }
                     // CG68: On API < 33 keep 0.0.0.0/0 (edge carrier socket is protected via VpnService.protect);
                     // fragmented subtractIpv4HostCidrs routes can break NET_CAPABILITY_INTERNET on Android <= 12.
-                    v4EdgeExcluded = true;
                 } else if (edgeAddr instanceof java.net.Inet6Address) {
                     edgeIsIpv6 = true;
                     if (v6Bytes != null && v6Bytes.length == 16) {
@@ -2409,7 +2409,6 @@ public final class ColgramMasqueVpnService extends VpnService {
                 && !userStopped && !hasAuthoritativeExternalVpn();
         synchronized (this) {
             if (userStopped || !current(attempt) || dialCancelled.get()) {
-                try { tunOut.close(); } catch (Throwable ignored) {}
                 try { descriptor.close(); } catch (Throwable ignored) {}
                 opened.close("v2-cancelled");
                 return;
@@ -2458,7 +2457,10 @@ public final class ColgramMasqueVpnService extends VpnService {
                 handler.postDelayed(heartbeat, V2_INITIAL_HANDSHAKE_HEARTBEAT_MS);
             }
         });
-        try (FileInputStream in = new FileInputStream(descriptor.getFileDescriptor())) {
+        // Single fd owner: ParcelFileDescriptor descriptor owns closing the TUN fd; never close
+        // raw FileInputStream/FileOutputStream wrappers built from descriptor.getFileDescriptor().
+        try {
+            FileInputStream in = new FileInputStream(descriptor.getFileDescriptor());
             byte[] buffer = new byte[32767];
             byte[] quicRejectBuf = new byte[2048];
             byte[] natOutBuf = new byte[32767];
@@ -2528,7 +2530,6 @@ public final class ColgramMasqueVpnService extends VpnService {
                     v2TelegramNat.clear();
                 }
             }
-            try { tunOut.close(); } catch (Throwable ignored) {}
             Log.i(TAG, "bootstrapV2 TUN loop exit gen=" + attempt + " running=" + running
                     + " carrierOpen=" + opened.isOpen() + " tx=" + packetsHandled
                     + " rx=" + repliesWritten + " synthRej=" + syntheticRejects);
@@ -2611,35 +2612,35 @@ public final class ColgramMasqueVpnService extends VpnService {
     }
 
     private void pump(long attempt, ParcelFileDescriptor descriptor) throws Exception {
-        try (FileInputStream in = new FileInputStream(descriptor.getFileDescriptor());
-             FileOutputStream fastRejectOut = new FileOutputStream(descriptor.getFileDescriptor())) {
-            byte[] buffer = new byte[32767];
-            byte[][] exactPool = new byte[1504][];
-            byte[][] oversizeSlot = new byte[1][];
-            int idleReads = 0;
-            while (running && current(attempt)) {
-                int read = in.read(buffer);
-                if (read < 0) break;
-                if (read == 0) {
-                    idleReads = Math.min(10, idleReads + 1);
-                    Thread.sleep(Math.min(1_000L, 25L + (idleReads * idleReads * 10L)));
-                    continue;
-                }
-                idleReads = 0;
-                // NetPulse-parity <0.2ms synthetic QUIC UDP/443 rejection inside TUN when blocked
-                // apps probe QUIC: replies immediately with QUIC Version Negotiation 0x00000000.
-                byte[] quicReject = ColgramQuicRejector.buildSyntheticTunRejectPacket(buffer, read);
-                if (quicReject != null) {
-                    try {
-                        fastRejectOut.write(quicReject);
-                        syntheticRejects++;
-                        continue;
-                    } catch (Throwable ignored) {}
-                }
-                byte[] packet = copyPacketToPooledBuffer(buffer, read, exactPool, oversizeSlot);
-                ColgramMasqueNative.exchangeIpPacket(packet, null, null);
-                packetsHandled++;
+        // Single fd owner: descriptor closes the TUN fd in teardown/reconnect.
+        FileInputStream in = new FileInputStream(descriptor.getFileDescriptor());
+        FileOutputStream fastRejectOut = new FileOutputStream(descriptor.getFileDescriptor());
+        byte[] buffer = new byte[32767];
+        byte[][] exactPool = new byte[1504][];
+        byte[][] oversizeSlot = new byte[1][];
+        int idleReads = 0;
+        while (running && current(attempt)) {
+            int read = in.read(buffer);
+            if (read < 0) break;
+            if (read == 0) {
+                idleReads = Math.min(10, idleReads + 1);
+                Thread.sleep(Math.min(1_000L, 25L + (idleReads * idleReads * 10L)));
+                continue;
             }
+            idleReads = 0;
+            // NetPulse-parity <0.2ms synthetic QUIC UDP/443 rejection inside TUN when blocked
+            // apps probe QUIC: replies immediately with QUIC Version Negotiation 0x00000000.
+            byte[] quicReject = ColgramQuicRejector.buildSyntheticTunRejectPacket(buffer, read);
+            if (quicReject != null) {
+                try {
+                    fastRejectOut.write(quicReject);
+                    syntheticRejects++;
+                    continue;
+                } catch (Throwable ignored) {}
+            }
+            byte[] packet = copyPacketToPooledBuffer(buffer, read, exactPool, oversizeSlot);
+            ColgramMasqueNative.exchangeIpPacket(packet, null, null);
+            packetsHandled++;
         }
     }
 
@@ -2662,7 +2663,9 @@ public final class ColgramMasqueVpnService extends VpnService {
     }
 
     private void receive(long attempt, ParcelFileDescriptor descriptor) {
-        try (FileOutputStream out = new FileOutputStream(descriptor.getFileDescriptor())) {
+        try {
+            // Single fd owner: descriptor closes the TUN fd in teardown/reconnect.
+            FileOutputStream out = new FileOutputStream(descriptor.getFileDescriptor());
             int emptyReads = 0;
             while (running && current(attempt)) {
                 long beforeNs = System.nanoTime();
@@ -3138,10 +3141,11 @@ public final class ColgramMasqueVpnService extends VpnService {
         }
         org.colgram.core.net.MasqueH2Carrier carrierToClose = v2Carrier;
         v2Carrier = null;
-        java.io.FileOutputStream tunOutToClose = v2TunOut;
-        v2TunOut = null;
-        v2TelegramNat.clear();
-        closeResourcesAsync(carrierToClose, tunOutToClose, null, "service-stop");
+        synchronized (v2TunWriteLock) {
+            v2TunOut = null;
+            v2TelegramNat.clear();
+        }
+        closeResourcesAsync(carrierToClose, null, null, "service-stop");
         // Only this isolated process owns the native library. Teardown never loads
         // a Go runtime into Telegram's UI and never blocks Android's lifecycle thread.
         if (ColgramMasqueNative.isLoadedInThisProcess()) {

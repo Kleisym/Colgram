@@ -74,6 +74,7 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
     private volatile AutoCloseable localBaseUplink;
     private volatile long generation = -1L;
     private volatile boolean tunEstablished;
+    private volatile boolean reloadingOwnTun;
     private volatile boolean tunHasIpv6;
     private volatile boolean subscriptionTunActive;
     private volatile boolean foregroundPromoted;
@@ -614,7 +615,7 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
     }
 
     private boolean hasOwnLiveNonRevokedTun() {
-        return !revoked && ownsControl() && hasLiveTunInternal();
+        return !revoked && ownsControl() && (reloadingOwnTun || hasLiveTunInternal());
     }
 
     private boolean isExternalVpnCaps(android.net.NetworkCapabilities caps, int myUid) {
@@ -1521,10 +1522,18 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
                         || !hasLiveTunInternal() || hasActiveExternalVpn()) {
                     return;
                 }
-                tunEstablished = false;
-                activeServer.startOrReloadService(updatedConfig, new io.nekohasekai.libbox.OverrideOptions());
+                reloadingOwnTun = true;
+                try {
+                    activeServer.startOrReloadService(updatedConfig, new io.nekohasekai.libbox.OverrideOptions());
+                } finally {
+                    reloadingOwnTun = false;
+                }
                 if (revoked || !ownsControl() || generation != expectedGen) {
                     return;
+                }
+                ColgramPlatformInterface reloadedPlatform = platform;
+                if (reloadedPlatform != null && reloadedPlatform.currentTun() == null) {
+                    tunEstablished = false;
                 }
                 if (!hasLiveTunInternal()) {
                     throw new IllegalStateException("TUN_ESTABLISH_FAILED");
@@ -1565,7 +1574,16 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
                         if (v4Fallback != null && !v4Fallback.isEmpty()
                                 && !revoked && ownsControl() && generation == expectedGen
                                 && !hasActiveExternalVpn()) {
-                            fallbackServer.startOrReloadService(v4Fallback, new io.nekohasekai.libbox.OverrideOptions());
+                            reloadingOwnTun = true;
+                            try {
+                                fallbackServer.startOrReloadService(v4Fallback, new io.nekohasekai.libbox.OverrideOptions());
+                            } finally {
+                                reloadingOwnTun = false;
+                            }
+                            ColgramPlatformInterface fallbackPlatform = platform;
+                            if (fallbackPlatform != null && fallbackPlatform.currentTun() == null) {
+                                tunEstablished = false;
+                            }
                             if (!revoked && ownsControl() && generation == expectedGen && hasLiveTunInternal()) {
                                 tunHasIpv6 = false;
                                 Class.forName("org.colgram.core.ColgramDpiBypass")

@@ -1119,7 +1119,11 @@ def apply(repo_path: str, eol_patch_fn: Optional[Callable] = None) -> None:
             "        }",
             "        final long nowMs = android.os.SystemClock.uptimeMillis();\n"
             "        // COLGRAM_CG71_CHAT_BLUR_FLING_PACE = 1\n"
+            "        // COLGRAM_CG81_CHAT_BLUR_COOL_LOCK = 1\n"
             "        final android.content.Context colgramBlurCtx = getContext();\n"
+            "        if (!immediate && org.colgram.core.ColgramOptimizer.shouldPauseDecorativeAnimations(colgramBlurCtx)) {\n"
+            "            return;\n"
+            "        }\n"
             "        final long colgramBlurIntervalMs = org.colgram.core.ColgramOptimizer.getRecommendedDecorativeFpsIntervalMs(colgramBlurCtx);\n"
             "        final boolean colgramChatFlinging = chatListView != null\n"
             "                && chatListView.getScrollState() == androidx.recyclerview.widget.RecyclerView.SCROLL_STATE_SETTLING;\n"
@@ -1127,8 +1131,25 @@ def apply(repo_path: str, eol_patch_fn: Optional[Callable] = None) -> None:
             "        if (!immediate && colgramEffectiveChatBlurMs > 16L && nowMs - colgramLastChatBlurMs < colgramEffectiveChatBlurMs) {\n"
             "            return;\n"
             "        }",
-            "ChatActivity pace blur3 invalidations to >=33ms during fast fling (CG71)",
-            "// COLGRAM_CG71_CHAT_BLUR_FLING_PACE = 1",
+            "ChatActivity pace blur3 invalidations to >=33ms during fast fling with Cool-Lock guard (CG71/CG81)",
+            "// COLGRAM_CG81_CHAT_BLUR_COOL_LOCK = 1",
+        )
+    elif "// COLGRAM_CG81_CHAT_BLUR_COOL_LOCK = 1" not in _ca_blur_src and "// COLGRAM_CG71_CHAT_BLUR_FLING_PACE = 1" in _ca_blur_src:
+        _apply_hunk(
+            ca_path,
+            eol_patch_fn,
+            "        // COLGRAM_CG71_CHAT_BLUR_FLING_PACE = 1\n"
+            "        final android.content.Context colgramBlurCtx = getContext();\n"
+            "        final long colgramBlurIntervalMs = org.colgram.core.ColgramOptimizer.getRecommendedDecorativeFpsIntervalMs(colgramBlurCtx);",
+            "        // COLGRAM_CG71_CHAT_BLUR_FLING_PACE = 1\n"
+            "        // COLGRAM_CG81_CHAT_BLUR_COOL_LOCK = 1\n"
+            "        final android.content.Context colgramBlurCtx = getContext();\n"
+            "        if (!immediate && org.colgram.core.ColgramOptimizer.shouldPauseDecorativeAnimations(colgramBlurCtx)) {\n"
+            "            return;\n"
+            "        }\n"
+            "        final long colgramBlurIntervalMs = org.colgram.core.ColgramOptimizer.getRecommendedDecorativeFpsIntervalMs(colgramBlurCtx);",
+            "ChatActivity add Cool-Lock guard to blur3 pacing (CG81)",
+            "// COLGRAM_CG81_CHAT_BLUR_COOL_LOCK = 1",
         )
     else:
         _apply_hunk(
@@ -1139,6 +1160,10 @@ def apply(repo_path: str, eol_patch_fn: Optional[Callable] = None) -> None:
             "            return;\n"
             "        }",
             "        // COLGRAM_CG71_CHAT_BLUR_FLING_PACE = 1\n"
+            "        // COLGRAM_CG81_CHAT_BLUR_COOL_LOCK = 1\n"
+            "        if (!immediate && org.colgram.core.ColgramOptimizer.shouldPauseDecorativeAnimations(colgramBlurCtx)) {\n"
+            "            return;\n"
+            "        }\n"
             "        final long colgramBlurIntervalMs = org.colgram.core.ColgramOptimizer.getRecommendedDecorativeFpsIntervalMs(colgramBlurCtx);\n"
             "        final boolean colgramChatFlinging = chatListView != null\n"
             "                && chatListView.getScrollState() == androidx.recyclerview.widget.RecyclerView.SCROLL_STATE_SETTLING;\n"
@@ -1146,8 +1171,8 @@ def apply(repo_path: str, eol_patch_fn: Optional[Callable] = None) -> None:
             "        if (!immediate && colgramEffectiveChatBlurMs > 16L && nowMs - colgramLastChatBlurMs < colgramEffectiveChatBlurMs) {\n"
             "            return;\n"
             "        }",
-            "ChatActivity pace blur3 invalidations to >=33ms during fast fling (CG71)",
-            "// COLGRAM_CG71_CHAT_BLUR_FLING_PACE = 1",
+            "ChatActivity pace blur3 invalidations to >=33ms during fast fling with Cool-Lock guard (CG71/CG81)",
+            "// COLGRAM_CG81_CHAT_BLUR_COOL_LOCK = 1",
         )
     _da_blur_src = _read_norm(da_path)[0] if os.path.isfile(da_path) else ""
     if "colgramLastBlur3InvalidateMs" not in _da_blur_src and "private void invalidateBlurCaptures(int flags) {" in _da_blur_src:
@@ -1164,13 +1189,16 @@ def apply(repo_path: str, eol_patch_fn: Optional[Callable] = None) -> None:
             "            return;\n"
             "        }\n"
             "        // COLGRAM_CG71_DIALOGS_BLUR_FLING_PACE = 1\n"
+            "        // COLGRAM_CG81_DIALOGS_BLUR_COOL_LOCK = 1\n"
             "        final boolean colgramImmediate = BitwiseUtils.hasFlag(flags, GlassEngine.FLAG_INVALIDATED_POSITIONS)\n"
             "                || BitwiseUtils.hasFlag(flags, GlassEngine.FLAG_INVALIDATED_THEMED)\n"
-            "                || BitwiseUtils.hasFlag(flags, GlassEngine.FLAG_INVALIDATED_LITE_MODE)\n"
-            "                || BitwiseUtils.hasFlag(flags, GlassEngine.FLAG_INVALIDATED_OTHER);\n"
+            "                || BitwiseUtils.hasFlag(flags, GlassEngine.FLAG_INVALIDATED_LITE_MODE);\n"
             "        if (!colgramImmediate) {\n"
             "            final long colgramNowMs = android.os.SystemClock.uptimeMillis();\n"
             "            final android.content.Context colgramBlurCtx = getContext();\n"
+            "            if (org.colgram.core.ColgramOptimizer.shouldPauseDecorativeAnimations(colgramBlurCtx)) {\n"
+            "                return;\n"
+            "            }\n"
             "            long colgramMinIntervalMs = org.colgram.core.ColgramOptimizer.getRecommendedDecorativeFpsIntervalMs(colgramBlurCtx);\n"
             "            boolean colgramDlgFlinging = false;\n"
             "            if (viewPages != null) {\n"
@@ -1192,8 +1220,34 @@ def apply(repo_path: str, eol_patch_fn: Optional[Callable] = None) -> None:
             "            }\n"
             "            colgramLastBlur3InvalidateMs = colgramNowMs;\n"
             "        }",
-            "DialogsActivity pace blur3 invalidations to >=33ms during fast fling (CG71)",
-            "// COLGRAM_CG71_DIALOGS_BLUR_FLING_PACE = 1",
+            "DialogsActivity pace blur3 invalidations to >=33ms during fast fling with Cool-Lock guard (CG71/CG81)",
+            "// COLGRAM_CG81_DIALOGS_BLUR_COOL_LOCK = 1",
+        )
+    elif "// COLGRAM_CG81_DIALOGS_BLUR_COOL_LOCK = 1" not in _da_blur_src and "// COLGRAM_CG71_DIALOGS_BLUR_FLING_PACE = 1" in _da_blur_src:
+        _apply_hunk(
+            da_path,
+            eol_patch_fn,
+            "        final boolean colgramImmediate = BitwiseUtils.hasFlag(flags, GlassEngine.FLAG_INVALIDATED_POSITIONS)\n"
+            "                || BitwiseUtils.hasFlag(flags, GlassEngine.FLAG_INVALIDATED_THEMED)\n"
+            "                || BitwiseUtils.hasFlag(flags, GlassEngine.FLAG_INVALIDATED_LITE_MODE)\n"
+            "                || BitwiseUtils.hasFlag(flags, GlassEngine.FLAG_INVALIDATED_OTHER);\n"
+            "        if (!colgramImmediate) {\n"
+            "            final long colgramNowMs = android.os.SystemClock.uptimeMillis();\n"
+            "            final android.content.Context colgramBlurCtx = getContext();\n"
+            "            long colgramMinIntervalMs = org.colgram.core.ColgramOptimizer.getRecommendedDecorativeFpsIntervalMs(colgramBlurCtx);",
+            "        // COLGRAM_CG81_DIALOGS_BLUR_COOL_LOCK = 1\n"
+            "        final boolean colgramImmediate = BitwiseUtils.hasFlag(flags, GlassEngine.FLAG_INVALIDATED_POSITIONS)\n"
+            "                || BitwiseUtils.hasFlag(flags, GlassEngine.FLAG_INVALIDATED_THEMED)\n"
+            "                || BitwiseUtils.hasFlag(flags, GlassEngine.FLAG_INVALIDATED_LITE_MODE);\n"
+            "        if (!colgramImmediate) {\n"
+            "            final long colgramNowMs = android.os.SystemClock.uptimeMillis();\n"
+            "            final android.content.Context colgramBlurCtx = getContext();\n"
+            "            if (org.colgram.core.ColgramOptimizer.shouldPauseDecorativeAnimations(colgramBlurCtx)) {\n"
+            "                return;\n"
+            "            }\n"
+            "            long colgramMinIntervalMs = org.colgram.core.ColgramOptimizer.getRecommendedDecorativeFpsIntervalMs(colgramBlurCtx);",
+            "DialogsActivity drop FLAG_INVALIDATED_OTHER from immediate and add Cool-Lock guard (CG81)",
+            "// COLGRAM_CG81_DIALOGS_BLUR_COOL_LOCK = 1",
         )
     else:
         _apply_hunk(
@@ -1206,6 +1260,10 @@ def apply(repo_path: str, eol_patch_fn: Optional[Callable] = None) -> None:
             "                return;\n"
             "            }",
             "            // COLGRAM_CG71_DIALOGS_BLUR_FLING_PACE = 1\n"
+            "            // COLGRAM_CG81_DIALOGS_BLUR_COOL_LOCK = 1\n"
+            "            if (org.colgram.core.ColgramOptimizer.shouldPauseDecorativeAnimations(colgramBlurCtx)) {\n"
+            "                return;\n"
+            "            }\n"
             "            long colgramMinIntervalMs = org.colgram.core.ColgramOptimizer.getRecommendedDecorativeFpsIntervalMs(colgramBlurCtx);\n"
             "            boolean colgramDlgFlinging = false;\n"
             "            if (viewPages != null) {\n"
@@ -1225,9 +1283,22 @@ def apply(repo_path: str, eol_patch_fn: Optional[Callable] = None) -> None:
             "                    && (colgramNowMs - colgramLastBlur3InvalidateMs) < colgramMinIntervalMs) {\n"
             "                return;\n"
             "            }",
-            "DialogsActivity pace blur3 invalidations to >=33ms during fast fling (CG71)",
-            "// COLGRAM_CG71_DIALOGS_BLUR_FLING_PACE = 1",
+            "DialogsActivity pace blur3 invalidations to >=33ms during fast fling with Cool-Lock guard (CG71/CG81)",
+            "// COLGRAM_CG81_DIALOGS_BLUR_COOL_LOCK = 1",
         )
+    _apply_hunk(
+        da_path,
+        eol_patch_fn,
+        "                    if (newState == RecyclerView.SCROLL_STATE_IDLE) {\n"
+        "                        wasManualScroll = false;\n"
+        "                        disableActionBarScrolling = false;",
+        "                    if (newState == RecyclerView.SCROLL_STATE_IDLE) {\n"
+        "                        colgramLastBlur3InvalidateMs = 0L; // COLGRAM_CG81_DIALOGS_BLUR_IDLE_RESET = 1\n"
+        "                        wasManualScroll = false;\n"
+        "                        disableActionBarScrolling = false;",
+        "DialogsActivity reset colgramLastBlur3InvalidateMs on SCROLL_STATE_IDLE (CG81)",
+        "// COLGRAM_CG81_DIALOGS_BLUR_IDLE_RESET = 1",
+    )
 
     # =========================================================================
     # 9. AnimatedFileDrawable.java — PAUSE_AFTER_TICKS = 3 (occlusion-safe)

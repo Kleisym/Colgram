@@ -266,12 +266,18 @@ public final class ColgramCrashGuard {
 
     /** Appends a line by hand, for the failures that are not crashes at all. */
     public static void note(String message) {
-        Context ctx = resolveContext(null);
+        final Context ctx = resolveContext(null);
         if (ctx == null) {
             return;
         }
-        write(new File(ctx.getFilesDir(), FILE_NAME),
-                header("note") + ColgramSecurityPolicy.redactSensitiveLogs(message == null ? "" : message) + "\n");
+        final String hdr = header("note");
+        final String raw = message == null ? "" : message;
+        ColgramCryoPulse.executeHousekeeping(() -> {
+            try {
+                write(new File(ctx.getFilesDir(), FILE_NAME),
+                        hdr + ColgramSecurityPolicy.redactSensitiveLogs(raw) + "\n");
+            } catch (Throwable ignored) {}
+        });
     }
 
     /**

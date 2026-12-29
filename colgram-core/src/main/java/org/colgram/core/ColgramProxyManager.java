@@ -4963,7 +4963,8 @@ public class ColgramProxyManager {
             lastSystemVpnCheckedAtMs = 0L;
             ColgramDpiBypass.invalidateOverlayVpnCache();
         }
-        boolean liveSysVpn = hasSystemVpn(ctx);
+        boolean subVpn = ColgramDpiBypass.isSubscriptionVpnActive();
+        boolean liveSysVpn = subVpn || hasSystemVpn(ctx);
         boolean ownSystemDpi = !liveSysVpn && isOwnSystemDpiActive(ctx);
         if (!liveSysVpn) {
             boolean wasStaleVpn = NetworkCallbackBridge.clearStaleThirdPartyVpnIfConfirmedOff();
@@ -11519,7 +11520,9 @@ public static void reportProxyFailure() {
         if (isNetPulseV2()) {
             lastSystemVpnCheckedAtMs = 0L;
             ensureV2OverlayWatchdogRunning();
-            if (!ColgramWarpTunnel.isUp() && !NetworkCallbackBridge.lastThirdPartyVpnActive) {
+            if (!ColgramWarpTunnel.isUp()
+                    && !NetworkCallbackBridge.lastThirdPartyVpnActive
+                    && !ColgramDpiBypass.isSubscriptionVpnActive()) {
                 try { org.colgram.core.net.MasqueH2Engine.onForeground(); } catch (Throwable ignored) {}
             }
             if (appContext != null) {

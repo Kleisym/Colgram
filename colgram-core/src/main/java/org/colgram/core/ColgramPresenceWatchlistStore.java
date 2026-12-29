@@ -316,6 +316,9 @@ public final class ColgramPresenceWatchlistStore {
 
             boolean isLive = nowSec <= 0 || Math.abs(nowSec - eventSec) <= LIVE_EVENT_MAX_SKEW_SEC;
             int durationSec = Math.max(0, Math.min(MAX_SESSION_DURATION_SEC, explicitDurationSec));
+            boolean continuingOnlineSession = source == SRC_ONLINE
+                    && st.activeSessionStartSec > 0
+                    && (isLive || eventSec >= st.activeSessionStartSec);
             if (source == SRC_ONLINE) {
                 if (isLive && (st.activeSessionStartSec <= 0 || eventSec < st.activeSessionStartSec)) {
                     st.activeSessionStartSec = eventSec;
@@ -334,7 +337,8 @@ public final class ColgramPresenceWatchlistStore {
             if (!st.events.isEmpty()) {
                 PresenceEvent last = st.events.get(st.events.size() - 1);
                 if (last.source == source
-                        && Math.abs(eventSec - last.timestampSec) <= COALESCE_WINDOW_SEC) {
+                        && (continuingOnlineSession
+                            || Math.abs(eventSec - last.timestampSec) <= COALESCE_WINDOW_SEC)) {
                     int mergedTs = Math.max(last.timestampSec, eventSec);
                     int mergedDur = Math.max(last.durationSec, durationSec);
                     st.events.set(st.events.size() - 1, new PresenceEvent(mergedTs, source, mergedDur));

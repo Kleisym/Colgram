@@ -1650,6 +1650,10 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn, koliti_enabled: bool = Tr
                 )
     for rel_path, label, target, replacement in _GATE_PATCH_SPECS:
         full_path = os.path.join(repo_path, *rel_path.split("/"))
+        if label == "ChatActivity orb creation Koliti gate" and os.path.isfile(full_path):
+            with open(full_path, "r", encoding="utf-8", errors="ignore") as _kf:
+                if "COLGRAM_CG64_CRYOCORE_LAZY_LOCAL_ORB = 1" in _kf.read():
+                    continue
         eol_patch_fn(full_path, target, replacement, label)
     _upgrade_launch_ota_sheet(repo_path, eol_patch_fn)
     _upgrade_alerts_creator_subtitle(repo_path, eol_patch_fn)

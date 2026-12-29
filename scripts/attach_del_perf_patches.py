@@ -1733,7 +1733,11 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         "SendMessagesHelper.java re-entrancy guard and send_state clear in cancelSendingMessage",
     )
 
-    if not os.path.isfile(send_helper) or "tryHandleSelfSavedCommand(" not in open(send_helper, "r", encoding="utf-8", errors="ignore").read():
+    _send_helper_has_self_cmd = False
+    if os.path.isfile(send_helper):
+        with open(send_helper, "r", encoding="utf-8", errors="ignore") as _shf:
+            _send_helper_has_self_cmd = "tryHandleSelfSavedCommand(" in _shf.read()
+    if not _send_helper_has_self_cmd:
         eol_patch_fn(
             send_helper,
             "        if (sendMessageParams != null && sendMessageParams.message != null) {\n"

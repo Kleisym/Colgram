@@ -5315,7 +5315,7 @@ public class ColgramFakeChatActivity extends BaseFragment
             }
         });
 
-        dialog.setOnDismissListener(d -> {
+        final android.content.DialogInterface.OnDismissListener dismissListener = d -> {
             callClosed[0] = true;
             cancelAllCallRunnables.run();
             acceptDeclineView.stopAnimations();
@@ -5323,7 +5323,7 @@ public class ColgramFakeChatActivity extends BaseFragment
             if (activeFakeCallDialog == dialog) {
                 activeFakeCallDialog = null;
             }
-        });
+        };
 
         // Staggered Telegram entrance animation on bottom glass buttons
         View[] animBtns = new View[]{speakerBtn, videoBtn, muteBtn, endCallBtn};
@@ -5347,7 +5347,16 @@ public class ColgramFakeChatActivity extends BaseFragment
         applyCallModeHolder[0].run();
         activeFakeCallDialog = dialog;
         try {
-            showDialog(dialog);
+            Dialog shown = showDialog(dialog, false, dismissListener);
+            if (shown == null) {
+                callClosed[0] = true;
+                cancelAllCallRunnables.run();
+                acceptDeclineView.stopAnimations();
+                gradientLayout.pause();
+                if (activeFakeCallDialog == dialog) {
+                    activeFakeCallDialog = null;
+                }
+            }
         } catch (Throwable err) {
             FileLog.e(err);
             callClosed[0] = true;
@@ -6944,12 +6953,101 @@ public class ColgramFakeChatActivity extends BaseFragment
         });
     }
 
+    private static final class StagedUri implements java.io.Closeable {
+        final Uri uri;
+        final android.content.res.AssetFileDescriptor afd;
+        final android.os.ParcelFileDescriptor pfd;
+        final String mime;
+        final String displayName;
+
+        StagedUri(Uri uri,
+                  android.content.res.AssetFileDescriptor afd,
+                  android.os.ParcelFileDescriptor pfd,
+                  String mime,
+                  String displayName) {
+            this.uri = uri;
+            this.afd = afd;
+            this.pfd = pfd;
+            this.mime = mime;
+            this.displayName = displayName;
+        }
+
+        InputStream openStream(android.content.ContentResolver cr) throws java.io.IOException {
+            if (afd != null) {
+                return afd.createInputStream();
+            }
+            if (pfd != null) {
+                return new android.os.ParcelFileDescriptor.AutoCloseInputStream(pfd);
+            }
+            return cr != null ? cr.openInputStream(uri) : null;
+        }
+
+        @Override
+        public void close() {
+            if (afd != null) {
+                try { afd.close(); } catch (Throwable ignored) {}
+            }
+            if (pfd != null) {
+                try { pfd.close(); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    private static StagedUri stagePickedUri(
+            android.content.ContentResolver cr,
+            Uri uri,
+            int intentFlags,
+            boolean queryDisplayName) {
+        if (cr == null || uri == null) return null;
+        if ((intentFlags & Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION) != 0) {
+            try {
+                cr.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            } catch (Throwable ignored) {}
+        }
+        android.content.res.AssetFileDescriptor afd = null;
+        android.os.ParcelFileDescriptor pfd = null;
+        try {
+            afd = cr.openAssetFileDescriptor(uri, "r");
+        } catch (Throwable ignored) {}
+        if (afd == null) {
+            try {
+                pfd = cr.openFileDescriptor(uri, "r");
+            } catch (Throwable ignored) {}
+        }
+        String mime = null;
+        try { mime = cr.getType(uri); } catch (Throwable ignored) {}
+        String displayName = "";
+        if (queryDisplayName) {
+            try (Cursor cursor = cr.query(
+                    uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+                if (cursor != null && cursor.moveToFirst()) {
+                    displayName = cursor.getString(0);
+                }
+            } catch (Throwable ignored) {}
+        }
+        return new StagedUri(uri, afd, pfd, mime, displayName);
+    }
+
+    private boolean safeRunIoTracked(Runnable task) {
+        if (task == null || destroyed || ioExec.isShutdown()) {
+            return false;
+        }
+        try {
+            ioExec.execute(task);
+            return true;
+        } catch (java.util.concurrent.RejectedExecutionException ignored) {
+            return false;
+        }
+    }
+
     @Override
     public void onActivityResultFragment(int requestCode, int resultCode, Intent data) {
         super.onActivityResultFragment(requestCode, resultCode, data);
         if (resultCode != Activity.RESULT_OK || data == null) return;
         final Activity act = getParentActivity();
         if (act == null || thread == null) return;
+        final android.content.ContentResolver cr = act.getContentResolver();
+        final int dataFlags = data.getFlags();
 
         if (requestCode == REQ_PICK_FILE) {
             List<Uri> pickedUris = new ArrayList<>();
@@ -6963,6 +7061,12 @@ public class ColgramFakeChatActivity extends BaseFragment
                 pickedUris.add(data.getData());
             }
             if (pickedUris.isEmpty()) return;
+            final List<StagedUri> stagedList = new ArrayList<>(pickedUris.size());
+            for (int i = 0; i < pickedUris.size(); i++) {
+                StagedUri staged = stagePickedUri(cr, pickedUris.get(i), dataFlags, true);
+                if (staged != null) stagedList.add(staged);
+            }
+            if (stagedList.isEmpty()) return;
             final Context appCtx = act.getApplicationContext();
             final long tid = thread.id;
             final String caption = (editText != null && editText.getText() != null)
@@ -6971,30 +7075,45 @@ public class ColgramFakeChatActivity extends BaseFragment
                     ? pendingCustomTimestampSec
                     : (int) (System.currentTimeMillis() / 1000L);
             pendingCustomTimestampSec = 0;
-            final List<ColgramFakeChatStore.FakeMessage> drafts = new ArrayList<>(pickedUris.size());
-            for (int i = 0; i < pickedUris.size(); i++) {
+            final List<ColgramFakeChatStore.FakeMessage> drafts = new ArrayList<>(stagedList.size());
+            for (int i = 0; i < stagedList.size(); i++) {
                 drafts.add(createBaseOutgoingOrIncomingMessage(tid, baseSec, i));
             }
             clearComposerInput();
             clearReplyOrEditState();
-            safeRunIo(() -> {
-                List<ColgramFakeChatStore.FakeMessage> insertedList = new ArrayList<>();
-                for (int i = 0; i < pickedUris.size(); i++) {
-                    String cap = (i == pickedUris.size() - 1) ? caption : "";
-                    ColgramFakeChatStore.FakeMessage inserted = importLocalDocumentUri(
-                            appCtx, tid, pickedUris.get(i), cap, drafts.get(i));
-                    if (inserted != null) insertedList.add(inserted);
+            boolean scheduled = false;
+            try {
+                scheduled = safeRunIoTracked(() -> {
+                    try {
+                        List<ColgramFakeChatStore.FakeMessage> insertedList = new ArrayList<>();
+                        for (int i = 0; i < stagedList.size(); i++) {
+                            String cap = (i == stagedList.size() - 1) ? caption : "";
+                            ColgramFakeChatStore.FakeMessage inserted = importLocalDocumentUri(
+                                    appCtx, tid, stagedList.get(i), cap, drafts.get(i));
+                            if (inserted != null) insertedList.add(inserted);
+                        }
+                        if (!insertedList.isEmpty()) {
+                            AndroidUtilities.runOnUIThread(() -> {
+                                if (destroyed) return;
+                                storedMessages.addAll(insertedList);
+                                ColgramFakeChatStore.sortMessagesChronologically(storedMessages);
+                                rebuildDisplayRowsAndRefresh(true);
+                                playLocalChatSound(insertedList.get(insertedList.size() - 1).isOut);
+                            });
+                        }
+                    } finally {
+                        for (int i = 0; i < stagedList.size(); i++) {
+                            stagedList.get(i).close();
+                        }
+                    }
+                });
+            } finally {
+                if (!scheduled) {
+                    for (int i = 0; i < stagedList.size(); i++) {
+                        stagedList.get(i).close();
+                    }
                 }
-                if (!insertedList.isEmpty()) {
-                    AndroidUtilities.runOnUIThread(() -> {
-                        if (destroyed) return;
-                        storedMessages.addAll(insertedList);
-                        ColgramFakeChatStore.sortMessagesChronologically(storedMessages);
-                        rebuildDisplayRowsAndRefresh(true);
-                        playLocalChatSound(insertedList.get(insertedList.size() - 1).isOut);
-                    });
-                }
-            });
+            }
             return;
         }
 
@@ -7005,17 +7124,47 @@ public class ColgramFakeChatActivity extends BaseFragment
             final ColgramFakeChatListActivity.AvatarPickedCallback cb = pendingAvatarCallback;
             pendingAvatarCallback = null;
             if (cb == null) return;
+            final StagedUri staged = stagePickedUri(cr, uri, dataFlags, false);
+            if (staged == null) return;
             final long tid = thread.id;
             final Context appCtx = act.getApplicationContext();
-            safeRunIo(() -> {
-                String path = ColgramFakeChatListActivity.copyAvatarUriToIsolatedMedia(appCtx, tid, uri);
-                AndroidUtilities.runOnUIThread(() -> {
-                    if (!destroyed && !TextUtils.isEmpty(path)) cb.onAvatarPicked(path);
+            boolean scheduled = false;
+            try {
+                scheduled = safeRunIoTracked(() -> {
+                    String path = "";
+                    try (StagedUri s = staged; InputStream in = s.openStream(appCtx.getContentResolver())) {
+                        if (in != null) {
+                            String ext = "jpg";
+                            String mime = s.mime;
+                            if (mime != null) {
+                                if (mime.contains("png")) ext = "png";
+                                else if (mime.contains("webp")) ext = "webp";
+                            }
+                            path = ColgramFakeChatStore.copyStreamToThreadMedia(appCtx, tid, in, "avatar", ext);
+                        }
+                    } catch (Throwable err) {
+                        FileLog.e(err);
+                    }
+                    final String savedPath = path;
+                    AndroidUtilities.runOnUIThread(() -> {
+                        if (!destroyed && !TextUtils.isEmpty(savedPath)) cb.onAvatarPicked(savedPath);
+                    });
                 });
-            });
+            } finally {
+                if (!scheduled) staged.close();
+            }
             return;
         }
 
+        if (requestCode != REQ_PICK_PHOTO
+                && requestCode != REQ_PICK_VIDEO
+                && requestCode != REQ_PICK_AUDIO
+                && requestCode != REQ_PICK_GIF
+                && requestCode != REQ_PICK_STICKER) {
+            return;
+        }
+        final StagedUri staged = stagePickedUri(cr, uri, dataFlags, false);
+        if (staged == null) return;
         final Context appCtx = act.getApplicationContext();
         final String caption = (editText != null && editText.getText() != null)
                 ? editText.getText().toString().trim() : "";
@@ -7032,31 +7181,56 @@ public class ColgramFakeChatActivity extends BaseFragment
         applyReplyMetadata(draft, replyingToMessage, pendingReplyQuoteText);
         applyActiveSenderAndViews(draft);
 
-        if (requestCode == REQ_PICK_PHOTO) {
-            clearComposerInput();
-            clearReplyOrEditState();
-            safeRunIo(() -> importLocalPhoto(appCtx, tid, uri, caption, draft));
-        } else if (requestCode == REQ_PICK_VIDEO) {
-            clearComposerInput();
-            clearReplyOrEditState();
-            safeRunIo(() -> importLocalVideo(appCtx, tid, uri, caption, draft));
-        } else if (requestCode == REQ_PICK_AUDIO) {
-            clearReplyOrEditState();
-            safeRunIo(() -> importLocalAudioAsVoice(appCtx, tid, uri, draft));
-        } else if (requestCode == REQ_PICK_GIF) {
-            clearReplyOrEditState();
-            safeRunIo(() -> importLocalStickerOrGif(appCtx, tid, uri, ColgramFakeChatStore.MEDIA_GIF, draft));
-        } else if (requestCode == REQ_PICK_STICKER) {
-            clearReplyOrEditState();
-            safeRunIo(() -> importLocalStickerOrGif(appCtx, tid, uri, ColgramFakeChatStore.MEDIA_STICKER, draft));
+        boolean scheduled = false;
+        try {
+            if (requestCode == REQ_PICK_PHOTO) {
+                clearComposerInput();
+                clearReplyOrEditState();
+                scheduled = safeRunIoTracked(() -> {
+                    try (StagedUri s = staged) {
+                        importLocalPhoto(appCtx, tid, s, caption, draft);
+                    }
+                });
+            } else if (requestCode == REQ_PICK_VIDEO) {
+                clearComposerInput();
+                clearReplyOrEditState();
+                scheduled = safeRunIoTracked(() -> {
+                    try (StagedUri s = staged) {
+                        importLocalVideo(appCtx, tid, s, caption, draft);
+                    }
+                });
+            } else if (requestCode == REQ_PICK_AUDIO) {
+                clearReplyOrEditState();
+                scheduled = safeRunIoTracked(() -> {
+                    try (StagedUri s = staged) {
+                        importLocalAudioAsVoice(appCtx, tid, s, draft);
+                    }
+                });
+            } else if (requestCode == REQ_PICK_GIF) {
+                clearReplyOrEditState();
+                scheduled = safeRunIoTracked(() -> {
+                    try (StagedUri s = staged) {
+                        importLocalStickerOrGif(appCtx, tid, s, ColgramFakeChatStore.MEDIA_GIF, draft);
+                    }
+                });
+            } else if (requestCode == REQ_PICK_STICKER) {
+                clearReplyOrEditState();
+                scheduled = safeRunIoTracked(() -> {
+                    try (StagedUri s = staged) {
+                        importLocalStickerOrGif(appCtx, tid, s, ColgramFakeChatStore.MEDIA_STICKER, draft);
+                    }
+                });
+            }
+        } finally {
+            if (!scheduled) staged.close();
         }
     }
 
-    private void importLocalPhoto(Context ctx, long tid, Uri uri, String caption, ColgramFakeChatStore.FakeMessage msg) {
-        try (InputStream in = ctx.getContentResolver().openInputStream(uri)) {
+    private void importLocalPhoto(Context ctx, long tid, StagedUri staged, String caption, ColgramFakeChatStore.FakeMessage msg) {
+        try (InputStream in = staged.openStream(ctx.getContentResolver())) {
             if (in == null) return;
             String ext = "jpg";
-            String mime = ctx.getContentResolver().getType(uri);
+            String mime = staged.mime;
             if (mime != null && mime.contains("png")) ext = "png";
             else if (mime != null && mime.contains("webp")) ext = "webp";
             String savedPath = ColgramFakeChatStore.copyStreamToThreadMedia(ctx, tid, in, "photo", ext);
@@ -7090,8 +7264,8 @@ public class ColgramFakeChatActivity extends BaseFragment
         }
     }
 
-    private void importLocalVideo(Context ctx, long tid, Uri uri, String caption, ColgramFakeChatStore.FakeMessage msg) {
-        try (InputStream in = ctx.getContentResolver().openInputStream(uri)) {
+    private void importLocalVideo(Context ctx, long tid, StagedUri staged, String caption, ColgramFakeChatStore.FakeMessage msg) {
+        try (InputStream in = staged.openStream(ctx.getContentResolver())) {
             if (in == null) return;
             String savedPath = ColgramFakeChatStore.copyStreamToThreadMedia(ctx, tid, in, "video", "mp4");
             if (TextUtils.isEmpty(savedPath)) return;
@@ -7149,11 +7323,11 @@ public class ColgramFakeChatActivity extends BaseFragment
         }
     }
 
-    private void importLocalAudioAsVoice(Context ctx, long tid, Uri uri, ColgramFakeChatStore.FakeMessage msg) {
-        try (InputStream in = ctx.getContentResolver().openInputStream(uri)) {
+    private void importLocalAudioAsVoice(Context ctx, long tid, StagedUri staged, ColgramFakeChatStore.FakeMessage msg) {
+        try (InputStream in = staged.openStream(ctx.getContentResolver())) {
             if (in == null) return;
             String ext = "m4a";
-            String mime = ctx.getContentResolver().getType(uri);
+            String mime = staged.mime;
             if (mime != null) {
                 if (mime.contains("ogg") || mime.contains("opus")) ext = "ogg";
                 else if (mime.contains("mpeg") || mime.contains("mp3")) ext = "mp3";
@@ -7193,12 +7367,12 @@ public class ColgramFakeChatActivity extends BaseFragment
         }
     }
 
-    private void importLocalStickerOrGif(Context ctx, long tid, Uri uri, String mediaType, ColgramFakeChatStore.FakeMessage msg) {
-        try (InputStream in = ctx.getContentResolver().openInputStream(uri)) {
+    private void importLocalStickerOrGif(Context ctx, long tid, StagedUri staged, String mediaType, ColgramFakeChatStore.FakeMessage msg) {
+        try (InputStream in = staged.openStream(ctx.getContentResolver())) {
             if (in == null) return;
             boolean isGif = ColgramFakeChatStore.MEDIA_GIF.equals(mediaType);
-            String rawMime = ctx.getContentResolver().getType(uri);
-            String mime = ColgramFakeChatStore.normalizeStickerOrGifMime(mediaType, rawMime, uri.toString());
+            String rawMime = staged.mime;
+            String mime = ColgramFakeChatStore.normalizeStickerOrGifMime(mediaType, rawMime, staged.uri.toString());
             String ext;
             if ("video/mp4".equals(mime)) ext = "mp4";
             else if ("image/gif".equals(mime)) ext = "gif";
@@ -7258,16 +7432,10 @@ public class ColgramFakeChatActivity extends BaseFragment
     }
 
     private ColgramFakeChatStore.FakeMessage importLocalDocumentUri(
-            Context ctx, long tid, Uri uri, String caption, ColgramFakeChatStore.FakeMessage msg) {
-        String displayName = "";
-        try (Cursor cursor = ctx.getContentResolver().query(
-                uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
-            if (cursor != null && cursor.moveToFirst()) {
-                displayName = cursor.getString(0);
-            }
-        } catch (Throwable ignored) {}
+            Context ctx, long tid, StagedUri staged, String caption, ColgramFakeChatStore.FakeMessage msg) {
+        String displayName = staged.displayName;
         if (TextUtils.isEmpty(displayName)) {
-            String seg = uri.getLastPathSegment();
+            String seg = staged.uri.getLastPathSegment();
             displayName = !TextUtils.isEmpty(seg) ? seg : ("file_" + System.currentTimeMillis());
         }
         String ext = "bin";
@@ -7275,11 +7443,11 @@ public class ColgramFakeChatActivity extends BaseFragment
         if (dot >= 0 && dot + 1 < displayName.length()) {
             ext = displayName.substring(dot + 1).toLowerCase(Locale.US);
         }
-        String mime = ctx.getContentResolver().getType(uri);
+        String mime = staged.mime;
         if (TextUtils.isEmpty(mime)) {
             mime = guessMimeFromFileName(displayName);
         }
-        try (InputStream in = ctx.getContentResolver().openInputStream(uri)) {
+        try (InputStream in = staged.openStream(ctx.getContentResolver())) {
             if (in == null) return null;
             String savedPath = ColgramFakeChatStore.copyStreamToThreadMedia(ctx, tid, in, "file", ext);
             if (TextUtils.isEmpty(savedPath)) return null;

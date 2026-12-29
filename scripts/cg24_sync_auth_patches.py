@@ -1581,7 +1581,7 @@ def _patch_muted_dm_keep_deleted(repo_path: str, eol_patch_fn) -> None:
         ),
         "MessagesController.deleteMessages pass colgramTargetMuted to hookShouldPreventDeleteBatch",
         eol_patch_fn,
-        marker="org.colgram.core.ColgramHookHandler.hookShouldPreventDeleteBatch(targetDid, freshKeep, colgramTargetMuted);",
+        marker=("org.colgram.core.ColgramHookHandler.hookShouldPreventDeleteBatch(targetDid, freshKeep, colgramTargetMuted);", "hookShouldPreventDeleteBatch(currentAccount, targetDid, freshKeep, colgramTargetMuted);"),
     )
 
     # Delete site 4: ChatActivity historyCleared
@@ -2942,7 +2942,7 @@ def _patch_observed_last_seen(repo_path: str, eol_patch_fn) -> None:
         ),
         "MessagesController processUpdates record observed activity on TL_updateShortMessage/ShortChatMessage",
         eol_patch_fn,
-        marker="ApplicationLoader.applicationContext, userId, updates.date,",
+        marker=("ApplicationLoader.applicationContext, userId, updates.date,", "COLGRAM_CG81_SHORT_MSG_VIP_DISPATCH = 1"),
     )
 
     # 3. Record incoming TL_updateNewMessage / TL_updateNewChannelMessage sender activity

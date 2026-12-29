@@ -71,6 +71,7 @@ public final class ColgramGlobalOrbController {
     private float lastChatInputBottomPx = 0f;
     private boolean lastKeyboardOpen = false;
     private boolean rememberedSnappedRight = false;
+    private ColgramAiOrbView.State lastAppliedOrbState = null;
     private final org.colgram.core.ColgramAiEngine.GenerationObserver generationObserver;
 
     private int deferredLayoutRetries = 0;
@@ -208,12 +209,13 @@ public final class ColgramGlobalOrbController {
                 public void onGenerationUpdated(org.colgram.core.ColgramAiEngine.ActiveGenerationSnapshot snap) {
                     AndroidUtilities.runOnUIThread(() -> {
                         if (detached || orbView == null) return;
-                        if (snap != null && snap.running) {
-                            orbView.setState(parseOrbState(snap.orbStateName));
-                        } else {
-                            orbView.setState(ColgramAiOrbView.State.IDLE);
+                        ColgramAiOrbView.State nextState = (snap != null && snap.running)
+                                ? parseOrbState(snap.orbStateName)
+                                : ColgramAiOrbView.State.IDLE;
+                        if (nextState != lastAppliedOrbState) {
+                            lastAppliedOrbState = nextState;
+                            orbView.setState(nextState);
                         }
-                        orbView.setUnreadCount(org.colgram.core.ColgramAiChatStore.getTotalUnreadCount());
                     });
                 }
 
@@ -223,6 +225,7 @@ public final class ColgramGlobalOrbController {
                                                   boolean stoppedByUser, boolean backgrounded) {
                     AndroidUtilities.runOnUIThread(() -> {
                         if (detached || orbView == null) return;
+                        lastAppliedOrbState = ColgramAiOrbView.State.IDLE;
                         orbView.setState(ColgramAiOrbView.State.IDLE);
                         orbView.setUnreadCount(org.colgram.core.ColgramAiChatStore.getTotalUnreadCount());
                         if (!hostPaused && backgrounded && !stoppedByUser && activity != null && !activity.isFinishing() && !activity.isDestroyed()) {
@@ -235,6 +238,7 @@ public final class ColgramGlobalOrbController {
                 public void onGenerationFailed(String sessionId, long boundDialogId, String errorMessage, boolean backgrounded) {
                     AndroidUtilities.runOnUIThread(() -> {
                         if (detached || orbView == null) return;
+                        lastAppliedOrbState = ColgramAiOrbView.State.IDLE;
                         orbView.setState(ColgramAiOrbView.State.IDLE);
                         orbView.setUnreadCount(org.colgram.core.ColgramAiChatStore.getTotalUnreadCount());
                     });
@@ -363,10 +367,12 @@ public final class ColgramGlobalOrbController {
         try {
             org.colgram.core.ColgramAiEngine.ActiveGenerationSnapshot snap =
                     org.colgram.core.ColgramAiEngine.getInstance().getActiveGeneration();
-            if (snap != null && snap.running) {
-                orbView.setState(parseOrbState(snap.orbStateName));
-            } else {
-                orbView.setState(ColgramAiOrbView.State.IDLE);
+            ColgramAiOrbView.State nextState = (snap != null && snap.running)
+                    ? parseOrbState(snap.orbStateName)
+                    : ColgramAiOrbView.State.IDLE;
+            if (nextState != lastAppliedOrbState) {
+                lastAppliedOrbState = nextState;
+                orbView.setState(nextState);
             }
             orbView.setUnreadCount(org.colgram.core.ColgramAiChatStore.getTotalUnreadCount());
         } catch (Throwable ignored) {}
@@ -625,7 +631,8 @@ public final class ColgramGlobalOrbController {
 
         double dist = Math.hypot(targetX - curX, targetY - curY);
         if (dist > dp(16)) {
-            orbView.setState(ColgramAiOrbView.State.FLYING);
+            lastAppliedOrbState = ColgramAiOrbView.State.FLYING;
+        orbView.setState(ColgramAiOrbView.State.FLYING);
         }
         startSpringFlight();
     }
@@ -693,7 +700,8 @@ public final class ColgramGlobalOrbController {
         float speed = (float) Math.hypot(velX, velY);
         orbView.setFlightVelocity(velX * 0.015f, velY * 0.015f);
         if (speed > 240f) {
-            orbView.setState(ColgramAiOrbView.State.FLYING);
+            lastAppliedOrbState = ColgramAiOrbView.State.FLYING;
+        orbView.setState(ColgramAiOrbView.State.FLYING);
         }
 
         if (Math.hypot(targetX - curX, targetY - curY) < 0.8f && speed < 8f) {

@@ -42,6 +42,10 @@
   #include <unistd.h>
 #endif
 
+namespace nexus::ops {
+void trim_thread_local_scratch() noexcept;
+}
+
 namespace nexus::engine {
 namespace {
 
@@ -461,6 +465,158 @@ void NexusEngine::unload() noexcept {
     unload_locked();
 }
 
+namespace {
+
+inline bool contains_stop_tag_or_append(std::vector<int32_t>& dst, const std::vector<int32_t>& src) {
+    dst.insert(dst.end(), src.begin(), src.end());
+    return !src.empty();
+}
+
+inline void encode_content_with_allowed_tags(
+    const nexus::tok::NexusTokenizer& tok,
+    const std::string& text,
+    const char* const* tags,
+    size_t n_tags,
+    std::vector<int32_t>& out
+) {
+    if (text.empty()) return;
+    if (!tags || n_tags == 0u) {
+        contains_stop_tag_or_append(out, tok.encode(text, false, false));
+        return;
+    }
+    size_t pos = 0u;
+    size_t plain = 0u;
+    while (pos < text.size()) {
+        if (text[pos] == '<') {
+            size_t matched_len = 0u;
+            for (size_t i = 0u; i < n_tags; ++i) {
+                const size_t tlen = std::strlen(tags[i]);
+                if (tlen > 0u && pos + tlen <= text.size()
+                        && std::memcmp(text.data() + pos, tags[i], tlen) == 0) {
+                    matched_len = tlen;
+                    break;
+                }
+            }
+            if (matched_len > 0u) {
+                if (pos > plain) {
+                    contains_stop_tag_or_append(out, tok.encode(text.substr(plain, pos - plain), false, false));
+                }
+                contains_stop_tag_or_append(out, tok.encode(text.substr(pos, matched_len), false, true));
+                pos += matched_len;
+                plain = pos;
+                continue;
+            }
+        }
+        ++pos;
+    }
+    if (plain < text.size()) {
+        contains_stop_tag_or_append(out, tok.encode(text.substr(plain), false, false));
+    }
+}
+
+inline void encode_user_turn_safe(
+    const nexus::tok::NexusTokenizer& tok,
+    const std::string& user_text,
+    std::vector<int32_t>& out
+) {
+    static constexpr const char* kOpenResp = "<tool_response>\n";
+    static constexpr const char* kCloseResp = "\n</tool_response>";
+    const size_t open_len = std::strlen(kOpenResp);
+    const size_t close_len = std::strlen(kCloseResp);
+    if (user_text.compare(0, open_len, kOpenResp) == 0) {
+        const size_t close_pos = user_text.find(kCloseResp, open_len);
+        if (close_pos != std::string::npos) {
+            contains_stop_tag_or_append(out, tok.encode("<tool_response>", false, true));
+            contains_stop_tag_or_append(out, tok.encode("\n", false, false));
+            contains_stop_tag_or_append(out, tok.encode(user_text.substr(open_len, close_pos - open_len), false, false));
+            contains_stop_tag_or_append(out, tok.encode("\n", false, false));
+            contains_stop_tag_or_append(out, tok.encode("</tool_response>", false, true));
+            if (close_pos + close_len < user_text.size()) {
+                contains_stop_tag_or_append(out, tok.encode(user_text.substr(close_pos + close_len), false, false));
+            }
+            return;
+        }
+    }
+    contains_stop_tag_or_append(out, tok.encode(user_text, false, false));
+}
+
+inline void encode_assistant_turn_safe(
+    const nexus::tok::NexusTokenizer& tok,
+    const std::string& asst_text,
+    std::vector<int32_t>& out
+) {
+    static constexpr const char* kAsstTags[] = {"<tool_call>", "</tool_call>", "<think>", "</think>"};
+    encode_content_with_allowed_tags(tok, asst_text, kAsstTags, 4u, out);
+}
+
+inline std::vector<int32_t> encode_chat_prompt_safe(
+    const nexus::tok::NexusTokenizer& tok,
+    const std::string& system_prompt,
+    const std::vector<std::pair<std::string, std::string>>& history,
+    const std::string& user_prompt,
+    bool enable_thinking,
+    bool prepend_think_in_history,
+    bool include_user_and_assistant_suffix = true
+) {
+    std::vector<int32_t> out;
+    if (tok.add_bos() && tok.bos_id() >= 0) {
+        out.push_back(tok.bos_id());
+    }
+    if (tok.is_llama3_chat()) {
+        contains_stop_tag_or_append(out, tok.encode("<|begin_of_text|>", false, true));
+        if (!system_prompt.empty()) {
+            contains_stop_tag_or_append(out, tok.encode("<|start_header_id|>system<|end_header_id|>\n\n", false, true));
+            contains_stop_tag_or_append(out, tok.encode(system_prompt, false, true));
+            contains_stop_tag_or_append(out, tok.encode("<|eot_id|>", false, true));
+        }
+        for (const auto& turn : history) {
+            contains_stop_tag_or_append(out, tok.encode("<|start_header_id|>user<|end_header_id|>\n\n", false, true));
+            encode_user_turn_safe(tok, turn.first, out);
+            contains_stop_tag_or_append(out, tok.encode("<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n", false, true));
+            encode_assistant_turn_safe(tok, turn.second, out);
+            contains_stop_tag_or_append(out, tok.encode("<|eot_id|>", false, true));
+        }
+        contains_stop_tag_or_append(out, tok.encode("<|start_header_id|>user<|end_header_id|>\n\n", false, true));
+        if (include_user_and_assistant_suffix) {
+            encode_user_turn_safe(tok, user_prompt, out);
+            contains_stop_tag_or_append(out, tok.encode("<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n", false, true));
+        }
+        return out;
+    }
+
+    if (!system_prompt.empty()) {
+        contains_stop_tag_or_append(out, tok.encode("<|im_start|>system\n", false, true));
+        contains_stop_tag_or_append(out, tok.encode(system_prompt, false, true));
+        contains_stop_tag_or_append(out, tok.encode("<|im_end|>\n", false, true));
+    }
+    for (const auto& turn : history) {
+        contains_stop_tag_or_append(out, tok.encode("<|im_start|>user\n", false, true));
+        encode_user_turn_safe(tok, turn.first, out);
+        contains_stop_tag_or_append(out, tok.encode("<|im_end|>\n<|im_start|>assistant\n", false, true));
+        if (prepend_think_in_history && turn.second.rfind("<think>", 0) != 0) {
+            contains_stop_tag_or_append(out, tok.encode("<think>\n\n</think>\n\n", false, true));
+        }
+        encode_assistant_turn_safe(tok, turn.second, out);
+        contains_stop_tag_or_append(out, tok.encode("<|im_end|>\n", false, true));
+    }
+    contains_stop_tag_or_append(out, tok.encode("<|im_start|>user\n", false, true));
+    if (include_user_and_assistant_suffix) {
+        encode_user_turn_safe(tok, user_prompt, out);
+        contains_stop_tag_or_append(out, tok.encode("<|im_end|>\n<|im_start|>assistant\n", false, true));
+        if (!tok.encode("</think>", false, true).empty() && tok.is_special(tok.encode("</think>", false, true)[0])) {
+            contains_stop_tag_or_append(out, tok.encode(enable_thinking ? "<think>\n" : "<think>\n\n</think>\n\n", false, true));
+        } else {
+            const std::string probe = tok.format_chat_prompt("", {}, "", enable_thinking, false);
+            if (probe.find("</think>") != std::string::npos || probe.find("<think>") != std::string::npos) {
+                contains_stop_tag_or_append(out, tok.encode(enable_thinking ? "<think>\n" : "<think>\n\n</think>\n\n", false, true));
+            }
+        }
+    }
+    return out;
+}
+
+} // namespace
+
 void NexusEngine::unload_locked() noexcept {
     stop_head_index_builder();
     stop_vault_writer(true);
@@ -533,6 +689,7 @@ void NexusEngine::unload_locked() noexcept {
         cached_model_desc_.clear();
     }
     nexus::io::nexus_global_spin_pool().shutdown_idle_workers();
+    nexus::ops::trim_thread_local_scratch();
 #if defined(__ANDROID__) && defined(M_PURGE)
     using MalloptFn = int (*)(int, int);
     static MalloptFn s_mallopt = reinterpret_cast<MalloptFn>(::dlsym(RTLD_DEFAULT, "mallopt"));
@@ -844,11 +1001,6 @@ bool NexusEngine::finalize_init_locked(
             kv.k_sc.assign(total_slots * ng, 0u);
             kv.v_sc.assign(total_slots * ng, 0u);
         }
-        const size_t total_hp = static_cast<size_t>(n_head_kv_) * max_pages;
-        kv.k_means.assign(total_hp * head_dim_k_, 0.0f);
-        kv.r_pages.assign(total_hp, 0.0f);
-        kv.k_mins.assign(total_hp * head_dim_k_, 0.0f);
-        kv.k_maxs.assign(total_hp * head_dim_k_, 0.0f);
         kv.k_cur_f32.assign(static_cast<size_t>(n_head_kv_) * kPageSize * head_dim_k_, 0.0f);
         kv.v_cur_f32.assign(static_cast<size_t>(n_head_kv_) * kPageSize * head_dim_k_, 0.0f);
         kv.cur_len = 0;
@@ -927,7 +1079,6 @@ void NexusEngine::reset_runtime_state() {
     for (auto& ss : ssm_states_) std::fill(ss.begin(), ss.end(), 0.0f);
     for (auto& kv : attn_kv_) {
         kv.cur_len = 0;
-        std::fill(kv.r_pages.begin(), kv.r_pages.end(), 0.0f);
     }
     cached_tokens_.clear();
     cur_pos_ = 0;
@@ -1310,24 +1461,26 @@ void NexusEngine::flush_kv_page_stats(AttnKvCache& kv, uint32_t /*ai*/, uint32_t
     for (uint32_t kh = 0; kh < kv.n_kv_heads; ++kh) {
         const float* k_src = kv.k_cur_f32.data() + static_cast<size_t>(kh) * ps * hd;
         const float* v_src = kv.v_cur_f32.data() + static_cast<size_t>(kh) * ps * hd;
-        const size_t hp = static_cast<size_t>(kh) * kv.max_pages + page_idx;
-        const size_t slot = hp * ps;
-        float* km = kv.k_means.data() + hp * hd;
-        float* rp = kv.r_pages.data() + hp;
-        float* kmin = kv.k_mins.data() + hp * hd;
-        float* kmax = kv.k_maxs.data() + hp * hd;
+        const size_t slot = (static_cast<size_t>(kh) * kv.max_pages + page_idx) * ps;
+        float km_stk[256];
+        std::vector<float> km_heap;
+        float* km = km_stk;
+        float rp_stk = 0.0f;
+        if (kv.kv_mode != NEXUS_KV_Q8_G32 && hd > 256u) {
+            km_heap.assign(hd, 0.0f);
+            km = km_heap.data();
+        }
         if (kv.kv_mode == NEXUS_KV_BF16) {
-            nexus_kv_page_stats_f32(k_src, v_src, valid_len, hd, km, rp, kmin, kmax,
+            nexus_kv_page_stats_f32(k_src, v_src, valid_len, hd, km, &rp_stk, nullptr, nullptr,
                                     kv.k_bf16.data() + slot * hd, kv.v_bf16.data() + slot * hd, nullptr);
         } else if (kv.kv_mode == NEXUS_KV_Q4_G32) {
             const size_t tb = hd / 2u;
             nexus_kv_quant_page_q4_f32(k_src, v_src, valid_len, hd, 0,
                                        kv.k_q.data() + slot * tb, kv.k_sc.data() + slot * ng,
                                        kv.v_q.data() + slot * tb, kv.v_sc.data() + slot * ng,
-                                       km, rp, kmin, kmax);
+                                       km, &rp_stk, nullptr, nullptr);
         } else {
             // eps_mass is always 0.0f on inference path: skip bounding-sphere stats & vectorize Q8_G32!
-            *rp = 0.0f;
             for (uint32_t t = 0; t < valid_len; ++t) {
                 for (uint32_t g = 0; g < ng; ++g) {
                     const float* kp = k_src + t * hd + g * 32u;
@@ -1651,7 +1804,7 @@ bool NexusEngine::forward_tokens(
                     const uint16_t* vs = (kv.kv_mode == NEXUS_KV_BF16) ? nullptr : kv.v_sc.data();
                     nexus_kv_paged_attn_multihead_f32(
                         q_one.data(), kp, ks, vp, vs, kv.kv_mode, 0,
-                        nullptr, kv.k_means.data(), kv.r_pages.data(), kv.k_mins.data(), kv.k_maxs.data(),
+                        nullptr, nullptr, nullptr, nullptr, nullptr,
                         nullptr, n_head_, n_head_kv_, 1u, full_pages, kv.max_pages, kPageSize, head_dim_k_,
                         attn_scale, 0.0f, o_full.data(), nullptr);
                 } else {
@@ -2373,34 +2526,34 @@ int32_t NexusEngine::generate(
     const bool use_head_v2 = false;
     std::vector<float> last_hidden;
 
-    const bool had_vision = !image_paths.empty() && vision_.loaded();
+    const bool requested_vision = !image_paths.empty() && vision_.loaded();
     const std::string session_key = "s_" + fnv1a_hex(params.session_id.empty() ? "default" : params.session_id);
 
-    // Format prompt — if live cache is active in non-thinking mode, pick the variant matching cached_tokens_ best!
-    std::string formatted = tok_.format_chat_prompt(system_prompt, history, user_prompt, params.enable_thinking, false);
-    std::vector<int32_t> prompt_toks = tok_.encode(formatted, true, true);
-    if (!had_vision && !params.enable_thinking && !history.empty() && !cached_tokens_.empty() && !tok_.is_llama3_chat()) {
-        std::string alt_fmt = tok_.format_chat_prompt(system_prompt, history, user_prompt, params.enable_thinking, true);
-        std::vector<int32_t> alt_toks = tok_.encode(alt_fmt, true, true);
+    // Encode vision images if present so active_vision reflects actual multimodal tokens.
+    std::vector<nexus::vision::VisionEncodedImage> vis_imgs;
+    if (requested_vision) {
+        for (const auto& ip : image_paths) {
+            nexus::vision::VisionEncodedImage img;
+            if (vision_.encode_image_file(ip, img, err)) {
+                vis_imgs.push_back(std::move(img));
+            }
+        }
+    }
+    const bool active_vision = !vis_imgs.empty();
+
+    // Format & safely tokenize prompt (template delimiters parse_special=true, untrusted content parse_special=false).
+    std::vector<int32_t> prompt_toks = encode_chat_prompt_safe(
+            tok_, system_prompt, history, user_prompt, params.enable_thinking, false, true);
+    if (!active_vision && !params.enable_thinking && !history.empty() && !cached_tokens_.empty() && !tok_.is_llama3_chat()) {
+        std::vector<int32_t> alt_toks = encode_chat_prompt_safe(
+                tok_, system_prompt, history, user_prompt, params.enable_thinking, true, true);
         auto clen = [&](const std::vector<int32_t>& v) {
             size_t m = std::min(v.size(), cached_tokens_.size()), c = 0;
             while (c < m && v[c] == cached_tokens_[c]) ++c;
             return c;
         };
         if (clen(alt_toks) > clen(prompt_toks)) {
-            formatted.swap(alt_fmt);
             prompt_toks.swap(alt_toks);
-        }
-    }
-
-    // Encode vision images if present (replace each image placeholder or prepend before user query).
-    std::vector<nexus::vision::VisionEncodedImage> vis_imgs;
-    if (had_vision) {
-        for (const auto& ip : image_paths) {
-            nexus::vision::VisionEncodedImage img;
-            if (vision_.encode_image_file(ip, img, err)) {
-                vis_imgs.push_back(std::move(img));
-            }
         }
     }
 
@@ -2458,11 +2611,10 @@ int32_t NexusEngine::generate(
         if (!ready && !history.empty() && vault_enabled_.load(std::memory_order_relaxed)) {
             uint32_t r = try_restore_vault(session_key, prompt_toks);
             if (r == 0u && !params.enable_thinking && !tok_.is_llama3_chat()) {
-                std::string alt_fmt = tok_.format_chat_prompt(system_prompt, history, user_prompt, params.enable_thinking, true);
-                std::vector<int32_t> alt_toks = tok_.encode(alt_fmt, true, true);
+                std::vector<int32_t> alt_toks = encode_chat_prompt_safe(
+                        tok_, system_prompt, history, user_prompt, params.enable_thinking, true, true);
                 r = try_restore_vault(session_key, alt_toks);
                 if (r > 0u) {
-                    formatted.swap(alt_fmt);
                     prompt_toks.swap(alt_toks);
                 }
             }
@@ -2540,13 +2692,21 @@ int32_t NexusEngine::generate(
         };
         const auto vs_tok = tok_.encode("<|vision_start|>", false, true);
         const auto ve_tok = tok_.encode("<|vision_end|>", false, true);
-        const auto sys_part = tok_.format_chat_prompt(system_prompt, {}, "", false);
         int32_t cur_mpos = 0;
-        // System + image block + last user prompt tokens
-        const auto img_prefix_pos = formatted.rfind("<|im_start|>user\n");
-        const size_t insert_at = (img_prefix_pos != std::string::npos) ? (img_prefix_pos + std::strlen("<|im_start|>user\n")) : 0u;
-        const auto head_toks = tok_.encode(formatted.substr(0, insert_at), true, true);
-        const auto tail_toks = tok_.encode(formatted.substr(insert_at), false, true);
+        // System + history + user header (special delimiters parsed), then image block, then safe user text + assistant header.
+        const auto head_toks = encode_chat_prompt_safe(
+                tok_, system_prompt, history, user_prompt, params.enable_thinking, false, false);
+        std::vector<int32_t> tail_toks;
+        encode_user_turn_safe(tok_, user_prompt, tail_toks);
+        if (tok_.is_llama3_chat()) {
+            contains_stop_tag_or_append(tail_toks, tok_.encode("<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n", false, true));
+        } else {
+            contains_stop_tag_or_append(tail_toks, tok_.encode("<|im_end|>\n<|im_start|>assistant\n", false, true));
+            const std::string probe = tok_.format_chat_prompt("", {}, "", params.enable_thinking, false);
+            if (probe.find("</think>") != std::string::npos || probe.find("<think>") != std::string::npos) {
+                contains_stop_tag_or_append(tail_toks, tok_.encode(params.enable_thinking ? "<think>\n" : "<think>\n\n</think>\n\n", false, true));
+            }
+        }
         for (int32_t t : head_toks) push_tok_embd(t, cur_mpos++);
         for (const auto& img : vis_imgs) {
             if (img.proj_dim != n_embd_) continue;
@@ -2576,7 +2736,6 @@ int32_t NexusEngine::generate(
             return cancel_flag_.load(std::memory_order_relaxed) ? 1 : -6;
         }
         next_mpos = cur_mpos;
-        (void)sys_part;
     }
 
     const auto t_prefill_end = std::chrono::steady_clock::now();
@@ -2706,10 +2865,26 @@ int32_t NexusEngine::generate(
         ++generated;
         recent.push_back(tok);
         assistant_tokens.push_back(tok);
-        if (!had_vision) cached_tokens_.push_back(tok);
 
-        if (generated >= budget || cancel_flag_.load(std::memory_order_relaxed)) {
-            if (cancel_flag_.load(std::memory_order_relaxed)) stop_reason = "cancel";
+        const bool hit_budget = (generated >= budget);
+        const bool hit_cancel = cancel_flag_.load(std::memory_order_relaxed);
+        if (hit_cancel) {
+            stop_reason = "cancel";
+            break;
+        }
+        if (hit_budget) {
+            // Forward the final sampled token before exiting on stop_reason=="max" so
+            // cached_tokens_.size() == cur_pos_ invariant always holds for post-turn save.
+            if (!active_vision && !aborted && !guard_stop && static_cast<int32_t>(cur_pos_) + 4 < n_ctx_) {
+                nexus::ops::dequant_row_f32(tok_embd_.qtype, tok_embd_.data, static_cast<uint64_t>(tok), n_embd_, tok_embd_buf.data());
+                std::vector<float> dummy_max;
+                if (!forward_tokens(tok_embd_buf.data(), 1u, cur_pos_, &next_mpos, &next_mpos, &next_mpos, false, dummy_max)) {
+                    reset_runtime_state();
+                    return cancel_flag_.load(std::memory_order_relaxed) ? 1 : -6;
+                }
+                cached_tokens_.push_back(tok);
+                ++next_mpos;
+            }
             break;
         }
 
@@ -2720,6 +2895,7 @@ int32_t NexusEngine::generate(
             reset_runtime_state();
             return cancel_flag_.load(std::memory_order_relaxed) ? 1 : -6;
         }
+        if (!active_vision) cached_tokens_.push_back(tok);
         if (step_head) logits.clear();
         ++next_mpos;
 
@@ -2742,12 +2918,14 @@ int32_t NexusEngine::generate(
                     m_seq[i] = next_mpos + static_cast<int32_t>(i);
                     recent.push_back(ct[i]);
                     assistant_tokens.push_back(ct[i]);
-                    if (!had_vision) cached_tokens_.push_back(ct[i]);
                 }
                 const bool ct_head = use_head_v2 && !head_disabled_high_surv_.load(std::memory_order_relaxed);
                 if (!forward_tokens(ce.data(), static_cast<uint32_t>(ct.size()), cur_pos_, m_seq.data(), m_seq.data(), m_seq.data(), !ct_head, logits, ct_head ? &last_hidden : nullptr)) {
                     reset_runtime_state();
                     return cancel_flag_.load(std::memory_order_relaxed) ? 1 : -6;
+                }
+                if (!active_vision) {
+                    cached_tokens_.insert(cached_tokens_.end(), ct.begin(), ct.end());
                 }
                 if (ct_head) logits.clear();
                 next_mpos += static_cast<int32_t>(ct.size());
@@ -2755,6 +2933,13 @@ int32_t NexusEngine::generate(
                 tail_win += close_tag;
                 saw_think_close = true;
                 emergency_think_active = false;
+                if (!pending_utf8.empty()) {
+                    const size_t safe_p = utf8_complete_prefix_len(pending_utf8);
+                    if (safe_p > 0u) {
+                        if (!emit(pending_utf8.substr(0, safe_p))) { stop_reason = "abort"; break; }
+                    }
+                    pending_utf8.clear();
+                }
                 if (!emit(close_tag)) { stop_reason = "abort"; break; }
             }
         }
@@ -2773,8 +2958,9 @@ int32_t NexusEngine::generate(
     }
 
     // Post-turn clean <|im_end|>\n boundary -> 100% Fast Path 1 reuse + async raw L2 vault save!
-    if (!had_vision && !aborted && !guard_stop && !cancel_flag_.load(std::memory_order_relaxed)
-            && static_cast<int32_t>(cur_pos_) + 4 < n_ctx_) {
+    if (!active_vision && !aborted && !guard_stop && !cancel_flag_.load(std::memory_order_relaxed)
+            && static_cast<int32_t>(cur_pos_) + 4 < n_ctx_
+            && cached_tokens_.size() == static_cast<size_t>(cur_pos_)) {
         const auto end_toks = tok_.encode(tok_.turn_end_marker(), false, true);
         if (!end_toks.empty()) {
             std::vector<float> ee(end_toks.size() * n_embd_);

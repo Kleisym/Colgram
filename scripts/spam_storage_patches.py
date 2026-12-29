@@ -1098,6 +1098,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         }
         if (message == null || message.media instanceof TLRPC.TL_messageMediaStory) {""",
         "DownloadController.java harden canDownloadMedia(TLRPC.Message)",
+        superseded_marker="// colgram-cg47-candl-msg-antidelete",
     )
     _patch_eol_variants(
         eol_patch_fn,
@@ -1112,6 +1113,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         }
         if (message == null || media instanceof TLRPC.TL_messageMediaStory) {""",
         "DownloadController.java harden canDownloadMedia(TLRPC.Message, TLRPC.MessageMedia)",
+        superseded_marker="// colgram-cg47-candl-media-antidelete",
     )
     _patch_eol_variants(
         eol_patch_fn,
@@ -1167,6 +1169,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                 TLRPC.Document document = (TLRPC.Document) downloadObject.object;
                 getFileLoader().loadFile(document, downloadObject.parent, FileLoader.PRIORITY_LOW, downloadObject.secret ? 2 : 0, true);""",
         "DownloadController.java pass explicit auto-download flag for documents",
+        superseded_marker="// colgram-cg47-antidelete-bg-dl-seal",
     )
 
     # 5. FileLoader.java:
@@ -2826,6 +2829,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                     dialogId = messageObject.getFromChatId();
                 }""",
         "NotificationsController.java CG27 guard processNewMessages mention mute-override",
+        superseded_marker="ColgramNativeColemailerBridge.shouldSuppressNotification(currentAccount, messageObject.getDialogId(), messageObject.messageOwner, isFcm, messageObject.isSupergroup())) {\n                    if (!allowPinned",
     )
     _patch_eol_variants(
         eol_patch_fn,
@@ -2839,6 +2843,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                         dialog_id = messageObject.getFromChatId();
                     }""",
         "NotificationsController.java CG27 guard loadFromStorage mention mute-override (dialog_id)",
+        superseded_marker="ColgramNativeColemailerBridge.shouldSuppressNotification(currentAccount, messageObject.getDialogId(), messageObject.messageOwner, messageObject.isFcmMessage(), messageObject.isSupergroup())) {\n                        dialog_id = messageObject.getFromChatId();",
     )
     _patch_eol_variants(
         eol_patch_fn,
@@ -2852,4 +2857,5 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                         dialogId = messageObject.getFromChatId();
                     }""",
         "NotificationsController.java CG27 guard loadFromStorage mention mute-override (dialogId)",
+        superseded_marker="ColgramNativeColemailerBridge.shouldSuppressNotification(currentAccount, messageObject.getDialogId(), messageObject.messageOwner, messageObject.isFcmMessage(), messageObject.isSupergroup())) {\n                        dialogId = messageObject.getFromChatId();",
     )

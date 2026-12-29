@@ -1761,18 +1761,9 @@ public final class ColgramGuideSheet {
                 1.5f));
 
         ImageView iv = new ImageView(ctx);
-        iv.setImageResource(R.drawable.koliti_avatar);
         iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
         iv.setColorFilter(null);
-        if (Build.VERSION.SDK_INT >= 21) {
-            iv.setOutlineProvider(new ViewOutlineProvider() {
-                @Override
-                public void getOutline(View view, Outline outline) {
-                    outline.setOval(0, 0, view.getWidth(), view.getHeight());
-                }
-            });
-            iv.setClipToOutline(true);
-        }
+        ColgramAeroStyler.applyKolitiAvatar(iv);
         ring.addView(iv, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT));
         return ring;
     }

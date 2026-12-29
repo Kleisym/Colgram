@@ -188,7 +188,7 @@ jint generate_dispatch(
     sp.temperature = static_cast<float>(temperature);
     sp.top_p = static_cast<float>(topP);
     sp.top_k = static_cast<int32_t>(topK);
-    sp.min_p = static_cast<float>(minP);
+    sp.min_p = (minP >= 0.0f) ? static_cast<float>(minP) : 0.04f;
     sp.repeat_penalty = (repeatPenalty100 > 100) ? (static_cast<float>(repeatPenalty100) / 100.0f) : 1.0f;
     sp.presence_penalty = presencePenalty >= 0.0f ? static_cast<float>(presencePenalty) : 0.85f;
     sp.dry_multiplier = dryMultiplier >= 0.0f ? static_cast<float>(dryMultiplier) : 0.65f;

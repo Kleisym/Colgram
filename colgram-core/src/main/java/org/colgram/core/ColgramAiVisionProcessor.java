@@ -752,6 +752,7 @@ public final class ColgramAiVisionProcessor {
             Paint labelText = new Paint(Paint.ANTI_ALIAS_FLAG);
             labelText.setColor(Color.WHITE);
             labelText.setTextSize(20f);
+            Paint framePaint = new Paint(Paint.FILTER_BITMAP_FLAG);
 
             int extracted = 0;
             for (int i = 0; i < 4; i++) {
@@ -765,9 +766,15 @@ public final class ColgramAiVisionProcessor {
                     int row = i / 2;
                     int left = col * cellW;
                     int top = row * cellH;
-                    Bitmap fit = Bitmap.createScaledBitmap(frame, cellW, cellH, true);
-                    canvas.drawBitmap(fit, left, top, null);
-                    if (fit != frame) fit.recycle();
+                    int fw = Math.max(1, frame.getWidth());
+                    int fh = Math.max(1, frame.getHeight());
+                    float scale = Math.min(cellW / (float) fw, cellH / (float) fh);
+                    int drawW = Math.max(1, Math.round(fw * scale));
+                    int drawH = Math.max(1, Math.round(fh * scale));
+                    int dx = left + (cellW - drawW) / 2;
+                    int dy = top + (cellH - drawH) / 2;
+                    android.graphics.Rect dstRect = new android.graphics.Rect(dx, dy, dx + drawW, dy + drawH);
+                    canvas.drawBitmap(frame, null, dstRect, framePaint);
                     frame.recycle();
 
                     long sec = (tUs / 1000000L);

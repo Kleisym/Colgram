@@ -42,16 +42,16 @@ public class ColgramCloak {
 
     // Hardware-authentic Android Build.MANUFACTURER + Build.MODEL profiles with upstream "SDK <N>" format.
     private static final DeviceProfile[] PRESET_PROFILES = new DeviceProfile[] {
-        new DeviceProfile("Google", "Google Pixel 8 Pro", "Google Pixel 8 Pro", "SDK 34", "12.10.6", "en"),
-        new DeviceProfile("Google", "Google Pixel 9 Pro", "Google Pixel 9 Pro", "SDK 35", "12.10.6", "en"),
-        new DeviceProfile("samsung", "samsung SM-S928B", "Samsung Galaxy S24 Ultra", "SDK 34", "12.10.6", "en"),
-        new DeviceProfile("Xiaomi", "Xiaomi 24030PN60G", "Xiaomi 14 Ultra", "SDK 34", "12.10.6", "en"),
-        new DeviceProfile("Nothing", "Nothing A065", "Nothing Phone (2)", "SDK 34", "12.10.6", "en"),
-        new DeviceProfile("OnePlus", "OnePlus CPH2581", "OnePlus 12", "SDK 34", "12.10.6", "en"),
-        new DeviceProfile("Google", "Google Pixel 7a", "Google Pixel 7a", "SDK 33", "12.10.6", "en"),
-        new DeviceProfile("Sony", "Sony XQ-DQ72", "Sony Xperia 1 V", "SDK 34", "12.10.6", "en"),
-        new DeviceProfile("samsung", "samsung SM-S938B", "Samsung Galaxy S25 Ultra", "SDK 35", "12.10.6", "en"),
-        new DeviceProfile("samsung", "samsung SM-S918B", "Samsung Galaxy S23 Ultra", "SDK 34", "12.10.6", "en")
+        new DeviceProfile("Google", "Google Pixel 8 Pro", "Google Pixel 8 Pro", "SDK 34", "13.4.6", "en"),
+        new DeviceProfile("Google", "Google Pixel 9 Pro", "Google Pixel 9 Pro", "SDK 35", "13.4.6", "en"),
+        new DeviceProfile("samsung", "samsung SM-S928B", "Samsung Galaxy S24 Ultra", "SDK 34", "13.4.6", "en"),
+        new DeviceProfile("Xiaomi", "Xiaomi 24030PN60G", "Xiaomi 14 Ultra", "SDK 34", "13.4.6", "en"),
+        new DeviceProfile("Nothing", "Nothing A065", "Nothing Phone (2)", "SDK 34", "13.4.6", "en"),
+        new DeviceProfile("OnePlus", "OnePlus CPH2581", "OnePlus 12", "SDK 34", "13.4.6", "en"),
+        new DeviceProfile("Google", "Google Pixel 7a", "Google Pixel 7a", "SDK 33", "13.4.6", "en"),
+        new DeviceProfile("Sony", "Sony XQ-DQ72", "Sony Xperia 1 V", "SDK 34", "13.4.6", "en"),
+        new DeviceProfile("samsung", "samsung SM-S938B", "Samsung Galaxy S25 Ultra", "SDK 35", "13.4.6", "en"),
+        new DeviceProfile("samsung", "samsung SM-S918B", "Samsung Galaxy S23 Ultra", "SDK 34", "13.4.6", "en")
     };
 
     private static final Map<String, String> LEGACY_MODEL_ALIASES = buildLegacyAliases();

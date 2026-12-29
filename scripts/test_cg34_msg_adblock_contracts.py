@@ -663,6 +663,17 @@ class Cg34MsgAdblockContractsTest(unittest.TestCase):
                         "",
                         1,
                     )
+                if rel == TARGET_RELS[5]:
+                    norm = norm.replace(
+                        "                    // COLGRAM_CG81_EMPTY_MENTION_CLAMP = 1\n"
+                        "                    TLRPC.Dialog colgramMentDlg = getMessagesController().dialogs_dict.get(dialog_id);\n"
+                        "                    int colgramTopMsg = colgramMentDlg != null ? colgramMentDlg.top_message : 0;\n"
+                        "                    newMentionsCount = org.colgram.core.ColgramLocalReadStore.clampServerUnreadMentionsCount(\n"
+                        "                            ApplicationLoader.applicationContext, currentAccount, dialog_id,\n"
+                        "                            res.count, colgramTopMsg, 0, false);\n",
+                        "                    newMentionsCount = res.count;\n",
+                        1,
+                    )
                 if rel == TARGET_RELS[5] and "COLGRAM_CG65_ANTIPING_CHAT_JUMP_V4 = 1" in norm:
                     norm = norm.replace(
                         "            // COLGRAM_CG65_ANTIPING_CHAT_JUMP_V2 = 1\n"

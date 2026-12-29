@@ -51,10 +51,12 @@ public final class ColgramAiWebSearch {
         }
     }
 
-    private static final Pattern DDG_RESULT_BLOCK = Pattern.compile(
-            "<a[^>]*class=\"result__a\"[^>]*href=\"([^\"]+)\"[^>]*>(.*?)</a>[\\s\\S]*?"
-                    + "(?:<a[^>]*class=\"result__snippet\"[^>]*>(.*?)</a>|<div[^>]*class=\"result__snippet\"[^>]*>(.*?)</div>)",
-            Pattern.CASE_INSENSITIVE);
+    private static final Pattern DDG_RESULT_CONTAINER = Pattern.compile(
+            "(?is)<div[^>]*class=\"[^\"]*\\bresult\\b(?!s\\b)[^\"]*\"[^>]*>([\\s\\S]*?)(?=<div[^>]*class=\"[^\"]*\\bresult\\b(?!s\\b)[^\"]*\"[^>]*>|$)");
+    private static final Pattern DDG_RESULT_ANCHOR = Pattern.compile(
+            "(?is)<a[^>]*class=\"[^\"]*\\bresult__a\\b[^\"]*\"[^>]*href=\"([^\"]+)\"[^>]*>(.*?)</a>");
+    private static final Pattern DDG_RESULT_SNIPPET = Pattern.compile(
+            "(?is)<(?:a|div)[^>]*class=\"[^\"]*\\bresult__snippet\\b[^\"]*\"[^>]*>(.*?)</(?:a|div)>");
     private static final Pattern DDG_LITE_LINK_CLS_FIRST = Pattern.compile(
             "<a[^>]*class=['\"]result-link['\"][^>]*href=['\"]([^'\"]+)['\"][^>]*>(.*?)</a>",
             Pattern.CASE_INSENSITIVE);
@@ -74,8 +76,8 @@ public final class ColgramAiWebSearch {
     private static final Pattern JSON_PAGE_EXTRACT = Pattern.compile("\"extract\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"");
     private static final Pattern JSON_PAGE_FULLURL = Pattern.compile("\"fullurl\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"");
     private static final Pattern JSON_PAGES_OBJ = Pattern.compile("\"pages\"\\s*:\\s*\\{");
-    private static final Pattern HN_ITEM = Pattern.compile(
-            "\"title\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"[\\s\\S]*?\"url\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"");
+    private static final Pattern JSON_HITS_ARR = Pattern.compile("\"hits\"\\s*:\\s*\\[");
+    private static final Pattern JSON_URL_FIELD = Pattern.compile("\"url\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"");
     private static final Pattern WIKI_ITEM_TITLE = Pattern.compile(
             "\"title\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"[\\s\\S]*?\"snippet\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"");
     private static final Pattern JSON_KV_ABSTRACT = Pattern.compile("\"AbstractText\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"");
@@ -214,8 +216,16 @@ public final class ColgramAiWebSearch {
 
         // Fast-path: live structured Weather via Open-Meteo (geocoding + forecast, keyless!).
         if (isWeather) {
-            List<SearchHit> liveWeather = fetchLiveWeatherHits(rawQuery);
-            if (!liveWeather.isEmpty()) {
+            final SearchCtx weatherCtx = new SearchCtx();
+            List<SearchHit> liveWeather = Collections.emptyList();
+            try {
+                Future<List<SearchHit>> wf = SEARCH_POOL.submit(() -> fetchLiveWeatherHits(rawQuery, weatherCtx));
+                liveWeather = wf.get(4200L, TimeUnit.MILLISECONDS);
+            } catch (Throwable ignored) {
+            } finally {
+                weatherCtx.cancelAll();
+            }
+            if (liveWeather != null && !liveWeather.isEmpty()) {
                 addAllUnique(merged, liveWeather);
                 List<SearchHit> fastOut = new ArrayList<>(merged.values());
                 if (fastOut.size() > limit) fastOut = new ArrayList<>(fastOut.subList(0, limit));
@@ -227,8 +237,16 @@ public final class ColgramAiWebSearch {
         // Fast-path: for currency / crypto conversion queries, fetch ONLY live structured market/FX APIs
         // (CoinGecko -> Binance -> OKX, open.er-api -> CBR -> Frankfurter) — zero noisy SEO pages!
         if (isFinance) {
-            List<SearchHit> liveFin = fetchLiveFinanceHits(rawQuery);
-            if (!liveFin.isEmpty()) {
+            final SearchCtx finCtx = new SearchCtx();
+            List<SearchHit> liveFin = Collections.emptyList();
+            try {
+                Future<List<SearchHit>> ff = SEARCH_POOL.submit(() -> fetchLiveFinanceHits(rawQuery, finCtx));
+                liveFin = ff.get(4500L, TimeUnit.MILLISECONDS);
+            } catch (Throwable ignored) {
+            } finally {
+                finCtx.cancelAll();
+            }
+            if (liveFin != null && !liveFin.isEmpty()) {
                 addAllUnique(merged, liveFin);
                 List<SearchHit> fastOut = new ArrayList<>(merged.values());
                 if (fastOut.size() > limit) {
@@ -465,7 +483,7 @@ public final class ColgramAiWebSearch {
     }
 
     private static final Pattern STRICT_CRYPTO_TOKEN = Pattern.compile(
-            "(?iu)(?:^|[^a-zа-яё0-9_])(btc|bitcoin|биткоин\\p{L}*|биток|битка|битку|eth|ethereum|эфириум\\p{L}*|эфира|эфир(?!\\s+(?:в|на|прям))|toncoin|тонкоин\\p{L}*|usdt|юсдт|тезер\\p{L}*|sol|solana|солан\\p{L}*|notcoin|ноткоин\\p{L}*|dogs|догс|bnb|бнб|xrp|рипл\\p{L}*|doge|dogecoin|догкоин\\p{L}*|доги|trx|tron|трон\\p{L}*|ltc|litecoin|лайткоин\\p{L}*|ada|cardano|avax|dot|polkadot|link|chainlink|shib|pepe|sui|apt|aptos|крипт\\p{L}*)(?:$|[^a-zа-яё0-9_])");
+            "(?iu)(?:^|[^a-zа-яё0-9_])(btc|bitcoin|биткоин\\p{L}*|биток|битка|битку|eth|ethereum|эфириум\\p{L}*|эфира|эфир(?!\\s+(?:в|на|прям))|toncoin|тонкоин\\p{L}*|usdt|юсдт|тезер\\p{L}*|sol|solana|солан\\p{L}*|notcoin|ноткоин\\p{L}*|dogs|догс|bnb|бнб|xrp|рипл\\p{L}*|doge|dogecoin|догкоин\\p{L}*|доги|trx|tron|трон\\p{L}*|ltc|litecoin|лайткоин\\p{L}*|ada|cardano|avax|polkadot|chainlink|shib|pepe|sui|apt|aptos|крипт\\p{L}*)(?:$|[^a-zа-яё0-9_])");
     private static final Pattern STRICT_FIAT_TOKEN = Pattern.compile(
             "(?iu)(?:^|[^a-zа-яё0-9_])(usd|eur|rub|cny|kzt|gbp|try|uah|byn|aed|доллар\\p{L}*|бакс\\p{L}*|евро|рубл\\p{L}*|руб|юан\\p{L}*|тенг\\p{L}*|фунт\\p{L}*|лир[аыуе]?|гривн\\p{L}*|дирхам\\p{L}*|валют\\p{L}*)(?:$|[^a-zа-яё0-9_])");
     private static final Pattern STRICT_TON_CRYPTO = Pattern.compile(
@@ -547,13 +565,33 @@ public final class ColgramAiWebSearch {
         List<String[]> matched = new ArrayList<>();
         if (query == null || query.trim().isEmpty()) return matched;
         String lq = query.toLowerCase(Locale.ROOT);
+        boolean hasCoinCtx = STRICT_COIN_CONTEXT.matcher(query).find()
+                || STRICT_FIAT_TOKEN.matcher(query).find()
+                || STRICT_MONEY_SIGN.matcher(query).find()
+                || STRICT_RATE_WORD.matcher(query).find();
         for (String[] coin : COIN_CATALOG) {
+            String sym = coin[1];
             String patStr = "(?iu)(?:^|[^a-zа-яё0-9_])(?:" + coin[3] + ")(?:$|[^a-zа-яё0-9_])";
-            if ("TON".equals(coin[1])) {
+            if ("TON".equals(sym)) {
                 if (STRICT_TON_CRYPTO.matcher(lq).find() && !NON_CRYPTO_TON_PHRASE.matcher(lq).find()) {
                     matched.add(coin);
                 }
-            } else if ("ETH".equals(coin[1])) {
+            } else if ("NOT".equals(sym)) {
+                if (Pattern.compile("(?iu)(?:^|[^a-zа-яё0-9_])(?:notcoin|ноткоин\\p{L}*)(?:$|[^a-zа-яё0-9_])").matcher(lq).find()
+                        || (hasCoinCtx && Pattern.compile("(?iu)(?:^|[^a-zа-яё0-9_])not(?:$|[^a-zа-яё0-9_])").matcher(lq).find())) {
+                    matched.add(coin);
+                }
+            } else if ("LINK".equals(sym)) {
+                if (Pattern.compile("(?iu)(?:^|[^a-zа-яё0-9_])(?:chainlink|чейнлинк\\p{L}*)(?:$|[^a-zа-яё0-9_])").matcher(lq).find()
+                        || (hasCoinCtx && Pattern.compile("(?iu)(?:^|[^a-zа-яё0-9_])link(?:$|[^a-zа-яё0-9_])").matcher(lq).find())) {
+                    matched.add(coin);
+                }
+            } else if ("DOT".equals(sym)) {
+                if (Pattern.compile("(?iu)(?:^|[^a-zа-яё0-9_])(?:polkadot|полкадот\\p{L}*)(?:$|[^a-zа-яё0-9_])").matcher(lq).find()
+                        || (hasCoinCtx && Pattern.compile("(?iu)(?:^|[^a-zа-яё0-9_])dot(?:$|[^a-zа-яё0-9_])").matcher(lq).find())) {
+                    matched.add(coin);
+                }
+            } else if ("ETH".equals(sym)) {
                 if (Pattern.compile(patStr).matcher(lq).find() && !lq.contains("прямой эфир") && !lq.contains("прямом эфире")) {
                     matched.add(coin);
                 }
@@ -564,38 +602,23 @@ public final class ColgramAiWebSearch {
         return matched;
     }
 
-    private static List<SearchHit> fetchLiveFinanceHits(String query) {
+    private static List<SearchHit> fetchLiveFinanceHits(String query, SearchCtx ctx) {
         List<SearchHit> out = new ArrayList<>();
         if (query == null || query.trim().isEmpty()) return out;
         List<String[]> matchedCoins = matchRequestedCoins(query);
+        boolean explicitFiat = STRICT_FIAT_TOKEN.matcher(query).find()
+                || STRICT_MONEY_SIGN.matcher(query).find();
         boolean wantsCrypto = !matchedCoins.isEmpty()
                 || STRICT_CRYPTO_TOKEN.matcher(query).find()
                 || (STRICT_TON_CRYPTO.matcher(query).find() && looksLikeFinanceQuery(query));
-        boolean wantsFiat = STRICT_FIAT_TOKEN.matcher(query).find()
-                || STRICT_MONEY_SIGN.matcher(query).find()
+        boolean wantsFiat = explicitFiat
                 || query.toLowerCase(Locale.ROOT).contains("usdt")
                 || wantsCrypto;
 
+        // 1. Query CoinGecko FIRST when crypto is requested so FX hits never appear ahead of crypto
+        //    and fiat-only hits are never returned when crypto providers fail.
+        List<SearchHit> cryptoHits = new ArrayList<>();
         double usdRub = -1.0;
-        if (wantsFiat) {
-            String fx = fetchTextWithTtl("https://open.er-api.com/v6/latest/USD", null, CACHE_TTL_FINANCE_MS);
-            List<SearchHit> fxHits = parseExchangeRateJson(fx, query);
-            if (!fx.isEmpty()) usdRub = parseDoubleSafe(extractJsonNumber(fx, "RUB"));
-            if (fxHits.isEmpty()) {
-                String cbr = fetchTextWithTtl("https://www.cbr-xml-daily.ru/daily_json.js", null, CACHE_TTL_FINANCE_MS);
-                fxHits = parseCbrDailyJson(cbr, query);
-                if (!cbr.isEmpty() && usdRub <= 0) {
-                    usdRub = extractCbrRate(cbr, "USD");
-                }
-            }
-            if (fxHits.isEmpty()) {
-                String ff = fetchTextWithTtl("https://api.frankfurter.app/latest?from=USD&to=EUR,CNY,GBP,TRY", null, CACHE_TTL_FINANCE_MS);
-                fxHits = parseExchangeRateJson(ff, query);
-            }
-            if (!wantsCrypto || STRICT_FIAT_TOKEN.matcher(query).find() || STRICT_MONEY_SIGN.matcher(query).find()) {
-                out.addAll(fxHits);
-            }
-        }
         if (wantsCrypto) {
             StringBuilder ids = new StringBuilder();
             if (!matchedCoins.isEmpty()) {
@@ -609,27 +632,33 @@ public final class ColgramAiWebSearch {
             String cg = fetchTextWithTtl(
                     "https://api.coingecko.com/api/v3/simple/price?ids=" + ids
                             + "&vs_currencies=usd,rub&include_24hr_change=true",
-                    null,
+                    ctx,
                     CACHE_TTL_FINANCE_MS);
-            List<SearchHit> cgHits = parseCoinGeckoPriceJson(cg, query);
-            if (!cgHits.isEmpty()) {
-                out.addAll(cgHits);
-            } else {
-                // Resilient keyless fallback: Binance -> OKX (immune to CoinGecko 429 on shared/WARP IPs!).
+            cryptoHits.addAll(parseCoinGeckoPriceJson(cg, query));
+            if (cryptoHits.isEmpty() && (ctx == null || !ctx.cancelled.get())) {
+                // Only fetch USD/RUB for RUB conversion when falling back to USDT-denominated exchanges.
+                String fxForConv = fetchTextWithTtl("https://open.er-api.com/v6/latest/USD", ctx, CACHE_TTL_FINANCE_MS);
+                if (!fxForConv.isEmpty()) usdRub = parseDoubleSafe(extractJsonNumber(fxForConv, "RUB"));
+                if (usdRub <= 0 && (ctx == null || !ctx.cancelled.get())) {
+                    String cbrConv = fetchTextWithTtl("https://www.cbr-xml-daily.ru/daily_json.js", ctx, CACHE_TTL_FINANCE_MS);
+                    if (!cbrConv.isEmpty()) usdRub = extractCbrRate(cbrConv, "USD");
+                }
                 List<String[]> targets = matchedCoins.isEmpty()
                         ? Collections.singletonList(COIN_CATALOG[0]) : matchedCoins;
                 StringBuilder fb = new StringBuilder();
                 String dateStamp = currentDateRu();
                 String sourceUsed = "";
                 for (String[] coin : targets) {
+                    if (ctx != null && ctx.cancelled.get()) break;
                     String sym = coin[1];
                     if ("USDT".equals(sym)) {
-                        fb.append("USDT: $1.00");
-                        if (usdRub > 0) fb.append(" (~").append(formatAdaptivePrice(usdRub)).append(" RUB)");
-                        fb.append(". ");
+                        if (fb.length() > 0) fb.append(' ');
+                        fb.append("1 Tether (USDT) = $1.00");
+                        if (usdRub > 0) fb.append(" (≈ ").append(formatAdaptivePrice(usdRub)).append(" ₽)");
+                        fb.append('.');
                         continue;
                     }
-                    String bn = fetchTextWithTtl("https://api.binance.com/api/v3/ticker/24hr?symbol=" + sym + "USDT", null, CACHE_TTL_FINANCE_MS);
+                    String bn = fetchTextWithTtl("https://api.binance.com/api/v3/ticker/24hr?symbol=" + sym + "USDT", ctx, CACHE_TTL_FINANCE_MS);
                     SearchHit bnHit = parseBinanceTickerJson(bn, sym, coin[2], usdRub);
                     if (bnHit != null) {
                         if (fb.length() > 0) fb.append(' ');
@@ -637,7 +666,7 @@ public final class ColgramAiWebSearch {
                         sourceUsed = "Binance";
                         continue;
                     }
-                    String okx = fetchTextWithTtl("https://www.okx.com/api/v5/market/ticker?instId=" + sym + "-USDT", null, CACHE_TTL_FINANCE_MS);
+                    String okx = fetchTextWithTtl("https://www.okx.com/api/v5/market/ticker?instId=" + sym + "-USDT", ctx, CACHE_TTL_FINANCE_MS);
                     SearchHit okxHit = parseOkxTickerJson(okx, sym, coin[2], usdRub);
                     if (okxHit != null) {
                         if (fb.length() > 0) fb.append(' ');
@@ -648,11 +677,36 @@ public final class ColgramAiWebSearch {
                 if (fb.length() > 0) {
                     String txt = fb.toString().trim() + " (актуально на " + dateStamp
                             + (sourceUsed.isEmpty() ? "" : ", " + sourceUsed) + ").";
-                    SearchHit hit = new SearchHit("Актуальный курс криптовалюты (" + dateStamp + ")",
+                    SearchHit hit = new SearchHit("[Криптовалюта] Курс на " + dateStamp,
                             "https://www.binance.com/", txt, "Live Market");
                     hit.pageExcerpt = txt;
-                    out.add(hit);
+                    cryptoHits.add(hit);
                 }
+            }
+            if (cryptoHits.isEmpty()) {
+                // Never return fiat-only FX rates when a crypto lookup failed.
+                return out;
+            }
+            out.addAll(cryptoHits);
+        }
+
+        if (wantsFiat && (!wantsCrypto || explicitFiat)) {
+            String fx = fetchTextWithTtl("https://open.er-api.com/v6/latest/USD", ctx, CACHE_TTL_FINANCE_MS);
+            List<SearchHit> fxHits = parseExchangeRateJson(fx, query);
+            if (!fx.isEmpty() && usdRub <= 0) usdRub = parseDoubleSafe(extractJsonNumber(fx, "RUB"));
+            if (fxHits.isEmpty() && (ctx == null || !ctx.cancelled.get())) {
+                String cbr = fetchTextWithTtl("https://www.cbr-xml-daily.ru/daily_json.js", ctx, CACHE_TTL_FINANCE_MS);
+                fxHits = parseCbrDailyJson(cbr, query);
+                if (!cbr.isEmpty() && usdRub <= 0) {
+                    usdRub = extractCbrRate(cbr, "USD");
+                }
+            }
+            if (fxHits.isEmpty() && (ctx == null || !ctx.cancelled.get())) {
+                String ff = fetchTextWithTtl("https://api.frankfurter.app/latest?from=USD&to=EUR,CNY,GBP,TRY", ctx, CACHE_TTL_FINANCE_MS);
+                fxHits = parseExchangeRateJson(ff, query);
+            }
+            if (!wantsCrypto) {
+                out.addAll(fxHits);
             }
         }
         return out;
@@ -664,15 +718,15 @@ public final class ColgramAiWebSearch {
         if (price <= 0 || !Double.isFinite(price)) return null;
         double chg = parseDoubleSafe(extractJsonStringOrNumber(json, "priceChangePercent"));
         StringBuilder sb = new StringBuilder();
-        sb.append(coinName).append(" (").append(ticker).append("): $").append(formatAdaptivePrice(price));
+        sb.append("1 ").append(coinName).append(" (").append(ticker).append(") = $").append(formatAdaptivePrice(price));
         if (usdRub > 0) {
-            sb.append(" (~").append(formatAdaptivePrice(price * usdRub)).append(" RUB)");
+            sb.append(" (≈ ").append(formatAdaptivePrice(price * usdRub)).append(" ₽)");
         }
         if (Double.isFinite(chg) && Math.abs(chg) < 1000.0) {
             sb.append(String.format(Locale.US, ", 24ч: %+.2f%%", chg));
         }
         sb.append('.');
-        SearchHit h = new SearchHit(coinName + " (" + ticker + ")", "https://www.binance.com/en/trade/" + ticker + "_USDT", sb.toString(), "Live Market");
+        SearchHit h = new SearchHit("[Криптовалюта] " + coinName + " (" + ticker + ")", "https://www.binance.com/en/trade/" + ticker + "_USDT", sb.toString(), "Live Market");
         h.pageExcerpt = sb.toString();
         return h;
     }
@@ -683,16 +737,16 @@ public final class ColgramAiWebSearch {
         if (last <= 0 || !Double.isFinite(last)) return null;
         double open = parseDoubleSafe(extractJsonStringOrNumber(json, "open24h"));
         StringBuilder sb = new StringBuilder();
-        sb.append(coinName).append(" (").append(ticker).append("): $").append(formatAdaptivePrice(last));
+        sb.append("1 ").append(coinName).append(" (").append(ticker).append(") = $").append(formatAdaptivePrice(last));
         if (usdRub > 0) {
-            sb.append(" (~").append(formatAdaptivePrice(last * usdRub)).append(" RUB)");
+            sb.append(" (≈ ").append(formatAdaptivePrice(last * usdRub)).append(" ₽)");
         }
         if (open > 0) {
             double pct = ((last - open) / open) * 100.0;
             sb.append(String.format(Locale.US, ", 24ч: %+.2f%%", pct));
         }
         sb.append('.');
-        SearchHit h = new SearchHit(coinName + " (" + ticker + ")", "https://www.okx.com/trade-spot/" + ticker.toLowerCase(Locale.ROOT) + "-usdt", sb.toString(), "Live Market");
+        SearchHit h = new SearchHit("[Криптовалюта] " + coinName + " (" + ticker + ")", "https://www.okx.com/trade-spot/" + ticker.toLowerCase(Locale.ROOT) + "-usdt", sb.toString(), "Live Market");
         h.pageExcerpt = sb.toString();
         return h;
     }
@@ -738,7 +792,7 @@ public final class ColgramAiWebSearch {
         if (kzt > 0) sb.append("1 KZT = ").append(formatAdaptivePrice(kzt)).append(" RUB. ");
         sb.append("Источник: ЦБ РФ (").append(dateStamp).append(").");
         String txt = sb.toString().trim();
-        SearchHit h = new SearchHit("Курс валют ЦБ РФ (" + dateStamp + ")", "https://www.cbr.ru/", txt, "Live FX");
+        SearchHit h = new SearchHit("[Курс валют] ЦБ РФ (" + dateStamp + ")", "https://www.cbr.ru/", txt, "Live FX");
         h.pageExcerpt = txt;
         hits.add(h);
         return hits;
@@ -762,12 +816,17 @@ public final class ColgramAiWebSearch {
                 if (rubRate > 0 && (lq.contains("руб") || lq.contains("rub") || lq.contains("₽"))) {
                     sb.append("Точный расчёт на ").append(dateStamp).append(": ")
                             .append(formatCompactNum(amt)).append(' ').append(ticker)
-                            .append(" = ").append(formatAdaptivePrice(amt * rubRate)).append(" RUB (1 ")
-                            .append(ticker).append(" = ").append(formatAdaptivePrice(rubRate)).append(" RUB). ");
+                            .append(" = ").append(formatAdaptivePrice(amt * rubRate)).append(" ₽ (1 ")
+                            .append(chosen[2]).append(" (").append(ticker).append(") = ")
+                            .append(formatAdaptivePrice(rubRate)).append(" ₽). ");
                 } else if (usdRate > 0) {
                     sb.append("Точный расчёт на ").append(dateStamp).append(": ")
                             .append(formatCompactNum(amt)).append(' ').append(ticker)
-                            .append(" = $").append(formatAdaptivePrice(amt * usdRate)).append(" USD. ");
+                            .append(" = $").append(formatAdaptivePrice(amt * usdRate));
+                    if (rubRate > 0) {
+                        sb.append(" (≈ ").append(formatAdaptivePrice(amt * rubRate)).append(" ₽)");
+                    }
+                    sb.append(". ");
                 }
             }
         }
@@ -775,17 +834,17 @@ public final class ColgramAiWebSearch {
                 ? new String[][]{COIN_CATALOG[1], COIN_CATALOG[2], COIN_CATALOG[0], COIN_CATALOG[3]}
                 : matched.toArray(new String[0][]);
         for (String[] coin : toShow) {
-            appendCoin(sb, json, coin[0], coin[1]);
+            appendCoin(sb, json, coin[0], coin[1], coin[2]);
         }
         if (sb.length() == 0) {
             for (String[] coin : COIN_CATALOG) {
-                appendCoin(sb, json, coin[0], coin[1]);
+                appendCoin(sb, json, coin[0], coin[1], coin[2]);
             }
         }
         if (sb.length() > 0) {
             sb.append("Дата курса: ").append(dateStamp).append('.');
             String txt = sb.toString().trim();
-            SearchHit hit = new SearchHit("Актуальные курсы криптовалют (" + dateStamp + ")", "https://www.coingecko.com/", txt, "Live Market");
+            SearchHit hit = new SearchHit("[Криптовалюта] Курс на " + dateStamp, "https://www.coingecko.com/", txt, "Live Market");
             hit.pageExcerpt = txt;
             hits.add(hit);
         }
@@ -800,7 +859,7 @@ public final class ColgramAiWebSearch {
         return parseDoubleSafe(num);
     }
 
-    private static void appendCoin(StringBuilder sb, String json, String id, String label) {
+    private static void appendCoin(StringBuilder sb, String json, String id, String ticker, String coinName) {
         Matcher m = Pattern.compile("\"" + Pattern.quote(id) + "\"\\s*:\\s*\\{([^}]*)\\}").matcher(json);
         if (!m.find()) return;
         String body = m.group(1);
@@ -808,11 +867,14 @@ public final class ColgramAiWebSearch {
         double rubVal = parseDoubleSafe(extractJsonNumber(body, "rub"));
         double chgVal = parseDoubleSafe(extractJsonNumber(body, "usd_24h_change"));
         if (usdVal <= 0 && rubVal <= 0) return;
-        sb.append(label).append(": ");
+        sb.append("1 ").append(coinName).append(" (").append(ticker).append(") = ");
         if (usdVal > 0) sb.append('$').append(formatAdaptivePrice(usdVal));
-        if (rubVal > 0) sb.append(" / ").append(formatAdaptivePrice(rubVal)).append(" RUB");
+        if (rubVal > 0) {
+            if (usdVal > 0) sb.append(" (≈ ").append(formatAdaptivePrice(rubVal)).append(" ₽)");
+            else sb.append(formatAdaptivePrice(rubVal)).append(" ₽");
+        }
         if (Double.isFinite(chgVal) && chgVal > -100.0 && chgVal < 1000.0 && !extractJsonNumber(body, "usd_24h_change").isEmpty()) {
-            sb.append(String.format(Locale.US, " (24ч: %+.2f%%)", chgVal));
+            sb.append(String.format(Locale.US, ", 24ч: %+.2f%%", chgVal));
         }
         sb.append(". ");
     }
@@ -823,14 +885,23 @@ public final class ColgramAiWebSearch {
         String rubRaw = extractJsonNumber(json, "RUB");
         String eurRaw = extractJsonNumber(json, "EUR");
         String cnyRaw = extractJsonNumber(json, "CNY");
+        String gbpRaw = extractJsonNumber(json, "GBP");
+        String tryRaw = extractJsonNumber(json, "TRY");
         String kztRaw = extractJsonNumber(json, "KZT");
-        if (rubRaw.isEmpty() && eurRaw.isEmpty()) return hits;
+        if (rubRaw.isEmpty() && eurRaw.isEmpty() && cnyRaw.isEmpty() && gbpRaw.isEmpty() && tryRaw.isEmpty()) {
+            return hits;
+        }
 
         String dateStamp = extractFxDate(json);
         double usdRub = parseDoubleSafe(rubRaw);
         double usdEur = parseDoubleSafe(eurRaw);
+        double usdCny = parseDoubleSafe(cnyRaw);
+        double usdGbp = parseDoubleSafe(gbpRaw);
+        double usdTry = parseDoubleSafe(tryRaw);
+        double usdKzt = parseDoubleSafe(kztRaw);
         double eurRub = (usdRub > 0 && usdEur > 0) ? (usdRub / usdEur) : -1.0;
 
+        boolean anyRate = false;
         StringBuilder sb = new StringBuilder();
         double amt = extractQueryAmount(query);
         String lq = query == null ? "" : query.toLowerCase(Locale.ROOT);
@@ -843,39 +914,64 @@ public final class ColgramAiWebSearch {
                     sb.append("Точный расчёт на ").append(dateStamp).append(": ")
                             .append(formatCompactNum(amt)).append(" RUB = ").append(formatMoney2(amt / eurRub))
                             .append(" EUR (1 EUR = ").append(formatMoney2(eurRub)).append(" RUB). ");
+                    anyRate = true;
                 } else {
                     sb.append("Точный расчёт на ").append(dateStamp).append(": ")
                             .append(formatCompactNum(amt)).append(" RUB = ").append(formatMoney2(amt / usdRub))
                             .append(" USD (1 USD = ").append(formatMoney2(usdRub)).append(" RUB). ");
+                    anyRate = true;
                 }
             } else if (fromEur && eurRub > 0) {
                 sb.append("Точный расчёт на ").append(dateStamp).append(": ")
                         .append(formatCompactNum(amt)).append(" EUR = ").append(formatMoney2(amt * eurRub))
                         .append(" RUB (1 EUR = ").append(formatMoney2(eurRub)).append(" RUB). ");
+                anyRate = true;
             } else {
                 String unit = lq.contains("usdt") ? "USDT" : "USD";
                 sb.append("Точный расчёт на ").append(dateStamp).append(": ")
                         .append(formatCompactNum(amt)).append(' ').append(unit).append(" = ")
                         .append(formatMoney2(amt * usdRub)).append(" RUB (1 ").append(unit)
                         .append(" = ").append(formatMoney2(usdRub)).append(" RUB). ");
+                anyRate = true;
             }
         }
-        if (usdRub > 0) sb.append("1 USD = ").append(formatMoney2(usdRub)).append(" RUB. ");
-        if (eurRub > 0) sb.append("1 EUR = ").append(formatMoney2(eurRub)).append(" RUB. ");
-        double usdCny = parseDoubleSafe(cnyRaw);
+        if (usdRub > 0) {
+            sb.append("1 USD = ").append(formatMoney2(usdRub)).append(" RUB. ");
+            anyRate = true;
+        }
+        if (eurRub > 0) {
+            sb.append("1 EUR = ").append(formatMoney2(eurRub)).append(" RUB. ");
+            anyRate = true;
+        } else if (usdEur > 0) {
+            sb.append("1 USD = ").append(formatMoney2(usdEur)).append(" EUR. ");
+            anyRate = true;
+        }
         if (usdRub > 0 && usdCny > 0) {
             sb.append("1 CNY = ").append(formatMoney2(usdRub / usdCny)).append(" RUB. ");
+            anyRate = true;
+        } else if (usdCny > 0) {
+            sb.append("1 USD = ").append(formatMoney2(usdCny)).append(" CNY. ");
+            anyRate = true;
         }
-        double usdKzt = parseDoubleSafe(kztRaw);
-        if (usdKzt > 0) sb.append("1 USD = ").append(formatMoney2(usdKzt)).append(" KZT. ");
+        if (usdRub <= 0 && usdGbp > 0) {
+            sb.append("1 USD = ").append(formatMoney2(usdGbp)).append(" GBP. ");
+            anyRate = true;
+        }
+        if (usdRub <= 0 && usdTry > 0) {
+            sb.append("1 USD = ").append(formatMoney2(usdTry)).append(" TRY. ");
+            anyRate = true;
+        }
+        if (usdKzt > 0) {
+            sb.append("1 USD = ").append(formatMoney2(usdKzt)).append(" KZT. ");
+            anyRate = true;
+        }
+        if (!anyRate) return hits;
         sb.append("Дата курса: ").append(dateStamp).append('.');
 
         String txt = sb.toString().trim();
-        if (!txt.isEmpty()) {
-            SearchHit hit = new SearchHit("Актуальный курс валют (" + dateStamp + ")", "https://www.exchangerate-api.com/", txt, "Live FX");
-            hit.pageExcerpt = txt;
-            hits.add(hit);
-        }
+        SearchHit hit = new SearchHit("[Курс валют] Актуальный курс (" + dateStamp + ")", "https://www.exchangerate-api.com/", txt, "Live FX");
+        hit.pageExcerpt = txt;
+        hits.add(hit);
         return hits;
     }
 
@@ -985,12 +1081,28 @@ public final class ColgramAiWebSearch {
         return s;
     }
 
-    private static List<SearchHit> fetchLiveWeatherHits(String rawQuery) {
+    private static List<SearchHit> fetchLiveWeatherHits(String rawQuery, SearchCtx ctx) {
         String city = extractWeatherCity(rawQuery);
         if (city.isEmpty()) return Collections.emptyList();
         String geoJson = fetchTextWithTtl(
                 "https://geocoding-api.open-meteo.com/v1/search?name=" + urlEncode(city) + "&count=1&language=ru&format=json",
-                null, CACHE_TTL_SEARCH_MS);
+                ctx, CACHE_TTL_SEARCH_MS);
+        // Russian feminine city fallback: e.g. "Самаре" -> stripped "Самар" -> retry "Самара".
+        if ((geoJson == null || geoJson.isEmpty() || !geoJson.contains("\"latitude\""))
+                && !city.contains(" ") && city.length() >= 3
+                && (ctx == null || !ctx.cancelled.get())) {
+            String rawLower = rawQuery == null ? "" : rawQuery.toLowerCase(Locale.ROOT);
+            if (rawLower.contains(city.toLowerCase(Locale.ROOT) + "е")) {
+                String femCandidate = city + "а";
+                String femGeo = fetchTextWithTtl(
+                        "https://geocoding-api.open-meteo.com/v1/search?name=" + urlEncode(femCandidate) + "&count=1&language=ru&format=json",
+                        ctx, CACHE_TTL_SEARCH_MS);
+                if (femGeo != null && femGeo.contains("\"latitude\"")) {
+                    geoJson = femGeo;
+                    city = femCandidate;
+                }
+            }
+        }
         if (geoJson == null || geoJson.isEmpty()) return Collections.emptyList();
         double lat = parseDoubleSafe(extractJsonNumber(geoJson, "latitude"));
         double lon = parseDoubleSafe(extractJsonNumber(geoJson, "longitude"));
@@ -1005,9 +1117,18 @@ public final class ColgramAiWebSearch {
         String fcUrl = String.format(Locale.US,
                 "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f&current=temperature_2m,apparent_temperature,relative_humidity_2m,wind_speed_10m,weather_code&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max&forecast_days=2&timezone=auto",
                 lat, lon);
-        String fcJson = fetchTextWithTtl(fcUrl, null, CACHE_TTL_NEWS_MS);
+        String fcJson = fetchTextWithTtl(fcUrl, ctx, CACHE_TTL_NEWS_MS);
         SearchHit wh = parseOpenMeteoWeatherJson(fcJson, name.isEmpty() ? city : name);
         return wh == null ? Collections.emptyList() : Collections.singletonList(wh);
+    }
+
+    private static String extractJsonArrayItem(String block, String key, int index) {
+        if (block == null || block.isEmpty() || index < 0) return "";
+        Matcher m = Pattern.compile("\"" + Pattern.quote(key) + "\"\\s*:\\s*\\[([^\\]]*)\\]").matcher(block);
+        if (!m.find()) return "";
+        String[] parts = m.group(1).split(",");
+        if (index >= parts.length) return "";
+        return parts[index].replace("\"", "").trim();
     }
 
     public static SearchHit parseOpenMeteoWeatherJson(String json, String cityLabel) {
@@ -1031,6 +1152,27 @@ public final class ColgramAiWebSearch {
         if (!hum.isEmpty()) sb.append(", влажность ").append(hum).append('%');
         if (!wind.isEmpty()) sb.append(", ветер ").append(wind).append(" км/ч");
         sb.append('.');
+        int dailyIdx = json.indexOf("\"daily\"");
+        if (dailyIdx >= 0) {
+            String dailySlice = json.substring(dailyIdx, Math.min(json.length(), dailyIdx + 512));
+            String tMinTmr = extractJsonArrayItem(dailySlice, "temperature_2m_min", 1);
+            String tMaxTmr = extractJsonArrayItem(dailySlice, "temperature_2m_max", 1);
+            String rainTmr = extractJsonArrayItem(dailySlice, "precipitation_probability_max", 1);
+            if (!tMinTmr.isEmpty() || !tMaxTmr.isEmpty()) {
+                sb.append(" Завтра:");
+                if (!tMinTmr.isEmpty() && !tMaxTmr.isEmpty()) {
+                    sb.append(" от ").append(tMinTmr).append("°C до ").append(tMaxTmr).append("°C");
+                } else if (!tMaxTmr.isEmpty()) {
+                    sb.append(" до ").append(tMaxTmr).append("°C");
+                } else {
+                    sb.append(" от ").append(tMinTmr).append("°C");
+                }
+                if (!rainTmr.isEmpty()) {
+                    sb.append(", осадки ").append(rainTmr).append('%');
+                }
+                sb.append('.');
+            }
+        }
         SearchHit h = new SearchHit("Погода: " + cityLabel, "https://open-meteo.com/", sb.toString(), "Live Weather");
         h.pageExcerpt = sb.toString();
         return h;
@@ -1111,13 +1253,34 @@ public final class ColgramAiWebSearch {
     public static List<SearchHit> parseHnAlgoliaJson(String jsonText, int limit) {
         List<SearchHit> results = new ArrayList<>();
         if (jsonText == null || jsonText.isEmpty()) return results;
-        Matcher m = HN_ITEM.matcher(jsonText);
-        while (m.find() && results.size() < limit) {
-            String title = unescapeJsonString(m.group(1)).trim();
-            String url = unescapeJsonString(m.group(2)).trim();
+        Matcher hm = JSON_HITS_ARR.matcher(jsonText);
+        int pos = hm.find() ? hm.end() : 0;
+        while (pos < jsonText.length() && results.size() < limit) {
+            int objStart = jsonText.indexOf('{', pos);
+            if (objStart < 0) break;
+            int depth = 0;
+            int objEnd = -1;
+            boolean inStr = false;
+            for (int i = objStart; i < jsonText.length(); i++) {
+                char c = jsonText.charAt(i);
+                if (c == '\\' && inStr) { i++; continue; }
+                if (c == '"') inStr = !inStr;
+                else if (!inStr) {
+                    if (c == '{') depth++;
+                    else if (c == '}') {
+                        depth--;
+                        if (depth == 0) { objEnd = i; break; }
+                    }
+                }
+            }
+            if (objEnd < 0) break;
+            String block = jsonText.substring(objStart, objEnd + 1);
+            String title = matchGroup1(JSON_PAGE_TITLE, block).trim();
+            String url = matchGroup1(JSON_URL_FIELD, block).trim();
             if (!title.isEmpty() && url.startsWith("http")) {
                 results.add(new SearchHit(title, url, "", "HackerNews"));
             }
+            pos = objEnd + 1;
         }
         return results;
     }
@@ -1135,13 +1298,47 @@ public final class ColgramAiWebSearch {
     public static List<SearchHit> parseDuckDuckGoHtml(String html, int limit) {
         List<SearchHit> results = new ArrayList<>();
         if (html == null || html.isEmpty()) return results;
-        Matcher m = DDG_RESULT_BLOCK.matcher(html);
-        while (m.find() && results.size() < limit) {
-            String href = unwrapDuckDuckGoHref(unescapeHtml(m.group(1)));
-            String title = cleanHtmlText(m.group(2));
-            String snip = cleanHtmlText(m.group(3) != null ? m.group(3) : m.group(4));
+        Matcher cm = DDG_RESULT_CONTAINER.matcher(html);
+        boolean sawContainer = false;
+        while (cm.find() && results.size() < limit) {
+            sawContainer = true;
+            String block = cm.group(1);
+            Matcher am = DDG_RESULT_ANCHOR.matcher(block);
+            if (!am.find()) continue;
+            String href = unwrapDuckDuckGoHref(unescapeHtml(am.group(1)));
+            String title = cleanHtmlText(am.group(2));
+            String snip = "";
+            Matcher sm = DDG_RESULT_SNIPPET.matcher(block);
+            if (sm.find()) {
+                snip = cleanHtmlText(sm.group(1));
+            }
             if (title.isEmpty() || href.isEmpty() || href.startsWith("/")) continue;
             results.add(new SearchHit(title, href, snip, "DuckDuckGo"));
+        }
+        if (!sawContainer) {
+            Matcher am = DDG_RESULT_ANCHOR.matcher(html);
+            List<int[]> spans = new ArrayList<>();
+            List<String> hrefs = new ArrayList<>();
+            List<String> titles = new ArrayList<>();
+            while (am.find()) {
+                spans.add(new int[]{am.start(), am.end()});
+                hrefs.add(unwrapDuckDuckGoHref(unescapeHtml(am.group(1))));
+                titles.add(cleanHtmlText(am.group(2)));
+            }
+            for (int i = 0; i < spans.size() && results.size() < limit; i++) {
+                String href = hrefs.get(i);
+                String title = titles.get(i);
+                if (title.isEmpty() || href.isEmpty() || href.startsWith("/")) continue;
+                int segStart = spans.get(i)[1];
+                int segEnd = (i + 1 < spans.size()) ? spans.get(i + 1)[0] : html.length();
+                String tail = html.substring(segStart, segEnd);
+                String snip = "";
+                Matcher sm = DDG_RESULT_SNIPPET.matcher(tail);
+                if (sm.find()) {
+                    snip = cleanHtmlText(sm.group(1));
+                }
+                results.add(new SearchHit(title, href, snip, "DuckDuckGo"));
+            }
         }
         return results;
     }
@@ -1699,7 +1896,25 @@ public final class ColgramAiWebSearch {
                 if (code < 200 || code >= 300) {
                     return "";
                 }
-                try (InputStream is = new BufferedInputStream(conn.getInputStream());
+                String contentEnc = conn.getContentEncoding();
+                String contentType = conn.getContentType();
+                String charsetName = "UTF-8";
+                if (contentType != null) {
+                    Matcher csm = Pattern.compile("(?i)charset\\s*=\\s*[\"']?([A-Za-z0-9_.:-]+)").matcher(contentType);
+                    if (csm.find()) {
+                        String cand = csm.group(1).trim();
+                        try {
+                            if (java.nio.charset.Charset.isSupported(cand)) {
+                                charsetName = cand;
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                }
+                InputStream rawIn = conn.getInputStream();
+                if (contentEnc != null && contentEnc.toLowerCase(Locale.ROOT).contains("gzip")) {
+                    rawIn = new java.util.zip.GZIPInputStream(rawIn);
+                }
+                try (InputStream is = new BufferedInputStream(rawIn);
                      ByteArrayOutputStream bos = new ByteArrayOutputStream(8192)) {
                     byte[] buf = new byte[8192];
                     int total = 0;
@@ -1714,7 +1929,7 @@ public final class ColgramAiWebSearch {
                         bos.write(buf, 0, n);
                         total += n;
                     }
-                    return bos.toString("UTF-8");
+                    return bos.toString(charsetName);
                 }
             } catch (Throwable ignored) {
                 return "";

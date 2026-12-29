@@ -1128,8 +1128,8 @@ public class ColgramSettingsActivity extends BaseFragment {
                             "Будет возвращено в ленту каналов: " + hidden + ". Закладки останутся без изменений.",
                             "Вернуть", false, () -> {
                                 org.colgram.core.ColgramNewsConfig.clearHiddenChannels(ctx);
-                                if (listAdapter != null && newsHiddenChannelsRow >= 0) {
-                                    listAdapter.notifyItemChanged(newsHiddenChannelsRow);
+                                if (newsHiddenChannelsRow >= 0) {
+                                    safeNotifyItemChanged(newsHiddenChannelsRow);
                                 }
                                 ColgramUiKit.showNotice(this, R.drawable.msg_unmute, "Скрытые каналы возвращены в ленту", false);
                             },
@@ -1151,8 +1151,8 @@ public class ColgramSettingsActivity extends BaseFragment {
                             "Будет удалено сохранённых закладок: " + saved + ". Скрытые каналы не затронутся.",
                             "Очистить", true, () -> {
                                 org.colgram.core.ColgramNewsConfig.clearBookmarks(ctx);
-                                if (listAdapter != null && newsClearBookmarksRow >= 0) {
-                                    listAdapter.notifyItemChanged(newsClearBookmarksRow);
+                                if (newsClearBookmarksRow >= 0) {
+                                    safeNotifyItemChanged(newsClearBookmarksRow);
                                 }
                                 ColgramUiKit.showNotice(this, R.drawable.msg_clear, "Закладки ленты очищены", false);
                             },
@@ -1208,9 +1208,7 @@ public class ColgramSettingsActivity extends BaseFragment {
                 boolean next = !org.colgram.core.ColgramTrafficSaver.isPreserveAntiDeleteMedia(ctx);
                 org.colgram.core.ColgramTrafficSaver.setPreserveAntiDeleteMedia(ctx, next);
                 if (view instanceof TextCheckCell) ((TextCheckCell) view).setChecked(next);
-                if (listAdapter != null) {
-                    if (trafficSaverModeRow >= 0) listAdapter.notifyItemChanged(trafficSaverModeRow);
-                }
+                if (trafficSaverModeRow >= 0) safeNotifyItemChanged(trafficSaverModeRow);
                 ColgramUiKit.showNotice(this, R.drawable.outline_shield_check,
                         next ? "Медиа для антиудаления защищены и кэшируются даже при экономии трафика"
                                 : "Сохранение медиа для антиудаления при экономии трафика выключено",
@@ -1222,12 +1220,10 @@ public class ColgramSettingsActivity extends BaseFragment {
                 ColgramUiKit.showNotice(this, R.drawable.msg_clearcache, "Очищаю .tmp и сжимаю локальный кэш (анти-удаление защищено)…", false);
                 org.colgram.core.ColgramInfiniteStorage.purgeTempAndTrimNowAsync(ctx, (freedBytes, remainingBytes, summary) ->
                         AndroidUtilities.runOnUIThread(() -> {
-                            if (isFinishing()) return;
-                            if (listAdapter != null) {
-                                if (storageCapRow >= 0) listAdapter.notifyItemChanged(storageCapRow);
-                                if (infiniteStorageRow >= 0) listAdapter.notifyItemChanged(infiniteStorageRow);
-                                if (infiniteStorageTrimNowRow >= 0) listAdapter.notifyItemChanged(infiniteStorageTrimNowRow);
-                            }
+                            if (destroyed || isFinishing()) return;
+                            if (storageCapRow >= 0) safeNotifyItemChanged(storageCapRow);
+                            if (infiniteStorageRow >= 0) safeNotifyItemChanged(infiniteStorageRow);
+                            if (infiniteStorageTrimNowRow >= 0) safeNotifyItemChanged(infiniteStorageTrimNowRow);
                             ColgramUiKit.showNotice(ColgramSettingsActivity.this, R.drawable.msg_check_s,
                                     "Освобождено " + org.colgram.core.ColgramTrafficSaver.formatBytes(freedBytes)
                                             + " · локально: " + org.colgram.core.ColgramTrafficSaver.formatBytes(remainingBytes),
@@ -1292,8 +1288,8 @@ public class ColgramSettingsActivity extends BaseFragment {
                 boolean val = !ColgramConfig.isFakeChatEnabled();
                 ColgramConfig.setFakeChatEnabled(val);
                 if (view instanceof TextCheckCell) ((TextCheckCell) view).setChecked(val);
-                if (listAdapter != null && fakeChatListRow >= 0) {
-                    listAdapter.notifyItemChanged(fakeChatListRow);
+                if (fakeChatListRow >= 0) {
+                    safeNotifyItemChanged(fakeChatListRow);
                 }
                 ColgramUiKit.showNotice(this, R.drawable.msg_secret,
                         val ? "Локальный фейк-чат (Песочница) включён"
@@ -1314,10 +1310,8 @@ public class ColgramSettingsActivity extends BaseFragment {
                 org.colgram.core.ColgramStorageCapEnforcer.setSingularInfiniteModeEnabled(getParentActivity(), val);
                 org.colgram.core.ColgramInfiniteStorage.setEnabled(getParentActivity(), val);
                 if (view instanceof TextCheckCell) ((TextCheckCell) view).setChecked(val);
-                if (listAdapter != null) {
-                    if (storageCapRow >= 0) listAdapter.notifyItemChanged(storageCapRow);
-                    if (infiniteStorageTrimNowRow >= 0) listAdapter.notifyItemChanged(infiniteStorageTrimNowRow);
-                }
+                if (storageCapRow >= 0) safeNotifyItemChanged(storageCapRow);
+                if (infiniteStorageTrimNowRow >= 0) safeNotifyItemChanged(infiniteStorageTrimNowRow);
                 ColgramUiKit.showNotice(this, R.drawable.msg_folders,
                         val ? "Бесконечное хранилище (≤ " + ColgramShieldConfig.getStorageHardCapMb() + " МБ на диске, анти-удаление защищено) включено"
                                 : "Локальный кэш без жёсткого лимита включён",
@@ -1428,11 +1422,11 @@ public class ColgramSettingsActivity extends BaseFragment {
                 if (view instanceof TextCheckCell) {
                     ((TextCheckCell) view).setChecked(val);
                 }
-                if (listAdapter != null && cloakModelRow >= 0) {
-                    listAdapter.notifyItemChanged(cloakModelRow);
+                if (cloakModelRow >= 0) {
+                    safeNotifyItemChanged(cloakModelRow);
                 }
-                if (listAdapter != null && sessionHygieneRow >= 0) {
-                    listAdapter.notifyItemChanged(sessionHygieneRow);
+                if (sessionHygieneRow >= 0) {
+                    safeNotifyItemChanged(sessionHygieneRow);
                 }
                 if (live) {
                     ColgramUiKit.showNotice(this, R.drawable.msg_secret, val
@@ -1545,8 +1539,8 @@ public class ColgramSettingsActivity extends BaseFragment {
                         false);
             } else if (position == bottomBarRow) {
                 ColgramBottomBarConfig.showEditorSheet(this, () -> {
-                    if (listAdapter != null && bottomBarRow >= 0) {
-                        listAdapter.notifyItemChanged(bottomBarRow);
+                    if (bottomBarRow >= 0) {
+                        safeNotifyItemChanged(bottomBarRow);
                     }
                 });
             } else if (position == colgramNotificationsRow) {
@@ -1569,8 +1563,8 @@ public class ColgramSettingsActivity extends BaseFragment {
                         false);
             } else if (position == antiReactionsRow) {
                 ColgramAntiReactionsHelper.showAntiReactionsSettingsSheet(this, () -> {
-                    if (listAdapter != null && antiReactionsRow >= 0) {
-                        listAdapter.notifyItemChanged(antiReactionsRow);
+                    if (antiReactionsRow >= 0) {
+                        safeNotifyItemChanged(antiReactionsRow);
                     }
                 });
             } else if (position == maxAnonymityRow) {
@@ -1625,8 +1619,8 @@ public class ColgramSettingsActivity extends BaseFragment {
                 if (view instanceof TextCheckCell) {
                     ((TextCheckCell) view).setChecked(val);
                 }
-                if (listAdapter != null && alwaysOnlineRow >= 0) {
-                    listAdapter.notifyItemChanged(alwaysOnlineRow);
+                if (alwaysOnlineRow >= 0) {
+                    safeNotifyItemChanged(alwaysOnlineRow);
                 }
                 ColgramQuickBarView.notifyExternalStateChanged();
                 ColgramBottomBarConfig.notifyStateRefreshed();
@@ -1639,8 +1633,8 @@ public class ColgramSettingsActivity extends BaseFragment {
                 if (view instanceof TextCheckCell) {
                     ((TextCheckCell) view).setChecked(val);
                 }
-                if (listAdapter != null && ghostOnlineRow >= 0) {
-                    listAdapter.notifyItemChanged(ghostOnlineRow);
+                if (ghostOnlineRow >= 0) {
+                    safeNotifyItemChanged(ghostOnlineRow);
                 }
                 ColgramQuickBarView.notifyExternalStateChanged();
                 ColgramBottomBarConfig.notifyStateRefreshed();
@@ -1926,18 +1920,18 @@ public class ColgramSettingsActivity extends BaseFragment {
                 }
             } else {
                 if (netStateChanged) {
-                    if (heroBannerRow >= 0) listAdapter.notifyItemChanged(heroBannerRow);
-                    if (catNetworkRow >= 0) listAdapter.notifyItemChanged(catNetworkRow);
-                    if (cloudflareWarpRow >= 0) listAdapter.notifyItemChanged(cloudflareWarpRow);
-                    if (directConnectionRow >= 0) listAdapter.notifyItemChanged(directConnectionRow);
-                    if (dpiBypassRow >= 0) listAdapter.notifyItemChanged(dpiBypassRow);
-                    if (systemDpiRow >= 0) listAdapter.notifyItemChanged(systemDpiRow);
+                    if (heroBannerRow >= 0) safeNotifyItemChanged(heroBannerRow);
+                    if (catNetworkRow >= 0) safeNotifyItemChanged(catNetworkRow);
+                    if (cloudflareWarpRow >= 0) safeNotifyItemChanged(cloudflareWarpRow);
+                    if (directConnectionRow >= 0) safeNotifyItemChanged(directConnectionRow);
+                    if (dpiBypassRow >= 0) safeNotifyItemChanged(dpiBypassRow);
+                    if (systemDpiRow >= 0) safeNotifyItemChanged(systemDpiRow);
                 }
-                if (localProfileRow >= 0) listAdapter.notifyItemChanged(localProfileRow);
-                if (fakeChatToggleRow >= 0) listAdapter.notifyItemChanged(fakeChatToggleRow);
-                if (fakeChatListRow >= 0) listAdapter.notifyItemChanged(fakeChatListRow);
-                if (antiReactionsRow >= 0) listAdapter.notifyItemChanged(antiReactionsRow);
-                if (batteryAutostartRow >= 0) listAdapter.notifyItemChanged(batteryAutostartRow);
+                if (localProfileRow >= 0) safeNotifyItemChanged(localProfileRow);
+                if (fakeChatToggleRow >= 0) safeNotifyItemChanged(fakeChatToggleRow);
+                if (fakeChatListRow >= 0) safeNotifyItemChanged(fakeChatListRow);
+                if (antiReactionsRow >= 0) safeNotifyItemChanged(antiReactionsRow);
+                if (batteryAutostartRow >= 0) safeNotifyItemChanged(batteryAutostartRow);
                 if (category == CATEGORY_HUB && getContext() != null) {
                     boolean shouldShowBatteryRow = !org.colgram.core.ColgramPowerGuard.isBatteryExemptionGranted(getContext());
                     if (shouldShowBatteryRow != (batteryExemptionStatusRow >= 0)) {
@@ -1973,8 +1967,7 @@ public class ColgramSettingsActivity extends BaseFragment {
         if (listView != null) {
             listView.removeCallbacks(flushPendingNotifications);
         }
-        uiHandler.removeCallbacks(refreshVisibleNetworkState);
-        uiHandler.removeCallbacks(proxyCheckRefreshRunnable);
+        uiHandler.removeCallbacksAndMessages(null);
         subscription.abandonConsent();
         if (waitingWarpConsent >= 0 && warpOperationsGate.isCurrent(waitingWarpConsent)
                 && warpOperationsGate.isPending()) {
@@ -2032,11 +2025,17 @@ public class ColgramSettingsActivity extends BaseFragment {
                             warpOperations.execute(() -> {
                                 try {
                                     java.io.File written = ColgramSettingsBackup.exportToFile(appCtx, backupFile);
-                                    uiHandler.post(() -> ColgramUiKit.showNotice(this, R.drawable.msg_archive,
-                                            "Сохранено: " + written.getAbsolutePath(), false));
+                                    uiHandler.post(() -> {
+                                        if (destroyed || isFinishing()) return;
+                                        ColgramUiKit.showNotice(this, R.drawable.msg_archive,
+                                                "Сохранено: " + written.getAbsolutePath(), false);
+                                    });
                                 } catch (Throwable error) {
-                                    uiHandler.post(() -> ColgramUiKit.showNotice(this, R.drawable.msg_info,
-                                            "Ошибка: " + error.getMessage(), true));
+                                    uiHandler.post(() -> {
+                                        if (destroyed || isFinishing()) return;
+                                        ColgramUiKit.showNotice(this, R.drawable.msg_info,
+                                                "Ошибка: " + error.getMessage(), true);
+                                    });
                                 }
                             });
                         } else if (which == 6) {
@@ -2046,26 +2045,47 @@ public class ColgramSettingsActivity extends BaseFragment {
                                             ? backupFile
                                             : new java.io.File(ColgramStorageSandbox.getRootPath(appCtx), "colgram_settings_backup.json");
                                     if (!src.exists()) {
-                                        uiHandler.post(() -> ColgramUiKit.showNotice(this, R.drawable.msg_info,
-                                                "Файл не найден: " + backupFile.getAbsolutePath(), true));
+                                        uiHandler.post(() -> {
+                                            if (destroyed || isFinishing()) return;
+                                            ColgramUiKit.showNotice(this, R.drawable.msg_info,
+                                                    "Файл не найден: " + backupFile.getAbsolutePath(), true);
+                                        });
                                         return;
                                     }
                                     int restored = ColgramSettingsBackup.importFromFile(appCtx, src);
                                     ColgramAccountSwitcherHelper.notifySettingsImportedLiveReload(appCtx);
                                     uiHandler.post(() -> {
-                                        if (!isFinishing()) refreshSettings();
+                                        if (destroyed || isFinishing()) return;
+                                        refreshSettings();
                                         ColgramUiKit.showNotice(this, R.drawable.msg_archive,
                                                 "Восстановлено настроек: " + restored, false);
                                     });
                                 } catch (Throwable error) {
-                                    uiHandler.post(() -> ColgramUiKit.showNotice(this, R.drawable.msg_info,
-                                            "Ошибка: " + error.getMessage(), true));
+                                    uiHandler.post(() -> {
+                                        if (destroyed || isFinishing()) return;
+                                        ColgramUiKit.showNotice(this, R.drawable.msg_info,
+                                                "Ошибка: " + error.getMessage(), true);
+                                    });
                                 }
                             });
                         } else if (which == 7) {
-                            String json = ColgramSettingsBackup.exportToJson(appCtx);
-                            AndroidUtilities.addToClipboard(json);
-                            ColgramUiKit.showNotice(this, R.drawable.msg_copy, "JSON бэкап (.colgram-settings v2) скопирован", false);
+                            warpOperations.execute(() -> {
+                                try {
+                                    String json = ColgramSettingsBackup.exportToJson(appCtx);
+                                    uiHandler.post(() -> {
+                                        if (destroyed || isFinishing()) return;
+                                        AndroidUtilities.addToClipboard(json);
+                                        ColgramUiKit.showNotice(this, R.drawable.msg_copy,
+                                                "JSON бэкап (.colgram-settings v2) скопирован", false);
+                                    });
+                                } catch (Throwable error) {
+                                    uiHandler.post(() -> {
+                                        if (destroyed || isFinishing()) return;
+                                        ColgramUiKit.showNotice(this, R.drawable.msg_info,
+                                                "Ошибка: " + error.getMessage(), true);
+                                    });
+                                }
+                            });
                         } else if (which == 8) {
                             ClipboardManager cm = (ClipboardManager) appCtx.getSystemService(Context.CLIPBOARD_SERVICE);
                             ClipData clip = cm != null ? cm.getPrimaryClip() : null;
@@ -2074,10 +2094,25 @@ public class ColgramSettingsActivity extends BaseFragment {
                                 ColgramUiKit.showNotice(this, R.drawable.msg_info, "Буфер обмена пуст", true);
                                 return;
                             }
-                            int restored = ColgramSettingsBackup.importFromJson(appCtx, raw.toString());
-                            ColgramAccountSwitcherHelper.notifySettingsImportedLiveReload(appCtx);
-                            refreshSettings();
-                            ColgramUiKit.showNotice(this, R.drawable.msg_archive, "Импортировано настроек: " + restored, false);
+                            final String rawJson = raw.toString();
+                            warpOperations.execute(() -> {
+                                try {
+                                    int restored = ColgramSettingsBackup.importFromJson(appCtx, rawJson);
+                                    ColgramAccountSwitcherHelper.notifySettingsImportedLiveReload(appCtx);
+                                    uiHandler.post(() -> {
+                                        if (destroyed || isFinishing()) return;
+                                        refreshSettings();
+                                        ColgramUiKit.showNotice(this, R.drawable.msg_archive,
+                                                "Импортировано настроек: " + restored, false);
+                                    });
+                                } catch (Throwable error) {
+                                    uiHandler.post(() -> {
+                                        if (destroyed || isFinishing()) return;
+                                        ColgramUiKit.showNotice(this, R.drawable.msg_info,
+                                                "Ошибка: " + error.getMessage(), true);
+                                    });
+                                }
+                            });
                         } else if (which == 9) {
                             promptBackupPassphrase(act, true, null);
                         } else if (which == 10) {
@@ -2150,13 +2185,16 @@ public class ColgramSettingsActivity extends BaseFragment {
                             }
                             org.colgram.core.ColgramPersistentBackup.BackupResult res =
                                     org.colgram.core.ColgramPersistentBackup.backupNow(appCtx, passChars);
-                            uiHandler.post(() -> ColgramUiKit.showNotice(
-                                    this,
-                                    res.success ? R.drawable.msg_archive : R.drawable.msg_info,
-                                    res.success ? ("Сохранено (" + res.accountCount + " акк.) -> " + res.location)
-                                            : ("Ошибка: " + res.error),
-                                    !res.success
-                            ));
+                            uiHandler.post(() -> {
+                                if (destroyed || isFinishing()) return;
+                                ColgramUiKit.showNotice(
+                                        this,
+                                        res.success ? R.drawable.msg_archive : R.drawable.msg_info,
+                                        res.success ? ("Сохранено (" + res.accountCount + " акк.) -> " + res.location)
+                                                : ("Ошибка: " + res.error),
+                                        !res.success
+                                );
+                            });
                         } finally {
                             java.util.Arrays.fill(passChars, '\0');
                         }
@@ -2224,6 +2262,7 @@ public class ColgramSettingsActivity extends BaseFragment {
                             if (exportMode) {
                                 String enc = ColgramSettingsBackup.exportEncrypted(appCtx, chars);
                                 uiHandler.post(() -> {
+                                    if (destroyed || isFinishing()) return;
                                     AndroidUtilities.addToClipboard(enc);
                                     ColgramUiKit.showNotice(this, R.drawable.msg_copy,
                                             "Зашифрованный AES-256 бэкап скопирован", false);
@@ -2232,14 +2271,18 @@ public class ColgramSettingsActivity extends BaseFragment {
                                 int n = ColgramSettingsBackup.importAuto(appCtx, clipboardPayload, chars);
                                 ColgramAccountSwitcherHelper.notifySettingsImportedLiveReload(appCtx);
                                 uiHandler.post(() -> {
-                                    if (!isFinishing()) refreshSettings();
+                                    if (destroyed || isFinishing()) return;
+                                    refreshSettings();
                                     ColgramUiKit.showNotice(this, R.drawable.msg_archive,
                                             "Расшифровано и применено: " + n, false);
                                 });
                             }
                         } catch (Throwable error) {
-                            uiHandler.post(() -> ColgramUiKit.showNotice(this, R.drawable.msg_info,
-                                    "Ошибка: " + error.getMessage(), true));
+                            uiHandler.post(() -> {
+                                if (destroyed || isFinishing()) return;
+                                ColgramUiKit.showNotice(this, R.drawable.msg_info,
+                                        "Ошибка: " + error.getMessage(), true);
+                            });
                         } finally {
                             java.util.Arrays.fill(chars, '\0');
                         }
@@ -2423,7 +2466,10 @@ public class ColgramSettingsActivity extends BaseFragment {
             ColgramProxyManager.applyDcRemap(false);
             ColgramProxyManager.disableProxy(context);
             ColgramProxyManager.recheckConnectionNow();
-            uiHandler.post(this::refreshSettings);
+            uiHandler.post(() -> {
+                if (destroyed || isFinishing()) return;
+                refreshSettings();
+            });
         });
         refreshSettings();
     }
@@ -2472,16 +2518,16 @@ public class ColgramSettingsActivity extends BaseFragment {
                     ColgramConfig.setSpoofSystemVersion(selectedSys);
                     if (!ColgramConfig.isCloakEnabled()) {
                         ColgramConfig.setCloakEnabled(true);
-                        if (listAdapter != null && cloakEnabledRow >= 0) {
-                            listAdapter.notifyItemChanged(cloakEnabledRow);
+                        if (cloakEnabledRow >= 0) {
+                            safeNotifyItemChanged(cloakEnabledRow);
                         }
                     }
                     boolean live = ConnectionsManager.colgramReloadDeviceIdentity();
-                    if (listAdapter != null && cloakModelRow >= 0) {
-                        listAdapter.notifyItemChanged(cloakModelRow);
+                    if (cloakModelRow >= 0) {
+                        safeNotifyItemChanged(cloakModelRow);
                     }
-                    if (listAdapter != null && sessionHygieneRow >= 0) {
-                        listAdapter.notifyItemChanged(sessionHygieneRow);
+                    if (sessionHygieneRow >= 0) {
+                        safeNotifyItemChanged(sessionHygieneRow);
                     }
                     if (live) {
                         ColgramUiKit.showNotice(this, R.drawable.msg_secret,
@@ -2521,11 +2567,9 @@ public class ColgramSettingsActivity extends BaseFragment {
                         ColgramConfig.setCloakEnabled(true);
                     }
                     boolean live = ConnectionsManager.colgramReloadDeviceIdentity();
-                    if (listAdapter != null) {
-                        if (cloakEnabledRow >= 0) listAdapter.notifyItemChanged(cloakEnabledRow);
-                        if (cloakModelRow >= 0) listAdapter.notifyItemChanged(cloakModelRow);
-                        if (sessionHygieneRow >= 0) listAdapter.notifyItemChanged(sessionHygieneRow);
-                    }
+                    if (cloakEnabledRow >= 0) safeNotifyItemChanged(cloakEnabledRow);
+                    if (cloakModelRow >= 0) safeNotifyItemChanged(cloakModelRow);
+                    if (sessionHygieneRow >= 0) safeNotifyItemChanged(sessionHygieneRow);
                     if (live) {
                         ColgramUiKit.showNotice(this, R.drawable.msg_secret,
                                 "Модель применена к MTProto: " + ConnectionsManager.colgramGetLiveWireIdentity(), false);
@@ -2607,12 +2651,12 @@ public class ColgramSettingsActivity extends BaseFragment {
                 "Сохранить",
                 val -> {
                     ColgramConfig.setRelayUrl(val == null ? "" : val.trim());
-                    if (listAdapter != null && relayUrlRow >= 0) listAdapter.notifyItemChanged(relayUrlRow);
+                    if (relayUrlRow >= 0) safeNotifyItemChanged(relayUrlRow);
                 },
                 "Сбросить",
                 ignored -> {
                     ColgramConfig.setRelayUrl("");
-                    if (listAdapter != null && relayUrlRow >= 0) listAdapter.notifyItemChanged(relayUrlRow);
+                    if (relayUrlRow >= 0) safeNotifyItemChanged(relayUrlRow);
                 }
         );
     }
@@ -2713,6 +2757,10 @@ public class ColgramSettingsActivity extends BaseFragment {
                     org.colgram.core.ColgramWarp.register(context.getApplicationContext());
                 }
                 uiHandler.post(() -> {
+                    if (destroyed || isFinishing()) {
+                        warpOperationsGate.finish(token);
+                        return;
+                    }
                     if (warpRequested(token)) prepareAndStartWarp();
                     else warpOperationsGate.finish(token);
                 });
@@ -2739,7 +2787,10 @@ public class ColgramSettingsActivity extends BaseFragment {
                 org.colgram.core.ColgramWarpTunnel.stop(application);
                 ColgramProxyManager.ensureLocalBaseRoute(application);
             }
-            uiHandler.post(this::refreshSettings);
+            uiHandler.post(() -> {
+                if (destroyed || isFinishing()) return;
+                refreshSettings();
+            });
         }, "colgram-warp-cancel-settings");
         stopThread.setDaemon(true);
         stopThread.start();
@@ -2749,6 +2800,10 @@ public class ColgramSettingsActivity extends BaseFragment {
         uiHandler.post(() -> {
             boolean currentToken = warpOperationsGate.isCurrent(token);
             warpOperationsGate.finish(token);
+            if (destroyed || isFinishing()) {
+                if (currentToken) allowExternalVpnReplaceForWarp = false;
+                return;
+            }
             if (!currentToken || !ColgramRouteEpoch.isCurrent(warpRouteEpoch)) {
                 if (currentToken) allowExternalVpnReplaceForWarp = false;
                 refreshSettings();
@@ -2959,7 +3014,10 @@ public class ColgramSettingsActivity extends BaseFragment {
                 } else {
                     org.colgram.core.ColgramCallSocksTunnel.stopSystemDpi(app);
                 }
-                uiHandler.post(this::refreshSettings);
+                uiHandler.post(() -> {
+                if (destroyed || isFinishing()) return;
+                refreshSettings();
+            });
             });
             refreshSettings();
             return;
@@ -3052,6 +3110,7 @@ public class ColgramSettingsActivity extends BaseFragment {
             final String finalErr = err;
             uiHandler.post(() -> {
                 systemDpiPending = false;
+                if (destroyed || isFinishing()) return;
                 if (finalErr != null && getContext() != null) {
                     ColgramUiKit.showNotice(ColgramSettingsActivity.this, R.drawable.msg_info, "Локальный обход: " + finalErr, true);
                 }
@@ -3135,7 +3194,7 @@ public class ColgramSettingsActivity extends BaseFragment {
                     }
                     org.colgram.core.ColgramWarp.setRelay(address.getText().toString(), portNumber,
                             publicKey.getText().toString(), preshared.getText().toString());
-                    if (listAdapter != null && cloudflareWarpRow >= 0) listAdapter.notifyItemChanged(cloudflareWarpRow);
+                    if (cloudflareWarpRow >= 0) safeNotifyItemChanged(cloudflareWarpRow);
                     ColgramUiKit.showNotice(this, R.drawable.msg_link2,
                             org.colgram.core.ColgramWarp.hasRelay() ? "Релей сохранён" : "Релей очищен", false);
                     return true;
@@ -3182,8 +3241,8 @@ public class ColgramSettingsActivity extends BaseFragment {
                 idx -> {
                     if (idx < 0 || idx >= presets.length) return;
                     ColgramConfig.setAntiDeleteMaxMediaMb(presets[idx]);
-                    if (listAdapter != null && antiDeleteMaxMediaRow >= 0) {
-                        listAdapter.notifyItemChanged(antiDeleteMaxMediaRow);
+                    if (antiDeleteMaxMediaRow >= 0) {
+                        safeNotifyItemChanged(antiDeleteMaxMediaRow);
                     }
                 }
         );
@@ -3241,11 +3300,9 @@ public class ColgramSettingsActivity extends BaseFragment {
                     } else {
                         org.colgram.core.ColgramInfiniteStorage.setEnabled(act, false);
                     }
-                    if (listAdapter != null) {
-                        if (storageCapRow >= 0) listAdapter.notifyItemChanged(storageCapRow);
-                        if (infiniteStorageRow >= 0) listAdapter.notifyItemChanged(infiniteStorageRow);
-                        if (infiniteStorageTrimNowRow >= 0) listAdapter.notifyItemChanged(infiniteStorageTrimNowRow);
-                    }
+                    if (storageCapRow >= 0) safeNotifyItemChanged(storageCapRow);
+                    if (infiniteStorageRow >= 0) safeNotifyItemChanged(infiniteStorageRow);
+                    if (infiniteStorageTrimNowRow >= 0) safeNotifyItemChanged(infiniteStorageTrimNowRow);
                 }
         );
     }
@@ -3414,8 +3471,8 @@ public class ColgramSettingsActivity extends BaseFragment {
                             LaunchActivity.colgramSyncAllPanesAfterTheme(curTheme, false);
                         }
                     } catch (Throwable ignored) {}
-                    if (listAdapter != null && selectionCircleModeRow >= 0) {
-                        listAdapter.notifyItemChanged(selectionCircleModeRow);
+                    if (selectionCircleModeRow >= 0) {
+                        safeNotifyItemChanged(selectionCircleModeRow);
                     }
                     ColgramUiKit.showNotice(this, R.drawable.msg_check_s,
                             "Цвет выделения: " + org.colgram.core.ColgramDesignConfig.getSelectionCircleModeLabel(idx),
@@ -3441,8 +3498,8 @@ public class ColgramSettingsActivity extends BaseFragment {
                 idx -> {
                     int nextTab = idx == 1 ? org.colgram.core.ColgramNewsConfig.TAB_ADDED : org.colgram.core.ColgramNewsConfig.TAB_FOR_YOU;
                     org.colgram.core.ColgramNewsConfig.setDefaultTab(act, nextTab);
-                    if (listAdapter != null && newsDefaultTabRow >= 0) {
-                        listAdapter.notifyItemChanged(newsDefaultTabRow);
+                    if (newsDefaultTabRow >= 0) {
+                        safeNotifyItemChanged(newsDefaultTabRow);
                     }
                 }
         );
@@ -3472,12 +3529,10 @@ public class ColgramSettingsActivity extends BaseFragment {
                         org.colgram.core.ColgramTrafficSaver.setMode(act, idx);
                         org.colgram.core.ColgramOptimizer.setEcoMode(act, idx);
                     }
-                    if (listAdapter != null) {
-                        if (heroBannerRow >= 0) listAdapter.notifyItemChanged(heroBannerRow);
-                        if (liveTelemetryRow >= 0) listAdapter.notifyItemChanged(liveTelemetryRow);
-                        if (trafficSaverModeRow >= 0) listAdapter.notifyItemChanged(trafficSaverModeRow);
-                        if (trafficSaverAntiDeleteRow >= 0) listAdapter.notifyItemChanged(trafficSaverAntiDeleteRow);
-                    }
+                    if (heroBannerRow >= 0) safeNotifyItemChanged(heroBannerRow);
+                    if (liveTelemetryRow >= 0) safeNotifyItemChanged(liveTelemetryRow);
+                    if (trafficSaverModeRow >= 0) safeNotifyItemChanged(trafficSaverModeRow);
+                    if (trafficSaverAntiDeleteRow >= 0) safeNotifyItemChanged(trafficSaverAntiDeleteRow);
                 }
         );
     }
@@ -3517,7 +3572,7 @@ public class ColgramSettingsActivity extends BaseFragment {
                     if (idx == 0) {
                         boolean next = !org.colgram.core.ColgramCloudVault.isAutoEvictAfterUpload(appCtx);
                         org.colgram.core.ColgramCloudVault.setAutoEvictAfterUpload(appCtx, next);
-                        if (listAdapter != null && cloudVaultRow >= 0) listAdapter.notifyItemChanged(cloudVaultRow);
+                        if (cloudVaultRow >= 0) safeNotifyItemChanged(cloudVaultRow);
                         ColgramUiKit.showNotice(this, R.drawable.msg_folders,
                                 next ? "Авто-очистка локальных копий после выгрузки ВКЛ" : "Авто-очистка локальных копий ВЫКЛ",
                                 false);
@@ -3526,8 +3581,8 @@ public class ColgramSettingsActivity extends BaseFragment {
                         org.telegram.messenger.Utilities.globalQueue.postRunnable(() -> {
                             long freed = org.colgram.core.ColgramCloudVault.evictAllUploadedLocalCopies(appCtx);
                             AndroidUtilities.runOnUIThread(() -> {
-                                if (isFinishing()) return;
-                                if (listAdapter != null && cloudVaultRow >= 0) listAdapter.notifyItemChanged(cloudVaultRow);
+                                if (destroyed || isFinishing()) return;
+                                if (cloudVaultRow >= 0) safeNotifyItemChanged(cloudVaultRow);
                                 ColgramUiKit.showNotice(ColgramSettingsActivity.this, R.drawable.msg_check_s,
                                         "Освобождено " + org.colgram.core.ColgramTrafficSaver.formatBytes(freed) + " на устройстве",
                                         false);

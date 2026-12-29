@@ -184,14 +184,21 @@ public final class ColgramProfileBuilder {
             JSONArray routeCidrs = new JSONArray().put("0.0.0.0/0");
             if (enableIpv6) routeCidrs.put("::/0");
             root.put("log", new JSONObject().put("level", "warn").put("timestamp", true));
-            root.put("dns", dns(enableIpv6));
+            root.put("dns", dns(enableIpv6, "selected"));
             root.put("inbounds", inbounds(enableIpv6));
             root.put("outbounds", new JSONArray().put(outbound)
                     .put(new JSONObject().put("type", "direct").put("tag", "direct")));
-            root.put("route", new JSONObject().put("final", "selected").put("auto_detect_interface", true)
-                    .put("rules", new JSONArray().put(new JSONObject()
+            JSONArray rules = new JSONArray()
+                    .put(new JSONObject().put("action", "sniff"))
+                    .put(new JSONObject().put("protocol", "dns").put("action", "hijack-dns"))
+                    .put(new JSONObject()
                             .put("ip_cidr", routeCidrs)
-                            .put("outbound", "selected"))));
+                            .put("outbound", "selected"));
+            root.put("route", new JSONObject()
+                    .put("final", "selected")
+                    .put("auto_detect_interface", true)
+                    .put("default_domain_resolver", "dns-bootstrap")
+                    .put("rules", rules));
             return root.toString();
         } catch (Exception failure) {
             throw new IllegalArgumentException("узел не удалось описать: " + failure.getMessage(), failure);
@@ -248,17 +255,23 @@ public final class ColgramProfileBuilder {
             boolean enableIpv6 = ColgramDohResolver.hasGlobalRoutableIpv6();
             JSONArray routeCidrs = new JSONArray().put("0.0.0.0/0");
             if (enableIpv6) routeCidrs.put("::/0");
-            JSONArray rules = new JSONArray();
-            rules.put(new JSONObject()
-                    .put("ip_cidr", routeCidrs)
-                    .put("outbound", "auto"));
+            JSONArray rules = new JSONArray()
+                    .put(new JSONObject().put("action", "sniff"))
+                    .put(new JSONObject().put("protocol", "dns").put("action", "hijack-dns"))
+                    .put(new JSONObject()
+                            .put("ip_cidr", routeCidrs)
+                            .put("outbound", "auto"));
 
             JSONObject root = new JSONObject();
             root.put("log", new JSONObject().put("level", "warn").put("timestamp", true));
-            root.put("dns", dns(enableIpv6));
+            root.put("dns", dns(enableIpv6, "auto"));
             root.put("inbounds", inbounds(enableIpv6));
             root.put("outbounds", outbounds);
-            root.put("route", new JSONObject().put("rules", rules));
+            root.put("route", new JSONObject()
+                    .put("final", "auto")
+                    .put("auto_detect_interface", true)
+                    .put("default_domain_resolver", "dns-bootstrap")
+                    .put("rules", rules));
             return root.toString();
         } catch (Exception e) {
             throw new IllegalStateException("не удалось собрать профиль: " + e.getMessage(), e);
@@ -983,23 +996,55 @@ public final class ColgramProfileBuilder {
     }
 
     private static JSONObject dns(boolean enableIpv6) throws Exception {
+        return dns(enableIpv6, null);
+    }
+
+    private static JSONObject dns(boolean enableIpv6, String detourTag) throws Exception {
+        boolean hasDetour = detourTag != null && !detourTag.isEmpty();
+        JSONObject dnsAdguard = new JSONObject()
+                .put("type", "https")
+                .put("tag", "dns-adguard")
+                .put("server", "94.140.14.14")
+                .put("path", "/dns-query");
+        JSONObject dnsGoogleIp = new JSONObject()
+                .put("type", "https")
+                .put("tag", "dns-google-ip")
+                .put("server", "8.8.8.8")
+                .put("path", "/dns-query");
+        JSONObject dnsGoogle = new JSONObject()
+                .put("type", "https")
+                .put("tag", "dns-google")
+                .put("server", "dns.google")
+                .put("path", "/dns-query")
+                .put("domain_resolver", "dns-google-ip");
+        JSONObject dnsSb = new JSONObject()
+                .put("type", "https")
+                .put("tag", "dns-sb")
+                .put("server", "doh.dns.sb")
+                .put("path", "/dns-query")
+                .put("domain_resolver", "dns-adguard");
+        JSONObject dnsOut = new JSONObject()
+                .put("type", "https")
+                .put("tag", "dns-out")
+                .put("server", "1.1.1.1")
+                .put("path", "/dns-query");
+        if (hasDetour) {
+            dnsAdguard.put("detour", detourTag);
+            dnsGoogleIp.put("detour", detourTag);
+            dnsGoogle.put("detour", detourTag);
+            dnsSb.put("detour", detourTag);
+            dnsOut.put("detour", detourTag);
+        }
+        // Direct IP-literal bootstrap resolver avoids routing loops when resolving outbound hostnames.
         JSONArray servers = new JSONArray()
                 .put(new JSONObject()
                         .put("type", "https")
-                        .put("tag", "dns-adguard")
+                        .put("tag", "dns-bootstrap")
                         .put("server", "94.140.14.14")
                         .put("path", "/dns-query"))
-                .put(new JSONObject()
-                        .put("type", "https")
-                        .put("tag", "dns-google-ip")
-                        .put("server", "8.8.8.8")
-                        .put("path", "/dns-query"))
-                .put(new JSONObject()
-                        .put("type", "https")
-                        .put("tag", "dns-google")
-                        .put("server", "dns.google")
-                        .put("path", "/dns-query")
-                        .put("domain_resolver", "dns-google-ip"))
+                .put(dnsAdguard)
+                .put(dnsGoogleIp)
+                .put(dnsGoogle)
                 .put(new JSONObject()
                         .put("type", "udp")
                         .put("tag", "dns-yandex-udp")
@@ -1010,17 +1055,8 @@ public final class ColgramProfileBuilder {
                         .put("server", "common.dot.dns.yandex.net")
                         .put("path", "/dns-query")
                         .put("domain_resolver", "dns-yandex-udp"))
-                .put(new JSONObject()
-                        .put("type", "https")
-                        .put("tag", "dns-sb")
-                        .put("server", "doh.dns.sb")
-                        .put("path", "/dns-query")
-                        .put("domain_resolver", "dns-adguard"))
-                .put(new JSONObject()
-                        .put("type", "https")
-                        .put("tag", "dns-out")
-                        .put("server", "1.1.1.1")
-                        .put("path", "/dns-query"));
+                .put(dnsSb)
+                .put(dnsOut);
         JSONArray dnsRules = new JSONArray()
                 .put(new JSONObject()
                         .put("domain_suffix", new JSONArray()

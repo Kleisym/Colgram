@@ -907,7 +907,7 @@ def _patch_download_controller(repo_path: str, eol_patch_fn=None) -> None:
     public boolean canPreloadStories() {""",
         "DownloadController.isColgramStoryTrafficBlocked wire CG35 ColgramTrafficSaver story gate",
         eol_patch_fn=eol_patch_fn,
-        marker="org.colgram.core.ColgramTrafficSaver.shouldBlockStoryPreload(",
+        marker=("org.colgram.core.ColgramTrafficSaver.shouldBlockStoryPreload(", "// colgram-cg47-readonly-story-poll"),
     )
 
     # 7. CG35 TrafficSaver auto-download policy with strict Anti-Delete Media Exemption

@@ -563,6 +563,7 @@ def _patch_messages_controller(repo_path: str, patch_file_eol=None) -> None:
         "MessagesController.getChannelDifference seed observed presence & pre-filter mentions before UI dispatch (CG30)",
         patch_file_eol=patch_file_eol,
         marker="colgramRecordObservedFromMessages(res.new_messages);\n                                ColgramNativeColemailerBridge.preFilterIncomingMessages(currentAccount, res.new_messages);",
+        superseded_marker="COLGRAM_CG65_ANTIPING_CHDIFF_CHATS = 1",
     )
 
     # 2f. getDifference: seed observed presence & pre-filter phantom/spam mentions BEFORE UI MessageObjects
@@ -593,6 +594,7 @@ def _patch_messages_controller(repo_path: str, patch_file_eol=None) -> None:
         "MessagesController.getDifference seed observed presence & pre-filter mentions before UI dispatch (CG30)",
         patch_file_eol=patch_file_eol,
         marker="colgramRecordObservedFromMessage(message);\n                                    ColgramNativeColemailerBridge.interceptIncomingSpamPing(currentAccount, message);",
+        superseded_marker="COLGRAM_CG65_ANTIPING_DIFF_CHATS_CALL = 1",
     )
 
     # 2g. TL_updateShortMessage / TL_updateShortChatMessage: pre-filter BEFORE UI runnable + updateStatus
@@ -634,6 +636,7 @@ def _patch_messages_controller(repo_path: str, patch_file_eol=None) -> None:
         "MessagesController short message pre-filter phantom mentions before UI dispatch & refresh status (CG30)",
         patch_file_eol=patch_file_eol,
         marker="if (!message.out) {\n                        ColgramNativeColemailerBridge.interceptIncomingSpamPing(currentAccount, message);\n                    }\n                    getMessagesStorage().setLastPtsValue(updates.pts);",
+        superseded_marker="COLGRAM_CG81_SHORT_MSG_VIP_DISPATCH = 1",
     )
 
     # 2h. TL_updateNewMessage / TL_updateNewChannelMessage: also set UPDATE_MASK_STATUS & record reactions
@@ -822,6 +825,7 @@ def _patch_messages_controller(repo_path: str, patch_file_eol=None) -> None:
         "MessagesController.processUpdateArray pre-filter edited messages for phantom/stealth mentions (CG30)",
         patch_file_eol=patch_file_eol,
         marker="ArrayList<MessageObject> messageObjects = editingMessages.valueAt(b);\n                ColgramNativeColemailerBridge.preFilterIncomingMessageObjects(currentAccount, messageObjects);",
+        superseded_marker="COLGRAM_CG65_ANTIPING_EDITING_CHATS = 1",
     )
 
     # 2l. TL_updateUserStatus: record Online -> Hidden/Recently transitions so going offline captures exact time

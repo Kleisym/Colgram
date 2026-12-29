@@ -1124,10 +1124,16 @@ public:
         if (nt < 1) nt = 1;
         if (nt > num_threads_) nt = num_threads_;
         const bool next_pin = pin_big && !big_cpu_ids_.empty();
+        std::lock_guard<std::mutex> lk(api_mtx_);
+        const int32_t prev_dt = decode_threads_.load(std::memory_order_relaxed);
         active_cap_ = nt;
         pin_big_ = next_pin;
         decode_threads_.store(nt, std::memory_order_release);
         topo_.decode_threads = static_cast<uint32_t>(nt);
+        if (prev_dt != nt) {
+            affinity_gen_.fetch_add(1u, std::memory_order_seq_cst);
+            wake_idle_workers(false);
+        }
     }
 
     bool is_big_pinned() const noexcept { return pin_big_; }
@@ -1455,6 +1461,15 @@ private:
 #if defined(__linux__) && defined(CPU_SETSIZE)
         const bool boost = worker_nice_boost_.load(std::memory_order_relaxed);
         (void)::setpriority(PRIO_PROCESS, 0, boost ? -4 : 0);
+        if (!boost) {
+            // Unpin back to all online CPUs when inference guard releases.
+            cpu_set_t all_set;
+            CPU_ZERO(&all_set);
+            const uint32_t lim = std::min<uint32_t>(std::max<uint32_t>(1u, topo_.total_cores), static_cast<uint32_t>(CPU_SETSIZE));
+            for (uint32_t cid = 0u; cid < lim; ++cid) CPU_SET(static_cast<int>(cid), &all_set);
+            (void)::sched_setaffinity(0, sizeof(all_set), &all_set);
+            return;
+        }
         if (topo_.is_heterogeneous == 0u || big_cpu_ids_.empty()) return;
         const int32_t pol = core_policy_.load(std::memory_order_acquire);
         cpu_set_t set;
@@ -1739,9 +1754,8 @@ private:
 
         // Publish odd OPEN epoch with release ordering; wake_idle_workers executes the Dekker seq_cst fence.
         job_state_.store(open_ep << 16, std::memory_order_release);
-        const bool wake_big_only = is_decode_dispatch &&
-                                   (topo_.is_heterogeneous != 0u) &&
-                                   (nt <= static_cast<int32_t>(topo_.big_cores));
+        const int32_t wake_tier = std::max<int32_t>(1, decode_threads_.load(std::memory_order_acquire));
+        const bool wake_big_only = (is_decode_dispatch || nt <= wake_tier) && (nt <= wake_tier);
         wake_idle_workers(wake_big_only);
 
         run_chunk(0, nt, total_items, chunk, eff_grain, is_steal, is_steal && is_guided, eff_tail_fa, fn, ctx);
@@ -1836,9 +1850,17 @@ private:
                    affinity_gen_.load(std::memory_order_acquire) != seen_aff;
         };
 
-        const bool is_little_tier = (topo_.is_heterogeneous != 0u) && (tid >= static_cast<int32_t>(topo_.big_cores));
-        NexusWaitWord& my_seq = is_little_tier ? work_seq_ : big_work_seq_;
-        std::atomic<int32_t>& my_sleep = is_little_tier ? work_sleeping_ : big_work_sleeping_;
+        // Separate wake tier by active decode_threads_ so idle workers tid >= decode_threads_
+        // are not futex-woken on every mobile decode matmul.
+        auto select_wait_tier = [&](NexusWaitWord*& out_seq, std::atomic<int32_t>*& out_sleep) noexcept {
+            const int32_t dt = std::max<int32_t>(1, decode_threads_.load(std::memory_order_acquire));
+            const bool is_idle_tier = (tid >= dt);
+            out_seq = is_idle_tier ? &work_seq_ : &big_work_seq_;
+            out_sleep = is_idle_tier ? &work_sleeping_ : &big_work_sleeping_;
+        };
+        NexusWaitWord* my_seq = nullptr;
+        std::atomic<int32_t>* my_sleep = nullptr;
+        select_wait_tier(my_seq, my_sleep);
 
         while (true) {
             if (was_active) {
@@ -1872,14 +1894,14 @@ private:
                     seen_park = park_gen_.load(std::memory_order_acquire);
                     const uint64_t st = job_state_.load(std::memory_order_acquire);
                     if (has_dispatch_or_ctl(st)) break;
-                    const uint32_t ws = my_seq.load(std::memory_order_acquire);
-                    my_sleep.fetch_add(1, std::memory_order_release);
+                    const uint32_t ws = my_seq->load(std::memory_order_acquire);
+                    my_sleep->fetch_add(1, std::memory_order_release);
                     std::atomic_thread_fence(std::memory_order_seq_cst);
                     if (!has_dispatch_or_ctl(job_state_.load(std::memory_order_acquire)) &&
-                        my_seq.load(std::memory_order_acquire) == ws) {
-                        my_seq.wait(ws);
+                        my_seq->load(std::memory_order_acquire) == ws) {
+                        my_seq->wait(ws);
                     }
-                    my_sleep.fetch_sub(1, std::memory_order_release);
+                    my_sleep->fetch_sub(1, std::memory_order_release);
                 }
             }
 
@@ -1888,6 +1910,7 @@ private:
             if (cur_aff != seen_aff) {
                 seen_aff = cur_aff;
                 apply_worker_affinity(tid);
+                select_wait_tier(my_seq, my_sleep);
             }
 
             // CAS-increment in_flight on odd OPEN epoch BEFORE reading dispatch_.ctx (zero UAF!).
@@ -2020,7 +2043,26 @@ inline NexusSpinPool& nexus_global_spin_pool() {
 }
 
 struct SpinPoolActiveGuard {
+#if defined(_WIN32)
+    GROUP_AFFINITY prev_ga_{};
+    bool has_prev_ = false;
+#elif defined(__linux__) && defined(CPU_SETSIZE)
+    cpu_set_t prev_set_{};
+    bool has_prev_ = false;
+#elif defined(__APPLE__)
+    qos_class_t prev_qc_ = QOS_CLASS_DEFAULT;
+    int prev_rel_ = 0;
+    bool has_prev_ = false;
+#endif
     SpinPoolActiveGuard() noexcept {
+#if defined(_WIN32)
+        has_prev_ = (::GetThreadGroupAffinity(::GetCurrentThread(), &prev_ga_) != 0);
+#elif defined(__linux__) && defined(CPU_SETSIZE)
+        CPU_ZERO(&prev_set_);
+        has_prev_ = (::sched_getaffinity(0, sizeof(prev_set_), &prev_set_) == 0);
+#elif defined(__APPLE__)
+        has_prev_ = (::pthread_get_qos_class_np(::pthread_self(), &prev_qc_, &prev_rel_) == 0);
+#endif
         auto& pool = nexus_global_spin_pool();
         pool.set_idle_spin_us(300ull);
         pool.refresh_affinity_and_priority(true);
@@ -2029,6 +2071,13 @@ struct SpinPoolActiveGuard {
         auto& pool = nexus_global_spin_pool();
         pool.refresh_affinity_and_priority(false);
         pool.pause_idle();
+#if defined(_WIN32)
+        if (has_prev_) (void)::SetThreadGroupAffinity(::GetCurrentThread(), &prev_ga_, nullptr);
+#elif defined(__linux__) && defined(CPU_SETSIZE)
+        if (has_prev_) (void)::sched_setaffinity(0, sizeof(prev_set_), &prev_set_);
+#elif defined(__APPLE__)
+        if (has_prev_) (void)::pthread_set_qos_class_self_np(prev_qc_, prev_rel_);
+#endif
     }
 };
 

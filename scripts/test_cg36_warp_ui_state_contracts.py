@@ -186,7 +186,11 @@ class Cg36WarpUiStateContractsTest(unittest.TestCase):
         # Verify onResume refreshes cloudflareWarpRow & reconciles live state via buildVisibleNetworkState()
         on_resume = _extract_method(settings_src, "public void onResume()")
         self.assertIn("buildVisibleNetworkState()", on_resume)
-        self.assertIn("if (cloudflareWarpRow >= 0) listAdapter.notifyItemChanged(cloudflareWarpRow);", on_resume)
+        self.assertTrue(
+            "if (cloudflareWarpRow >= 0) safeNotifyItemChanged(cloudflareWarpRow);" in on_resume
+            or "if (cloudflareWarpRow >= 0) listAdapter.notifyItemChanged(cloudflareWarpRow);" in on_resume,
+            "onResume must refresh cloudflareWarpRow",
+        )
 
         # Ensure cg34_settings_patches (invoked unconditionally by apply-patches.py after
         # cg34_net_theme_patches, even on pinned 12.10.6 builds) invokes cg36_warp_ui_patches

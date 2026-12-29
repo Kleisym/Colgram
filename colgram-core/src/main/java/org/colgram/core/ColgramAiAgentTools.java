@@ -66,8 +66,14 @@ public final class ColgramAiAgentTools {
     private static final Pattern PYTHON_FENCE = Pattern.compile("```(?:python|py)?\\s*\\n([\\s\\S]+?)```", Pattern.CASE_INSENSITIVE);
     private static final Pattern TOOL_TAG = Pattern.compile("\\[\\[\\s*TOOL\\s*:\\s*([A-Z0-9_]+)(?:\\s*[|:]\\s*([^\\]]*))?\\s*\\]\\]", Pattern.CASE_INSENSITIVE);
     private static final Pattern NATIVE_TOOL_CALL_BLOCK = Pattern.compile("(?is)<tool_call>\\s*(.*?)\\s*</tool_call>");
-    private static final Pattern NATIVE_FUNCTION_TAG = Pattern.compile("(?is)<function\\s*=\\s*([A-Za-z0-9_]+)\\s*>(.*?)</function>");
+    private static final Pattern NATIVE_FUNCTION_TAG = Pattern.compile("(?is)<function\\s*(?:=|name\\s*=)\\s*[\"']?([A-Za-z0-9_]+)[\"']?\\s*>([\\s\\S]*?)(?:</function>|(?=<function\\b)|$)");
     private static final Pattern NATIVE_PARAM_TAG = Pattern.compile("(?is)<parameter\\s*=\\s*([A-Za-z0-9_]+)\\s*>(.*?)</parameter>");
+    private static final Pattern NATIVE_PARAM_NAME_TAG = Pattern.compile("(?is)<parameter\\s+name\\s*=\\s*[\"']?([A-Za-z0-9_]+)[\"']?\\s*>(.*?)</parameter>");
+    private static final Pattern NATIVE_PARAM_SELF_CLOSE_EQ = Pattern.compile("(?is)<parameter\\s*=\\s*([A-Za-z0-9_]+)\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)')\\s*/?>");
+    private static final Pattern NATIVE_PARAM_SELF_CLOSE_ATTR = Pattern.compile("(?is)<parameter\\s+name\\s*=\\s*[\"']?([A-Za-z0-9_]+)[\"']?\\s+value\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)')\\s*/?>");
+    private static final Pattern NATIVE_ATTR_PAIR_TAG = Pattern.compile("(?is)<([A-Za-z_][A-Za-z0-9_]*)\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)')\\s*/?>");
+    private static final Pattern MEMORY_INTENT_PAT = Pattern.compile(
+            "(?iu)(?:^|[^\\p{L}\\p{N}_])(запомни\\p{L}*|забудь\\p{L}*|не\\s+забудь\\p{L}*|меня\\s+зовут|remember|forget|my\\s+name\\s+is)(?:$|[^\\p{L}\\p{N}_])");
 
     private ColgramAiAgentTools() {}
 
@@ -739,9 +745,15 @@ public final class ColgramAiAgentTools {
 
     private static final Pattern PYTHON_KWARG_PAIR = Pattern.compile("([A-Za-z_][A-Za-z0-9_]*)\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)')");
 
+    public static boolean queryHasMemoryIntent(String query) {
+        if (query == null || query.trim().isEmpty()) return false;
+        return MEMORY_INTENT_PAT.matcher(query.trim()).find();
+    }
+
     private static String buildArgFromNativeParams(String fnName, String fnBody) {
         java.util.LinkedHashMap<String, String> params = new java.util.LinkedHashMap<>();
-        Matcher pm = NATIVE_PARAM_TAG.matcher(fnBody);
+        String body = fnBody == null ? "" : fnBody;
+        Matcher pm = NATIVE_PARAM_TAG.matcher(body);
         while (pm.find()) {
             String k = pm.group(1) != null ? pm.group(1).trim().toLowerCase(Locale.ROOT) : "";
             String v = pm.group(2) != null ? pm.group(2).trim() : "";
@@ -749,8 +761,42 @@ public final class ColgramAiAgentTools {
                 params.put(k, v);
             }
         }
+        Matcher pnm = NATIVE_PARAM_NAME_TAG.matcher(body);
+        while (pnm.find()) {
+            String k = pnm.group(1) != null ? pnm.group(1).trim().toLowerCase(Locale.ROOT) : "";
+            String v = pnm.group(2) != null ? pnm.group(2).trim() : "";
+            if (!k.isEmpty() && !params.containsKey(k)) {
+                params.put(k, v);
+            }
+        }
+        Matcher sce = NATIVE_PARAM_SELF_CLOSE_EQ.matcher(body);
+        while (sce.find()) {
+            String k = sce.group(1) != null ? sce.group(1).trim().toLowerCase(Locale.ROOT) : "";
+            String v = sce.group(2) != null ? sce.group(2).trim() : (sce.group(3) != null ? sce.group(3).trim() : "");
+            if (!k.isEmpty() && !params.containsKey(k)) {
+                params.put(k, v);
+            }
+        }
+        Matcher sca = NATIVE_PARAM_SELF_CLOSE_ATTR.matcher(body);
+        while (sca.find()) {
+            String k = sca.group(1) != null ? sca.group(1).trim().toLowerCase(Locale.ROOT) : "";
+            String v = sca.group(2) != null ? sca.group(2).trim() : (sca.group(3) != null ? sca.group(3).trim() : "");
+            if (!k.isEmpty() && !params.containsKey(k)) {
+                params.put(k, v);
+            }
+        }
         if (params.isEmpty()) {
-            String trimmed = fnBody == null ? "" : fnBody.trim();
+            Matcher am = NATIVE_ATTR_PAIR_TAG.matcher(body);
+            while (am.find()) {
+                String k = am.group(1) != null ? am.group(1).trim().toLowerCase(Locale.ROOT) : "";
+                String v = am.group(2) != null ? am.group(2).trim() : (am.group(3) != null ? am.group(3).trim() : "");
+                if (!k.isEmpty() && !"function".equals(k) && !"tool_call".equals(k) && !"parameter".equals(k)) {
+                    params.put(k, v);
+                }
+            }
+        }
+        if (params.isEmpty()) {
+            String trimmed = body.trim();
             if (trimmed.startsWith("(") && trimmed.endsWith(")") && trimmed.length() >= 2) {
                 String inner = trimmed.substring(1, trimmed.length() - 1).trim();
                 Matcher km = PYTHON_KWARG_PAIR.matcher(inner);
@@ -765,6 +811,10 @@ public final class ColgramAiAgentTools {
                     return buildArgFromParamMap(fnName, params);
                 }
                 // Reject bare unquoted placeholders like "(target, text)"
+                return "";
+            }
+            // Reject raw malformed XML fragments instead of passing them as chat/query arguments.
+            if (trimmed.contains("<") && trimmed.contains(">")) {
                 return "";
             }
             return trimmed;
@@ -1068,6 +1118,10 @@ public final class ColgramAiAgentTools {
                     + "(напиши|написать|отправь|отправить|скинь|скинуть|передай|передать|скажи|сказать)\\s+"
                     + "(@?[\\p{L}\\p{Nd}_.-]{2,34})\\s*[:\\-]?\\s+(.+)$");
 
+    private static final Pattern IN_CHAT_SEND = Pattern.compile(
+            "(?iu)(?:^|\\s)(?:напиши|написать|отправь|отправить|скинь|скинуть|передай|передать)\\s+в\\s+"
+                    + "(избранн\\p{L}*|saved\\s+messages|@?[\\p{L}\\p{Nd}_.-]{2,34})(?:\\s*[:\\-]?\\s+(.+))?$");
+
     private static final String[] NON_PERSON_TARGET_WORDS = {
             "код", "скрипт", "текст", "стих", "стихи", "шутку", "анекдот", "рассказ", "сказку", "плагин",
             "ответ", "письмо", "сообщение", "программу", "функцию", "класс", "статью", "пост", "резюме",
@@ -1156,6 +1210,31 @@ public final class ColgramAiAgentTools {
         if (dm.find()) {
             String rawTarget = cleanChatTarget(dm.group(2));
             String rest = dm.group(3) != null ? dm.group(3).trim() : "";
+            if (!isNonPersonWord(rawTarget) && !rest.isEmpty()) {
+                String canonical = resolveBestTargetFromDirectory(rawTarget, dialogDirectory);
+                boolean matchedDir = !canonical.isEmpty();
+                if (matchedDir || rawTarget.startsWith("@")) {
+                    String literal = looksLikeGenerativeMessageRequest(rest) || looksLikeIndirectInstruction(rest)
+                            ? ""
+                            : cleanMessagePayload(rest);
+                    return new NaturalSendIntent(true, matchedDir ? canonical : rawTarget, sendNow, false, literal);
+                }
+            }
+        }
+
+        // 4b. Preposition "в": "напиши в избранное привет", "отправь в @channel тест"
+        Matcher im = IN_CHAT_SEND.matcher(q);
+        if (im.find()) {
+            String rawTarget = cleanChatTarget(im.group(1));
+            String rest = im.group(2) != null ? im.group(2).trim() : "";
+            String rawLow = rawTarget.toLowerCase(Locale.ROOT);
+            boolean isSaved = rawLow.startsWith("избранн") || "saved messages".equals(rawLow);
+            if (isSaved) {
+                String literal = rest.isEmpty() || looksLikeGenerativeMessageRequest(rest) || looksLikeIndirectInstruction(rest)
+                        ? ""
+                        : cleanMessagePayload(rest);
+                return new NaturalSendIntent(true, "Избранное", sendNow, false, literal);
+            }
             if (!isNonPersonWord(rawTarget) && !rest.isEmpty()) {
                 String canonical = resolveBestTargetFromDirectory(rawTarget, dialogDirectory);
                 boolean matchedDir = !canonical.isEmpty();
@@ -1502,6 +1581,11 @@ public final class ColgramAiAgentTools {
                 ColgramConfig.setGhostTypingEnabled(on);
                 ColgramConfig.setGhostOnlineEnabled(on);
                 ColgramConfig.setStealthStoriesEnabled(on);
+                if (on) {
+                    triggerGhostOfflineAllAccountsReflective();
+                } else {
+                    flushPendingLocalReadsAllAccountsReflective();
+                }
                 return true;
             case "anti_delete":
                 ColgramConfig.setAntiDeleteEnabled(on);

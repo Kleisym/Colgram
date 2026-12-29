@@ -3099,7 +3099,16 @@ public class ColgramDatabase extends SQLiteOpenHelper {
 
     private void pruneCollapsedSpamOverflow(SQLiteDatabase db) {
         if (db == null) return;
-        int currentRows = ensureCollapsedSpamRowCountSeeded(db);
+        int currentRows = -1;
+        try (Cursor c = db.rawQuery("SELECT COUNT(*) FROM " + TABLE_COLLAPSED_SPAM, null)) {
+            if (c != null && c.moveToFirst()) {
+                currentRows = Math.max(0, c.getInt(0));
+            }
+        } catch (Throwable ignored) {}
+        if (currentRows < 0) {
+            return;
+        }
+        collapsedSpamRowCount.set(currentRows);
         if (currentRows <= MAX_COLLAPSED_SPAM_ROWS) {
             return;
         }

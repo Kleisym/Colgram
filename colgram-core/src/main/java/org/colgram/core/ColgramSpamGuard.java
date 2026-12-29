@@ -95,7 +95,25 @@ public final class ColgramSpamGuard {
     private static final Pattern NUMBER_CYR_O_RE = Pattern.compile(
             "(?<!\\d)(\\d{1,3}\\s+)([о]{3})(?![а-яa-z])|(\\d+)([о]{2,3})(?![а-яa-z])");
     private static final Pattern TG_USER_URL_RE = Pattern.compile(
-            "(?:tg://user\\?id=(\\d+)|tg://openmessage\\?user_id=(\\d+)|(?:https?://)?(?:t\\.me|telegram\\.me)/@id(\\d+))");
+            "(?:tg://user\\?id=(\\d+)|tg://openmessage\\?user_id=(\\d+)|(?:https?://)?(?:t\\.me|telegram\\.me)/@id(\\d+)|tg://resolve\\?domain=([a-z0-9_]{3,32}))");
+    private static final Pattern TG_RESOLVE_DOMAIN_RE = Pattern.compile(
+            "(?:tg://resolve\\?domain=([a-z0-9_]{3,32})(?:[&#?]|$)|(?:https?://)?(?:t\\.me|telegram\\.me)/([a-z0-9_]{3,32})(?:/?(?:[?#]|$)))");
+    private static final Set<String> RESERVED_TG_PATHS = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
+            "joinchat", "addstickers", "addemoji", "addlist", "share", "proxy", "socks", "iv",
+            "login", "confirmphone", "setlanguage", "bg", "boost", "giftcode", "invoice", "c", "s", "m"
+    )));
+    private static final Pattern ZAZYVALA_RE = p(
+            "(?:зазывал\\w*|созыв\\w*|общий\\s+сбор|все\\s+в\\s+чат|подъ[её]м|"
+            + "просыпайтесь|выходите\\s+на\\s+связь|срочный\\s+сбор|актив\\s+в\\s+чат|"
+            + "не\\s+спим|кто\\s+тут|живые\\s+есть|тегаю\\s+всех|пинг\\s+всех|"
+            + "созываю|призыв\\w*\\s+(?:всех|чат|участник\\w*))");
+    private static final Pattern COLD_AD_OUTREACH_RE = p(
+            "(?:реклам\\w*\\s+в\\s+чат\\w*(?:\\s+не\\s+интересует)?|"
+            + "интересует\\s+реклам\\w*|"
+            + "предлага\\w*\\s+реклам\\w*|"
+            + "рассылк\\w*\\s+(?:в|по)\\s+чат\\w*|"
+            + "заказать\\s+рекламу|"
+            + "купить\\s+рекламу)");
     private static final Pattern CYR_HANDLE_PAIR_RE = p(
             "(?<![\\p{L}0-9_@])@[\\p{L}0-9_]{3,32}\\s*[|/×✕•,]\\s*@[\\p{L}0-9_]{3,32}(?![\\p{L}0-9_])");
     private static final Pattern UNICODE_HANDLE_RE = p(
@@ -111,12 +129,15 @@ public final class ColgramSpamGuard {
             "^(?:ворк\\w*|курс\\w*|прайс\\w*|скуп\\w*|продам|продаю|продаем|куплю|мтс|"
             + "крипт\\w*|звезд\\w*|акк\\w*|бонус\\w*|казик\\w*|казино|интим\\w*|дроп\\w*|обнал\\w*|выплат\\w*|гарант\\w*)$");
 
+    private static final String SIG_SEP = "(?:[:\\-—–•·\\s\\u27a1\\u2709\\u26a1\\ufe0f\\x{1F449}\\x{1F4E9}\\x{1F4F2}\\x{1F680}\\x{1F916}\\x{1F4AC}\\x{1F4E2}\\x{1F4E3}\\x{1F525}]*)";
     private static final Pattern[] SPAM_SIGNATURES = {
-            p("(?:отправленн?о|передано|рассылаю|рассылка|рассылается|разослано|доставлено|опубликовано|запощено|размещено|постинг|автопост\\w*)\\s+(?:с\\s+помощью|при\\s+помощи|через|в|с)\\s+@?[a-z0-9_]{3,32}\\b"),
-            p("\\b(?:sent|posted|broadcasted|powered)\\s+(?:via|by|with|through)\\s+@?[a-z0-9_]{3,32}\\b"),
-            p("(?:скрипт|софт|программ\\w*|бот)\\s+(?:для\\s+)?(?:рассыл|спам|автопост|инвайт)\\w*\\s*[:\\-—]?\\s*@?\\w+"),
-            p("@[a-z0-9_]*(?:autopost|sender|spambot|postbot|mailer|repost|trafficbot|mailing)[a-z0-9_]*"),
-            p("заказать\\s+(?:рассылку|спам|инвайтинг)")
+            p("(?:отправленн?о|передано|рассылаю|рассылка|рассылается|разослано|доставлено|опубликовано|запощено|размещено|постинг|автопост\\w*)\\s+(?:с\\s+помощью|при\\s+помощи|через|в|с)\\s*" + SIG_SEP + "@?[a-z0-9_]{3,32}\\b"),
+            p("(?:переслано|отправил\\w*|разослал\\w*|доставил\\w*|запущено|сделано|созыв\\w*)\\s+(?:с\\s+помощью|при\\s+помощи|через|в|с)\\s*" + SIG_SEP + "(?:@[a-z0-9_]{3,32}\\b|(?:https?://)?(?:t\\.me|telegram\\.me)/[a-z0-9_+/]{3,}|(?:бот|bot)(?:а|у|е|ом|ы|ов|s)?\\b)"),
+            p("(?:автопост\\w*|созыв\\w*)\\s*" + SIG_SEP + "(?:@[a-z0-9_]{3,32}\\b|(?:https?://)?(?:t\\.me|telegram\\.me)/[a-z0-9_+/]{3,}|(?:бот|bot)(?:а|у|е|ом|ы|ов|s)?\\b)"),
+            p("\\b(?:sent|posted|broadcasted|powered|forwarded|delivered|launched)\\s+(?:via|by|with|through)\\s*" + SIG_SEP + "@?[a-z0-9_]{3,32}\\b"),
+            p("(?:скрипт|софт|программ\\w*|бот)\\s+(?:для\\s+)?(?:рассыл|спам|автопост|инвайт|созыв|зазывал)\\w*\\s*" + SIG_SEP + "@?\\w+"),
+            p("@[a-z0-9_]*(?:autopost|sender|spambot|postbot|mailer|repost|trafficbot|mailing|zazyval|sozyv|tagall|alltag|pingall)[a-z0-9_]*"),
+            p("заказать\\s+(?:рассылку|спам|инвайтинг|созыв)")
     };
 
     private static final class LexiconRule {
@@ -613,11 +634,35 @@ public final class ColgramSpamGuard {
         return false;
     }
 
-    /** Returns true if a {@code TextUrl} points to a Telegram user profile ({@code tg://user?id=}, {@code tg://openmessage?user_id=}, or {@code t.me/@id<uid>}). */
+    /** Returns true if a {@code TextUrl} points to a Telegram user profile ({@code tg://user?id=}, {@code tg://openmessage?user_id=}, {@code t.me/@id<uid>}, or {@code tg://resolve?domain=}). */
     public static boolean isUserMentionUrl(String url) {
         if (url == null || url.isEmpty()) return false;
         String low = url.toLowerCase(Locale.ROOT);
         return TG_USER_URL_RE.matcher(low).find();
+    }
+
+    /** Extracts a normalized Telegram username/domain from {@code tg://resolve?domain=} or {@code t.me/<username>} URLs, or empty string. */
+    public static String extractDomainFromUrl(String url) {
+        if (url == null || url.isEmpty()) return "";
+        Matcher dm = TG_RESOLVE_DOMAIN_RE.matcher(url.toLowerCase(Locale.ROOT));
+        if (!dm.find()) return "";
+        String dom = dm.group(1) != null ? dm.group(1) : dm.group(2);
+        if (dom == null || dom.isEmpty() || RESERVED_TG_PATHS.contains(dom)) return "";
+        return dom;
+    }
+
+    /** Returns true if {@code url} is a {@code tg://resolve?domain=} or {@code t.me/<ownUsername>} link targeting one of {@code ownUsernames}. */
+    public static boolean isSelfDomainUrl(String url, Collection<String> ownUsernames) {
+        if (url == null || url.isEmpty() || ownUsernames == null || ownUsernames.isEmpty()) return false;
+        String dom = extractDomainFromUrl(url);
+        if (dom.isEmpty()) return false;
+        for (String u : ownUsernames) {
+            if (u == null) continue;
+            String clean = u.trim().toLowerCase(Locale.ROOT);
+            if (clean.startsWith("@")) clean = clean.substring(1);
+            if (!clean.isEmpty() && clean.equals(dom)) return true;
+        }
+        return false;
     }
 
     /** Extracts the numeric user ID from a Telegram user-mention URL, or {@code 0L} if absent. */
@@ -690,7 +735,7 @@ public final class ColgramSpamGuard {
                                               Collection<String> ownUsernames,
                                               Collection<String> ownLabels) {
         String safeText = text == null ? "" : text;
-        String entKind = classifyEntityPing(safeText, entities, selfUserId, ownLabels);
+        String entKind = classifyEntityPing(safeText, entities, selfUserId, ownLabels, ownUsernames);
         if (PING_STEALTH.equals(entKind)) {
             return PING_STEALTH;
         }
@@ -1109,10 +1154,16 @@ public final class ColgramSpamGuard {
 
     /**
      * Classifies whether mention entities perform a stealth ping (pointing to selfUserId under
-     * emoji/space/unrelated text) or mass-mention spam (>= 4 mentions or hidden non-alphanumeric tag).
+     * emoji/space/unrelated text) or mass-mention spam (>= 3 distinct mentions or hidden non-alphanumeric tag).
      */
     public static String classifyEntityPing(String text, List<MentionTarget> entities,
                                             long selfUserId, Collection<String> ownLabels) {
+        return classifyEntityPing(text, entities, selfUserId, ownLabels, Collections.emptyList());
+    }
+
+    public static String classifyEntityPing(String text, List<MentionTarget> entities,
+                                            long selfUserId, Collection<String> ownLabels,
+                                            Collection<String> ownUsernames) {
         if (entities == null || entities.isEmpty()) return null;
         Set<String> cleanOwn = new HashSet<>();
         if (ownLabels != null) {
@@ -1126,13 +1177,29 @@ public final class ColgramSpamGuard {
                 }
             }
         }
+        Set<String> cleanOwnUsers = new HashSet<>();
+        if (ownUsernames != null) {
+            for (String u : ownUsernames) {
+                if (u == null) continue;
+                String clean = u.trim().toLowerCase(Locale.ROOT);
+                if (clean.startsWith("@")) clean = clean.substring(1);
+                if (!clean.isEmpty()) cleanOwnUsers.add(clean);
+            }
+        }
         String kind = null;
         for (MentionTarget ent : entities) {
             long target = ent.targetUserId;
             if (target == 0 && !ent.targetUrl.isEmpty()) {
                 target = extractUserIdFromUrl(ent.targetUrl);
             }
-            if (target != 0 && selfUserId != 0 && target == selfUserId) {
+            boolean pointsToSelf = target != 0 && selfUserId != 0 && target == selfUserId;
+            if (!pointsToSelf && !ent.targetUrl.isEmpty() && !cleanOwnUsers.isEmpty()) {
+                String dom = extractDomainFromUrl(ent.targetUrl);
+                if (!dom.isEmpty() && cleanOwnUsers.contains(dom)) {
+                    pointsToSelf = true;
+                }
+            }
+            if (pointsToSelf) {
                 if (ent.length <= 0) {
                     return PING_STEALTH;
                 }
@@ -1141,35 +1208,42 @@ public final class ColgramSpamGuard {
                 if (trimmed.length() <= 1 || isBlankOrInvisibleMentionSlice(rawSlice)) {
                     return PING_STEALTH;
                 }
+                String rawNoAt = (trimmed.startsWith("@") ? trimmed.substring(1) : trimmed).toLowerCase(Locale.ROOT);
                 String label = lettersOnly(rawSlice);
-                if (label.isEmpty() || label.length() < 2) {
+                if ((label.isEmpty() || label.length() < 2) && !cleanOwnUsers.contains(rawNoAt)) {
                     return PING_STEALTH;
                 }
-                boolean matchesSelf = false;
+                boolean matchesSelf = !cleanOwnUsers.isEmpty() && cleanOwnUsers.contains(rawNoAt);
                 String[] rawTokens = trimmed.split("\\s+");
-                for (String own : cleanOwn) {
-                    if (label.equals(own)) {
-                        matchesSelf = true;
-                        break;
-                    }
-                    if (own.length() >= 4 && label.equals("@" + own)) {
-                        matchesSelf = true;
-                        break;
-                    }
-                    for (String rt : rawTokens) {
-                        String tok = lettersOnly(rt);
-                        if (tok.isEmpty()) continue;
-                        if (tok.equals(own)) {
+                if (!matchesSelf) {
+                    for (String own : cleanOwn) {
+                        if (label.equals(own)) {
                             matchesSelf = true;
                             break;
                         }
-                        if ((own.length() >= 4 && tok.startsWith(own) && isAllowedNameSuffix(tok.substring(own.length())))
-                                || (tok.length() >= 5 && tok.length() * 2 >= own.length() && own.startsWith(tok))) {
+                        if (own.length() >= 4 && label.equals("@" + own)) {
                             matchesSelf = true;
                             break;
                         }
+                        // Require own.length() >= 3 for bare word-token matching (exact full match only when length == 2).
+                        if (own.length() < 3) {
+                            continue;
+                        }
+                        for (String rt : rawTokens) {
+                            String tok = lettersOnly(rt);
+                            if (tok.isEmpty()) continue;
+                            if (tok.equals(own)) {
+                                matchesSelf = true;
+                                break;
+                            }
+                            if ((own.length() >= 4 && tok.startsWith(own) && isAllowedNameSuffix(tok.substring(own.length())))
+                                    || (tok.length() >= 5 && tok.length() * 2 >= own.length() && own.startsWith(tok))) {
+                                matchesSelf = true;
+                                break;
+                            }
+                        }
+                        if (matchesSelf) break;
                     }
-                    if (matchesSelf) break;
                 }
                 if (!matchesSelf) return PING_STEALTH;
                 kind = trimmed.startsWith("@") ? PING_USERNAME : PING_NAME;
@@ -1184,26 +1258,34 @@ public final class ColgramSpamGuard {
         public final int totalMentions;
         public final boolean hasOverlap;
         public final int additiveScore;
+        public final boolean hasHidden;
 
         public MentionAnalysis(boolean isHardMassOrHidden, int distinctUserMentions,
                                int totalMentions, boolean hasOverlap, int additiveScore) {
+            this(isHardMassOrHidden, distinctUserMentions, totalMentions, hasOverlap, additiveScore, isHardMassOrHidden);
+        }
+
+        public MentionAnalysis(boolean isHardMassOrHidden, int distinctUserMentions,
+                               int totalMentions, boolean hasOverlap, int additiveScore, boolean hasHidden) {
             this.isHardMassOrHidden = isHardMassOrHidden;
             this.distinctUserMentions = distinctUserMentions;
             this.totalMentions = totalMentions;
             this.hasOverlap = hasOverlap;
             this.additiveScore = additiveScore;
+            this.hasHidden = hasHidden;
         }
     }
 
     public static MentionAnalysis analyzeMentionEntities(String text, List<MentionTarget> entities) {
         if (text != null && MASS_MENTION_TAG_RE.matcher(text).find()) {
-            return new MentionAnalysis(true, 0, 1, false, 0);
+            return new MentionAnalysis(true, 0, 1, false, 0, true);
         }
         if (entities == null || entities.isEmpty()) {
-            return new MentionAnalysis(false, 0, 0, false, 0);
+            return new MentionAnalysis(false, 0, 0, false, 0, false);
         }
         int totalMentions = 0;
         Set<Long> distinctUsers = new HashSet<>();
+        Set<String> distinctTextHandles = new HashSet<>();
         int anonymousUserMentions = 0;
         boolean hasHidden = false;
         boolean hasOverlap = false;
@@ -1215,7 +1297,11 @@ public final class ColgramSpamGuard {
             if (isUserRef) {
                 long uid = ent.targetUserId != 0 ? ent.targetUserId : extractUserIdFromUrl(ent.targetUrl);
                 if (uid != 0L) distinctUsers.add(uid);
-                else anonymousUserMentions++;
+                else {
+                    String dom = extractDomainFromUrl(ent.targetUrl);
+                    if (!dom.isEmpty()) distinctTextHandles.add("@" + dom);
+                    else anonymousUserMentions++;
+                }
                 totalMentions++;
                 String trimmed = slice.trim();
                 if (ent.length <= 0 || trimmed.length() <= 1 || isBlankOrInvisibleMentionSlice(slice)) {
@@ -1235,12 +1321,16 @@ public final class ColgramSpamGuard {
                 }
             } else if (ent.targetUrl.isEmpty()) {
                 totalMentions++;
+                String lowSlice = slice.trim().toLowerCase(Locale.ROOT);
+                if (lowSlice.startsWith("@") && lowSlice.length() >= 3) {
+                    distinctTextHandles.add(lowSlice);
+                }
             }
         }
-        int distinctCount = distinctUsers.size() + anonymousUserMentions;
+        int distinctCount = distinctUsers.size() + anonymousUserMentions + distinctTextHandles.size();
         boolean hard = hasHidden || hasOverlap || distinctCount >= 4 || totalMentions >= 5;
         int additive = (!hard && (distinctCount >= 2 || totalMentions >= 3)) ? 45 : 0;
-        return new MentionAnalysis(hard, distinctCount, totalMentions, hasOverlap, additive);
+        return new MentionAnalysis(hard, distinctCount, totalMentions, hasOverlap, additive, hasHidden);
     }
 
     public static boolean hasHiddenOrMassMentionEntity(String text, List<MentionTarget> entities) {
@@ -1366,6 +1456,12 @@ public final class ColgramSpamGuard {
                 return false;
             }
         }
+        if (text.length() >= 7) {
+            String low = text.toLowerCase(Locale.ROOT);
+            if (low.contains("реклам") || low.contains("рассылк")) {
+                return false;
+            }
+        }
         return true;
     }
 
@@ -1396,6 +1492,52 @@ public final class ColgramSpamGuard {
                 false, false, 0, false, false, Collections.emptyList(), 0, 0L, 0L);
     }
 
+    private static boolean matchesAnySignature(String lowText, String normalizedCombined, String lowMeta) {
+        for (Pattern sig : SPAM_SIGNATURES) {
+            if (!lowText.isEmpty() && sig.matcher(lowText).find()) return true;
+            if (!normalizedCombined.isEmpty() && sig.matcher(normalizedCombined).find()) return true;
+            if (!lowMeta.isEmpty() && sig.matcher(lowMeta).find()) return true;
+        }
+        return false;
+    }
+
+    private static boolean isEmojiHeavyPing(String text) {
+        if (text == null || text.isEmpty()) return false;
+        String stripped = HANDLE_STRIP_RE.matcher(text).replaceAll(" ");
+        int emojiCount = 0;
+        int alphaNumCount = 0;
+        for (int i = 0, n = stripped.length(); i < n; ) {
+            int cp = stripped.codePointAt(i);
+            i += Character.charCount(cp);
+            if (cp == 0x200D || cp == 0xFE0E || cp == 0xFE0F || cp == 0x20E3 || (cp >= 0x1F3FB && cp <= 0x1F3FF)) {
+                continue;
+            }
+            if (isEmojiBaseCodePoint(cp)) {
+                emojiCount++;
+            } else if (Character.isLetterOrDigit(cp)) {
+                alphaNumCount++;
+            }
+        }
+        return (emojiCount >= 1 && alphaNumCount == 0)
+                || (emojiCount >= 3 && (alphaNumCount <= 12 || emojiCount * 2 >= alphaNumCount));
+    }
+
+    private static boolean isShortCallout(String text) {
+        if (text == null || text.isEmpty()) return true;
+        String stripped = NON_WORD_STRIP_RE.matcher(HANDLE_STRIP_RE.matcher(text).replaceAll(" ")).replaceAll("");
+        return stripped.length() <= 20;
+    }
+
+    private static int countDistinctTextHandles(String text) {
+        if (text == null || text.indexOf('@') < 0) return 0;
+        Set<String> seen = new HashSet<>();
+        Matcher m = UNICODE_HANDLE_RE.matcher(text);
+        while (m.find()) {
+            seen.add(m.group(1).toLowerCase(Locale.ROOT));
+        }
+        return seen.size();
+    }
+
     public static SpamReport diagnose(String rawText, String metadata, String pingKind, boolean isPing,
                                       boolean viaBot, boolean visualMedia, boolean hiddenOrMassEntity,
                                       boolean isLeadCheckAllowed, Collection<String> ownUsernames,
@@ -1403,9 +1545,40 @@ public final class ColgramSpamGuard {
                                       int customEmojiCount, boolean hasUrlEntity,
                                       boolean isDeletedSender, Collection<String> entityBackedHandles,
                                       int extraContextScore, long senderId, long dialogId) {
+        return diagnose(rawText, metadata, pingKind, isPing, viaBot, visualMedia, hiddenOrMassEntity,
+                isLeadCheckAllowed, ownUsernames, hasInlineUrlButtons, isForwardedFromChannel,
+                customEmojiCount, hasUrlEntity, isDeletedSender, entityBackedHandles,
+                extraContextScore, senderId, dialogId, false, 0, 0,
+                PING_REPLY.equals(pingKind) ? REPLY_TO_SELF : REPLY_NONE);
+    }
+
+    public static SpamReport diagnose(String rawText, String metadata, String pingKind, boolean isPing,
+                                      boolean viaBot, boolean visualMedia, boolean hiddenOrMassEntity,
+                                      boolean isLeadCheckAllowed, Collection<String> ownUsernames,
+                                      boolean hasInlineUrlButtons, boolean isForwardedFromChannel,
+                                      int customEmojiCount, boolean hasUrlEntity,
+                                      boolean isDeletedSender, Collection<String> entityBackedHandles,
+                                      int extraContextScore, long senderId, long dialogId,
+                                      boolean isBotSender) {
+        return diagnose(rawText, metadata, pingKind, isPing, viaBot, visualMedia, hiddenOrMassEntity,
+                isLeadCheckAllowed, ownUsernames, hasInlineUrlButtons, isForwardedFromChannel,
+                customEmojiCount, hasUrlEntity, isDeletedSender, entityBackedHandles,
+                extraContextScore, senderId, dialogId, isBotSender, 0, 0,
+                PING_REPLY.equals(pingKind) ? REPLY_TO_SELF : REPLY_NONE);
+    }
+
+    public static SpamReport diagnose(String rawText, String metadata, String pingKind, boolean isPing,
+                                      boolean viaBot, boolean visualMedia, boolean hiddenOrMassEntity,
+                                      boolean isLeadCheckAllowed, Collection<String> ownUsernames,
+                                      boolean hasInlineUrlButtons, boolean isForwardedFromChannel,
+                                      int customEmojiCount, boolean hasUrlEntity,
+                                      boolean isDeletedSender, Collection<String> entityBackedHandles,
+                                      int extraContextScore, long senderId, long dialogId,
+                                      boolean isBotSender, int distinctUserMentions, int totalMentions,
+                                      int replyState) {
         String text = rawText == null ? "" : rawText;
         String meta = metadata == null ? "" : metadata;
-        if (!isDeletedSender && extraContextScore == 0
+        if (!isDeletedSender && !isBotSender && extraContextScore == 0
                 && (entityBackedHandles == null || entityBackedHandles.isEmpty())
                 && isTinyCleanFastSkip(text, meta, pingKind, isPing, hiddenOrMassEntity, hasInlineUrlButtons, hasUrlEntity)) {
             return SHORT_CLEAN_FAST_REPORT;
@@ -1430,7 +1603,8 @@ public final class ColgramSpamGuard {
             return new SpamReport(100, true, true, true, false, false, "sent_via_inline_bot",
                     Collections.singletonList("inline_bot"), combined.flags, combined.normalized);
         }
-        if (isPing && (cf & CF_GHOST) != 0 && hasStrictOrSuspiciousGhostChars(text)) {
+        boolean hasInvisible = (cf & CF_GHOST) != 0 && hasStrictOrSuspiciousGhostChars(text);
+        if (isPing && hasInvisible) {
             return new SpamReport(100, true, true, true, false, false, "invisible_ghost_ping",
                     Collections.singletonList("zero_width_ghost_chars"), combined.flags, combined.normalized);
         }
@@ -1440,11 +1614,35 @@ public final class ColgramSpamGuard {
                     Collections.singletonList("entity_ghost_or_mass_mention"), combined.flags, combined.normalized);
         }
         String lowText = text.toLowerCase(Locale.ROOT);
-        for (Pattern sig : SPAM_SIGNATURES) {
-            if (sig.matcher(lowText).find()) {
-                return new SpamReport(100, true, true, true, false, false, "signature_match",
-                        Collections.singletonList("autoposter_signature"), combined.flags, combined.normalized);
-            }
+        String lowMeta = meta.isEmpty() ? "" : meta.toLowerCase(Locale.ROOT);
+        boolean sigMatched = matchesAnySignature(lowText, combined.normalized, lowMeta);
+        if (sigMatched) {
+            return new SpamReport(100, true, true, true, false, false, "signature_match",
+                    Collections.singletonList("autoposter_signature"), combined.flags, combined.normalized);
+        }
+
+        boolean matchesZazyvala = (normCf & CF_CYR) != 0
+                && (ZAZYVALA_RE.matcher(combined.normalized).find() || ZAZYVALA_RE.matcher(lowText).find());
+        boolean emojiHeavyPing = isPing && isEmojiHeavyPing(text);
+        int effDistinctMentions = distinctUserMentions;
+        int effTotalMentions = totalMentions;
+        if (effDistinctMentions == 0 && effTotalMentions == 0 && (cf & CF_AT) != 0) {
+            int fallbackHandles = countDistinctTextHandles(text);
+            effDistinctMentions = fallbackHandles;
+            effTotalMentions = fallbackHandles;
+        }
+        boolean isReplyToSelf = (replyState == REPLY_TO_SELF) || PING_REPLY.equals(pingKind);
+        if (isPing && isBotSender && !isReplyToSelf
+                && (effDistinctMentions >= 2 || effTotalMentions >= 2
+                    || PING_PHANTOM.equals(pingKind) || PING_STEALTH.equals(pingKind)
+                    || hasInvisible || matchesZazyvala || emojiHeavyPing)) {
+            return new SpamReport(100, true, true, true, false, false, "zazyvala_bot_ping",
+                    Collections.singletonList("bot_zazyvala_or_mass_ping"), combined.flags, combined.normalized);
+        }
+        if (isPing && effDistinctMentions >= 3) {
+            return new SpamReport(100, true, true, true, false, false, "mass_mention_ping",
+                    Collections.singletonList("mass_mention_" + effDistinctMentions + "_users"),
+                    combined.flags, combined.normalized);
         }
 
         if (text.isEmpty() && meta.isEmpty() && !hasInlineUrlButtons) {
@@ -1462,11 +1660,39 @@ public final class ColgramSpamGuard {
         }
 
         int score = 0;
+        boolean bypassDampeners = false;
+        if (isPing && !isReplyToSelf) {
+            boolean multiMention = effDistinctMentions >= 2 || effTotalMentions >= 2;
+            if (multiMention && matchesZazyvala) {
+                score += 55;
+                bypassDampeners = true;
+                factors.add("zazyvala_mass_ping(+55)");
+            } else if (matchesZazyvala) {
+                score += 30;
+                bypassDampeners = true;
+                factors.add("zazyvala_phrase(+30)");
+            } else if (effDistinctMentions >= 2 && emojiHeavyPing) {
+                score += 25;
+                bypassDampeners = true;
+                factors.add("emoji_mass_ping(+25)");
+            } else if (effDistinctMentions >= 2 && isShortCallout(text)) {
+                score += 15;
+                bypassDampeners = true;
+                factors.add("short_callout_mass_ping(+15)");
+            }
+        }
         boolean explicitAd = (normCf & (CF_HASH | CF_COLON_EQ | CF_CYR)) != 0
                 && AD_DISCLOSURE_RE.matcher(combined.normalized).find();
         if (explicitAd) {
             score += 65;
             factors.add("ad_disclosure(+65)");
+        }
+        boolean coldAdOutreach = (normCf & CF_CYR) != 0
+                && (COLD_AD_OUTREACH_RE.matcher(combined.normalized).find()
+                    || COLD_AD_OUTREACH_RE.matcher(lowText).find());
+        if (coldAdOutreach) {
+            score += 70;
+            factors.add("cold_ad_outreach(+70)");
         }
         boolean adPromoPhrase = (normCf & CF_CYR) != 0 && AD_PROMO_PHRASE_RE.matcher(prose).find();
         if (adPromoPhrase) {
@@ -1488,7 +1714,7 @@ public final class ColgramSpamGuard {
             score += extraContextScore;
             factors.add("extra_context(+" + extraContextScore + ")");
         }
-        if (senderId > 0L && !hasRecentInteraction(senderId, System.currentTimeMillis())) {
+        if (senderId != 0L && !hasRecentInteraction(senderId, System.currentTimeMillis())) {
             int repBonus = getSenderReputationBonus(senderId);
             if (repBonus > 0) {
                 score += repBonus;
@@ -1629,8 +1855,8 @@ public final class ColgramSpamGuard {
         if (hasSaleVerb) { score += 25; factors.add("sale_verb(+25)"); }
         if (hasSellerAsk) { score += 55; factors.add("seller_ask(+55)"); }
 
-        boolean commercialCore = topicPoints > 0 || hasSaleVerb || hasSellerAsk || adPromoPhrase || explicitAd;
-        boolean adIntent = explicitAd || adPromoPhrase || hasSaleVerb || hasSellerAsk
+        boolean commercialCore = topicPoints > 0 || hasSaleVerb || hasSellerAsk || adPromoPhrase || explicitAd || coldAdOutreach;
+        boolean adIntent = explicitAd || coldAdOutreach || adPromoPhrase || hasSaleVerb || hasSellerAsk
                 || (hasDmCta && commercialCore) || hasEmojiRouting || hasTextRouting
                 || hasPrivateLink || hasInlineUrlButtons || strongTopic || topics.size() >= 2;
         boolean formatSignalEligible = adIntent || isPing || !foreignHandles.isEmpty()
@@ -1761,12 +1987,19 @@ public final class ColgramSpamGuard {
             damp += 15;
             factors.add("conversational_markers(-15)");
         }
-        int cap = (explicitAd || hasSellerAsk || combo || hasNonFormatObfFlag || catalogueOffer) ? 0
+        int cap = (explicitAd || coldAdOutreach || bypassDampeners || hasSellerAsk || combo || hasNonFormatObfFlag || catalogueOffer) ? 0
                 : (strongTopic ? 10 : (commercial && score >= 70 ? 20 : 40));
         score = Math.max(0, score - Math.min(damp, cap));
 
         boolean isLead = false;
-        if (isLeadCheckAllowed && meta.isEmpty() && !catalogueOffer && !explicitAd && !hasInlineUrlButtons) {
+        if (isLeadCheckAllowed
+                && !PING_PHANTOM.equals(pingKind)
+                && !PING_STEALTH.equals(pingKind)
+                && !hiddenOrMassEntity
+                && !sigMatched
+                && !coldAdOutreach
+                && !bypassDampeners
+                && meta.isEmpty() && !catalogueOffer && !explicitAd && !hasInlineUrlButtons) {
             boolean strongCommercial = hasSellerAsk || hasTextRouting || hasEmojiRouting || hasLinks
                     || (!foreignHandles.isEmpty() && (topicPoints > 0 || hasSaleVerb || hasDmCta));
             if (!strongCommercial && isGenuineBuyerQuestion(text, ownUsernames)) {
@@ -1777,7 +2010,7 @@ public final class ColgramSpamGuard {
         }
 
         boolean autoRead = score >= SPAM_THRESHOLD;
-        if (explicitAd) {
+        if (explicitAd || coldAdOutreach) {
             autoRead = true;
         } else if (!isLead && !isPing) {
             boolean strongContact = hasEmojiRouting || hasTextRouting || hasDmCta || contactSection
@@ -1943,9 +2176,9 @@ public final class ColgramSpamGuard {
     }
 
     public static void recordSenderSpamHit(long senderId, long dialogId) {
-        if (senderId <= 0L) return;
+        if (senderId == 0L) return;
         long now = System.currentTimeMillis();
-        if (hasRecentInteraction(senderId, now)) return;
+        if (senderId > 0L && hasRecentInteraction(senderId, now)) return;
         if (senderReputation.size() >= MAX_REPUTATION_ENTRIES) {
             senderReputation.entrySet().removeIf(e -> (now - e.getValue().lastSeenMs) > REPUTATION_TTL_MS);
             if (senderReputation.size() >= MAX_REPUTATION_ENTRIES) senderReputation.clear();
@@ -1961,14 +2194,16 @@ public final class ColgramSpamGuard {
     }
 
     public static void recordUserFeedbackNotSpam(long senderId) {
-        if (senderId <= 0L) return;
+        if (senderId == 0L) return;
         senderReputation.remove(senderId);
         senders.remove(senderId);
-        recordOutgoingInteraction(senderId);
+        if (senderId > 0L) {
+            recordOutgoingInteraction(senderId);
+        }
     }
 
     public static int getSenderReputationBonus(long senderId) {
-        if (senderId <= 0L) return 0;
+        if (senderId == 0L) return 0;
         ReputationEntry entry = senderReputation.get(senderId);
         if (entry == null) return 0;
         long now = System.currentTimeMillis();
@@ -2020,7 +2255,7 @@ public final class ColgramSpamGuard {
                     ? new TemplateEntry() : existing;
             synchronized (entry) {
                 boolean hadOtherDialog = dialogId != 0L && !entry.dialogs.isEmpty() && !entry.dialogs.contains(dialogId);
-                boolean hadOtherSender = senderId > 0L && !entry.senders.isEmpty() && !entry.senders.contains(senderId);
+                boolean hadOtherSender = senderId != 0L && !entry.senders.isEmpty() && !entry.senders.contains(senderId);
                 if (entry.knownSpam) {
                     bonus[0] = Math.max(bonus[0], 45);
                 }
@@ -2032,7 +2267,7 @@ public final class ColgramSpamGuard {
                 entry.lastSeenMs = now;
                 if (markKnownSpam) entry.knownSpam = true;
                 if (dialogId != 0L && entry.dialogs.size() < 16) entry.dialogs.add(dialogId);
-                if (senderId > 0L && entry.senders.size() < 16) entry.senders.add(senderId);
+                if (senderId != 0L && entry.senders.size() < 16) entry.senders.add(senderId);
             }
             return entry;
         });

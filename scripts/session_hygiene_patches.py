@@ -417,6 +417,7 @@ void setDeviceIdentity(JNIEnv *env, jclass c, jint instanceNum, jstring deviceMo
         req.offline = true;
         statusRequest = getConnectionsManager().sendRequest(req, (response, error) -> {""",
         "MessagesController.java coalesce scheduleGhostOfflineAfterActivity to single >=5s debounced updateStatus",
+        superseded_marker="// colgram-cg68-instant-ghost-restore",
     )
 
     # 6. ConnectionsManager.java: sanitize device_token in init/setRegId, enforce version/installer hygiene,

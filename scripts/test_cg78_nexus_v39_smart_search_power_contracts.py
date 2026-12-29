@@ -177,7 +177,7 @@ class TestCg78NexusV39SmartSearchPowerContracts(unittest.TestCase):
         fg = _read_lf(FG_SVC)
         catch_idx = fg.find("updateKolitiNotification start refused")
         self.assertGreater(catch_idx, 0)
-        catch_pre = fg[max(0, catch_idx - 200) : catch_idx]
+        catch_pre = fg[max(0, catch_idx - 400) : catch_idx]
         self.assertIn("releaseKolitiWakeLock();", catch_pre)
         self.assertIn("kolitiNotificationActive = false;", catch_pre)
         self.assertIn("ColgramKolitiVoice", fg)

@@ -78,7 +78,11 @@ class TestCg74MediaGhostContracts(unittest.TestCase):
             self.assertIn(sym, lrs, sym)
 
         bridge = _read(SCRIPTS / "templates" / "ColgramNativeColemailerBridge.java")
-        self.assertIn("final boolean allowInGhost = explicitUserAction;", bridge)
+        self.assertTrue(
+            "runAllowingSpamMentionClear(" in bridge
+            or "final boolean allowInGhost = explicitUserAction;" in bridge,
+            "Bridge must guard Ghost Read mention clears explicitly",
+        )
         self.assertIn("ColgramShieldConfig.isAntiPingAutoClearServerMentionsEnabled()", bridge)
 
         settings = _read(SCRIPTS / "templates" / "ColgramSettingsActivity.java")

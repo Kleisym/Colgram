@@ -3938,11 +3938,11 @@ public class ColgramDpiBypass {
 
         String config() {
             if (systemWide) {
-                int masquePort = (isNetPulseV2() && org.colgram.core.net.MasqueH2Engine.isRunning())
-                        ? org.colgram.core.net.MasqueH2Engine.activePort()
-                        : 0;
+                // Keep telegram-bridge on CallListener's stable authenticated port; handleClient
+                // dynamically forwards Telegram targets to MasqueH2Engine when healthy and falls
+                // back per-connection to V1 WSS/desync on V2->V1 fallback or port changes.
                 return ColgramProfileBuilder.forSystemDpiSocks("127.0.0.1", listener.getLocalPort(),
-                        username, password, localDns != null ? localDns.port() : 0, dualStack, masquePort);
+                        username, password, localDns != null ? localDns.port() : 0, dualStack, 0);
             }
             return ColgramProfileBuilder.forCallSocks("127.0.0.1", listener.getLocalPort(),
                     username, password);
@@ -4561,6 +4561,33 @@ public class ColgramDpiBypass {
                 out.flush();
                 closeQuietly(client);
                 return;
+            }
+            // CG81: For system-wide telegram-bridge traffic, opportunistically relay via healthy
+            // MasqueH2Engine over loopback; on V2->V1 fallback, port change, or dial failure fall
+            // through seamlessly to V1 WSS/desync without reloading sing-box TUN.
+            if (sysWideCall && (isTelegramTarget || isTelegramBridgeDomain(destHost))
+                    && isNetPulseV2()
+                    && org.colgram.core.net.MasqueH2Engine.isBound()
+                    && org.colgram.core.net.MasqueH2Engine.isConnected()) {
+                int masquePort = org.colgram.core.net.MasqueH2Engine.activePort();
+                int ownPort = (call.listener != null) ? call.listener.getLocalPort() : 0;
+                int dialBudget = (int) Math.min(1_500L, remainingDialBudgetMs(clientDeadlineMs, safeElapsedRealtime()));
+                if (masquePort > 0 && masquePort <= 65_535 && masquePort != ownPort && dialBudget > 0
+                        && canAcceptSystemWideWorkerPair()) {
+                    Socket mSock = dialLocalMasqueSocks5(masquePort, destHost, destPort, dialBudget);
+                    if (mSock != null) {
+                        if (call.track(mSock)) {
+                            targetSocket = mSock;
+                            out.write(new byte[]{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0});
+                            out.flush();
+                            client.setSoTimeout(0);
+                            mSock.setSoTimeout(0);
+                            pipeLocalMasque(client, mSock, call, isTelegramTarget, isTelegramTarget && !isMedia);
+                            return;
+                        }
+                        closeQuietly(mSock);
+                    }
+                }
             }
             // CG39 RC1: Fast-reject tripped silent non-WSS endpoints (e.g. 194.221.250.50:443 after
             // 3 consecutive 0-byte closes within 15s) for 120s with 500ms pacing, ZERO MASQUE dial,
@@ -8305,6 +8332,147 @@ public class ColgramDpiBypass {
                                                               final boolean isMedia,
                                                               final ColgramDohResolver.SocketProtector protector) {
         return raceLayer2WithFastDirectProbe(destHost, destPort, wsCapableDest, isMedia, protector, false);
+    }
+
+    private static boolean isTelegramBridgeDomain(String host) {
+        if (host == null || host.isEmpty()) return false;
+        if (org.colgram.core.net.MasqueUdpSession.isTelegramDomain(host)) return true;
+        String clean = host.trim().toLowerCase(java.util.Locale.US);
+        if (clean.endsWith(".")) {
+            clean = clean.substring(0, clean.length() - 1);
+        }
+        if (clean.isEmpty()) return false;
+        for (String suffix : ColgramProfileBuilder.telegramDomainSuffixes()) {
+            if (clean.equals(suffix) || clean.endsWith("." + suffix)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static Socket dialLocalMasqueSocks5(int masquePort, String destHost, int destPort, int timeoutMs) {
+        if (masquePort <= 0 || masquePort > 65_535 || destHost == null || destHost.isEmpty()
+                || destPort <= 0 || destPort > 65_535 || timeoutMs <= 0) {
+            return null;
+        }
+        Socket s = null;
+        try {
+            byte[] req;
+            if (ColgramDohResolver.isIpLiteral(destHost)) {
+                byte[] addr = InetAddress.getByName(destHost).getAddress();
+                if (addr.length == 4) {
+                    req = new byte[10];
+                    req[0] = 0x05; req[1] = 0x01; req[2] = 0x00; req[3] = 0x01;
+                    System.arraycopy(addr, 0, req, 4, 4);
+                    req[8] = (byte) ((destPort >>> 8) & 0xFF);
+                    req[9] = (byte) (destPort & 0xFF);
+                } else if (addr.length == 16) {
+                    req = new byte[22];
+                    req[0] = 0x05; req[1] = 0x01; req[2] = 0x00; req[3] = 0x04;
+                    System.arraycopy(addr, 0, req, 4, 16);
+                    req[20] = (byte) ((destPort >>> 8) & 0xFF);
+                    req[21] = (byte) (destPort & 0xFF);
+                } else {
+                    return null;
+                }
+            } else {
+                byte[] hostBytes = destHost.getBytes(StandardCharsets.US_ASCII);
+                if (hostBytes.length == 0 || hostBytes.length > 255) return null;
+                req = new byte[7 + hostBytes.length];
+                req[0] = 0x05; req[1] = 0x01; req[2] = 0x00; req[3] = 0x03;
+                req[4] = (byte) hostBytes.length;
+                System.arraycopy(hostBytes, 0, req, 5, hostBytes.length);
+                req[5 + hostBytes.length] = (byte) ((destPort >>> 8) & 0xFF);
+                req[6 + hostBytes.length] = (byte) (destPort & 0xFF);
+            }
+            s = new Socket();
+            s.setTcpNoDelay(true);
+            tuneSocketBuffers(s);
+            s.connect(new InetSocketAddress("127.0.0.1", masquePort), timeoutMs);
+            s.setSoTimeout(Math.max(1_500, timeoutMs));
+            OutputStream out = s.getOutputStream();
+            InputStream in = s.getInputStream();
+            out.write(new byte[]{0x05, 0x01, 0x00});
+            out.flush();
+            byte[] greet = ColgramSocks5Codec.readFully(in, 2);
+            if ((greet[0] & 0xFF) != 5 || (greet[1] & 0xFF) != 0) {
+                closeQuietly(s);
+                return null;
+            }
+            out.write(req);
+            out.flush();
+            byte[] rep = ColgramSocks5Codec.readFully(in, 4);
+            if ((rep[0] & 0xFF) != 5 || (rep[1] & 0xFF) != 0) {
+                closeQuietly(s);
+                return null;
+            }
+            int atyp = rep[3] & 0xFF;
+            if (atyp == 1) {
+                ColgramSocks5Codec.readFully(in, 6);
+            } else if (atyp == 4) {
+                ColgramSocks5Codec.readFully(in, 18);
+            } else if (atyp == 3) {
+                int len = ColgramSocks5Codec.readByte(in);
+                ColgramSocks5Codec.readFully(in, len + 2);
+            } else {
+                closeQuietly(s);
+                return null;
+            }
+            return s;
+        } catch (Throwable ignored) {
+            closeQuietly(s);
+            return null;
+        }
+    }
+
+    private static void pipeLocalMasque(final Socket client, final Socket masqueSock,
+                                        final CallListener call, final boolean telegramTarget,
+                                        final boolean mainDc) {
+        final ActiveSession tracked = registerActiveSession(client, masqueSock, telegramTarget, mainDc, true);
+        final java.util.concurrent.CountDownLatch rxDone = new java.util.concurrent.CountDownLatch(1);
+        if (!executeWorker(() -> {
+            byte[] rxBuf = borrowRelayBuffer();
+            try {
+                InputStream min = masqueSock.getInputStream();
+                OutputStream cout = client.getOutputStream();
+                int n;
+                while ((n = min.read(rxBuf)) != -1) {
+                    tracked.onUpstreamRx(safeElapsedRealtime());
+                    cout.write(rxBuf, 0, n);
+                    flushIfDrained(min, cout);
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                recycleRelayBuffer(rxBuf);
+                try { client.shutdownOutput(); } catch (Throwable ignored) {}
+                rxDone.countDown();
+            }
+        }, true)) {
+            unregisterActiveSession(tracked);
+            return;
+        }
+        byte[] txBuf = borrowRelayBuffer();
+        try {
+            InputStream cin = client.getInputStream();
+            OutputStream mout = masqueSock.getOutputStream();
+            int n;
+            while ((n = cin.read(txBuf)) != -1) {
+                tracked.onClientTx(safeElapsedRealtime(), n);
+                mout.write(txBuf, 0, n);
+                flushIfDrained(cin, mout);
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            recycleRelayBuffer(txBuf);
+            try { masqueSock.shutdownOutput(); } catch (Throwable ignored) {}
+        }
+        try {
+            rxDone.await(3_000L, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        } finally {
+            unregisterActiveSession(tracked);
+        }
     }
 
     /**

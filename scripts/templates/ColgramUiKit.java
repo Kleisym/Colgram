@@ -3306,18 +3306,9 @@ public final class ColgramUiKit {
                 withAlpha(effAccent, pal.dark ? 0x6A : 0x4A),
                 1.0f));
         ImageView avatarIv = new ImageView(ctx);
-        avatarIv.setImageResource(R.drawable.koliti_avatar);
         avatarIv.setScaleType(ImageView.ScaleType.CENTER_CROP);
         avatarIv.setColorFilter(null);
-        if (Build.VERSION.SDK_INT >= 21) {
-            avatarIv.setOutlineProvider(new android.view.ViewOutlineProvider() {
-                @Override
-                public void getOutline(View view, android.graphics.Outline outline) {
-                    outline.setOval(0, 0, view.getWidth(), view.getHeight());
-                }
-            });
-            avatarIv.setClipToOutline(true);
-        }
+        ColgramAeroStyler.applyKolitiAvatar(avatarIv);
         avatarRing.addView(avatarIv, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT));
         card.addView(avatarRing, LayoutHelper.createLinear(36, 36, Gravity.CENTER_VERTICAL, 0, 0, 10, 0));
 
@@ -3326,7 +3317,11 @@ public final class ColgramUiKit {
         card.addView(textCol, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f, Gravity.CENTER_VERTICAL, 0, 0, 8, 0));
 
         TextView titleTv = new TextView(ctx);
-        titleTv.setText(TextUtils.isEmpty(title) ? (isRu() ? "Подсказка Колити" : "Koliti Tip") : title);
+        titleTv.setText(TextUtils.isEmpty(title)
+                ? (org.colgram.core.ColgramBuildFlags.KOLITI_ENABLED
+                        ? (isRu() ? "Подсказка Колити" : "Koliti Tip")
+                        : (isRu() ? "Подсказка Colgram" : "Colgram Tip"))
+                : title);
         titleTv.setTextColor(readableAccent);
         titleTv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f);
         titleTv.setTypeface(AndroidUtilities.bold());

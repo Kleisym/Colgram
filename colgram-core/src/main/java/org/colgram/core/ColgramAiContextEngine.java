@@ -457,8 +457,13 @@ public final class ColgramAiContextEngine {
 
     private static final Pattern CASUAL_FILLER_WORD_BOUNDARY = Pattern.compile(
             "(?iu)(?:^|[^\\p{L}\\p{N}_])(привет|ку|здравствуй|хай|здаров|доброе утро|добрый день|добрый вечер|hello|hi|hey|как дела|кто ты|ты кто|что ты умеешь|что умеешь|спасибо|благодарю|пока|ок|окей|ладно|круто|молодец|спой|песн\\p{L}*|анекдот|шутк\\p{L}*|стих\\p{L}*|сказк\\p{L}*)(?:$|[^\\p{L}\\p{N}_])");
-    private static final Pattern TEMPORAL_QUERY_PAT = Pattern.compile(
-            "(?iu)(?:^|[^\\p{L}\\p{N}_])(сегодня|сейчас|завтра|вчера|который час|сколько времен|какое число|какой день|день недели|какой сейчас год|какая дата|дата|дату|год|месяц|недели|число|время|погод\\p{L}*|прогноз\\p{L}*|температур\\p{L}*|новост\\p{L}*|курс\\p{L}*|цена\\p{L}*|цены|стоимост\\p{L}*|актуальн\\p{L}*|свеж\\p{L}*|текущ\\p{L}*|котировк\\p{L}*|поч[её]м|сколько стоит|монет\\p{L}*|today|now|date|year|weather|news|price|rate)(?:$|[^\\p{L}\\p{N}_])");
+    public static final Pattern TEMPORAL_QUERY_PAT = Pattern.compile(
+            "(?iu)(?:^|[^\\p{L}\\p{N}_])(сегодня|сейчас|завтра|вчера|который час|сколько времен|какое число|какой день|день недели|какой сейчас год|какая дата|дата|дату|год|месяц|недели|число|время|погод\\p{L}*|прогноз\\p{L}*|температур\\p{L}*|новост\\p{L}*|курс\\p{L}*|цена\\p{L}*|цены|стоимост\\p{L}*|актуальн\\p{L}*|свеж\\p{L}*|текущ\\p{L}*|котировк\\p{L}*|поч[её]м|сколько стоит|монет\\p{L}*|today|now|date|year|weather|news|price|rate|what\\s+time|what\\s+day)(?:$|[^\\p{L}\\p{N}_])");
+
+    public static boolean isTemporalQuery(String query) {
+        if (query == null || query.trim().isEmpty()) return false;
+        return TEMPORAL_QUERY_PAT.matcher(query.trim()).find();
+    }
 
     private static boolean looksLikeOpenKnowledgeQuestion(String l, boolean hasActiveChat) {
         if (l == null || l.isEmpty()) return false;
@@ -1019,10 +1024,35 @@ public final class ColgramAiContextEngine {
                 || (history != null && !history.isEmpty());
         // ALWAYS prepend real local date & time in user metadata (never system prompt) so Koliti Core never hallucinates 2024
         // while keeping 100% KV prefix caching on the static system prompt.
-        String nowStamp = new java.text.SimpleDateFormat("EEEE, d MMMM yyyy 'г.', HH:mm", new Locale("ru", "RU"))
-                .format(new java.util.Date());
+        java.util.Date nowDate = new java.util.Date();
+        boolean isRu = true;
+        if (!cleanQuery.isEmpty()) {
+            boolean hasCyr = false;
+            boolean hasLat = false;
+            for (int i = 0; i < cleanQuery.length(); i++) {
+                char ch = cleanQuery.charAt(i);
+                if ((ch >= '\u0400' && ch <= '\u04FF')) hasCyr = true;
+                else if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')) hasLat = true;
+            }
+            if (hasLat && !hasCyr) isRu = false;
+        }
         StringBuilder sb = new StringBuilder();
-        sb.append("[Текущая дата и время: ").append(nowStamp).append("]\n");
+        if (isRu) {
+            Locale ruLoc = new Locale("ru", "RU");
+            String dateStr = new java.text.SimpleDateFormat("d MMMM yyyy 'г.'", ruLoc).format(nowDate);
+            String dayStr = new java.text.SimpleDateFormat("EEEE", ruLoc).format(nowDate);
+            String timeStr = new java.text.SimpleDateFormat("HH:mm", ruLoc).format(nowDate);
+            sb.append("[Текущая дата и время: ").append(dateStr)
+                    .append(" | День недели: ").append(dayStr)
+                    .append(" | Время: ").append(timeStr).append("]\n");
+        } else {
+            String dateStr = new java.text.SimpleDateFormat("MMMM d, yyyy", Locale.US).format(nowDate);
+            String dayStr = new java.text.SimpleDateFormat("EEEE", Locale.US).format(nowDate);
+            String timeStr = new java.text.SimpleDateFormat("HH:mm", Locale.US).format(nowDate);
+            sb.append("[Текущая дата и время: ").append(dateStr)
+                    .append(" | Weekday: ").append(dayStr)
+                    .append(" | Time: ").append(timeStr).append("]\n");
+        }
         if (!hasExtra) {
             sb.append(cleanQuery);
             return sb.toString();

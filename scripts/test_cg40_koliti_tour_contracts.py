@@ -128,22 +128,26 @@ class TestCg40KolitiTourContracts(unittest.TestCase):
         sheet = _read(TEMPLATES / "ColgramGuideSheet.java")
         uikit = _read(TEMPLATES / "ColgramUiKit.java")
 
-        # REAL R.drawable.koliti_avatar directly in StageView, GuideSheet, UiKit; SpotlightOverlay reuses StageView
+        # REAL R.drawable.koliti_avatar via ColgramAeroStyler (respects Main-APK boundary)
         for name, txt in (
             ("ColgramGuideStageView.java", stage),
             ("ColgramGuideSheet.java", sheet),
             ("ColgramUiKit.java", uikit),
         ):
-            self.assertIn("R.drawable.koliti_avatar", txt, f"{name} must use REAL R.drawable.koliti_avatar")
+            self.assertTrue(
+                "R.drawable.koliti_avatar" in txt
+                or "ColgramAeroStyler.applyKolitiAvatar(" in txt
+                or "ColgramAeroStyler.loadKolitiAvatarBitmap(" in txt,
+                f"{name} must use REAL koliti_avatar (directly or via ColgramAeroStyler)",
+            )
             self.assertNotIn("colgram_brand_logo", txt, f"{name} must never substitute colgram_brand_logo")
         self.assertNotIn("colgram_brand_logo", overlay, "ColgramSpotlightOverlay must never use colgram_brand_logo")
 
         # Clean CG68 Koliti avatar renderer & centered mini-phone preview (no mortarboard/tassel/maroon disc/flaring rod)
         for sym in (
-            "private static volatile Bitmap cachedRealKolitiBitmap;",
             "static void ensureRealKolitiBitmap(Context ctx)",
             "static void drawRealProfessorKoliti(",
-            "R.drawable.koliti_avatar",
+            "ColgramAeroStyler.loadKolitiAvatarBitmap(",
             "drawCompactFocusCursor(",
             "MAX_IDLE_CYCLES = 2",
             "onWindowFocusChanged(",
@@ -187,8 +191,14 @@ class TestCg40KolitiTourContracts(unittest.TestCase):
 
         # ColgramUiKit.createKolitiTipBanner uses circular R.drawable.koliti_avatar with zero tint
         banner_fn = _extract_method_body(uikit, "public static LinearLayout createKolitiTipBanner(Context ctx, Theme.ResourcesProvider rp,")
-        self.assertIn("R.drawable.koliti_avatar", banner_fn)
-        self.assertIn("outline.setOval(", banner_fn)
+        self.assertTrue(
+            "R.drawable.koliti_avatar" in banner_fn or "ColgramAeroStyler.applyKolitiAvatar(" in banner_fn,
+            "banner must use real koliti_avatar via ColgramAeroStyler",
+        )
+        self.assertTrue(
+            "outline.setOval(" in banner_fn or "ColgramAeroStyler.applyKolitiAvatar(" in banner_fn,
+            "banner avatar must clip to oval (inline or via ColgramAeroStyler.applyKolitiAvatar)",
+        )
         self.assertIn("setColorFilter(null)", banner_fn)
         self.assertNotIn("R.drawable.msg_info", banner_fn)
 

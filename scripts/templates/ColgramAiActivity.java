@@ -618,6 +618,7 @@ public class ColgramAiActivity extends BaseFragment {
         if (act == null) return;
         final ColgramAiModels.ModelSpec spec = ColgramAiModels.findById(ColgramAiConfig.getActiveModelId(ctx));
         long mb = Math.max(1L, (spec.approxModelBytes + spec.approxMmprojBytes) / (1024L * 1024L));
+        final Context appCtx = act.getApplicationContext();
         ColgramUiKit.showConfirmSheet(
                 act,
                 getResourceProvider(),
@@ -628,11 +629,15 @@ public class ColgramAiActivity extends BaseFragment {
                 true,
                 () -> {
                     ColgramAiEngine.getInstance().unloadModelAsync();
-                    ColgramAiModelManager.deleteModelFiles(ctx, spec);
-                    if (!ColgramAiModels.KOLITI_MODEL_ID.equals(spec.id)) {
-                        ColgramAiConfig.setActiveModelId(ctx, ColgramAiModels.KOLITI_MODEL_ID);
-                    }
-                    refreshUi();
+                    Utilities.globalQueue.postRunnable(() -> {
+                        ColgramAiModelManager.deleteModelFiles(appCtx, spec);
+                        if (!ColgramAiModels.KOLITI_MODEL_ID.equals(spec.id)) {
+                            ColgramAiConfig.setActiveModelId(appCtx, ColgramAiModels.KOLITI_MODEL_ID);
+                        }
+                        AndroidUtilities.runOnUIThread(() -> {
+                            if (!isFinishing()) refreshUi();
+                        });
+                    });
                 },
                 "Отмена",
                 null
@@ -691,9 +696,10 @@ public class ColgramAiActivity extends BaseFragment {
         Uri uri = data.getData();
         if (uri == null) return;
         if (requestCode == REQ_PICK_VOICE_REF) {
+            final Context appCtx = act.getApplicationContext();
             final android.content.res.AssetFileDescriptor stagedAfd;
             try {
-                stagedAfd = act.getContentResolver().openAssetFileDescriptor(uri, "r");
+                stagedAfd = appCtx.getContentResolver().openAssetFileDescriptor(uri, "r");
             } catch (Throwable err) {
                 ColgramUiKit.showNotice(act, R.drawable.msg_info, "Не удалось прочитать аудиофайл", true);
                 return;
@@ -701,17 +707,17 @@ public class ColgramAiActivity extends BaseFragment {
             ColgramUiKit.showNotice(act, R.drawable.msg_download, "Сохраняю образец голоса…", false);
             new Thread(() -> {
                 try (android.content.res.AssetFileDescriptor afd = stagedAfd) {
-                    File dir = new File(act.getFilesDir(), "koliti_voice_ref");
+                    File dir = new File(appCtx.getFilesDir(), "koliti_voice_ref");
                     if (!dir.exists()) dir.mkdirs();
                     File dst = new File(dir, "user_voice_ref_" + System.currentTimeMillis() + ".ogg");
-                    try (InputStream is = afd != null ? afd.createInputStream() : act.getContentResolver().openInputStream(uri);
+                    try (InputStream is = afd != null ? afd.createInputStream() : appCtx.getContentResolver().openInputStream(uri);
                          FileOutputStream fos = new FileOutputStream(dst)) {
                         byte[] buf = new byte[16384];
                         int n;
                         while (is != null && (n = is.read(buf)) != -1) fos.write(buf, 0, n);
                     }
                     if (dst.length() > 256) {
-                        ColgramAiConfig.setVoiceReferencePath(act, dst.getAbsolutePath());
+                        ColgramAiConfig.setVoiceReferencePath(appCtx, dst.getAbsolutePath());
                         AndroidUtilities.runOnUIThread(() -> {
                             Activity cbAct = getParentActivity();
                             if (isFinishing() || cbAct == null || cbAct.isFinishing() || cbAct.isDestroyed()) return;
@@ -730,9 +736,10 @@ public class ColgramAiActivity extends BaseFragment {
             return;
         }
         if (requestCode == REQ_PICK_GGUF || requestCode == REQ_PICK_MMPROJ) {
+            final Context appCtx = act.getApplicationContext();
             final android.content.res.AssetFileDescriptor stagedModelAfd;
             try {
-                stagedModelAfd = act.getContentResolver().openAssetFileDescriptor(uri, "r");
+                stagedModelAfd = appCtx.getContentResolver().openAssetFileDescriptor(uri, "r");
             } catch (Throwable err) {
                 ColgramUiKit.showNotice(act, R.drawable.msg_info, "Не удалось прочитать файл модели", true);
                 return;
@@ -741,11 +748,11 @@ public class ColgramAiActivity extends BaseFragment {
             new Thread(() -> {
                 File dst = null;
                 try (android.content.res.AssetFileDescriptor afd = stagedModelAfd) {
-                    File dir = ColgramAiModelManager.modelsRootDir(act);
+                    File dir = ColgramAiModelManager.modelsRootDir(appCtx);
                     String name = (requestCode == REQ_PICK_GGUF ? "custom_koliti_" : "custom_mmproj_")
                             + System.currentTimeMillis() + ".gguf";
                     dst = new File(dir, name);
-                    try (InputStream is = afd != null ? afd.createInputStream() : act.getContentResolver().openInputStream(uri)) {
+                    try (InputStream is = afd != null ? afd.createInputStream() : appCtx.getContentResolver().openInputStream(uri)) {
                         if (is == null) {
                             throw new java.io.IOException("Не удалось открыть поток файла");
                         }
@@ -762,9 +769,9 @@ public class ColgramAiActivity extends BaseFragment {
                     }
                     final File savedDst = dst;
                     if (requestCode == REQ_PICK_GGUF) {
-                        ColgramAiConfig.setCustomModelPath(act, savedDst.getAbsolutePath());
+                        ColgramAiConfig.setCustomModelPath(appCtx, savedDst.getAbsolutePath());
                     } else {
-                        ColgramAiConfig.setCustomMmprojPath(act, savedDst.getAbsolutePath());
+                        ColgramAiConfig.setCustomMmprojPath(appCtx, savedDst.getAbsolutePath());
                     }
                     ColgramAiEngine.getInstance().unloadModelAsync();
                     AndroidUtilities.runOnUIThread(() -> {
@@ -894,10 +901,17 @@ public class ColgramAiActivity extends BaseFragment {
                 "Отмена",
                 () -> org.colgram.core.ColgramKolitiVoice.stopRecording()
         );
-        if (sheet != null) {
-            sheet.setOnDismissListener(d -> {
-                if (org.colgram.core.ColgramKolitiVoice.isRecording()) {
-                    org.colgram.core.ColgramKolitiVoice.stopRecording();
+        View container = sheet != null ? sheet.getContainerView() : null;
+        if (container != null) {
+            container.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+                @Override
+                public void onViewAttachedToWindow(View v) {}
+
+                @Override
+                public void onViewDetachedFromWindow(View v) {
+                    if (org.colgram.core.ColgramKolitiVoice.isRecording()) {
+                        org.colgram.core.ColgramKolitiVoice.stopRecording();
+                    }
                 }
             });
         } else if (org.colgram.core.ColgramKolitiVoice.isRecording()) {

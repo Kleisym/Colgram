@@ -1293,7 +1293,8 @@ public final class ColgramKolitiVoice {
     }
 
     private static File ensureEspeakDataExtracted(Context app) {
-        File baseDir = new File(app.getCacheDir(), "koliti_tts_espeak/v2");
+        File rootDir = new File(app.getCacheDir(), "koliti_tts_espeak");
+        File baseDir = new File(rootDir, "v2");
         File espeakDir = new File(baseDir, "espeak-ng-data");
         File marker = new File(baseDir, ".ready");
         if (marker.isFile() && espeakDir.isDirectory()) {
@@ -1302,48 +1303,77 @@ public final class ColgramKolitiVoice {
                 return espeakDir;
             }
         }
+        File tmpBase = new File(rootDir, "v2.tmp");
         try {
-            if (!baseDir.exists() && !baseDir.mkdirs()) return null;
+            if (!rootDir.exists() && !rootDir.mkdirs()) return null;
+            if (tmpBase.exists()) deleteRecursive(tmpBase);
+            if (!tmpBase.mkdirs()) return null;
             AssetManager am = app.getAssets();
             byte[] buf = new byte[32768];
-            if (!espeakDir.isDirectory() || espeakDir.list() == null || espeakDir.list().length < 5) {
-                try (InputStream raw = am.open("koliti_tts/espeak-ng-data.zip");
-                     ZipInputStream zis = new ZipInputStream(new BufferedInputStream(raw, 32768))) {
-                    ZipEntry entry;
-                    String canonicalRoot = baseDir.getCanonicalPath() + File.separator;
-                    while ((entry = zis.getNextEntry()) != null) {
-                        File target = new File(baseDir, entry.getName());
-                        if (!target.getCanonicalPath().startsWith(canonicalRoot)) {
-                            zis.closeEntry();
-                            continue;
-                        }
-                        if (entry.isDirectory()) {
-                            //noinspection ResultOfMethodCallIgnored
-                            target.mkdirs();
-                        } else {
-                            File p = target.getParentFile();
-                            if (p != null && !p.exists()) {
-                                //noinspection ResultOfMethodCallIgnored
-                                p.mkdirs();
-                            }
-                            try (BufferedOutputStream bos = new BufferedOutputStream(new FileOutputStream(target), 16384)) {
-                                int n;
-                                while ((n = zis.read(buf)) != -1) bos.write(buf, 0, n);
-                                bos.flush();
-                            }
-                        }
+            try (InputStream raw = am.open("koliti_tts/espeak-ng-data.zip");
+                 ZipInputStream zis = new ZipInputStream(new BufferedInputStream(raw, 32768))) {
+                ZipEntry entry;
+                String canonicalRoot = tmpBase.getCanonicalPath() + File.separator;
+                while ((entry = zis.getNextEntry()) != null) {
+                    File target = new File(tmpBase, entry.getName());
+                    if (!target.getCanonicalPath().startsWith(canonicalRoot)) {
                         zis.closeEntry();
+                        continue;
                     }
+                    if (entry.isDirectory()) {
+                        //noinspection ResultOfMethodCallIgnored
+                        target.mkdirs();
+                    } else {
+                        File p = target.getParentFile();
+                        if (p != null && !p.exists()) {
+                            //noinspection ResultOfMethodCallIgnored
+                            p.mkdirs();
+                        }
+                        try (BufferedOutputStream bos = new BufferedOutputStream(new FileOutputStream(target), 16384)) {
+                            int n;
+                            while ((n = zis.read(buf)) != -1) bos.write(buf, 0, n);
+                            bos.flush();
+                        }
+                    }
+                    zis.closeEntry();
                 }
+            }
+            File tmpEspeak = new File(tmpBase, "espeak-ng-data");
+            String[] tmpList = tmpEspeak.list();
+            if (!tmpEspeak.isDirectory() || tmpList == null || tmpList.length < 5) {
+                deleteRecursive(tmpBase);
+                return null;
+            }
+            if (baseDir.exists()) {
+                deleteRecursive(baseDir);
+            }
+            if (!tmpBase.renameTo(baseDir)) {
+                deleteRecursive(tmpBase);
+                return null;
             }
             try (FileOutputStream fos = new FileOutputStream(marker)) {
                 fos.write('1');
             }
             return espeakDir;
         } catch (Throwable err) {
+            deleteRecursive(tmpBase);
             Log.w(TAG, "ensureEspeakDataExtracted failed: " + err.getMessage());
             return null;
         }
+    }
+
+    private static void deleteRecursive(File f) {
+        if (f == null || !f.exists()) return;
+        if (f.isDirectory()) {
+            File[] children = f.listFiles();
+            if (children != null) {
+                for (File c : children) {
+                    deleteRecursive(c);
+                }
+            }
+        }
+        //noinspection ResultOfMethodCallIgnored
+        f.delete();
     }
 
     private static File extractSingleTtsAssetFallback(Context app, String onnxName, String tokName) {
@@ -1520,25 +1550,27 @@ public final class ColgramKolitiVoice {
                 pendingTtsLang = langCode;
                 pendingTtsCtx = app;
                 ttsReady = false;
+                final boolean[] syncInitFailed = {false};
                 try {
-                    ttsEngine = new TextToSpeech(app, status -> {
+                    TextToSpeech created = new TextToSpeech(app, status -> {
                         synchronized (TTS_LOCK) {
                             if (status == TextToSpeech.SUCCESS) {
                                 ttsReady = true;
                                 if (ttsEngine != null) {
                                     AndroidTtsProgressBridge.attach(ttsEngine);
-                                }
-                                if (pendingTtsText != null) {
-                                    String t = pendingTtsText;
-                                    String l = pendingTtsLang;
-                                    Context c = pendingTtsCtx;
-                                    pendingTtsText = null;
-                                    if (!dispatchAndroidTtsLocked(c, t, l)) {
-                                        notifySpeakingState(false, "");
+                                    if (pendingTtsText != null) {
+                                        String t = pendingTtsText;
+                                        String l = pendingTtsLang;
+                                        Context c = pendingTtsCtx;
+                                        pendingTtsText = null;
+                                        if (!dispatchAndroidTtsLocked(c, t, l)) {
+                                            notifySpeakingState(false, "");
+                                        }
                                     }
                                 }
                             } else {
                                 ttsReady = false;
+                                syncInitFailed[0] = true;
                                 pendingTtsText = null;
                                 pendingTtsLang = null;
                                 pendingTtsCtx = null;
@@ -1550,6 +1582,26 @@ public final class ColgramKolitiVoice {
                             }
                         }
                     });
+                    if (syncInitFailed[0]) {
+                        try { created.shutdown(); } catch (Throwable ignored) {}
+                        ttsEngine = null;
+                        return false;
+                    }
+                    ttsEngine = created;
+                    // Handle synchronous onInit() where listener ran before ttsEngine was assigned.
+                    if (ttsReady) {
+                        AndroidTtsProgressBridge.attach(ttsEngine);
+                        if (pendingTtsText != null) {
+                            String t = pendingTtsText;
+                            String l = pendingTtsLang;
+                            Context c = pendingTtsCtx;
+                            pendingTtsText = null;
+                            if (!dispatchAndroidTtsLocked(c, t, l)) {
+                                notifySpeakingState(false, "");
+                                return false;
+                            }
+                        }
+                    }
                     return true;
                 } catch (Throwable err) {
                     ttsReady = false;
@@ -1682,7 +1734,7 @@ public final class ColgramKolitiVoice {
 
             URL url = new URL(urlStr);
             java.net.Proxy preferredProxy = ColgramHttp.pickRelayProxy();
-            if (preferredProxy == null && ColgramDpiBypass.isBound()) {
+            if (preferredProxy == null && ColgramDpiBypass.isBound() && !ColgramConfig.isMaxAnonymityEnabled()) {
                 preferredProxy = new java.net.Proxy(java.net.Proxy.Type.SOCKS,
                         new java.net.InetSocketAddress("127.0.0.1", ColgramDpiBypass.activePort()));
             }
