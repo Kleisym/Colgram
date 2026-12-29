@@ -2476,8 +2476,7 @@ public final class ColgramGuideStageView extends View {
         capPath.addCircle(cx, cy, r, Path.Direction.CW);
         c.clipPath(capPath);
 
-        Bitmap realBmp = ColgramAeroStyler.loadKolitiAvatarBitmap(
-                getContext() != null ? getContext().getApplicationContext() : null);
+        Bitmap realBmp = getCachedRealKolitiBitmap();
         if (realBmp != null && !realBmp.isRecycled()) {
             bitmapPaint.setAlpha(255);
             bitmapPaint.setColorFilter(null);
