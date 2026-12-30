@@ -24544,6 +24544,8 @@ def main():
     inject_cg78_pin_and_proxy_patches(target_repo, eol_patch_fn=_patch_file_eol)
     from cg81_audit_fixes_patches import apply as inject_cg81_audit_fixes_patches
     inject_cg81_audit_fixes_patches(target_repo, eol_patch_fn=_patch_file_eol)
+    from cg82_antiping_server_clear_patches import apply as inject_cg82_antiping_server_clear_patches
+    inject_cg82_antiping_server_clear_patches(target_repo, eol_patch_fn=_patch_file_eol)
     _cg78_use_proxy_miss = "ProxyListActivity.java make useProxyRow toggle instant/animated and guard WARP teardown"
     if _cg78_use_proxy_miss in PATCH_MISSES:
         _pla_file = os.path.join(target_repo, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "ProxyListActivity.java")

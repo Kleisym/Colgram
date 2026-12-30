@@ -310,6 +310,9 @@ public class ColgramAntiSpamActivity extends BaseFragment {
                 boolean next = !ColgramShieldConfig.isAntiPingAutoClearServerMentionsEnabled();
                 ColgramShieldConfig.setAntiPingAutoClearServerMentionsEnabled(next);
                 ColgramNativeColemailerBridge.invalidateAntiPingCaches();
+                if (next) {
+                    ColgramNativeColemailerBridge.reconcilePendingMentionsOnConnect(currentAccount, true);
+                }
                 updateCheckRow(ctx, view, position, next, false);
                 break;
             }

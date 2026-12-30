@@ -1349,6 +1349,9 @@ public class ColgramSettingsActivity extends BaseFragment {
                 boolean val = !ColgramShieldConfig.isAntiPingAutoClearServerMentionsEnabled();
                 ColgramShieldConfig.setAntiPingAutoClearServerMentionsEnabled(val);
                 ColgramNativeColemailerBridge.invalidateAntiPingCaches();
+                if (val) {
+                    ColgramNativeColemailerBridge.reconcilePendingMentionsOnConnect(currentAccount, true);
+                }
                 if (view instanceof TextCheckCell) ((TextCheckCell) view).setChecked(val);
                 return;
             } else if (position == defenderRow) {
@@ -4022,7 +4025,7 @@ public class ColgramSettingsActivity extends BaseFragment {
                         ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_BLUE, R.drawable.msg_check_s);
                         checkCell.setColgramWrapTitle(true);
                         checkCell.setTextAndValueAndCheck("Авто-сброс серверных @упоминаний от спамеров",
-                                "Молча снимает значок «@» после отфильтрованного пинга",
+                                "Снимает спам-бейдж «@» на сервере (и в обычном Telegram) даже в Невидимке, без прочтения чата",
                                 ColgramShieldConfig.isAntiPingAutoClearServerMentionsEnabled(), true, true);
                     } else if (position == cloakEnabledRow) {
                         ColgramMenuChrome.applyCheckIcon(checkCell, ColgramMenuChrome.COLOR_VIOLET, R.drawable.settings_devices);
