@@ -532,6 +532,21 @@ def apply(repo_path: str, eol_patch_fn=None) -> bool:
         fl_path,
         [
             "            // COLGRAM_CG84_DEDUP_SIZE_GUARD = 1\n"
+            "            // COLGRAM_CG84_DEDUP_SIZE_GUARD_V2 = 1\n"
+            "            boolean colgramOnDisk = colgramExisting != null && colgramExisting.isFile() && colgramExisting.length() > 0L;\n"
+            "            if (colgramOnDisk && colgramExpectedBytes > 0L && colgramExisting.length() < colgramExpectedBytes\n"
+            "                    && !org.colgram.core.ColgramStorageIndex.isManagedModifiedFile(colgramExisting)) {\n"
+            "                colgramOnDisk = false;\n"
+            "            }\n"
+            "            // colgram-cg44-dup-if-on-disk\n"
+            "            if (org.colgram.core.ColgramTrafficSaver.isDuplicateRecentTransferIfOnDisk(\n"
+            "                    fileName, colgramExpectedBytes, System.currentTimeMillis(), colgramOnDisk)) {\n"
+            "                if (delegate != null && colgramExisting != null) {\n"
+            "                    delegate.fileDidLoaded(fileName, colgramExisting, cacheType);\n"
+            "                }\n"
+            "                return;\n"
+            "            }",
+            "            // COLGRAM_CG84_DEDUP_SIZE_GUARD = 1\n"
             "            boolean colgramOnDisk = colgramExisting != null && colgramExisting.isFile() && colgramExisting.length() > 0L\n"
             "                    && (colgramExpectedBytes <= 0L || colgramExisting.length() >= colgramExpectedBytes\n"
             "                            || org.colgram.core.ColgramStorageIndex.isManagedModifiedFile(colgramExisting));\n"
@@ -552,6 +567,7 @@ def apply(repo_path: str, eol_patch_fn=None) -> bool:
         ],
         "            // COLGRAM_CG84_DEDUP_SIZE_GUARD = 1\n"
         "            // COLGRAM_CG84_DEDUP_SIZE_GUARD_V2 = 1\n"
+        "            // COLGRAM_CG84_DEDUP_SIZE_GUARD_V3 = 1\n"
         "            boolean colgramOnDisk = colgramExisting != null && colgramExisting.isFile() && colgramExisting.length() > 0L;\n"
         "            if (colgramOnDisk && colgramExpectedBytes > 0L && colgramExisting.length() < colgramExpectedBytes\n"
         "                    && !org.colgram.core.ColgramStorageIndex.isManagedModifiedFile(colgramExisting)) {\n"
@@ -561,12 +577,12 @@ def apply(repo_path: str, eol_patch_fn=None) -> bool:
         "            if (org.colgram.core.ColgramTrafficSaver.isDuplicateRecentTransferIfOnDisk(\n"
         "                    fileName, colgramExpectedBytes, System.currentTimeMillis(), colgramOnDisk)) {\n"
         "                if (delegate != null && colgramExisting != null) {\n"
-        "                    delegate.fileDidLoaded(fileName, colgramExisting, cacheType);\n"
+        "                    delegate.fileDidLoaded(fileName, colgramExisting, parentObject, cacheType);\n"
         "                }\n"
         "                return;\n"
         "            }",
         "FileLoader verify file size & notify delegate on dedup (CG84)",
-        marker="COLGRAM_CG84_DEDUP_SIZE_GUARD_V2 = 1",
+        marker="COLGRAM_CG84_DEDUP_SIZE_GUARD_V3 = 1",
         eol_patch_fn=eol_patch_fn,
     )
 
@@ -918,6 +934,16 @@ def apply(repo_path: str, eol_patch_fn=None) -> bool:
     changed |= _patch_once(
         _tg(repo_path, "org", "telegram", "ui", "Components", "TranslateAlert2.java"),
         [
+            "        // COLGRAM_CG84_TRANSLATE_ALT_FALLBACK = 1\n"
+            "        if (!UserConfig.getInstance(currentAccount).isPremium() && org.colgram.core.ColgramPremiumConfig.isLocalTranslatorEnabled()) {\n"
+            "            translateAlt();\n"
+            "            return;\n"
+            "        }\n"
+            "        req.to_lang = normalizeLanguage(lang);\n"
+            "        reqId = ConnectionsManager.getInstance(currentAccount).sendRequest(req, (res, err) -> {\n"
+            "            AndroidUtilities.runOnUIThread(() -> {\n"
+            "                reqId = null;\n"
+            "                if (err != null && (\"TRANSLATIONS_DISABLED_ALT\".equalsIgnoreCase(err.text) || org.colgram.core.ColgramPremiumConfig.isLocalTranslatorEnabled())) {",
             "        req.to_lang = normalizeLanguage(lang);\n"
             "        reqId = ConnectionsManager.getInstance(currentAccount).sendRequest(req, (res, err) -> {\n"
             "            AndroidUtilities.runOnUIThread(() -> {\n"
@@ -925,7 +951,8 @@ def apply(repo_path: str, eol_patch_fn=None) -> bool:
             "                if (err != null && \"TRANSLATIONS_DISABLED_ALT\".equalsIgnoreCase(err.text)) {"
         ],
         "        // COLGRAM_CG84_TRANSLATE_ALT_FALLBACK = 1\n"
-        "        if (!UserConfig.getInstance(currentAccount).isPremium() && org.colgram.core.ColgramPremiumConfig.isLocalTranslatorEnabled()) {\n"
+        "        // COLGRAM_CG84_TRANSLATE_ALT_FALLBACK_V2 = 1\n"
+        "        if (!org.telegram.messenger.UserConfig.getInstance(currentAccount).isPremium() && org.colgram.core.ColgramPremiumConfig.isLocalTranslatorEnabled()) {\n"
         "            translateAlt();\n"
         "            return;\n"
         "        }\n"
@@ -935,7 +962,7 @@ def apply(repo_path: str, eol_patch_fn=None) -> bool:
         "                reqId = null;\n"
         "                if (err != null && (\"TRANSLATIONS_DISABLED_ALT\".equalsIgnoreCase(err.text) || org.colgram.core.ColgramPremiumConfig.isLocalTranslatorEnabled())) {",
         "TranslateAlert2 short-circuit & fallback TL_messages_translateText to translateAlt (CG84)",
-        marker="COLGRAM_CG84_TRANSLATE_ALT_FALLBACK = 1",
+        marker="COLGRAM_CG84_TRANSLATE_ALT_FALLBACK_V2 = 1",
         eol_patch_fn=eol_patch_fn,
     )
     changed |= _patch_once(

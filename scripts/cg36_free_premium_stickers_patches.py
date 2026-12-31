@@ -438,9 +438,9 @@ _SEND_MESSAGES_HELPER_PIPELINE = """\
             return;
         }
         AndroidUtilities.runOnUIThread(() -> {
-            if (effectId != 0L) {
+            if (effectId != 0L && uploadedDoc instanceof TLRPC.TL_document) {
                 SendMessageParams params = SendMessageParams.of(
-                        uploadedDoc, null, null, peer, replyToMsg, replyToTopMsg,
+                        (TLRPC.TL_document) uploadedDoc, null, null, peer, replyToMsg, replyToTopMsg,
                         null, null, null, null, notify, scheduleDate, scheduleRepeatPeriod,
                         0, null, sendAnimationData, false);
                 params.replyToStoryItem = storyItem;
