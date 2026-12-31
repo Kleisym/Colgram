@@ -84,8 +84,9 @@ class TestCg83Contracts(unittest.TestCase):
         self.assertIn("colgram-cg83-mark-failed-chat-change", il)
 
         fl = _read(TG_SRC / "org/telegram/messenger/FileLoader.java")
-        self.assertIn("colgram-cg83-peer-avatar-cache-dir", fl)
+        self.assertIn("colgram-cg83-peer-avatar-cache-dir-v2", fl)
         self.assertIn("imageLocation.photoPeer != null", fl)
+        self.assertNotIn("imageLocation.location instanceof TLRPC.TL_inputPeerPhotoFileLocation", fl)
 
         pq = _read(TG_SRC / "org/telegram/messenger/FileLoaderPriorityQueue.java")
         self.assertIn("colgram-cg83-avatar-fifo-no-preempt", pq)
@@ -93,13 +94,15 @@ class TestCg83Contracts(unittest.TestCase):
         flo = _read(TG_SRC / "org/telegram/messenger/FileLoadOperation.java")
         for marker in (
             "colgram-cg83-small-download-stall-watchdog",
-            "colgram-cg83-recover-zero-dc-avatar",
+            "colgram-cg83-recover-zero-dc-avatar-v2",
             "colgram-cg83-slow-net-params-cap",
             "colgram-cg83-slow-net-byte-budget",
             "colgramArmStallWatchdog();",
             "colgramCancelStallWatchdog();",
         ):
             self.assertIn(marker, flo)
+        self.assertNotIn("imageLocation.location instanceof TLRPC.TL_inputPeerPhotoFileLocation", flo)
+        self.assertIn("datacenterId == 0 && location instanceof TLRPC.TL_inputPeerPhotoFileLocation", flo)
 
         frc = _read(TG_SRC / "org/telegram/messenger/FileRefController.java")
         for marker in (

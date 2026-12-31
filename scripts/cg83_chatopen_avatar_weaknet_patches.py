@@ -489,16 +489,20 @@ def _patch_avatar_pipeline(repo_path: str, eol_patch_fn=None) -> int:
     if _patch_once(
         fl_path,
         [
+            "        // colgram-cg83-peer-avatar-cache-dir\n"
+            "        if (cacheType == 0 && (imageLocation.isEncrypted() || imageLocation.photoSize != null && imageLocation.getSize() == 0 || imageLocation.photoPeer != null || imageLocation.location instanceof TLRPC.TL_inputPeerPhotoFileLocation)) {\n"
+            "            cacheType = 1;\n"
+            "        }",
             "        if (cacheType == 0 && (imageLocation.isEncrypted() || imageLocation.photoSize != null && imageLocation.getSize() == 0)) {\n"
             "            cacheType = 1;\n"
             "        }",
         ],
-        "        // colgram-cg83-peer-avatar-cache-dir\n"
-        "        if (cacheType == 0 && (imageLocation.isEncrypted() || imageLocation.photoSize != null && imageLocation.getSize() == 0 || imageLocation.photoPeer != null || imageLocation.location instanceof TLRPC.TL_inputPeerPhotoFileLocation)) {\n"
+        "        // colgram-cg83-peer-avatar-cache-dir-v2\n"
+        "        if (cacheType == 0 && (imageLocation.isEncrypted() || imageLocation.photoSize != null && imageLocation.getSize() == 0 || imageLocation.photoPeer != null)) {\n"
         "            cacheType = 1;\n"
         "        }",
         "FileLoader.loadFile promote peer avatars to cacheType=1 (CG83)",
-        marker="colgram-cg83-peer-avatar-cache-dir",
+        marker="colgram-cg83-peer-avatar-cache-dir-v2",
         eol_patch_fn=eol_patch_fn,
     ):
         changed += 1
@@ -591,40 +595,47 @@ def _patch_avatar_pipeline(repo_path: str, eol_patch_fn=None) -> int:
     if _patch_once(
         flo_path,
         [
+            "        // colgram-cg83-recover-zero-dc-avatar\n"
+            "        if (datacenterId == 0 && imageLocation.location instanceof TLRPC.TL_inputPeerPhotoFileLocation && imageLocation.photoPeer != null) {",
             "        initialDatacenterId = datacenterId = imageLocation.dc_id;\n"
             "        currentType = ConnectionsManager.FileTypePhoto;",
         ],
-        "        initialDatacenterId = datacenterId = imageLocation.dc_id;\n"
-        "        // colgram-cg83-recover-zero-dc-avatar\n"
-        "        if (datacenterId == 0 && imageLocation.location instanceof TLRPC.TL_inputPeerPhotoFileLocation && imageLocation.photoPeer != null) {\n"
-        "            try {\n"
-        "                TLRPC.InputPeer colgramPeer = imageLocation.photoPeer;\n"
-        "                boolean colgramBig = imageLocation.photoPeerType == ImageLocation.TYPE_BIG;\n"
-        "                MessagesController colgramMc = MessagesController.getInstance(currentAccount);\n"
-        "                long colgramUid = colgramPeer instanceof TLRPC.TL_inputPeerSelf ? UserConfig.getInstance(currentAccount).getClientUserId() : colgramPeer.user_id;\n"
-        "                int colgramLiveDc = 0;\n"
-        "                if (colgramUid != 0) {\n"
-        "                    TLRPC.User colgramU = colgramMc.getUser(colgramUid);\n"
-        "                    if (colgramU != null && colgramU.photo != null && !(colgramU.photo instanceof TLRPC.TL_userProfilePhotoEmpty)) {\n"
-        "                        colgramLiveDc = colgramU.photo.dc_id != 0 ? colgramU.photo.dc_id : ((colgramBig ? colgramU.photo.photo_big : colgramU.photo.photo_small) != null ? (colgramBig ? colgramU.photo.photo_big : colgramU.photo.photo_small).dc_id : 0);\n"
-        "                    }\n"
-        "                } else {\n"
-        "                    long colgramCid = colgramPeer.channel_id != 0 ? colgramPeer.channel_id : colgramPeer.chat_id;\n"
-        "                    if (colgramCid != 0) {\n"
-        "                        TLRPC.Chat colgramC = colgramMc.getChat(colgramCid);\n"
-        "                        if (colgramC != null && colgramC.photo != null && !(colgramC.photo instanceof TLRPC.TL_chatPhotoEmpty)) {\n"
-        "                            colgramLiveDc = colgramC.photo.dc_id != 0 ? colgramC.photo.dc_id : ((colgramBig ? colgramC.photo.photo_big : colgramC.photo.photo_small) != null ? (colgramBig ? colgramC.photo.photo_big : colgramC.photo.photo_small).dc_id : 0);\n"
-        "                        }\n"
-        "                    }\n"
-        "                }\n"
-        "                if (colgramLiveDc > 0) {\n"
-        "                    initialDatacenterId = datacenterId = colgramLiveDc;\n"
-        "                }\n"
-        "            } catch (Throwable ignored) {}\n"
-        "        }\n"
-        "        currentType = ConnectionsManager.FileTypePhoto;",
+        "        // colgram-cg83-recover-zero-dc-avatar-v2\n"
+        "        if (datacenterId == 0 && location instanceof TLRPC.TL_inputPeerPhotoFileLocation && imageLocation.photoPeer != null) {"
+        if "colgram-cg83-recover-zero-dc-avatar\n" in _read_norm(flo_path)[0]
+        else (
+            "        initialDatacenterId = datacenterId = imageLocation.dc_id;\n"
+            "        // colgram-cg83-recover-zero-dc-avatar-v2\n"
+            "        if (datacenterId == 0 && location instanceof TLRPC.TL_inputPeerPhotoFileLocation && imageLocation.photoPeer != null) {\n"
+            "            try {\n"
+            "                TLRPC.InputPeer colgramPeer = imageLocation.photoPeer;\n"
+            "                boolean colgramBig = imageLocation.photoPeerType == ImageLocation.TYPE_BIG;\n"
+            "                MessagesController colgramMc = MessagesController.getInstance(currentAccount);\n"
+            "                long colgramUid = colgramPeer instanceof TLRPC.TL_inputPeerSelf ? UserConfig.getInstance(currentAccount).getClientUserId() : colgramPeer.user_id;\n"
+            "                int colgramLiveDc = 0;\n"
+            "                if (colgramUid != 0) {\n"
+            "                    TLRPC.User colgramU = colgramMc.getUser(colgramUid);\n"
+            "                    if (colgramU != null && colgramU.photo != null && !(colgramU.photo instanceof TLRPC.TL_userProfilePhotoEmpty)) {\n"
+            "                        colgramLiveDc = colgramU.photo.dc_id != 0 ? colgramU.photo.dc_id : ((colgramBig ? colgramU.photo.photo_big : colgramU.photo.photo_small) != null ? (colgramBig ? colgramU.photo.photo_big : colgramU.photo.photo_small).dc_id : 0);\n"
+            "                    }\n"
+            "                } else {\n"
+            "                    long colgramCid = colgramPeer.channel_id != 0 ? colgramPeer.channel_id : colgramPeer.chat_id;\n"
+            "                    if (colgramCid != 0) {\n"
+            "                        TLRPC.Chat colgramC = colgramMc.getChat(colgramCid);\n"
+            "                        if (colgramC != null && colgramC.photo != null && !(colgramC.photo instanceof TLRPC.TL_chatPhotoEmpty)) {\n"
+            "                            colgramLiveDc = colgramC.photo.dc_id != 0 ? colgramC.photo.dc_id : ((colgramBig ? colgramC.photo.photo_big : colgramC.photo.photo_small) != null ? (colgramBig ? colgramC.photo.photo_big : colgramC.photo.photo_small).dc_id : 0);\n"
+            "                        }\n"
+            "                    }\n"
+            "                }\n"
+            "                if (colgramLiveDc > 0) {\n"
+            "                    initialDatacenterId = datacenterId = colgramLiveDc;\n"
+            "                }\n"
+            "            } catch (Throwable ignored) {}\n"
+            "        }\n"
+            "        currentType = ConnectionsManager.FileTypePhoto;"
+        ),
         "FileLoadOperation recover zero datacenterId from live peer photo (CG83)",
-        marker="colgram-cg83-recover-zero-dc-avatar",
+        marker="colgram-cg83-recover-zero-dc-avatar-v2",
         eol_patch_fn=eol_patch_fn,
     ):
         changed += 1
