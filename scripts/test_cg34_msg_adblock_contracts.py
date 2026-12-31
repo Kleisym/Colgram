@@ -663,6 +663,21 @@ class Cg34MsgAdblockContractsTest(unittest.TestCase):
                         "",
                         1,
                     )
+                if rel == TARGET_RELS[2]:
+                    norm = norm.replace(
+                        "        // colgram-cg34-flush-mentions-check\n"
+                        "        if (!org.colgram.core.ColgramLocalReadStore.hasPendingWatermarks(ApplicationLoader.applicationContext, currentAccount)\n"
+                        "                && !org.colgram.core.ColgramLocalReadStore.hasPendingMentionReads(ApplicationLoader.applicationContext, currentAccount)\n"
+                        "                && !org.colgram.core.ColgramLocalReadStore.hasPendingReactionReads(ApplicationLoader.applicationContext, currentAccount)) { // COLGRAM_CG85_FLUSH_REACT_CHECK = 1\n"
+                        "            return;\n"
+                        "        }",
+                        "        // colgram-cg34-flush-mentions-check\n"
+                        "        if (!org.colgram.core.ColgramLocalReadStore.hasPendingWatermarks(ApplicationLoader.applicationContext, currentAccount)\n"
+                        "                && !org.colgram.core.ColgramLocalReadStore.hasPendingMentionReads(ApplicationLoader.applicationContext, currentAccount)) {\n"
+                        "            return;\n"
+                        "        }",
+                        1,
+                    )
                 if rel == TARGET_RELS[5]:
                     norm = norm.replace(
                         "                    // COLGRAM_CG81_EMPTY_MENTION_CLAMP = 1\n"

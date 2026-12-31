@@ -24553,6 +24553,8 @@ def main():
     inject_cg83_chatopen_avatar_weaknet_patches(target_repo, eol_patch_fn=_patch_file_eol)
     from cg84_newyear_fullstack_patches import apply as inject_cg84_newyear_fullstack_patches
     inject_cg84_newyear_fullstack_patches(target_repo, eol_patch_fn=_patch_file_eol)
+    from cg85_reaction_mention_read_persist_patches import apply as inject_cg85_reaction_mention_read_persist_patches
+    inject_cg85_reaction_mention_read_persist_patches(target_repo, eol_patch_fn=_patch_file_eol)
     _cg78_use_proxy_miss = "ProxyListActivity.java make useProxyRow toggle instant/animated and guard WARP teardown"
     if _cg78_use_proxy_miss in PATCH_MISSES:
         _pla_file = os.path.join(target_repo, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "ProxyListActivity.java")

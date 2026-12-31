@@ -11,11 +11,12 @@ Implements 3 pillars across Telegram-Src idempotently (2-pass safe on fresh & pa
 import os
 
 
-def _eol_replace(path: str, old: str, new: str, label: str, eol_patch_fn, marker: str = "") -> None:
+def _eol_replace(path: str, old: str, new: str, label: str, eol_patch_fn, marker="") -> None:
     if os.path.isfile(path):
         with open(path, "r", encoding="utf-8", errors="ignore", newline="") as fh:
             norm = fh.read().replace("\r\n", "\n")
-        if (marker and marker in norm) or new in norm:
+        markers = (marker,) if isinstance(marker, str) else tuple(marker or ())
+        if any(m and m in norm for m in markers) or new in norm:
             return
     eol_patch_fn(path, old, new, label)
 
@@ -1329,7 +1330,10 @@ def _patch_pillar3_local_read_watermark(repo_path: str, eol_patch_fn) -> None:
         ),
         "MessagesController.processLoadedDialogs clamp synced dialog against local watermark",
         eol_patch_fn,
-        marker="colgramClampDialogLocalRead(d);\n                new_dialogs_dict.put(d.id, d);",
+        marker=(
+            "colgramClampDialogLocalRead(d);\n                new_dialogs_dict.put(d.id, d);",
+            "COLGRAM_CG85_LOADED_DLGS_CACHE_GUARD = 1",
+        ),
     )
     _eol_replace(
         mc_path,
@@ -1346,7 +1350,10 @@ def _patch_pillar3_local_read_watermark(repo_path: str, eol_patch_fn) -> None:
         ),
         "MessagesController.processLoadedDialogs clamp before dialogs_dict.put",
         eol_patch_fn,
-        marker="colgramClampDialogLocalRead(value);\n                    if (currentDialog == null) {",
+        marker=(
+            "colgramClampDialogLocalRead(value);\n                    if (currentDialog == null) {",
+            "COLGRAM_CG85_LOADED_DLGS_UI_NO_CLEAR = 1",
+        ),
     )
     _eol_replace(
         mc_path,

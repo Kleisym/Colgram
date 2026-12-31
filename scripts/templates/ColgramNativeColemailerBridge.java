@@ -5560,9 +5560,10 @@ public final class ColgramNativeColemailerBridge {
 
     private static void fetchMentionsPage(int account, long dialogId, TLRPC.InputPeer peer,
                                           int offsetId, int page, int totalScanned, int totalCleared, int totalLeads,
-                                          boolean silent, boolean userInitiated, int knownServerCount) {
+                                          boolean silent, boolean userInitiated, int knownServerCount,
+                                          int totalLocallyRead) {
         if (page >= 10) {
-            finishClearPings(account, dialogId, totalScanned, totalCleared, totalLeads, silent, userInitiated, true, knownServerCount);
+            finishClearPings(account, dialogId, totalScanned, totalCleared, totalLeads, silent, userInitiated, true, knownServerCount, totalLocallyRead);
             return;
         }
         TLRPC.TL_messages_getUnreadMentions req = new TLRPC.TL_messages_getUnreadMentions();
@@ -5594,7 +5595,7 @@ public final class ColgramNativeColemailerBridge {
                 }
                 ColgramColemailerEngine.getInstance().recordPingRpc(
                         dialogId, "unread_mentions_done", true, "cleared=" + totalCleared);
-                finishClearPings(account, dialogId, totalScanned, totalCleared, totalLeads, silent, userInitiated, false, effServerTotal);
+                finishClearPings(account, dialogId, totalScanned, totalCleared, totalLeads, silent, userInitiated, false, effServerTotal, totalLocallyRead);
                 return;
             }
 
@@ -5605,6 +5606,7 @@ public final class ColgramNativeColemailerBridge {
             ArrayList<Integer> spamIds = new ArrayList<>();
             ArrayList<Integer> serverClearIds = new ArrayList<>();
             int leadsInPage = 0;
+            int locallyReadNonSpamInPage = 0;
             int minId = Integer.MAX_VALUE;
             ColgramColemailerEngine engine = ColgramColemailerEngine.getInstance();
             int participants = getGroupParticipantsCount(account, dialogId);
@@ -5613,16 +5615,23 @@ public final class ColgramNativeColemailerBridge {
             for (TLRPC.Message m : res.messages) {
                 if (m == null) continue;
                 if (m.id < minId) minId = m.id;
+                boolean isLocallyRead = ColgramLocalReadStore.isMentionLocallyRead(
+                        ApplicationLoader.applicationContext, account, dialogId, m.id);
                 long sender = m.from_id != null ? MessageObject.getPeerId(m.from_id) : 0L;
                 boolean isContactOrWl = sender != 0 && (isUserContact(account, sender) || engine.isWhitelisted(sender));
                 if (m.action instanceof TLRPC.TL_messageActionPinMessage) {
+                    boolean pinSpam = false;
                     if (!isContactOrWl && ColgramShieldConfig.isAntiPingStrangersBigGroupsEnabled()
                             && participants >= 50 && isDialogMuted(account, dialogId)
                             && !(sender > 0L && ColgramSpamGuard.hasRecentInteraction(sender, pageNowMs))) {
                         spamIds.add(m.id);
+                        pinSpam = true;
                         if (ColgramShieldConfig.isAntiPingAutoClearServerMentionsEnabled()) {
                             serverClearIds.add(m.id);
                         }
+                    }
+                    if (!pinSpam && isLocallyRead) {
+                        locallyReadNonSpamInPage++;
                     }
                     continue;
                 }
@@ -5681,12 +5690,16 @@ public final class ColgramNativeColemailerBridge {
                     }
                 } finally {
                     m.mentioned = markedSpamInPage ? false : origMentioned;
+                    if (!markedSpamInPage && isLocallyRead) {
+                        locallyReadNonSpamInPage++;
+                    }
                 }
             }
 
             final int nextScanned = totalScanned + res.messages.size();
             final int nextCleared = totalCleared + spamIds.size();
             final int nextLeads = totalLeads + leadsInPage;
+            final int nextLocallyRead = totalLocallyRead + locallyReadNonSpamInPage;
 
             if (!spamIds.isEmpty()) {
                 ColgramShieldConfig.init(ApplicationLoader.applicationContext);
@@ -5707,8 +5720,12 @@ public final class ColgramNativeColemailerBridge {
                     }
                 }
                 if (ms != null && effServerTotal > 0) {
-                    int pageRemaining = Math.max(0, effServerTotal - nextCleared);
-                    ms.resetMentionsCount(dialogId, 0, pageRemaining);
+                    int pageServerRemaining = Math.max(0, effServerTotal - nextCleared);
+                    int pageLocalRemaining = Math.max(0, effServerTotal - nextCleared - nextLocallyRead);
+                    int pageClamped = ColgramLocalReadStore.clampServerUnreadMentionsCount(
+                            ApplicationLoader.applicationContext, account, dialogId,
+                            pageServerRemaining, 0, pageLocalRemaining, true, false);
+                    ms.resetMentionsCount(dialogId, 0, pageClamped);
                 }
                 List<Integer> idsToMarkServer = (ghostOn && !userInitiated) ? serverClearIds : spamIds;
                 // CG82: When auto-clear is ON, clear spam @ badges on Telegram's server even under Ghost Online;
@@ -5719,28 +5736,42 @@ public final class ColgramNativeColemailerBridge {
             }
 
             if (res.messages.size() < 100 || minId == Integer.MAX_VALUE) {
-                finishClearPings(account, dialogId, nextScanned, nextCleared, nextLeads, silent, userInitiated, false, effServerTotal);
+                finishClearPings(account, dialogId, nextScanned, nextCleared, nextLeads, silent, userInitiated, false, effServerTotal, nextLocallyRead);
             } else {
                 final int nextOffset = minId;
                 AndroidUtilities.runOnUIThread(() ->
-                        fetchMentionsPage(account, dialogId, peer, nextOffset, page + 1, nextScanned, nextCleared, nextLeads, silent, userInitiated, effServerTotal), 250L);
+                        fetchMentionsPage(account, dialogId, peer, nextOffset, page + 1, nextScanned, nextCleared, nextLeads, silent, userInitiated, effServerTotal, nextLocallyRead), 250L);
             }
         });
     }
 
+    private static void fetchMentionsPage(int account, long dialogId, TLRPC.InputPeer peer,
+                                          int offsetId, int page, int totalScanned, int totalCleared, int totalLeads,
+                                          boolean silent, boolean userInitiated, int knownServerCount) {
+        fetchMentionsPage(account, dialogId, peer, offsetId, page, totalScanned, totalCleared, totalLeads,
+                silent, userInitiated, knownServerCount, 0);
+    }
+
     private static void finishClearPings(int account, long dialogId, int scanned, int cleared, int leads,
-                                         boolean silent, boolean userInitiated, boolean truncated, int serverTotalCount) {
+                                         boolean silent, boolean userInitiated, boolean truncated, int serverTotalCount,
+                                         int locallyReadNonSpam) {
         AndroidUtilities.runOnUIThread(() -> {
-            int remaining = !truncated
+            int serverRemaining = !truncated
                     ? Math.max(0, scanned - cleared)
                     : (serverTotalCount > 0 ? Math.max(0, serverTotalCount - cleared) : -1);
-            if (remaining >= 0) {
+            int localRemaining = !truncated
+                    ? Math.max(0, scanned - cleared - locallyReadNonSpam)
+                    : (serverTotalCount > 0 ? Math.max(0, serverTotalCount - cleared - locallyReadNonSpam) : -1);
+            if (localRemaining >= 0) {
+                int clampedLocalRemaining = ColgramLocalReadStore.clampServerUnreadMentionsCount(
+                        ApplicationLoader.applicationContext, account, dialogId,
+                        Math.max(0, serverRemaining), 0, localRemaining, truncated, false);
                 MessagesStorage ms = MessagesStorage.getInstance(account);
                 if (ms != null) {
-                    ms.resetMentionsCount(dialogId, 0, remaining);
+                    ms.resetMentionsCount(dialogId, 0, clampedLocalRemaining);
                 }
             }
-            boolean allCleared = !truncated && leads == 0
+            boolean allCleared = !truncated && leads == 0 && locallyReadNonSpam == 0
                     && ((cleared >= scanned && scanned > 0) || (scanned == 0 && serverTotalCount > 0));
             if (allCleared) {
                 ColgramShieldConfig.init(ApplicationLoader.applicationContext);
@@ -5750,11 +5781,11 @@ public final class ColgramNativeColemailerBridge {
                             MessagesController.getInstance(account).markMentionsAsRead(dialogId, 0));
                     clearServerUnreadMentions(account, dialogId);
                 }
-            } else if (!truncated && remaining >= 0) {
-                if (remaining == 0) {
+            } else if (!truncated && serverRemaining >= 0) {
+                if (serverRemaining == 0) {
                     clearServerUnreadMentions(account, dialogId);
                 } else {
-                    recordServerUnreadMentions(account, dialogId, remaining);
+                    recordServerUnreadMentions(account, dialogId, serverRemaining);
                 }
             }
             if (!silent || cleared > 0) {
@@ -5766,6 +5797,11 @@ public final class ColgramNativeColemailerBridge {
                         cleared > 0 ? ColgramMenuChrome.COLOR_EMERALD : ColgramMenuChrome.COLOR_CYAN);
             }
         });
+    }
+
+    private static void finishClearPings(int account, long dialogId, int scanned, int cleared, int leads,
+                                         boolean silent, boolean userInitiated, boolean truncated, int serverTotalCount) {
+        finishClearPings(account, dialogId, scanned, cleared, leads, silent, userInitiated, truncated, serverTotalCount, 0);
     }
 
     private static void showPingDiagnostic(int account, long dialogId, MessageObject replyObj, String inlineArg) {

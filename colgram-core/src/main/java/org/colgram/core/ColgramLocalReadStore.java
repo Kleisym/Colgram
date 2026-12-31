@@ -10,7 +10,9 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -31,8 +33,17 @@ public final class ColgramLocalReadStore {
     private static final String KEY_POLL_PREFIX = "pwm_";
     private static final String KEY_STORY_PREFIX = "swm_";
     private static final String KEY_CONTENT_IDS_PREFIX = "cids_";
+    private static final String KEY_REACT_SUPPRESSED_PREFIX = "rsc_";
+    private static final String KEY_TOPIC_REACT_SUPPRESSED_PREFIX = "trsc_";
+    private static final String KEY_REACT_ALL_TIME_PREFIX = "rat_";
+    private static final String KEY_TOPIC_REACT_ALL_TIME_PREFIX = "trat_";
+    private static final String KEY_REACT_MSG_DATES_PREFIX = "rmd_";
+    private static final String KEY_POLL_SUPPRESSED_PREFIX = "psc_";
+    private static final String KEY_TOPIC_POLL_SUPPRESSED_PREFIX = "tpsc_";
+    private static final String KEY_TOPIC_MENTION_WM_PREFIX = "tmwm_";
     public static final int MAX_READ_MENTION_IDS_PER_DIALOG = 1024;
     public static final int MAX_READ_CONTENT_IDS_PER_DIALOG = 512;
+    public static final int MAX_READ_REACTION_MSGS_PER_DIALOG = 512;
     public static final long PERSIST_DEBOUNCE_MS = 5_000L;
     private static final Object LOCK = new Object();
 
@@ -54,6 +65,28 @@ public final class ColgramLocalReadStore {
             new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Integer, ConcurrentHashMap<Long, TreeSet<Integer>>> READ_CONTENT_IDS =
             new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Integer, ConcurrentHashMap<Long, Integer>> REACTION_SUPPRESSED_COUNTS =
+            new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Integer, ConcurrentHashMap<Long, ConcurrentHashMap<Long, Integer>>> TOPIC_REACTION_SUPPRESSED_COUNTS =
+            new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Integer, ConcurrentHashMap<Long, Integer>> REACTION_READ_ALL_TIME =
+            new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Integer, ConcurrentHashMap<Long, ConcurrentHashMap<Long, Integer>>> TOPIC_REACTION_READ_ALL_TIME =
+            new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Integer, ConcurrentHashMap<Long, TreeMap<Integer, Integer>>> READ_REACTION_MSG_DATES =
+            new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Integer, ConcurrentHashMap<Long, Integer>> POLL_VOTE_SUPPRESSED_COUNTS =
+            new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Integer, ConcurrentHashMap<Long, ConcurrentHashMap<Long, Integer>>> TOPIC_POLL_VOTE_SUPPRESSED_COUNTS =
+            new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Integer, ConcurrentHashMap<Long, ConcurrentHashMap<Long, Integer>>> TOPIC_MENTION_WATERMARKS =
+            new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, Integer> SERVER_UNREAD_REACTIONS =
+            new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, Integer> SERVER_UNREAD_POLL_VOTES =
+            new ConcurrentHashMap<>();
+    private static final WeakHashMap<Object, Boolean> CLAMPED_DIALOG_OBJECTS =
+            new WeakHashMap<>();
 
     private static final Object PENDING_REMOVE = new Object();
     private static final LinkedHashMap<String, Object> PENDING_PREF_OPS = new LinkedHashMap<>();
@@ -109,7 +142,15 @@ public final class ColgramLocalReadStore {
                 || !REACTION_WATERMARKS.isEmpty()
                 || !POLL_VOTE_WATERMARKS.isEmpty()
                 || !STORY_WATERMARKS.isEmpty()
-                || !READ_CONTENT_IDS.isEmpty();
+                || !READ_CONTENT_IDS.isEmpty()
+                || !REACTION_SUPPRESSED_COUNTS.isEmpty()
+                || !TOPIC_REACTION_SUPPRESSED_COUNTS.isEmpty()
+                || !REACTION_READ_ALL_TIME.isEmpty()
+                || !TOPIC_REACTION_READ_ALL_TIME.isEmpty()
+                || !READ_REACTION_MSG_DATES.isEmpty()
+                || !POLL_VOTE_SUPPRESSED_COUNTS.isEmpty()
+                || !TOPIC_POLL_VOTE_SUPPRESSED_COUNTS.isEmpty()
+                || !TOPIC_MENTION_WATERMARKS.isEmpty();
     }
 
     private static void scheduleDebouncedFlushLocked() {
@@ -353,6 +394,32 @@ public final class ColgramLocalReadStore {
                                                 (String) v, MAX_READ_CONTENT_IDS_PER_DIALOG);
                                     }
                                 } catch (Throwable ignored) {}
+                            } else if (k.startsWith(KEY_REACT_SUPPRESSED_PREFIX)) {
+                                loadDialogWatermarkEntryLocked(REACTION_SUPPRESSED_COUNTS, KEY_REACT_SUPPRESSED_PREFIX, k, v, false);
+                            } else if (k.startsWith(KEY_TOPIC_REACT_SUPPRESSED_PREFIX)) {
+                                loadTopicWatermarkEntryLocked(TOPIC_REACTION_SUPPRESSED_COUNTS, KEY_TOPIC_REACT_SUPPRESSED_PREFIX, k, v, false);
+                            } else if (k.startsWith(KEY_REACT_ALL_TIME_PREFIX)) {
+                                loadDialogWatermarkEntryLocked(REACTION_READ_ALL_TIME, KEY_REACT_ALL_TIME_PREFIX, k, v, false);
+                            } else if (k.startsWith(KEY_TOPIC_REACT_ALL_TIME_PREFIX)) {
+                                loadTopicWatermarkEntryLocked(TOPIC_REACTION_READ_ALL_TIME, KEY_TOPIC_REACT_ALL_TIME_PREFIX, k, v, false);
+                            } else if (k.startsWith(KEY_REACT_MSG_DATES_PREFIX)) {
+                                int sep = k.indexOf('_', KEY_REACT_MSG_DATES_PREFIX.length());
+                                if (sep <= KEY_REACT_MSG_DATES_PREFIX.length() || sep + 1 >= k.length() || !(v instanceof String)) {
+                                    continue;
+                                }
+                                try {
+                                    int account = Integer.parseInt(k.substring(KEY_REACT_MSG_DATES_PREFIX.length(), sep));
+                                    long dialogId = Long.parseLong(k.substring(sep + 1));
+                                    if (dialogId != 0L) {
+                                        mergeReactionMsgDatesFromCsvLocked(account, dialogId, (String) v);
+                                    }
+                                } catch (Throwable ignored) {}
+                            } else if (k.startsWith(KEY_POLL_SUPPRESSED_PREFIX)) {
+                                loadDialogWatermarkEntryLocked(POLL_VOTE_SUPPRESSED_COUNTS, KEY_POLL_SUPPRESSED_PREFIX, k, v, false);
+                            } else if (k.startsWith(KEY_TOPIC_POLL_SUPPRESSED_PREFIX)) {
+                                loadTopicWatermarkEntryLocked(TOPIC_POLL_VOTE_SUPPRESSED_COUNTS, KEY_TOPIC_POLL_SUPPRESSED_PREFIX, k, v, false);
+                            } else if (k.startsWith(KEY_TOPIC_MENTION_WM_PREFIX)) {
+                                loadTopicWatermarkEntryLocked(TOPIC_MENTION_WATERMARKS, KEY_TOPIC_MENTION_WM_PREFIX, k, v, true);
                             }
                         }
                     }
@@ -401,6 +468,221 @@ public final class ColgramLocalReadStore {
         } catch (Throwable ignored) {}
     }
 
+    private static void loadTopicWatermarkEntryLocked(
+            ConcurrentHashMap<Integer, ConcurrentHashMap<Long, ConcurrentHashMap<Long, Integer>>> store,
+            String prefix,
+            String key,
+            Object value,
+            boolean allowMaxValue) {
+        int pLen = prefix.length();
+        int sep1 = key.indexOf('_', pLen);
+        int sep2 = sep1 >= 0 ? key.indexOf('_', sep1 + 1) : -1;
+        if (sep1 <= pLen || sep2 <= sep1 + 1 || sep2 + 1 >= key.length() || !(value instanceof Number)) {
+            return;
+        }
+        int maxId = ((Number) value).intValue();
+        if (maxId <= 0 || (!allowMaxValue && maxId == Integer.MAX_VALUE)) {
+            return;
+        }
+        try {
+            int account = Integer.parseInt(key.substring(pLen, sep1));
+            long dialogId = Long.parseLong(key.substring(sep1 + 1, sep2));
+            long topicId = Long.parseLong(key.substring(sep2 + 1));
+            if (dialogId != 0L && topicId != 0L) {
+                mergeTopicMapValueLocked(store, account, dialogId, topicId, maxId);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static void mergeReactionMsgDatesFromCsvLocked(int account, long dialogId, String csv) {
+        if (csv == null || csv.isEmpty()) {
+            return;
+        }
+        ConcurrentHashMap<Long, TreeMap<Integer, Integer>> accMap =
+                READ_REACTION_MSG_DATES.computeIfAbsent(account, k -> new ConcurrentHashMap<>());
+        TreeMap<Integer, Integer> map = accMap.computeIfAbsent(dialogId, k -> new TreeMap<>());
+        String[] parts = csv.split(",");
+        for (String part : parts) {
+            if (part == null || part.isEmpty()) continue;
+            int colon = part.indexOf(':');
+            if (colon <= 0 || colon + 1 >= part.length()) continue;
+            try {
+                int msgId = Integer.parseInt(part.substring(0, colon).trim());
+                int dateSec = Integer.parseInt(part.substring(colon + 1).trim());
+                if (msgId > 0 && dateSec > 0) {
+                    Integer prev = map.get(msgId);
+                    if (prev == null || dateSec > prev) {
+                        map.put(msgId, dateSec);
+                    }
+                }
+            } catch (NumberFormatException ignored) {}
+        }
+        while (map.size() > MAX_READ_REACTION_MSGS_PER_DIALOG) {
+            map.pollFirstEntry();
+        }
+        if (map.isEmpty()) {
+            accMap.remove(dialogId, map);
+            if (accMap.isEmpty()) {
+                READ_REACTION_MSG_DATES.remove(account, accMap);
+            }
+        }
+    }
+
+    private static String serializeReactionMsgDatesLocked(TreeMap<Integer, Integer> map) {
+        if (map == null || map.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder(map.size() * 16);
+        boolean first = true;
+        for (Map.Entry<Integer, Integer> e : map.entrySet()) {
+            if (e.getKey() == null || e.getKey() <= 0 || e.getValue() == null || e.getValue() <= 0) continue;
+            if (!first) sb.append(',');
+            sb.append(e.getKey().intValue()).append(':').append(e.getValue().intValue());
+            first = false;
+        }
+        return sb.toString();
+    }
+
+    private static String resolveMergedReactionMsgDatesCsvLocked(String key, String fallbackCsv) {
+        int sep = key.indexOf('_', KEY_REACT_MSG_DATES_PREFIX.length());
+        if (sep <= KEY_REACT_MSG_DATES_PREFIX.length() || sep + 1 >= key.length()) {
+            return fallbackCsv;
+        }
+        try {
+            int account = Integer.parseInt(key.substring(KEY_REACT_MSG_DATES_PREFIX.length(), sep));
+            long dialogId = Long.parseLong(key.substring(sep + 1));
+            ConcurrentHashMap<Long, TreeMap<Integer, Integer>> accMap = READ_REACTION_MSG_DATES.get(account);
+            TreeMap<Integer, Integer> map = accMap != null ? accMap.get(dialogId) : null;
+            if (map == null || map.isEmpty()) {
+                return "";
+            }
+            return serializeReactionMsgDatesLocked(map);
+        } catch (Throwable ignored) {
+            return fallbackCsv;
+        }
+    }
+
+    private static boolean mergeTopicMapValueLocked(
+            ConcurrentHashMap<Integer, ConcurrentHashMap<Long, ConcurrentHashMap<Long, Integer>>> store,
+            int account,
+            long dialogId,
+            long topicId,
+            int value) {
+        if (dialogId == 0L || topicId == 0L || value <= 0) {
+            return false;
+        }
+        ConcurrentHashMap<Long, ConcurrentHashMap<Long, Integer>> accMap =
+                store.computeIfAbsent(account, k -> new ConcurrentHashMap<>());
+        ConcurrentHashMap<Long, Integer> topicMap =
+                accMap.computeIfAbsent(dialogId, k -> new ConcurrentHashMap<>());
+        Integer prev = topicMap.get(topicId);
+        if (prev != null && prev >= value) {
+            return false;
+        }
+        topicMap.put(topicId, value);
+        return true;
+    }
+
+    private static int getTopicMapValueLocked(
+            ConcurrentHashMap<Integer, ConcurrentHashMap<Long, ConcurrentHashMap<Long, Integer>>> store,
+            int account,
+            long dialogId,
+            long topicId) {
+        ConcurrentHashMap<Long, ConcurrentHashMap<Long, Integer>> accMap = store.get(account);
+        if (accMap == null) return 0;
+        ConcurrentHashMap<Long, Integer> topicMap = accMap.get(dialogId);
+        if (topicMap == null) return 0;
+        Integer val = topicMap.get(topicId);
+        return val != null ? val : 0;
+    }
+
+    private static boolean removeTopicMapValueLocked(
+            ConcurrentHashMap<Integer, ConcurrentHashMap<Long, ConcurrentHashMap<Long, Integer>>> store,
+            int account,
+            long dialogId,
+            long topicId) {
+        ConcurrentHashMap<Long, ConcurrentHashMap<Long, Integer>> accMap = store.get(account);
+        if (accMap == null) return false;
+        ConcurrentHashMap<Long, Integer> topicMap = accMap.get(dialogId);
+        if (topicMap == null) return false;
+        boolean removed = topicMap.remove(topicId) != null;
+        if (topicMap.isEmpty()) {
+            accMap.remove(dialogId, topicMap);
+            if (accMap.isEmpty()) {
+                store.remove(account, accMap);
+            }
+        }
+        return removed;
+    }
+
+    private static String serverCounterKey(int account, long dialogId, long topicId) {
+        return account + ":" + dialogId + ":" + topicId;
+    }
+
+    private static String topicScopedPrefKey(String prefix, int account, long dialogId, long topicId) {
+        return prefix + account + "_" + dialogId + "_" + topicId;
+    }
+
+    /** Returns true if this exact {@code Dialog}/{@code ForumTopic} instance was already clamped locally. */
+    public static boolean isDialogObjectClamped(Object dialogObj) {
+        if (dialogObj == null) {
+            return false;
+        }
+        synchronized (LOCK) {
+            return Boolean.TRUE.equals(CLAMPED_DIALOG_OBJECTS.get(dialogObj));
+        }
+    }
+
+    /** Marks a {@code Dialog}/{@code ForumTopic} instance as locally mutated/clamped so re-clamps cannot wipe state. */
+    public static void markDialogObjectClamped(Object dialogObj) {
+        if (dialogObj == null) {
+            return;
+        }
+        synchronized (LOCK) {
+            CLAMPED_DIALOG_OBJECTS.put(dialogObj, Boolean.TRUE);
+        }
+    }
+
+    public static void recordServerUnreadReactions(int account, long dialogId, long topicId, int count) {
+        if (dialogId == 0L) {
+            return;
+        }
+        String key = serverCounterKey(account, dialogId, topicId);
+        if (count > 0) {
+            SERVER_UNREAD_REACTIONS.put(key, count);
+        } else {
+            SERVER_UNREAD_REACTIONS.remove(key);
+        }
+    }
+
+    public static int getKnownServerUnreadReactions(int account, long dialogId, long topicId) {
+        if (dialogId == 0L) {
+            return 0;
+        }
+        Integer v = SERVER_UNREAD_REACTIONS.get(serverCounterKey(account, dialogId, topicId));
+        return v != null ? v : 0;
+    }
+
+    public static void recordServerUnreadPollVotes(int account, long dialogId, long topicId, int count) {
+        if (dialogId == 0L) {
+            return;
+        }
+        String key = serverCounterKey(account, dialogId, topicId);
+        if (count > 0) {
+            SERVER_UNREAD_POLL_VOTES.put(key, count);
+        } else {
+            SERVER_UNREAD_POLL_VOTES.remove(key);
+        }
+    }
+
+    public static int getKnownServerUnreadPollVotes(int account, long dialogId, long topicId) {
+        if (dialogId == 0L) {
+            return 0;
+        }
+        Integer v = SERVER_UNREAD_POLL_VOTES.get(serverCounterKey(account, dialogId, topicId));
+        return v != null ? v : 0;
+    }
+
     private static void replayPendingPrefOpsLocked(SharedPreferences sp, Map<String, ?> diskAll) {
         if (!pendingClearAll && PENDING_PREF_OPS.isEmpty() && PENDING_DROP_DISK_PREFIXES.isEmpty()) {
             PENDING_DROP_DISK_KEYS.clear();
@@ -436,7 +718,14 @@ public final class ColgramLocalReadStore {
                         || key.startsWith(KEY_TOPIC_PREFIX)
                         || key.startsWith(KEY_REACT_PREFIX)
                         || key.startsWith(KEY_POLL_PREFIX)
-                        || key.startsWith(KEY_STORY_PREFIX)) && val instanceof Integer) {
+                        || key.startsWith(KEY_STORY_PREFIX)
+                        || key.startsWith(KEY_REACT_SUPPRESSED_PREFIX)
+                        || key.startsWith(KEY_TOPIC_REACT_SUPPRESSED_PREFIX)
+                        || key.startsWith(KEY_REACT_ALL_TIME_PREFIX)
+                        || key.startsWith(KEY_TOPIC_REACT_ALL_TIME_PREFIX)
+                        || key.startsWith(KEY_POLL_SUPPRESSED_PREFIX)
+                        || key.startsWith(KEY_TOPIC_POLL_SUPPRESSED_PREFIX)
+                        || key.startsWith(KEY_TOPIC_MENTION_WM_PREFIX)) && val instanceof Integer) {
                     int desired = ((Integer) val).intValue();
                     boolean dropped = pendingClearAll
                             || PENDING_DROP_DISK_KEYS.contains(key)
@@ -457,6 +746,14 @@ public final class ColgramLocalReadStore {
                     dirty = true;
                 } else if (key.startsWith(KEY_CONTENT_IDS_PREFIX) && val instanceof String) {
                     String mergedCsv = resolveMergedContentCsvLocked(key, (String) val);
+                    if (mergedCsv.isEmpty()) {
+                        ed.remove(key);
+                    } else {
+                        ed.putString(key, mergedCsv);
+                    }
+                    dirty = true;
+                } else if (key.startsWith(KEY_REACT_MSG_DATES_PREFIX) && val instanceof String) {
+                    String mergedCsv = resolveMergedReactionMsgDatesCsvLocked(key, (String) val);
                     if (mergedCsv.isEmpty()) {
                         ed.remove(key);
                     } else {
@@ -1045,8 +1342,382 @@ public final class ColgramLocalReadStore {
     }
 
     public static boolean clearReactionsIfCaughtUp(Context ctx, int account, long dialogId, int serverUnreadReactions) {
-        return clearDialogCounterWatermarkIfCaughtUp(ctx, REACTION_WATERMARKS, KEY_REACT_PREFIX,
-                account, dialogId, serverUnreadReactions);
+        return clearReactionsIfCaughtUp(ctx, account, dialogId, 0L, serverUnreadReactions);
+    }
+
+    public static boolean clearReactionsIfCaughtUp(
+            Context ctx, int account, long dialogId, long topicId, int serverUnreadReactions) {
+        if (dialogId == 0L || serverUnreadReactions > 0) {
+            return false;
+        }
+        SERVER_UNREAD_REACTIONS.remove(serverCounterKey(account, dialogId, topicId));
+        if (ctx != null && !initialized) {
+            ensureInit(ctx);
+        }
+        boolean changed = false;
+        synchronized (LOCK) {
+            if (topicId == 0L) {
+                ConcurrentHashMap<Long, Integer> wmMap = REACTION_WATERMARKS.get(account);
+                if (wmMap != null && wmMap.remove(dialogId) != null) {
+                    if (wmMap.isEmpty()) REACTION_WATERMARKS.remove(account, wmMap);
+                    changed = true;
+                }
+                if (!initialized || changed) {
+                    stagePrefOpLocked(dialogPrefKey(KEY_REACT_PREFIX, account, dialogId), PENDING_REMOVE);
+                }
+                boolean removedSup = false;
+                ConcurrentHashMap<Long, Integer> supMap = REACTION_SUPPRESSED_COUNTS.get(account);
+                if (supMap != null && supMap.remove(dialogId) != null) {
+                    if (supMap.isEmpty()) REACTION_SUPPRESSED_COUNTS.remove(account, supMap);
+                    removedSup = true;
+                    changed = true;
+                }
+                if (!initialized || removedSup) {
+                    stagePrefOpLocked(dialogPrefKey(KEY_REACT_SUPPRESSED_PREFIX, account, dialogId), PENDING_REMOVE);
+                }
+                boolean removedAt = false;
+                ConcurrentHashMap<Long, Integer> atMap = REACTION_READ_ALL_TIME.get(account);
+                if (atMap != null && atMap.remove(dialogId) != null) {
+                    if (atMap.isEmpty()) REACTION_READ_ALL_TIME.remove(account, atMap);
+                    removedAt = true;
+                    changed = true;
+                }
+                if (!initialized || removedAt) {
+                    stagePrefOpLocked(dialogPrefKey(KEY_REACT_ALL_TIME_PREFIX, account, dialogId), PENDING_REMOVE);
+                }
+                boolean removedMd = false;
+                ConcurrentHashMap<Long, TreeMap<Integer, Integer>> mdAcc = READ_REACTION_MSG_DATES.get(account);
+                if (mdAcc != null && mdAcc.remove(dialogId) != null) {
+                    if (mdAcc.isEmpty()) READ_REACTION_MSG_DATES.remove(account, mdAcc);
+                    removedMd = true;
+                    changed = true;
+                }
+                if (!initialized || removedMd) {
+                    stagePrefOpLocked(dialogPrefKey(KEY_REACT_MSG_DATES_PREFIX, account, dialogId), PENDING_REMOVE);
+                }
+            } else {
+                boolean removedSup = removeTopicMapValueLocked(TOPIC_REACTION_SUPPRESSED_COUNTS, account, dialogId, topicId);
+                if (removedSup) changed = true;
+                if (!initialized || removedSup) {
+                    stagePrefOpLocked(topicScopedPrefKey(KEY_TOPIC_REACT_SUPPRESSED_PREFIX, account, dialogId, topicId), PENDING_REMOVE);
+                }
+                boolean removedAt = removeTopicMapValueLocked(TOPIC_REACTION_READ_ALL_TIME, account, dialogId, topicId);
+                if (removedAt) changed = true;
+                if (!initialized || removedAt) {
+                    stagePrefOpLocked(topicScopedPrefKey(KEY_TOPIC_REACT_ALL_TIME_PREFIX, account, dialogId, topicId), PENDING_REMOVE);
+                }
+            }
+            if (changed) {
+                recomputeHasAnyPendingLocked();
+            }
+        }
+        return changed;
+    }
+
+    public static boolean recordLocalMessageReactionRead(
+            Context ctx, int account, long dialogId, long topicId, int messageId, int maxUnreadDateSec) {
+        if (dialogId == 0L || messageId <= 0 || messageId == Integer.MAX_VALUE) {
+            return false;
+        }
+        ensureInit(ctx);
+        int effDate = Math.max(1, maxUnreadDateSec);
+        synchronized (LOCK) {
+            ConcurrentHashMap<Long, TreeMap<Integer, Integer>> accMap =
+                    READ_REACTION_MSG_DATES.computeIfAbsent(account, k -> new ConcurrentHashMap<>());
+            TreeMap<Integer, Integer> map = accMap.computeIfAbsent(dialogId, k -> new TreeMap<>());
+            Integer prev = map.get(messageId);
+            boolean newlyAdded = prev == null;
+            boolean updatedDate = prev == null || effDate > prev;
+            if (updatedDate) {
+                map.put(messageId, effDate);
+                while (map.size() > MAX_READ_REACTION_MSGS_PER_DIALOG) {
+                    map.pollFirstEntry();
+                }
+                stagePrefOpLocked(dialogPrefKey(KEY_REACT_MSG_DATES_PREFIX, account, dialogId),
+                        serializeReactionMsgDatesLocked(map));
+            }
+            boolean incrementedSuppressed = false;
+            if (newlyAdded) {
+                int readAllTime = topicId == 0L
+                        ? getDialogWatermarkLocked(REACTION_READ_ALL_TIME, account, dialogId)
+                        : getTopicMapValueLocked(TOPIC_REACTION_READ_ALL_TIME, account, dialogId, topicId);
+                boolean alreadyCoveredByClearAll = readAllTime > 0 && maxUnreadDateSec > 0 && maxUnreadDateSec <= readAllTime;
+                if (!alreadyCoveredByClearAll) {
+                    if (topicId == 0L) {
+                        ConcurrentHashMap<Long, Integer> supMap =
+                                REACTION_SUPPRESSED_COUNTS.computeIfAbsent(account, k -> new ConcurrentHashMap<>());
+                        int cur = supMap.getOrDefault(dialogId, 0);
+                        int next = cur + 1;
+                        supMap.put(dialogId, next);
+                        stagePrefOpLocked(dialogPrefKey(KEY_REACT_SUPPRESSED_PREFIX, account, dialogId), next);
+                    } else {
+                        int cur = getTopicMapValueLocked(TOPIC_REACTION_SUPPRESSED_COUNTS, account, dialogId, topicId);
+                        int next = cur + 1;
+                        mergeTopicMapValueLocked(TOPIC_REACTION_SUPPRESSED_COUNTS, account, dialogId, topicId, next);
+                        stagePrefOpLocked(topicScopedPrefKey(KEY_TOPIC_REACT_SUPPRESSED_PREFIX, account, dialogId, topicId), next);
+                    }
+                    incrementedSuppressed = true;
+                }
+            }
+            if (updatedDate || incrementedSuppressed) {
+                hasAnyPending = true;
+                return true;
+            }
+            return false;
+        }
+    }
+
+    public static boolean recordLocalReactionsCleared(
+            Context ctx, int account, long dialogId, long topicId, int serverUnreadCount, int serverTimeSec, int topMsgId) {
+        if (dialogId == 0L) {
+            return false;
+        }
+        ensureInit(ctx);
+        int effTime = Math.max(1, serverTimeSec);
+        int knownSrv = getKnownServerUnreadReactions(account, dialogId, topicId);
+        int targetSup = Math.max(1, Math.max(serverUnreadCount, knownSrv));
+        synchronized (LOCK) {
+            boolean changed = false;
+            if (topicId == 0L) {
+                if (mergeDialogWatermarkLocked(REACTION_SUPPRESSED_COUNTS, account, dialogId, targetSup)) {
+                    stagePrefOpLocked(dialogPrefKey(KEY_REACT_SUPPRESSED_PREFIX, account, dialogId), targetSup);
+                    changed = true;
+                }
+                if (mergeDialogWatermarkLocked(REACTION_READ_ALL_TIME, account, dialogId, effTime)) {
+                    stagePrefOpLocked(dialogPrefKey(KEY_REACT_ALL_TIME_PREFIX, account, dialogId), effTime);
+                    changed = true;
+                }
+                if (topMsgId > 0 && topMsgId != Integer.MAX_VALUE
+                        && mergeDialogWatermarkLocked(REACTION_WATERMARKS, account, dialogId, topMsgId)) {
+                    stagePrefOpLocked(dialogPrefKey(KEY_REACT_PREFIX, account, dialogId), topMsgId);
+                    changed = true;
+                }
+            } else {
+                if (mergeTopicMapValueLocked(TOPIC_REACTION_SUPPRESSED_COUNTS, account, dialogId, topicId, targetSup)) {
+                    stagePrefOpLocked(topicScopedPrefKey(KEY_TOPIC_REACT_SUPPRESSED_PREFIX, account, dialogId, topicId), targetSup);
+                    changed = true;
+                }
+                if (mergeTopicMapValueLocked(TOPIC_REACTION_READ_ALL_TIME, account, dialogId, topicId, effTime)) {
+                    stagePrefOpLocked(topicScopedPrefKey(KEY_TOPIC_REACT_ALL_TIME_PREFIX, account, dialogId, topicId), effTime);
+                    changed = true;
+                }
+            }
+            if (changed) {
+                hasAnyPending = true;
+            }
+            return changed;
+        }
+    }
+
+    public static boolean isReactionLocallyRead(
+            Context ctx, int account, long dialogId, long topicId, int messageId, int reactionDateSec, boolean strictLive) {
+        if (dialogId == 0L || messageId <= 0) {
+            return false;
+        }
+        if (ctx != null && !initialized) {
+            ensureInit(ctx);
+        }
+        synchronized (LOCK) {
+            ConcurrentHashMap<Long, TreeMap<Integer, Integer>> mdAcc = READ_REACTION_MSG_DATES.get(account);
+            TreeMap<Integer, Integer> map = mdAcc != null ? mdAcc.get(dialogId) : null;
+            if (map != null) {
+                Integer storedDate = map.get(messageId);
+                if (storedDate != null && (reactionDateSec <= 0 || reactionDateSec <= storedDate)) {
+                    return true;
+                }
+            }
+            int readAllTime = topicId == 0L
+                    ? getDialogWatermarkLocked(REACTION_READ_ALL_TIME, account, dialogId)
+                    : getTopicMapValueLocked(TOPIC_REACTION_READ_ALL_TIME, account, dialogId, topicId);
+            if (readAllTime > 0) {
+                if (reactionDateSec <= 0) {
+                    return true;
+                }
+                return strictLive ? reactionDateSec < readAllTime : reactionDateSec <= readAllTime;
+            }
+            return false;
+        }
+    }
+
+    public static boolean onServerReactionRemoved(Context ctx, int account, long dialogId, long topicId, int messageId) {
+        if (dialogId == 0L || messageId <= 0) {
+            return false;
+        }
+        if (ctx != null && !initialized) {
+            ensureInit(ctx);
+        }
+        synchronized (LOCK) {
+            ConcurrentHashMap<Long, TreeMap<Integer, Integer>> mdAcc = READ_REACTION_MSG_DATES.get(account);
+            TreeMap<Integer, Integer> map = mdAcc != null ? mdAcc.get(dialogId) : null;
+            if (map == null || map.remove(messageId) == null) {
+                return false;
+            }
+            String mdKey = dialogPrefKey(KEY_REACT_MSG_DATES_PREFIX, account, dialogId);
+            if (map.isEmpty()) {
+                mdAcc.remove(dialogId, map);
+                if (mdAcc.isEmpty()) READ_REACTION_MSG_DATES.remove(account, mdAcc);
+                stagePrefOpLocked(mdKey, PENDING_REMOVE);
+            } else {
+                stagePrefOpLocked(mdKey, serializeReactionMsgDatesLocked(map));
+            }
+            if (topicId == 0L) {
+                ConcurrentHashMap<Long, Integer> supMap = REACTION_SUPPRESSED_COUNTS.get(account);
+                if (supMap != null) {
+                    Integer cur = supMap.get(dialogId);
+                    if (cur != null) {
+                        int next = cur - 1;
+                        String supKey = dialogPrefKey(KEY_REACT_SUPPRESSED_PREFIX, account, dialogId);
+                        if (next <= 0) {
+                            supMap.remove(dialogId);
+                            if (supMap.isEmpty()) REACTION_SUPPRESSED_COUNTS.remove(account, supMap);
+                            stagePrefOpLocked(supKey, PENDING_REMOVE);
+                        } else {
+                            supMap.put(dialogId, next);
+                            stagePrefOpLocked(supKey, next);
+                        }
+                    }
+                }
+            } else {
+                int cur = getTopicMapValueLocked(TOPIC_REACTION_SUPPRESSED_COUNTS, account, dialogId, topicId);
+                if (cur > 0) {
+                    int next = cur - 1;
+                    String supKey = topicScopedPrefKey(KEY_TOPIC_REACT_SUPPRESSED_PREFIX, account, dialogId, topicId);
+                    if (next <= 0) {
+                        removeTopicMapValueLocked(TOPIC_REACTION_SUPPRESSED_COUNTS, account, dialogId, topicId);
+                        stagePrefOpLocked(supKey, PENDING_REMOVE);
+                    } else {
+                        ConcurrentHashMap<Long, ConcurrentHashMap<Long, Integer>> accMap =
+                                TOPIC_REACTION_SUPPRESSED_COUNTS.computeIfAbsent(account, k -> new ConcurrentHashMap<>());
+                        accMap.computeIfAbsent(dialogId, k -> new ConcurrentHashMap<>()).put(topicId, next);
+                        stagePrefOpLocked(supKey, next);
+                    }
+                }
+            }
+            recomputeHasAnyPendingLocked();
+            return true;
+        }
+    }
+
+    public static boolean hasLocalReactionState(Context ctx, int account, long dialogId, long topicId) {
+        if (dialogId == 0L) {
+            return false;
+        }
+        if (ctx != null && !initialized) {
+            ensureInit(ctx);
+        }
+        synchronized (LOCK) {
+            if (topicId == 0L) {
+                if (getDialogWatermarkLocked(REACTION_WATERMARKS, account, dialogId) > 0
+                        || getDialogWatermarkLocked(REACTION_SUPPRESSED_COUNTS, account, dialogId) > 0
+                        || getDialogWatermarkLocked(REACTION_READ_ALL_TIME, account, dialogId) > 0) {
+                    return true;
+                }
+            } else {
+                if (getTopicMapValueLocked(TOPIC_REACTION_SUPPRESSED_COUNTS, account, dialogId, topicId) > 0
+                        || getTopicMapValueLocked(TOPIC_REACTION_READ_ALL_TIME, account, dialogId, topicId) > 0) {
+                    return true;
+                }
+            }
+            ConcurrentHashMap<Long, TreeMap<Integer, Integer>> mdAcc = READ_REACTION_MSG_DATES.get(account);
+            TreeMap<Integer, Integer> map = mdAcc != null ? mdAcc.get(dialogId) : null;
+            return map != null && !map.isEmpty();
+        }
+    }
+
+    public static int clampServerUnreadReactionsCount(
+            Context ctx,
+            int account,
+            long dialogId,
+            long topicId,
+            int serverUnreadReactions,
+            int topMsgId,
+            boolean allowClearCaughtUp) {
+        if (dialogId == 0L) {
+            return Math.max(0, serverUnreadReactions);
+        }
+        if (serverUnreadReactions <= 0) {
+            if (allowClearCaughtUp) {
+                clearReactionsIfCaughtUp(ctx, account, dialogId, topicId, 0);
+            }
+            return 0;
+        }
+        if (allowClearCaughtUp) {
+            recordServerUnreadReactions(account, dialogId, topicId, serverUnreadReactions);
+        }
+        if (ctx != null && !initialized) {
+            ensureInit(ctx);
+        }
+        synchronized (LOCK) {
+            int suppressed = topicId == 0L
+                    ? getDialogWatermarkLocked(REACTION_SUPPRESSED_COUNTS, account, dialogId)
+                    : getTopicMapValueLocked(TOPIC_REACTION_SUPPRESSED_COUNTS, account, dialogId, topicId);
+            if (suppressed > 0) {
+                return Math.max(0, serverUnreadReactions - suppressed);
+            }
+            if (topicId == 0L) {
+                int wm = getDialogWatermarkLocked(REACTION_WATERMARKS, account, dialogId);
+                if (wm > 0 && topMsgId > 0 && topMsgId <= wm) {
+                    return 0;
+                }
+            }
+            return serverUnreadReactions;
+        }
+    }
+
+    public static boolean hasPendingReactionReads(Context ctx, int account) {
+        if (!hasAnyPending && (ctx == null || initialized)) {
+            return false;
+        }
+        if (ctx != null && !initialized) {
+            ensureInit(ctx);
+        }
+        if (!hasAnyPending) {
+            return false;
+        }
+        synchronized (LOCK) {
+            ConcurrentHashMap<Long, Integer> supMap = REACTION_SUPPRESSED_COUNTS.get(account);
+            if (supMap != null && !supMap.isEmpty()) return true;
+            ConcurrentHashMap<Long, Integer> wmMap = REACTION_WATERMARKS.get(account);
+            return wmMap != null && !wmMap.isEmpty();
+        }
+    }
+
+    public static Set<Long> getPendingReactionFlushDialogs(Context ctx, int account) {
+        if (ctx != null && !initialized) {
+            ensureInit(ctx);
+        }
+        synchronized (LOCK) {
+            java.util.LinkedHashSet<Long> out = new java.util.LinkedHashSet<>();
+            ConcurrentHashMap<Long, Integer> supMap = REACTION_SUPPRESSED_COUNTS.get(account);
+            if (supMap != null) {
+                for (Map.Entry<Long, Integer> e : supMap.entrySet()) {
+                    if (e.getKey() != null && e.getKey() != 0L && e.getValue() != null && e.getValue() > 0) {
+                        out.add(e.getKey());
+                    }
+                }
+            }
+            ConcurrentHashMap<Long, Integer> wmMap = REACTION_WATERMARKS.get(account);
+            if (wmMap != null) {
+                for (Map.Entry<Long, Integer> e : wmMap.entrySet()) {
+                    if (e.getKey() != null && e.getKey() != 0L && e.getValue() != null && e.getValue() > 0) {
+                        out.add(e.getKey());
+                    }
+                }
+            }
+            return out.isEmpty() ? Collections.emptySet() : Collections.unmodifiableSet(out);
+        }
+    }
+
+    private static int getDialogWatermarkLocked(
+            ConcurrentHashMap<Integer, ConcurrentHashMap<Long, Integer>> store,
+            int account,
+            long dialogId) {
+        ConcurrentHashMap<Long, Integer> map = store.get(account);
+        if (map == null) {
+            return 0;
+        }
+        Integer val = map.get(dialogId);
+        return val != null ? val : 0;
     }
 
     public static boolean recordLocalPollVotesRead(Context ctx, int account, long dialogId, int upToTopMsgId) {
@@ -1071,8 +1742,180 @@ public final class ColgramLocalReadStore {
     }
 
     public static boolean clearPollVotesIfCaughtUp(Context ctx, int account, long dialogId, int serverUnreadPollVotes) {
-        return clearDialogCounterWatermarkIfCaughtUp(ctx, POLL_VOTE_WATERMARKS, KEY_POLL_PREFIX,
-                account, dialogId, serverUnreadPollVotes);
+        return clearPollVotesIfCaughtUp(ctx, account, dialogId, 0L, serverUnreadPollVotes);
+    }
+
+    public static boolean clearPollVotesIfCaughtUp(
+            Context ctx, int account, long dialogId, long topicId, int serverUnreadPollVotes) {
+        if (dialogId == 0L || serverUnreadPollVotes > 0) {
+            return false;
+        }
+        SERVER_UNREAD_POLL_VOTES.remove(serverCounterKey(account, dialogId, topicId));
+        if (ctx != null && !initialized) {
+            ensureInit(ctx);
+        }
+        boolean changed = false;
+        synchronized (LOCK) {
+            if (topicId == 0L) {
+                ConcurrentHashMap<Long, Integer> wmMap = POLL_VOTE_WATERMARKS.get(account);
+                if (wmMap != null && wmMap.remove(dialogId) != null) {
+                    if (wmMap.isEmpty()) POLL_VOTE_WATERMARKS.remove(account, wmMap);
+                    changed = true;
+                }
+                if (!initialized || changed) {
+                    stagePrefOpLocked(dialogPrefKey(KEY_POLL_PREFIX, account, dialogId), PENDING_REMOVE);
+                }
+                boolean removedSup = false;
+                ConcurrentHashMap<Long, Integer> supMap = POLL_VOTE_SUPPRESSED_COUNTS.get(account);
+                if (supMap != null && supMap.remove(dialogId) != null) {
+                    if (supMap.isEmpty()) POLL_VOTE_SUPPRESSED_COUNTS.remove(account, supMap);
+                    removedSup = true;
+                    changed = true;
+                }
+                if (!initialized || removedSup) {
+                    stagePrefOpLocked(dialogPrefKey(KEY_POLL_SUPPRESSED_PREFIX, account, dialogId), PENDING_REMOVE);
+                }
+            } else {
+                boolean removedSup = removeTopicMapValueLocked(TOPIC_POLL_VOTE_SUPPRESSED_COUNTS, account, dialogId, topicId);
+                if (removedSup) changed = true;
+                if (!initialized || removedSup) {
+                    stagePrefOpLocked(topicScopedPrefKey(KEY_TOPIC_POLL_SUPPRESSED_PREFIX, account, dialogId, topicId), PENDING_REMOVE);
+                }
+            }
+            if (changed) {
+                recomputeHasAnyPendingLocked();
+            }
+        }
+        return changed;
+    }
+
+    public static boolean recordLocalPollVotesCleared(
+            Context ctx, int account, long dialogId, long topicId, int serverUnreadCount, int topMsgId) {
+        if (dialogId == 0L) {
+            return false;
+        }
+        ensureInit(ctx);
+        int knownSrv = getKnownServerUnreadPollVotes(account, dialogId, topicId);
+        int targetSup = Math.max(1, Math.max(serverUnreadCount, knownSrv));
+        synchronized (LOCK) {
+            boolean changed = false;
+            if (topicId == 0L) {
+                if (mergeDialogWatermarkLocked(POLL_VOTE_SUPPRESSED_COUNTS, account, dialogId, targetSup)) {
+                    stagePrefOpLocked(dialogPrefKey(KEY_POLL_SUPPRESSED_PREFIX, account, dialogId), targetSup);
+                    changed = true;
+                }
+                if (topMsgId > 0 && topMsgId != Integer.MAX_VALUE
+                        && mergeDialogWatermarkLocked(POLL_VOTE_WATERMARKS, account, dialogId, topMsgId)) {
+                    stagePrefOpLocked(dialogPrefKey(KEY_POLL_PREFIX, account, dialogId), topMsgId);
+                    changed = true;
+                }
+            } else {
+                if (mergeTopicMapValueLocked(TOPIC_POLL_VOTE_SUPPRESSED_COUNTS, account, dialogId, topicId, targetSup)) {
+                    stagePrefOpLocked(topicScopedPrefKey(KEY_TOPIC_POLL_SUPPRESSED_PREFIX, account, dialogId, topicId), targetSup);
+                    changed = true;
+                }
+            }
+            if (changed) {
+                hasAnyPending = true;
+            }
+            return changed;
+        }
+    }
+
+    public static int clampServerUnreadPollVotesCount(
+            Context ctx,
+            int account,
+            long dialogId,
+            long topicId,
+            int serverUnreadPollVotes,
+            int topMsgId,
+            boolean allowClearCaughtUp) {
+        if (dialogId == 0L) {
+            return Math.max(0, serverUnreadPollVotes);
+        }
+        if (serverUnreadPollVotes <= 0) {
+            if (allowClearCaughtUp) {
+                clearPollVotesIfCaughtUp(ctx, account, dialogId, topicId, 0);
+            }
+            return 0;
+        }
+        if (allowClearCaughtUp) {
+            recordServerUnreadPollVotes(account, dialogId, topicId, serverUnreadPollVotes);
+        }
+        if (ctx != null && !initialized) {
+            ensureInit(ctx);
+        }
+        synchronized (LOCK) {
+            int suppressed = topicId == 0L
+                    ? getDialogWatermarkLocked(POLL_VOTE_SUPPRESSED_COUNTS, account, dialogId)
+                    : getTopicMapValueLocked(TOPIC_POLL_VOTE_SUPPRESSED_COUNTS, account, dialogId, topicId);
+            if (suppressed > 0) {
+                return Math.max(0, serverUnreadPollVotes - suppressed);
+            }
+            if (topicId == 0L) {
+                int wm = getDialogWatermarkLocked(POLL_VOTE_WATERMARKS, account, dialogId);
+                if (wm > 0 && topMsgId > 0 && topMsgId <= wm) {
+                    return 0;
+                }
+            }
+            return serverUnreadPollVotes;
+        }
+    }
+
+    public static boolean recordLocalTopicMentionsRead(
+            Context ctx, int account, long dialogId, long topicId, int upToTopMsgId) {
+        if (dialogId == 0L || topicId == 0L || upToTopMsgId <= 0) {
+            return false;
+        }
+        ensureInit(ctx);
+        synchronized (LOCK) {
+            if (!mergeTopicMapValueLocked(TOPIC_MENTION_WATERMARKS, account, dialogId, topicId, upToTopMsgId)) {
+                return false;
+            }
+            hasAnyPending = true;
+            stagePrefOpLocked(topicScopedPrefKey(KEY_TOPIC_MENTION_WM_PREFIX, account, dialogId, topicId), upToTopMsgId);
+            return true;
+        }
+    }
+
+    public static int clampServerTopicUnreadMentionsCount(
+            Context ctx,
+            int account,
+            long dialogId,
+            long topicId,
+            int serverUnreadMentions,
+            int topMsgId,
+            boolean allowClearCaughtUp) {
+        if (dialogId == 0L || topicId == 0L) {
+            return Math.max(0, serverUnreadMentions);
+        }
+        if (serverUnreadMentions <= 0) {
+            if (allowClearCaughtUp) {
+                ensureInit(ctx);
+                synchronized (LOCK) {
+                    boolean removed = removeTopicMapValueLocked(TOPIC_MENTION_WATERMARKS, account, dialogId, topicId);
+                    if (removed || !initialized) {
+                        stagePrefOpLocked(topicScopedPrefKey(KEY_TOPIC_MENTION_WM_PREFIX, account, dialogId, topicId), PENDING_REMOVE);
+                    }
+                    if (removed) recomputeHasAnyPendingLocked();
+                }
+            }
+            return 0;
+        }
+        if (ctx != null && !initialized) {
+            ensureInit(ctx);
+        }
+        synchronized (LOCK) {
+            int twm = getTopicMapValueLocked(TOPIC_MENTION_WATERMARKS, account, dialogId, topicId);
+            if (twm == Integer.MAX_VALUE || (twm > 0 && topMsgId > 0 && topMsgId <= twm)) {
+                return 0;
+            }
+            int dwm = getLocalMentionReadMaxLocked(account, dialogId);
+            if (dwm == Integer.MAX_VALUE || (dwm > 0 && topMsgId > 0 && topMsgId <= dwm)) {
+                return 0;
+            }
+            return serverUnreadMentions;
+        }
     }
 
     public static boolean recordLocalStoryRead(Context ctx, int account, long dialogId, int maxStoryId) {
@@ -1326,11 +2169,26 @@ public final class ColgramLocalReadStore {
             int topMessageId,
             int remainingUnreadMentionsInDb,
             boolean hasHole) {
+        return clampServerUnreadMentionsCount(ctx, account, dialogId, serverUnreadMentions,
+                topMessageId, remainingUnreadMentionsInDb, hasHole, true);
+    }
+
+    public static int clampServerUnreadMentionsCount(
+            Context ctx,
+            int account,
+            long dialogId,
+            int serverUnreadMentions,
+            int topMessageId,
+            int remainingUnreadMentionsInDb,
+            boolean hasHole,
+            boolean allowClearCaughtUp) {
         if (dialogId == 0L) {
             return Math.max(0, serverUnreadMentions);
         }
         if (serverUnreadMentions <= 0) {
-            clearMentionsIfCaughtUp(ctx, account, dialogId, 0);
+            if (allowClearCaughtUp) {
+                clearMentionsIfCaughtUp(ctx, account, dialogId, 0);
+            }
             return 0;
         }
         if (ctx != null && !initialized) {
@@ -1530,6 +2388,17 @@ public final class ColgramLocalReadStore {
             POLL_VOTE_WATERMARKS.clear();
             STORY_WATERMARKS.clear();
             READ_CONTENT_IDS.clear();
+            REACTION_SUPPRESSED_COUNTS.clear();
+            TOPIC_REACTION_SUPPRESSED_COUNTS.clear();
+            REACTION_READ_ALL_TIME.clear();
+            TOPIC_REACTION_READ_ALL_TIME.clear();
+            READ_REACTION_MSG_DATES.clear();
+            POLL_VOTE_SUPPRESSED_COUNTS.clear();
+            TOPIC_POLL_VOTE_SUPPRESSED_COUNTS.clear();
+            TOPIC_MENTION_WATERMARKS.clear();
+            SERVER_UNREAD_REACTIONS.clear();
+            SERVER_UNREAD_POLL_VOTES.clear();
+            CLAMPED_DIALOG_OBJECTS.clear();
             PENDING_PREF_OPS.clear();
             PENDING_DROP_DISK_KEYS.clear();
             PENDING_DROP_DISK_PREFIXES.clear();
@@ -1567,6 +2436,17 @@ public final class ColgramLocalReadStore {
             POLL_VOTE_WATERMARKS.clear();
             STORY_WATERMARKS.clear();
             READ_CONTENT_IDS.clear();
+            REACTION_SUPPRESSED_COUNTS.clear();
+            TOPIC_REACTION_SUPPRESSED_COUNTS.clear();
+            REACTION_READ_ALL_TIME.clear();
+            TOPIC_REACTION_READ_ALL_TIME.clear();
+            READ_REACTION_MSG_DATES.clear();
+            POLL_VOTE_SUPPRESSED_COUNTS.clear();
+            TOPIC_POLL_VOTE_SUPPRESSED_COUNTS.clear();
+            TOPIC_MENTION_WATERMARKS.clear();
+            SERVER_UNREAD_REACTIONS.clear();
+            SERVER_UNREAD_POLL_VOTES.clear();
+            CLAMPED_DIALOG_OBJECTS.clear();
             PENDING_PREF_OPS.clear();
             PENDING_DROP_DISK_KEYS.clear();
             PENDING_DROP_DISK_PREFIXES.clear();
