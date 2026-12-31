@@ -2416,7 +2416,8 @@ public class ColgramNewsFeedActivity extends BaseFragment
         storage.getStorageQueue().postRunnable(() -> {
             TLRPC.Chat dbChat = null;
             try {
-                dbChat = storage.getChatSync(post.chatId);
+                // colgram-cg83-no-storagequeue-self-deadlock
+                dbChat = storage.getChat(post.chatId);
             } catch (Throwable ignored) {}
             final TLRPC.Chat found = dbChat;
             AndroidUtilities.runOnUIThread(() -> {

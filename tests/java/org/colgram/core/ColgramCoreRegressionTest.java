@@ -604,8 +604,8 @@ public final class ColgramCoreRegressionTest {
 
         // 10. Verified Telegram WSS edge IPs & spoofed-SNI official Telegram SAN verifier
         ColgramTelegramWsBridge.setCellularNetwork(true);
-        check(ColgramTelegramWsBridge.maxDialWallMs() <= 5500L,
-                "cellular WSS maxDialWallMs stays <= 5500ms: " + ColgramTelegramWsBridge.maxDialWallMs());
+        check(ColgramTelegramWsBridge.maxDialWallMs() <= 9500L,
+                "cellular WSS maxDialWallMs stays <= 9500ms: " + ColgramTelegramWsBridge.maxDialWallMs());
         ColgramTelegramWsBridge.setCellularNetwork(false);
         String[] dc2Edges = ColgramTelegramWsBridge.getVerifiedWssEdgeIpsForDc(2);
         String[] dc1Edges = ColgramTelegramWsBridge.getVerifiedWssEdgeIpsForDc(1);

@@ -549,6 +549,11 @@ public class ColgramProxyManager {
     static final long V2_CONNECTING_ROTATE_STALL_MS = 20_000L;
     static final long V2_CONNECTING_FALLBACK_STALL_MS = 30_000L;
     static final long V2_UNREACHABLE_DIAL_FALLBACK_STALL_MS = 12_000L;
+    static final long V2_LOST_DEBOUNCE_MS = 2_000L;
+
+    static long effectiveV2UnreachableDialFallbackStallMs() {
+        return isCurrentNetworkSlowForProbe() ? 24_000L : V2_UNREACHABLE_DIAL_FALLBACK_STALL_MS;
+    }
     static final long V2_CONNECTED_RESET_GRACE_MS = 6_000L;
     static final long V2_UPDATING_REAP_COOLDOWN_MS = 10_000L;
     static final long V2_UPDATING_ROTATE_COOLDOWN_MS = 20_000L;
@@ -574,6 +579,7 @@ public class ColgramProxyManager {
     private static volatile int v2UpdatingRotateCycles = 0;
     private static volatile long lastV2ExtProxyProbeAtMs = 0L;
     private static volatile long lastV2LocalProxyErrorAtMs = 0L;
+    private static volatile long lastV2LocalProxyErrorBucketMs = 0L;
     private static volatile long lastV2BulkProxyErrorAtMs = 0L;
     private static final java.util.concurrent.atomic.AtomicInteger v2LocalProxyErrorStreak =
             new java.util.concurrent.atomic.AtomicInteger(0);
@@ -761,7 +767,7 @@ public class ColgramProxyManager {
             if (appContext != null
                     && org.colgram.core.net.MasqueH2Engine.isPersistentFailure()
                     && !org.colgram.core.net.MasqueH2Engine.isConnected()
-                    && org.colgram.core.net.MasqueH2Engine.getUnreachableDurationMs() >= V2_UNREACHABLE_DIAL_FALLBACK_STALL_MS) {
+                    && org.colgram.core.net.MasqueH2Engine.getUnreachableDurationMs() >= effectiveV2UnreachableDialFallbackStallMs()) {
                 triggerV2AutoFallbackToV1(appContext, "v2-unreachable-stall");
                 return;
             }
@@ -770,11 +776,20 @@ public class ColgramProxyManager {
         long prev = lastV2LocalProxyErrorAtMs;
         if (prev > 0L && now >= prev && (now - prev) > V2_PROXY_ERROR_WINDOW_MS) {
             v2LocalProxyErrorStreak.set(0);
+            lastV2LocalProxyErrorBucketMs = 0L;
         }
         lastV2LocalProxyErrorAtMs = now;
-        int streak = v2LocalProxyErrorStreak.incrementAndGet();
+        long prevBucket = lastV2LocalProxyErrorBucketMs;
+        int streak;
+        if (prevBucket > 0L && now >= prevBucket && (now - prevBucket) < 2_000L) {
+            streak = v2LocalProxyErrorStreak.get();
+        } else {
+            lastV2LocalProxyErrorBucketMs = now;
+            streak = v2LocalProxyErrorStreak.incrementAndGet();
+        }
         if (streak >= V2_PROXY_ERROR_FALLBACK_STREAK && appContext != null) {
             v2LocalProxyErrorStreak.set(0);
+            lastV2LocalProxyErrorBucketMs = 0L;
             triggerV2AutoFallbackToV1(appContext, "v2-proxy-errors-0rx");
             return;
         }
@@ -785,6 +800,16 @@ public class ColgramProxyManager {
             return;
         }
         try { org.colgram.core.net.MasqueH2Engine.onWakePulse(); } catch (Throwable ignored) {}
+    }
+
+    /** Forwards small/avatar/media download stalls from FileLoadOperation to V2 carrier failover. */
+    public static void onV2MediaDownloadStalled(int dcId) {
+        if (!isNetPulseV2()) {
+            return;
+        }
+        try {
+            org.colgram.core.net.MasqueH2Engine.onMediaDownloadStalled(dcId);
+        } catch (Throwable ignored) {}
     }
 
     /**
@@ -3136,14 +3161,22 @@ public class ColgramProxyManager {
                             defaultNetworkLost = true;
                             lastLostAtMs = SystemClock.elapsedRealtime();
                             lastNetworkValidated = false;
-                            lastActiveNetworkHandle = -1L;
-                            lastCapNetworkHandle = -1L;
-                            lastCapTransportMask = -1;
-                            lastVpnCapHandle = -1L;
-                            lastVpnCapMask = -1;
-                            org.colgram.core.net.MasqueTlsDialer.clearActivePhysicalNetworkIfHandle(handle);
-                            org.colgram.core.net.MasqueH2Engine.onNetworkChanged(
-                                    false, ColgramDpiBypass.isCellularNetwork(), true);
+                            scheduleDebouncedLostTask(V2_LOST_DEBOUNCE_MS, () -> {
+                                if (!defaultNetworkLost) {
+                                    return;
+                                }
+                                if (lastActiveNetworkHandle != -1L && lastActiveNetworkHandle != handle) {
+                                    return;
+                                }
+                                lastActiveNetworkHandle = -1L;
+                                lastCapNetworkHandle = -1L;
+                                lastCapTransportMask = -1;
+                                lastVpnCapHandle = -1L;
+                                lastVpnCapMask = -1;
+                                org.colgram.core.net.MasqueTlsDialer.clearActivePhysicalNetworkIfHandle(handle);
+                                org.colgram.core.net.MasqueH2Engine.onNetworkChanged(
+                                        false, ColgramDpiBypass.isCellularNetwork(), true);
+                            });
                             return;
                         }
                         defaultNetworkLost = true;
@@ -6182,7 +6215,32 @@ public class ColgramProxyManager {
                     netType = 2;
                 }
             }
-            return new int[]{online ? 1 : 0, netType, 0};
+            boolean slow = false;
+            if (android.os.Build.VERSION.SDK_INT >= 23) {
+                try {
+                    Network active = cm.getActiveNetwork();
+                    android.net.NetworkCapabilities caps = active != null ? cm.getNetworkCapabilities(active) : null;
+                    if (caps == null || caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) {
+                        android.net.NetworkCapabilities physical = findPhysicalNetworkCapabilities(cm);
+                        if (physical != null) caps = physical;
+                    }
+                    if (caps != null) {
+                        int downKbps = caps.getLinkDownstreamBandwidthKbps();
+                        if (downKbps > 0 && downKbps < 1_500) {
+                            slow = true;
+                        }
+                    }
+                } catch (Throwable ignored) {}
+            }
+            if (!slow) {
+                try {
+                    if (org.colgram.core.net.MasqueH2Engine.getObservedPingRttMs() > 500L
+                            || ColgramTelegramWsBridge.getLastHandshakeRttMs() > 600) {
+                        slow = true;
+                    }
+                } catch (Throwable ignored) {}
+            }
+            return new int[]{online ? 1 : 0, netType, slow ? 1 : 0};
         } catch (Throwable ignored) {
             return new int[]{1, 0, 0};
         }
@@ -11067,6 +11125,22 @@ public static void reportProxyFailure() {
     }
 
     static final int FAST_WAKE_PROXY_PROBE_TIMEOUT_MS = 1_200;
+
+    private static boolean isCurrentNetworkSlowForProbe() {
+        try {
+            if (org.colgram.core.net.MasqueH2Engine.getObservedPingRttMs() > 500L) {
+                return true;
+            }
+            if (ColgramTelegramWsBridge.getLastHandshakeRttMs() > 600) {
+                return true;
+            }
+            Context ctx = appContext;
+            if (ctx != null) {
+                return queryOnlineNetworkState(ctx)[2] != 0;
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
     private static final AtomicBoolean fastProxyFailoverInFlight = new AtomicBoolean(false);
     private static final java.util.concurrent.atomic.AtomicInteger fastProxyProbeFailures =
             new java.util.concurrent.atomic.AtomicInteger(0);
@@ -11188,8 +11262,9 @@ public static void reportProxyFailure() {
             return;
         }
         if (!fastProxyFailoverInFlight.compareAndSet(false, true)) return;
+        final int probeTimeoutMs = isCurrentNetworkSlowForProbe() ? 3_000 : FAST_WAKE_PROXY_PROBE_TIMEOUT_MS;
         try {
-            if (isActiveRemoteProxyReachableFast(active, FAST_WAKE_PROXY_PROBE_TIMEOUT_MS)) {
+            if (isActiveRemoteProxyReachableFast(active, probeTimeoutMs)) {
                 if (fastProxyProbeFailedFor == active) {
                     fastProxyProbeFailures.set(0);
                     fastProxyProbeFailedFor = null;
@@ -11236,7 +11311,7 @@ public static void reportProxyFailure() {
             final List<ProxyItem> snapshot = new ArrayList<>(verifiedPool);
             ProxyItem candidate = selectFastFailoverTarget(active, snapshot, !ColgramDpiBypass.wasExplicitlyStopped());
             if (candidate != null && !candidate.isLocalDpi()) {
-                if (!isActiveRemoteProxyReachableFast(candidate, FAST_WAKE_PROXY_PROBE_TIMEOUT_MS)) {
+                if (!isActiveRemoteProxyReachableFast(candidate, probeTimeoutMs)) {
                     candidate.isAvailable = false;
                     candidate.tcpMs = -2;
                     candidate = null;

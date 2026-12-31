@@ -942,9 +942,85 @@ def _patch_main_tabs_activity(repo_path: str, eol_patch_fn=None) -> None:
                 return new NewsActivity();
             }"""
             ],
-            """        } else if (position == POSITION_CONTACTS) {""",
+            """        } else if (position == POSITION_CONTACTS) {
+            // colgram-cg83-contacts-no-news-dup""",
             "MainTabsActivity.createBaseFragmentAt remove duplicate newsTabShown branch in POSITION_CONTACTS",
             eol_patch_fn=eol_patch_fn,
+            marker="// colgram-cg83-contacts-no-news-dup",
+        )
+        _patch_eol_variants(
+            path,
+            [
+                """        if (fragmentView == null || viewPager == null) {
+            // no views: the pager made with them binds the new page
+            for (int position = 0; position < replaceFragmentAtPosition.length; position++) {
+                if (replaceFragmentAtPosition[position]) {
+                    dropFragmentAtPosition(position);
+                    replaceFragmentAtPosition[position] = false;
+                }
+            }
+            return;
+        }
+        if (viewPager.isTouch() || viewPager.isManualScrolling() || viewPager.getViewPages()[1] != null) {
+            return;
+        }
+        final int currentPosition = viewPager.getCurrentPosition();
+        for (int position = 0; position < replaceFragmentAtPosition.length; position++) {
+            if (!replaceFragmentAtPosition[position]) {
+                continue;
+            }
+            if (currentPosition != position) {
+                dropFragmentAtPosition(position);
+                replaceFragmentAtPosition[position] = false;
+            } else if (fromScrollEnd) {
+                // the pager is still ending its scroll: it starts the next one after that
+                AndroidUtilities.runOnUIThread(() -> checkReplacedFragments(false));
+            } else {
+                viewPager.scrollToPosition(positionChats());
+                selectTab(positionChats(), true);
+            }
+        }"""
+            ],
+            """        // colgram-cg83-projected-replaced-fragments
+        if (fragmentView == null || viewPager == null) {
+            // no views: the pager made with them binds the new page
+            for (int position = 0; position < replaceFragmentAtPosition.length; position++) {
+                if (replaceFragmentAtPosition[position]) {
+                    final int activePos = colgramBarController != null ? colgramBarController.toActivePosition(position) : position;
+                    if (activePos >= 0) {
+                        dropFragmentAtPosition(activePos);
+                    }
+                    replaceFragmentAtPosition[position] = false;
+                }
+            }
+            return;
+        }
+        if (viewPager.isTouch() || viewPager.isManualScrolling() || viewPager.getViewPages()[1] != null) {
+            return;
+        }
+        final int currentPosition = viewPager.getCurrentPosition();
+        final int chatsActivePos = colgramBarController != null ? colgramBarController.toActivePosition(positionChats()) : positionChats();
+        for (int position = 0; position < replaceFragmentAtPosition.length; position++) {
+            if (!replaceFragmentAtPosition[position]) {
+                continue;
+            }
+            final int activePos = colgramBarController != null ? colgramBarController.toActivePosition(position) : position;
+            if (activePos < 0) {
+                replaceFragmentAtPosition[position] = false;
+            } else if (currentPosition != activePos) {
+                dropFragmentAtPosition(activePos);
+                replaceFragmentAtPosition[position] = false;
+            } else if (fromScrollEnd) {
+                // the pager is still ending its scroll: it starts the next one after that
+                AndroidUtilities.runOnUIThread(() -> checkReplacedFragments(false));
+            } else if (chatsActivePos >= 0) {
+                viewPager.scrollToPosition(chatsActivePos);
+                selectTab(chatsActivePos, true);
+            }
+        }""",
+            "MainTabsActivity.checkReplacedFragments project active positions",
+            eol_patch_fn=eol_patch_fn,
+            marker="// colgram-cg83-projected-replaced-fragments",
         )
 
     # 9. selectTab() and setGestureSelectedOverride()

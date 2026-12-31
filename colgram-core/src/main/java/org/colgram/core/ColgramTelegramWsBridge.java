@@ -155,14 +155,27 @@ public final class ColgramTelegramWsBridge {
         }
         return false;
     }
-    private static final int CONNECT_ATTEMPT_TIMEOUT_MS = 900;
-    private static final int CONNECT_RACE_BUDGET_MS = 1150;
-    private static final int HANDSHAKE_READ_TIMEOUT_MS = 1700;
-    private static final long MAX_DIAL_WALL_MS = 3500L;
-    private static final int CELLULAR_CONNECT_ATTEMPT_TIMEOUT_MS = 1500;
-    private static final int CELLULAR_CONNECT_RACE_BUDGET_MS = 1450;
-    private static final int CELLULAR_HANDSHAKE_READ_TIMEOUT_MS = 2100;
-    private static final long CELLULAR_MAX_DIAL_WALL_MS = 4500L;
+    private static final int CONNECT_ATTEMPT_TIMEOUT_MS = 2_200;
+    private static final int CONNECT_RACE_BUDGET_MS = 2_600;
+    private static final int HANDSHAKE_READ_TIMEOUT_MS = 3_500;
+    private static final long MAX_DIAL_WALL_MS = 6_500L;
+    private static final int CELLULAR_CONNECT_ATTEMPT_TIMEOUT_MS = 3_400;
+    private static final int CELLULAR_CONNECT_RACE_BUDGET_MS = 3_800;
+    private static final int CELLULAR_HANDSHAKE_READ_TIMEOUT_MS = 5_500;
+    private static final long CELLULAR_MAX_DIAL_WALL_MS = 9_000L;
+    private static final java.util.concurrent.ThreadPoolExecutor PONG_EXECUTOR =
+            new java.util.concurrent.ThreadPoolExecutor(
+                    1, 1, 30L, java.util.concurrent.TimeUnit.SECONDS,
+                    new java.util.concurrent.ArrayBlockingQueue<>(8),
+                    r -> {
+                        Thread t = new Thread(r, "colgram-ws-pong");
+                        t.setDaemon(true);
+                        return t;
+                    },
+                    new java.util.concurrent.ThreadPoolExecutor.DiscardOldestPolicy());
+    static {
+        PONG_EXECUTOR.allowCoreThreadTimeOut(true);
+    }
     private static volatile boolean cellularNetwork = false;
 
     public static void setCellularNetwork(boolean cellular) {
@@ -793,7 +806,7 @@ public final class ColgramTelegramWsBridge {
         public final Socket rawSocket;
         public final InputStream in;
         public final OutputStream out;
-        private final Object writeLock = new Object();
+        private final java.util.concurrent.locks.ReentrantLock writeLock = new java.util.concurrent.locks.ReentrantLock();
         private long prngState;
         private byte[] writeScratch = new byte[4096];
         private final AtomicBoolean closed = new AtomicBoolean(false);
@@ -856,11 +869,14 @@ public final class ColgramTelegramWsBridge {
         }
 
         void flushOut() throws IOException {
-            synchronized (writeLock) {
+            writeLock.lock();
+            try {
                 if (!closed.get()) {
                     out.flush();
                     this.lastTxAtMs = ColgramDpiBypass.safeElapsedRealtime();
                 }
+            } finally {
+                writeLock.unlock();
             }
         }
 
@@ -869,9 +885,12 @@ public final class ColgramTelegramWsBridge {
             if (len > MAX_PACKET_BYTES) {
                 throw new IOException("WebSocket packet exceeds MAX_PACKET_BYTES: " + len);
             }
-            synchronized (writeLock) {
+            writeLock.lock();
+            try {
                 writeFrameLocked(0x82, buf, off, len, flush);
                 this.lastTxAtMs = ColgramDpiBypass.safeElapsedRealtime();
+            } finally {
+                writeLock.unlock();
             }
         }
 
@@ -894,6 +913,26 @@ public final class ColgramTelegramWsBridge {
             writeFrame(0x8A, safe, 0, clamped);
         }
 
+        private static void dispatchPongAsync(WsSession session, byte[] ctrl, int ctrlLen) {
+            if (session == null) return;
+            if (session.writeLock.tryLock()) {
+                try {
+                    byte[] safe = ctrl == null ? EMPTY_BYTES : ctrl;
+                    int clamped = Math.max(0, Math.min(ctrlLen, Math.min(safe.length, 125)));
+                    session.writeFrameLocked(0x8A, safe, 0, clamped, true);
+                } catch (Throwable ignored) {
+                } finally {
+                    session.writeLock.unlock();
+                }
+                return;
+            }
+            PONG_EXECUTOR.execute(() -> {
+                try {
+                    session.sendPong(ctrl, ctrlLen);
+                } catch (Throwable ignored) {}
+            });
+        }
+
         public void sendClose() {
             try {
                 writeFrame(0x88, EMPTY_BYTES, 0, 0);
@@ -902,8 +941,11 @@ public final class ColgramTelegramWsBridge {
         }
 
         private void writeFrame(int firstByte, byte[] data, int off, int len) throws IOException {
-            synchronized (writeLock) {
+            writeLock.lock();
+            try {
                 writeFrameLocked(firstByte, data, off, len, true);
+            } finally {
+                writeLock.unlock();
             }
         }
 
@@ -3684,7 +3726,7 @@ public final class ColgramTelegramWsBridge {
                         }
                         coldDelaysMs = buildColdRaceDelaysMs(cellularNetwork, hasPersistedCellHint);
                     }
-                    long coldBudget = Math.min(cellularNetwork ? 2400L : 1800L, remBudget);
+                    long coldBudget = Math.min(cellularNetwork ? 6_000L : 4_000L, remBudget);
                     WsSession coldWinner = raceHandshakeModes(
                             coldCandidates, normDc, media, coldModes, coldDelaysMs,
                             protector, fdProtector, coldBudget, forPrewarm, softProtectFallback, stickyModeToDemote, cancelled);
@@ -4827,7 +4869,7 @@ public final class ColgramTelegramWsBridge {
                     if (mask != null && ctrlLen > 0) unmask(ctrl, 0, ctrlLen, mask, 0);
                     if (payloadLen > ctrlLen) drainPayload(in, payloadLen - ctrlLen);
                     session.recordUpstreamActivityAt(ColgramDpiBypass.safeElapsedRealtime());
-                    session.sendPong(ctrl, ctrlLen);
+                    WsSession.dispatchPongAsync(session, ctrl, ctrlLen);
                     if (onControlActivity != null) onControlActivity.run();
                     continue;
                 }

@@ -482,7 +482,7 @@ def _configure_proguard_rules(repo_path: str) -> None:
         raw = fh.read()
     single_line_dup = "-keep class org.telegram.messenger.BuildVars { public static java.lang.String BUILD_VERSION_STRING; }"
     if (
-        "# COLGRAM_R8_KEEP_RULES = 4" in raw
+        "# COLGRAM_R8_KEEP_RULES = 5" in raw
         and "org.telegram.messenger.BuildVars" in raw
         and "-keep class org.telegram.ui.Colgram** { *; }" in raw
         and "-keep class org.telegram.messenger.Colgram** { *; }" in raw
@@ -491,15 +491,16 @@ def _configure_proguard_rules(repo_path: str) -> None:
         and "-keep class org.telegram.ui.LaunchActivity$* { *; }" in raw
         and "-keep class org.telegram.ui.DialogsActivity { *; }" in raw
         and "-keep class org.telegram.ui.ProxyListActivity { *; }" in raw
+        and "-keepclassmembers class org.telegram.messenger.MessagesController { *; }" in raw
         and single_line_dup not in raw
     ):
         return
     eol = "\r\n" if "\r\n" in raw else "\n"
     text = raw.replace("\r\n", "\n")
-    text = re.sub(r"\n*# COLGRAM_R8_KEEP_RULES = (?:1|2|3|4)[\s\S]*$", "", text)
+    text = re.sub(r"\n*# COLGRAM_R8_KEEP_RULES = (?:1|2|3|4|5)[\s\S]*$", "", text)
     text = re.sub(r"\n*" + re.escape(single_line_dup) + r"[ \t]*", "", text).rstrip("\n")
     block = (
-        "\n\n# COLGRAM_R8_KEEP_RULES = 4\n"
+        "\n\n# COLGRAM_R8_KEEP_RULES = 5\n"
         "-dontobfuscate\n"
         "-keepclasseswithmembernames,includedescriptorclasses class * {\n"
         "    native <methods>;\n"
@@ -507,6 +508,25 @@ def _configure_proguard_rules(repo_path: str) -> None:
         "-keep class org.telegram.messenger.BuildVars {\n"
         "    public static java.lang.String BUILD_VERSION_STRING;\n"
         "}\n"
+        "-keepclassmembers class org.telegram.messenger.BuildVars {\n"
+        "    public static int APP_ID;\n"
+        "    public static java.lang.String APP_HASH;\n"
+        "    *;\n"
+        "}\n"
+        "-keepclassmembers class org.telegram.messenger.SharedConfig { *; }\n"
+        "-keepclassmembers class org.telegram.messenger.SharedConfig$ProxyInfo { *; }\n"
+        "-keepclassmembers class org.telegram.messenger.LocaleController { *; }\n"
+        "-keepclassmembers class org.telegram.messenger.MessagesController { *; }\n"
+        "-keepclassmembers class org.telegram.messenger.MessagesStorage { *; }\n"
+        "-keepclassmembers class org.telegram.messenger.NotificationCenter { *; }\n"
+        "-keepclassmembers class org.telegram.messenger.UserConfig { *; }\n"
+        "-keepclassmembers class org.telegram.messenger.SendMessagesHelper { *; }\n"
+        "-keepclassmembers class org.telegram.messenger.MessageObject { *; }\n"
+        "-keepclassmembers class org.telegram.messenger.FileLoader { *; }\n"
+        "-keepclassmembers class org.telegram.messenger.ImageLoader { *; }\n"
+        "-keepclassmembers class org.telegram.messenger.AndroidUtilities { *; }\n"
+        "-keepclassmembers class org.telegram.messenger.CacheByChatsController { *; }\n"
+        "-keepclassmembers class org.telegram.messenger.AutoDeleteMediaTask { *; }\n"
         "-keep class org.colgram.** { *; }\n"
         "-keep class org.colgram.core.ColgramKolitiVoice { *; }\n"
         "-keep interface org.colgram.core.ColgramKolitiVoice$TranscriptionCallback { *; }\n"
@@ -557,7 +577,7 @@ def _configure_proguard_rules(repo_path: str) -> None:
     )
     updated = (text + block).replace("\n", eol)
     if write_text_if_changed(rules_path, updated, encoding="utf-8", newline=""):
-        print(" [+] Appended safe Colgram R8 keep & -dontobfuscate rules (v4) to TMessagesProj/proguard-rules.pro")
+        print(" [+] Appended safe Colgram R8 keep & -dontobfuscate rules (v5) to TMessagesProj/proguard-rules.pro")
 
 
 def _configure_llama_gradle(repo_path: str, koliti_enabled: bool) -> None:

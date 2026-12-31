@@ -68,9 +68,9 @@ public final class MasqueH2Engine {
     private static final int MAX_DIAL_WORKERS = 24;
     private static final long ENROL_BUDGET_MS = 8_000L;
     private static final int EDGE_DIAL_TIMEOUT_MS = 5_000;
-    private static final int PER_MODE_DIAL_CAP_MS = 2_200;
-    private static final long PHASE1_RACE_TIMEOUT_MS = 4_200L;
-    private static final long PHASE2_RACE_TIMEOUT_MS = 5_000L;
+    private static final int PER_MODE_DIAL_CAP_MS = 4_500;
+    private static final long PHASE1_RACE_TIMEOUT_MS = 6_500L;
+    private static final long PHASE2_RACE_TIMEOUT_MS = 7_500L;
     private static final long[] DUAL_STACK_STAGGER_MS = {0L, 40L, 80L, 160L, 350L, 650L};
     private static final long[] SINGLE_EDGE_STAGGER_MS = {0L, 80L, 200L, 350L};
     private static final long[] BACKOFF_FG_MS = {1_000L, 4_000L, 5_000L, 6_000L, 8_000L};
@@ -133,8 +133,8 @@ public final class MasqueH2Engine {
             KEEPALIVE_DOZE_IDLE_SEC, KEEPALIVE_OFF_INTVL_SEC, KEEPALIVE_OFF_CNT,
             KEEPALIVE_OFF_USER_TIMEOUT_MS, MasqueH2Carrier.PING_INTERVAL_DOZE_MS
     };
-    private static final long FLOW_HANDSHAKE_TIMEOUT_MS = 4_000L;
-    private static final long CARRIER_WAIT_TIMEOUT_MS = 4_500L;
+    private static final long FLOW_HANDSHAKE_TIMEOUT_MS = 7_500L;
+    private static final long CARRIER_WAIT_TIMEOUT_MS = 7_500L;
     private static final long FIRST_LAUNCH_CARRIER_WAIT_TIMEOUT_MS = 9_000L;
     private static final String PREFS_MASQUE = "colgram_warp_masque";
     private static final String KEY_LAST_EDGE_PREFIX = "h2_last_edge_";
@@ -213,6 +213,11 @@ public final class MasqueH2Engine {
     private volatile long slot1ClosedBulkIdleAtMs;
     private volatile String slot1AvoidEdgeIp = "";
     private volatile long slot1AvoidEdgeUntilMs;
+    private final AtomicInteger slot1MediaStallStreak = new AtomicInteger(0);
+    private volatile long slot1MediaStallLastAtMs;
+    private volatile long slot1BypassUntilMs;
+    private static final long SLOT1_MEDIA_STALL_WINDOW_MS = 45_000L;
+    private static final long SLOT1_MEDIA_BYPASS_TTL_MS = 60_000L;
     private volatile MasqueH2Carrier lastKeepaliveSlot0Carrier;
     private volatile long[] lastKeepaliveSlot0Tier;
     private volatile MasqueH2Carrier lastKeepaliveSlot1Carrier;
@@ -561,6 +566,48 @@ public final class MasqueH2Engine {
             if (rtt > 0L) return rtt;
         }
         return 0L;
+    }
+
+    /** Alias exposing latest positive observed H2 PING RTT across open carriers (0 if none). */
+    public static long getObservedPingRttMs() {
+        return getLastRttMs();
+    }
+
+    /**
+     * Records a stalled small/avatar/media download so a degraded bulk {@code slot1}
+     * temporarily yields media flows to a healthy {@code slot0} while rotating cleanly.
+     */
+    public static void onMediaDownloadStalled(int dcId) {
+        INSTANCE.handleMediaDownloadStalled(dcId);
+    }
+
+    private void handleMediaDownloadStalled(int dcId) {
+        long now = MasqueTcpFlow.NetPacketCodec.nowMs();
+        long prev = slot1MediaStallLastAtMs;
+        if (prev > 0L && now >= prev && (now - prev) > SLOT1_MEDIA_STALL_WINDOW_MS) {
+            slot1MediaStallStreak.set(0);
+        }
+        slot1MediaStallLastAtMs = now;
+        int streak = slot1MediaStallStreak.incrementAndGet();
+        MasqueH2Carrier c0 = slot0;
+        MasqueH2Carrier c1 = slot1;
+        boolean slot0Healthy = isCarrierOpen(c0) && (c0.hasPostOpenRx() || hasRecentSlot0FlowRxWithin(15_000L));
+        if (streak >= 2 && isCarrierOpen(c1) && slot0Healthy) {
+            slot1MediaStallStreak.set(0);
+            slot1BypassUntilMs = now + SLOT1_MEDIA_BYPASS_TTL_MS;
+            safeLog("slot=1 media stall dc=" + dcId + " streak=" + streak + " -> bypass to slot0 for 60s & rotate");
+            handleForceRotateBulkCarrier("media-download-stall-dc" + dcId);
+        }
+    }
+
+    boolean isSlot1BypassedForMediaForTest(long nowMs) {
+        return nowMs < slot1BypassUntilMs;
+    }
+
+    void resetSlot1MediaStallForTest() {
+        slot1MediaStallStreak.set(0);
+        slot1MediaStallLastAtMs = 0L;
+        slot1BypassUntilMs = 0L;
     }
 
     public static String getActiveEdgeIp() {
@@ -1953,7 +2000,8 @@ public final class MasqueH2Engine {
                     && isCarrierOpen(slot0)) {
                 boolean pingOk = false;
                 try {
-                    pingOk = opened.verifyPostOpenPingBlocking(1_800L);
+                    long prePingBudget = Math.max(3_500L, Math.min(7_000L, (long) PER_MODE_DIAL_CAP_MS * 2L));
+                    pingOk = opened.verifyPostOpenPingBlocking(prePingBudget);
                 } catch (Throwable ignored) {}
                 slot1PreVerified = true;
                 safeLog("slot=1 pre-install-ping " + opened.getEdgeIp()
@@ -2227,7 +2275,10 @@ public final class MasqueH2Engine {
                                 if (!toVerify.isOpen() || !running || !online || isSuspended()) {
                                     return;
                                 }
-                                boolean pingOk = toVerify.verifyPostOpenPingBlocking(2_500L);
+                                long asyncPingBudget = Math.max(3_500L, Math.min(7_000L, (long) PER_MODE_DIAL_CAP_MS * 2L));
+                                boolean pingOk = (cellular || getObservedPingRttMs() > 400L)
+                                        ? toVerify.verifyPostOpenPingBlocking(asyncPingBudget)
+                                        : toVerify.verifyPostOpenPingBlocking(2_500L);
                                 safeLog("async-ping slot=" + verifySlot + " " + toVerify.getEdgeIp()
                                         + ":" + toVerify.getEdgePort() + " mode=" + toVerify.getTlsMode()
                                         + " pingOk=" + pingOk + " rttMs=" + toVerify.getLastPingRttMs());
@@ -3598,6 +3649,12 @@ public final class MasqueH2Engine {
     private MasqueH2Carrier pickCarrierForFlow(boolean bulk) {
         if (bulk) {
             long now = MasqueTcpFlow.NetPacketCodec.nowMs();
+            if (now < slot1BypassUntilMs) {
+                MasqueH2Carrier c0Bypass = slot0;
+                if (c0Bypass != null && c0Bypass.isOpen()) {
+                    return c0Bypass;
+                }
+            }
             MasqueH2Carrier c1 = slot1;
             if (c1 != null && c1.isOpen()) {
                 synchronized (stateLock) {

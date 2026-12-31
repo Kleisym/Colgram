@@ -1159,6 +1159,25 @@ public class ColgramDpiBypass {
                 : L3_PUBLIC_RELAY_FIRST_READ_TIMEOUT_MS;
     }
 
+    private static boolean isHighRttSlowLink() {
+        try {
+            if (org.colgram.core.net.MasqueH2Engine.getObservedPingRttMs() > 400L) {
+                return true;
+            }
+            if (ColgramTelegramWsBridge.getLastHandshakeRttMs() > 500) {
+                return true;
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    static int computeColdUnverifiedRawTimeoutMs(long observedRttMs) {
+        if (observedRttMs > 180L) {
+            return (int) Math.min(3_500L, Math.max(firstReplyTimeoutMs(), observedRttMs * 3L + 400L));
+        }
+        return 450;
+    }
+
     static long silentWritePreReapProbeThresholdMs(boolean viaL3Relay) {
         return viaL3Relay ? SILENT_WRITE_MAIN_DC_L3_PROBE_MS : SILENT_WRITE_MAIN_DC_DIRECT_PROBE_MS;
     }
@@ -1190,6 +1209,9 @@ public class ColgramDpiBypass {
             return viaL3Relay
                     ? SILENT_WRITE_STALLED_UNESTABLISHED_MAIN_DC_L3_MS
                     : SILENT_WRITE_STALLED_UNESTABLISHED_MAIN_DC_DIRECT_MS;
+        }
+        if (isHighRttSlowLink()) {
+            return 14_000L;
         }
         return viaL3Relay
                 ? SILENT_WRITE_UNESTABLISHED_MAIN_DC_L3_MS
@@ -11956,7 +11978,10 @@ public class ColgramDpiBypass {
                                             java.util.concurrent.CountDownLatch t2cLatch,
                                             java.util.concurrent.atomic.AtomicLong lastRxAt,
                                             boolean systemWide) {
-        final int drainTimeoutMs = postHalfCloseTimeoutMs(systemWide);
+        final int baseDrainTimeoutMs = postHalfCloseTimeoutMs(systemWide);
+        final int drainTimeoutMs = (systemWide && isHighRttSlowLink())
+                ? Math.max(baseDrainTimeoutMs, 12_000)
+                : baseDrainTimeoutMs;
         try { upstream.setSoTimeout(drainTimeoutMs); } catch (Throwable ignored) {}
         try { upstream.shutdownOutput(); } catch (Throwable ignored) {}
         long waitAnchor = Math.max(safeElapsedRealtime(), lastRxAt.get());
@@ -12150,6 +12175,7 @@ public class ColgramDpiBypass {
                     long dlElapsedMs = rxNow - dlStart;
                     if (!clientBackpressure.get()
                             && isWeakThrottleSusceptibleStrategy(deferStrategy)
+                            && !isHighRttSlowLink()
                             && dlBytes >= THROTTLE_MIN_BYTES
                             && dlElapsedMs >= THROTTLE_MIN_WINDOW_MS
                             && dlBytes * 1000L < THROTTLE_MAX_BYTES_PER_SEC * dlElapsedMs) {
@@ -12948,16 +12974,23 @@ public class ColgramDpiBypass {
             OutputStream cout = client.getOutputStream();
             buffer = borrowRelayBuffer();
             final int replyTimeout;
+            long observedRttMs = 0L;
+            try {
+                observedRttMs = Math.max(
+                        org.colgram.core.net.MasqueH2Engine.getObservedPingRttMs(),
+                        Math.max(0, ColgramTelegramWsBridge.getLastHandshakeRttMs()));
+            } catch (Throwable ignored) {}
+            int coldRawMs = computeColdUnverifiedRawTimeoutMs(observedRttMs);
             if (call != null) {
                 if (call.systemWide && telegram) {
-                    replyTimeout = coldUnverifiedRaw ? 450 : firstReplyTimeoutMs();
+                    replyTimeout = coldUnverifiedRaw ? coldRawMs : firstReplyTimeoutMs();
                 } else {
                     replyTimeout = 0; // Never kill SSH / games / VoIP signaling / server-speaks-first TCP
                 }
             } else if (overlayActive) {
                 replyTimeout = 0;
             } else {
-                replyTimeout = coldUnverifiedRaw ? 450 : firstReplyTimeoutMs(proxyHop);
+                replyTimeout = coldUnverifiedRaw ? coldRawMs : firstReplyTimeoutMs(proxyHop);
             }
             int len = replyTimeout > 0
                     ? (dest instanceof ColgramNativeDesync.NativeSocket
@@ -13546,8 +13579,10 @@ public class ColgramDpiBypass {
                 selectRawMtprotoReplayTargets(destHost, destPort, rawAliases, allowIpv6);
         if (targets.isEmpty()) return null;
 
-        final int dialBudget = Math.min(telegramDialBudgetMs(), 1800);
-        final int laneReadMs = Math.min(firstReplyTimeoutMs(), 1400);
+        final int dialBudget = Math.min(telegramDialBudgetMs(), 3_000);
+        final int laneReadMs = isHighRttSlowLink()
+                ? Math.max(firstReplyTimeoutMs(), 3_000)
+                : Math.min(firstReplyTimeoutMs(), 1_400);
         final java.util.concurrent.atomic.AtomicReference<ReplayOutcome> winner =
                 new java.util.concurrent.atomic.AtomicReference<>();
         final java.util.concurrent.atomic.AtomicBoolean done = new java.util.concurrent.atomic.AtomicBoolean(false);

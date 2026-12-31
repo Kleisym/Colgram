@@ -635,6 +635,11 @@ public final class MasqueH2Carrier {
         long pStart = pingSentAtMs;
         boolean zeroRx = !hasPostOpenRx();
         long txB = txBytes.get();
+        long measuredRtt = lastPingRttMs;
+        boolean highRtt = measuredRtt > 400L;
+        long effectivePingTimeout = highRtt
+                ? Math.max(PING_TIMEOUT_MS, Math.min(10_000L, measuredRtt * 4L + 2_000L))
+                : (zeroRx && txB > 0L ? ZERO_RX_PING_TIMEOUT_MS : PING_TIMEOUT_MS);
         if (zeroRx && txB > 0L) {
             long txStart = firstTxAtMs.get();
             if (txStart == 0L) {
@@ -642,7 +647,7 @@ public final class MasqueH2Carrier {
                 txStart = firstTxAtMs.get();
             }
             if (pStart > 0L) {
-                if (nowMs >= pStart && (nowMs - pStart) >= ZERO_RX_PING_TIMEOUT_MS) {
+                if (nowMs >= pStart && (nowMs - pStart) >= effectivePingTimeout) {
                     close("h2-zero-rx-blackhole");
                     return;
                 }
@@ -658,9 +663,9 @@ public final class MasqueH2Carrier {
         }
 
         if (pStart > 0L) {
-            if (nowMs >= pStart && (nowMs - pStart) >= PING_TIMEOUT_MS) {
+            if (nowMs >= pStart && (nowMs - pStart) >= effectivePingTimeout) {
                 int misses = consecutiveMissedPings.incrementAndGet();
-                int missLimit = (!bulkCarrier && unrepliedTxSinceMs.get() > 0L && payloadRxBytes.get() < 16_384L)
+                int missLimit = (!highRtt && !bulkCarrier && unrepliedTxSinceMs.get() > 0L && payloadRxBytes.get() < 16_384L)
                         ? 1 : PING_MISS_LIMIT;
                 if (misses >= missLimit) {
                     consecutiveMissedPings.set(0);

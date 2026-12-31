@@ -43,7 +43,7 @@ public final class MasqueTcpFlow {
     public static final long MIN_RTO_MS = 200L;
     public static final long INITIAL_RTO_MS = 450L;
     public static final long MAX_RTO_MS = 3_500L;
-    public static final int MAX_RTO_RETRIES = 8;
+    public static final int MAX_RTO_RETRIES = 10;
     public static final int DELAYED_ACK_SEG_THRESHOLD = 4;
     public static final long DELAYED_ACK_TIMEOUT_MS = 25L;
     public static final long IDLE_REAP_MS = 600_000L;
@@ -419,7 +419,9 @@ public final class MasqueTcpFlow {
                 if (rxEof || closed || !carrier.isOpen()) break;
                 if (synRetries < 3) {
                     long retryNow = NetPacketCodec.nowMs();
-                    if (retryNow - synSentAtMs >= 250L) {
+                    long carrierRtt = carrier != null ? carrier.getLastPingRttMs() : 0L;
+                    long synWaitMs = computeSynRetryBackoffMs(synRetries, carrierRtt);
+                    if (retryNow - synSentAtMs >= synWaitMs) {
                         synRetries++;
                         synSentAtMs = retryNow;
                         retrySyn = buildSegmentLocked(synSeq, null, 0, 0, FLAG_SYN, true, retryNow);
@@ -512,8 +514,12 @@ public final class MasqueTcpFlow {
             } else if ((flags & FLAG_SYN) != 0 && (flags & FLAG_ACK) != 0) {
                 lastActivityMs = now;
                 if (!synAcked) {
+                    long carrierRtt = carrier != null ? carrier.getLastPingRttMs() : 0L;
                     if (synRetries == 0 && synSentAtMs > 0L && now >= synSentAtMs) {
-                        updateRttSampleLocked(now - synSentAtMs);
+                        long hsRtt = Math.max(now - synSentAtMs, carrierRtt > 0L ? carrierRtt : 0L);
+                        updateRttSampleLocked(hsRtt);
+                    } else if (carrierRtt > 0L) {
+                        updateRttSampleLocked(carrierRtt);
                     }
                     rcvNxt = (seq + 1L) & 0xFFFFFFFFL;
                     sndUna = ack;
@@ -1040,12 +1046,42 @@ public final class MasqueTcpFlow {
         return bulk ? MasqueH2Carrier.TX_PRIO_BULK : MasqueH2Carrier.TX_PRIO_INTERACTIVE;
     }
 
+    static long computeSynRetryBackoffMs(int retryIndex, long carrierRttMs) {
+        long base = Math.max(400L, carrierRttMs > 0L ? Math.min(1_500L, carrierRttMs * 2L) : 400L);
+        int shift = Math.max(0, Math.min(retryIndex, 3));
+        return Math.min(MAX_RTO_MS, base << shift);
+    }
+
     private long effectiveMaxTxWindowLocked() {
+        TxSeg head = txUnacked.peekFirst();
+        int rtoRetries = head != null ? head.retries : 0;
+        if (rtoRetries >= 2) {
+            return Math.min(MAX_TX_IN_FLIGHT, 32_768L);
+        }
+        if (srttMs >= 600.0 || rtoRetries > 0) {
+            return Math.min(MAX_TX_IN_FLIGHT, BULK_SMALL_WINDOW_TX_CAP);
+        }
         if (!bulk) return MAX_TX_IN_FLIGHT;
         if (carrier != null && carrier.getPeerConnSendWindow() <= BULK_SMALL_WINDOW_THRESHOLD) {
             return BULK_SMALL_WINDOW_TX_CAP;
         }
         return MAX_TX_IN_FLIGHT;
+    }
+
+    long effectiveMaxTxWindowForTest() {
+        synchronized (lock) {
+            return effectiveMaxTxWindowLocked();
+        }
+    }
+
+    void seedRttAndRetriesForTest(double srtt, int retries) {
+        synchronized (lock) {
+            this.srttMs = srtt;
+            TxSeg head = txUnacked.peekFirst();
+            if (head != null) {
+                head.retries = retries;
+            }
+        }
     }
 
     private void restoreAckState(int prevAdvFree, int prevPending, long prevSince) {

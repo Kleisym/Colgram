@@ -184,8 +184,10 @@ class KolitiSplitContractsTest(unittest.TestCase):
             self.assertIn('noCompress += ["pack", "gguf", "onnx"]', sa_once)
             self.assertIn("colgramAbis", sa_once)
             for pg_marker in (
-                "# COLGRAM_R8_KEEP_RULES = 4",
+                "# COLGRAM_R8_KEEP_RULES = 5",
                 "-dontobfuscate",
+                "-keepclassmembers class org.telegram.messenger.MessagesController { *; }",
+                "-keepclassmembers class org.telegram.messenger.SharedConfig$ProxyInfo { *; }",
                 "-keep class org.colgram.**",
                 "-keep class org.colgram.core.ColgramKolitiVoice",
                 "-keep interface org.colgram.core.ColgramKolitiVoice$TranscriptionCallback",
@@ -204,17 +206,25 @@ class KolitiSplitContractsTest(unittest.TestCase):
             ):
                 self.assertIn(pg_marker, pg_once)
 
-            # Verify v1/v2/v3 -> v4 proguard-rules upgrade and 2-pass convergence
+            # Verify v1/v2/v3/v4 -> v5 proguard-rules upgrade and 2-pass convergence
             proguard.write_text("-keep class org.telegram.messenger.* { *; }\n\n# COLGRAM_R8_KEEP_RULES = 3\n-keep class io.nekohasekai.** { *; }\n", encoding="utf-8")
             ksp._configure_proguard_rules(str(repo))
             pg_upgraded = proguard.read_text(encoding="utf-8")
             self.assertNotIn("# COLGRAM_R8_KEEP_RULES = 3", pg_upgraded)
-            self.assertIn("# COLGRAM_R8_KEEP_RULES = 4", pg_upgraded)
+            self.assertIn("# COLGRAM_R8_KEEP_RULES = 5", pg_upgraded)
             self.assertIn("-keep class go.** { *; }", pg_upgraded)
             self.assertIn("-dontwarn go.**", pg_upgraded)
             self.assertIn("-keep class org.telegram.ui.ChatActivity", pg_upgraded)
             ksp._configure_proguard_rules(str(repo))
             self.assertEqual(proguard.read_text(encoding="utf-8"), pg_upgraded)
+            proguard.write_text("-keep class org.telegram.messenger.* { *; }\n\n# COLGRAM_R8_KEEP_RULES = 4\n-keep class io.nekohasekai.** { *; }\n", encoding="utf-8")
+            ksp._configure_proguard_rules(str(repo))
+            pg_from_v4 = proguard.read_text(encoding="utf-8")
+            self.assertNotIn("# COLGRAM_R8_KEEP_RULES = 4", pg_from_v4)
+            self.assertIn("# COLGRAM_R8_KEEP_RULES = 5", pg_from_v4)
+            self.assertIn("-keepclassmembers class org.telegram.messenger.MessagesStorage { *; }", pg_from_v4)
+            ksp._configure_proguard_rules(str(repo))
+            self.assertEqual(proguard.read_text(encoding="utf-8"), pg_from_v4)
             self.assertFalse((repo / "colgram-llama").exists())
             self.assertFalse((raw_dir / "koliti_song.ogg").exists())
             self.assertFalse((core_dir / "ColgramAiEngine.java").exists())

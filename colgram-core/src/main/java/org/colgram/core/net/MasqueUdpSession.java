@@ -38,7 +38,7 @@ public final class MasqueUdpSession {
 
     public static final long DNS_CACHE_TTL_MS = 300_000L;
     public static final long DNS_NEG_CACHE_TTL_MS = 30_000L;
-    public static final long DNS_PER_FAMILY_TIMEOUT_CAP_MS = 2_000L;
+    public static final long DNS_PER_FAMILY_TIMEOUT_CAP_MS = 4_500L;
     public static final int DNS_CACHE_MAX_ENTRIES = 256;
     public static final long DEFAULT_UDP_IDLE_MS = 180_000L;
     private static final int MAX_ACTIVE_UDP_SESSIONS = 64;
@@ -192,12 +192,9 @@ public final class MasqueUdpSession {
                 return null;
             }
             long waitMs = Math.max(100L, Math.min(timeoutMs, DNS_PER_FAMILY_TIMEOUT_CAP_MS));
-            byte[] resp = waiter.await(waitMs);
+            byte[] resp = awaitDnsWithOneRetry(waiter, pkt, waitMs, carrier);
             if (resp == null) {
-                if (carrier.isOpen() && carrier.hasPostOpenRx()) {
-                    DNS_CACHE.put(clean, new DnsCacheEntry(
-                            null, MasqueTcpFlow.NetPacketCodec.nowMs() + DNS_NEG_CACHE_TTL_MS));
-                }
+                // Never negative-cache on timeout — packet loss/high-RTT is NOT NXDOMAIN.
                 return null;
             }
             byte[] resolved = parseFirstDnsARecord(resp, txId);
@@ -270,12 +267,9 @@ public final class MasqueUdpSession {
                 return null;
             }
             long waitMs = Math.max(100L, Math.min(timeoutMs, DNS_PER_FAMILY_TIMEOUT_CAP_MS));
-            byte[] resp = waiter.await(waitMs);
+            byte[] resp = awaitDnsWithOneRetry(waiter, pkt, waitMs, carrier);
             if (resp == null) {
-                if (carrier.isOpen() && carrier.hasPostOpenRx()) {
-                    DNS_CACHE_V6.put(clean, new DnsCacheEntry(
-                            null, MasqueTcpFlow.NetPacketCodec.nowMs() + DNS_NEG_CACHE_TTL_MS));
-                }
+                // Never negative-cache on timeout — packet loss/high-RTT is NOT NXDOMAIN.
                 return null;
             }
             byte[] resolved = parseFirstDnsAaaaRecord(resp, txId);
@@ -293,6 +287,21 @@ public final class MasqueUdpSession {
         } finally {
             DNS_WAITERS.remove(srcPort, waiter);
         }
+    }
+
+    private static byte[] awaitDnsWithOneRetry(DnsWaiter waiter, byte[] pkt, long waitMs,
+                                               MasqueH2Carrier carrier) {
+        if (waitMs >= 1_200L && carrier != null && carrier.isOpen()) {
+            long halfMs = Math.max(400L, Math.min(1_500L, waitMs / 2L));
+            byte[] first = waiter.await(halfMs);
+            if (first != null) return first;
+            if (carrier.isOpen()) {
+                carrier.enqueueOwnedIpPacket(pkt, MasqueH2Carrier.TX_PRIO_CTRL_UDP_DNS);
+            }
+            long remainMs = Math.max(100L, waitMs - halfMs);
+            return waiter.await(remainMs);
+        }
+        return waiter.await(waitMs);
     }
 
     /**

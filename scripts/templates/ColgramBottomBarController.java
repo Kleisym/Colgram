@@ -376,11 +376,15 @@ public final class ColgramBottomBarController {
         int maxOrigPos = -1;
         for (int i = 0; i < childCount; i++) {
             GlassTabView child = tabChildren.get(i);
-            Object tagObj = child.getTag(0x7F0A9C01);
-            if (tagObj == null) {
-                tagObj = child.getTag();
+            // colgram-cg83-bottombar-tag-type-fix
+            Object idxTag = child.getTag();
+            if (!(idxTag instanceof Integer)) {
+                Object altTag = child.getTag(0x7F0A9C01);
+                if (altTag instanceof Integer) {
+                    idxTag = altTag;
+                }
             }
-            int mappedTabIndex = (tagObj instanceof Integer) ? ((Integer) tagObj) : i;
+            int mappedTabIndex = (idxTag instanceof Integer) ? ((Integer) idxTag) : i;
             int origPos = indexMapper != null ? indexMapper.mapIndexToPagerPosition(mappedTabIndex) : mappedTabIndex;
             if (origPos < 0) {
                 origPos = mappedTabIndex;
@@ -401,19 +405,28 @@ public final class ColgramBottomBarController {
 
         for (int i = 0; i < childCount; i++) {
             GlassTabView child = tabChildren.get(i);
-            Object tagObj = child.getTag(0x7F0A9C01);
-            if (tagObj == null) {
-                tagObj = child.getTag();
+            Object idxTag = child.getTag();
+            if (!(idxTag instanceof Integer)) {
+                Object altTag = child.getTag(0x7F0A9C01);
+                if (altTag instanceof Integer) {
+                    idxTag = altTag;
+                }
             }
-            int mappedTabIndex = (tagObj instanceof Integer) ? ((Integer) tagObj) : i;
-            String key = ColgramBottomBarPolicy.classifyNativeTab(
-                    rawLabels[i],
-                    mappedTabIndex,
-                    rawOrigPos[i],
-                    childCount,
-                    maxOrigPos,
-                    rawAvatars[i],
-                    lastCallTabsVisible);
+            int mappedTabIndex = (idxTag instanceof Integer) ? ((Integer) idxTag) : i;
+            Object keyTag = child.getTag(0x7F0A9C01);
+            String key;
+            if (keyTag instanceof String && !((String) keyTag).trim().isEmpty()) {
+                key = ((String) keyTag).trim();
+            } else {
+                key = ColgramBottomBarPolicy.classifyNativeTab(
+                        rawLabels[i],
+                        mappedTabIndex,
+                        rawOrigPos[i],
+                        childCount,
+                        maxOrigPos,
+                        rawAvatars[i],
+                        lastCallTabsVisible);
+            }
             discovered.add(new ColgramBottomBarPolicy.DiscoveredTabRecord(
                     key,
                     rawLabels[i],

@@ -46,11 +46,13 @@ import javax.net.ssl.SSLSession;
 public final class ColgramDohResolver {
 
     private static final String TAG = "ColgramDoh";
-    private static final int CONNECT_TIMEOUT_MS = 1400;
-    private static final int CELLULAR_CONNECT_TIMEOUT_MS = 1900;
-    private static final int READ_TIMEOUT_MS = 1600;
-    private static final int CELLULAR_READ_TIMEOUT_MS = 2100;
-    private static final long RACE_WAVE_DEADLINE_MS = 3000L;
+    private static final int CONNECT_TIMEOUT_MS = 2_400;
+    private static final int CELLULAR_CONNECT_TIMEOUT_MS = 3_200;
+    private static final int READ_TIMEOUT_MS = 2_800;
+    private static final int CELLULAR_READ_TIMEOUT_MS = 3_800;
+    private static final long RACE_WAVE_DEADLINE_MS = 5_000L;
+    private static final long STALE_IF_ERROR_MAX_MS = 30L * 60_000L;
+    private static volatile long lastObservedRttMs = 0L;
     private static final long CACHE_TTL_MS = 180_000L;
     private static final long SWR_REFRESH_AGE_MS = (CACHE_TTL_MS * 60L) / 100L;
     private static final long SWR_COOLDOWN_MS = 10_000L;
@@ -669,6 +671,97 @@ public final class ColgramDohResolver {
 
     private static final Map<String, DnsCacheEntry> cache = new ConcurrentHashMap<>();
     private static final Map<String, DnsCacheEntry> aaaaCache = new ConcurrentHashMap<>();
+    private static final Map<String, DnsCacheEntry> staleCache = new ConcurrentHashMap<>();
+    private static final Map<String, DnsCacheEntry> staleAaaaCache = new ConcurrentHashMap<>();
+    private static final Map<String, WireCacheEntry> staleWireCache = new ConcurrentHashMap<>();
+
+    private static final class WireCacheEntry {
+        final long timestampMs;
+        final byte[] wireReply;
+
+        WireCacheEntry(long timestampMs, byte[] wireReply) {
+            this.timestampMs = timestampMs;
+            this.wireReply = wireReply;
+        }
+    }
+
+    static boolean isObservedHighRtt() {
+        if (lastObservedRttMs > 300L) {
+            return true;
+        }
+        try {
+            return org.colgram.core.net.MasqueH2Engine.getObservedPingRttMs() > 400L;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    static void setLastObservedRttMsForTest(long rttMs) {
+        lastObservedRttMs = rttMs;
+    }
+
+    static void injectStaleEntryForTest(String host, InetAddress[] addrs, long timestampMs) {
+        if (host == null || addrs == null) return;
+        staleCache.put(host.toLowerCase(java.util.Locale.ROOT), new DnsCacheEntry(timestampMs, addrs));
+    }
+
+    static void clearStaleCachesForTest() {
+        staleCache.clear();
+        staleAaaaCache.clear();
+        staleWireCache.clear();
+    }
+
+    private static InetAddress[] getStaleIfError(Map<String, DnsCacheEntry> staleSource, String key, long nowMs) {
+        if (key == null) return null;
+        DnsCacheEntry entry = staleSource.get(key);
+        if (entry != null && entry.addresses != null && entry.addresses.length > 0
+                && nowMs >= entry.timestampMs && (nowMs - entry.timestampMs) <= STALE_IF_ERROR_MAX_MS) {
+            return entry.addresses.clone();
+        }
+        return null;
+    }
+
+    private static void putStaleWireIfPositive(byte[] wireQuery, byte[] wireReply, long nowMs) {
+        if (wireQuery == null || wireReply == null || wireReply.length < 12) return;
+        int rcode = wireReply[3] & 0x0F;
+        int anCount = ((wireReply[6] & 0xFF) << 8) | (wireReply[7] & 0xFF);
+        if (rcode != 0 || anCount <= 0) return;
+        String host = extractQueryHostname(wireQuery);
+        if (host == null) return;
+        int qtype = extractQueryType(wireQuery);
+        String key = qtype + "|" + host;
+        if (staleWireCache.size() >= MAX_DNS_CACHE) {
+            staleWireCache.clear();
+        }
+        staleWireCache.put(key, new WireCacheEntry(nowMs, wireReply.clone()));
+    }
+
+    private static byte[] getStaleWireIfError(byte[] wireQuery, long nowMs) {
+        if (wireQuery == null || wireQuery.length < 12) return null;
+        String host = extractQueryHostname(wireQuery);
+        if (host == null) return null;
+        int qtype = extractQueryType(wireQuery);
+        WireCacheEntry entry = staleWireCache.get(qtype + "|" + host);
+        if (entry == null || entry.wireReply == null || entry.wireReply.length < 12) return null;
+        if (nowMs < entry.timestampMs || (nowMs - entry.timestampMs) > STALE_IF_ERROR_MAX_MS) return null;
+        byte[] copy = entry.wireReply.clone();
+        copy[0] = wireQuery[0];
+        copy[1] = wireQuery[1];
+        return copy;
+    }
+
+    private static int extractQueryType(byte[] msg) {
+        if (msg == null || msg.length < 17) return 1;
+        int pos = 12;
+        while (pos < msg.length) {
+            int labelLen = msg[pos++] & 0xFF;
+            if (labelLen == 0) break;
+            if ((labelLen & 0xC0) != 0 || pos + labelLen > msg.length) return 1;
+            pos += labelLen;
+        }
+        if (pos + 2 > msg.length) return 1;
+        return ((msg[pos] & 0xFF) << 8) | (msg[pos + 1] & 0xFF);
+    }
     private static final Map<String, java.util.concurrent.CompletableFuture<InetAddress[]>> inflightLookups =
             new ConcurrentHashMap<>();
     private static final Map<String, Long> swrLastRefreshAt = new ConcurrentHashMap<>();
@@ -1323,11 +1416,12 @@ public final class ColgramDohResolver {
                 && (!useGoogleEcs || "google".equals(pinned.providerGroup))) {
             pinnedTried = pinned;
             try {
-                long fastDeadline = System.currentTimeMillis() + (cellularNetwork ? 2000L : 1400L);
+                long fastDeadline = System.currentTimeMillis() + (cellularNetwork ? 3_800L : 2_500L);
                 byte[] reply = queryWire(pinned, wireQuery, sockProtector, fdProtector, fastDeadline, null);
                 if (reply != null && reply.length >= 12) {
                     cutUntil.remove(pinned.key());
                     lastResolver = pinned.key();
+                    putStaleWireIfPositive(wireQuery, reply, System.currentTimeMillis());
                     return reply;
                 }
             } catch (Throwable t) {
@@ -1348,6 +1442,7 @@ public final class ColgramDohResolver {
                 for (Endpoint ep : ruWave) triedKeys.add(ep.key());
                 byte[] ruReply = raceEndpointsWave(ruWave, wireQuery, sockProtector, fdProtector, 2200L, 0);
                 if (ruReply != null && ruReply.length >= 12) {
+                    putStaleWireIfPositive(wireQuery, ruReply, System.currentTimeMillis());
                     return ruReply;
                 }
             }
@@ -1379,6 +1474,7 @@ public final class ColgramDohResolver {
                 byte[] ecsReply = raceEndpointsWave(ecsWave, wireQuery, sockProtector, fdProtector,
                         cellularNetwork ? 1150L : 850L, 0, true);
                 if (ecsReply != null && ecsReply.length >= 12) {
+                    putStaleWireIfPositive(wireQuery, ecsReply, System.currentTimeMillis());
                     return ecsReply;
                 }
             }
@@ -1390,6 +1486,7 @@ public final class ColgramDohResolver {
             byte[] raced = raceEndpointsWave(wave, wireQuery, sockProtector, fdProtector,
                     RACE_WAVE_DEADLINE_MS, 0);
             if (raced != null && raced.length >= 12) {
+                putStaleWireIfPositive(wireQuery, raced, System.currentTimeMillis());
                 return raced;
             }
         }
@@ -1405,6 +1502,7 @@ public final class ColgramDohResolver {
                     if (ruReply != null && ruReply.length >= 12) {
                         lastResolver = ruDot.key();
                         lastWorkingEndpoint = ruDot;
+                        putStaleWireIfPositive(wireQuery, ruReply, System.currentTimeMillis());
                         return ruReply;
                     }
                 } catch (Throwable ignored) {
@@ -1413,10 +1511,14 @@ public final class ColgramDohResolver {
         }
 
         // 4. Emergency plaintext UDP/53 disabled in strict/max-anonymity mode
-        if (isStrictEncryptedDnsOnly()) {
-            return null;
+        if (!isStrictEncryptedDnsOnly()) {
+            byte[] udpReply = queryEmergencyUdp(wireQuery, udpProtector);
+            if (udpReply != null && udpReply.length >= 12) {
+                putStaleWireIfPositive(wireQuery, udpReply, System.currentTimeMillis());
+                return udpReply;
+            }
         }
-        return queryEmergencyUdp(wireQuery, udpProtector);
+        return getStaleWireIfError(wireQuery, System.currentTimeMillis());
     }
 
     static int computeDohWaveWidth(boolean cellular, boolean throttled, boolean inForeground) {
@@ -1774,6 +1876,7 @@ public final class ColgramDohResolver {
             if (addrs != null && addrs.length > 0) {
                 if (expectedEpoch == dohEpoch.get()) {
                     putCacheEntry(qtype == 28 ? aaaaCache : cache, key, addrs, nowMs);
+                    putCacheEntry(qtype == 28 ? staleAaaaCache : staleCache, key, addrs, nowMs);
                 }
                 return addrs;
             }
@@ -1839,7 +1942,7 @@ public final class ColgramDohResolver {
                     && (!preferGoogleEcs || "google".equals(pinned.providerGroup))) {
                 pinnedTried = pinned;
                 try {
-                    long fastDeadline = System.currentTimeMillis() + (cellularNetwork ? 2000L : 1400L);
+                    long fastDeadline = System.currentTimeMillis() + (cellularNetwork ? 3_800L : 2_500L);
                     byte[] reply = queryWire(pinned, wireQuery, protector, fdProtector, fastDeadline, null);
                     if (reply != null && reply.length >= 12) {
                         cutUntil.remove(pinned.key());
@@ -1951,6 +2054,11 @@ public final class ColgramDohResolver {
                         }
                     } catch (Throwable ignored) {}
                 }
+            }
+            InetAddress[] stale = getStaleIfError(qtype == 28 ? staleAaaaCache : staleCache, key, System.currentTimeMillis());
+            if (stale != null && stale.length > 0) {
+                resolved = stale;
+                return stale;
             }
             return null;
         } finally {
@@ -2581,6 +2689,7 @@ public final class ColgramDohResolver {
         boolean[] pooledAttempted = new boolean[1];
         byte[] pooledReply = tryPooledQuery(endpoint, poolKey, request, deadlineAt, activeSockets, pooledAttempted);
         if (pooledReply != null && pooledReply.length >= 12) {
+            putStaleWireIfPositive(request, pooledReply, System.currentTimeMillis());
             return pooledReply;
         }
         if (pooledAttempted[0]) {
@@ -2663,7 +2772,11 @@ public final class ColgramDohResolver {
         }
         boolean tracked = false;
         try {
-            int readTimeout = (int) Math.min(450L, Math.max(150L, remaining));
+            long pooledCap = (cellularNetwork || isObservedHighRtt())
+                    ? (cellularNetwork ? 2_200L : 1_500L)
+                    : 450L;
+            int readTimeout = (int) Math.min(pooledCap, Math.max(150L, remaining));
+            long sendStartMs = System.currentTimeMillis();
             conn.raw.setSoTimeout(readTimeout);
             conn.ssl.setSoTimeout(readTimeout);
             if (activeSockets != null) {
@@ -2687,6 +2800,7 @@ public final class ColgramDohResolver {
                 tracked = false;
             }
             if (reply != null && reply.length >= 12) {
+                lastObservedRttMs = Math.max(1L, System.currentTimeMillis() - sendStartMs);
                 if (keepAlive && openAfter) {
                     returnPooledConn(conn);
                 } else {

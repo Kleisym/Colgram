@@ -304,8 +304,7 @@ public final class ColgramProfileBuilder {
             out.put("password", orEmpty(node.password));
         } else if (ColgramSubscription.HYSTERIA2.equals(node.protocol)) {
             out.put("password", orEmpty(node.password));
-            out.put("up_mbps", 50);
-            out.put("down_mbps", 200);
+            // Let sing-box Hysteria2 use adaptive BBR congestion control instead of Brutal 200 Mbps flood on weak links.
             // Hysteria is QUIC, and QUIC is what a censor fingerprints most easily, so a wrong
             // server name is rejected in a way that looks exactly like packet loss.
             if (node.sni != null && !node.sni.isEmpty()) {
