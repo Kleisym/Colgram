@@ -769,13 +769,13 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
     private void startProfile(int startId) {
         try {
             if (revoked || !ownsControl()) {
-                releaseResources(true, requested);
+                releaseResources(true, generation);
                 if (startId >= 0) stopSelf(startId);
                 return;
             }
             bringUp();
             if (revoked || !ownsControl()) {
-                releaseResources(true, requested);
+                releaseResources(true, generation);
                 if (startId >= 0) stopSelf(startId);
                 return;
             }
@@ -810,7 +810,7 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
             if (!"VPN_REVOKED_OR_EXTERNAL".equals(recordedErrorCode)) {
                 new ColgramNotification(this).fail("Проверьте выбранный узел и разрешение Android VPN.");
             }
-            releaseResources(true, requested);
+            releaseResources(true, generation);
             if (startId >= 0) stopSelf(startId);
             else stopSelf();
         }
@@ -1620,7 +1620,7 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
                     lastErrorCode = "VPN_IPV6_RELOAD_FAILED";
                 }
                 publishState("failed");
-                releaseResources(true, requested);
+                releaseResources(true, expectedGen);
                 try {
                     new ColgramNotification(this).fail("Сбой переключения сети IPv6. Включите обход снова.");
                 } catch (Throwable ignored) {}
