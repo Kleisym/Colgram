@@ -53,7 +53,9 @@ class TestCg84Contracts(unittest.TestCase):
 
     def test_03_track_b_animated_free_premium_markers(self):
         self.assertIn("COLGRAM_CG84_WEBM_STICKER_ENCODER = 1", _read(TG_SRC / "org/telegram/messenger/video/WebmEncoder.java"))
+        self.assertIn("COLGRAM_CG84_WEBM_STICKER_ENCODER_V2 = 1", _read(TG_SRC / "org/telegram/messenger/video/WebmEncoder.java"))
         self.assertIn("COLGRAM_CG36_FREE_PREM_STICKER_PIPELINE_V3 = 1", _read(TG_SRC / "org/telegram/messenger/SendMessagesHelper.java"))
+        self.assertIn("COLGRAM_CG36_FREE_PREM_STICKER_PIPELINE_V4 = 1", _read(TG_SRC / "org/telegram/messenger/SendMessagesHelper.java"))
         self.assertIn("COLGRAM_CG84_TRANSLATE_ALT_FALLBACK = 1", _read(TG_SRC / "org/telegram/ui/Components/TranslateAlert2.java"))
         self.assertIn("COLGRAM_CG84_TRANSLATE_CTRL_LOCAL = 1", _read(TG_SRC / "org/telegram/messenger/TranslateController.java"))
         self.assertIn("COLGRAM_CG84_LOCAL_STT_FIRST = 1", _read(TG_SRC / "org/telegram/ui/Components/TranscribeButton.java"))

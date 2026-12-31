@@ -43,6 +43,7 @@ public final class ColgramFreePremiumStickers {
 
     public static final String CACHE_FILE_PREFIX = "colgram_free_sticker_";
     public static final String CACHE_FILE_PREFIX_V3 = "colgram_free_sticker_v3_";
+    public static final String CACHE_FILE_PREFIX_V4 = "colgram_free_sticker_v4_";
     public static final long CACHE_MAX_AGE_MS = 30L * 60L * 1000L;
     public static final int CACHE_MAX_FILES = 96;
     public static final int MAX_ALT_LENGTH = 16;
@@ -249,7 +250,8 @@ public final class ColgramFreePremiumStickers {
 
     /**
      * Returns {@code {targetFps, targetBitrateBps}} for adaptive VP9+alpha sticker encoding
-     * attempts {@code 0..3}, stepping down smoothly to stay strictly within 255 KB.
+     * attempts {@code 0..5}, starting crisp at 30fps / 360 kbps and stepping down smoothly
+     * to stay strictly within 255 KB.
      */
     public static int[] selectWebmEncodePass(int attempt, int srcFps) {
         int clampedSrc = Math.max(15, Math.min(30, srcFps > 0 ? srcFps : 30));
@@ -258,22 +260,86 @@ public final class ColgramFreePremiumStickers {
         switch (attempt) {
             case 0:
                 targetFps = 30;
-                targetBitrate = 520_000;
+                targetBitrate = 360_000;
                 break;
             case 1:
                 targetFps = 24;
-                targetBitrate = 340_000;
+                targetBitrate = 250_000;
                 break;
             case 2:
                 targetFps = 20;
-                targetBitrate = 220_000;
+                targetBitrate = 170_000;
+                break;
+            case 3:
+                targetFps = 15;
+                targetBitrate = 115_000;
                 break;
             default:
-                targetFps = 15;
-                targetBitrate = 140_000;
+                targetFps = 12;
+                targetBitrate = 80_000;
                 break;
         }
-        return new int[]{Math.min(targetFps, clampedSrc), targetBitrate};
+        return new int[]{attempt >= 4 ? Math.min(targetFps, clampedSrc) : Math.min(targetFps, clampedSrc), targetBitrate};
+    }
+
+    /**
+     * Closed-loop proportional bitrate scaling when a previous VP9 encode overshot {@code maxBytes}.
+     */
+    public static long computeAdaptiveNextBitrate(long prevBitrate, long actualBytes, long maxBytes, int nextAttempt) {
+        int[] plan = selectWebmEncodePass(nextAttempt, 30);
+        long passDefault = plan[1];
+        if (actualBytes <= maxBytes || prevBitrate <= 0L || maxBytes <= 0L) {
+            return passDefault;
+        }
+        long scaled = (long) (prevBitrate * ((maxBytes * 0.90d) / Math.max(1L, actualBytes)));
+        long upper = Math.max(65_000L, prevBitrate - 25_000L);
+        long clamped = Math.max(65_000L, Math.min(upper, scaled));
+        return Math.min(passDefault, clamped);
+    }
+
+    /**
+     * Ensures static {@code image/webp} fallbacks NEVER poison the server document cache
+     * for animated ({@code TGS}/{@code WEBM}) Premium stickers.
+     */
+    public static boolean shouldCacheUploadedFreeSticker(int sourceFormat, String uploadedMime) {
+        String m = uploadedMime == null ? "" : uploadedMime.trim().toLowerCase(Locale.US);
+        if (sourceFormat == FORMAT_TGS || sourceFormat == FORMAT_WEBM) {
+            return "video/webm".equals(m);
+        }
+        if (sourceFormat == FORMAT_WEBP) {
+            return "image/webp".equals(m) || "video/webm".equals(m);
+        }
+        return false;
+    }
+
+    /** Verifies a WEBM/MKV file exists, fits Telegram's 255 KB cap, and starts with EBML magic. */
+    public static boolean hasValidWebmHeader(File file) {
+        if (file == null || !file.isFile()) {
+            return false;
+        }
+        long len = file.length();
+        if (len <= 16L || len > MAX_WEBM_BYTES) {
+            return false;
+        }
+        FileInputStream in = null;
+        try {
+            in = new FileInputStream(file);
+            byte[] magic = new byte[4];
+            int n = in.read(magic);
+            return n == 4
+                    && (magic[0] & 0xFF) == 0x1A
+                    && (magic[1] & 0xFF) == 0x45
+                    && (magic[2] & 0xFF) == 0xDF
+                    && (magic[3] & 0xFF) == 0xA3;
+        } catch (IOException ignored) {
+            return false;
+        } finally {
+            if (in != null) {
+                try {
+                    in.close();
+                } catch (IOException ignored) {}
+            }
+        }
     }
 
     /** Builds a deterministic cache filename so repeat sends skip re-encoding. */
@@ -281,6 +347,21 @@ public final class ColgramFreePremiumStickers {
         long safeId = docId == Long.MIN_VALUE ? 0L : Math.abs(docId);
         String safeExt = "webm".equalsIgnoreCase(ext) ? "webm" : "webp";
         return CACHE_FILE_PREFIX_V3 + safeId + "." + safeExt;
+    }
+
+    /** Builds a V4 deterministic cache filename isolated from legacy V3 caches. */
+    public static String buildDeterministicCacheFileNameV4(long docId, String ext) {
+        long safeId = docId == Long.MIN_VALUE ? 0L : Math.abs(docId);
+        String safeExt = "webm".equalsIgnoreCase(ext) ? "webm" : "webp";
+        return CACHE_FILE_PREFIX_V4 + safeId + "." + safeExt;
+    }
+
+    /** Builds a unique temporary upload staging path so parallel uploads never share an InputFile. */
+    public static String buildUploadStagingFileName(long docId, long nonce, String ext) {
+        long safeId = docId == Long.MIN_VALUE ? 0L : Math.abs(docId);
+        long safeNonce = nonce == Long.MIN_VALUE ? 0L : Math.abs(nonce);
+        String safeExt = "webm".equalsIgnoreCase(ext) ? "webm" : "webp";
+        return CACHE_FILE_PREFIX + "up_" + safeId + "_" + safeNonce + "." + safeExt;
     }
 
     /** Clamps WEBM video sticker duration into Telegram's accepted range {@code [0.1, 3.0]}. */

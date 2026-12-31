@@ -165,8 +165,20 @@ public final class ColgramCg36FreePremStickersTest {
         int[] p0 = ColgramFreePremiumStickers.selectWebmEncodePass(0, 60);
         int[] p3 = ColgramFreePremiumStickers.selectWebmEncodePass(3, 60);
         checkEq(30, p0[0], "pass 0 caps fps to 30");
+        checkEq(360_000, p0[1], "pass 0 starts at crisp 360kbps");
         check(p3[0] < p0[0] && p3[1] < p0[1], "pass 3 reduces fps & bitrate under budget");
+        int[] p4 = ColgramFreePremiumStickers.selectWebmEncodePass(4, 60);
+        checkEq(12, p4[0], "pass 4 steps down to 12fps");
+        long nextBr = ColgramFreePremiumStickers.computeAdaptiveNextBitrate(360_000L, 380_000L, 255L * 1024L, 1);
+        check(nextBr >= 65_000L && nextBr <= 250_000L, "adaptive bitrate scales cleanly, got " + nextBr);
+        check(ColgramFreePremiumStickers.shouldCacheUploadedFreeSticker(ColgramFreePremiumStickers.FORMAT_TGS, "video/webm"), "TGS caches video/webm");
+        check(!ColgramFreePremiumStickers.shouldCacheUploadedFreeSticker(ColgramFreePremiumStickers.FORMAT_TGS, "image/webp"), "TGS NEVER caches static webp fallback");
+        check(!ColgramFreePremiumStickers.shouldCacheUploadedFreeSticker(ColgramFreePremiumStickers.FORMAT_WEBM, "image/webp"), "WEBM NEVER caches static webp fallback");
+        check(ColgramFreePremiumStickers.shouldCacheUploadedFreeSticker(ColgramFreePremiumStickers.FORMAT_WEBP, "image/webp"), "WEBP caches image/webp");
         checkEq("colgram_free_sticker_v3_42.webm", ColgramFreePremiumStickers.buildDeterministicCacheFileName(-42L, "webm"), "deterministic v3 cache name");
+        checkEq("colgram_free_sticker_v4_42.webm", ColgramFreePremiumStickers.buildDeterministicCacheFileNameV4(-42L, "webm"), "deterministic v4 cache name");
+        String stg = ColgramFreePremiumStickers.buildUploadStagingFileName(-42L, 12345L, "webm");
+        checkEq("colgram_free_sticker_up_42_12345.webm", stg, "unique upload staging filename");
     }
 
     private static void testDimensionsDurationAltAndFrames() {

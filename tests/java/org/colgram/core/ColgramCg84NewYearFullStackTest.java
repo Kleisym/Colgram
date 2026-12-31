@@ -55,6 +55,31 @@ public final class ColgramCg84NewYearFullStackTest {
         check(p0[1] > p1[1] && p1[1] > p2[1] && p2[1] > p3[1], "bitrate strictly decreasing");
         check("colgram_free_sticker_v3_777.webm".equals(ColgramFreePremiumStickers.buildDeterministicCacheFileName(-777L, "webm")),
                 "deterministic v3 cache filename");
+        check("colgram_free_sticker_v4_777.webm".equals(ColgramFreePremiumStickers.buildDeterministicCacheFileNameV4(-777L, "webm")),
+                "deterministic v4 cache filename");
+        check(ColgramFreePremiumStickers.shouldCacheUploadedFreeSticker(ColgramFreePremiumStickers.FORMAT_TGS, "video/webm"),
+                "animated TGS caches video/webm");
+        check(!ColgramFreePremiumStickers.shouldCacheUploadedFreeSticker(ColgramFreePremiumStickers.FORMAT_TGS, "image/webp"),
+                "animated TGS must never cache static webp");
+        check(ColgramFreePremiumStickers.computeAdaptiveNextBitrate(360_000L, 420_000L, 255L * 1024L, 1) <= 250_000L,
+                "adaptive bitrate steps down on overshoot");
+        try {
+            File goodWebm = Files.createTempFile("cg84_good_", ".webm").toFile();
+            File badWebm = Files.createTempFile("cg84_bad_", ".webm").toFile();
+            try {
+                byte[] okBytes = new byte[64];
+                okBytes[0] = (byte) 0x1A; okBytes[1] = (byte) 0x45; okBytes[2] = (byte) 0xDF; okBytes[3] = (byte) 0xA3;
+                try (FileOutputStream fos = new FileOutputStream(goodWebm)) { fos.write(okBytes); }
+                try (FileOutputStream fos = new FileOutputStream(badWebm)) { fos.write("NOT_WEBM_DATA_AT_ALL".getBytes(StandardCharsets.UTF_8)); }
+                check(ColgramFreePremiumStickers.hasValidWebmHeader(goodWebm), "valid EBML webm accepted");
+                check(!ColgramFreePremiumStickers.hasValidWebmHeader(badWebm), "corrupt non-EBML webm rejected");
+            } finally {
+                goodWebm.delete();
+                badWebm.delete();
+            }
+        } catch (Exception e) {
+            throw new AssertionError(e);
+        }
     }
 
     private static void testWsBridgeEffectiveLiveRttAndReset() {

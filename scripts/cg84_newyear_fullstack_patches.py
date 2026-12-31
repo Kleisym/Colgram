@@ -78,6 +78,32 @@ def _tg(repo_path: str, *parts: str) -> str:
 
 _WEBM_ENCODER_HELPERS = """\
     // COLGRAM_CG84_WEBM_STICKER_ENCODER = 1
+    // COLGRAM_CG84_WEBM_STICKER_ENCODER_V2 = 1
+    private static boolean colgramCommitTempWebm(File tmpOut, File outFile) {
+        if (tmpOut == null || outFile == null) {
+            return false;
+        }
+        if (!org.colgram.core.ColgramFreePremiumStickers.hasValidWebmHeader(tmpOut)) {
+            try { tmpOut.delete(); } catch (Throwable ignored) {}
+            return false;
+        }
+        try {
+            if (outFile.exists()) {
+                outFile.delete();
+            }
+            if (tmpOut.renameTo(outFile)) {
+                return org.colgram.core.ColgramFreePremiumStickers.hasValidWebmHeader(outFile);
+            }
+            boolean copied = org.colgram.core.ColgramFreePremiumStickers.copyFileClean(tmpOut, outFile);
+            try { tmpOut.delete(); } catch (Throwable ignored) {}
+            return copied && org.colgram.core.ColgramFreePremiumStickers.hasValidWebmHeader(outFile);
+        } catch (Throwable e) {
+            FileLog.e(e);
+            try { tmpOut.delete(); } catch (Throwable ignored) {}
+            return false;
+        }
+    }
+
     public static boolean colgramEncodeLottieToWebm(
             File tgsFile, File outFile, int side, int maxFps, long maxDurationMs) {
         if (tgsFile == null || outFile == null || !tgsFile.isFile() || tgsFile.length() <= 0L) {
@@ -106,32 +132,46 @@ _WEBM_ENCODER_HELPERS = """\
                     maxDurationMs > 0L ? maxDurationMs : org.colgram.core.ColgramFreePremiumStickers.MAX_VIDEO_DURATION_MS);
             final long durMs = Math.max(100L, Math.min(maxDurCap, Math.round(frameCount * 1000.0d / srcFps)));
             final long maxBytes = org.colgram.core.ColgramFreePremiumStickers.MAX_WEBM_BYTES;
+            final int cappedSrcFps = Math.min(srcFps, maxFps > 0 ? maxFps : 30);
 
             File parent = outFile.getParentFile();
             if (parent != null && !parent.exists()) {
                 parent.mkdirs();
             }
 
-            for (int attempt = 0; attempt < 4; attempt++) {
-                int[] plan = org.colgram.core.ColgramFreePremiumStickers.selectWebmEncodePass(attempt, Math.min(srcFps, maxFps > 0 ? maxFps : 30));
+            long lastBitrate = 0L;
+            long lastSz = 0L;
+            for (int attempt = 0; attempt < 6; attempt++) {
+                int[] plan = org.colgram.core.ColgramFreePremiumStickers.selectWebmEncodePass(attempt, cappedSrcFps);
                 int targetFps = Math.max(10, plan[0]);
-                long bitrate = plan[1];
-                int outFrames = Math.max(1, (int) Math.ceil(targetFps * (durMs / 1000.0d)));
-                if (outFile.exists()) {
-                    outFile.delete();
-                }
-                long ptr = createEncoder(outFile.getAbsolutePath(), clampedSide, clampedSide, targetFps, bitrate);
+                long bitrate = attempt == 0
+                        ? plan[1]
+                        : org.colgram.core.ColgramFreePremiumStickers.computeAdaptiveNextBitrate(lastBitrate, lastSz, maxBytes, attempt);
+                long passDurMs = attempt >= 5 ? Math.min(durMs, 1_900L) : (attempt >= 4 ? Math.min(durMs, 2_400L) : durMs);
+                int outFrames = Math.max(1, (int) Math.ceil(targetFps * (passDurMs / 1000.0d)));
+                File tmpOut = new File(parent, outFile.getName() + ".tmp." + System.nanoTime());
+                long ptr = createEncoder(tmpOut.getAbsolutePath(), clampedSide, clampedSide, targetFps, bitrate);
                 if (ptr == 0L) {
+                    try { tmpOut.delete(); } catch (Throwable ignored) {}
                     return false;
                 }
                 Bitmap bitmap = null;
                 boolean ok = true;
+                boolean committed = false;
                 try {
                     bitmap = Bitmap.createBitmap(clampedSide, clampedSide, Bitmap.Config.ARGB_8888);
                     ByteBuffer buffer = ByteBuffer.allocateDirect(bitmap.getByteCount());
                     for (int i = 0; i < outFrames; i++) {
                         int srcFrame = Math.min(frameCount - 1, (int) Math.floor((double) i * srcFps / targetFps));
-                        if (lottie.getFrame(srcFrame, bitmap, true) < 0) {
+                        int rc = -1;
+                        for (int retry = 0; retry < 4; retry++) {
+                            rc = lottie.getFrame(srcFrame, bitmap, true);
+                            if (rc != -5) {
+                                break;
+                            }
+                            android.os.SystemClock.sleep(5);
+                        }
+                        if (rc < 0) {
                             continue;
                         }
                         buffer.clear();
@@ -151,20 +191,25 @@ _WEBM_ENCODER_HELPERS = """\
                         bitmap.recycle();
                     }
                 }
-                long sz = outFile.length();
-                if (ok && outFile.isFile() && sz > 0L && sz <= maxBytes) {
-                    return true;
+                long sz = tmpOut.length();
+                lastBitrate = bitrate;
+                lastSz = sz;
+                if (ok && sz > 0L && sz <= maxBytes) {
+                    committed = colgramCommitTempWebm(tmpOut, outFile);
                 }
-                if (outFile.exists()) {
-                    outFile.delete();
+                if (!committed) {
+                    try { tmpOut.delete(); } catch (Throwable ignored) {}
+                }
+                android.util.Log.i("ColgramFreeSticker", "webm encode ok=" + committed
+                        + " pass=" + attempt + " fps=" + targetFps + " br=" + bitrate
+                        + " bytes=" + sz + " durMs=" + passDurMs);
+                if (committed) {
+                    return true;
                 }
             }
             return false;
         } catch (Throwable e) {
             FileLog.e(e);
-            try {
-                if (outFile.exists()) outFile.delete();
-            } catch (Throwable ignored) {}
             return false;
         } finally {
             if (lottie != null) {
@@ -190,26 +235,33 @@ _WEBM_ENCODER_HELPERS = """\
         if (parent != null && !parent.exists()) {
             parent.mkdirs();
         }
-        for (int attempt = 0; attempt < 4; attempt++) {
+        long lastBitrate = 0L;
+        long lastSz = 0L;
+        for (int attempt = 0; attempt < 6; attempt++) {
             AnimatedFileDrawable decoder = null;
             Bitmap bitmap = null;
             long ptr = 0L;
             boolean ok = true;
+            boolean committed = false;
+            File tmpOut = new File(parent, outFile.getName() + ".tmp." + System.nanoTime());
+            int targetFps = 30;
+            long bitrate = 0L;
+            long passDurMs = attempt >= 5 ? Math.min(durMs, 1_900L) : (attempt >= 4 ? Math.min(durMs, 2_400L) : durMs);
             try {
                 decoder = new AnimatedFileDrawable(
                         srcWebm, true, 0, 0, null, null, null, 0,
                         UserConfig.selectedAccount, true, W, H, null);
                 int srcFps = decoder.getFps() > 0 ? decoder.getFps() : 30;
                 int[] plan = org.colgram.core.ColgramFreePremiumStickers.selectWebmEncodePass(attempt, srcFps);
-                int targetFps = Math.max(10, plan[0]);
-                long bitrate = plan[1];
-                int outFrames = Math.max(1, (int) Math.ceil(targetFps * (durMs / 1000.0d)));
+                targetFps = Math.max(10, plan[0]);
+                bitrate = attempt == 0
+                        ? plan[1]
+                        : org.colgram.core.ColgramFreePremiumStickers.computeAdaptiveNextBitrate(lastBitrate, lastSz, maxBytes, attempt);
+                int outFrames = Math.max(1, (int) Math.ceil(targetFps * (passDurMs / 1000.0d)));
                 float framesPerDraw = Math.max(0.25f, (float) srcFps / targetFps);
-                if (outFile.exists()) {
-                    outFile.delete();
-                }
-                ptr = createEncoder(outFile.getAbsolutePath(), W, H, targetFps, bitrate);
+                ptr = createEncoder(tmpOut.getAbsolutePath(), W, H, targetFps, bitrate);
                 if (ptr == 0L) {
+                    try { tmpOut.delete(); } catch (Throwable ignored) {}
                     return false;
                 }
                 bitmap = Bitmap.createBitmap(W, H, Bitmap.Config.ARGB_8888);
@@ -257,12 +309,20 @@ _WEBM_ENCODER_HELPERS = """\
                     try { decoder.recycle(); } catch (Throwable ignored) {}
                 }
             }
-            long sz = outFile.length();
-            if (ok && outFile.isFile() && sz > 0L && sz <= maxBytes) {
-                return true;
+            long sz = tmpOut.length();
+            lastBitrate = bitrate;
+            lastSz = sz;
+            if (ok && sz > 0L && sz <= maxBytes) {
+                committed = colgramCommitTempWebm(tmpOut, outFile);
             }
-            if (outFile.exists()) {
-                outFile.delete();
+            if (!committed) {
+                try { tmpOut.delete(); } catch (Throwable ignored) {}
+            }
+            android.util.Log.i("ColgramFreeSticker", "webm reencode ok=" + committed
+                    + " pass=" + attempt + " fps=" + targetFps + " br=" + bitrate
+                    + " bytes=" + sz + " durMs=" + passDurMs);
+            if (committed) {
+                return true;
             }
         }
         return false;
@@ -270,20 +330,35 @@ _WEBM_ENCODER_HELPERS = """\
 
 """
 
-
 def apply(repo_path: str, eol_patch_fn=None) -> bool:
     changed = False
 
-    # 1. WebmEncoder.java — native VP9+alpha sticker encoder helpers
-    changed |= _patch_once(
-        _tg(repo_path, "org", "telegram", "messenger", "video", "WebmEncoder.java"),
-        ["    public static boolean convert(MediaCodecVideoConvertor.ConvertVideoParams params, int triesLeft) {"],
-        _WEBM_ENCODER_HELPERS
-        + "    public static boolean convert(MediaCodecVideoConvertor.ConvertVideoParams params, int triesLeft) {",
-        "WebmEncoder add colgramEncodeLottieToWebm & colgramReencodeWebmToStickerBudget (CG84)",
-        marker="COLGRAM_CG84_WEBM_STICKER_ENCODER = 1",
-        eol_patch_fn=eol_patch_fn,
-    )
+    # 1. WebmEncoder.java — native VP9+alpha sticker encoder helpers (V2: atomic temp, 6-pass closed-loop, -5 retry)
+    wm_path = _tg(repo_path, "org", "telegram", "messenger", "video", "WebmEncoder.java")
+    if os.path.isfile(wm_path):
+        wm_norm, wm_eol = _read_norm(wm_path)
+        if "COLGRAM_CG84_WEBM_STICKER_ENCODER_V2 = 1" not in wm_norm:
+            wm_anchor = "    public static boolean convert(MediaCodecVideoConvertor.ConvertVideoParams params, int triesLeft) {"
+            if "COLGRAM_CG84_WEBM_STICKER_ENCODER = 1" in wm_norm:
+                ws = wm_norm.find("    // COLGRAM_CG84_WEBM_STICKER_ENCODER = 1\n")
+                we = wm_norm.find(wm_anchor, ws if ws >= 0 else 0)
+                if ws >= 0 and we > ws:
+                    if eol_patch_fn is not None:
+                        changed |= bool(eol_patch_fn(
+                            wm_path, wm_norm[ws:we], _WEBM_ENCODER_HELPERS,
+                            "WebmEncoder upgrade VP9+alpha sticker encoder to V2 (CG84.1)",
+                        ))
+                    else:
+                        changed |= _write_if_changed(wm_path, wm_norm, wm_norm[:ws] + _WEBM_ENCODER_HELPERS + wm_norm[we:], wm_eol)
+            else:
+                changed |= _patch_once(
+                    wm_path,
+                    [wm_anchor],
+                    _WEBM_ENCODER_HELPERS + wm_anchor,
+                    "WebmEncoder add colgramEncodeLottieToWebm & colgramReencodeWebmToStickerBudget V2 (CG84.1)",
+                    marker="COLGRAM_CG84_WEBM_STICKER_ENCODER_V2 = 1",
+                    eol_patch_fn=eol_patch_fn,
+                )
 
     # 2. ApplicationLoader.java — use effective 1-RTT live estimate instead of raw TLS+WS handshake RTT
     changed |= _patch_once(

@@ -86,6 +86,7 @@ class Cg36FreePremStickersContractsTest(unittest.TestCase):
                 "COLGRAM_CG36_FREE_PREM_SEND_STICKER = 1" in smh_before
                 and "COLGRAM_CG36_FREE_PREM_STICKER_PIPELINE_V2 = 1" in smh_before
                 and "COLGRAM_CG36_FREE_PREM_STICKER_PIPELINE_V3 = 1" in smh_before
+                and "COLGRAM_CG36_FREE_PREM_STICKER_PIPELINE_V4 = 1" in smh_before
             )
 
             # Pass 1: must apply cleanly (or no-op if Telegram-Src was already patched)
@@ -126,9 +127,15 @@ class Cg36FreePremStickersContractsTest(unittest.TestCase):
                 "COLGRAM_CG36_FREE_PREM_STICKER_PIPELINE = 1",
                 "COLGRAM_CG36_FREE_PREM_STICKER_PIPELINE_V2 = 1",
                 "COLGRAM_CG36_FREE_PREM_STICKER_PIPELINE_V3 = 1",
+                "COLGRAM_CG36_FREE_PREM_STICKER_PIPELINE_V4 = 1",
                 "COLGRAM_CG36_FREE_PREM_SEND_STICKER = 1",
                 "COLGRAM_CG36_FREE_PREM_SEND_PARAMS_GUARD = 1",
                 "ColgramFreePremiumStickers.shouldInterceptSend(",
+                "ColgramFreePremiumStickers.shouldCacheUploadedFreeSticker(",
+                "ColgramFreePremiumStickers.buildUploadStagingFileName(",
+                "ColgramFreePremiumStickers.hasValidWebmHeader(",
+                "colgramInFlightFreeStickers",
+                "instanceof TLRPC.TL_document",
                 "WebmEncoder.colgramEncodeLottieToWebm(",
                 "WebmEncoder.colgramReencodeWebmToStickerBudget(",
                 "TLRPC.TL_messages_uploadMedia",
