@@ -14965,7 +14965,10 @@ _SUPERSEDED_PERF_MARKERS = {
     "ChatMessageCell.java perf #1": "colgramConsumePendingDeleteAnim(",
     "ChatMessageCell.java perf #2": "colgramHasPendingDeleteAnim(",
     "ChatMessageCell.java perf #3": "colgramConsumePendingDeleteAnim(deleteDialogId",
-    "DispatchQueuePriority.java perf #1": "android.os.Process.THREAD_PRIORITY_BACKGROUND",
+    "DispatchQueuePriority.java perf #1": (
+        "android.os.Process.THREAD_PRIORITY_BACKGROUND",
+        "COLGRAM_CG84_DQP_PRIO = 1",
+    ),
     "ImageLoader.java perf #12": "if (memoryClass >= 512)",
     "ImageLoader.java perf #14": "boolean isCustomEmojiRequest =",
     "ImageLoader.java perf #15": "boolean isCustomEmojiLoad =",
@@ -20968,7 +20971,7 @@ def inject_cg27_dialogs_ui_patches(repo_path):
         }""",
         """        checkUi_itemColgramProxyVisibility();""",
         "DialogsActivity.onResume route colgramProxyItem through checkUi_itemColgramProxyVisibility",
-        marker="        checkUi_itemColgramProxyVisibility();\n        if (folderId == 0",
+        marker="        checkUi_itemColgramProxyVisibility();\n        // COLGRAM_CG84_COMMUNITY_TITLE_GUARD = 1" if "COLGRAM_CG84_COMMUNITY_TITLE_GUARD = 1" in open(dialogs_path, encoding="utf-8", errors="ignore").read() else "        checkUi_itemColgramProxyVisibility();\n        if (folderId == 0",
     )
     _apply_eol_patch(
         dialogs_path,
@@ -24548,6 +24551,8 @@ def main():
     inject_cg82_antiping_server_clear_patches(target_repo, eol_patch_fn=_patch_file_eol)
     from cg83_chatopen_avatar_weaknet_patches import apply as inject_cg83_chatopen_avatar_weaknet_patches
     inject_cg83_chatopen_avatar_weaknet_patches(target_repo, eol_patch_fn=_patch_file_eol)
+    from cg84_newyear_fullstack_patches import apply as inject_cg84_newyear_fullstack_patches
+    inject_cg84_newyear_fullstack_patches(target_repo, eol_patch_fn=_patch_file_eol)
     _cg78_use_proxy_miss = "ProxyListActivity.java make useProxyRow toggle instant/animated and guard WARP teardown"
     if _cg78_use_proxy_miss in PATCH_MISSES:
         _pla_file = os.path.join(target_repo, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "ProxyListActivity.java")

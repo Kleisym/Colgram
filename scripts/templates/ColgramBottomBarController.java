@@ -614,6 +614,7 @@ public final class ColgramBottomBarController {
         }
         List<String> extraIds = ColgramBottomBarConfig.getEnabledIds();
         if (extraIds.isEmpty()) {
+            cancelExtraTabAnimations();
             extraTabHolders.clear();
             if (colgramDockShell != null) {
                 colgramDockShell.setVisibility(View.GONE);

@@ -85,6 +85,7 @@ class Cg36FreePremStickersContractsTest(unittest.TestCase):
             already_applied = (
                 "COLGRAM_CG36_FREE_PREM_SEND_STICKER = 1" in smh_before
                 and "COLGRAM_CG36_FREE_PREM_STICKER_PIPELINE_V2 = 1" in smh_before
+                and "COLGRAM_CG36_FREE_PREM_STICKER_PIPELINE_V3 = 1" in smh_before
             )
 
             # Pass 1: must apply cleanly (or no-op if Telegram-Src was already patched)
@@ -123,11 +124,20 @@ class Cg36FreePremStickersContractsTest(unittest.TestCase):
             smh_src = (tmp_root / TARGET_REL_FILES[6]).read_text(encoding="utf-8", errors="ignore")
             for required in (
                 "COLGRAM_CG36_FREE_PREM_STICKER_PIPELINE = 1",
+                "COLGRAM_CG36_FREE_PREM_STICKER_PIPELINE_V2 = 1",
+                "COLGRAM_CG36_FREE_PREM_STICKER_PIPELINE_V3 = 1",
                 "COLGRAM_CG36_FREE_PREM_SEND_STICKER = 1",
                 "COLGRAM_CG36_FREE_PREM_SEND_PARAMS_GUARD = 1",
                 "ColgramFreePremiumStickers.shouldInterceptSend(",
+                "WebmEncoder.colgramEncodeLottieToWebm(",
+                "WebmEncoder.colgramReencodeWebmToStickerBudget(",
+                "TLRPC.TL_messages_uploadMedia",
+                "TLRPC.TL_inputPeerSelf",
+                "TLRPC.TL_inputMediaUploadedDocument",
+                "colgramUploadedFreeStickers",
                 "TLRPC.TL_inputStickerSetEmpty()",
                 "TLRPC.TL_documentAttributeSticker",
+                "TLRPC.TL_documentAttributeAnimated",
                 "TLRPC.TL_documentAttributeImageSize",
                 "TLRPC.TL_documentAttributeVideo",
                 "RLottieNative.createFromFile(",
@@ -137,6 +147,8 @@ class Cg36FreePremStickersContractsTest(unittest.TestCase):
                 "FileLoader.getInstance(currentAccount)",
                 "NotificationCenter.fileLoaded",
                 "NotificationCenter.fileLoadFailed",
+                "NotificationCenter.fileUploaded",
+                "NotificationCenter.fileUploadFailed",
                 "freeParams.replyToStoryItem = storyItem;",
                 "freeParams.replyQuote = quote;",
                 "freeParams.effect_id = effectId;",

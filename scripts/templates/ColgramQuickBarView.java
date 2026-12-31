@@ -749,7 +749,19 @@ public class ColgramQuickBarView extends FrameLayout {
 
     private void toggleQuickTheme(Context ctx) {
         try {
-            boolean currentlyDark = Theme.isCurrentThemeDark();
+            int customSurf = org.colgram.core.ColgramDesignConfig.getCustomSurfaceColor();
+            boolean customSurfActive = org.colgram.core.ColgramDesignConfig.getSurfacePreset()
+                    != org.colgram.core.ColgramDesignConfig.SURFACE_AUTO || customSurf != 0;
+            boolean currentlyDark = customSurf != 0
+                    ? (android.graphics.Color.red(customSurf) * 0.299f
+                            + android.graphics.Color.green(customSurf) * 0.587f
+                            + android.graphics.Color.blue(customSurf) * 0.114f) < 128f
+                    : Theme.isCurrentThemeDark();
+            if (customSurfActive) {
+                org.colgram.core.ColgramDesignConfig.setSurfacePreset(
+                        org.colgram.core.ColgramDesignConfig.SURFACE_AUTO);
+                org.colgram.core.ColgramDesignConfig.setCustomSurfaceColor(0);
+            }
             Theme.ThemeInfo target = currentlyDark
                     ? Theme.getTheme("Blue")
                     : Theme.getTheme("Dark Blue");

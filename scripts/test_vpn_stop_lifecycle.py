@@ -6,6 +6,7 @@ class VpnStopLifecycleTest(unittest.TestCase):
   s=(ROOT/'vendor/colgram-singbox/src/main/java/org/colgram/singbox/ColgramVpnService.java').read_text(encoding='utf-8')
   self.assertTrue('stopOwnedGeneration' in s, 'stopService alone leaves the system VPN binding and TUN alive')
   body=s.split('private void stopOwnedGeneration(',1)[1].split('private static final class AppProfile',1)[0]
-  self.assertLess(body.index('releaseResources()'), body.index('stopSelf()'))
+  release_idx = body.index('releaseResources(true, requested)') if 'releaseResources(true, requested)' in body else body.index('releaseResources()')
+  self.assertLess(release_idx, body.index('stopSelf()'))
   self.assertTrue('requested != controlGeneration' in body)
 if __name__=='__main__': unittest.main()

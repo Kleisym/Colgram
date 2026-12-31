@@ -4870,6 +4870,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             })));
         }""",
         "AnimatedEmojiDrawable.java restore doOnIdle wrapping, stagger >100 chunks 50ms, and keep bounded retry",
+        superseded_marker="COLGRAM_CG84_EMOJI_FETCH_NO_IDLE = 1",
     )
     _patch_eol_variants(
         eol_patch_fn,

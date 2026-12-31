@@ -183,7 +183,7 @@ public final class ColgramPowerGuard {
         if (context == null) return true;
         long now = elapsedMs();
         long prev = cachedScreenInteractiveUpdatedAtMs;
-        if (prev > 0L && now - prev >= 0L) {
+        if (prev > 0L && now >= prev && (!isPowerReceiverFallbackNeeded() || (now - prev) < SCREEN_INTERACTIVE_CACHE_MS)) {
             // Once seeded by CryoPulse or prior read, trust broadcast-driven cache without polling Binder.
             return cachedScreenInteractive;
         }
@@ -230,11 +230,16 @@ public final class ColgramPowerGuard {
         powerSaveReceiverRegistered.set(true);
     }
 
+    private static boolean isPowerReceiverFallbackNeeded() {
+        return !ColgramCryoPulse.isReceiverRegistered();
+    }
+
     /** True when Android's system Battery Saver mode is enabled (push-driven via CryoPulse, 0 UI IPC). */
     public static boolean isPowerSaveMode(Context context) {
         if (context == null || Build.VERSION.SDK_INT < 21) return false;
+        long now = elapsedMs();
         long prev = cachedPowerSaveUpdatedAtMs;
-        if (prev > 0L) {
+        if (prev > 0L && now >= prev && (!isPowerReceiverFallbackNeeded() || (now - prev) < POWER_SAVE_CACHE_MS)) {
             return cachedPowerSaveMode;
         }
         if (isMainThreadSafe()) {
@@ -242,10 +247,9 @@ public final class ColgramPowerGuard {
             return cachedPowerSaveMode;
         }
         registerPowerSaveReceiverOnce(context);
-        if (cachedPowerSaveUpdatedAtMs > 0L) {
+        if (cachedPowerSaveUpdatedAtMs > 0L && !isPowerReceiverFallbackNeeded()) {
             return cachedPowerSaveMode;
         }
-        long now = elapsedMs();
         try {
             PowerManager pm = (PowerManager) context.getSystemService(Context.POWER_SERVICE);
             boolean mode = pm != null && pm.isPowerSaveMode();
@@ -260,8 +264,9 @@ public final class ColgramPowerGuard {
     /** True when Doze / deep device idle mode is active (push-driven via CryoPulse, 0 UI IPC). */
     public static boolean isDeviceIdle(Context context) {
         if (context == null || Build.VERSION.SDK_INT < 23) return false;
+        long now = elapsedMs();
         long prev = cachedDeviceIdleUpdatedAtMs;
-        if (prev > 0L) {
+        if (prev > 0L && now >= prev && (!isPowerReceiverFallbackNeeded() || (now - prev) < DEVICE_IDLE_CACHE_MS)) {
             return cachedDeviceIdle;
         }
         if (isMainThreadSafe()) {
@@ -269,10 +274,9 @@ public final class ColgramPowerGuard {
             return cachedDeviceIdle;
         }
         registerDeviceIdleReceiverOnce(context);
-        if (cachedDeviceIdleUpdatedAtMs > 0L) {
+        if (cachedDeviceIdleUpdatedAtMs > 0L && !isPowerReceiverFallbackNeeded()) {
             return cachedDeviceIdle;
         }
-        long now = elapsedMs();
         try {
             PowerManager pm = (PowerManager) context.getSystemService(Context.POWER_SERVICE);
             boolean idle = pm != null && pm.isDeviceIdleMode();

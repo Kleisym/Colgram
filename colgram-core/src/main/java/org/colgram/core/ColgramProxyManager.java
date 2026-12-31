@@ -6235,7 +6235,7 @@ public class ColgramProxyManager {
             if (!slow) {
                 try {
                     if (org.colgram.core.net.MasqueH2Engine.getObservedPingRttMs() > 500L
-                            || ColgramTelegramWsBridge.getLastHandshakeRttMs() > 600) {
+                            || ColgramTelegramWsBridge.getEffectiveLiveRttMs() > 600L) {
                         slow = true;
                     }
                 } catch (Throwable ignored) {}

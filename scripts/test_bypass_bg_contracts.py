@@ -541,8 +541,12 @@ class BypassBgPatchesDryRunTest(unittest.TestCase):
             fpq = read_text(tmp_path / TRACK_A_TELEGRAM_RELS[8])
             self.assertIn("PRIORITY_VALUE_NORMAL_UP = PRIORITY_VALUE_NORMAL + 1;", fpq)
             self.assertIn("boolean colgramWifiQueue = ApplicationLoader.isConnectedToWiFi()", fpq)
-            self.assertIn("? (type == TYPE_LARGE ? 4 : 8)", fpq)
-            self.assertIn(": (type == TYPE_LARGE ? 2 : 4));", fpq)
+            if "COLGRAM_CG84_SMALL_QUEUE_CAP = 1" in fpq:
+                self.assertIn("? (type == TYPE_LARGE ? 4 : 12)", fpq)
+                self.assertIn(": (type == TYPE_LARGE ? 2 : colgramCellSmall));", fpq)
+            else:
+                self.assertIn("? (type == TYPE_LARGE ? 4 : 8)", fpq)
+                self.assertIn(": (type == TYPE_LARGE ? 2 : 4));", fpq)
             self.assertIn("? (ApplicationLoader.isConnectedToWiFi() ? 10 : 16)", fpq)
 
             sm = read_text(tmp_path / TRACK_A_TELEGRAM_RELS[9])
@@ -576,7 +580,10 @@ class BypassBgPatchesDryRunTest(unittest.TestCase):
 
             ae_src = read_text(tmp_path / "TMessagesProj/src/main/java/org/telegram/ui/Components/AnimatedEmojiDrawable.java")
             self.assertIn("loadFromServerIds.size() > 100", ae_src)
-            self.assertIn("NotificationCenter.getInstance(currentAccount).doOnIdle(", ae_src)
+            if "COLGRAM_CG84_EMOJI_FETCH_NO_IDLE = 1" in ae_src:
+                self.assertIn("AndroidUtilities.runOnUIThread(() -> processDocumentsAndLoadMore(documents, loadFromServerIds));", ae_src)
+            else:
+                self.assertIn("NotificationCenter.getInstance(currentAccount).doOnIdle(", ae_src)
             self.assertIn("50L", ae_src)
             self.assertIn("2500L", ae_src)
             self.assertIn("6000L", ae_src)
@@ -925,6 +932,51 @@ public class ImageLoader {
                 maxDownloadRequestsBig = colgramCellReqs;
                 maxDownloadRequestsAnimation = colgramCellReqs;
             }"""
+            # Normalize CG84 medium-sticker block back to plain CG47 shape before matching baseline
+            flo_cg84_v2_med = """            if (isSmallOrThumbOrAvatar) {
+                // COLGRAM_CG84_MEDIUM_STICKER_CHUNKS = 1
+                // COLGRAM_CG84_MEDIUM_STICKER_CHUNKS_V2 = 1
+                boolean colgramMedSticker = allowDisordererFileSave
+                        && totalBytesCount > 32L * 1024L && totalBytesCount <= 512L * 1024L
+                        && !ApplicationLoader.isConnectionSlow()
+                        && !(location instanceof TLRPC.TL_inputPeerPhotoFileLocation)
+                        && !(location instanceof TLRPC.TL_inputStickerSetThumb);
+                if (colgramMedSticker) {
+                    downloadChunkSize = colgramWifi ? 1024 * 128 : 1024 * 64;
+                    downloadChunkSizeBig = 1024 * 128;
+                    maxDownloadRequests = 4;
+                    maxDownloadRequestsBig = 4;
+                    maxDownloadRequestsAnimation = 4;
+                } else {
+                    downloadChunkSize = 1024 * 32;
+                    downloadChunkSizeBig = 1024 * 128;
+                    maxDownloadRequests = 2;
+                    maxDownloadRequestsBig = 2;
+                    maxDownloadRequestsAnimation = 2;
+                }
+            } else if (colgramWifi) {"""
+            flo_cg84_v1_med = """            if (isSmallOrThumbOrAvatar) {
+                // COLGRAM_CG84_MEDIUM_STICKER_CHUNKS = 1
+                boolean colgramMedSticker = allowDisordererFileSave
+                        && totalBytesCount > 32L * 1024L && totalBytesCount <= 512L * 1024L
+                        && !ApplicationLoader.isConnectionSlow()
+                        && !(location instanceof TLRPC.TL_inputPeerPhotoFileLocation)
+                        && !(location instanceof TLRPC.TL_inputStickerSetThumb);
+                downloadChunkSize = colgramMedSticker ? (colgramWifi ? 1024 * 128 : 1024 * 64) : 1024 * 32;
+                downloadChunkSizeBig = 1024 * 128;
+                int colgramMedReqs = colgramMedSticker ? 4 : 2;
+                maxDownloadRequests = colgramMedReqs;
+                maxDownloadRequestsBig = colgramMedReqs;
+                maxDownloadRequestsAnimation = colgramMedReqs;
+            } else if (colgramWifi) {"""
+            flo_plain_small = """            if (isSmallOrThumbOrAvatar) {
+                downloadChunkSize = 1024 * 32;
+                downloadChunkSizeBig = 1024 * 128;
+                maxDownloadRequests = 2;
+                maxDownloadRequestsBig = 2;
+                maxDownloadRequestsAnimation = 2;
+            } else if (colgramWifi) {"""
+            flo_src = flo_src.replace(flo_cg84_v2_med, flo_plain_small, 1).replace(flo_cg84_v1_med, flo_plain_small, 1)
             matched_flo = (
                 flo_cg47_hol_params_1346 if flo_cg47_hol_params_1346 in flo_src
                 else (
@@ -1014,6 +1066,16 @@ public class ImageLoader {
                 "            max = Math.max(max, colgramWifiQueue\n"
                 "                    ? (type == TYPE_LARGE ? 4 : 8)\n"
                 "                    : (type == TYPE_LARGE ? 4 : 8));",
+                "            max = Math.max(max, type == TYPE_LARGE ? 8 : 24);",
+                1,
+            ).replace(
+                "            boolean colgramWifiQueue = ApplicationLoader.isConnectedToWiFi()\n"
+                "                    && !org.colgram.core.ColgramPowerGuard.shouldThrottle(ApplicationLoader.applicationContext);\n"
+                "            // COLGRAM_CG84_SMALL_QUEUE_CAP = 1\n"
+                "            int colgramCellSmall = ApplicationLoader.isConnectionSlow() ? 4 : 6;\n"
+                "            max = Math.max(max, colgramWifiQueue\n"
+                "                    ? (type == TYPE_LARGE ? 4 : 12)\n"
+                "                    : (type == TYPE_LARGE ? 2 : colgramCellSmall));",
                 "            max = Math.max(max, type == TYPE_LARGE ? 8 : 24);",
                 1,
             ).replace(

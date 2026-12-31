@@ -270,8 +270,12 @@ class MediaPriorityAndSandboxContractsTest(unittest.TestCase):
 
         fpq = read_text(MSG / "FileLoaderPriorityQueue.java")
         self.assertIn("boolean colgramWifiQueue = ApplicationLoader.isConnectedToWiFi()", fpq)
-        self.assertIn("? (type == TYPE_LARGE ? 4 : 8)", fpq)
-        self.assertIn(": (type == TYPE_LARGE ? 2 : 4));", fpq)
+        if "COLGRAM_CG84_SMALL_QUEUE_CAP = 1" in fpq:
+            self.assertIn("? (type == TYPE_LARGE ? 4 : 12)", fpq)
+            self.assertIn(": (type == TYPE_LARGE ? 2 : colgramCellSmall));", fpq)
+        else:
+            self.assertIn("? (type == TYPE_LARGE ? 4 : 8)", fpq)
+            self.assertIn(": (type == TYPE_LARGE ? 2 : 4));", fpq)
         self.assertIn("? (ApplicationLoader.isConnectedToWiFi() ? 10 : 16)", fpq)
 
     def test_image_loader_parallel_decode_and_http_concurrency(self):

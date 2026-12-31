@@ -91,19 +91,30 @@ def _patch_file_load_operation(repo_path: str, eol_patch_fn=None) -> bool:
                 "    private static boolean colgramIsCdnAllowed() {\n"
                 "        long until = colgramCdnFailedUntilMs;"
             ),
+            (
+                "    private static boolean colgramIsCdnAllowed() {\n"
+                "        // COLGRAM_CG34_CDN_WSS_GATE = 1\n"
+                "        if (org.colgram.core.ColgramDpiBypass.isBound()\n"
+                "                && !org.colgram.core.ColgramDpiBypass.isOverlayVpnActive()) {\n"
+                "            return false;\n"
+                "        }\n"
+                "        long until = colgramCdnFailedUntilMs;"
+            ),
         ],
         (
             "    private static boolean colgramIsCdnAllowed() {\n"
             "        // COLGRAM_CG34_CDN_WSS_GATE = 1\n"
+            "        // COLGRAM_CG84_CDN_ALLOW_NETPULSE_V2 = 1\n"
             "        if (org.colgram.core.ColgramDpiBypass.isBound()\n"
-            "                && !org.colgram.core.ColgramDpiBypass.isOverlayVpnActive()) {\n"
+            "                && !org.colgram.core.ColgramDpiBypass.isOverlayVpnActive()\n"
+            "                && !org.colgram.core.ColgramDpiBypass.isNetPulseV2Active()) {\n"
             "            return false;\n"
             "        }\n"
             "        long until = colgramCdnFailedUntilMs;"
         ),
-        "FileLoadOperation gate CDN DC203 inside colgramIsCdnAllowed while local DPI WSS bridge active (CG34 RC-1A)",
+        "FileLoadOperation gate CDN DC203 inside colgramIsCdnAllowed while local DPI WSS bridge active (CG34 RC-1A / CG84)",
         eol_patch_fn=eol_patch_fn,
-        marker="// COLGRAM_CG34_CDN_WSS_GATE = 1",
+        marker="// COLGRAM_CG84_CDN_ALLOW_NETPULSE_V2 = 1",
     )
 
 

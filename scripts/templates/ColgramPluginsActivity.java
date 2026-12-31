@@ -458,7 +458,7 @@ public class ColgramPluginsActivity extends BaseFragment {
                 null
         );
         if (sheet != null) {
-            sheet.setOnDismissListener(d -> {
+            ColgramUiKit.addOnDismissListener(sheet, d -> {
                 if (destroyed || listAdapter == null) return;
                 if (!saved[0] && org.colgram.core.ColgramConfig.getKeywordAlertsList().trim().isEmpty()) {
                     org.colgram.core.ColgramConfig.setKeywordAlertsEnabled(false);

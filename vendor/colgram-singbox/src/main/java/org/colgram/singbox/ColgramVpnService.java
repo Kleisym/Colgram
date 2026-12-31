@@ -295,7 +295,7 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
                     synchronized (ColgramVpnService.class) {
                         if (failedGen != controlGeneration || runningService != zombie) return;
                     }
-                    zombie.releaseResources();
+                    zombie.releaseResources(true, failedGen);
                     zombie.stopSelf();
                 });
             }
@@ -399,7 +399,7 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
             synchronized (ColgramVpnService.class) {
                 if (expectedGen != controlGeneration || runningService != target) return;
             }
-            target.releaseResources();
+            target.releaseResources(true, expectedGen);
             try {
                 new ColgramNotification(target).fail("Локальный обход остановлен из-за сбоя слушателя.");
             } catch (Throwable ignored) {}
@@ -433,7 +433,7 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
         }
         // Android keeps the VPN service bound until its TUN closes. Waiting for onDestroy
         // to close that descriptor makes stopService and the binding wait on one another.
-        releaseResources();
+        releaseResources(true, requested);
         synchronized (ColgramVpnService.class) {
             if (requested != controlGeneration) return; // A newer start is already queued.
             controlState = "stopped";
@@ -707,7 +707,7 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
         }
         if (!isUserUnlocked(this)) {
             Log.i(TAG, "Always-On VPN launch deferred: CE storage still locked");
-            stopForeground(true);
+            stopForegroundSafe();
             stopSelf(startId);
             return;
         }
@@ -727,7 +727,7 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
         final String target = resolveAlwaysOnProfile();
         if (target == null) {
             Log.i(TAG, "Always-On VPN launch ignored: no persisted VPN or System-DPI profile");
-            stopForeground(true);
+            stopForegroundSafe();
             stopSelf(startId);
             return;
         }
@@ -751,7 +751,7 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
                     tunnel.getMethod("startSystemDpi", Context.class).invoke(null, app);
                 } catch (Throwable err) {
                     Log.w(TAG, "Always-On System-DPI restore failed: " + sanitizeThrowableSummary(err));
-                    stopForeground(true);
+                    stopForegroundSafe();
                     stopSelf(startId);
                 }
             });
@@ -761,7 +761,7 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
             startFromAlwaysOn(getApplicationContext(), target);
         } catch (Throwable err) {
             Log.w(TAG, "Always-On profile restore failed: " + sanitizeThrowableSummary(err));
-            stopForeground(true);
+            stopForegroundSafe();
             stopSelf(startId);
         }
     }
@@ -769,13 +769,13 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
     private void startProfile(int startId) {
         try {
             if (revoked || !ownsControl()) {
-                releaseResources();
+                releaseResources(true, requested);
                 if (startId >= 0) stopSelf(startId);
                 return;
             }
             bringUp();
             if (revoked || !ownsControl()) {
-                releaseResources();
+                releaseResources(true, requested);
                 if (startId >= 0) stopSelf(startId);
                 return;
             }
@@ -810,7 +810,7 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
             if (!"VPN_REVOKED_OR_EXTERNAL".equals(recordedErrorCode)) {
                 new ColgramNotification(this).fail("Проверьте выбранный узел и разрешение Android VPN.");
             }
-            releaseResources();
+            releaseResources(true, requested);
             if (startId >= 0) stopSelf(startId);
             else stopSelf();
         }
@@ -1071,14 +1071,28 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
     }
 
     private void releaseResources() {
-        releaseResources(true);
+        releaseResources(true, -1L);
     }
 
     private void releaseResources(boolean waitForServerClose) {
+        releaseResources(waitForServerClose, -1L);
+    }
+
+    private void releaseResources(boolean waitForServerClose, long expectedGeneration) {
+        if (expectedGeneration >= 0L) {
+            synchronized (ColgramVpnService.class) {
+                if (expectedGeneration != controlGeneration || runningService != this) {
+                    return;
+                }
+            }
+        }
         boolean wasSystemDpi;
         boolean wasSubscription;
         final CommandServer serverToClose;
         synchronized (resourceLock) {
+            if (expectedGeneration >= 0L && (expectedGeneration != controlGeneration || runningService != this)) {
+                return;
+            }
             wasSystemDpi = (tunEstablished || appProfileAttached) && "colgram-system-dpi".equals(profilePath);
             wasSubscription = subscriptionTunActive
                     || (profilePath != null
@@ -1204,7 +1218,7 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
             active = hasLiveTunInternal() || "running".equals(controlState) || "starting".equals(controlState);
         }
         if (!active) {
-            try { stopForeground(true); } catch (Throwable ignored) {}
+            stopForegroundSafe();
             try { stopSelf(); } catch (Throwable ignored) {}
         }
     }
@@ -1237,7 +1251,7 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
         // be routing traffic the user has just said no to.
         markLastProfileInactive(this, true);
         Log.i(TAG, "consent revoked; taking the tunnel down");
-        try { stopForeground(true); } catch (Throwable ignored) {}
+        stopForegroundSafe();
         try { stop(this); } catch (Throwable ignored) {}
         super.onRevoke();
     }
@@ -1310,8 +1324,8 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
                 && (!hasNetwork || cellular == lastPhysicalCellular)) {
             return;
         }
-        updateUnderlyingNetwork(physical);
         if (hasNetwork) {
+            updateUnderlyingNetwork(physical);
             Boolean physV6 = probePhysicalIpv6ViaActiveNetwork(null, physical);
             if (physV6 != null) {
                 syncPhysicalIpv6ToDohResolver(physV6);
@@ -1321,6 +1335,9 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
             physicalNetworkObserved = true;
             lastPhysicalNetworkHandle = handle;
             lastPhysicalCellular = cellular;
+            if (!hasNetwork) {
+                updateUnderlyingNetwork(null);
+            }
             return;
         }
         if (!hasNetwork) {
@@ -1336,6 +1353,7 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
                     }
                     if (!tunEstablished || !ownsControl() || generation != scheduledGen) return;
                     lastPhysicalNetworkHandle = -1L;
+                    updateUnderlyingNetwork(null);
                     try {
                         Class<?> pm = Class.forName("org.colgram.core.ColgramProxyManager");
                         pm.getMethod("onVpnPhysicalNetworkChanged", boolean.class, boolean.class)
@@ -1602,7 +1620,7 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
                     lastErrorCode = "VPN_IPV6_RELOAD_FAILED";
                 }
                 publishState("failed");
-                releaseResources();
+                releaseResources(true, requested);
                 try {
                     new ColgramNotification(this).fail("Сбой переключения сети IPv6. Включите обход снова.");
                 } catch (Throwable ignored) {}

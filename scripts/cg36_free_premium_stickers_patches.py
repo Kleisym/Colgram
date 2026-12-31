@@ -373,6 +373,93 @@ def _patch_mentions_adapter(repo_path: str, eol_patch_fn=None) -> bool:
 _SEND_MESSAGES_HELPER_PIPELINE = """\
     // COLGRAM_CG36_FREE_PREM_STICKER_PIPELINE = 1
     // COLGRAM_CG36_FREE_PREM_STICKER_PIPELINE_V2 = 1
+    // COLGRAM_CG36_FREE_PREM_STICKER_PIPELINE_V3 = 1
+    private static final class ColgramCachedFreeSticker {
+        final TLRPC.Document document;
+        final long storedAtMs;
+        ColgramCachedFreeSticker(TLRPC.Document doc, long ts) {
+            this.document = doc;
+            this.storedAtMs = ts;
+        }
+    }
+
+    private static final java.util.LinkedHashMap<String, ColgramCachedFreeSticker> colgramUploadedFreeStickers =
+            new java.util.LinkedHashMap<String, ColgramCachedFreeSticker>(32, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(java.util.Map.Entry<String, ColgramCachedFreeSticker> eldest) {
+                    return size() > org.colgram.core.ColgramFreePremiumStickers.UPLOADED_DOC_CACHE_MAX_ENTRIES;
+                }
+            };
+
+    private static TLRPC.Document colgramGetCachedFreeSticker(int account, long origDocId) {
+        if (origDocId == 0L) return null;
+        final String key = account + ":" + origDocId;
+        final long now = System.currentTimeMillis();
+        synchronized (colgramUploadedFreeStickers) {
+            ColgramCachedFreeSticker entry = colgramUploadedFreeStickers.get(key);
+            if (entry == null || entry.document == null) {
+                return null;
+            }
+            if ((now - entry.storedAtMs) > org.colgram.core.ColgramFreePremiumStickers.UPLOADED_DOC_CACHE_TTL_MS) {
+                colgramUploadedFreeStickers.remove(key);
+                return null;
+            }
+            return entry.document;
+        }
+    }
+
+    private static void colgramPutCachedFreeSticker(int account, long origDocId, TLRPC.Document doc) {
+        if (origDocId == 0L || doc == null || doc.id == 0L || doc.access_hash == 0L) return;
+        final String key = account + ":" + origDocId;
+        synchronized (colgramUploadedFreeStickers) {
+            colgramUploadedFreeStickers.put(key, new ColgramCachedFreeSticker(doc, System.currentTimeMillis()));
+        }
+    }
+
+    private void colgramDispatchUploadedFreeSticker(
+            final TLRPC.Document uploadedDoc,
+            final long peer,
+            final MessageObject replyToMsg,
+            final MessageObject replyToTopMsg,
+            final TL_stories.StoryItem storyItem,
+            final ChatActivity.ReplyQuote quote,
+            final MessageObject.SendAnimationData sendAnimationData,
+            final boolean notify,
+            final int scheduleDate,
+            final int scheduleRepeatPeriod,
+            final SendMessageChatArguments sendMessageChatArguments,
+            final long stars,
+            final long monoForumPeerId,
+            final MessageSuggestionParams suggestionParams,
+            final boolean invertMedia,
+            final long effectId) {
+        if (uploadedDoc == null) {
+            colgramNotifyFreePremiumStickerError();
+            return;
+        }
+        AndroidUtilities.runOnUIThread(() -> {
+            if (effectId != 0L) {
+                SendMessageParams params = SendMessageParams.of(
+                        uploadedDoc, null, null, peer, replyToMsg, replyToTopMsg,
+                        null, null, null, null, notify, scheduleDate, scheduleRepeatPeriod,
+                        0, null, sendAnimationData, false);
+                params.replyToStoryItem = storyItem;
+                params.replyQuote = quote;
+                params.sendMessageChatArguments = sendMessageChatArguments;
+                params.payStars = stars;
+                params.monoForumPeer = monoForumPeerId;
+                params.suggestionParams = suggestionParams;
+                params.invert_media = invertMedia;
+                params.effect_id = effectId;
+                sendMessage(params);
+            } else {
+                sendSticker(uploadedDoc, null, peer, null, null, replyToMsg, replyToTopMsg, storyItem,
+                        quote, sendAnimationData, notify, scheduleDate, scheduleRepeatPeriod, false,
+                        null, sendMessageChatArguments, stars, monoForumPeerId, suggestionParams, invertMedia);
+            }
+        });
+    }
+
     private boolean colgramTrySendFreePremiumSticker(
             final TLRPC.Document document,
             final String query,
@@ -404,6 +491,18 @@ _SEND_MESSAGES_HELPER_PIPELINE = """\
         final boolean isGif = MessageObject.isGifDocument(document);
         if (!org.colgram.core.ColgramFreePremiumStickers.shouldInterceptSend(accountIsPremium, featureEnabled, isPremiumSticker, isGif)) {
             return false;
+        }
+        final boolean isEncrypted = DialogObject.isEncryptedDialog(peer);
+        if (!isEncrypted) {
+            TLRPC.Document cachedDoc = colgramGetCachedFreeSticker(currentAccount, document.id);
+            if (cachedDoc != null && !MessageObject.isPremiumSticker(cachedDoc)) {
+                colgramDispatchUploadedFreeSticker(
+                        cachedDoc, peer, replyToMsg, replyToTopMsg, storyItem, quote,
+                        sendAnimationData, notify, scheduleDate, scheduleRepeatPeriod,
+                        sendMessageChatArguments, stars, monoForumPeerId, suggestionParams,
+                        invertMedia, effectId);
+                return true;
+            }
         }
         final FileLoader fileLoader = FileLoader.getInstance(currentAccount);
         Utilities.globalQueue.postRunnable(() -> {
@@ -473,6 +572,118 @@ _SEND_MESSAGES_HELPER_PIPELINE = """\
         return true;
     }
 
+    private void colgramUploadFreeStickerViaServer(
+            final TLRPC.Document origDoc,
+            final File outFile,
+            final String outMime,
+            final String altEmoji,
+            final boolean isVideoOutput,
+            final long peer,
+            final MessageObject replyToMsg,
+            final MessageObject replyToTopMsg,
+            final TL_stories.StoryItem storyItem,
+            final ChatActivity.ReplyQuote quote,
+            final MessageObject.SendAnimationData sendAnimationData,
+            final boolean notify,
+            final int scheduleDate,
+            final int scheduleRepeatPeriod,
+            final SendMessageChatArguments sendMessageChatArguments,
+            final long stars,
+            final long monoForumPeerId,
+            final MessageSuggestionParams suggestionParams,
+            final boolean invertMedia,
+            final long effectId,
+            final Runnable onVideoFallback) {
+        final String uploadPath = outFile.getAbsolutePath();
+        final FileLoader fileLoader = FileLoader.getInstance(currentAccount);
+        final java.util.concurrent.atomic.AtomicBoolean done = new java.util.concurrent.atomic.AtomicBoolean(false);
+        final NotificationCenter.NotificationCenterDelegate[] obs = new NotificationCenter.NotificationCenterDelegate[1];
+        final Runnable[] timer = new Runnable[1];
+        final Runnable cleanup = () -> {
+            if (timer[0] != null) {
+                AndroidUtilities.cancelRunOnUIThread(timer[0]);
+            }
+            if (obs[0] != null) {
+                getNotificationCenter().removeObserver(obs[0], NotificationCenter.fileUploaded);
+                getNotificationCenter().removeObserver(obs[0], NotificationCenter.fileUploadFailed);
+            }
+        };
+        obs[0] = (id, account, args) -> {
+            if (args == null || args.length == 0 || !(args[0] instanceof String)) {
+                return;
+            }
+            if (!TextUtils.equals(uploadPath, (String) args[0])) {
+                return;
+            }
+            if (!done.compareAndSet(false, true)) {
+                return;
+            }
+            cleanup.run();
+            if (id == NotificationCenter.fileUploadFailed || args.length < 2 || !(args[1] instanceof TLRPC.InputFile)) {
+                if (isVideoOutput && onVideoFallback != null) {
+                    Utilities.globalQueue.postRunnable(onVideoFallback);
+                } else {
+                    colgramNotifyFreePremiumStickerError();
+                }
+                return;
+            }
+            final TLRPC.InputFile inputFile = (TLRPC.InputFile) args[1];
+            TLRPC.TL_messages_uploadMedia req = new TLRPC.TL_messages_uploadMedia();
+            req.peer = new TLRPC.TL_inputPeerSelf();
+            TLRPC.TL_inputMediaUploadedDocument media = new TLRPC.TL_inputMediaUploadedDocument();
+            media.file = inputFile;
+            media.mime_type = outMime;
+            TLRPC.TL_documentAttributeSticker stickerAttr = new TLRPC.TL_documentAttributeSticker();
+            stickerAttr.alt = altEmoji;
+            stickerAttr.stickerset = new TLRPC.TL_inputStickerSetEmpty();
+            media.attributes.add(stickerAttr);
+            req.media = media;
+            getConnectionsManager().sendRequest(req, (response, error) -> AndroidUtilities.runOnUIThread(() -> {
+                if (response instanceof TLRPC.TL_messageMediaDocument
+                        && ((TLRPC.TL_messageMediaDocument) response).document != null) {
+                    TLRPC.Document serverDoc = ((TLRPC.TL_messageMediaDocument) response).document;
+                    colgramPutCachedFreeSticker(currentAccount, origDoc.id, serverDoc);
+                    colgramDispatchUploadedFreeSticker(
+                            serverDoc, peer, replyToMsg, replyToTopMsg, storyItem, quote,
+                            sendAnimationData, notify, scheduleDate, scheduleRepeatPeriod,
+                            sendMessageChatArguments, stars, monoForumPeerId, suggestionParams,
+                            invertMedia, effectId);
+                } else if (isVideoOutput && onVideoFallback != null) {
+                    FileLog.w("colgram free sticker uploadMedia error, fallback webp: " + (error != null ? error.text : "null"));
+                    Utilities.globalQueue.postRunnable(onVideoFallback);
+                } else {
+                    FileLog.w("colgram free sticker uploadMedia failed: " + (error != null ? error.text : "null"));
+                    colgramNotifyFreePremiumStickerError();
+                }
+            }), ConnectionsManager.RequestFlagFailOnServerErrors);
+        };
+        timer[0] = () -> {
+            if (!done.compareAndSet(false, true)) {
+                return;
+            }
+            cleanup.run();
+            if (isVideoOutput && onVideoFallback != null) {
+                Utilities.globalQueue.postRunnable(onVideoFallback);
+            } else {
+                colgramNotifyFreePremiumStickerError();
+            }
+        };
+        AndroidUtilities.runOnUIThread(() -> {
+            getNotificationCenter().addObserver(obs[0], NotificationCenter.fileUploaded);
+            getNotificationCenter().addObserver(obs[0], NotificationCenter.fileUploadFailed);
+            AndroidUtilities.runOnUIThread(timer[0], org.colgram.core.ColgramFreePremiumStickers.UPLOAD_WAIT_TIMEOUT_MS);
+            try {
+                fileLoader.uploadFile(uploadPath, false, true, ConnectionsManager.FileTypeFile);
+            } catch (Throwable e) {
+                FileLog.e(e);
+                if (done.compareAndSet(false, true)) {
+                    cleanup.run();
+                    colgramNotifyFreePremiumStickerError();
+                }
+            }
+        });
+    }
+
     private void colgramConvertAndSendFreePremiumSticker(
             final TLRPC.Document origDoc,
             final File srcFile,
@@ -519,13 +730,50 @@ _SEND_MESSAGES_HELPER_PIPELINE = """\
             boolean isVideoOutput = false;
             Bitmap thumbBitmap = null;
 
-            if (format == org.colgram.core.ColgramFreePremiumStickers.FORMAT_WEBM
+            if (format == org.colgram.core.ColgramFreePremiumStickers.FORMAT_TGS
                     && srcFile != null && srcFile.isFile() && srcFile.length() > 0L) {
-                File webmTarget = new File(cacheDir, org.colgram.core.ColgramFreePremiumStickers.buildSanitizedCacheFileName(origDoc.id, "webm", nowMs));
-                if (org.colgram.core.ColgramFreePremiumStickers.copyFileClean(srcFile, webmTarget)) {
-                    int[] wh = new int[]{org.colgram.core.ColgramFreePremiumStickers.MAX_STICKER_SIDE, org.colgram.core.ColgramFreePremiumStickers.MAX_STICKER_SIDE};
-                    double[] dur = new double[]{org.colgram.core.ColgramFreePremiumStickers.DEFAULT_VIDEO_DURATION_SEC};
-                    colgramExtractWebmMeta(origDoc, wh, dur);
+                File webmTarget = new File(cacheDir, org.colgram.core.ColgramFreePremiumStickers.buildDeterministicCacheFileName(origDoc.id, "webm"));
+                boolean webmReady = webmTarget.isFile() && webmTarget.length() > 0L
+                        && webmTarget.length() <= org.colgram.core.ColgramFreePremiumStickers.MAX_WEBM_BYTES;
+                if (!webmReady) {
+                    webmReady = org.telegram.messenger.video.WebmEncoder.colgramEncodeLottieToWebm(
+                            srcFile,
+                            webmTarget,
+                            org.colgram.core.ColgramFreePremiumStickers.MAX_STICKER_SIDE,
+                            30,
+                            org.colgram.core.ColgramFreePremiumStickers.MAX_VIDEO_DURATION_MS);
+                }
+                if (webmReady && webmTarget.isFile() && webmTarget.length() > 0L
+                        && webmTarget.length() <= org.colgram.core.ColgramFreePremiumStickers.MAX_WEBM_BYTES) {
+                    outFile = webmTarget;
+                    outMime = "video/webm";
+                    outFileName = "sticker.webm";
+                    outW = org.colgram.core.ColgramFreePremiumStickers.MAX_STICKER_SIDE;
+                    outH = org.colgram.core.ColgramFreePremiumStickers.MAX_STICKER_SIDE;
+                    outVideoDuration = org.colgram.core.ColgramFreePremiumStickers.DEFAULT_VIDEO_DURATION_SEC;
+                    isVideoOutput = true;
+                    if (isEncrypted) {
+                        thumbBitmap = colgramExtractWebmThumbBitmap(fileLoader, origDoc, webmTarget);
+                    }
+                }
+            } else if (format == org.colgram.core.ColgramFreePremiumStickers.FORMAT_WEBM
+                    && srcFile != null && srcFile.isFile() && srcFile.length() > 0L) {
+                int[] wh = new int[]{org.colgram.core.ColgramFreePremiumStickers.MAX_STICKER_SIDE, org.colgram.core.ColgramFreePremiumStickers.MAX_STICKER_SIDE};
+                double[] dur = new double[]{org.colgram.core.ColgramFreePremiumStickers.DEFAULT_VIDEO_DURATION_SEC};
+                colgramExtractWebmMeta(origDoc, wh, dur);
+                File webmTarget = new File(cacheDir, org.colgram.core.ColgramFreePremiumStickers.buildDeterministicCacheFileName(origDoc.id, "webm"));
+                boolean webmReady = webmTarget.isFile() && webmTarget.length() > 0L
+                        && webmTarget.length() <= org.colgram.core.ColgramFreePremiumStickers.MAX_WEBM_BYTES;
+                if (!webmReady) {
+                    if (org.colgram.core.ColgramFreePremiumStickers.canReuseWebmBytesDirectly(wh[0], wh[1], dur[0], srcFile.length())) {
+                        webmReady = org.colgram.core.ColgramFreePremiumStickers.copyFileClean(srcFile, webmTarget);
+                    } else {
+                        webmReady = org.telegram.messenger.video.WebmEncoder.colgramReencodeWebmToStickerBudget(
+                                srcFile, webmTarget, wh[0], wh[1], dur[0]);
+                    }
+                }
+                if (webmReady && webmTarget.isFile() && webmTarget.length() > 0L
+                        && webmTarget.length() <= org.colgram.core.ColgramFreePremiumStickers.MAX_WEBM_BYTES) {
                     outFile = webmTarget;
                     outMime = "video/webm";
                     outFileName = "sticker.webm";
@@ -533,16 +781,20 @@ _SEND_MESSAGES_HELPER_PIPELINE = """\
                     outH = wh[1];
                     outVideoDuration = dur[0];
                     isVideoOutput = true;
-                    thumbBitmap = colgramExtractWebmThumbBitmap(fileLoader, origDoc, webmTarget);
+                    if (isEncrypted) {
+                        thumbBitmap = colgramExtractWebmThumbBitmap(fileLoader, origDoc, webmTarget);
+                    }
                 }
-            } else if (format == org.colgram.core.ColgramFreePremiumStickers.FORMAT_WEBP
+            }
+
+            if (outFile == null && format == org.colgram.core.ColgramFreePremiumStickers.FORMAT_WEBP
                     && srcFile != null && srcFile.isFile() && srcFile.length() > 0L) {
                 BitmapFactory.Options bounds = new BitmapFactory.Options();
                 bounds.inJustDecodeBounds = true;
                 try {
                     BitmapFactory.decodeFile(srcFile.getAbsolutePath(), bounds);
                 } catch (Throwable ignored) {}
-                File webpTarget = new File(cacheDir, org.colgram.core.ColgramFreePremiumStickers.buildSanitizedCacheFileName(origDoc.id, "webp", nowMs));
+                File webpTarget = new File(cacheDir, org.colgram.core.ColgramFreePremiumStickers.buildDeterministicCacheFileName(origDoc.id, "webp"));
                 if (org.colgram.core.ColgramFreePremiumStickers.canReuseWebpBytesDirectly(bounds.outWidth, bounds.outHeight, srcFile.length())
                         && org.colgram.core.ColgramFreePremiumStickers.copyFileClean(srcFile, webpTarget)) {
                     outFile = webpTarget;
@@ -550,7 +802,9 @@ _SEND_MESSAGES_HELPER_PIPELINE = """\
                     outFileName = "sticker.webp";
                     outW = bounds.outWidth;
                     outH = bounds.outHeight;
-                    thumbBitmap = ImageLoader.loadBitmap(webpTarget.getAbsolutePath(), null, 400, 400, true);
+                    if (isEncrypted) {
+                        thumbBitmap = ImageLoader.loadBitmap(webpTarget.getAbsolutePath(), null, 400, 400, true);
+                    }
                 } else {
                     Bitmap decoded = ImageLoader.loadBitmap(srcFile.getAbsolutePath(), null, 512, 512, true);
                     if (decoded != null) {
@@ -564,41 +818,26 @@ _SEND_MESSAGES_HELPER_PIPELINE = """\
                             outFileName = "sticker.webp";
                             outW = scaled.getWidth();
                             outH = scaled.getHeight();
-                            thumbBitmap = scaled;
+                            if (isEncrypted) {
+                                thumbBitmap = scaled;
+                            } else {
+                                scaled.recycle();
+                            }
                         } else if (scaled != null) {
                             scaled.recycle();
                         }
                     }
                 }
-            } else {
-                Bitmap rendered = null;
-                if (format == org.colgram.core.ColgramFreePremiumStickers.FORMAT_TGS
-                        && srcFile != null && srcFile.isFile() && srcFile.length() > 0L) {
-                    rendered = colgramRenderTgsToBitmap(srcFile);
-                }
-                if (rendered == null && srcFile != null && srcFile.isFile() && srcFile.length() > 0L) {
-                    Bitmap rawBmp = ImageLoader.loadBitmap(srcFile.getAbsolutePath(), null, 512, 512, true);
-                    if (rawBmp != null) {
-                        rendered = colgramScaleBitmapForSticker(rawBmp);
-                        if (rendered != rawBmp) {
-                            rawBmp.recycle();
-                        }
-                    }
-                }
-                if (rendered == null) {
-                    rendered = colgramDecodeFallbackThumbBitmap(fileLoader, origDoc);
-                }
-                if (rendered != null) {
-                    File webpTarget = new File(cacheDir, org.colgram.core.ColgramFreePremiumStickers.buildSanitizedCacheFileName(origDoc.id, "webp", nowMs));
-                    if (colgramSaveBitmapAsStickerWebp(rendered, webpTarget)) {
-                        outFile = webpTarget;
-                        outMime = "image/webp";
-                        outFileName = "sticker.webp";
-                        outW = rendered.getWidth();
-                        outH = rendered.getHeight();
-                        thumbBitmap = rendered;
-                    } else {
-                        rendered.recycle();
+            }
+
+            if (outFile == null) {
+                File staticFallback = colgramBuildStaticFallbackWebp(fileLoader, origDoc, srcFile, cacheDir, format);
+                if (staticFallback != null && staticFallback.isFile() && staticFallback.length() > 0L) {
+                    outFile = staticFallback;
+                    outMime = "image/webp";
+                    outFileName = "sticker.webp";
+                    if (isEncrypted) {
+                        thumbBitmap = ImageLoader.loadBitmap(staticFallback.getAbsolutePath(), null, 400, 400, true);
                     }
                 }
             }
@@ -608,6 +847,28 @@ _SEND_MESSAGES_HELPER_PIPELINE = """\
                     thumbBitmap.recycle();
                 }
                 colgramNotifyFreePremiumStickerError();
+                return;
+            }
+
+            if (!isEncrypted) {
+                final boolean wasVideo = isVideoOutput;
+                final Runnable staticFallback = () -> {
+                    File fb = colgramBuildStaticFallbackWebp(fileLoader, origDoc, srcFile, cacheDir, format);
+                    if (fb == null || !fb.isFile() || fb.length() <= 0L) {
+                        colgramNotifyFreePremiumStickerError();
+                        return;
+                    }
+                    colgramUploadFreeStickerViaServer(
+                            origDoc, fb, "image/webp", altEmoji, false, peer, replyToMsg, replyToTopMsg,
+                            storyItem, quote, sendAnimationData, notify, scheduleDate, scheduleRepeatPeriod,
+                            sendMessageChatArguments, stars, monoForumPeerId, suggestionParams,
+                            invertMedia, effectId, null);
+                };
+                colgramUploadFreeStickerViaServer(
+                        origDoc, outFile, outMime, altEmoji, wasVideo, peer, replyToMsg, replyToTopMsg,
+                        storyItem, quote, sendAnimationData, notify, scheduleDate, scheduleRepeatPeriod,
+                        sendMessageChatArguments, stars, monoForumPeerId, suggestionParams,
+                        invertMedia, effectId, wasVideo ? staticFallback : null);
                 return;
             }
 
@@ -629,12 +890,8 @@ _SEND_MESSAGES_HELPER_PIPELINE = """\
             stickerAttr.stickerset = new TLRPC.TL_inputStickerSetEmpty();
             freeDoc.attributes.add(stickerAttr);
 
-            TLRPC.TL_documentAttributeImageSize sizeAttr = new TLRPC.TL_documentAttributeImageSize();
-            sizeAttr.w = outW;
-            sizeAttr.h = outH;
-            freeDoc.attributes.add(sizeAttr);
-
             if (isVideoOutput) {
+                freeDoc.attributes.add(new TLRPC.TL_documentAttributeAnimated());
                 TLRPC.TL_documentAttributeVideo videoAttr = new TLRPC.TL_documentAttributeVideo();
                 videoAttr.w = outW;
                 videoAttr.h = outH;
@@ -642,13 +899,21 @@ _SEND_MESSAGES_HELPER_PIPELINE = """\
                 videoAttr.supports_streaming = true;
                 videoAttr.nosound = true;
                 freeDoc.attributes.add(videoAttr);
+            } else {
+                TLRPC.TL_documentAttributeImageSize sizeAttr = new TLRPC.TL_documentAttributeImageSize();
+                sizeAttr.w = outW;
+                sizeAttr.h = outH;
+                freeDoc.attributes.add(sizeAttr);
             }
 
             if (thumbBitmap != null && !thumbBitmap.isRecycled()) {
                 try {
+                    Bitmap.CompressFormat thumbFmt = Build.VERSION.SDK_INT >= 30
+                            ? Bitmap.CompressFormat.WEBP_LOSSY
+                            : Bitmap.CompressFormat.WEBP;
                     TLRPC.PhotoSize thumb = ImageLoader.scaleAndSaveImage(
-                            null, thumbBitmap, Bitmap.CompressFormat.PNG, false,
-                            400, 400, 100, isEncrypted, 0, 0, false);
+                            null, thumbBitmap, thumbFmt, false,
+                            400, 400, 88, true, 0, 0, false);
                     if (thumb != null) {
                         freeDoc.thumbs.add(thumb);
                         freeDoc.flags |= 1;
@@ -683,6 +948,41 @@ _SEND_MESSAGES_HELPER_PIPELINE = """\
         } catch (Throwable e) {
             FileLog.e(e);
             colgramNotifyFreePremiumStickerError();
+        }
+    }
+
+    private static File colgramBuildStaticFallbackWebp(FileLoader fileLoader, TLRPC.Document origDoc, File srcFile, File cacheDir, int format) {
+        Bitmap rendered = null;
+        try {
+            if (format == org.colgram.core.ColgramFreePremiumStickers.FORMAT_TGS
+                    && srcFile != null && srcFile.isFile() && srcFile.length() > 0L) {
+                rendered = colgramRenderTgsToBitmap(srcFile);
+            }
+            if (rendered == null && srcFile != null && srcFile.isFile() && srcFile.length() > 0L
+                    && format != org.colgram.core.ColgramFreePremiumStickers.FORMAT_WEBM) {
+                Bitmap rawBmp = ImageLoader.loadBitmap(srcFile.getAbsolutePath(), null, 512, 512, true);
+                if (rawBmp != null) {
+                    rendered = colgramScaleBitmapForSticker(rawBmp);
+                    if (rendered != rawBmp) {
+                        rawBmp.recycle();
+                    }
+                }
+            }
+            if (rendered == null) {
+                rendered = colgramDecodeFallbackThumbBitmap(fileLoader, origDoc);
+            }
+            if (rendered == null) {
+                return null;
+            }
+            File webpTarget = new File(cacheDir, org.colgram.core.ColgramFreePremiumStickers.buildDeterministicCacheFileName(origDoc.id, "webp"));
+            if (colgramSaveBitmapAsStickerWebp(rendered, webpTarget)) {
+                return webpTarget;
+            }
+            return null;
+        } finally {
+            if (rendered != null && !rendered.isRecycled()) {
+                rendered.recycle();
+            }
         }
     }
 
@@ -1130,6 +1430,28 @@ def _patch_send_messages_helper(repo_path: str, eol_patch_fn=None) -> bool:
             marker="COLGRAM_CG36_FREE_PREM_STICKER_PIPELINE_V2 = 1",
             eol_patch_fn=eol_patch_fn,
         )
+
+    # 1c. Upgrade existing V1/V2 free-premium-sticker pipeline in-place to V3 (animated VP9 WEBM + TL_messages_uploadMedia)
+    cur_norm, cur_eol = _read_norm(path)
+    if (
+        "COLGRAM_CG36_FREE_PREM_STICKER_PIPELINE = 1" in cur_norm
+        and "COLGRAM_CG36_FREE_PREM_STICKER_PIPELINE_V3 = 1" not in cur_norm
+    ):
+        v_start = cur_norm.find("    // COLGRAM_CG36_FREE_PREM_STICKER_PIPELINE = 1\n")
+        v_end = cur_norm.find("    private static File colgramResolveExistingStickerFile(", v_start if v_start >= 0 else 0)
+        if v_start >= 0 and v_end > v_start:
+            new_v3_block = _SEND_MESSAGES_HELPER_PIPELINE.split(
+                "    private static File colgramResolveExistingStickerFile(", 1
+            )[0]
+            if eol_patch_fn is not None:
+                changed |= bool(eol_patch_fn(
+                    path,
+                    cur_norm[v_start:v_end],
+                    new_v3_block,
+                    "SendMessagesHelper.java upgrade free Premium stickers to V3 animated VP9 WEBM + TL_messages_uploadMedia (CG36/CG84)",
+                ))
+            else:
+                changed |= _write_if_changed(path, cur_norm, cur_norm[:v_start] + new_v3_block + cur_norm[v_end:], cur_eol)
 
     # 2. Safety guard in sendMessage(SendMessageParams) preserving effect_id for direct callers
     changed |= _patch_variants(

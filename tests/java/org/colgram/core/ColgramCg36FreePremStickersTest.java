@@ -149,14 +149,24 @@ public final class ColgramCg36FreePremStickersTest {
         checkEq(ColgramFreePremiumStickers.FORMAT_UNKNOWN,
                 ColgramFreePremiumStickers.classifyStickerFormat("application/octet-stream", "/cache/raw.bin"), "unknown");
 
-        // Upload targets
+        // Upload targets (TGS -> real animated VP9 .webm!)
         checkEq("image/webp", ColgramFreePremiumStickers.targetUploadMimeType(ColgramFreePremiumStickers.FORMAT_WEBP), "webp target mime");
-        checkEq("image/webp", ColgramFreePremiumStickers.targetUploadMimeType(ColgramFreePremiumStickers.FORMAT_TGS), "tgs -> webp mime");
+        checkEq("video/webm", ColgramFreePremiumStickers.targetUploadMimeType(ColgramFreePremiumStickers.FORMAT_TGS), "tgs -> webm mime");
         checkEq("video/webm", ColgramFreePremiumStickers.targetUploadMimeType(ColgramFreePremiumStickers.FORMAT_WEBM), "webm target mime");
-        checkEq("sticker.webp", ColgramFreePremiumStickers.targetUploadFileName(ColgramFreePremiumStickers.FORMAT_TGS), "tgs target filename");
+        checkEq("sticker.webm", ColgramFreePremiumStickers.targetUploadFileName(ColgramFreePremiumStickers.FORMAT_TGS), "tgs target filename");
         checkEq("sticker.webm", ColgramFreePremiumStickers.targetUploadFileName(ColgramFreePremiumStickers.FORMAT_WEBM), "webm target filename");
-        checkEq("webp", ColgramFreePremiumStickers.targetUploadExtension(ColgramFreePremiumStickers.FORMAT_TGS), "tgs target ext");
+        checkEq("webm", ColgramFreePremiumStickers.targetUploadExtension(ColgramFreePremiumStickers.FORMAT_TGS), "tgs target ext");
         checkEq("webm", ColgramFreePremiumStickers.targetUploadExtension(ColgramFreePremiumStickers.FORMAT_WEBM), "webm target ext");
+        checkEq(255L * 1024L, ColgramFreePremiumStickers.MAX_WEBM_BYTES, "strict 255 KB WEBM sticker cap");
+        check(ColgramFreePremiumStickers.canReuseWebmBytesDirectly(512, 320, 2.5d, 200_000L), "valid WEBM sticker reusable");
+        check(!ColgramFreePremiumStickers.canReuseWebmBytesDirectly(512, 512, 3.5d, 100_000L), ">3.0s WEBM must re-encode");
+        check(!ColgramFreePremiumStickers.canReuseWebmBytesDirectly(512, 512, 2.0d, 255L * 1024L + 1L), ">255KB WEBM must re-encode");
+        check(!ColgramFreePremiumStickers.canReuseWebmBytesDirectly(400, 400, 2.0d, 100_000L), "neither side 512 WEBM must re-encode");
+        int[] p0 = ColgramFreePremiumStickers.selectWebmEncodePass(0, 60);
+        int[] p3 = ColgramFreePremiumStickers.selectWebmEncodePass(3, 60);
+        checkEq(30, p0[0], "pass 0 caps fps to 30");
+        check(p3[0] < p0[0] && p3[1] < p0[1], "pass 3 reduces fps & bitrate under budget");
+        checkEq("colgram_free_sticker_v3_42.webm", ColgramFreePremiumStickers.buildDeterministicCacheFileName(-42L, "webm"), "deterministic v3 cache name");
     }
 
     private static void testDimensionsDurationAltAndFrames() {

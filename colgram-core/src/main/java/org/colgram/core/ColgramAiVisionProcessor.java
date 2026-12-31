@@ -370,25 +370,35 @@ public final class ColgramAiVisionProcessor {
         if (raw.length == 0) return "";
 
         int off = 0;
+        java.nio.charset.Charset charset = StandardCharsets.UTF_8;
         if (raw.length >= 3 && (raw[0] & 0xFF) == 0xEF && (raw[1] & 0xFF) == 0xBB && (raw[2] & 0xFF) == 0xBF) {
             off = 3;
+        } else if (raw.length >= 2 && (raw[0] & 0xFF) == 0xFF && (raw[1] & 0xFF) == 0xFE) {
+            off = 2;
+            charset = StandardCharsets.UTF_16LE;
+        } else if (raw.length >= 2 && (raw[0] & 0xFF) == 0xFE && (raw[1] & 0xFF) == 0xFF) {
+            off = 2;
+            charset = StandardCharsets.UTF_16BE;
         }
-        int probeLen = Math.min(raw.length, 4096);
-        int ctrlCount = 0;
-        for (int i = off; i < probeLen; i++) {
-            int b = raw[i] & 0xFF;
-            if (b == 0) {
+        boolean isUtf16 = (charset == StandardCharsets.UTF_16LE || charset == StandardCharsets.UTF_16BE);
+        if (!isUtf16) {
+            int probeLen = Math.min(raw.length, 4096);
+            int ctrlCount = 0;
+            for (int i = off; i < probeLen; i++) {
+                int b = raw[i] & 0xFF;
+                if (b == 0) {
+                    return null;
+                }
+                if (b < 0x20 && b != '\n' && b != '\r' && b != '\t' && b != '\f') {
+                    ctrlCount++;
+                }
+            }
+            if (probeLen > off && (ctrlCount * 20) > (probeLen - off)) {
                 return null;
             }
-            if (b < 0x20 && b != '\n' && b != '\r' && b != '\t' && b != '\f') {
-                ctrlCount++;
-            }
-        }
-        if (probeLen > off && (ctrlCount * 20) > (probeLen - off)) {
-            return null;
         }
 
-        String decoded = new String(raw, off, raw.length - off, StandardCharsets.UTF_8)
+        String decoded = new String(raw, off, raw.length - off, charset)
                 .replace("\r\n", "\n")
                 .replace('\r', '\n');
         boolean truncated = hitByteCap || decoded.length() > capChars;
@@ -442,7 +452,7 @@ public final class ColgramAiVisionProcessor {
         StringBuilder out = new StringBuilder(Math.min(4096, xml.length() / 4));
         int len = xml.length();
         boolean inTag = false;
-        boolean skipElementText = false;
+        int skipDepth = 0;
         StringBuilder tagBuf = new StringBuilder(64);
 
         for (int i = 0; i < len; i++) {
@@ -455,10 +465,10 @@ public final class ColgramAiVisionProcessor {
                     String low = tag.toLowerCase(Locale.ROOT);
                     if (low.startsWith("w:instrtext") || low.startsWith("office:automatic-styles")
                             || low.startsWith("office:styles") || low.startsWith("style:")) {
-                        if (!low.endsWith("/")) skipElementText = true;
+                        if (!low.endsWith("/")) skipDepth++;
                     } else if (low.startsWith("/w:instrtext") || low.startsWith("/office:automatic-styles")
                             || low.startsWith("/office:styles") || low.startsWith("/style:")) {
-                        skipElementText = false;
+                        if (skipDepth > 0) skipDepth--;
                     } else if (low.equals("/w:p") || low.equals("/text:p") || low.equals("/text:h")
                             || low.startsWith("w:br") || low.startsWith("w:cr") || low.startsWith("text:line-break")) {
                         if (out.length() > 0 && out.charAt(out.length() - 1) != '\n') {
@@ -486,7 +496,7 @@ public final class ColgramAiVisionProcessor {
                 tagBuf.setLength(0);
                 continue;
             }
-            if (skipElementText) continue;
+            if (skipDepth > 0) continue;
             if (c == '&') {
                 int semi = xml.indexOf(';', i + 1);
                 if (semi > i && semi - i <= 10) {

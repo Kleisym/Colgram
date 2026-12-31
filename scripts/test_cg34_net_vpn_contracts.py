@@ -256,8 +256,10 @@ class Cg34NetVpnContractsTest(unittest.TestCase):
             cdn_body = _extract_method_body(flo_text, "private static boolean colgramIsCdnAllowed()")
             for sym in (
                 "// COLGRAM_CG34_CDN_WSS_GATE = 1",
+                "// COLGRAM_CG84_CDN_ALLOW_NETPULSE_V2 = 1",
                 "org.colgram.core.ColgramDpiBypass.isBound()",
                 "!org.colgram.core.ColgramDpiBypass.isOverlayVpnActive()",
+                "!org.colgram.core.ColgramDpiBypass.isNetPulseV2Active()",
                 "return false;",
             ):
                 self.assertIn(sym, cdn_body, f"colgramIsCdnAllowed() missing CG34 CDN gate token: {sym}")
@@ -293,8 +295,10 @@ class Cg34NetVpnContractsTest(unittest.TestCase):
                 (
                     "    private static boolean colgramIsCdnAllowed() {\n"
                     "        // COLGRAM_CG34_CDN_WSS_GATE = 1\n"
+                    "        // COLGRAM_CG84_CDN_ALLOW_NETPULSE_V2 = 1\n"
                     "        if (org.colgram.core.ColgramDpiBypass.isBound()\n"
-                    "                && !org.colgram.core.ColgramDpiBypass.isOverlayVpnActive()) {\n"
+                    "                && !org.colgram.core.ColgramDpiBypass.isOverlayVpnActive()\n"
+                    "                && !org.colgram.core.ColgramDpiBypass.isNetPulseV2Active()) {\n"
                     "            return false;\n"
                     "        }\n"
                     "        long until = colgramCdnFailedUntilMs;",

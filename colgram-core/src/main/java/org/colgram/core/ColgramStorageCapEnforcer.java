@@ -1328,7 +1328,11 @@ public final class ColgramStorageCapEnforcer {
 
                 boolean isTemp = lowerName.endsWith(".temp") || lowerName.endsWith(".preload")
                         || lowerName.endsWith(".cgtmp") || lowerName.endsWith(".cglink");
-                if (isTemp && age >= tempGraceMs && !isPathActiveNormalized(child, norm, activePaths)) {
+                boolean isPartialTransfer = lowerName.endsWith(".temp") || lowerName.endsWith(".preload");
+                long fileTempGrace = isPartialTransfer
+                        ? Math.max(tempGraceMs, 5L * 60L * 1000L)
+                        : tempGraceMs;
+                if (isTemp && age >= fileTempGrace && !isPathActiveNormalized(child, norm, activePaths)) {
                     scan.staleTempFiles.add(new FileMeta(child, norm, len, mtime, lowerName));
                     continue;
                 }

@@ -558,7 +558,7 @@ public final class ColgramAntiReactionsHelper {
                 false,
                 false);
         if (sheet != null) {
-            sheet.setOnDismissListener(d -> {
+            ColgramUiKit.addOnDismissListener(sheet, d -> {
                 invalidateCache(account);
                 notifyUiRefresh(account);
                 notifyChange.run();

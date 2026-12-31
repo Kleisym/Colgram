@@ -1531,6 +1531,38 @@ public final class ColgramUiKit {
         presentBottomSheet(act, sheet);
     }
 
+    private static final java.util.WeakHashMap<BottomSheet, android.content.DialogInterface.OnDismissListener> SHEET_DISMISS_LISTENERS =
+            new java.util.WeakHashMap<>();
+    private static final java.util.Set<BottomSheet> FRAGMENT_HOSTED_SHEETS =
+            java.util.Collections.newSetFromMap(new java.util.WeakHashMap<>());
+
+    /**
+     * Attaches a dismiss callback without overwriting {@code BaseFragment.showDialog}'s internal
+     * listener (which clears {@code visibleDialog = null}).
+     */
+    public static void addOnDismissListener(
+            BottomSheet sheet, android.content.DialogInterface.OnDismissListener listener) {
+        if (sheet == null || listener == null) return;
+        boolean hosted;
+        synchronized (SHEET_DISMISS_LISTENERS) {
+            hosted = FRAGMENT_HOSTED_SHEETS.contains(sheet);
+            if (hosted) {
+                android.content.DialogInterface.OnDismissListener prev = SHEET_DISMISS_LISTENERS.get(sheet);
+                if (prev == null) {
+                    SHEET_DISMISS_LISTENERS.put(sheet, listener);
+                } else {
+                    SHEET_DISMISS_LISTENERS.put(sheet, d -> {
+                        try { prev.onDismiss(d); } catch (Throwable ignored) {}
+                        listener.onDismiss(d);
+                    });
+                }
+            }
+        }
+        if (!hosted) {
+            sheet.setOnDismissListener(listener);
+        }
+    }
+
     private static void presentBottomSheet(Activity act, BottomSheet sheet) {
         if (sheet == null || !isValidActivity(act)) return;
         if (act instanceof org.telegram.ui.LaunchActivity) {
@@ -1539,12 +1571,33 @@ public final class ColgramUiKit {
                 if (last != null && !last.isFinishing() && last.getParentLayout() != null && last.getParentActivity() == act) {
                     android.app.Dialog visible = last.getVisibleDialog();
                     if (visible == null || (visible instanceof BottomSheet && ((BottomSheet) visible).isDismissed())) {
-                        if (last.showDialog(sheet) != null) {
+                        synchronized (SHEET_DISMISS_LISTENERS) {
+                            FRAGMENT_HOSTED_SHEETS.add(sheet);
+                        }
+                        android.app.Dialog shown = last.showDialog(sheet, d -> {
+                            android.content.DialogInterface.OnDismissListener extra;
+                            synchronized (SHEET_DISMISS_LISTENERS) {
+                                FRAGMENT_HOSTED_SHEETS.remove(sheet);
+                                extra = SHEET_DISMISS_LISTENERS.remove(sheet);
+                            }
+                            if (extra != null) {
+                                extra.onDismiss(d);
+                            }
+                        });
+                        if (shown != null) {
                             return;
+                        }
+                        synchronized (SHEET_DISMISS_LISTENERS) {
+                            FRAGMENT_HOSTED_SHEETS.remove(sheet);
+                            SHEET_DISMISS_LISTENERS.remove(sheet);
                         }
                     }
                 }
-            } catch (Throwable ignored) {}
+            } catch (Throwable ignored) {
+                synchronized (SHEET_DISMISS_LISTENERS) {
+                    FRAGMENT_HOSTED_SHEETS.remove(sheet);
+                }
+            }
         }
         try {
             sheet.show();

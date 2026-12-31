@@ -1328,7 +1328,7 @@ def _patch_file_loader(repo_path: str, eol_patch_fn=None) -> None:
         if (cacheType != 10 && !TextUtils.isEmpty(fileName) && !fileName.contains("" + Integer.MIN_VALUE)) {""",
             "FileLoader.loadFile skip duplicate low-priority retries ONLY when non-empty file exists on disk",
             eol_patch_fn=eol_patch_fn,
-            marker="boolean colgramOnDisk = colgramExisting != null && colgramExisting.isFile() && colgramExisting.length() > 0L;",
+            marker="COLGRAM_CG84_DEDUP_SIZE_GUARD = 1",
         )
 
     # 2. Record completed FULL non-empty transfers (never preloads!) & pin Anti-Delete media

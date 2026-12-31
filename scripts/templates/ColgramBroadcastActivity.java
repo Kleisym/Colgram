@@ -3451,7 +3451,7 @@ public class ColgramBroadcastActivity extends BaseFragment {
                 if (destroyed) return;
                 if (copiedPath == null) {
                     ColgramUiKit.showNotice(this, R.drawable.msg_info,
-                            "Не удалось подготовить файл (лимит 50 МБ)", true);
+                            "Не удалось подготовить файл (лимит 256 МБ)", true);
                     return;
                 }
                 ColgramColemailerEngine.BroadcastCampaign camp = activeCampaign();
@@ -3459,7 +3459,9 @@ public class ColgramBroadcastActivity extends BaseFragment {
                 camp.mediaPath = copiedPath;
                 ColgramColemailerEngine.getInstance().addOrUpdateCampaign(camp);
                 if (!TextUtils.isEmpty(oldMediaPath) && !oldMediaPath.equals(copiedPath)) {
-                    ColgramNativeColemailerBridge.deleteStagedMediaIfUnreferenced(appCtx, oldMediaPath, camp.name);
+                    final String staleMedia = oldMediaPath;
+                    final String campName = camp.name;
+                    safeExecute(() -> ColgramNativeColemailerBridge.deleteStagedMediaIfUnreferenced(appCtx, staleMedia, campName));
                 }
                 rebuildRows();
                 ColgramUiKit.showNotice(this, R.drawable.msg_filehq,

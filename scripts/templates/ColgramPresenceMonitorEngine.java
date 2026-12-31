@@ -43,14 +43,20 @@ public final class ColgramPresenceMonitorEngine {
     private static final long FLOOD_MAX_MS = 600_000L;
     private static final Pattern FLOOD_WAIT_RE = Pattern.compile("FLOOD_WAIT_(\\d+)");
 
-    private static final long[] nextPollAtMs = new long[UserConfig.MAX_ACCOUNT_COUNT];
-    private static final int[] errorBackoffStep = new int[UserConfig.MAX_ACCOUNT_COUNT];
-    private static final long[] lastUiTickMs = new long[UserConfig.MAX_ACCOUNT_COUNT];
-    private static final boolean[] pollInFlight = new boolean[UserConfig.MAX_ACCOUNT_COUNT];
+    private static final long POLL_IN_FLIGHT_STALE_MS = 30_000L;
+    private static final java.util.concurrent.atomic.AtomicLongArray nextPollAtMs =
+            new java.util.concurrent.atomic.AtomicLongArray(UserConfig.MAX_ACCOUNT_COUNT);
+    private static final java.util.concurrent.atomic.AtomicIntegerArray errorBackoffStep =
+            new java.util.concurrent.atomic.AtomicIntegerArray(UserConfig.MAX_ACCOUNT_COUNT);
+    private static final java.util.concurrent.atomic.AtomicLongArray lastUiTickMs =
+            new java.util.concurrent.atomic.AtomicLongArray(UserConfig.MAX_ACCOUNT_COUNT);
+    private static final java.util.concurrent.atomic.AtomicLongArray pollInFlightSinceMs =
+            new java.util.concurrent.atomic.AtomicLongArray(UserConfig.MAX_ACCOUNT_COUNT);
     private static final boolean[] backfillScheduled = new boolean[UserConfig.MAX_ACCOUNT_COUNT];
-    private static final ConcurrentHashMap<Long, Integer> lastQueriedOutboxMsgId = new ConcurrentHashMap<>();
-    private static final ConcurrentHashMap<Long, Long> lastManualRefreshMs = new ConcurrentHashMap<>();
-    private static final ConcurrentHashMap<Long, Boolean> backfilledUserAttempted = new ConcurrentHashMap<>();
+    // COLGRAM_CG81_PME_ACCOUNT_KEYS = 1
+    private static final ConcurrentHashMap<String, Integer> lastQueriedOutboxMsgId = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, Boolean> backfilledUserAttempted = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, Long> lastManualRefreshMs = new ConcurrentHashMap<>();
 
     private static volatile long activeVipFocusUserId = 0L;
 
@@ -135,10 +141,10 @@ public final class ColgramPresenceMonitorEngine {
         ColgramPresenceWatchlistStore.init(ctx);
         long nowMs = SystemClock.elapsedRealtime();
 
-        if (lastUiTickMs[currentAccount] == 0L) {
-            lastUiTickMs[currentAccount] = nowMs;
-        } else if (nowMs - lastUiTickMs[currentAccount] >= UI_RELATIVE_TICK_MS) {
-            lastUiTickMs[currentAccount] = nowMs;
+        if (lastUiTickMs.get(currentAccount) == 0L) {
+            lastUiTickMs.set(currentAccount, nowMs);
+        } else if (nowMs - lastUiTickMs.get(currentAccount) >= UI_RELATIVE_TICK_MS) {
+            lastUiTickMs.set(currentAccount, nowMs);
             if (ColgramPresenceWatchlistStore.getVipCount() > 0 || activeVipFocusUserId > 0L) {
                 AndroidUtilities.runOnUIThread(() -> {
                     try {
@@ -155,7 +161,11 @@ public final class ColgramPresenceMonitorEngine {
         if (ColgramPowerGuard.isPowerSaveMode(ctx) || ColgramPowerGuard.isDeviceIdle(ctx)) {
             return;
         }
-        if (pollInFlight[currentAccount] || nowMs < nextPollAtMs[currentAccount]) {
+        long inFlightAt = pollInFlightSinceMs.get(currentAccount);
+        if (inFlightAt > 0L && nowMs >= inFlightAt && (nowMs - inFlightAt) < POLL_IN_FLIGHT_STALE_MS) {
+            return;
+        }
+        if (nowMs < nextPollAtMs.get(currentAccount)) {
             return;
         }
         ConnectionsManager cm = ConnectionsManager.getInstance(currentAccount);
@@ -175,32 +185,33 @@ public final class ColgramPresenceMonitorEngine {
             }
         }
         if (req.id.isEmpty()) {
-            nextPollAtMs[currentAccount] = nowMs + POLL_FG_ECO_MS;
+            nextPollAtMs.set(currentAccount, nowMs + POLL_FG_ECO_MS);
             return;
         }
         boolean eco = ColgramPowerGuard.isCoolLockActive(ctx) || ColgramPowerGuard.isWarmOrHotThermal(ctx);
         long focused = activeVipFocusUserId;
         boolean focusedInWatchlist = focused > 0L && ColgramPresenceWatchlistStore.isVip(focused);
         long intervalMs = eco ? POLL_FG_ECO_MS : (focusedInWatchlist ? POLL_FOCUSED_VIP_MS : POLL_FG_COOL_MS);
-        pollInFlight[currentAccount] = true;
-        nextPollAtMs[currentAccount] = nowMs + intervalMs;
+        pollInFlightSinceMs.set(currentAccount, Math.max(1L, nowMs));
+        nextPollAtMs.set(currentAccount, nowMs + intervalMs);
 
+        final long myPollStamp = pollInFlightSinceMs.get(currentAccount);
         cm.sendRequest(req, (response, error) -> {
-            pollInFlight[currentAccount] = false;
+            pollInFlightSinceMs.compareAndSet(currentAccount, myPollStamp, 0L);
             long doneMs = SystemClock.elapsedRealtime();
             if (error != null) {
                 long floodMs = parseFloodWaitMs(error.text);
                 if (floodMs > 0L) {
-                    nextPollAtMs[currentAccount] = doneMs + floodMs;
-                    errorBackoffStep[currentAccount] = 0;
+                    nextPollAtMs.set(currentAccount, doneMs + floodMs);
+                    errorBackoffStep.set(currentAccount, 0);
                 } else {
-                    int step = Math.min(2, errorBackoffStep[currentAccount]++);
+                    int step = Math.min(2, errorBackoffStep.getAndIncrement(currentAccount));
                     long back = 90_000L << step;
-                    nextPollAtMs[currentAccount] = doneMs + back;
+                    nextPollAtMs.set(currentAccount, doneMs + back);
                 }
                 return;
             }
-            errorBackoffStep[currentAccount] = 0;
+            errorBackoffStep.set(currentAccount, 0);
             if (response instanceof Vector) {
                 ArrayList<TLRPC.User> users = new ArrayList<>();
                 Vector vec = (Vector) response;
@@ -224,12 +235,13 @@ public final class ColgramPresenceMonitorEngine {
             return;
         }
         long nowMs = SystemClock.elapsedRealtime();
-        Long prev = lastManualRefreshMs.get(userId);
+        String refreshKey = currentAccount + ":" + userId;
+        Long prev = lastManualRefreshMs.get(refreshKey);
         if (prev != null && nowMs >= prev && (nowMs - prev) < MANUAL_REFRESH_COOLDOWN_MS) {
             if (onDone != null) AndroidUtilities.runOnUIThread(onDone);
             return;
         }
-        lastManualRefreshMs.put(userId, nowMs);
+        lastManualRefreshMs.put(refreshKey, nowMs);
         final MessagesController mc = MessagesController.getInstance(currentAccount);
         TLRPC.InputUser input = mc.getInputUser(userId);
         if (input == null || input instanceof TLRPC.TL_inputUserEmpty) {
@@ -272,7 +284,8 @@ public final class ColgramPresenceMonitorEngine {
         if (!ColgramPresenceWatchlistStore.isVip(userId)) {
             return;
         }
-        Integer prevMsgId = lastQueriedOutboxMsgId.get(userId);
+        final String colgramOutboxKey = currentAccount + ":" + userId;
+        Integer prevMsgId = lastQueriedOutboxMsgId.get(colgramOutboxKey);
         if (prevMsgId != null && prevMsgId.intValue() >= maxMsgId) {
             return;
         }
@@ -288,7 +301,7 @@ public final class ColgramPresenceMonitorEngine {
         if (!ColgramSessionHygiene.allowReadReceiptRpc(currentAccount)) {
             return;
         }
-        lastQueriedOutboxMsgId.put(userId, maxMsgId);
+        lastQueriedOutboxMsgId.put(colgramOutboxKey, maxMsgId);
         TLRPC.TL_messages_getOutboxReadDate req = new TLRPC.TL_messages_getOutboxReadDate();
         req.peer = mc.getInputPeer(userId);
         req.msg_id = maxMsgId;
@@ -349,7 +362,7 @@ public final class ColgramPresenceMonitorEngine {
         if (ColgramObservedPresenceStore.getObservedLastSeenSec(ctx, userId) > 0) {
             return;
         }
-        if (backfilledUserAttempted.putIfAbsent(userId, Boolean.TRUE) != null) {
+        if (backfilledUserAttempted.putIfAbsent(currentAccount + ":" + userId, Boolean.TRUE) != null) {
             return;
         }
         try {

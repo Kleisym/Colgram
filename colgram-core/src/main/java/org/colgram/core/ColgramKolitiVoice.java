@@ -163,25 +163,58 @@ public final class ColgramKolitiVoice {
         void onSpeakingChanged(boolean active, String statusLabel);
     }
 
+    private static final AtomicInteger TTS_FILE_SEQ = new AtomicInteger(0);
+    private static final long TTS_PLAYBACK_WATCHDOG_MS = 90_000L;
     private static volatile SpeakingStateListener speakingStateListener;
     private static volatile boolean ttsPlaybackActive = false;
+    private static volatile long ttsPlaybackStartedAtMs = 0L;
 
     public static void setSpeakingStateListener(SpeakingStateListener listener) {
         speakingStateListener = listener;
     }
 
     public static boolean isSpeakingNow() {
+        if (ttsPlaybackActive) {
+            long started = ttsPlaybackStartedAtMs;
+            if (started > 0L && (System.currentTimeMillis() - started) > TTS_PLAYBACK_WATCHDOG_MS) {
+                ttsPlaybackActive = false;
+                ttsPlaybackStartedAtMs = 0L;
+            }
+        }
         return ttsPlaybackActive;
     }
 
     private static void notifySpeakingState(boolean active, String label) {
         ttsPlaybackActive = active;
+        ttsPlaybackStartedAtMs = active ? System.currentTimeMillis() : 0L;
         SpeakingStateListener l = speakingStateListener;
         if (l != null) {
             handler().post(() -> {
                 try { l.onSpeakingChanged(active, label == null ? "" : label); } catch (Throwable ignored) {}
             });
         }
+    }
+
+    private static boolean isLoopbackOrLanHost(String rawHost) {
+        if (rawHost == null || rawHost.isEmpty()) return false;
+        String h = rawHost.trim().toLowerCase(Locale.US);
+        if (h.startsWith("[") && h.endsWith("]")) {
+            h = h.substring(1, h.length() - 1);
+        }
+        if ("localhost".equals(h) || "::1".equals(h) || "0:0:0:0:0:0:0:1".equals(h) || h.endsWith(".local")) {
+            return true;
+        }
+        String[] parts = h.split("\\.");
+        if (parts.length == 4) {
+            try {
+                int a = Integer.parseInt(parts[0]);
+                int b = Integer.parseInt(parts[1]);
+                if (a == 127 || a == 10) return true;
+                if (a == 192 && b == 168) return true;
+                if (a == 172 && b >= 16 && b <= 31) return true;
+            } catch (NumberFormatException ignored) {}
+        }
+        return false;
     }
 
     private static final Object REC_LOCK = new Object();
@@ -781,7 +814,7 @@ public final class ColgramKolitiVoice {
                 stopTickerLocked();
             }
         }
-        if (!ttsPlaybackActive) {
+        if (!isSpeakingNow()) {
             shutdownAndroidTts();
             unloadNeuralTtsAsync();
         }
@@ -798,7 +831,7 @@ public final class ColgramKolitiVoice {
             }
             dismissGraceUnloadTask = () -> {
                 dismissGraceUnloadTask = null;
-                if (!ttsPlaybackActive) {
+                if (!isSpeakingNow()) {
                     shutdownAndroidTts();
                     unloadNeuralTtsAsync();
                 }
@@ -1281,7 +1314,7 @@ public final class ColgramKolitiVoice {
             File outDir = new File(app.getFilesDir(), "koliti_tts");
             if (!outDir.exists()) outDir.mkdirs();
             pruneOldFiles(outDir, 32);
-            File wavOut = new File(outDir, "tts_" + System.currentTimeMillis() + ".wav");
+            File wavOut = new File(outDir, "tts_" + System.currentTimeMillis() + "_" + TTS_FILE_SEQ.incrementAndGet() + ".wav");
             ColgramVoiceTimbreDsp.writeWav16Bit(morphed, sampleRate, wavOut);
             Log.i(TAG, "Voice-matched WAV ready: " + wavOut.getName() + " (" + wavOut.length() + " B, voice=" + voiceKey
                     + ", refF0=" + (refProfile != null ? String.format(Locale.US, "%.1fHz", refProfile.medianF0Hz) : "none") + ")");
@@ -1733,18 +1766,22 @@ public final class ColgramKolitiVoice {
             pruneOldFiles(outDir, 15);
 
             URL url = new URL(urlStr);
-            java.net.Proxy preferredProxy = ColgramHttp.pickRelayProxy();
-            if (preferredProxy == null && ColgramDpiBypass.isBound() && !ColgramConfig.isMaxAnonymityEnabled()) {
-                preferredProxy = new java.net.Proxy(java.net.Proxy.Type.SOCKS,
-                        new java.net.InetSocketAddress("127.0.0.1", ColgramDpiBypass.activePort()));
-            }
-            if (preferredProxy != null) {
-                conn = (HttpURLConnection) url.openConnection(preferredProxy);
-            } else {
-                if (ColgramConfig.isStrictProxySecurityEnabled() || ColgramConfig.isMaxAnonymityEnabled()) {
-                    throw new java.io.IOException("Direct connection blocked by strict privacy policy");
-                }
+            if (isLoopbackOrLanHost(url.getHost())) {
                 conn = (HttpURLConnection) url.openConnection(java.net.Proxy.NO_PROXY);
+            } else {
+                java.net.Proxy preferredProxy = ColgramHttp.pickRelayProxy();
+                if (preferredProxy == null && ColgramDpiBypass.isBound() && !ColgramConfig.isMaxAnonymityEnabled()) {
+                    preferredProxy = new java.net.Proxy(java.net.Proxy.Type.SOCKS,
+                            new java.net.InetSocketAddress("127.0.0.1", ColgramDpiBypass.activePort()));
+                }
+                if (preferredProxy != null) {
+                    conn = (HttpURLConnection) url.openConnection(preferredProxy);
+                } else {
+                    if (ColgramConfig.isStrictProxySecurityEnabled() || ColgramConfig.isMaxAnonymityEnabled()) {
+                        throw new java.io.IOException("Direct connection blocked by strict privacy policy");
+                    }
+                    conn = (HttpURLConnection) url.openConnection(java.net.Proxy.NO_PROXY);
+                }
             }
             conn.setRequestProperty("User-Agent", ColgramPolymorphicStealth.pickBrowserUserAgent());
             conn.setConnectTimeout(8000);
@@ -1815,7 +1852,7 @@ public final class ColgramKolitiVoice {
                 String ctype = conn.getContentType();
                 String ext = (ctype != null && ctype.toLowerCase(Locale.US).contains("wav")) ? ".wav"
                         : ((ctype != null && ctype.toLowerCase(Locale.US).contains("ogg")) ? ".ogg" : ".mp3");
-                File out = new File(outDir, "tts_" + System.currentTimeMillis() + ext);
+                File out = new File(outDir, "tts_" + System.currentTimeMillis() + "_" + TTS_FILE_SEQ.incrementAndGet() + ext);
                 try (InputStream is = conn.getInputStream(); FileOutputStream fos = new FileOutputStream(out)) {
                     byte[] buf = new byte[16384];
                     int n;

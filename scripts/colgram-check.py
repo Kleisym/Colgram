@@ -94,12 +94,18 @@ def _resolve_android_jar():
             r"C:\android-sdk",
         ]
     for base in homes:
-        if base:
-            jar = os.path.join(base, "platforms", "android-34", "android.jar")
+        if not base:
+            continue
+        for api in ("android-36", "android-35", "android-34"):
+            jar = os.path.join(base, "platforms", api, "android.jar")
             if os.path.isfile(jar):
                 return jar
     if os.name == "nt":
-        return os.path.join(r"C:\android-sdk", "platforms", "android-34", "android.jar")
+        for api in ("android-36", "android-35", "android-34"):
+            jar = os.path.join(r"C:\android-sdk", "platforms", api, "android.jar")
+            if os.path.isfile(jar):
+                return jar
+        return os.path.join(r"C:\android-sdk", "platforms", "android-36", "android.jar")
     return ""
 
 

@@ -1164,7 +1164,7 @@ public class ColgramDpiBypass {
             if (org.colgram.core.net.MasqueH2Engine.getObservedPingRttMs() > 400L) {
                 return true;
             }
-            if (ColgramTelegramWsBridge.getLastHandshakeRttMs() > 500) {
+            if (ColgramTelegramWsBridge.getEffectiveLiveRttMs() > 500L) {
                 return true;
             }
         } catch (Throwable ignored) {}
@@ -12978,7 +12978,7 @@ public class ColgramDpiBypass {
             try {
                 observedRttMs = Math.max(
                         org.colgram.core.net.MasqueH2Engine.getObservedPingRttMs(),
-                        Math.max(0, ColgramTelegramWsBridge.getLastHandshakeRttMs()));
+                        Math.max(0L, ColgramTelegramWsBridge.getEffectiveLiveRttMs()));
             } catch (Throwable ignored) {}
             int coldRawMs = computeColdUnverifiedRawTimeoutMs(observedRttMs);
             if (call != null) {

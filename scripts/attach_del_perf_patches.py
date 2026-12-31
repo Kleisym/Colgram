@@ -3912,15 +3912,16 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             "ChatActivity.java reset blur coalesce timestamp on SCROLL_STATE_IDLE",
         )
     else:
-        eol_patch_fn(
-            chat_act,
-            "                    updateVisibleRows();\n"
-            "                    scrollByTouch = false;",
-            "                    updateVisibleRows();\n"
-            "                    colgramLastChatBlurMs = 0L;\n"
-            "                    scrollByTouch = false;",
-            "ChatActivity.java reset blur coalesce timestamp on SCROLL_STATE_IDLE (GlassEngine)",
-        )
+        if "COLGRAM_CG84_CHAT_BLUR_IDLE_CAPTURE = 1" not in _chat_blur_norm:
+            eol_patch_fn(
+                chat_act,
+                "                    updateVisibleRows();\n"
+                "                    scrollByTouch = false;",
+                "                    updateVisibleRows();\n"
+                "                    colgramLastChatBlurMs = 0L;\n"
+                "                    scrollByTouch = false;",
+                "ChatActivity.java reset blur coalesce timestamp on SCROLL_STATE_IDLE (GlassEngine)",
+            )
     if "// colgram-cg61-chat-blur-cool-lock" not in _chat_blur_norm and "private long colgramLastChatBlurMs;" not in _chat_blur_norm:
         if "private void invalidateBlurCaptures(int flags) {" in _chat_blur_norm:
             eol_patch_fn(
@@ -4192,25 +4193,30 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
     #     Keep Utilities.stageQueue at default priority.
     # =========================================================================
     dispatch_prio = _join(repo_path, "TMessagesProj/src/main/java/org/telegram/DispatchQueuePriority.java")
-    eol_patch_fn(
-        dispatch_prio,
-        "        ThreadFactory factory = r -> {\n"
-        "            Thread t = new Thread(r, prefix + threadNumber.getAndIncrement());\n"
-        "            t.setDaemon(true);\n"
-        "            return t;\n"
-        "        };",
-        "        ThreadFactory factory = r -> {\n"
-        "            Thread t = new Thread(() -> {\n"
-        "                try {\n"
-        "                    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);\n"
-        "                } catch (Throwable ignored) {}\n"
-        "                r.run();\n"
-        "            }, prefix + threadNumber.getAndIncrement());\n"
-        "            t.setDaemon(true);\n"
-        "            return t;\n"
-        "        };",
-        "DispatchQueuePriority.java THREAD_PRIORITY_BACKGROUND worker priority",
-    )
+    _dqp_norm = ""
+    if os.path.isfile(dispatch_prio):
+        with open(dispatch_prio, "r", encoding="utf-8", errors="ignore") as _df:
+            _dqp_norm = _df.read()
+    if "COLGRAM_CG84_DQP_PRIO = 1" not in _dqp_norm:
+        eol_patch_fn(
+            dispatch_prio,
+            "        ThreadFactory factory = r -> {\n"
+            "            Thread t = new Thread(r, prefix + threadNumber.getAndIncrement());\n"
+            "            t.setDaemon(true);\n"
+            "            return t;\n"
+            "        };",
+            "        ThreadFactory factory = r -> {\n"
+            "            Thread t = new Thread(() -> {\n"
+            "                try {\n"
+            "                    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);\n"
+            "                } catch (Throwable ignored) {}\n"
+            "                r.run();\n"
+            "            }, prefix + threadNumber.getAndIncrement());\n"
+            "            t.setDaemon(true);\n"
+            "            return t;\n"
+            "        };",
+            "DispatchQueuePriority.java THREAD_PRIORITY_BACKGROUND worker priority",
+        )
 
     rlottie = _join(repo_path, "TMessagesProj/src/main/java/org/telegram/ui/Components/RLottieDrawable.java")
     _rlottie_norm = ""

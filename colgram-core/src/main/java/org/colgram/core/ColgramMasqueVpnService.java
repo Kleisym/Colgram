@@ -102,6 +102,7 @@ public final class ColgramMasqueVpnService extends VpnService {
     private static final long V2_BOOTSTRAP_DIAL_BUDGET_MS = 10_000L;
     private static final int V2_EDGE_DIAL_TIMEOUT_MS = 2_500;
     private static final long V2_POST_OPEN_PING_TIMEOUT_MS = 1_800L;
+    private static final long V2_POST_TUN_PING_TIMEOUT_MS = 3_500L;
     private static final long V2_PHASE1_RACE_BUDGET_MS = 4_500L;
     private static final long V2_PHASE2_RACE_BUDGET_MS = 3_600L;
     private static final long V2_INITIAL_HANDSHAKE_HEARTBEAT_MS = 8_000L;
@@ -2260,6 +2261,7 @@ public final class ColgramMasqueVpnService extends VpnService {
         Builder builder = new Builder().setSession("Colgram WARP").setMtu(1280)
                 .addAddress(ipV4, 32).addDnsServer("1.1.1.1").setBlocking(true);
         boolean v4EdgeExcluded = false;
+        boolean v4DefaultRouteAdded = false;
         boolean v6EdgeExcluded = false;
         boolean edgeIsIpv6 = false;
         boolean edgeOnUncapturedV6 = false;
@@ -2269,6 +2271,7 @@ public final class ColgramMasqueVpnService extends VpnService {
                 java.net.InetAddress edgeAddr = InetAddress.getByName(edgeIpStr);
                 if (edgeAddr instanceof java.net.Inet4Address) {
                     builder.addRoute("0.0.0.0", 0);
+                    v4DefaultRouteAdded = true;
                     if (android.os.Build.VERSION.SDK_INT >= 33) {
                         builder.excludeRoute(new android.net.IpPrefix(edgeAddr, 32));
                         v4EdgeExcluded = true;
@@ -2291,7 +2294,7 @@ public final class ColgramMasqueVpnService extends VpnService {
                 Log.w(TAG, "bootstrapV2 edge excludeRoute failed for " + edgeIpStr + ": " + ex.getMessage());
             }
         }
-        if (!v4EdgeExcluded) {
+        if (!v4DefaultRouteAdded) {
             builder.addRoute("0.0.0.0", 0);
         }
         if (v6Bytes != null && v6Bytes.length == 16) {
@@ -2374,7 +2377,7 @@ public final class ColgramMasqueVpnService extends VpnService {
             throw new IllegalStateException("Не удалось защитить сокет WARP от петли VPN");
         }
         // Verify carrier still answers H2 PING *through* the live tun0 route (catches any loop/drop instantly!).
-        boolean postTunPing = opened.verifyPostOpenPingBlocking(2_000L);
+        boolean postTunPing = opened.verifyPostOpenPingBlocking(V2_POST_TUN_PING_TIMEOUT_MS);
         Log.i(TAG, "bootstrapV2 established TUN mtu=1280 v4=" + ipV4.getHostAddress()
                 + " v6=" + (v6Bytes != null && v6Bytes.length == 16)
                 + " edge=" + opened.getEdgeIp() + ":" + opened.getEdgePort()

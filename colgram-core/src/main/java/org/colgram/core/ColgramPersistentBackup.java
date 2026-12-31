@@ -134,6 +134,7 @@ public final class ColgramPersistentBackup {
     private static volatile boolean persistedAutoBackupMetaLoaded = false;
     private static volatile SoftReference<CachedVaultDbGz> cachedVaultDbGzRef = null;
     private static final AtomicInteger VAULT_DB_GZIP_COUNT = new AtomicInteger(0);
+    private static final AtomicInteger consecutiveDeferredAutoBackups = new AtomicInteger(0);
     private static volatile boolean startupRestoreAttempted = false;
 
     private static final String[] SNAPSHOT_PREF_FILES = {
@@ -341,6 +342,20 @@ public final class ColgramPersistentBackup {
         startupRestoreAttempted = true;
         final Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
         if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            // Confirm fresh install via two cheap File.exists() checks; never block normal boots.
+            android.content.pm.ApplicationInfo ai = app.getApplicationInfo();
+            File spDir = (ai != null && ai.dataDir != null) ? new File(ai.dataDir, "shared_prefs") : null;
+            boolean freshInstall = spDir != null
+                    && !new File(spDir, "colgram_secure_config.xml").exists()
+                    && !new File(spDir, "userconfing.xml").exists();
+            if (freshInstall) {
+                try {
+                    java.util.concurrent.Future<Boolean> f = EXECUTOR.submit(() -> restorePrivateBackupIfFreshInstall(app));
+                    return f.get(3_000L, java.util.concurrent.TimeUnit.MILLISECONDS);
+                } catch (Throwable ignored) {
+                    return false;
+                }
+            }
             EXECUTOR.execute(() -> restorePrivateBackupIfFreshInstall(app));
             return false;
         }
@@ -450,6 +465,7 @@ public final class ColgramPersistentBackup {
     public static void scheduleAutoBackup(Context context) {
         if (context == null) return;
         final Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+        consecutiveDeferredAutoBackups.set(0);
         long delay = computeAutoBackupDelayMs(System.currentTimeMillis(), lastAutoBackupAtMs);
         scheduleAutoBackupTask(() -> runScheduledAutoBackup(app), delay);
     }
@@ -512,7 +528,20 @@ public final class ColgramPersistentBackup {
         }
         try {
             BackupResult r = backupPrivateSnapshot(app);
-            handleScheduledBackupOutcome(r, () -> runScheduledAutoBackup(app));
+            if (r != null && r.success) {
+                consecutiveDeferredAutoBackups.set(0);
+                handleScheduledBackupOutcome(r, () -> runScheduledAutoBackup(app));
+            } else if (r != null && ERROR_DEFERRED_POWER_THERMAL.equals(r.error)) {
+                int streak = consecutiveDeferredAutoBackups.incrementAndGet();
+                if (streak <= 1) {
+                    handleScheduledBackupOutcome(r, () -> runScheduledAutoBackup(app));
+                } else {
+                    long backoffMs = Math.min(60L * 60_000L, AUTO_BACKUP_DEFER_RETRY_MS * (1L << Math.min(3, streak - 1)));
+                    scheduleAutoBackupTask(() -> runScheduledAutoBackup(app), backoffMs);
+                }
+            } else {
+                handleScheduledBackupOutcome(r, () -> runScheduledAutoBackup(app));
+            }
         } catch (Throwable t) {
             Log.w(TAG, "Auto-backup error: " + t.getMessage());
         }

@@ -778,22 +778,24 @@ public final class ColgramStorageIndex {
                 }
                 bw.flush();
             }
-            if (file.exists()) {
-                //noinspection ResultOfMethodCallIgnored
-                file.delete();
-            }
             if (!tmp.renameTo(file)) {
-                try (FileInputStream in = new FileInputStream(tmp);
-                     FileOutputStream out = new FileOutputStream(file)) {
-                    byte[] buf = new byte[8192];
-                    int n;
-                    while ((n = in.read(buf)) > 0) {
-                        out.write(buf, 0, n);
-                    }
-                    out.flush();
+                if (file.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    file.delete();
                 }
-                //noinspection ResultOfMethodCallIgnored
-                tmp.delete();
+                if (!tmp.renameTo(file)) {
+                    try (FileInputStream in = new FileInputStream(tmp);
+                         FileOutputStream out = new FileOutputStream(file)) {
+                        byte[] buf = new byte[8192];
+                        int n;
+                        while ((n = in.read(buf)) > 0) {
+                            out.write(buf, 0, n);
+                        }
+                        out.flush();
+                    }
+                    //noinspection ResultOfMethodCallIgnored
+                    tmp.delete();
+                }
             }
         } catch (Throwable ignored) {
             //noinspection ResultOfMethodCallIgnored

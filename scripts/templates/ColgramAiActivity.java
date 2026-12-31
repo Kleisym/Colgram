@@ -724,6 +724,13 @@ public class ColgramAiActivity extends BaseFragment {
                             ColgramUiKit.showNotice(cbAct, R.drawable.msg_check_s, "Образец голоса подключён: " + dst.getName(), false);
                             refreshRow(voiceSampleRow);
                         });
+                    } else {
+                        try { dst.delete(); } catch (Throwable ignored) {}
+                        AndroidUtilities.runOnUIThread(() -> {
+                            Activity cbAct = getParentActivity();
+                            if (isFinishing() || cbAct == null || cbAct.isFinishing() || cbAct.isDestroyed()) return;
+                            ColgramUiKit.showNotice(cbAct, R.drawable.msg_info, "Файл слишком короткий или пустой", true);
+                        });
                     }
                 } catch (Throwable err) {
                     AndroidUtilities.runOnUIThread(() -> {

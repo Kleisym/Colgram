@@ -314,7 +314,7 @@ class Cg46PipelineNewsContractsTest(unittest.TestCase):
 
     def test_06_cellular_media_avatar_decode_concurrency(self):
         flo = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/messenger/FileLoadOperation.java")
-        flo_blk = _extract_block(flo, "boolean colgramWifi = ApplicationLoader.isConnectedToWiFi();", 4200)
+        flo_blk = _extract_block(flo, "boolean colgramWifi = ApplicationLoader.isConnectedToWiFi();", 5200)
         self.assertNotIn("maxDownloadRequests = isSmallOrThumbOrAvatar ? 2 : 3;", flo_blk)
         self.assertIn("if (isSmallOrThumbOrAvatar)", flo_blk)
         self.assertIn("maxDownloadRequests = 2;", flo_blk)
@@ -326,9 +326,13 @@ class Cg46PipelineNewsContractsTest(unittest.TestCase):
         self.assertIn("maxDownloadRequestsAnimation = 6;", flo_blk)
 
         fpq = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/messenger/FileLoaderPriorityQueue.java")
-        fpq_blk = _extract_block(fpq, "boolean colgramWifiQueue = ApplicationLoader.isConnectedToWiFi()", 400)
-        self.assertIn("? (type == TYPE_LARGE ? 4 : 8)", fpq_blk)
-        self.assertIn(": (type == TYPE_LARGE ? 2 : 4));", fpq_blk)
+        fpq_blk = _extract_block(fpq, "boolean colgramWifiQueue = ApplicationLoader.isConnectedToWiFi()", 600)
+        if "COLGRAM_CG84_SMALL_QUEUE_CAP = 1" in fpq_blk:
+            self.assertIn("? (type == TYPE_LARGE ? 4 : 12)", fpq_blk)
+            self.assertIn(": (type == TYPE_LARGE ? 2 : colgramCellSmall));", fpq_blk)
+        else:
+            self.assertIn("? (type == TYPE_LARGE ? 4 : 8)", fpq_blk)
+            self.assertIn(": (type == TYPE_LARGE ? 2 : 4));", fpq_blk)
 
         il = _read(TG_SRC / "TMessagesProj/src/main/java/org/telegram/messenger/ImageLoader.java")
         self.assertIn('new DispatchQueuePriority("cacheOutQueue", 3);', il)

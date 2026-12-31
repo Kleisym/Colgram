@@ -176,7 +176,7 @@ final class ColgramSubscriptionControls {
                 !org.colgram.core.ColgramHookHandler.shouldBypassFlagSecure()
         );
         if (sheet != null) {
-            sheet.setOnDismissListener(d -> input.setText(""));
+            ColgramUiKit.addOnDismissListener(sheet, d -> input.setText(""));
         }
     }
 

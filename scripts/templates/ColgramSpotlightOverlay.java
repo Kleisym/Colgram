@@ -404,9 +404,14 @@ public final class ColgramSpotlightOverlay extends FrameLayout {
         topRow.setGravity(Gravity.CENTER_VERTICAL);
         cardContainer.addView(topRow, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 6));
 
-        // CG68: Clean 32dp circular Koliti avatar directly inside card header with 1dp divider/accent rim
+        // CG68/CG84: Clean 32dp circular Koliti/Colgram avatar in card header (respects custom name/avatar & non-Koliti builds)
         ImageView kolitiAvatar = new ImageView(activity);
-        kolitiAvatar.setImageResource(R.drawable.koliti_avatar);
+        if (ColgramBuildFlags.KOLITI_ENABLED) {
+            ColgramAeroStyler.applyKolitiAvatar(kolitiAvatar);
+        } else {
+            kolitiAvatar.setImageResource(R.drawable.msg_info);
+            kolitiAvatar.setColorFilter(palette.accentPrimary, android.graphics.PorterDuff.Mode.SRC_IN);
+        }
         kolitiAvatar.setScaleType(ImageView.ScaleType.CENTER_CROP);
         android.graphics.drawable.GradientDrawable avatarBg = new android.graphics.drawable.GradientDrawable();
         avatarBg.setShape(android.graphics.drawable.GradientDrawable.OVAL);
@@ -425,7 +430,7 @@ public final class ColgramSpotlightOverlay extends FrameLayout {
         topRow.addView(kolitiAvatar, LayoutHelper.createLinear(32, 32, Gravity.CENTER_VERTICAL, 0, 0, 10, 0));
 
         stepPillView = new TextView(activity);
-        stepPillView.setText("Колити · шаг 1 из " + steps.size());
+        stepPillView.setText(resolveGuideBrandLabel() + " · шаг 1 из " + steps.size());
         stepPillView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f);
         stepPillView.setTypeface(AndroidUtilities.bold());
         stepPillView.setTextColor(palette.accentPrimary);
@@ -713,7 +718,7 @@ public final class ColgramSpotlightOverlay extends FrameLayout {
         int accent = resolveActiveAccent();
         int readableAccent = ColgramMenuChrome.resolveReadableAccent(accent, palette.cardElevated, 4.5);
 
-        stepPillView.setText("Колити · шаг " + (currentStepIndex + 1) + " из " + steps.size());
+        stepPillView.setText(resolveGuideBrandLabel() + " · шаг " + (currentStepIndex + 1) + " из " + steps.size());
         stepPillView.setTextColor(readableAccent);
 
         titleView.setText(step.title);
@@ -1535,6 +1540,14 @@ public final class ColgramSpotlightOverlay extends FrameLayout {
         arrowPaint.setColor(palette.cardElevated);
         canvas.drawPath(arrowPath, arrowPaint);
         canvas.drawPath(arrowStrokePath, arrowStrokePaint);
+    }
+
+    private static String resolveGuideBrandLabel() {
+        if (!ColgramBuildFlags.KOLITI_ENABLED) {
+            return "Гид Colgram";
+        }
+        String custom = org.colgram.core.ColgramDesignConfig.getKolitiCustomName();
+        return !TextUtils.isEmpty(custom) ? custom.trim() : "Колити";
     }
 
     private static int dp(float value) {

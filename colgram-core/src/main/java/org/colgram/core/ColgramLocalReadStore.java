@@ -1365,6 +1365,48 @@ public final class ColgramLocalReadStore {
         }
     }
 
+    public static int removeLocalMentionReadIds(
+            Context ctx, int account, long dialogId, java.util.Collection<Integer> ids) {
+        if (dialogId == 0L || ids == null || ids.isEmpty()) {
+            return 0;
+        }
+        if (ctx != null && !initialized) {
+            ensureInit(ctx);
+        }
+        int removed = 0;
+        synchronized (LOCK) {
+            ConcurrentHashMap<Long, TreeSet<Integer>> accMap = READ_MENTION_IDS.get(account);
+            if (accMap == null) {
+                return 0;
+            }
+            TreeSet<Integer> set = accMap.get(dialogId);
+            if (set == null || set.isEmpty()) {
+                return 0;
+            }
+            for (Integer mid : ids) {
+                if (mid != null && set.remove(mid)) {
+                    removed++;
+                }
+            }
+            if (removed > 0) {
+                if (set.isEmpty()) {
+                    accMap.remove(dialogId);
+                    if (accMap.isEmpty()) {
+                        READ_MENTION_IDS.remove(account);
+                    }
+                }
+                recomputeHasAnyPendingLocked();
+                String idsKey = mentionIdsPrefKey(account, dialogId);
+                if (set.isEmpty()) {
+                    stagePrefOpLocked(idsKey, PENDING_REMOVE);
+                } else {
+                    stagePrefOpLocked(idsKey, serializeMentionIdsLocked(set));
+                }
+            }
+        }
+        return removed;
+    }
+
     public static boolean clearMentionsIfCaughtUp(Context ctx, int account, long dialogId, int serverUnreadMentionsCount) {
         if (dialogId == 0L || serverUnreadMentionsCount > 0) {
             return false;

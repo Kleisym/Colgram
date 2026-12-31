@@ -152,9 +152,15 @@ def patch_phone_form(source):
 
 def patch_dialogs_wordmark(source):
     marker = 'actionBar.setTitle("Colgram", statusDrawable);'
-    if marker in source:
+    if marker in source or 'ColgramDesignConfig.getEffectiveHeaderTitle()' in source:
         return source
-    start = source.index('                logoDrawable = context.getResources().getDrawable(R.drawable.telegram_logo_2)')
-    end = source.index('                actionBar.setTitle(ssb, statusDrawable);', start)
-    end += len('                actionBar.setTitle(ssb, statusDrawable);')
+    start_needle = '                logoDrawable = context.getResources().getDrawable(R.drawable.telegram_logo_2)'
+    end_needle = '                actionBar.setTitle(ssb, statusDrawable);'
+    start = source.find(start_needle)
+    if start < 0:
+        return source
+    end = source.find(end_needle, start)
+    if end < 0:
+        return source
+    end += len(end_needle)
     return source[:start] + '                ' + marker + source[end:]

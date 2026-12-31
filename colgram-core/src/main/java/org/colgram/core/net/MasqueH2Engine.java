@@ -581,16 +581,53 @@ public final class MasqueH2Engine {
         INSTANCE.handleMediaDownloadStalled(dcId);
     }
 
+    private static final long BULK_CARRIER_FG_IDLE_CLOSE_CELL_MS = 90_000L;
+    private static final long BULK_CARRIER_FG_IDLE_CLOSE_WIFI_MS = 180_000L;
+    private volatile long lastWarmBulkRequestAtMs = 0L;
+
+    static long effectiveBulkIdleCloseMs(boolean cellular, boolean fgScreenOn) {
+        if (fgScreenOn) {
+            return cellular ? BULK_CARRIER_FG_IDLE_CLOSE_CELL_MS : BULK_CARRIER_FG_IDLE_CLOSE_WIFI_MS;
+        }
+        return cellular ? BULK_CARRIER_IDLE_CLOSE_CELL_MS : BULK_CARRIER_IDLE_CLOSE_WIFI_MS;
+    }
+
+    /** Proactively warms bulk carrier slot1 when opening sticker/emoji packs in foreground. */
+    public static void warmBulkCarrierIfForeground() {
+        INSTANCE.handleWarmBulkCarrierIfForeground();
+    }
+
+    private void handleWarmBulkCarrierIfForeground() {
+        try {
+            long now = MasqueTcpFlow.NetPacketCodec.nowMs();
+            if (now < slot1BypassUntilMs) return;
+            long prev = lastWarmBulkRequestAtMs;
+            if (prev > 0L && now >= prev && (now - prev) < 10_000L) return;
+            Context ctx = this.appContext;
+            if (ctx != null && org.colgram.core.ColgramPowerGuard.shouldThrottle(ctx)) return;
+            synchronized (stateLock) {
+                if (!running || !online || isSuspended() || !foreground || !screenOn) return;
+                if (isCarrierOpen(slot1) || slot1DialInFlight) return;
+                lastWarmBulkRequestAtMs = now;
+                slot1DemandAtMs = now;
+            }
+            triggerSlot1LazyDial();
+        } catch (Throwable ignored) {}
+    }
+
     private void handleMediaDownloadStalled(int dcId) {
         long now = MasqueTcpFlow.NetPacketCodec.nowMs();
+        MasqueH2Carrier c0 = slot0;
+        MasqueH2Carrier c1 = slot1;
+        if (!isCarrierOpen(c1) || !hasBulkFlowOnCarrier(c1)) {
+            return;
+        }
         long prev = slot1MediaStallLastAtMs;
         if (prev > 0L && now >= prev && (now - prev) > SLOT1_MEDIA_STALL_WINDOW_MS) {
             slot1MediaStallStreak.set(0);
         }
         slot1MediaStallLastAtMs = now;
         int streak = slot1MediaStallStreak.incrementAndGet();
-        MasqueH2Carrier c0 = slot0;
-        MasqueH2Carrier c1 = slot1;
         boolean slot0Healthy = isCarrierOpen(c0) && (c0.hasPostOpenRx() || hasRecentSlot0FlowRxWithin(15_000L));
         if (streak >= 2 && isCarrierOpen(c1) && slot0Healthy) {
             slot1MediaStallStreak.set(0);
@@ -598,6 +635,16 @@ public final class MasqueH2Engine {
             safeLog("slot=1 media stall dc=" + dcId + " streak=" + streak + " -> bypass to slot0 for 60s & rotate");
             handleForceRotateBulkCarrier("media-download-stall-dc" + dcId);
         }
+    }
+
+    private boolean hasBulkFlowOnCarrier(MasqueH2Carrier carrier) {
+        if (carrier == null) return false;
+        for (MasqueTcpFlow flow : tcpFlows.values()) {
+            if (flow != null && flow.getCarrier() == carrier) {
+                return true;
+            }
+        }
+        return false;
     }
 
     boolean isSlot1BypassedForMediaForTest(long nowMs) {
@@ -1440,7 +1487,7 @@ public final class MasqueH2Engine {
     }
 
     private long currentBulkIdleCloseMs() {
-        return cellular ? BULK_CARRIER_IDLE_CLOSE_CELL_MS : BULK_CARRIER_IDLE_CLOSE_WIFI_MS;
+        return effectiveBulkIdleCloseMs(cellular, foreground && screenOn);
     }
 
     private void applyKeepaliveTierToCarrier(MasqueH2Carrier carrier, long[] tier) {
@@ -1672,7 +1719,7 @@ public final class MasqueH2Engine {
                 toClose = c1;
             }
             slot1ConsecutiveUnhealthyCloses.incrementAndGet();
-            shouldRedial = running && online && !isSuspended() && hasAnyBulkFlow();
+            shouldRedial = running && online && !isSuspended() && now >= slot1BypassUntilMs && hasAnyBulkFlow();
         }
         if (toClose != null) {
             toClose.close("bulk-force-rotate:" + why);
@@ -2001,6 +2048,9 @@ public final class MasqueH2Engine {
                 boolean pingOk = false;
                 try {
                     long prePingBudget = Math.max(3_500L, Math.min(7_000L, (long) PER_MODE_DIAL_CAP_MS * 2L));
+                    if (cellular || getObservedPingRttMs() > 400L) {
+                        opened.setInitialRttHintMs(Math.max(500L, getObservedPingRttMs()));
+                    }
                     pingOk = opened.verifyPostOpenPingBlocking(prePingBudget);
                 } catch (Throwable ignored) {}
                 slot1PreVerified = true;

@@ -94,6 +94,9 @@ public class ColgramHookHandler {
             android.util.Log.w("ColgramHookHandler", "ColgramUnlimitedMemory restore failed", t);
         }
         try {
+            drainPersistentSpoolAsync();
+        } catch (Throwable ignored) {}
+        try {
             ColgramStorageSandbox.init(appContext);
         } catch (Throwable t) {
             android.util.Log.w("ColgramHookHandler", "ColgramStorageSandbox init failed", t);
@@ -1357,12 +1360,14 @@ public class ColgramHookHandler {
 
     /** Drains persisted overflow edit/media/profile tasks off-thread on startup or when queues go idle. */
     public static void drainPersistentSpoolAsync() {
+        if (appContext == null) return;
         File f = resolveSpoolFile();
         if (f == null || !f.isFile() || f.length() <= 0L) return;
         hookIoExecutor.execute(() -> drainPersistentSpoolSync(appContext, f.getParentFile()));
     }
 
     public static int drainPersistentSpoolSync(Context ctx, File spoolDir) {
+        if (ctx == null && spoolDir == null) return 0;
         if (!spoolDrainRunning.compareAndSet(false, true)) return 0;
         try {
             File dir = spoolDir != null ? spoolDir

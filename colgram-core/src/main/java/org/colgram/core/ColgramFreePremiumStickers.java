@@ -31,13 +31,18 @@ public final class ColgramFreePremiumStickers {
 
     public static final int MAX_STICKER_SIDE = 512;
     public static final long MAX_WEBP_BYTES = 512L * 1024L;
-    public static final long MAX_WEBM_BYTES = 256L * 1024L;
+    public static final long MAX_WEBM_BYTES = 255L * 1024L;
     public static final double MIN_VIDEO_DURATION_SEC = 0.1d;
     public static final double MAX_VIDEO_DURATION_SEC = 3.0d;
+    public static final long MAX_VIDEO_DURATION_MS = 2_950L;
     public static final double DEFAULT_VIDEO_DURATION_SEC = 2.0d;
     public static final long DOWNLOAD_WAIT_TIMEOUT_MS = 15_000L;
+    public static final long UPLOAD_WAIT_TIMEOUT_MS = 30_000L;
+    public static final long UPLOADED_DOC_CACHE_TTL_MS = 20L * 60L * 1000L;
+    public static final int UPLOADED_DOC_CACHE_MAX_ENTRIES = 64;
 
     public static final String CACHE_FILE_PREFIX = "colgram_free_sticker_";
+    public static final String CACHE_FILE_PREFIX_V3 = "colgram_free_sticker_v3_";
     public static final long CACHE_MAX_AGE_MS = 30L * 60L * 1000L;
     public static final int CACHE_MAX_FILES = 96;
     public static final int MAX_ALT_LENGTH = 16;
@@ -178,17 +183,17 @@ public final class ColgramFreePremiumStickers {
 
     /** Target upload MIME type accepted by Telegram servers for free borderless stickers. */
     public static String targetUploadMimeType(int sourceFormat) {
-        return sourceFormat == FORMAT_WEBM ? "video/webm" : "image/webp";
+        return (sourceFormat == FORMAT_WEBM || sourceFormat == FORMAT_TGS) ? "video/webm" : "image/webp";
     }
 
     /** Target filename attribute matching {@link #targetUploadMimeType(int)}. */
     public static String targetUploadFileName(int sourceFormat) {
-        return sourceFormat == FORMAT_WEBM ? "sticker.webm" : "sticker.webp";
+        return (sourceFormat == FORMAT_WEBM || sourceFormat == FORMAT_TGS) ? "sticker.webm" : "sticker.webp";
     }
 
     /** Target cache file extension matching {@link #targetUploadMimeType(int)}. */
     public static String targetUploadExtension(int sourceFormat) {
-        return sourceFormat == FORMAT_WEBM ? "webm" : "webp";
+        return (sourceFormat == FORMAT_WEBM || sourceFormat == FORMAT_TGS) ? "webm" : "webp";
     }
 
     /**
@@ -222,6 +227,60 @@ public final class ColgramFreePremiumStickers {
                 && height <= MAX_STICKER_SIDE
                 && fileBytes > 0L
                 && fileBytes <= MAX_WEBP_BYTES;
+    }
+
+    /**
+     * Returns {@code true} when an existing VP9 WEBM sticker satisfies Telegram's strict
+     * non-Premium video sticker constraints (one side 512, other <= 512, <= 3.0s, <= 255 KB).
+     */
+    public static boolean canReuseWebmBytesDirectly(int width, int height, double durationSec, long fileBytes) {
+        return width > 0
+                && height > 0
+                && width <= MAX_STICKER_SIDE
+                && height <= MAX_STICKER_SIDE
+                && (width == MAX_STICKER_SIDE || height == MAX_STICKER_SIDE)
+                && !Double.isNaN(durationSec)
+                && !Double.isInfinite(durationSec)
+                && durationSec > 0.0d
+                && durationSec <= MAX_VIDEO_DURATION_SEC
+                && fileBytes > 0L
+                && fileBytes <= MAX_WEBM_BYTES;
+    }
+
+    /**
+     * Returns {@code {targetFps, targetBitrateBps}} for adaptive VP9+alpha sticker encoding
+     * attempts {@code 0..3}, stepping down smoothly to stay strictly within 255 KB.
+     */
+    public static int[] selectWebmEncodePass(int attempt, int srcFps) {
+        int clampedSrc = Math.max(15, Math.min(30, srcFps > 0 ? srcFps : 30));
+        int targetFps;
+        int targetBitrate;
+        switch (attempt) {
+            case 0:
+                targetFps = 30;
+                targetBitrate = 520_000;
+                break;
+            case 1:
+                targetFps = 24;
+                targetBitrate = 340_000;
+                break;
+            case 2:
+                targetFps = 20;
+                targetBitrate = 220_000;
+                break;
+            default:
+                targetFps = 15;
+                targetBitrate = 140_000;
+                break;
+        }
+        return new int[]{Math.min(targetFps, clampedSrc), targetBitrate};
+    }
+
+    /** Builds a deterministic cache filename so repeat sends skip re-encoding. */
+    public static String buildDeterministicCacheFileName(long docId, String ext) {
+        long safeId = docId == Long.MIN_VALUE ? 0L : Math.abs(docId);
+        String safeExt = "webm".equalsIgnoreCase(ext) ? "webm" : "webp";
+        return CACHE_FILE_PREFIX_V3 + safeId + "." + safeExt;
     }
 
     /** Clamps WEBM video sticker duration into Telegram's accepted range {@code [0.1, 3.0]}. */

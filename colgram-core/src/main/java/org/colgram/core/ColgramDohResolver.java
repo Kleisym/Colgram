@@ -1038,8 +1038,10 @@ public final class ColgramDohResolver {
     /** Flushes DNS/AAAA caches, inflight lookups, IPv6 probe caches, and health state on network change. */
     public static void onNetworkChanged() {
         dohEpoch.incrementAndGet();
+        lastObservedRttMs = 0L;
         cache.clear();
         aaaaCache.clear();
+        staleAaaaCache.clear();
         for (java.util.concurrent.CompletableFuture<InetAddress[]> f : inflightLookups.values()) {
             f.complete(null);
         }

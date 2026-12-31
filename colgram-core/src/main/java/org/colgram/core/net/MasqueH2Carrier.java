@@ -173,6 +173,19 @@ public final class MasqueH2Carrier {
     private volatile long pingSentAtMs = 0L;
     private volatile boolean lastKnownForeground = true;
     private volatile boolean bulkCarrier = false;
+    private volatile long initialRttHintMs = 0L;
+
+    public void setInitialRttHintMs(long rttMs) {
+        this.initialRttHintMs = Math.max(0L, rttMs);
+    }
+
+    private long effectivePingTimeoutMs(boolean zeroRx, long txB) {
+        long measuredRtt = lastPingRttMs > 0L ? lastPingRttMs : initialRttHintMs;
+        boolean highRtt = measuredRtt > 400L;
+        return highRtt
+                ? Math.max(PING_TIMEOUT_MS, Math.min(10_000L, measuredRtt * 4L + 2_000L))
+                : (zeroRx && txB > 0L ? ZERO_RX_PING_TIMEOUT_MS : PING_TIMEOUT_MS);
+    }
     private volatile long lastPingRttMs = -1L;
     private volatile long customPingIntervalMs = 0L;
     private volatile int appliedTcpKeepIdleSec = -1;
@@ -640,6 +653,10 @@ public final class MasqueH2Carrier {
         long effectivePingTimeout = highRtt
                 ? Math.max(PING_TIMEOUT_MS, Math.min(10_000L, measuredRtt * 4L + 2_000L))
                 : (zeroRx && txB > 0L ? ZERO_RX_PING_TIMEOUT_MS : PING_TIMEOUT_MS);
+        if (measuredRtt <= 0L && initialRttHintMs > 400L) {
+            highRtt = true;
+            effectivePingTimeout = effectivePingTimeoutMs(zeroRx, txB);
+        }
         if (zeroRx && txB > 0L) {
             long txStart = firstTxAtMs.get();
             if (txStart == 0L) {
@@ -736,9 +753,10 @@ public final class MasqueH2Carrier {
         long pStart = pingSentAtMs;
         boolean zeroRx = !hasPostOpenRx();
         long txB = txBytes.get();
+        long effPingTimeout = effectivePingTimeoutMs(zeroRx, txB);
         if (zeroRx && txB > 0L) {
             if (pStart > 0L) {
-                long rem = (nowMs >= pStart) ? (ZERO_RX_PING_TIMEOUT_MS - (nowMs - pStart)) : ZERO_RX_PING_TIMEOUT_MS;
+                long rem = (nowMs >= pStart) ? (effPingTimeout - (nowMs - pStart)) : effPingTimeout;
                 minDelay = Math.min(minDelay, Math.max(100L, rem));
             } else {
                 long txStart = firstTxAtMs.get();
@@ -751,7 +769,7 @@ public final class MasqueH2Carrier {
         }
 
         if (pStart > 0L) {
-            long rem = (nowMs >= pStart) ? (PING_TIMEOUT_MS - (nowMs - pStart)) : PING_TIMEOUT_MS;
+            long rem = (nowMs >= pStart) ? (effPingTimeout - (nowMs - pStart)) : effPingTimeout;
             minDelay = Math.min(minDelay, Math.max(100L, rem));
             return minDelay;
         }

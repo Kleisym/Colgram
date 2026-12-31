@@ -471,8 +471,6 @@ public class ColgramDesignStudioActivity extends BaseFragment {
             try {
                 NotificationCenter.getGlobalInstance().postNotificationName(
                         NotificationCenter.didSetNewWallpapper);
-                NotificationCenter.getGlobalInstance().postNotificationName(
-                        NotificationCenter.didSetNewTheme, Theme.isCurrentThemeNight(), true, false);
             } catch (Throwable ignored) {}
             applyLiveDesignEverywhere(true);
             ColgramUiKit.showNotice(this, R.drawable.msg_check_s,
@@ -1367,7 +1365,7 @@ public class ColgramDesignStudioActivity extends BaseFragment {
                 listView.invalidate();
                 adapter.notifyItemRangeChanged(0, rowCount);
             }
-        }, Theme.key_windowBackgroundWhite));
+        }, Theme.key_windowBackgroundGray));
         return list;
     }
 

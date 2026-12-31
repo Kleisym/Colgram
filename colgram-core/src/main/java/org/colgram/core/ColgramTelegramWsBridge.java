@@ -165,8 +165,8 @@ public final class ColgramTelegramWsBridge {
     private static final long CELLULAR_MAX_DIAL_WALL_MS = 9_000L;
     private static final java.util.concurrent.ThreadPoolExecutor PONG_EXECUTOR =
             new java.util.concurrent.ThreadPoolExecutor(
-                    1, 1, 30L, java.util.concurrent.TimeUnit.SECONDS,
-                    new java.util.concurrent.ArrayBlockingQueue<>(8),
+                    2, 4, 30L, java.util.concurrent.TimeUnit.SECONDS,
+                    new java.util.concurrent.ArrayBlockingQueue<>(16),
                     r -> {
                         Thread t = new Thread(r, "colgram-ws-pong");
                         t.setDaemon(true);
@@ -751,10 +751,94 @@ public final class ColgramTelegramWsBridge {
     private static final AtomicLongArray lastSuccessAtByDc = new AtomicLongArray(DC_BUCKET_COUNT);
     private static final Semaphore[] dialSlotsByDc = createDcSemaphores();
     private static final AtomicInteger lastHandshakeRttMs = new AtomicInteger(-1);
+    private static final java.util.concurrent.atomic.AtomicLong lastHandshakeRttUpdatedAtMs = new java.util.concurrent.atomic.AtomicLong(0L);
+    private static final AtomicInteger lastWsPingRttMs = new AtomicInteger(-1);
+    private static final java.util.concurrent.atomic.AtomicLong lastWsPingRttUpdatedAtMs = new java.util.concurrent.atomic.AtomicLong(0L);
+    private static final long LIVE_RTT_FRESHNESS_MS = 60_000L;
+    private static final ConcurrentHashMap<Integer, Long> stickerPrewarmLastAtMs = new ConcurrentHashMap<>();
+    private static final long STICKER_PREWARM_DEBOUNCE_MS = 10_000L;
     private static volatile String lastWorkingEdgeLabel = "";
 
     public static int getLastHandshakeRttMs() {
         return lastHandshakeRttMs.get();
+    }
+
+    /**
+     * Returns an effective 1-RTT live latency estimate in ms (0 when unknown, stale,
+     * or when NetPulse V2 / overlay VPN is active instead of WSS).
+     */
+    public static long getEffectiveLiveRttMs() {
+        boolean bypassed = false;
+        try {
+            bypassed = ColgramDpiBypass.isNetPulseV2Active() || ColgramDpiBypass.isOverlayVpnActive();
+        } catch (Throwable ignored) {}
+        return getEffectiveLiveRttAtMs(poolNowMs(), bypassed);
+    }
+
+    static long getEffectiveLiveRttAtMs(long now, boolean bypassed) {
+        if (bypassed) {
+            return 0L;
+        }
+        int pingRtt = lastWsPingRttMs.get();
+        long pingAt = lastWsPingRttUpdatedAtMs.get();
+        if (pingRtt > 0 && pingAt > 0L && now >= pingAt && (now - pingAt) <= LIVE_RTT_FRESHNESS_MS) {
+            return pingRtt;
+        }
+        int hsRtt = lastHandshakeRttMs.get();
+        long hsAt = lastHandshakeRttUpdatedAtMs.get();
+        if (hsRtt > 0 && hsAt > 0L && now >= hsAt && (now - hsAt) <= LIVE_RTT_FRESHNESS_MS) {
+            // Full TCP + TLS 1.3 + HTTP 101 upgrade spans ~2.5-3 RTTs + TLS CPU.
+            return Math.max(1L, hsRtt / 3L);
+        }
+        return 0L;
+    }
+
+    static void recordHandshakeRttForTest(int rttMs, long updatedAtMs) {
+        lastHandshakeRttMs.set(rttMs);
+        lastHandshakeRttUpdatedAtMs.set(updatedAtMs);
+    }
+
+    static void resetRttTelemetry() {
+        lastHandshakeRttMs.set(-1);
+        lastHandshakeRttUpdatedAtMs.set(0L);
+        lastWsPingRttMs.set(-1);
+        lastWsPingRttUpdatedAtMs.set(0L);
+    }
+
+    public static void onNetworkChanged() {
+        resetRttTelemetry();
+        stickerPrewarmLastAtMs.clear();
+    }
+
+    /**
+     * On-demand burst warm for sticker/emoji pack opens without raising background hot-pool caps.
+     */
+    public static void prewarmMediaDcForStickerPack(int dcId) {
+        int norm = Obfuscated2FrameSplitter.normalizeDcId(dcId);
+        if (norm < 1 || norm > 5) return;
+        try {
+            if (ColgramDpiBypass.isNetPulseV2Active() || ColgramDpiBypass.isOverlayVpnActive()) {
+                return;
+            }
+            if (!ColgramDpiBypass.isBound() || ColgramTrafficSaver.isStrictDataSaverActive()) {
+                return;
+            }
+            if (!isForegroundActiveForPrewarm()
+                    || !isScreenInteractiveSafe(ColgramDpiBypass.resolveAppContext())) {
+                return;
+            }
+            long now = poolNowMs();
+            Long prev = stickerPrewarmLastAtMs.get(norm);
+            if (prev != null && now >= prev && (now - prev) < STICKER_PREWARM_DEBOUNCE_MS) {
+                return;
+            }
+            stickerPrewarmLastAtMs.put(norm, now);
+            lastActiveMediaNormDc = norm;
+            int deficit = Math.max(0, 2 - HOT_MEDIA_POOL.size(bucketFor(norm, true)));
+            if (deficit > 0) {
+                replenishHotPoolAsync(norm, true, deficit);
+            }
+        } catch (Throwable ignored) {}
     }
 
     public static int getPrewarmedTotalCount() {
@@ -927,9 +1011,23 @@ public final class ColgramTelegramWsBridge {
                 return;
             }
             PONG_EXECUTOR.execute(() -> {
+                boolean locked = false;
                 try {
-                    session.sendPong(ctrl, ctrlLen);
-                } catch (Throwable ignored) {}
+                    locked = session.writeLock.tryLock(150L, java.util.concurrent.TimeUnit.MILLISECONDS);
+                    if (!locked) {
+                        return;
+                    }
+                    byte[] safe = ctrl == null ? EMPTY_BYTES : ctrl;
+                    int clamped = Math.max(0, Math.min(ctrlLen, Math.min(safe.length, 125)));
+                    session.writeFrameLocked(0x8A, safe, 0, clamped, true);
+                } catch (IOException ioErr) {
+                    session.close();
+                } catch (Throwable ignored) {
+                } finally {
+                    if (locked) {
+                        session.writeLock.unlock();
+                    }
+                }
             });
         }
 
@@ -1763,6 +1861,8 @@ public final class ColgramTelegramWsBridge {
         l3HotDialerForTest = null;
         masqueDirectDialerForTest = null;
         lastCellularPrewarmRefreshAtMs = 0L;
+        resetRttTelemetry();
+        stickerPrewarmLastAtMs.clear();
         primaryMainDcId = 2;
         for (int i = 0; i < lastWorkingByDc.length(); i++) {
             lastWorkingByDc.set(i, null);
@@ -4273,6 +4373,7 @@ public final class ColgramTelegramWsBridge {
             int bucket = bucketFor(normDc, media);
             int rttMs = (int) Math.max(1L, Math.min(60_000L, (System.nanoTime() - startNs) / 1_000_000L));
             lastHandshakeRttMs.set(rttMs);
+            lastHandshakeRttUpdatedAtMs.set(poolNowMs());
             lastWorkingEdgeLabel = tcp.endpoint.toString();
             lastWorkingByDc.set(bucket, tcp.endpoint);
             lastSuccessAtByDc.set(bucket, poolNowMs());

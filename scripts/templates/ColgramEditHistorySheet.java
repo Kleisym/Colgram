@@ -1082,7 +1082,7 @@ public class ColgramEditHistorySheet {
                             null, iv, null, null, null, null, "Закрыть", false, false
                     );
                     if (previewSheet != null) {
-                        previewSheet.setOnDismissListener(d -> {
+                        ColgramUiKit.addOnDismissListener(previewSheet, d -> {
                             iv.setImageDrawable(null);
                             if (!bmp.isRecycled()) bmp.recycle();
                         });

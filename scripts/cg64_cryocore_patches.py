@@ -1010,11 +1010,14 @@ def _patch_rlottie_and_emoji(repo_path: str, eol_patch_fn=None) -> bool:
                 "    public static void createCacheGenQueue() {\n"
                 "        lottieCacheGenerateQueue = new DispatchQueue(\"cache generator queue\");\n"
                 "    }",
+                "                // COLGRAM_CG64_CRYOCORE_RLOTTIE_BG_PRIO = 1\n"
+                "                lottieCacheGenerateQueue = new DispatchQueue(\"cache generator queue\", true, android.os.Process.THREAD_PRIORITY_BACKGROUND);",
             ],
             "                // COLGRAM_CG64_CRYOCORE_RLOTTIE_BG_PRIO = 1\n"
-            "                lottieCacheGenerateQueue = new DispatchQueue(\"cache generator queue\", true, android.os.Process.THREAD_PRIORITY_BACKGROUND);",
-            "RLottieDrawable lottieCacheGenerateQueue THREAD_PRIORITY_BACKGROUND (CG64)",
-            marker="COLGRAM_CG64_CRYOCORE_RLOTTIE_BG_PRIO = 1",
+            "                // COLGRAM_CG84_RLOTTIE_CACHE_PRIO = 1\n"
+            "                lottieCacheGenerateQueue = new DispatchQueue(\"cache generator queue\", true, android.os.Process.THREAD_PRIORITY_DEFAULT + 4);",
+            "RLottieDrawable lottieCacheGenerateQueue THREAD_PRIORITY_DEFAULT + 4 (CG64/CG84)",
+            marker="COLGRAM_CG84_RLOTTIE_CACHE_PRIO = 1",
             eol_patch_fn=eol_patch_fn,
         )
 

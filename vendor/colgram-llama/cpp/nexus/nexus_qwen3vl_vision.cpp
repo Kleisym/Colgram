@@ -36,9 +36,14 @@ void smart_resize(int w, int h, int factor, int64_t min_px, int64_t max_px, int&
     int h_bar = std::max(factor, static_cast<int>(std::llround(static_cast<double>(h) / factor)) * factor);
     int w_bar = std::max(factor, static_cast<int>(std::llround(static_cast<double>(w) / factor)) * factor);
     if (static_cast<int64_t>(h_bar) * w_bar > max_px) {
-        const double beta = std::sqrt(static_cast<double>(h) * w / static_cast<double>(max_px));
-        h_bar = std::max(factor, static_cast<int>(std::floor(h / beta / factor)) * factor);
-        w_bar = std::max(factor, static_cast<int>(std::floor(w / beta / factor)) * factor);
+        const double beta = std::sqrt((static_cast<double>(h_bar) * w_bar) / static_cast<double>(max_px));
+        h_bar = std::max(factor, static_cast<int>(std::floor(h_bar / beta / factor)) * factor);
+        w_bar = std::max(factor, static_cast<int>(std::floor(w_bar / beta / factor)) * factor);
+        while (static_cast<int64_t>(h_bar) * w_bar > max_px && (w_bar > factor || h_bar > factor)) {
+            if (w_bar >= h_bar && w_bar > factor) w_bar -= factor;
+            else if (h_bar > factor) h_bar -= factor;
+            else break;
+        }
     } else if (static_cast<int64_t>(h_bar) * w_bar < min_px) {
         const double beta = std::sqrt(static_cast<double>(min_px) / (static_cast<double>(h) * w));
         h_bar = std::max(factor, static_cast<int>(std::ceil(h * beta / factor)) * factor);
@@ -190,7 +195,8 @@ bool NexusQwen3VlVision::load(const std::string& path, std::string* err) {
         for (int c = 0; c < 3; ++c) { double s = 0.5; v->arr[c].as_f64(s); img_std_[c] = static_cast<float>(s); }
     }
 
-    if (n_embd_ == 0 || n_head_ == 0 || n_layer_ == 0 || proj_dim_ == 0) {
+    if (n_embd_ == 0 || n_head_ == 0 || n_layer_ == 0 || proj_dim_ == 0
+            || patch_size_ == 0 || merge_size_ == 0) {
         if (err) *err = "Invalid vision GGUF hyperparams";
         unload();
         return false;
@@ -216,6 +222,11 @@ bool NexusQwen3VlVision::load(const std::string& path, std::string* err) {
     const auto* pos_info = gguf_.find_tensor("v.position_embd.weight");
     if (pos_info && pos_info->dims.size() >= 2) {
         pos_grid_ = static_cast<uint32_t>(std::llround(std::sqrt(static_cast<double>(pos_info->dims[1]))));
+    }
+    if (pos_grid_ == 0) {
+        if (err) *err = "Invalid vision pos_grid_";
+        unload();
+        return false;
     }
 
     read_f32_vec("v.post_ln.weight", post_ln_w_, false);

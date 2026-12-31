@@ -412,9 +412,15 @@ class TrackBContractsTest(unittest.TestCase):
                 self.assertEqual(ms_text.count('database.executeFast("PRAGMA secure_delete = ON")'), 2)
 
             dqp_text = patched_text("TMessagesProj/src/main/java/org/telegram/DispatchQueuePriority.java")
-            self.assertIn("THREAD_PRIORITY_BACKGROUND", dqp_text)
+            if "COLGRAM_CG84_DQP_PRIO = 1" in dqp_text:
+                self.assertIn("THREAD_PRIORITY_DEFAULT + 2", dqp_text)
+            else:
+                self.assertIn("THREAD_PRIORITY_BACKGROUND", dqp_text)
             rl_text = patched_text("TMessagesProj/src/main/java/org/telegram/ui/Components/RLottieDrawable.java")
-            self.assertGreaterEqual(rl_text.count("THREAD_PRIORITY_BACKGROUND"), 2)
+            if "COLGRAM_CG84_RLOTTIE_POOLS_FAST = 1" in rl_text:
+                self.assertGreaterEqual(rl_text.count("THREAD_PRIORITY_DEFAULT + 2"), 2)
+            else:
+                self.assertGreaterEqual(rl_text.count("THREAD_PRIORITY_BACKGROUND"), 2)
             self.assertIn("lottieCacheGenerateQueue", rl_text)
             afd_text = patched_text("TMessagesProj/src/main/java/org/telegram/ui/Components/AnimatedFileDrawable.java")
             self.assertIn("THREAD_PRIORITY_BACKGROUND", afd_text)

@@ -259,8 +259,12 @@ class Cg30PerfBatteryContractsTest(unittest.TestCase):
 
         fpq = _read(repo_root / "TMessagesProj/src/main/java/org/telegram/messenger/FileLoaderPriorityQueue.java")
         self.assertIn("(ApplicationLoader.isConnectedToWiFi() ? 10 : 16)", fpq)
-        self.assertIn("? (type == TYPE_LARGE ? 4 : 8)", fpq)
-        self.assertIn(": (type == TYPE_LARGE ? 2 : 4));", fpq)
+        if "COLGRAM_CG84_SMALL_QUEUE_CAP = 1" in fpq:
+            self.assertIn("? (type == TYPE_LARGE ? 4 : 12)", fpq)
+            self.assertIn(": (type == TYPE_LARGE ? 2 : colgramCellSmall));", fpq)
+        else:
+            self.assertIn("? (type == TYPE_LARGE ? 4 : 8)", fpq)
+            self.assertIn(": (type == TYPE_LARGE ? 2 : 4));", fpq)
 
         il = _read(repo_root / "TMessagesProj/src/main/java/org/telegram/messenger/ImageLoader.java")
         self.assertIn('new DispatchQueuePriority("cacheOutQueue", 3)', il)
@@ -273,8 +277,12 @@ class Cg30PerfBatteryContractsTest(unittest.TestCase):
         ae = _read(repo_root / "TMessagesProj/src/main/java/org/telegram/ui/Components/AnimatedEmojiDrawable.java")
         proc_db = ae.split("private void processDatabaseResult(", 1)[1].split("private void loadFromServer(", 1)[0]
         load_srv = ae.split("private void loadFromServer(", 1)[1].split("private void putToStorage(", 1)[0]
-        self.assertIn("NotificationCenter.getInstance(currentAccount).doOnIdle(", proc_db)
-        self.assertGreaterEqual(load_srv.count("NotificationCenter.getInstance(currentAccount).doOnIdle("), 2)
+        if "COLGRAM_CG84_EMOJI_FETCH_NO_IDLE = 1" in ae:
+            self.assertIn("AndroidUtilities.runOnUIThread(() -> processDocumentsAndLoadMore(documents, loadFromServerIds));", proc_db)
+            self.assertGreaterEqual(load_srv.count("AndroidUtilities.runOnUIThread(() -> {"), 2)
+        else:
+            self.assertIn("NotificationCenter.getInstance(currentAccount).doOnIdle(", proc_db)
+            self.assertGreaterEqual(load_srv.count("NotificationCenter.getInstance(currentAccount).doOnIdle("), 2)
 
     def _run_all_four_scripts(self, repo_root: Path, patch_eol) -> None:
         noop_pf = _make_noop_patch_file()

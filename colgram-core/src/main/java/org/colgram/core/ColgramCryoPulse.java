@@ -184,6 +184,10 @@ public final class ColgramCryoPulse {
     private static volatile CryoSnapshot currentSnapshot = DEFAULT_SNAPSHOT;
     private static final AtomicBoolean busInitialized = new AtomicBoolean(false);
     private static final AtomicBoolean osReceiverRegistered = new AtomicBoolean(false);
+
+    public static boolean isReceiverRegistered() {
+        return osReceiverRegistered.get();
+    }
     private static final AtomicBoolean thermalListenerRegistered = new AtomicBoolean(false);
     private static final AtomicBoolean networkCallbackRegistered = new AtomicBoolean(false);
     private static volatile BroadcastReceiver mainOsReceiver;

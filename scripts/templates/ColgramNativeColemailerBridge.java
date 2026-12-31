@@ -6076,6 +6076,12 @@ public final class ColgramNativeColemailerBridge {
                             return;
                         }
                         decrementServerUnreadMentions(account, dialogId, chunk.size());
+                        // CG84: Remove server-cleared spam mention IDs from local read store so
+                        // subsequent genuine human @ mentions are never double-subtracted.
+                        try {
+                            org.colgram.core.ColgramLocalReadStore.removeLocalMentionReadIds(
+                                    ApplicationLoader.applicationContext, account, dialogId, chunk);
+                        } catch (Throwable ignored) {}
                         ColgramColemailerEngine.getInstance().recordPingRpc(dialogId, "read_contents", true, "ids=" + chunk.size());
                         // CG68: Advance account PTS immediately so next outgoing send does not trigger a PTS hole ("Updating").
                         if (response instanceof TLRPC.TL_messages_affectedMessages) {

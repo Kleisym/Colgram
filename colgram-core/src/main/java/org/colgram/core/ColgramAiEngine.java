@@ -936,6 +936,8 @@ public final class ColgramAiEngine {
                     boolean unloadBg = pendingUnloadAfterBgGen.compareAndSet(true, false);
                     if (unloadNow || unloadBg) {
                         unloadModelAsync();
+                    } else if (modelLoaded && requestSeq.get() == myReqId) {
+                        scheduleIdleUnload(safeCtx);
                     }
                 }
             }

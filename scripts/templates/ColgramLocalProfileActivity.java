@@ -619,7 +619,7 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
                 true, false
         );
         if (sheetRef[0] != null) {
-            sheetRef[0].setOnDismissListener(d -> {
+            ColgramUiKit.addOnDismissListener(sheetRef[0], d -> {
                 pendingCatalogRefresh = null;
                 recycleOfflineDrawablesInTree(gridHost);
             });
@@ -1361,7 +1361,7 @@ public class ColgramLocalProfileActivity extends BaseFragment implements Notific
                 true, false
         );
         if (sheet != null) {
-            sheet.setOnDismissListener(d -> {
+            ColgramUiKit.addOnDismissListener(sheet, d -> {
                 sheetDismissed[0] = true;
                 pendingCatalogRefresh = null;
                 pendingStickersRefresh = null;
