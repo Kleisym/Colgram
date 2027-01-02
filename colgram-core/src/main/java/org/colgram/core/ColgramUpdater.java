@@ -819,6 +819,10 @@ public class ColgramUpdater {
         return ColgramUpdatePolicy.extractSha256FromText(text);
     }
 
+    public static String extractSha256FromText(String text, String assetName) {
+        return ColgramUpdatePolicy.extractSha256FromText(text, assetName);
+    }
+
     public static String sha256Hex(byte[] data) {
         return ColgramUpdatePolicy.sha256Hex(data);
     }
