@@ -4527,7 +4527,7 @@ public final class ColgramAiSheet {
         addInfoSpecRow(specCard, "Язык диалога", "ru".equalsIgnoreCase(detectedUserLang) ? "Русский (RU)" : "English (EN)", true);
         String nexusStats = ColgramAiEngine.getInstance().getNexusStatusSummary();
         if (!TextUtils.isEmpty(nexusStats)) {
-            addInfoSpecRow(specCard, "NEXUS v40", nexusStats, true);
+            addInfoSpecRow(specCard, "NEXUS v59", nexusStats, true);
         }
         addInfoSpecRow(specCard, "Движок CPU", nativeCpu, false);
         box.addView(specCard, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 0, 0, 14));
@@ -4859,6 +4859,11 @@ public final class ColgramAiSheet {
             return;
         }
 
+        // In Max Anonymity mode, hard-block Android cloud SpeechRecognizer and stay strictly on offline recording.
+        if (org.colgram.core.ColgramConfig.isMaxAnonymityEnabled()) {
+            toggleDirectVoiceRecording(act);
+            return;
+        }
         if (SpeechRecognizer.isRecognitionAvailable(act)) {
             startLiveSpeechRecognition(act);
             return;
@@ -4868,6 +4873,7 @@ public final class ColgramAiSheet {
             Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
             intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
             intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ru".equals(detectedUserLang) ? "ru-RU" : "en-US");
+            intent.putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true);
             intent.putExtra(RecognizerIntent.EXTRA_PROMPT, "Говорите с Koliti…");
             if (intent.resolveActivity(act.getPackageManager()) != null) {
                 ColgramAiActivity.pendingSheetForVoice = this;
@@ -4880,6 +4886,10 @@ public final class ColgramAiSheet {
     }
 
     private void startLiveSpeechRecognition(Activity act) {
+        if (org.colgram.core.ColgramConfig.isMaxAnonymityEnabled()) {
+            toggleDirectVoiceRecording(act);
+            return;
+        }
         try {
             stopVoiceRecognition();
             speechRecognizer = SpeechRecognizer.createSpeechRecognizer(act);
@@ -4890,6 +4900,7 @@ public final class ColgramAiSheet {
             Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
             intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
             intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ru".equals(detectedUserLang) ? "ru-RU" : "en-US");
+            intent.putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true);
             intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
             intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1);
 

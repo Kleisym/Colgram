@@ -1,8 +1,9 @@
 /*
- * Pure-NEXUS v40.0 CHRONOS Extended Quantized GEMM/GEMV, Pre-Quantized Activations,
- * Zero-RAM Gate-First Sparse SwiGLU, Non-Temporal Prefetch & Q6_K HEAD v2 Certified Top-K
+ * Pure-NEXUS v59.0 FRONTIER Extended Quantized GEMM/GEMV, Pre-Quantized Activations,
+ * Zero-RAM Gate-First Sparse SwiGLU, Non-Temporal Prefetch, Runtime I8MM & Q6_K HEAD v2
  */
 
+#include "nexus_c_api.h"
 #include "nexus_gemm_ext.hpp"
 #include "nexus_io_portable.hpp"
 
@@ -21,6 +22,43 @@
   #include <arm_neon.h>
 #endif
 
+#if defined(NEXUS_ENABLE_I8MM_KERNELS) && defined(NXO_NEON)
+namespace nexus::qisa {
+void pack_act_q8_soa_i8mm(
+    const int8_t* x_qs, const float* x_d, const int32_t* x_sum_q,
+    uint32_t nb, uint32_t M,
+    int8_t* out_b, float* out_d, int32_t* out_corr) noexcept;
+void pack_act_q8k_soa_i8mm(
+    const int8_t* x_qs, const float* x_d, const int16_t* x_bsums,
+    uint32_t nb, uint32_t M,
+    int8_t* out_b, float* out_d, int16_t* out_bs) noexcept;
+void gemm_q4_0_packed_range_i8mm(
+    const uint8_t* w_q, uint64_t row_bytes, uint32_t nb,
+    const int8_t* b_packed, const float* d_pairs, const int32_t* c_pairs,
+    uint32_t M, uint32_t rows, float* y_f32, uint32_t r_beg, uint32_t r_end) noexcept;
+void gemm_q8_0_packed_range_i8mm(
+    const uint8_t* w_q, uint64_t row_bytes, uint32_t nb,
+    const int8_t* b_packed, const float* d_pairs,
+    uint32_t M, uint32_t rows, float* y_f32, uint32_t r_beg, uint32_t r_end) noexcept;
+void gemm_q4_k_packed_range_i8mm(
+    const uint8_t* w_q, uint64_t row_bytes, uint32_t nb,
+    const int8_t* b_packed, const float* d_pairs, const int16_t* bs_pairs,
+    uint32_t M, uint32_t rows, float* y_f32, uint32_t r_beg, uint32_t r_end) noexcept;
+void gemm_q5_k_packed_range_i8mm(
+    const uint8_t* w_q, uint64_t row_bytes, uint32_t nb,
+    const int8_t* b_packed, const float* d_pairs, const int16_t* bs_pairs,
+    uint32_t M, uint32_t rows, float* y_f32, uint32_t r_beg, uint32_t r_end) noexcept;
+void gemm_q6_k_packed_range_i8mm(
+    const uint8_t* w_q, uint64_t row_bytes, uint32_t nb,
+    const int8_t* b_packed, const float* d_pairs, const int16_t* bs_pairs,
+    uint32_t M, uint32_t rows, float* y_f32, uint32_t r_beg, uint32_t r_end) noexcept;
+void gemm_iq4_xs_packed_range_i8mm(
+    const uint8_t* w_q, uint64_t row_bytes, uint32_t nb,
+    const int8_t* b_packed, const float* d_pairs,
+    uint32_t M, uint32_t rows, float* y_f32, uint32_t r_beg, uint32_t r_end) noexcept;
+}  // namespace nexus::qisa
+#endif
+
 namespace nexus::ops {
 namespace {
 
@@ -28,6 +66,18 @@ thread_local ActQ8_0Buf g_tl_matmul_q8;
 thread_local ActQ8_KBuf g_tl_matmul_q8k;
 thread_local ActQ8_0Buf g_tl_swiglu_q8;
 thread_local ActQ8_KBuf g_tl_swiglu_q8k;
+#if defined(NEXUS_ENABLE_I8MM_KERNELS) && defined(NXO_NEON)
+thread_local std::vector<int8_t>  g_tl_i8mm_b;
+thread_local std::vector<float>   g_tl_i8mm_d;
+thread_local std::vector<int32_t> g_tl_i8mm_c;
+thread_local std::vector<int16_t> g_tl_i8mm_bs;
+thread_local std::vector<int32_t> g_tl_i8mm_sumq;
+thread_local std::vector<int8_t>  g_tl_i8mm_kqs;
+thread_local std::vector<float>   g_tl_i8mm_kd;
+thread_local std::vector<int16_t> g_tl_i8mm_kbs;
+thread_local std::vector<float>   g_tl_i8mm_gate_tmp;
+thread_local std::vector<float>   g_tl_i8mm_up_tmp;
+#endif
 thread_local std::vector<float> g_tl_conv_out;
 thread_local std::vector<float> g_tl_gdn_o_all;
 thread_local std::vector<float> g_tl_gdn_q_blk;
@@ -3902,6 +3952,87 @@ bool matmul_prequant(
     }
 
     const uint8_t* wbase = static_cast<const uint8_t*>(w);
+#if defined(NEXUS_ENABLE_I8MM_KERNELS) && defined(NXO_NEON)
+    if (M >= 2u && nexus_isa_has_i8mm() != 0) {
+        auto& pool_i8 = nexus::io::nexus_global_spin_pool();
+        if ((qtype == QT_Q4_0 || qtype == QT_Q8_0) && use_q8 != nullptr) {
+            const uint32_t nb = use_q8->nb;
+            const uint32_t n_pairs = (M + 1u) / 2u;
+            const size_t np_tot = static_cast<size_t>(nb) * n_pairs;
+            g_tl_i8mm_b.resize(np_tot * 64u);
+            g_tl_i8mm_d.resize(np_tot * 2u);
+            const int32_t* x_sum_q_ptr = nullptr;
+            if (qtype == QT_Q4_0) {
+                g_tl_i8mm_c.resize(np_tot * 2u);
+                g_tl_i8mm_sumq.resize(use_q8->sum_q8.size());
+                for (size_t i = 0; i < use_q8->sum_q8.size(); ++i) {
+                    g_tl_i8mm_sumq[i] = use_q8->sum_q8[i] >> 3;
+                }
+                x_sum_q_ptr = g_tl_i8mm_sumq.data();
+            }
+            nexus::qisa::pack_act_q8_soa_i8mm(
+                use_q8->qs.data(), use_q8->d.data(), x_sum_q_ptr, nb, M,
+                g_tl_i8mm_b.data(), g_tl_i8mm_d.data(),
+                (qtype == QT_Q4_0) ? g_tl_i8mm_c.data() : nullptr);
+            const uint32_t tile = (rows >= 65536u) ? 256u : 32u;
+            pool_i8.parallel_for_dynamic(rows, tile, [&](int32_t, uint32_t rb_i, uint32_t re_i) {
+                if (qtype == QT_Q4_0) {
+                    nexus::qisa::gemm_q4_0_packed_range_i8mm(
+                        wbase, rb, nb, g_tl_i8mm_b.data(), g_tl_i8mm_d.data(), g_tl_i8mm_c.data(),
+                        M, rows, y_f32, rb_i, re_i);
+                } else {
+                    nexus::qisa::gemm_q8_0_packed_range_i8mm(
+                        wbase, rb, nb, g_tl_i8mm_b.data(), g_tl_i8mm_d.data(),
+                        M, rows, y_f32, rb_i, re_i);
+                }
+            });
+            return true;
+        }
+        if ((qtype == QT_Q4_K || qtype == QT_Q5_K || qtype == QT_Q6_K || qtype == QT_IQ4_XS) && use_q8k != nullptr) {
+            const uint32_t nb = use_q8k->nb;
+            const size_t mb = static_cast<size_t>(M) * nb;
+            const bool need_bs = (qtype == QT_Q4_K || qtype == QT_Q5_K);
+            g_tl_i8mm_kqs.resize(mb * 256u);
+            g_tl_i8mm_kd.resize(mb);
+            if (need_bs) g_tl_i8mm_kbs.resize(mb * 16u);
+            for (size_t i = 0; i < mb; ++i) {
+                const ActQ8_KBlock& blk = use_q8k->blocks[i];
+                std::memcpy(g_tl_i8mm_kqs.data() + i * 256u, blk.qs, 256u);
+                g_tl_i8mm_kd[i] = blk.d;
+                if (need_bs) std::memcpy(g_tl_i8mm_kbs.data() + i * 16u, blk.bsums, 16u * sizeof(int16_t));
+            }
+            const uint32_t n_pairs = (M + 1u) / 2u;
+            const size_t np_tot = static_cast<size_t>(nb) * n_pairs;
+            g_tl_i8mm_b.resize(np_tot * 512u);
+            g_tl_i8mm_d.resize(np_tot * 2u);
+            if (need_bs) g_tl_i8mm_bs.resize(np_tot * 32u);
+            nexus::qisa::pack_act_q8k_soa_i8mm(
+                g_tl_i8mm_kqs.data(), g_tl_i8mm_kd.data(), need_bs ? g_tl_i8mm_kbs.data() : nullptr,
+                nb, M, g_tl_i8mm_b.data(), g_tl_i8mm_d.data(), need_bs ? g_tl_i8mm_bs.data() : nullptr);
+            const uint32_t tile = (rows >= 65536u) ? 256u : 32u;
+            pool_i8.parallel_for_dynamic(rows, tile, [&](int32_t, uint32_t rb_i, uint32_t re_i) {
+                if (qtype == QT_Q4_K) {
+                    nexus::qisa::gemm_q4_k_packed_range_i8mm(
+                        wbase, rb, nb, g_tl_i8mm_b.data(), g_tl_i8mm_d.data(), g_tl_i8mm_bs.data(),
+                        M, rows, y_f32, rb_i, re_i);
+                } else if (qtype == QT_Q5_K) {
+                    nexus::qisa::gemm_q5_k_packed_range_i8mm(
+                        wbase, rb, nb, g_tl_i8mm_b.data(), g_tl_i8mm_d.data(), g_tl_i8mm_bs.data(),
+                        M, rows, y_f32, rb_i, re_i);
+                } else if (qtype == QT_Q6_K) {
+                    nexus::qisa::gemm_q6_k_packed_range_i8mm(
+                        wbase, rb, nb, g_tl_i8mm_b.data(), g_tl_i8mm_d.data(), nullptr,
+                        M, rows, y_f32, rb_i, re_i);
+                } else {
+                    nexus::qisa::gemm_iq4_xs_packed_range_i8mm(
+                        wbase, rb, nb, g_tl_i8mm_b.data(), g_tl_i8mm_d.data(),
+                        M, rows, y_f32, rb_i, re_i);
+                }
+            });
+            return true;
+        }
+    }
+#endif
     const PackedActQ8_K* use_packed_q8k = nullptr;
     if (M >= 2u && (qtype == QT_Q2_K || qtype == QT_Q3_K || qtype == QT_Q4_K)) {
         pack_act_q8_k_block_major(*use_q8k, use_q8k->packed);
@@ -4151,6 +4282,26 @@ bool fused_gate_up_swiglu(
 
     const uint8_t* wg = static_cast<const uint8_t*>(w_gate);
     const uint8_t* wu = static_cast<const uint8_t*>(w_up);
+#if defined(NEXUS_ENABLE_I8MM_KERNELS) && defined(NXO_NEON)
+    if (M >= 2u && nexus_isa_has_i8mm() != 0) {
+        const bool same_q8 = (qtype_gate == QT_Q4_0 || qtype_gate == QT_Q8_0)
+                && (qtype_up == QT_Q4_0 || qtype_up == QT_Q8_0) && use_q8 != nullptr;
+        const bool same_qk = (qtype_gate == QT_Q4_K || qtype_gate == QT_Q5_K || qtype_gate == QT_Q6_K || qtype_gate == QT_IQ4_XS)
+                && (qtype_up == QT_Q4_K || qtype_up == QT_Q5_K || qtype_up == QT_Q6_K || qtype_up == QT_IQ4_XS) && use_q8k != nullptr;
+        if (same_q8 || same_qk) {
+            const size_t total_mh = static_cast<size_t>(M) * inter;
+            g_tl_i8mm_gate_tmp.resize(total_mh);
+            g_tl_i8mm_up_tmp.resize(total_mh);
+            if (matmul_prequant(qtype_gate, w_gate, inter, hidden, x_f32, use_q8, use_q8k, g_tl_i8mm_gate_tmp.data(), M)
+                    && matmul_prequant(qtype_up, w_up, inter, hidden, x_f32, use_q8, use_q8k, g_tl_i8mm_up_tmp.data(), M)) {
+                for (size_t i = 0; i < total_mh; ++i) {
+                    h_out[i] = fast_silu(g_tl_i8mm_gate_tmp[i]) * g_tl_i8mm_up_tmp[i];
+                }
+                return true;
+            }
+        }
+    }
+#endif
     const PackedActQ8_K* use_packed_q8k = nullptr;
     if (M >= 2u && (qtype_gate == QT_Q2_K || qtype_gate == QT_Q3_K)
             && (qtype_up == QT_Q2_K || qtype_up == QT_Q3_K)) {
@@ -4166,8 +4317,8 @@ bool fused_gate_up_swiglu(
                 const int32_t* xs8 = use_q8->sum_q8.data();
                 const int8_t* xq = use_q8->qs.data();
                 // Zero-RAM Gate-First Activation-Sparse SwiGLU (Q4_0 M=1 decode):
-                // Evaluate W_gate first; skip W_up rows where |silu(g)| <= 0.02f!
-                static constexpr float kGateSparseEps = 0.02f;
+                // Evaluate W_gate first; skip W_up rows where |silu(g)| <= 1e-4f!
+                static constexpr float kGateSparseEps = 1e-4f;
                 for (; r + 4u <= r_end; r += 4u) {
                     const uint8_t* pg0 = wg + static_cast<size_t>(r) * rbg;
                     const uint8_t* pu0 = wu + static_cast<size_t>(r) * rbu;
@@ -4249,7 +4400,7 @@ bool fused_gate_up_swiglu(
         } else if (M == 1u && qtype_gate == QT_Q2_K && qtype_up == QT_Q2_K) {
             const uint32_t nb = use_q8k->nb;
             const ActQ8_KBlock* xk = use_q8k->blocks.data();
-            static constexpr float kGateSparseEps = 0.02f;
+            static constexpr float kGateSparseEps = 1e-4f;
             for (; r + 4u <= r_end; r += 4u) {
                 const uint8_t* pg0 = wg + static_cast<size_t>(r) * rbg;
                 const uint8_t* pu0 = wu + static_cast<size_t>(r) * rbu;
@@ -4285,7 +4436,7 @@ bool fused_gate_up_swiglu(
         } else if (M == 1u && qtype_gate == QT_Q3_K && qtype_up == QT_Q3_K) {
             const uint32_t nb = use_q8k->nb;
             const ActQ8_KBlock* xk = use_q8k->blocks.data();
-            static constexpr float kGateSparseEps = 0.02f;
+            static constexpr float kGateSparseEps = 1e-4f;
             for (; r + 4u <= r_end; r += 4u) {
                 const uint8_t* pg0 = wg + static_cast<size_t>(r) * rbg;
                 const uint8_t* pu0 = wu + static_cast<size_t>(r) * rbu;
@@ -5434,6 +5585,18 @@ void trim_thread_local_scratch() noexcept {
     std::vector<float>().swap(g_tl_gdn_k_blk);
     std::vector<float>().swap(g_tl_gdn_v_blk);
     g_tl_head_q8k.release();
+#if defined(NEXUS_ENABLE_I8MM_KERNELS) && defined(NXO_NEON)
+    std::vector<int8_t>().swap(g_tl_i8mm_b);
+    std::vector<float>().swap(g_tl_i8mm_d);
+    std::vector<int32_t>().swap(g_tl_i8mm_c);
+    std::vector<int16_t>().swap(g_tl_i8mm_bs);
+    std::vector<int32_t>().swap(g_tl_i8mm_sumq);
+    std::vector<int8_t>().swap(g_tl_i8mm_kqs);
+    std::vector<float>().swap(g_tl_i8mm_kd);
+    std::vector<int16_t>().swap(g_tl_i8mm_kbs);
+    std::vector<float>().swap(g_tl_i8mm_gate_tmp);
+    std::vector<float>().swap(g_tl_i8mm_up_tmp);
+#endif
 }
 
 }  // namespace nexus::ops

@@ -333,11 +333,15 @@ public final class ColgramCg58RegressionTest {
         String dualBranch = sliceBetween(h2Src,
                 "if (!hasCustom && v6Edge != null && v4Edge != null && !v6Blocked)",
                 "String edge = (!hasCustom && v6Blocked && v4Edge != null)");
-        String oobSub = sliceBetween(dualBranch, "if (preferNativeOob)", "} else {");
-        check(oobSub.contains("MasqueTlsDialer.TlsMode.RECORD_SPLIT")
-                        && oobSub.contains("MasqueTlsDialer.TlsMode.PLAIN")
-                        && countOccurrences(oobSub, "MasqueTlsDialer.TlsMode.RECORD_SPLIT") == 1,
-                "preferNativeOob Phase 1 branch must include PLAIN and exactly one RECORD_SPLIT");
+        String oobEndMarker = "legs.add(new DialLeg(v4Edge, 443, MasqueTlsDialer.TlsMode.PLAIN, 650L, false));";
+        String oobSub = sliceBetween(dualBranch, "if (preferNativeOob)", oobEndMarker) + oobEndMarker;
+        String oobSplitFirst = sliceBetween(oobSub, "if (preferSplitOverOob)", "} else {");
+        String oobElseFirst = sliceBetween(oobSub, "} else {", "legs.add(new DialLeg(v6Edge, 443, MasqueTlsDialer.TlsMode.NO_SNI, 350L, true));");
+        check(oobSub.contains("MasqueTlsDialer.TlsMode.PLAIN")
+                        && countOccurrences(oobSub, "MasqueTlsDialer.TlsMode.PLAIN") == 1
+                        && countOccurrences(oobSplitFirst, "MasqueTlsDialer.TlsMode.RECORD_SPLIT") == 1
+                        && countOccurrences(oobElseFirst, "MasqueTlsDialer.TlsMode.RECORD_SPLIT") == 1,
+                "preferNativeOob Phase 1 branch must include one PLAIN and exactly one RECORD_SPLIT in each preferSplitOverOob sub-branch");
 
         // 3) isTcpPhaseError handles phase=native-oob (and rejects ProtectRejectedException cause).
         Method isTcpErrM = MasqueH2Engine.class.getDeclaredMethod("isTcpPhaseError", Throwable.class);

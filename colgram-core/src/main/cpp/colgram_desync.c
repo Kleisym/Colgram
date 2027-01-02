@@ -962,8 +962,9 @@ static jlong native_connect_impl(JNIEnv *env, jstring jIp, jint port,
 
     if (mssClamp > 0) {
         int mss = (int)mssClamp;
+        int max_mss = (family == AF_INET6) ? 1220 : 1340;
         if (mss < MIN_LINUX_TCP_MSS) mss = MIN_LINUX_TCP_MSS;
-        if (mss > 1200) mss = 1200;
+        if (mss > max_mss) mss = max_mss;
         if (setsockopt(fd, IPPROTO_TCP, TCP_MAXSEG, &mss, sizeof(mss)) != 0) {
             LOGW("setsockopt(TCP_MAXSEG=%d) failed: errno=%d (%s)", mss, errno, strerror(errno));
         }

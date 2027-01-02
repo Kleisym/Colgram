@@ -147,11 +147,22 @@ public final class ColgramGuestProxyService extends Service {
             boolean publicOnly = target.getBoolean("publicOnly");
             Thread resolver = new Thread(() -> {
                 try {
+                    InetAddress[] resolved;
+                    if (org.colgram.core.ColgramDohResolver.isIpLiteral(host)) {
+                        resolved = new InetAddress[]{InetAddress.getByName(host)};
+                    } else if (org.colgram.core.ColgramNetworkPolicy.mustForbidSystemDns()) {
+                        resolved = org.colgram.core.ColgramDohResolver.resolve(host);
+                    } else {
+                        resolved = org.colgram.core.ColgramDohResolver.resolveOrSystem(host);
+                    }
                     InetAddress chosen = null;
-                    for (InetAddress address : InetAddress.getAllByName(host)) {
-                        if (publicOnly && !ColgramProxyPolicy.isPublicAddress(address)) continue;
-                        if (chosen == null) chosen = address;
-                        if (address instanceof Inet4Address) { chosen = address; break; }
+                    if (resolved != null) {
+                        for (InetAddress address : resolved) {
+                            if (address == null) continue;
+                            if (publicOnly && !ColgramProxyPolicy.isPublicAddress(address)) continue;
+                            if (chosen == null) chosen = address;
+                            if (address instanceof Inet4Address) { chosen = address; break; }
+                        }
                     }
                     if (chosen == null) { main.post(() -> finish(-1L, "NON_PUBLIC_PROXY")); return; }
                     String address = chosen.getHostAddress();

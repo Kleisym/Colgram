@@ -738,8 +738,9 @@ public final class ColgramAiEngineTest {
 
         String fastSys = ColgramAiContextEngine.buildSystemPrompt(ColgramAiContextEngine.AssistantMode.CHAT, false, false, false);
         String toolSys = ColgramAiContextEngine.buildSystemPrompt(ColgramAiContextEngine.AssistantMode.CHAT, false, false, true);
-        check(fastSys.length() < toolSys.length() && !fastSys.contains("<tool_call>") && toolSys.contains("<tool_call>"),
-                "Compact system prompt must omit tool guide when tools not needed");
+        // CG86: unified system prompt always includes concise <tool_call> schema for 100% KV+SSM prefix reuse across turns.
+        check(fastSys.equals(toolSys) && toolSys.contains("<tool_call>") && toolSys.contains("WEB_SEARCH") && toolSys.contains("READ_CHAT"),
+                "CG86 unified system prompt must stay stable across turns and include core tools");
     }
 
     private static void testResumableModelDownloadEngine() {

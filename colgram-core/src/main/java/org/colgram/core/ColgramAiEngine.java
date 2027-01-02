@@ -831,7 +831,7 @@ public final class ColgramAiEngine {
                     return;
                 }
                 String baseSys = ColgramAiContextEngine.buildSystemPrompt(
-                        ColgramAiContextEngine.AssistantMode.CHAT, false, false, false);
+                        ColgramAiContextEngine.AssistantMode.CHAT, false, false, true);
                 try {
                     ColgramNativeLlama.nativeWarmUpPrompt(baseSys);
                 } catch (Throwable ignored) {}
@@ -1304,16 +1304,12 @@ public final class ColgramAiEngine {
 
         boolean isSongAsk = !st.remoteTargetOverride && !effectiveLocalDraft
                 && ColgramKolitiVoice.isSingSongRequest(req.userQuery);
-        // Keep the warmed base system prompt byte-identical on casual/knowledge/auto-searched turns;
-        // attach the compact <tools> guide only when tools may be needed (both cache independently in L1 2-slot + L2 vault).
+        // Unified concise system prompt ALWAYS includes the compact tool guide for 100% KV+SSM prefix reuse across turns.
         boolean standardChatMode = plan.resolvedMode != ColgramAiContextEngine.AssistantMode.PLUGIN;
-        boolean needToolGuide = standardChatMode
-                && (ColgramAiAgentTools.queryAllowsToolCalls(req.userQuery, st.remoteTargetOverride, st.includeDirectory)
-                || (plan.shouldSearchWeb && !hasWebCtx));
         st.allowTools = standardChatMode;
         st.hadVision = !processedImagePaths.isEmpty();
         st.sessionId = req.sessionId != null ? req.sessionId : "";
-        st.sysPrompt = ColgramAiContextEngine.buildSystemPrompt(plan.resolvedMode, hasChatCtx, hasWebCtx, needToolGuide);
+        st.sysPrompt = ColgramAiContextEngine.buildSystemPrompt(plan.resolvedMode, hasChatCtx, hasWebCtx, standardChatMode);
         String memoryBlock = "";
         if (ColgramAiConfig.isLongTermMemoryEnabled(ctx)) {
             ColgramAiMemoryStore.captureExplicitCue(ctx, req.userQuery);
@@ -1462,7 +1458,7 @@ public final class ColgramAiEngine {
         int repPen100;
         float clampedUserTemp = Math.max(0.15f, Math.min(1.10f, st.baseTemp));
         if (useThinkingThisStep) {
-            temp = st.strictGrounded ? Math.min(clampedUserTemp, 0.50f) : Math.min(clampedUserTemp, 0.60f);
+            temp = st.strictGrounded ? Math.min(clampedUserTemp, 0.50f) : clampedUserTemp;
             topP = 0.92f;
             presencePenalty = 0.25f;
             dryMultiplier = 0.25f;
@@ -1474,7 +1470,7 @@ public final class ColgramAiEngine {
             dryMultiplier = 0.25f;
             repPen100 = 103;
         } else {
-            temp = Math.min(clampedUserTemp, 0.55f);
+            temp = clampedUserTemp;
             topP = 0.90f;
             presencePenalty = 0.35f;
             dryMultiplier = 0.25f;
@@ -1730,8 +1726,6 @@ public final class ColgramAiEngine {
                     && !st.hadVision
                     && !st.hadToolActions
                     && !st.heavyContextTurn
-                    && st.initialStepPrompt.length() <= 600
-                    && st.rawFinalAnswerForCache.length() <= 600
                     && plan.resolvedMode != ColgramAiContextEngine.AssistantMode.PLUGIN
                     && !st.sessionId.isEmpty()
                     && !st.rawFinalAnswerForCache.isEmpty()) {
@@ -1938,6 +1932,12 @@ public final class ColgramAiEngine {
                         scanState[0] = rawLen;
 
                         boolean thinkingNow = (useNativeThinking || scanState[2] != 0) && scanState[1] < 0;
+                        if (thinkingNow) {
+                            int rawTailFrom = Math.max(0, rawLen - 256);
+                            if (hasDegenerateRepetitionLoop(rawAccum.substring(rawTailFrom))) {
+                                return false;
+                            }
+                        }
                         if (thinkingNow && !showThinking) {
                             if (!announcedThinking[0]) {
                                 announcedThinking[0] = true;
@@ -2176,7 +2176,7 @@ public final class ColgramAiEngine {
         if (override >= 1024) {
             return override;
         }
-        return Math.min(ColgramAiModels.recommendContextForTotalRamMb(totalRamMb), 4096);
+        return ColgramAiModels.recommendContextForTotalRamMb(totalRamMb);
     }
 
     private int resolveThreads(Context ctx) {
@@ -2222,7 +2222,13 @@ public final class ColgramAiEngine {
             pendingUnloadAfterBgGen.set(true);
             return;
         }
-        long delayMs = 15_000L;
+        int sec = ColgramAiConfig.getIdleUnloadSeconds(ctx != null ? ctx : appCtxRef);
+        if (sec <= 0) {
+            idleUnloadDeadlineElapsedMs = 0L;
+            if (mainHandler != null) mainHandler.removeCallbacks(idleUnloadTask);
+            return;
+        }
+        long delayMs = sec * 1000L;
         idleUnloadDeadlineElapsedMs = SystemClock.elapsedRealtime() + delayMs;
         if (mainHandler != null) {
             mainHandler.removeCallbacks(idleUnloadTask);

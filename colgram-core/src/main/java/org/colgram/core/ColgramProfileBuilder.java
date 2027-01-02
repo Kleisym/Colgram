@@ -86,6 +86,68 @@ public final class ColgramProfileBuilder {
             "tx.me"
     };
 
+    private static final String[] ANYDESK_DOMAIN_SUFFIXES = {
+            "net.anydesk.com",
+            "anydesk.com"
+    };
+
+    private static final String[] DISCORD_VOICE_DOMAIN_SUFFIXES = {
+            "discord.media",
+            "discord.gg",
+            "discordapp.com",
+            "discordapp.net",
+            "discord.com"
+    };
+
+    private static final String[] DOMESTIC_UDP_DIRECT_SUFFIXES = {
+            ".ru",
+            ".xn--p1ai",
+            ".su"
+    };
+
+    private static final ThreadLocal<Boolean> SYSTEM_DPI_METERED_OVERRIDE = new ThreadLocal<>();
+    private static final ThreadLocal<Integer> SYSTEM_DPI_MASQUE_UDP_PORT_OVERRIDE = new ThreadLocal<>();
+
+    private static int resolveSystemDpiMasqueUdpPort(int masqueTelegramPort) {
+        Integer override = SYSTEM_DPI_MASQUE_UDP_PORT_OVERRIDE.get();
+        if (override != null) {
+            return override.intValue();
+        }
+        if (masqueTelegramPort > 0 && masqueTelegramPort <= 65535) {
+            return masqueTelegramPort;
+        }
+        try {
+            if (org.colgram.core.net.MasqueH2Engine.isBound()) {
+                int p = org.colgram.core.net.MasqueH2Engine.activePort();
+                if (p > 0 && p <= 65535) {
+                    return p;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return 0;
+    }
+
+    private static boolean resolveSystemDpiMetered() {
+        Boolean override = SYSTEM_DPI_METERED_OVERRIDE.get();
+        if (override != null) {
+            return override.booleanValue();
+        }
+        try {
+            if (ColgramDpiBypass.isCellularNetwork()) {
+                return true;
+            }
+            android.content.Context ctx = ColgramDpiBypass.resolveAppContext();
+            if (ctx != null) {
+                android.net.ConnectivityManager cm = (android.net.ConnectivityManager)
+                        ctx.getSystemService(android.content.Context.CONNECTIVITY_SERVICE);
+                if (cm != null && cm.isActiveNetworkMetered()) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
     /** Returns official Telegram DC IPv4 (and optionally IPv6) CIDRs for system-wide VPN routing rules. */
     public static String[] telegramDcIpCidrs(boolean includeIpv6) {
         if (!includeIpv6) {
@@ -809,12 +871,48 @@ public final class ColgramProfileBuilder {
         return forSystemDpiSocks(host, port, username, password, localDnsPort, enableIpv6, 0);
     }
 
+    private static void appendMasqueUdpRules(JSONArray rules) throws org.json.JSONException {
+        // Keep domestic UDP direct before routing AnyDesk & Discord Voice UDP through masque-udp.
+        rules.put(new JSONObject()
+                        .put("network", "udp")
+                        .put("domain_suffix", toJsonArray(DOMESTIC_UDP_DIRECT_SUFFIXES))
+                        .put("outbound", "direct"))
+                .put(new JSONObject()
+                        .put("network", "udp")
+                        .put("domain_suffix", toJsonArray(ANYDESK_DOMAIN_SUFFIXES))
+                        .put("outbound", "masque-udp"))
+                .put(new JSONObject()
+                        .put("network", "udp")
+                        .put("port", new JSONArray().put(6568).put(7070))
+                        .put("outbound", "masque-udp"))
+                .put(new JSONObject()
+                        .put("network", "udp")
+                        .put("domain_suffix", toJsonArray(DISCORD_VOICE_DOMAIN_SUFFIXES))
+                        .put("outbound", "masque-udp"))
+                .put(new JSONObject()
+                        .put("network", "udp")
+                        .put("port_range", new JSONArray().put("50000:65535"))
+                        .put("outbound", "masque-udp"));
+    }
+
+    private static JSONObject buildMasqueUdpOutbound(int masqueUdpPort) throws org.json.JSONException {
+        return new JSONObject()
+                .put("type", "socks")
+                .put("tag", "masque-udp")
+                .put("server", "127.0.0.1")
+                .put("server_port", masqueUdpPort)
+                .put("version", "5");
+    }
+
     public static String forSystemDpiSocks(String host, int port, String username, String password,
                                            int localDnsPort, boolean enableIpv6, int masqueTelegramPort) {
         if (host == null || host.trim().isEmpty() || port < 1 || port > 65535) {
             throw new IllegalArgumentException("Некорректный адрес локального обхода");
         }
         try {
+            boolean isCellularOrMetered = resolveSystemDpiMetered();
+            int masqueUdpPort = resolveSystemDpiMasqueUdpPort(masqueTelegramPort);
+            boolean hasMasqueUdp = masqueUdpPort > 0 && masqueUdpPort <= 65535;
             JSONObject outbound = new JSONObject().put("type", "socks").put("tag", "call-socks")
                     .put("server", host.trim()).put("server_port", port).put("version", "5");
             if (username != null && !username.isEmpty()) {
@@ -855,9 +953,14 @@ public final class ColgramProfileBuilder {
             // Reject QUIC before sniff (no_drop avoids 50/30s silent blackhole & 300ms UDP stalls).
             rules.put(new JSONObject().put("network", "udp").put("port", 443).put("action", "reject")
                             .put("method", "default").put("no_drop", true))
-                    .put(new JSONObject().put("network", "tcp").put("action", "sniff").put("timeout", "100ms"))
+                    .put(new JSONObject().put("network", "tcp")
+                            .put("port", new JSONArray().put(80).put(443).put(853).put(8443))
+                            .put("action", "sniff").put("timeout", "100ms"))
                     .put(new JSONObject().put("ip_is_private", true).put("outbound", "direct"));
             appendTelegramTcpBridgeRules(rules);
+            if (hasMasqueUdp) {
+                appendMasqueUdpRules(rules);
+            }
             // Generic UDP goes direct so idle app UDP never pins CallListener SOCKS5 slots.
             rules.put(new JSONObject().put("network", "udp").put("outbound", "direct"));
             JSONArray tunAddrs = new JSONArray().put("198.18.0.1/30");
@@ -870,8 +973,8 @@ public final class ColgramProfileBuilder {
             for (String cidr : systemDpiRouteExcludeCidrs(enableIpv6)) {
                 routeExcludeAddrs.put(cidr);
             }
-            // MTU 1280 for IPv6 (RFC 8200 / 464XLAT); 4096 for IPv4-only gVisor TUN.
-            int tunMtu = enableIpv6 ? 1280 : 4096;
+            // MTU 1280 for IPv6 / cellular / metered hotspot (RFC 8200 / 464XLAT); 1400 on IPv4 Wi-Fi.
+            int tunMtu = (enableIpv6 || isCellularOrMetered) ? 1280 : 1400;
             JSONObject sysTun = new JSONObject()
                     .put("type", "tun")
                     .put("tag", "tun-in")
@@ -888,6 +991,11 @@ public final class ColgramProfileBuilder {
             JSONObject tgBridgeOutbound = (masqueTelegramPort > 0 && masqueTelegramPort <= 65535)
                     ? buildTelegramBridgeOutbound("127.0.0.1", masqueTelegramPort, null, null)
                     : buildTelegramBridgeOutbound(host, port, username, password);
+            JSONArray outbounds = new JSONArray().put(outbound).put(tgBridgeOutbound);
+            if (hasMasqueUdp) {
+                outbounds.put(buildMasqueUdpOutbound(masqueUdpPort));
+            }
+            outbounds.put(directOutbound());
             return new JSONObject()
                     .put("log", new JSONObject().put("level", "warn").put("timestamp", true))
                     .put("dns", new JSONObject()
@@ -895,7 +1003,7 @@ public final class ColgramProfileBuilder {
                             .put("final", finalDnsTag)
                             .put("strategy", enableIpv6 ? "prefer_ipv4" : "ipv4_only"))
                     .put("inbounds", new JSONArray().put(sysTun))
-                    .put("outbounds", new JSONArray().put(outbound).put(tgBridgeOutbound).put(directOutbound()))
+                    .put("outbounds", outbounds)
                     .put("route", new JSONObject()
                             .put("final", "call-socks")
                             .put("auto_detect_interface", true)
@@ -903,6 +1011,30 @@ public final class ColgramProfileBuilder {
                     .toString();
         } catch (org.json.JSONException invalid) {
             throw new IllegalArgumentException("Некорректный профиль системного DPI-обхода");
+        }
+    }
+
+    public static String forSystemDpiSocks(String host, int port, String username, String password,
+                                           int localDnsPort, boolean enableIpv6, int masqueTelegramPort,
+                                           boolean isCellularOrMetered) {
+        return forSystemDpiSocks(host, port, username, password, localDnsPort, enableIpv6,
+                masqueTelegramPort, isCellularOrMetered, masqueTelegramPort);
+    }
+
+    public static String forSystemDpiSocks(String host, int port, String username, String password,
+                                           int localDnsPort, boolean enableIpv6, int masqueTelegramPort,
+                                           boolean isCellularOrMetered, int masqueUdpPort) {
+        Boolean prevMetered = SYSTEM_DPI_METERED_OVERRIDE.get();
+        Integer prevUdpPort = SYSTEM_DPI_MASQUE_UDP_PORT_OVERRIDE.get();
+        SYSTEM_DPI_METERED_OVERRIDE.set(isCellularOrMetered);
+        SYSTEM_DPI_MASQUE_UDP_PORT_OVERRIDE.set(masqueUdpPort);
+        try {
+            return forSystemDpiSocks(host, port, username, password, localDnsPort, enableIpv6, masqueTelegramPort);
+        } finally {
+            if (prevMetered == null) SYSTEM_DPI_METERED_OVERRIDE.remove();
+            else SYSTEM_DPI_METERED_OVERRIDE.set(prevMetered);
+            if (prevUdpPort == null) SYSTEM_DPI_MASQUE_UDP_PORT_OVERRIDE.remove();
+            else SYSTEM_DPI_MASQUE_UDP_PORT_OVERRIDE.set(prevUdpPort);
         }
     }
 

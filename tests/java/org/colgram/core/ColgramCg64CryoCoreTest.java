@@ -323,7 +323,7 @@ public final class ColgramCg64CryoCoreTest {
     }
 
     private static void testCryoAiAndKolitiDefaults() throws Exception {
-        checkEq(45L, ColgramAiConfig.getIdleUnloadSeconds(null), "CryoAI/CG78 default idle unload is 45s");
+        checkEq(180L, ColgramAiConfig.getIdleUnloadSeconds(null), "CG86 default idle unload is 180s");
         Field tickField = ColgramKolitiVoice.class.getDeclaredField("PROGRESS_TICK_MS");
         tickField.setAccessible(true);
         checkEq(120L, tickField.getLong(null), "Koliti PROGRESS_TICK_MS is 120ms");

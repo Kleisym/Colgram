@@ -778,6 +778,12 @@ public final class ColgramGlobalOrbController {
         if (f instanceof ColgramAiActivity || f instanceof org.telegram.ui.QrShare.QrShareActivity || f instanceof LoginActivity || f instanceof IntroActivity) {
             return true;
         }
+        String colgramSimpleName = f.getClass().getSimpleName();
+        if ("ProxyListActivity".equals(colgramSimpleName)
+                || "SettingsActivity".equals(colgramSimpleName)
+                || "ColgramSettingsActivity".equals(colgramSimpleName)) {
+            return true;
+        }
         try {
             INavigationLayout layers = activity.getLayersActionBarLayout();
             if (layers != null && layers.getView() != null && layers.getView().getVisibility() == View.VISIBLE

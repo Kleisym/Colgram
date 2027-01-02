@@ -75,7 +75,7 @@ class CoreBypassAndBackgroundContractsTest(unittest.TestCase):
         self.assertIn("MAX_WORKER_POOL_THREADS = 24", dpi)
         self.assertIn("MAX_HANDSHAKE_POOL_THREADS = 32", dpi)
         self.assertIn("MAX_DIAL_RACE_THREADS = 96", dpi)
-        self.assertIn("MAX_SYSTEM_WIDE_WORKER_THREADS = 384", dpi)
+        self.assertIn("MAX_SYSTEM_WIDE_WORKER_THREADS = 512", dpi)
         self.assertIn("MAX_L3_PROBE_THREADS = 8", dpi)
         self.assertIn("MAX_ACTIVE_SESSIONS = 160", dpi)
         self.assertIn("handshakePool", dpi)
@@ -1217,7 +1217,12 @@ public class ImageLoader {
         }"""
             matched_cm = next((cand for cand in (cm_cloak_cg28, cm_cloak_new, cm_cloak_max, cm_cloak_cur) if cand in cm_src), None)
             self.assertIsNotNone(matched_cm)
-            cm_path.write_text(cm_src.replace(matched_cm, cm_cloak_010, 1), encoding="utf-8", newline="\n")
+            cm_cg86_ver = (
+                "        // COLGRAM_CG86_CLOAK_RUNTIME_VERSION = 1\n"
+                "        org.colgram.core.ColgramCloak.setRuntimeAppVersion(BuildVars.BUILD_VERSION_STRING);\n"
+            )
+            cm_reverted = cm_src.replace(cm_cg86_ver, "", 1).replace(matched_cm, cm_cloak_010, 1)
+            cm_path.write_text(cm_reverted, encoding="utf-8", newline="\n")
 
             ap.PATCH_MISSES.clear()
             bypass_bg_patches.apply(str(tmp_path), ap.patch_file, ap._patch_file_eol)

@@ -2248,7 +2248,7 @@ public final class MasqueH2Carrier {
     }
 
     /** Monotonic millisecond clock aligned with {@code MasqueTcpFlow.NetPacketCodec.nowMs()}. */
-    static long monotonicMs() {
+    public static long monotonicMs() {
         return (System.nanoTime() / 1_000_000L) - CLOCK_ORIGIN_MS + 1_000L;
     }
 

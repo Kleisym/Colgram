@@ -199,8 +199,8 @@ public final class ColgramCg64VpnCoexistenceTest {
 
         String stopRevoked = sliceMethodBody(svcSrc, "private void stopRevoked(");
         String stopExternal = sliceMethodBody(svcSrc, "private void stopForExternalVpn(");
-        check(stopRevoked.contains("ColgramWarpMasqueTunnel.setRevokedMarker(this, true);"),
-                "stopRevoked must persist revoked marker");
+        check(stopRevoked.contains("ColgramWarpMasqueTunnel.setRevokedMarkerForGeneration(this, serviceSessionGen);"),
+                "stopRevoked must persist generation-guarded revoked marker");
         check(!stopExternal.contains("setRevokedMarker"),
                 "stopForExternalVpn must NOT write revoked marker on transient external VPN");
 

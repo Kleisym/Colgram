@@ -332,7 +332,7 @@ public final class ColgramCg30TransportTest {
         check(ColgramDpiBypass.maxWorkerPoolThreadsForTest() == 24, "workerPool cap must be 24");
         check(ColgramDpiBypass.maxHandshakePoolThreadsForTest() == 32, "handshakePool cap must be 32");
         check(ColgramDpiBypass.maxDialRaceThreadsForTest() == 96, "dialRacePool cap must be 96");
-        check(ColgramDpiBypass.maxSystemWideWorkerThreadsForTest() == 384, "systemWideWorkerPool cap must be 384");
+        check(ColgramDpiBypass.maxSystemWideWorkerThreadsForTest() == 512, "systemWideWorkerPool cap must be 512 (CG86)");
     }
 
     private static final class OpenDummySocket extends Socket {

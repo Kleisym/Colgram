@@ -234,6 +234,10 @@ public final class ColgramLocalTranslator {
             if (!isProxyAllowedUnderPolicy(proxy, maxAnon, externalVpn)) {
                 return null;
             }
+            if ((proxy == null || Proxy.NO_PROXY.equals(proxy) || proxy.type() == Proxy.Type.DIRECT)
+                    && !ColgramNetworkPolicy.isDirectFallbackAllowed()) {
+                return null;
+            }
 
             boolean sawRateLimit = false;
             boolean[] attemptRl = new boolean[]{false};
@@ -310,12 +314,14 @@ public final class ColgramLocalTranslator {
 
     static boolean shouldAllowNoProxyFallback() {
         return !ColgramConfig.isStrictProxySecurityEnabled()
-                && !ColgramConfig.isMaxAnonymityEnabled();
+                && !ColgramConfig.isMaxAnonymityEnabled()
+                && ColgramNetworkPolicy.isDirectFallbackAllowed();
     }
 
     static boolean shouldFailClosedWhenUnpinned(InetAddress via, Proxy effectiveProxy) {
         boolean socks = effectiveProxy != null && effectiveProxy.type() == Proxy.Type.SOCKS;
-        return via == null && !socks && !shouldAllowNoProxyFallback();
+        return via == null && !socks
+                && (ColgramNetworkPolicy.isFailClosedPrivacyActive() || !shouldAllowNoProxyFallback());
     }
 
     private static String fetchViaProxyOrDirect(String urlStr, Proxy proxy, boolean[] rateLimited) {
@@ -327,6 +333,10 @@ public final class ColgramLocalTranslator {
                     effectiveProxy,
                     ColgramConfig.isMaxAnonymityEnabled(),
                     ColgramHttp.isExternalAnonymizingVpnActive())) {
+                return null;
+            }
+            if ((Proxy.NO_PROXY.equals(effectiveProxy) || effectiveProxy.type() == Proxy.Type.DIRECT)
+                    && !ColgramNetworkPolicy.isDirectFallbackAllowed()) {
                 return null;
             }
             conn = (HttpURLConnection) url.openConnection(effectiveProxy);

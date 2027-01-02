@@ -90,7 +90,7 @@ class TestCg68OverhaulContracts(unittest.TestCase):
         self.assertNotIn("splitPostQuantumTlsRecordsNetPulse", nd)
 
         dpi = _read(CORE / "ColgramDpiBypass.java")
-        self.assertIn("MAX_SYSTEM_WIDE_WORKER_THREADS = 384;", dpi)
+        self.assertIn("MAX_SYSTEM_WIDE_WORKER_THREADS = 512;", dpi)
         self.assertIn("MAX_DIAL_RACE_THREADS = 96;", dpi)
         self.assertIn("DESYNC_STREAM_STALL", dpi)
         self.assertIn("STREAMING_CONFIRM_RX_BYTES = 32_768;", dpi)

@@ -34,8 +34,6 @@ on:
         description: 'Optional label appended to the release name (e.g. "Stable")'
         required: false
         default: ''
-  schedule:
-    - cron: '0 4 * * *'
 
 permissions:
   contents: write
@@ -53,6 +51,7 @@ jobs:
       pinned_commit: ${{ steps.resolve_ref.outputs.pinned_commit }}
       target_version: ${{ steps.resolve_ref.outputs.target_version }}
       resolved_ref: ${{ steps.resolve_ref.outputs.resolved_ref }}
+      next_ci: ${{ steps.resolve_ref.outputs.next_ci }}
     steps:
       - name: Checkout Colgram Mod Repository
         uses: actions/checkout@v4
@@ -91,6 +90,11 @@ jobs:
           echo "target_version=$TARGET_VERSION" >> "$GITHUB_OUTPUT"
           echo "resolved_ref=$RESOLVED_REF" >> "$GITHUB_OUTPUT"
           echo "cache_ref=$CACHE_REF" >> "$GITHUB_OUTPUT"
+          HIGHEST_CI=$(git ls-remote --tags origin 'refs/tags/v*-ci*' 2>/dev/null \
+            | python3 -c "import re,sys; nums=[int(m.group(1)) for line in sys.stdin for m in [re.search(r'-ci(\d+)(?:\^\{\})?$', line.strip())] if m]; print(max(nums) if nums else 0)")
+          RUN_NUM="${{ github.run_number }}"
+          NEXT_CI=$(( HIGHEST_CI + 1 > RUN_NUM ? HIGHEST_CI + 1 : RUN_NUM ))
+          echo "next_ci=$NEXT_CI" >> "$GITHUB_OUTPUT"
 
       - name: Cache Host Verify Maven Dependencies
         uses: actions/cache@v4
@@ -376,7 +380,7 @@ jobs:
       - name: Apply Patches (Main APK — No Koliti)
         env:
           COLGRAM_KOLITI: "0"
-          COLGRAM_BUILD_STAMP: "ci${{ github.run_number }}"
+          COLGRAM_BUILD_STAMP: "ci${{ needs.host-verify.outputs.next_ci }}"
           COLGRAM_API_ID: ${{ secrets.COLGRAM_API_ID }}
           COLGRAM_API_HASH: ${{ secrets.COLGRAM_API_HASH }}
         run: |
@@ -441,18 +445,13 @@ jobs:
           done
           rm -rf /tmp/dexaudit_main
           python3 -c '
-          import sys, zipfile
+          import json, sys, zipfile
           forbidden = ("libcolgram_llama.so", "libsherpa-onnx-jni.so", "libomp.so", ".gguf", "assets/koliti", "res/raw/koliti_", "sherpa-onnx")
-          required_main = (
-              "lib/arm64-v8a/libtmessages.49.so",
-              "lib/armeabi-v7a/libtmessages.49.so",
-              "lib/x86/libtmessages.49.so",
-              "lib/x86_64/libtmessages.49.so",
-              "lib/arm64-v8a/libtwidget.so",
-              "lib/armeabi-v7a/libtwidget.so",
-              "lib/x86/libtwidget.so",
-              "lib/x86_64/libtwidget.so",
-          )
+          manifest = json.load(open("config/telegram-native.json", encoding="utf-8"))
+          required_main = tuple(sorted((manifest.get("entries") or {}).keys()))
+          if not required_main:
+              print("::error::config/telegram-native.json entries is empty")
+              sys.exit(1)
           with zipfile.ZipFile(sys.argv[1]) as zf:
               names = {i.filename: i for i in zf.infolist()}
               bad = [n for n in names if any(f in n.lower() for f in forbidden)]
@@ -558,13 +557,13 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /tmp/telegram-src-pristine
-          key: telegram-src-${{ needs.host-verify.outputs.cache_ref }}-v1
+          key: telegram-src-${{ needs.host-verify.outputs.cache_ref }}-v2
 
       - name: Cache Pinned Telegram Native APK
         uses: actions/cache@v4
         with:
           path: .native-cache
-          key: native-apk-${{ hashFiles('config/telegram-native.json') }}-v1
+          key: native-apk-${{ hashFiles('config/telegram-native.json') }}-v2
 
       - name: Cache Koliti Offline AI Weights (v3)
         uses: actions/cache@v4
@@ -642,7 +641,7 @@ jobs:
       - name: Stage Offline Koliti Weights & Apply Koliti Patches
         env:
           COLGRAM_KOLITI: "1"
-          COLGRAM_BUILD_STAMP: "ci${{ github.run_number }}"
+          COLGRAM_BUILD_STAMP: "ci${{ needs.host-verify.outputs.next_ci }}"
           COLGRAM_API_ID: ${{ secrets.COLGRAM_API_ID }}
           COLGRAM_API_HASH: ${{ secrets.COLGRAM_API_HASH }}
         run: |
@@ -734,12 +733,16 @@ jobs:
           done
           rm -rf /tmp/dexaudit_koliti
           python3 -c '
-          import sys, zipfile
-          required_exact = (
-              "lib/arm64-v8a/libtmessages.49.so",
-              "lib/arm64-v8a/libtwidget.so",
-              "lib/x86_64/libtmessages.49.so",
-              "lib/x86_64/libtwidget.so",
+          import json, sys, zipfile
+          manifest = json.load(open("config/telegram-native.json", encoding="utf-8"))
+          native_64 = tuple(sorted(
+              k for k in (manifest.get("entries") or {}).keys()
+              if k.startswith(("lib/arm64-v8a/", "lib/x86_64/"))
+          ))
+          if not native_64:
+              print("::error::config/telegram-native.json missing 64-bit entries")
+              sys.exit(1)
+          required_exact = native_64 + (
               "lib/arm64-v8a/libcolgram_llama.so",
               "lib/arm64-v8a/libsherpa-onnx-jni.so",
               "lib/arm64-v8a/libomp.so",
@@ -831,13 +834,14 @@ jobs:
 
   publish-release:
     name: Publish Dual-APK GitHub Release
-    needs: [build-main, build-koliti]
+    needs: [host-verify, build-main, build-koliti]
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     env:
       UPSTREAM_TAG: ${{ needs.build-main.outputs.upstream_tag }}
       MAIN_SHA256: ${{ needs.build-main.outputs.main_sha256 }}
       KOLITI_SHA256: ${{ needs.build-koliti.outputs.koliti_sha256 }}
+      NEXT_CI: ${{ needs.host-verify.outputs.next_ci }}
     steps:
       - name: Checkout Companion Media
         uses: actions/checkout@v4
@@ -878,8 +882,9 @@ jobs:
           RELEASE_LABEL: ${{ inputs.release_label }}
         run: |
           set -euo pipefail
-          TAG="${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v{0}-ci{1}', needs.build-main.outputs.upstream_tag, github.run_number) }}"
-          TITLE="Colgram ${UPSTREAM_TAG} (Build ${{ github.run_number }})"
+          TAG="${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v{0}-ci{1}', needs.build-main.outputs.upstream_tag, needs.host-verify.outputs.next_ci) }}"
+          TITLE="Colgram ${UPSTREAM_TAG} (Build ${NEXT_CI})"
+          TARGET_SHA="$(git rev-parse HEAD)"
           if [ -n "$RELEASE_LABEL" ]; then
             TITLE="$TITLE — $RELEASE_LABEL"
           fi
@@ -910,7 +915,7 @@ jobs:
               --clobber
           else
             gh release create "$TAG" \
-              --target "$GITHUB_SHA" \
+              --target "$TARGET_SHA" \
               --title "$TITLE" \
               --notes-file /tmp/release_notes.md \
               "Colgram-${UPSTREAM_TAG}.apk" \

@@ -1285,23 +1285,26 @@ public final class ColgramAiModelManager {
         }
         boolean preferExternalProxy = active != null && active.type == 0
                 && !active.isLocalDpi() && !ColgramDohResolver.isLoopbackHost(active.address);
+        boolean directAllowed = true;
         boolean maxAnon = false;
-        boolean externalVpn = false;
+        boolean strictOrMax = false;
         try {
             maxAnon = ColgramConfig.isMaxAnonymityEnabled();
-            if (maxAnon) {
-                externalVpn = ColgramHttp.isExternalAnonymizingVpnActive();
-            }
+            strictOrMax = ColgramNetworkPolicy.isFailClosedPrivacyActive();
+            directAllowed = ColgramNetworkPolicy.isDirectFallbackAllowed();
         } catch (Throwable ignored) {}
         int[] order;
-        if (maxAnon) {
-            // Local 127.0.0.1 DPI bypass exits from real ISP IP — require external SOCKS5 or active external VPN.
+        if (strictOrMax) {
+            // Respect ColgramNetworkPolicy (covers both strictProxySecurity and maxAnonymity):
+            // never fall back to direct unproxied clearnet when disallowed without an active tunnel.
             if (preferExternalProxy) {
                 order = new int[]{ROUTE_SOCKS5_DOMAIN};
-            } else if (externalVpn) {
+            } else if (directAllowed) {
                 order = new int[]{ROUTE_DIRECT_DOH};
             } else {
-                throw new IOException("Прямая загрузка заблокирована режимом максимальной анонимности (требуется внешний SOCKS5 или VPN)");
+                throw new IOException(maxAnon
+                        ? "Прямая загрузка заблокирована режимом максимальной анонимности (требуется внешний SOCKS5 или VPN)"
+                        : "Прямая загрузка заблокирована строгой защитой прокси (требуется активный SOCKS5 или туннель)");
             }
         } else if (preferExternalProxy) {
             order = new int[]{ROUTE_SOCKS5_DOMAIN, ROUTE_DIRECT_PLAIN, ROUTE_DIRECT_DOH};

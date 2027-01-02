@@ -66,6 +66,31 @@ public final class ColgramCallSocksTunnel {
 
     private static volatile ServiceMethods cachedServiceMethods;
     private static volatile ClassLoader lastMissedLoader;
+    private static volatile Context lastAppContext;
+    private static final Object STOP_LATCH_LOCK = new Object();
+    private static volatile java.util.concurrent.CountDownLatch stopLatch =
+            new java.util.concurrent.CountDownLatch(0);
+
+    private static void rememberAppContext(Context context) {
+        if (context == null) return;
+        Context app = context.getApplicationContext();
+        lastAppContext = app != null ? app : context;
+    }
+
+    private static void markStopping() {
+        synchronized (STOP_LATCH_LOCK) {
+            if (stopLatch.getCount() == 0L) {
+                stopLatch = new java.util.concurrent.CountDownLatch(1);
+            }
+        }
+    }
+
+    /** Signals completion of {@code colgram0} teardown to any {@link #awaitStopped(long)} waiters. */
+    public static void markStopped() {
+        synchronized (STOP_LATCH_LOCK) {
+            stopLatch.countDown();
+        }
+    }
 
     static {
         ClassLoader defaultLoader = ColgramCallSocksTunnel.class.getClassLoader();
@@ -218,6 +243,8 @@ public final class ColgramCallSocksTunnel {
 
     public static void stopSystemDpi(Context context) {
         if (context == null) return;
+        rememberAppContext(context);
+        markStopping();
         ColgramProxyManager.invalidateSystemVpnCache();
         ColgramDpiBypass.invalidateOverlayVpnCache();
         String st = systemDpiStatus(context);
@@ -245,6 +272,8 @@ public final class ColgramCallSocksTunnel {
      * states, or orphaned loopback listeners when ColgramVpnService state desynced.
      */
     public static void forceStopSystemDpi(Context context) {
+        rememberAppContext(context);
+        markStopping();
         ColgramProxyManager.invalidateSystemVpnCache();
         ColgramDpiBypass.invalidateOverlayVpnCache();
         try {
@@ -282,8 +311,54 @@ public final class ColgramCallSocksTunnel {
         }
     }
 
+    /**
+     * Waits up to {@code timeoutMs} for {@code colgram0} teardown to complete using the
+     * stop-completion latch plus live service/tunnel state checks.
+     */
+    public static boolean awaitStopped(long timeoutMs) {
+        Context app = lastAppContext;
+        if (app != null) {
+            return awaitStopped(app, timeoutMs);
+        }
+        long deadline = System.currentTimeMillis() + Math.max(0L, timeoutMs);
+        while (true) {
+            boolean serviceBusy = false;
+            try {
+                ServiceMethods sm = serviceMethods(null);
+                if (sm != null && sm.activeState != null) {
+                    Object stObj = sm.activeState.invoke(null);
+                    String st = stObj == null ? "stopped" : String.valueOf(stObj);
+                    serviceBusy = "starting".equals(st) || "running".equals(st) || "stopping".equals(st);
+                }
+            } catch (ReflectiveOperationException | LinkageError ignored) {}
+            boolean dpiLive = ColgramDpiBypass.activeSystemDpiVpn() != null
+                    || ColgramDpiBypass.hasActiveSystemDpiListener();
+            boolean warpBusy = ColgramWarpTunnel.isUp();
+            if (!serviceBusy && !dpiLive && !warpBusy) {
+                markStopped();
+                return true;
+            }
+            long remainingMs = deadline - System.currentTimeMillis();
+            if (remainingMs <= 0L) {
+                return false;
+            }
+            java.util.concurrent.CountDownLatch latch = stopLatch;
+            try {
+                if (latch.getCount() > 0L) {
+                    latch.await(Math.min(150L, remainingMs), java.util.concurrent.TimeUnit.MILLISECONDS);
+                } else {
+                    Thread.sleep(Math.min(150L, remainingMs));
+                }
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+    }
+
     public static boolean awaitStopped(Context context, long timeoutMs) {
-        if (context == null) return true;
+        if (context == null) return awaitStopped(timeoutMs);
+        rememberAppContext(context);
         Context app = context.getApplicationContext();
         long deadline = System.currentTimeMillis() + Math.max(0L, timeoutMs);
         while (true) {
@@ -299,14 +374,20 @@ public final class ColgramCallSocksTunnel {
             boolean warpBusy = ColgramWarpTunnel.isUp();
             boolean vpnTransportUp = !serviceBusy && !warpBusy && hasActiveVpnTransport(app);
             if (!serviceBusy && !warpBusy && !vpnTransportUp) {
+                markStopped();
                 return true;
             }
             long remainingMs = deadline - System.currentTimeMillis();
             if (remainingMs <= 0L) {
                 return false;
             }
+            java.util.concurrent.CountDownLatch latch = stopLatch;
             try {
-                Thread.sleep(Math.min(150L, remainingMs));
+                if (latch.getCount() > 0L) {
+                    latch.await(Math.min(150L, remainingMs), java.util.concurrent.TimeUnit.MILLISECONDS);
+                } else {
+                    Thread.sleep(Math.min(150L, remainingMs));
+                }
             } catch (InterruptedException ie) {
                 Thread.currentThread().interrupt();
                 return false;
@@ -365,6 +446,8 @@ public final class ColgramCallSocksTunnel {
 
     public static void stop(Context context, boolean localDpi, long generation) {
         if (context == null) return;
+        rememberAppContext(context);
+        markStopping();
         try {
             ServiceMethods sm = serviceMethods(context);
             if (sm == null) return;
@@ -466,7 +549,17 @@ public final class ColgramCallSocksTunnel {
             String password) throws IOException {
         String name = host.trim();
         if (name.startsWith("[") && name.endsWith("]")) name = name.substring(1, name.length() - 1);
-        InetAddress[] addresses = network == null ? InetAddress.getAllByName(name) : network.getAllByName(name);
+        InetAddress[] addresses;
+        if (ColgramDohResolver.isIpLiteral(name)) {
+            addresses = new InetAddress[]{InetAddress.getByName(name)};
+        } else if (ColgramNetworkPolicy.mustForbidSystemDns()) {
+            addresses = ColgramDohResolver.resolve(name);
+            if (addresses == null || addresses.length == 0) {
+                throw new IOException("DoH не смог разрешить адрес выбранного SOCKS5");
+            }
+        } else {
+            addresses = network == null ? InetAddress.getAllByName(name) : network.getAllByName(name);
+        }
         for (int i = 0; i < Math.min(2, addresses.length); i++) {
             try (Socket socket = network == null ? new Socket() : network.getSocketFactory().createSocket()) {
                 socket.connect(new InetSocketAddress(addresses[i], port), SOCKET_TIMEOUT_MS);

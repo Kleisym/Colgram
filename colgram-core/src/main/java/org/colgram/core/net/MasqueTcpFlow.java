@@ -50,6 +50,8 @@ public final class MasqueTcpFlow {
     public static final long TELEGRAM_PUSH_IDLE_REAP_MS = 1_800_000L;
     public static final long HALF_CLOSED_REAP_MS = 20_000L;
     public static final long ORPHAN_HANDSHAKE_TTL_MS = 15_000L;
+    public static final long ZERO_WINDOW_STALL_TIMEOUT_MS = 18_000L;
+    private static final long ZERO_WINDOW_STALL_TIMEOUT_NS = ZERO_WINDOW_STALL_TIMEOUT_MS * 1_000_000L;
 
     private static final int RX_WINDOW_LOW_WATER_FREE = RX_BUF_MAX - 196_608;
     private static final int RX_WINDOW_UPDATE_DELTA = 65_536;
@@ -1594,11 +1596,19 @@ public final class MasqueTcpFlow {
             int end = off + len;
             int dataPrio = bulk ? MasqueH2Carrier.TX_PRIO_BULK : MasqueH2Carrier.TX_PRIO_INTERACTIVE;
             synchronized (writeLock) {
+                long txRingStallSinceNs = 0L;
                 while (pos < end) {
                     if (carrier == null || !carrier.isOpen()) {
                         throw new IOException("MASQUE H2 carrier closed");
                     }
                     if (!carrier.hasTxRingSpace(dataPrio)) {
+                        long waitStartNs = System.nanoTime();
+                        if (txRingStallSinceNs == 0L) {
+                            txRingStallSinceNs = waitStartNs;
+                        } else if (waitStartNs - txRingStallSinceNs >= ZERO_WINDOW_STALL_TIMEOUT_NS) {
+                            abort("tx-ring-stall");
+                            throw new IOException("MASQUE H2 TX ring stall timeout");
+                        }
                         try {
                             carrier.awaitTxRingSpace(dataPrio, 50L);
                         } catch (InterruptedException ie) {
@@ -1615,6 +1625,7 @@ public final class MasqueTcpFlow {
                         }
                         continue;
                     }
+                    txRingStallSinceNs = 0L;
                     byte[] pkt;
                     int pktLen;
                     TxSeg seg;
@@ -1623,8 +1634,12 @@ public final class MasqueTcpFlow {
                     long prevSince;
                     int chunk;
                     int flags;
+                    byte[] stallRingToReturn = null;
+                    boolean zeroWindowTimedOut = false;
 
                     synchronized (lock) {
+                        long zeroWindowSinceNs = 0L;
+                        long lastObservedSndUna = sndUna;
                         while (!closed && !finSent) {
                             if (carrier == null || !carrier.isOpen()) {
                                 throw new IOException("MASQUE H2 carrier closed");
@@ -1632,7 +1647,27 @@ public final class MasqueTcpFlow {
                             long inFlight = (sndNxt - sndUna) & 0xFFFFFFFFL;
                             long limit = Math.max(effectiveMaxSeg * 4L,
                                     Math.min(peerAdvWnd, effectiveMaxTxWindowLocked()));
-                            if (inFlight < limit) break;
+                            if (inFlight < limit) {
+                                break;
+                            }
+                            long nowNs = System.nanoTime();
+                            if (sndUna != lastObservedSndUna) {
+                                lastObservedSndUna = sndUna;
+                                zeroWindowSinceNs = nowNs;
+                            } else if (zeroWindowSinceNs == 0L) {
+                                zeroWindowSinceNs = nowNs;
+                            } else if (nowNs - zeroWindowSinceNs >= ZERO_WINDOW_STALL_TIMEOUT_NS) {
+                                closeReason = "zero-window-stall";
+                                closed = true;
+                                rxEof = true;
+                                clearTxUnackedLocked();
+                                rxOoo.clear();
+                                rxOooBytes = 0;
+                                stallRingToReturn = detachRxRingLocked();
+                                lock.notifyAll();
+                                zeroWindowTimedOut = true;
+                                break;
+                            }
                             try {
                                 lock.wait(50L);
                             } catch (InterruptedException ie) {
@@ -1640,30 +1675,48 @@ public final class MasqueTcpFlow {
                                 throw new IOException("interrupted");
                             }
                         }
-                        if (closed || finSent) {
-                            throw new IOException("MASQUE TCP flow closed");
+                        if (zeroWindowTimedOut) {
+                            pkt = null;
+                            pktLen = 0;
+                            seg = null;
+                            prevAdvFree = 0;
+                            prevPending = 0;
+                            prevSince = 0L;
+                            chunk = 0;
+                            flags = 0;
+                        } else {
+                            if (closed || finSent) {
+                                throw new IOException("MASQUE TCP flow closed");
+                            }
+                            long now = NetPacketCodec.nowMs();
+                            lastActivityMs = now;
+                            chunk = Math.min(effectiveMaxSeg, end - pos);
+                            long segSeq = sndNxt;
+                            sndNxt = (segSeq + chunk) & 0xFFFFFFFFL;
+                            flags = (pos + chunk >= end) ? (FLAG_PSH | FLAG_ACK) : FLAG_ACK;
+                            prevAdvFree = lastAdvertisedFree;
+                            prevPending = pendingAckSegs;
+                            prevSince = pendingAckSinceMs;
+                            pendingAckSegs = 0;
+                            pendingAckSinceMs = 0L;
+                            // CryoRadio (CG64): build IP+TCP segment directly from src into a single
+                            // immutable packet buffer owned by TxSeg (zero segCopy alloc, zero 2nd copy).
+                            // Control ACKs/TUN packets reuse the bounded 1500B TX_SLAB_POOL inside
+                            // packCoalescedDataFrameLocked so pooled slabs are never concurrently aliased.
+                            int optLen = hasPeerTs ? 12 : 0;
+                            int payStart = ipHdrLen + TCP_HDR_LEN + optLen;
+                            pktLen = payStart + chunk;
+                            pkt = buildSegmentLocked(segSeq, src, pos, chunk, flags, false, now, null);
+                            seg = new TxSeg(segSeq, pkt, payStart, chunk, flags, now, false);
+                            txUnacked.addLast(seg);
                         }
-                        long now = NetPacketCodec.nowMs();
-                        lastActivityMs = now;
-                        chunk = Math.min(effectiveMaxSeg, end - pos);
-                        long segSeq = sndNxt;
-                        sndNxt = (segSeq + chunk) & 0xFFFFFFFFL;
-                        flags = (pos + chunk >= end) ? (FLAG_PSH | FLAG_ACK) : FLAG_ACK;
-                        prevAdvFree = lastAdvertisedFree;
-                        prevPending = pendingAckSegs;
-                        prevSince = pendingAckSinceMs;
-                        pendingAckSegs = 0;
-                        pendingAckSinceMs = 0L;
-                        // CryoRadio (CG64): build IP+TCP segment directly from src into a single
-                        // immutable packet buffer owned by TxSeg (zero segCopy alloc, zero 2nd copy).
-                        // Control ACKs/TUN packets reuse the bounded 1500B TX_SLAB_POOL inside
-                        // packCoalescedDataFrameLocked so pooled slabs are never concurrently aliased.
-                        int optLen = hasPeerTs ? 12 : 0;
-                        int payStart = ipHdrLen + TCP_HDR_LEN + optLen;
-                        pktLen = payStart + chunk;
-                        pkt = buildSegmentLocked(segSeq, src, pos, chunk, flags, false, now, null);
-                        seg = new TxSeg(segSeq, pkt, payStart, chunk, flags, now, false);
-                        txUnacked.addLast(seg);
+                    }
+                    if (zeroWindowTimedOut) {
+                        if (stallRingToReturn != null) {
+                            returnRxRing(stallRingToReturn);
+                        }
+                        fireFlowClosedOnce("zero-window-stall");
+                        throw new IOException("MASQUE TCP zero-window stall timeout");
                     }
 
                     int prio = dataPriority(flags);

@@ -139,9 +139,12 @@ private static volatile String udpRelay;
     private static volatile Map<String, String> lastTrace = Collections.emptyMap();
     private static final long LIVE_HEALTH_PROBE_INTERVAL_MS = 15_000L;
     private static final long VPN_ESTABLISH_GRACE_MS = 2_500L;
+    private static final long VPN_DROP_CONFIRM_MS = 3_000L;
     static final long STALE_HEARTBEAT_PING_GRACE_MS = 5_000L;
     private static volatile long staleHeartbeatPingSentAtMs;
     private static volatile long lastHealthProbeAtMs;
+    private static volatile int consecutiveVpnNotLiveCount;
+    private static volatile long firstVpnNotLiveAtMs;
     private static final Object VPN_CB_LOCK = new Object();
     private static volatile boolean vpnCallbackRegistered = false;
     private static volatile android.net.ConnectivityManager.NetworkCallback vpnNetCallback = null;
@@ -179,6 +182,8 @@ private static volatile String udpRelay;
         testNowOverrideMs = -1L;
         lastHealthProbeAtMs = 0L;
         staleHeartbeatPingSentAtMs = 0L;
+        consecutiveVpnNotLiveCount = 0;
+        firstVpnNotLiveAtMs = 0L;
         vpnCallbackRegistered = false;
         vpnNetCallback = null;
         CACHED_VPN_NETWORKS.clear();
@@ -303,7 +308,10 @@ private static volatile String udpRelay;
     }
 
     private static final String REVOKED_MARKER_FILE = "colgram_masque_vpn_revoked";
+    private static final String SESSION_GEN_FILE = "colgram_masque_session_gen";
+    private static final String RECONNECTING_MARKER_FILE = "colgram_masque_reconnecting_until";
     private static final Object REVOKED_MARKER_LOCK = new Object();
+    private static final long MAX_RECONNECTING_MARKER_AHEAD_MS = 60_000L;
 
     private static boolean isVpnPermissionRevoked(Context ctx) {
         return hasRevokedMarker(ctx);
@@ -388,8 +396,8 @@ private static volatile String udpRelay;
         return false;
     }
 
-    private static java.io.File resolveRevokedMarkerFile(Context ctx) {
-        if (ctx == null) return null;
+    private static java.io.File resolveMarkerFile(Context ctx, String fileName) {
+        if (ctx == null || fileName == null) return null;
         Context app = null;
         try {
             app = ctx.getApplicationContext();
@@ -411,7 +419,88 @@ private static volatile String udpRelay;
                 dir = target.getFilesDir();
             } catch (Throwable ignored) {}
         }
-        return dir == null ? null : new java.io.File(dir, REVOKED_MARKER_FILE);
+        return dir == null ? null : new java.io.File(dir, fileName);
+    }
+
+    private static java.io.File resolveRevokedMarkerFile(Context ctx) {
+        return resolveMarkerFile(ctx, REVOKED_MARKER_FILE);
+    }
+
+    private static long readMarkerLongLocked(java.io.File f, long fallback) {
+        if (f == null || !f.exists()) return fallback;
+        try (java.io.FileInputStream fis = new java.io.FileInputStream(f)) {
+            byte[] buf = new byte[64];
+            int n = fis.read(buf);
+            if (n <= 0) return fallback;
+            String s = new String(buf, 0, n, StandardCharsets.US_ASCII).trim();
+            return s.isEmpty() ? fallback : Long.parseLong(s);
+        } catch (Throwable ignored) {
+            return fallback;
+        }
+    }
+
+    private static void writeMarkerLongLocked(java.io.File f, long value) {
+        if (f == null) return;
+        try {
+            java.io.File parent = f.getParentFile();
+            if (parent != null && !parent.exists()) parent.mkdirs();
+            try (java.io.FileOutputStream fos = new java.io.FileOutputStream(f, false)) {
+                fos.write(Long.toString(value).getBytes(StandardCharsets.US_ASCII));
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    /** Returns the monotonic cross-process MASQUE session generation. */
+    public static long currentSessionGeneration(Context ctx) {
+        synchronized (REVOKED_MARKER_LOCK) {
+            return readMarkerLongLocked(resolveMarkerFile(ctx, SESSION_GEN_FILE), 0L);
+        }
+    }
+
+    /** Advances and persists the monotonic cross-process MASQUE session generation. */
+    public static long nextSessionGeneration(Context ctx) {
+        synchronized (REVOKED_MARKER_LOCK) {
+            java.io.File f = resolveMarkerFile(ctx, SESSION_GEN_FILE);
+            long next = readMarkerLongLocked(f, 0L) + 1L;
+            if (next < 1L) next = 1L;
+            writeMarkerLongLocked(f, next);
+            return next;
+        }
+    }
+
+    /** Cross-process marker written by :colgram_masque BEFORE closing oldTun during reconnect. */
+    public static void markReconnectingUntil(Context ctx, long untilWallMs) {
+        synchronized (REVOKED_MARKER_LOCK) {
+            java.io.File f = resolveMarkerFile(ctx, RECONNECTING_MARKER_FILE);
+            if (f == null) return;
+            long nowWall = System.currentTimeMillis();
+            long clamped = Math.min(untilWallMs, nowWall + MAX_RECONNECTING_MARKER_AHEAD_MS);
+            if (clamped <= nowWall) {
+                if (f.exists()) f.delete();
+                return;
+            }
+            writeMarkerLongLocked(f, clamped);
+        }
+    }
+
+    public static void clearReconnectingMarker(Context ctx) {
+        synchronized (REVOKED_MARKER_LOCK) {
+            try {
+                java.io.File f = resolveMarkerFile(ctx, RECONNECTING_MARKER_FILE);
+                if (f != null && f.exists()) f.delete();
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    public static boolean isReconnectingMarkerActive(Context ctx) {
+        if (probeTestOverrideActive) return false;
+        synchronized (REVOKED_MARKER_LOCK) {
+            java.io.File f = resolveMarkerFile(ctx, RECONNECTING_MARKER_FILE);
+            long until = readMarkerLongLocked(f, 0L);
+            if (until <= 0L) return false;
+            long nowWall = System.currentTimeMillis();
+            return nowWall < until && (until - nowWall) <= MAX_RECONNECTING_MARKER_AHEAD_MS;
+        }
     }
 
     /** Zero-cache cross-process revoke marker written by :colgram_masque on onRevoke()/stopRevoked(). */
@@ -421,17 +510,29 @@ private static volatile String udpRelay;
                 java.io.File marker = resolveRevokedMarkerFile(ctx);
                 if (marker == null) return;
                 if (revoked) {
-                    java.io.File parent = marker.getParentFile();
-                    if (parent != null && !parent.exists()) {
-                        parent.mkdirs();
-                    }
-                    if (!marker.exists()) {
-                        marker.createNewFile();
-                    }
+                    long curGen = readMarkerLongLocked(resolveMarkerFile(ctx, SESSION_GEN_FILE), 0L);
+                    writeMarkerLongLocked(marker, curGen);
                 } else if (marker.exists()) {
                     marker.delete();
                 }
             } catch (Throwable ignored) {}
+        }
+    }
+
+    /**
+     * Generation-guarded revoke write: a delayed {@code onRevoke()} from an older service
+     * instance whose {@code revokedGen < currentSessionGeneration(ctx)} cannot kill a fresh session.
+     */
+    public static boolean setRevokedMarkerForGeneration(Context ctx, long revokedGen) {
+        synchronized (REVOKED_MARKER_LOCK) {
+            long curGen = readMarkerLongLocked(resolveMarkerFile(ctx, SESSION_GEN_FILE), 0L);
+            if (revokedGen < curGen) {
+                return false;
+            }
+            java.io.File marker = resolveRevokedMarkerFile(ctx);
+            if (marker == null) return false;
+            writeMarkerLongLocked(marker, Math.max(revokedGen, curGen));
+            return true;
         }
     }
 
@@ -440,7 +541,10 @@ private static volatile String udpRelay;
         synchronized (REVOKED_MARKER_LOCK) {
             try {
                 java.io.File marker = resolveRevokedMarkerFile(ctx);
-                return marker != null && marker.exists();
+                if (marker == null || !marker.exists()) return false;
+                long curGen = readMarkerLongLocked(resolveMarkerFile(ctx, SESSION_GEN_FILE), 0L);
+                long markedGen = readMarkerLongLocked(marker, Long.MAX_VALUE);
+                return markedGen >= curGen;
             } catch (Throwable ignored) {
                 return false;
             }
@@ -480,11 +584,25 @@ private static volatile String udpRelay;
                                     android.net.NetworkCapabilities nc = cm.getNetworkCapabilities(network);
                                     if (nc != null && isOwnVpnCaps(nc)) {
                                         CACHED_VPN_NETWORKS.add(network);
-                                    } else {
-                                        CACHED_VPN_NETWORKS.remove(network);
                                     }
-                                } catch (Throwable ignored) {
-                                    CACHED_VPN_NETWORKS.remove(network);
+                                } catch (Throwable ignored) {}
+                            }
+
+                            @Override
+                            public void onCapabilitiesChanged(android.net.Network network,
+                                                              android.net.NetworkCapabilities nc) {
+                                if (network == null) return;
+                                if (nc != null && isOwnVpnCaps(nc)) {
+                                    CACHED_VPN_NETWORKS.add(network);
+                                } else if (nc != null && nc.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) {
+                                    if (android.os.Build.VERSION.SDK_INT >= 30) {
+                                        try {
+                                            int ownerUid = nc.getOwnerUid();
+                                            if (ownerUid > 0 && ownerUid != android.os.Process.myUid()) {
+                                                CACHED_VPN_NETWORKS.remove(network);
+                                            }
+                                        } catch (Throwable ignored) {}
+                                    }
                                 }
                             }
 
@@ -496,13 +614,23 @@ private static volatile String udpRelay;
                 cm.registerNetworkCallback(req, cb);
                 vpnNetCallback = cb;
                 vpnCallbackRegistered = true;
-                // Prime once on initial registration so immediate checks see already-up own VPNs.
+                // Prime from ALL networks (not just getActiveNetwork()) so already-up/non-default own VPNs are visible.
                 try {
                     android.net.Network active = cm.getActiveNetwork();
                     if (active != null) {
                         android.net.NetworkCapabilities ac = cm.getNetworkCapabilities(active);
                         if (ac != null && isOwnVpnCaps(ac)) {
                             CACHED_VPN_NETWORKS.add(active);
+                        }
+                    }
+                    android.net.Network[] all = cm.getAllNetworks();
+                    if (all != null) {
+                        for (android.net.Network net : all) {
+                            if (net == null) continue;
+                            android.net.NetworkCapabilities nc = cm.getNetworkCapabilities(net);
+                            if (nc != null && isOwnVpnCaps(nc)) {
+                                CACHED_VPN_NETWORKS.add(net);
+                            }
                         }
                     }
                 } catch (Throwable ignored) {}
@@ -543,7 +671,6 @@ private static volatile String udpRelay;
                         return true;
                     }
                 }
-                return false;
             }
             android.net.Network active = cm.getActiveNetwork();
             if (active != null) {
@@ -628,12 +755,36 @@ private static volatile String udpRelay;
         lastHealthProbeAtMs = now;
         boolean processAlive = isMasqueProcessAlive(target, serviceState.servicePid());
         boolean vpnLive = isAndroidVpnInterfaceLive(target, now, serviceState.firstUpAt());
+        if (vpnLive) {
+            consecutiveVpnNotLiveCount = 0;
+            firstVpnNotLiveAtMs = 0L;
+        }
         if (!processAlive || !vpnLive) {
+            boolean revokedNow = isVpnPermissionRevoked(target);
+            boolean externalVpnNow = hasAuthoritativeExternalVpn(target);
+            if (processAlive && !vpnLive && !revokedNow && !externalVpnNow) {
+                if (isReconnectingMarkerActive(target)) {
+                    return true;
+                }
+                if (!probeTestOverrideActive) {
+                    int strikes = ++consecutiveVpnNotLiveCount;
+                    long firstAt = firstVpnNotLiveAtMs;
+                    if (firstAt <= 0L || now < firstAt) {
+                        firstVpnNotLiveAtMs = now > 0L ? now : 1L;
+                        return true;
+                    }
+                    if (strikes < 2 || (now - firstAt) < VPN_DROP_CONFIRM_MS) {
+                        return true;
+                    }
+                }
+            }
+            consecutiveVpnNotLiveCount = 0;
+            firstVpnNotLiveAtMs = 0L;
             String reason = !processAlive
                     ? "Сервис WARP остановлен системой"
-                    : (isVpnPermissionRevoked(target)
+                    : (revokedNow
                             ? "Разрешение Android VPN отозвано"
-                            : (hasAuthoritativeExternalVpn(target)
+                            : (externalVpnNow
                                     ? "Активен другой Android VPN"
                                     : "VPN-соединение WARP прервано"));
             if (serviceState.invalidateIfUnhealthy(now, processAlive, vpnLive)) {
@@ -673,13 +824,37 @@ private static volatile String udpRelay;
         Context target = resolveAppContext(ctx);
         boolean processAlive = isMasqueProcessAlive(target, serviceState.servicePid());
         boolean vpnLive = isAndroidVpnInterfaceLive(target, now, serviceState.firstUpAt());
+        if (vpnLive) {
+            consecutiveVpnNotLiveCount = 0;
+            firstVpnNotLiveAtMs = 0L;
+        }
         if (!processAlive || !vpnLive) {
+            boolean revokedNow = isVpnPermissionRevoked(target);
+            boolean externalVpnNow = hasAuthoritativeExternalVpn(target);
+            if (processAlive && !vpnLive && !revokedNow && !externalVpnNow) {
+                if (isReconnectingMarkerActive(target)) {
+                    return true;
+                }
+                if (!probeTestOverrideActive) {
+                    int strikes = ++consecutiveVpnNotLiveCount;
+                    long firstAt = firstVpnNotLiveAtMs;
+                    if (firstAt <= 0L || now < firstAt) {
+                        firstVpnNotLiveAtMs = now > 0L ? now : 1L;
+                        return true;
+                    }
+                    if (strikes < 2 || (now - firstAt) < VPN_DROP_CONFIRM_MS) {
+                        return true;
+                    }
+                }
+            }
+            consecutiveVpnNotLiveCount = 0;
+            firstVpnNotLiveAtMs = 0L;
             staleHeartbeatPingSentAtMs = 0L;
             String reason = !processAlive
                     ? "Сервис WARP остановлен системой"
-                    : (isVpnPermissionRevoked(target)
+                    : (revokedNow
                             ? "Разрешение Android VPN отозвано"
-                            : (hasAuthoritativeExternalVpn(target)
+                            : (externalVpnNow
                                     ? "Активен другой Android VPN"
                                     : "VPN-соединение WARP прервано"));
             if (serviceState.invalidateIfUnhealthy(now, processAlive, vpnLive)) {
@@ -941,12 +1116,24 @@ private static volatile String udpRelay;
         }
         if (hasAuthoritativeExternalVpn(ctx)) throw new IllegalStateException("Активен другой Android VPN");
         serviceContext = ctx.getApplicationContext();
+        final long sessionGen = explicitUserStart
+                ? nextSessionGeneration(serviceContext)
+                : currentSessionGeneration(serviceContext);
+        if (explicitUserStart) {
+            setRevokedMarker(serviceContext, false);
+        }
         final long attempt = serviceState.begin();
         up = false;
         lastFailure = null;
         lastHealthProbeAtMs = 0L;
         staleHeartbeatPingSentAtMs = 0L;
-        unregisterVpnCallbackLocked(serviceContext);
+        consecutiveVpnNotLiveCount = 0;
+        firstVpnNotLiveAtMs = 0L;
+        try {
+            android.net.ConnectivityManager cmPre =
+                    (android.net.ConnectivityManager) serviceContext.getSystemService(Context.CONNECTIVITY_SERVICE);
+            ensureVpnCallbackRegistered(cmPre);
+        } catch (Throwable ignored) {}
         startupStage = "Запуск сервиса";
         final CountDownLatch done = new CountDownLatch(1);
         android.os.ResultReceiver callback = new android.os.ResultReceiver(null) {
@@ -999,6 +1186,9 @@ private static volatile String udpRelay;
                     lastFailure = null;
                     lastHealthProbeAtMs = 0L;
                     staleHeartbeatPingSentAtMs = 0L;
+                    consecutiveVpnNotLiveCount = 0;
+                    firstVpnNotLiveAtMs = 0L;
+                    clearReconnectingMarker(serviceContext);
                     String text = data == null ? null : data.getString("trace");
                     lastTrace = Collections.unmodifiableMap(ColgramMasqueNative.parseTrace(text == null ? "" : text));
                     up = true;
@@ -1080,9 +1270,10 @@ private static volatile String udpRelay;
                     lastStopDispatchedAtMs = 0L;
                 }
                 try {
-                    consent.set(ColgramMasqueVpnService.start(serviceContext, localAddress(serviceContext),
+                    consent.set(ColgramMasqueVpnService.startWithSessionGen(
+                            serviceContext, localAddress(serviceContext),
                             effectiveEdgeForDial(serviceContext), socksFront, callback,
-                            finalHintEdge, finalHintMode, explicitUserStart));
+                            finalHintEdge, finalHintMode, explicitUserStart, sessionGen));
                 } catch (RuntimeException startErr) {
                     vpnServiceStartDispatched.set(false);
                     throw startErr;
@@ -1447,8 +1638,11 @@ private static volatile String udpRelay;
                             }
                         }
                         if (phys != null && physCaps != null) {
-                            activeIsCellular = physCaps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR)
-                                    && !physCaps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI);
+                            boolean meteredWifiHotspot = physCaps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)
+                                    && !physCaps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_METERED);
+                            activeIsCellular = (physCaps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR)
+                                    && !physCaps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI))
+                                    || meteredWifiHotspot;
                             android.net.LinkProperties lp = cm.getLinkProperties(phys);
                             if (lp != null) {
                                 activeIface = lp.getInterfaceName();
@@ -2111,16 +2305,18 @@ private static volatile String udpRelay;
                                             String jsonBody, int timeoutMs, long deadlineNs) throws IOException {
         final String host = "api.cloudflareclient.com";
         List<String> resolvedList = new ArrayList<>();
-        try {
-            for (InetAddress a : InetAddress.getAllByName(host)) {
-                if (a instanceof Inet4Address) {
-                    String s = a.getHostAddress();
-                    if (ColgramWarp.isPlausibleCloudflareWarpIp(s) && !resolvedList.contains(s)) {
-                        resolvedList.add(s);
+        if (!ColgramNetworkPolicy.mustForbidSystemDns()) {
+            try {
+                for (InetAddress a : InetAddress.getAllByName(host)) {
+                    if (a instanceof Inet4Address) {
+                        String s = a.getHostAddress();
+                        if (ColgramWarp.isPlausibleCloudflareWarpIp(s) && !resolvedList.contains(s)) {
+                            resolvedList.add(s);
+                        }
                     }
                 }
-            }
-        } catch (Throwable ignored) {}
+            } catch (Throwable ignored) {}
+        }
         if (resolvedList.isEmpty() && TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime()) > 500L) {
             try {
                 InetAddress[] resolved = ColgramDohResolver.resolve(host);
@@ -4182,7 +4378,7 @@ private static volatile String udpRelay;
                     }
                 } catch (Throwable ignored) {}
             }
-            if (out.isEmpty()) {
+            if (out.isEmpty() && !ColgramNetworkPolicy.mustForbidSystemDns()) {
                 try {
                     for (InetAddress a : InetAddress.getAllByName(host)) {
                         if (a instanceof Inet4Address) addUniqueIpv4(out, a.getAddress());

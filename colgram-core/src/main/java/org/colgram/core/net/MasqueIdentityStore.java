@@ -98,6 +98,19 @@ public final class MasqueIdentityStore {
     private static volatile Identity cachedIdentity;
     private static volatile String lastWorkingCfApiIp;
     private static volatile MasqueTlsDialer.TlsMode lastWorkingCfApiMode = MasqueTlsDialer.TlsMode.PLAIN;
+    private static volatile boolean oobDemotedForNetwork;
+
+    public static void markOobDemoted() {
+        oobDemotedForNetwork = true;
+    }
+
+    public static boolean isOobDemoted() {
+        return oobDemotedForNetwork;
+    }
+
+    public static void resetOobDemotion() {
+        oobDemotedForNetwork = false;
+    }
 
     private static final char[] B64_ENC =
             "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".toCharArray();
@@ -595,7 +608,7 @@ public final class MasqueIdentityStore {
     }
 
     private static List<String> buildApiIpOrder(String preferredIp) {
-        List<String> order = new ArrayList<>(CF_API_IPS.length + 2);
+        List<String> order = new ArrayList<>(CF_API_IPS.length + 6);
         if (!isBlank(preferredIp)) {
             order.add(preferredIp.trim());
         }
@@ -608,6 +621,20 @@ public final class MasqueIdentityStore {
                 order.add(ip);
             }
         }
+        try {
+            java.net.InetAddress[] dohAddrs = org.colgram.core.ColgramDohResolver.resolveWithIpv6(CF_API_HOST);
+            boolean allowV6 = org.colgram.core.ColgramDohResolver.hasGlobalRoutableIpv6();
+            if (dohAddrs != null) {
+                for (java.net.InetAddress addr : dohAddrs) {
+                    if (addr == null) continue;
+                    if (addr instanceof java.net.Inet6Address && !allowV6) continue;
+                    String ip = addr.getHostAddress();
+                    if (!isBlank(ip) && !order.contains(ip)) {
+                        order.add(ip);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
         return order;
     }
 
@@ -624,12 +651,24 @@ public final class MasqueIdentityStore {
                 ? preferredIp
                 : lastWorkingCfApiIp;
         boolean nativeOk = (protect == null || protect.supportsFdProtect()) && isNativeDesyncAvailable();
+        boolean preferSplitOverOob = oobDemotedForNetwork || MasqueTlsDialer.getCellularHint();
         if (laneIdx == 0 && remembered != null && ip.equals(rememberedIp)) {
-            if (remembered != MasqueTlsDialer.TlsMode.NATIVE_OOB_SPLIT || nativeOk) {
+            if (remembered != MasqueTlsDialer.TlsMode.NATIVE_OOB_SPLIT
+                    || (nativeOk && !preferSplitOverOob)) {
                 modes.add(remembered);
             }
         }
-        if (laneIdx == 1) {
+        if (preferSplitOverOob) {
+            if (laneIdx == 0) {
+                addModeUnique(modes, MasqueTlsDialer.TlsMode.RECORD_SPLIT, nativeOk);
+                addModeUnique(modes, MasqueTlsDialer.TlsMode.PLAIN, nativeOk);
+                addModeUnique(modes, MasqueTlsDialer.TlsMode.NATIVE_OOB_SPLIT, nativeOk);
+            } else {
+                addModeUnique(modes, MasqueTlsDialer.TlsMode.PLAIN, nativeOk);
+                addModeUnique(modes, MasqueTlsDialer.TlsMode.RECORD_SPLIT, nativeOk);
+                addModeUnique(modes, MasqueTlsDialer.TlsMode.NATIVE_OOB_SPLIT, nativeOk);
+            }
+        } else if (laneIdx == 1) {
             addModeUnique(modes, MasqueTlsDialer.TlsMode.RECORD_SPLIT, nativeOk);
             addModeUnique(modes, MasqueTlsDialer.TlsMode.PLAIN, nativeOk);
             addModeUnique(modes, MasqueTlsDialer.TlsMode.NATIVE_OOB_SPLIT, nativeOk);
@@ -794,6 +833,9 @@ public final class MasqueIdentityStore {
                                 }
                                 return;
                             } catch (IOException ex) {
+                                if (mode == MasqueTlsDialer.TlsMode.NATIVE_OOB_SPLIT && tcpConnected[0]) {
+                                    oobDemotedForNetwork = true;
+                                }
                                 if (!waveCancelled.get() && !isCancelled(cancelled)) {
                                     IOException wrapped = new IOException("phase=" + phase + " api=" + ip + ":" + CF_API_PORT
                                             + " mode=" + mode + " (" + ex.getClass().getSimpleName()
@@ -899,11 +941,14 @@ public final class MasqueIdentityStore {
                     try {
                         ns = ColgramNativeDesync.connect(
                                 cleanIp, CF_API_PORT, timeoutMs, 0, 0, fdProtector, netSnap.handle);
-                    } catch (ColgramNativeDesync.NetworkBindException bindErr) {
-                        MasqueTlsDialer.clearActivePhysicalNetworkIfHandle(netSnap.handle);
-                        if ((waveCancelled != null && waveCancelled.get()) || isCancelled(cancelled)) {
-                            throw new IOException("phase=cancelled api=" + cleanIp + ":" + CF_API_PORT, bindErr);
+                    } catch (ColgramNativeDesync.ProtectRejectedException protErr) {
+                        throw protErr;
+                    } catch (IOException bindOrConnErr) {
+                        if (netSnap.handle == 0L || (waveCancelled != null && waveCancelled.get()) || isCancelled(cancelled)) {
+                            throw bindOrConnErr;
                         }
+                        MasqueTlsDialer.clearActivePhysicalNetworkIfHandle(netSnap.handle);
+                        MasqueTlsDialer.requestPhysicalNetworkRefresh();
                         int retryMs = (int) Math.max(MIN_ATTEMPT_BUDGET_MS, remainingMs(attemptDeadlineNs));
                         ns = ColgramNativeDesync.connect(
                                 cleanIp, CF_API_PORT, retryMs, 0, 0, fdProtector, 0L);
@@ -946,15 +991,43 @@ public final class MasqueIdentityStore {
                         throw new IOException("phase=" + phase + " VpnService.protect(Socket) returned false");
                     }
                 }
+                boolean boundToNet = false;
                 if (netSnap.network != null) {
                     try {
                         netSnap.network.bindSocket(raw);
+                        boundToNet = true;
                     } catch (IOException | RuntimeException staleNetErr) {
                         MasqueTlsDialer.clearActivePhysicalNetworkIfHandle(netSnap.handle);
+                        MasqueTlsDialer.requestPhysicalNetworkRefresh();
                     }
                 }
                 int connMs = (int) Math.max(MIN_ATTEMPT_BUDGET_MS, remainingMs(attemptDeadlineNs));
-                raw.connect(new InetSocketAddress(cleanIp, CF_API_PORT), connMs);
+                try {
+                    raw.connect(new InetSocketAddress(cleanIp, CF_API_PORT), connMs);
+                } catch (IOException connErr) {
+                    if (!boundToNet || netSnap.handle == 0L
+                            || (waveCancelled != null && waveCancelled.get()) || isCancelled(cancelled)) {
+                        throw connErr;
+                    }
+                    MasqueTlsDialer.clearActivePhysicalNetworkIfHandle(netSnap.handle);
+                    MasqueTlsDialer.requestPhysicalNetworkRefresh();
+                    int retryConnMs = (int) Math.max(MIN_ATTEMPT_BUDGET_MS, remainingMs(attemptDeadlineNs));
+                    if (waveSockets != null) waveSockets.remove(registeredRaw);
+                    if (activeSockets != null) activeSockets.remove(registeredRaw);
+                    MasqueTlsDialer.closeQuietly(raw);
+                    raw = new Socket(Proxy.NO_PROXY);
+                    registeredRaw = raw;
+                    if (waveSockets != null) waveSockets.add(raw);
+                    if (activeSockets != null) activeSockets.add(raw);
+                    raw.setTcpNoDelay(true);
+                    if (protect != null) {
+                        boolean retryProtOk = protect.protect(raw);
+                        if (!retryProtOk) {
+                            throw new IOException("phase=" + phase + " VpnService.protect(Socket) returned false on retry");
+                        }
+                    }
+                    raw.connect(new InetSocketAddress(cleanIp, CF_API_PORT), retryConnMs);
+                }
                 tcpConnectedOut[0] = true;
                 if ((waveCancelled != null && waveCancelled.get()) || isCancelled(cancelled)) {
                     throw new IOException("phase=cancelled api=" + cleanIp + ":" + CF_API_PORT);

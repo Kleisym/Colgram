@@ -72,6 +72,9 @@ def scan_file(filepath):
         if filepath.endswith(".xml") and 'android:allowBackup="true"' in raw_line:
             findings.append((line_no, "android:allowBackup=true", stripped))
 
+        if filepath.endswith(".xml") and 'android:allowAudioPlaybackCapture="true"' in raw_line:
+            findings.append((line_no, "android:allowAudioPlaybackCapture=true", stripped))
+
         if filepath.endswith((".java", ".kt")):
             if "FirebaseUserActions.getInstance(" in raw_line:
                 if not _window_has(lines, idx, ("allow_firebase", "ColgramConfig"), before=10, after=1):
@@ -86,8 +89,29 @@ def scan_file(filepath):
                     findings.append((line_no, "unguarded-TL_help_saveAppLog", stripped))
 
             if basename == "ConnectionsManager.java" and "InetAddress.getByName(" in raw_line:
-                if not _window_has(lines, idx, ("ColgramConfig.isStrictProxySecurityEnabled", "isStrictEncryptedDnsOnly"), before=10, after=1):
+                if not _window_has(lines, idx, ("ColgramConfig.isStrictProxySecurityEnabled", "isStrictEncryptedDnsOnly", "ColgramNetworkPolicy.mustForbidSystemDns"), before=10, after=1):
                     findings.append((line_no, "unguarded-system-dns-fallback", stripped))
+
+            if "InetAddress.getAllByName(" in raw_line:
+                is_doh_resolve_system = (
+                    basename == "ColgramDohResolver.java"
+                    and _window_has(lines, idx, ("private static InetAddress[] resolveSystem(",), before=5, after=0)
+                )
+                if not is_doh_resolve_system and not _window_has(
+                    lines,
+                    idx,
+                    (
+                        "ColgramNetworkPolicy.mustForbidSystemDns",
+                        "ColgramConfig.isStrictProxySecurityEnabled",
+                        "ColgramConfig.isMaxAnonymityEnabled",
+                        "isStrictEncryptedDnsOnly",
+                        "canUseSystemDnsFallbackForSelf",
+                        "isIpLiteral(",
+                    ),
+                    before=16,
+                    after=2,
+                ):
+                    findings.append((line_no, "unguarded-system-dns-getAllByName", stripped))
 
             if basename == "ColgramDohResolver.java" and ("for (String dnsIp : EMERGENCY_UDP_DNS)" in raw_line or "53)" in raw_line and "DatagramPacket" in raw_line):
                 if not _window_has(lines, idx, ("isStrictEncryptedDnsOnly()",), before=12, after=2):
@@ -96,6 +120,16 @@ def scan_file(filepath):
             if norm_path.endswith("org/telegram/messenger/NetworkMonitorAutoDetect.java") or basename == "NetworkMonitorAutoDetect.java":
                 if "wifiInfo.getSSID()" in raw_line and not _window_has(lines, idx, ("ColgramConfig",), before=8, after=1):
                     findings.append((line_no, "unguarded-wifi-ssid", stripped))
+
+    if basename == "AndroidManifest.xml":
+        content = "\n".join(lines)
+        is_test_overlay = any(seg in norm_path for seg in ("/src/debug/", "/src/androidTest/", "/src/test/"))
+        is_app_manifest = (
+            "android:allowBackup=" in content
+            or 'android:name="org.telegram.messenger.ApplicationLoader' in content
+        )
+        if not is_test_overlay and is_app_manifest and "android:dataExtractionRules=" not in content:
+            findings.append((1, "missing-dataExtractionRules", "<application missing android:dataExtractionRules"))
 
     return findings
 

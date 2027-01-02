@@ -51,7 +51,7 @@ class BypassConcurrencyAndNoSleepContractsTest(unittest.TestCase):
             r"MAX_WORKER_POOL_THREADS\s*=\s*24\b",
             r"MAX_HANDSHAKE_POOL_THREADS\s*=\s*32\b",
             r"MAX_DIAL_RACE_THREADS\s*=\s*96\b",
-            r"MAX_SYSTEM_WIDE_WORKER_THREADS\s*=\s*384\b",
+            r"MAX_SYSTEM_WIDE_WORKER_THREADS\s*=\s*512\b",
             r"MAX_L3_PROBE_THREADS\s*=\s*8\b",
             r"SYSTEM_WIDE_CLIENT_CAP\s*=\s*256\b",
             r"HANDSHAKE_SLOTS\s*=\s*new\s+java\.util\.concurrent\.Semaphore\(\s*MAX_HANDSHAKE_POOL_THREADS\s*\)",

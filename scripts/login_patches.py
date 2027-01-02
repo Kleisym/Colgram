@@ -24,18 +24,34 @@ def patch_phone_focus(source):
     return source.replace(anchor, replacement, 1)
 
 
-def patch_phone_form(source):
+def patch_phone_form(source, eol_patch_fn=None, filepath=None):
     marker = '// COLGRAM_PHONE_SYSTEM_IME'
     if marker in source:
         return source
-    start = source.index('    public class PhoneView extends SlideView ')
-    end = source.index('        private void requestPasskey(boolean clickedButton)', start)
+    start_anchor = '    public class PhoneView extends SlideView '
+    end_anchor = '        private void requestPasskey(boolean clickedButton)'
+    start = source.find(start_anchor)
+    end = source.find(end_anchor, start) if start >= 0 else -1
+    if start < 0 or end < 0:
+        msg = 'Missing pinned PhoneView class bounds in LoginActivity'
+        if eol_patch_fn is not None:
+            eol_patch_fn(filepath or '', start_anchor, start_anchor, msg)
+        else:
+            print(f' [!] {msg}')
+        return False
     phone = source[start:end]
+    missed = False
 
     def replace(anchor, body):
-        nonlocal phone
+        nonlocal phone, missed
         if phone.count(anchor) != 1:
-            raise ValueError('Missing or ambiguous pinned PhoneView anchor: ' + anchor.splitlines()[0])
+            msg = 'Missing or ambiguous pinned PhoneView anchor: ' + anchor.splitlines()[0]
+            if eol_patch_fn is not None:
+                eol_patch_fn(filepath or '', anchor, body, msg)
+            else:
+                print(f' [!] {msg}')
+            missed = True
+            return
         phone = phone.replace(anchor, body, 1)
 
     replace('''        public boolean hasCustomKeyboard() {
@@ -147,6 +163,8 @@ def patch_phone_form(source):
             cancelColgramPhoneRequest();
             super.onDestroyActivity();
             if (cancelRequestingPasskey != null) {''')
+    if missed:
+        return False
     return source[:start] + phone + source[end:]
 
 

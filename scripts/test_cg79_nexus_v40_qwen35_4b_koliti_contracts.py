@@ -42,13 +42,13 @@ class TestCg79NexusV40Qwen35_4bKolitiContracts(unittest.TestCase):
             self.assertEqual(0, p.read_bytes().count(b"\r"), f"{p.name} must stay pure LF")
 
         cmake = _read_lf(CMAKE)
-        self.assertIn("VERSION 40.0.0", cmake)
+        self.assertIn("VERSION 59.0.0", cmake)
         self.assertIn("nexus/nexus_vision.cpp", cmake)
         self.assertTrue((VENDOR_CPP / "nexus" / "nexus_vision.cpp").is_file())
 
         self.assertIn("using GgufFile = NexusGgufReader;", _read_lf(GGUF_HPP))
-        self.assertIn("NEXUS v40.0 CHRONOS", _read_lf(JNI_CPP))
-        self.assertIn("NEXUS-v40", _read_lf(ENGINE_CPP))
+        self.assertIn("NEXUS v59.0 FRONTIER", _read_lf(JNI_CPP))
+        self.assertIn("NEXUS-v59", _read_lf(ENGINE_CPP))
 
         gemm_h = _read_lf(GEMM_HPP)
         self.assertIn("QT_Q2_K   = 10,", gemm_h)
@@ -120,7 +120,7 @@ class TestCg79NexusV40Qwen35_4bKolitiContracts(unittest.TestCase):
         self.assertIn("stripStreamingToolTail(", tools)
 
         eng = _read_lf(AI_ENGINE)
-        self.assertIn("queryAllowsToolCalls(", eng)
+        self.assertIn("buildSystemPrompt(plan.resolvedMode, hasChatCtx, hasWebCtx, standardChatMode)", eng)
         self.assertIn("Math.min(5200,", eng)
         self.assertIn("selectRelevantContext(req.activeChatMessages, req.userQuery, 48,", eng)
         self.assertIn("<tool_response>", eng)
@@ -152,13 +152,13 @@ class TestCg79NexusV40Qwen35_4bKolitiContracts(unittest.TestCase):
         self.assertIn("activeSnippetsMem.size() < 25", sheet)
         self.assertIn("collectActiveChatSnippets(chatRef, 80, true)", sheet)
         self.assertIn(">= 320L", sheet)
-        self.assertIn('"NEXUS v40"', sheet)
+        self.assertIn('"NEXUS v59"', sheet)
         self.assertNotIn('"NEXUS v33"', sheet)
         self.assertEqual(1, sheet.count("ColgramAiEngine.getInstance().warmUpAsync("))
 
         ai_act = _read_lf(AI_ACT)
         self.assertIn("Qwen3.5-2B", ai_act)
-        self.assertIn("NEXUS v40.0 CHRONOS", ai_act)
+        self.assertIn("NEXUS v59.0 FRONTIER", ai_act)
         self.assertNotIn("Toast.makeText(", ai_act)
 
         versions = _read_lf(VERSIONS)

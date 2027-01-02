@@ -8655,10 +8655,15 @@ def apply_pinned_consolidated_patch(repo_path, root_dir):
         manifest = json.load(mf)
     pinned_commit = manifest.get("telegram_commit", "").strip()
     pinned_version = manifest.get("telegram_version", "13.4.6").strip()
-    patch_candidates = [
+    env_override = os.environ.get("COLGRAM_CONSOLIDATED_PATCH", "").strip()
+    patch_candidates = []
+    if env_override:
+        patch_candidates.append(env_override)
+    patch_candidates.extend([
         os.path.join(root_dir, "patches", f"010-colgram-{pinned_version}-consolidated.patch"),
+        os.path.join(root_dir, "patches", "010-colgram-consolidated.patch"),
         os.path.join(root_dir, "patches", "010-colgram-13.4.6-consolidated.patch"),
-    ]
+    ])
     patch_path = next((p for p in patch_candidates if os.path.isfile(p)), "")
     if not patch_path:
         return False
@@ -8669,7 +8674,8 @@ def apply_pinned_consolidated_patch(repo_path, root_dir):
     if head_proc.returncode != 0:
         return False
     head = head_proc.stdout.strip()
-    if not pinned_commit or head != pinned_commit:
+    using_rebased_override = bool(env_override) and os.path.abspath(patch_path) == os.path.abspath(env_override)
+    if not using_rebased_override and (not pinned_commit or head != pinned_commit):
         return False
     launch_path = os.path.join(repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "LaunchActivity.java")
     if os.path.isfile(launch_path):
@@ -14960,6 +14966,7 @@ _SUPERSEDED_PERF_MARKERS = {
         'hookShouldPreventDialogDelete(did, "", colgramDialogMuted);',
         "// colgram-cg28-allow-manual-clear",
     ),
+    "ApplicationLoader.java isNetworkOnlineRealtime NetworkCapabilities fix": "colgram-cg86-unvalidated-hotspot-wake",
     "MessagesStorage.java perf #3": "colgramPositive",
     "MessagesStorage.java perf #4": "// colgram-cg34-channel-sign-and-bypass",
     "ChatMessageCell.java perf #1": "colgramConsumePendingDeleteAnim(",
@@ -15010,6 +15017,7 @@ _SUPERSEDED_PERF_MARKERS = {
 
 _SUPERSEDED_NETWORK_MARKERS = {
     "ApplicationLoader.java networkCallback handoff fix": "colgramLastCapRefreshMs",
+    "ApplicationLoader.java isNetworkOnlineRealtime NetworkCapabilities fix": "colgram-cg86-unvalidated-hotspot-wake",
 }
 
 _SUPERSEDED_TURBO_MARKERS = {
@@ -24555,6 +24563,41 @@ def main():
     inject_cg84_newyear_fullstack_patches(target_repo, eol_patch_fn=_patch_file_eol)
     from cg85_reaction_mention_read_persist_patches import apply as inject_cg85_reaction_mention_read_persist_patches
     inject_cg85_reaction_mention_read_persist_patches(target_repo, eol_patch_fn=_patch_file_eol)
+    from cg86_network_warp_ui_patches import apply as inject_cg86_network_warp_ui_patches
+    inject_cg86_network_warp_ui_patches(target_repo, eol_patch_fn=_patch_file_eol)
+    from cg86_privacy_hardening_patches import apply as inject_cg86_privacy_hardening_patches
+    inject_cg86_privacy_hardening_patches(target_repo, eol_patch_fn=_patch_file_eol)
+    from cg86_ota_updater_patches import apply as inject_cg86_ota_updater_patches
+    inject_cg86_ota_updater_patches(target_repo, eol_patch_fn=_patch_file_eol)
+    _cg86_verified_superseded = (
+        (
+            "ApplicationLoader.java isNetworkOnlineRealtime NetworkCapabilities fix",
+            os.path.join(target_repo, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "ApplicationLoader.java"),
+            ("colgram-cg86-unvalidated-hotspot-wake", "NetworkCapabilities.NET_CAPABILITY_INTERNET"),
+        ),
+        (
+            "ApplicationLoader.java remove duplicate ColgramConfig.init inside LOGS_ENABLED",
+            os.path.join(target_repo, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "ApplicationLoader.java"),
+            ("COLGRAM_CG86_NO_HW_FILELOG = 1",),
+        ),
+        (
+            "AndroidManifest.xml disable allowBackup and strip BackupAgent",
+            os.path.join(target_repo, "TMessagesProj", "src", "main", "AndroidManifest.xml"),
+            ('android:allowBackup="false"', 'android:dataExtractionRules="@xml/colgram_data_extraction_rules"'),
+        ),
+        (
+            "LaunchActivity.java preserve expectedSizeBytes and sha256Url on manual OTA dialog",
+            os.path.join(target_repo, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "LaunchActivity.java"),
+            ("COLGRAM_CG86_TWO_ARG_SHA = 1",),
+        ),
+    )
+    for _miss_label, _target_f, _req_markers in _cg86_verified_superseded:
+        if _miss_label in PATCH_MISSES and os.path.exists(_target_f):
+            with open(_target_f, "r", encoding="utf-8", errors="ignore") as _f:
+                _txt = _f.read()
+            if all(_m in _txt for _m in _req_markers):
+                PATCH_MISSES[:] = [m for m in PATCH_MISSES if m != _miss_label]
+                print(f" [=] Already patched (CG86 superseded): {_miss_label}")
     _cg78_use_proxy_miss = "ProxyListActivity.java make useProxyRow toggle instant/animated and guard WARP teardown"
     if _cg78_use_proxy_miss in PATCH_MISSES:
         _pla_file = os.path.join(target_repo, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "ProxyListActivity.java")
@@ -24612,6 +24655,8 @@ def main():
 
     from tg_feature_unlocker import apply_auto_unlocks as inject_tg_feature_unlocks
     _tg_unlock_res = inject_tg_feature_unlocks(target_repo, manifest_path=os.path.join(root_dir, "config", "tg_feature_gates.json"), eol_patch_fn=_patch_file_eol)
+    for _opt_miss in _tg_unlock_res.get("optional_missed", []):
+        print(f" [!] Optional feature-gate drift (non-fatal): tg_feature_unlocker:{_opt_miss}")
     PATCH_MISSES.extend([f"tg_feature_unlocker:{m}" for m in (_tg_unlock_res.get("missed", []) + _tg_unlock_res.get("denied_refused", [])) if f"tg_feature_unlocker:{m}" not in PATCH_MISSES])
 
     # CG72: Clear misses that were already satisfied in the final converged files.

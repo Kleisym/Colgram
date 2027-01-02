@@ -1296,14 +1296,19 @@ def _configure_koliti_activity_and_perm_routing(repo_path: str, eol_patch_fn) ->
         "            return true;\n"
         "        }"
     )
-    _apply_first_matching_eol(
-        launch_path,
-        (old_deep_link_call,),
-        new_deep_link_call,
-        "LaunchActivity.handleIntent open Koliti notification extra (CG75)",
-        "handleColgramDeepLink(intent)",
-        eol_patch_fn,
-    )
+    _skip_cg75_extra = False
+    if os.path.isfile(launch_path):
+        with open(launch_path, "r", encoding="utf-8", errors="ignore") as _lf:
+            _skip_cg75_extra = "colgram-cg75-open-koliti-extra" in _lf.read()
+    if not _skip_cg75_extra:
+        _apply_first_matching_eol(
+            launch_path,
+            (old_deep_link_call,),
+            new_deep_link_call,
+            "LaunchActivity.handleIntent open Koliti notification extra (CG75)",
+            "handleColgramDeepLink(intent)",
+            eol_patch_fn,
+        )
 
     chat_path = os.path.join(
         repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "ChatActivity.java"

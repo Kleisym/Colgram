@@ -1,5 +1,5 @@
 /*
- * Pure-NEXUS v40.0 CHRONOS Zero-llama.cpp Android JNI Bridge (libcolgram_llama.so)
+ * Pure-NEXUS v59.0 FRONTIER Zero-llama.cpp Android JNI Bridge (libcolgram_llama.so)
  *
  * ZERO llama.cpp / ggml / mtmd dependencies!
  * CRITICAL ANR FIX:
@@ -33,7 +33,7 @@ nexus::engine::NexusEngine * g_engine = nullptr;
 void ensure_backend_initialized() {
     std::call_once(g_backend_once, []() {
         g_engine = new nexus::engine::NexusEngine();
-        LOGI("NEXUS v40.0 CHRONOS Pure Native Engine initialized (Zero-llama, ISA=%s)", nexus_isa_name());
+        LOGI("NEXUS v59.0 FRONTIER Pure Native Engine initialized (Zero-llama, ISA=%s)", nexus_isa_name());
     });
 }
 
@@ -234,7 +234,7 @@ extern "C" {
 // 100% LOCK-FREE: safe to call from Android Main UI thread during active generation!
 JNIEXPORT jstring JNICALL
 Java_org_colgram_core_ColgramNativeLlama_nativeGetSystemInfo(JNIEnv * env, jclass /*clazz*/) {
-    std::string info = std::string("NEXUS v40.0 CHRONOS Pure Native (Zero-llama) | ") + nexus_isa_name() + " | big.LITTLE dynamic";
+    std::string info = std::string("NEXUS v59.0 FRONTIER Pure Native (Zero-llama) | ") + nexus_isa_name() + " | big.LITTLE dynamic";
     return utf8_to_jstring(env, info);
 }
 
@@ -272,7 +272,7 @@ Java_org_colgram_core_ColgramNativeLlama_nativeGetNexusStats(JNIEnv * env, jclas
         ensure_backend_initialized();
         return utf8_to_jstring(env, g_engine->get_stats_string());
     } catch (...) {
-        return utf8_to_jstring(env, "NEXUS v40");
+        return utf8_to_jstring(env, "NEXUS v59");
     }
 }
 

@@ -39,7 +39,8 @@ final class ColgramLocalDnsProxy implements Closeable {
     private static final long GOOGLEVIDEO_CACHE_TTL_MS = 120_000L;
     private static final long STALE_GRACE_MS = 300_000L;
     private static final long GOOGLEVIDEO_STALE_GRACE_MS = 30_000L;
-    private static final long COALESCE_WAIT_MS = 12_000L;
+    private static final long COALESCE_WAIT_MS = 4_500L;
+    private static final long UPSTREAM_WAIT_TIMEOUT_MS = 4_500L;
     private static final String[] PREWARM_DOMAINS = {
             "telegram.org",
             "api.telegram.org",
@@ -260,22 +261,62 @@ final class ColgramLocalDnsProxy implements Closeable {
                     continue;
                 }
                 final byte[] query = Arrays.copyOf(buf, len);
+                final String inflightKey = (q != null) ? (q.name + "|" + q.qtype) : null;
+                final CompletableFuture<byte[]> existingLeader =
+                        inflightKey != null ? inflightByKey.get(inflightKey) : null;
+                if (existingLeader != null) {
+                    // Coalesced followers wait on the leader's future without consuming inflight permits.
+                    try {
+                        workers.execute(() -> {
+                            try {
+                                awaitFollowerReply(existingLeader, query, clientAddr, clientPort);
+                            } catch (Throwable err) {
+                                sendReply(buildServFailReply(query), clientAddr, clientPort);
+                            }
+                        });
+                    } catch (Throwable rejected) {
+                        sendReply(buildServFailReply(query), clientAddr, clientPort);
+                    }
+                    continue;
+                }
                 if (!inflight.tryAcquire()) {
+                    CompletableFuture<byte[]> raceLeader =
+                            inflightKey != null ? inflightByKey.get(inflightKey) : null;
+                    if (raceLeader != null) {
+                        try {
+                            workers.execute(() -> {
+                                try {
+                                    awaitFollowerReply(raceLeader, query, clientAddr, clientPort);
+                                } catch (Throwable err) {
+                                    sendReply(buildServFailReply(query), clientAddr, clientPort);
+                                }
+                            });
+                        } catch (Throwable rejected) {
+                            sendReply(buildServFailReply(query), clientAddr, clientPort);
+                        }
+                        continue;
+                    }
                     sendReply(buildServFailReply(query), clientAddr, clientPort);
                     continue;
                 }
+                final AtomicBoolean permitReleased = new AtomicBoolean(false);
+                final Runnable releaseOnce = () -> {
+                    if (permitReleased.compareAndSet(false, true)) {
+                        inflight.release();
+                    }
+                };
                 try {
                     workers.execute(() -> {
                         try {
-                            handleUncachedQuery(q, query, clientAddr, clientPort);
+                            handleUncachedQuery(q, query, clientAddr, clientPort, releaseOnce);
                         } catch (Throwable err) {
                             sendReply(buildServFailReply(query), clientAddr, clientPort);
                         } finally {
-                            inflight.release();
+                            releaseOnce.run();
                         }
                     });
                 } catch (Throwable rejected) {
-                    inflight.release();
+                    releaseOnce.run();
                     sendReply(buildServFailReply(query), clientAddr, clientPort);
                 }
             } catch (IOException ignored) {
@@ -347,12 +388,30 @@ final class ColgramLocalDnsProxy implements Closeable {
         }
     }
 
-    private void handleUncachedQuery(Question q, byte[] query, InetAddress clientAddr, int clientPort) {
+    private void awaitFollowerReply(CompletableFuture<byte[]> leader, byte[] query,
+                                    InetAddress clientAddr, int clientPort) {
+        byte[] reply = null;
+        try {
+            reply = leader.get(COALESCE_WAIT_MS, TimeUnit.MILLISECONDS);
+        } catch (Throwable ignored) {
+        }
+        if (reply == null || reply.length < 12) {
+            sendReply(buildServFailReply(query), clientAddr, clientPort);
+            return;
+        }
+        byte[] out = reply.clone();
+        out[0] = query[0];
+        out[1] = query[1];
+        sendReply(out, clientAddr, clientPort);
+    }
+
+    private void handleUncachedQuery(Question q, byte[] query, InetAddress clientAddr, int clientPort,
+                                     Runnable releaseLeaderPermit) {
         if (tryReplyFast(query, q, clientAddr, clientPort)) {
             return;
         }
         String key = q != null ? (q.name + "|" + q.qtype) : null;
-        byte[] reply = resolveCoalesced(key, q, query);
+        byte[] reply = resolveCoalesced(key, q, query, releaseLeaderPermit);
         if (reply == null || reply.length < 12) {
             sendReply(buildServFailReply(query), clientAddr, clientPort);
             return;
@@ -393,6 +452,10 @@ final class ColgramLocalDnsProxy implements Closeable {
     }
 
     private byte[] resolveCoalesced(String key, Question q, byte[] query) {
+        return resolveCoalesced(key, q, query, null);
+    }
+
+    private byte[] resolveCoalesced(String key, Question q, byte[] query, Runnable releaseLeaderPermit) {
         if (key == null) {
             return lookupUpstream(q, query);
         }
@@ -400,6 +463,8 @@ final class ColgramLocalDnsProxy implements Closeable {
         CompletableFuture<byte[]> created = new CompletableFuture<>();
         CompletableFuture<byte[]> existing = inflightByKey.putIfAbsent(key, created);
         if (existing != null) {
+            // Lost the singleflight leader race: release the semaphore permit immediately before waiting.
+            if (releaseLeaderPermit != null) releaseLeaderPermit.run();
             try {
                 return existing.get(COALESCE_WAIT_MS, TimeUnit.MILLISECONDS);
             } catch (Throwable ignored) {
@@ -429,20 +494,120 @@ final class ColgramLocalDnsProxy implements Closeable {
         }
     }
 
+    static boolean isCaptiveOrLocalDomain(String host) {
+        if (host == null || host.isEmpty()) return false;
+        String h = host.trim().toLowerCase(Locale.ROOT);
+        while (h.endsWith(".")) h = h.substring(0, h.length() - 1);
+        if (h.isEmpty()) return false;
+        if (h.indexOf('.') < 0) return true;
+        if (h.endsWith(".local") || h.endsWith(".lan") || h.endsWith(".home.arpa")
+                || h.endsWith(".internal") || h.endsWith(".localhost")) {
+            return true;
+        }
+        return h.equals("connectivitycheck.gstatic.com")
+                || h.equals("connectivitycheck.android.com")
+                || h.equals("clients3.google.com")
+                || h.equals("captive.apple.com")
+                || h.equals("www.msftconnecttest.com")
+                || h.equals("www.msftncsi.com")
+                || h.equals("detectportal.firefox.com")
+                || h.equals("nmcheck.gnome.org")
+                || h.startsWith("captiveportal.");
+    }
+
+    private static java.util.List<InetAddress> findCaptivePortalDnsServers(android.content.Context ctx) {
+        if (ctx == null) return java.util.Collections.emptyList();
+        try {
+            android.net.ConnectivityManager cm = (android.net.ConnectivityManager)
+                    ctx.getSystemService(android.content.Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return java.util.Collections.emptyList();
+            android.net.Network[] all = cm.getAllNetworks();
+            if (all == null) return java.util.Collections.emptyList();
+            for (android.net.Network net : all) {
+                if (net == null) continue;
+                android.net.NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+                if (caps == null
+                        || !caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                        || !caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)) {
+                    continue;
+                }
+                android.net.LinkProperties lp = cm.getLinkProperties(net);
+                if (lp == null || lp.getDnsServers() == null || lp.getDnsServers().isEmpty()) {
+                    continue;
+                }
+                java.util.List<InetAddress> out = new java.util.ArrayList<>(lp.getDnsServers().size());
+                for (InetAddress dns : lp.getDnsServers()) {
+                    if (dns == null || dns.isLoopbackAddress() || dns.isAnyLocalAddress()) continue;
+                    String ip = dns.getHostAddress();
+                    if (ip == null || ip.startsWith("198.18.0.") || ip.startsWith("172.19.0.")
+                            || ip.startsWith("fdfe:dcba:9876:")) {
+                        continue;
+                    }
+                    out.add(dns);
+                }
+                if (!out.isEmpty()) return out;
+            }
+        } catch (Throwable ignored) {}
+        return java.util.Collections.emptyList();
+    }
+
+    private byte[] queryPhysicalLinkDnsServers(byte[] wireQuery, VpnService owner,
+                                               java.util.List<InetAddress> dnsServers) {
+        if (wireQuery == null || wireQuery.length < 12 || dnsServers == null || dnsServers.isEmpty()) {
+            return null;
+        }
+        for (InetAddress target : dnsServers) {
+            DatagramSocket sock = null;
+            try {
+                sock = new DatagramSocket();
+                if (owner != null && !owner.protect(sock)) {
+                    continue;
+                }
+                sock.setSoTimeout(1_500);
+                sock.send(new DatagramPacket(wireQuery, wireQuery.length, target, 53));
+                byte[] buf = new byte[MAX_PACKET];
+                DatagramPacket resp = new DatagramPacket(buf, buf.length);
+                sock.receive(resp);
+                int len = resp.getLength();
+                if (len >= 12) {
+                    return Arrays.copyOf(buf, len);
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                if (sock != null) {
+                    try { sock.close(); } catch (Throwable ignored) {}
+                }
+            }
+        }
+        return null;
+    }
+
     private byte[] lookupUpstream(Question q, byte[] query) {
         if (customForwarder != null) {
             return customForwarder.forward(query);
         }
         VpnService owner = vpn;
         if (owner == null || closed.get()) return null;
-        if (q != null && ColgramDpiBypass.isDomesticDirectHost(q.name)) {
+        if (q != null && isCaptiveOrLocalDomain(q.name)
+                && !ColgramNetworkPolicy.isFailClosedPrivacyActive()) {
+            java.util.List<InetAddress> captiveDns =
+                    findCaptivePortalDnsServers(ColgramDpiBypass.resolveAppContext());
+            if (!captiveDns.isEmpty()) {
+                byte[] captiveReply = queryPhysicalLinkDnsServers(query, owner, captiveDns);
+                if (captiveReply != null && captiveReply.length >= 12) {
+                    return captiveReply;
+                }
+            }
+        }
+        if (q != null && ColgramDpiBypass.isDomesticDirectHost(q.name)
+                && !ColgramNetworkPolicy.mustForbidSystemDns()) {
             byte[] fastUdp = ColgramDohResolver.queryFastDomesticUdp(query, owner::protect);
             if (fastUdp != null && fastUdp.length >= 12) {
                 return fastUdp;
             }
         }
         return ColgramDohResolver.queryRawWireProtected(
-                query, owner::protect, owner::protect, owner::protect);
+                query, owner::protect, owner::protect, owner::protect, UPSTREAM_WAIT_TIMEOUT_MS);
     }
 
     private void cacheReply(String key, Question q, byte[] reply) {

@@ -492,7 +492,7 @@ public final class ColgramNativeDesync {
                     }
                     work = combined;
                     split1 = recs[0].length;
-                    if (isPq && recs.length >= 4 && origSldMid > 1800) {
+                    if (isPq && origSldMid > 0) {
                         // Align split1 directly to the record boundary inside the SNI so send_tail_split
                         // never merges both SNI halves into a single TCP segment on late-SNI PQ/PSK hellos.
                         int handshakePos = 5;

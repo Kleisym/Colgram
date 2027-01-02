@@ -40,7 +40,8 @@ public final class ColgramAiConfig {
     private static final String KEY_IDLE_UNLOAD_MIGRATED_V4 = "idle_unload_migrated_v4";
     private static final String KEY_IDLE_UNLOAD_MIGRATED_V5 = "idle_unload_migrated_v5";
     private static final String KEY_IDLE_UNLOAD_MIGRATED_V6 = "idle_unload_migrated_v6";
-    private static final int DEFAULT_IDLE_UNLOAD_SEC = 45;
+    private static final String KEY_IDLE_UNLOAD_MIGRATED_V7 = "idle_unload_migrated_v7";
+    private static final int DEFAULT_IDLE_UNLOAD_SEC = 180;
     private static final String KEY_TEMPERATURE_PCT = "temperature_pct";
     private static final String KEY_KV_MIGRATED_Q8 = "kv_migrated_q8_v1";
     private static final String KEY_VOICE_OVER_ENABLED = "voice_over_enabled";
@@ -179,7 +180,7 @@ public final class ColgramAiConfig {
         if (ctx != null) prefs(ctx).edit().putInt(KEY_CTX_OVERRIDE, Math.max(0, nCtx)).apply();
     }
 
-    /** 0 = auto big.LITTLE performance-core allocation (recommended for NEXUS v40). */
+    /** 0 = auto big.LITTLE performance-core allocation (recommended for NEXUS v59). */
     public static int getThreadsOverride(Context ctx) {
         if (ctx == null) return 0;
         SharedPreferences p = prefs(ctx);
@@ -212,18 +213,20 @@ public final class ColgramAiConfig {
     public static int getIdleUnloadSeconds(Context ctx) {
         if (ctx == null) return DEFAULT_IDLE_UNLOAD_SEC;
         SharedPreferences p = prefs(ctx);
-        if (!ColgramConfig.safeGetBoolean(p, KEY_IDLE_UNLOAD_MIGRATED_V6, false)) {
+        if (!ColgramConfig.safeGetBoolean(p, KEY_IDLE_UNLOAD_MIGRATED_V7, false)) {
             int cur = ColgramConfig.safeGetInt(p, KEY_IDLE_UNLOAD_SEC, DEFAULT_IDLE_UNLOAD_SEC);
-            if (cur == 600 || cur == 900 || cur == 90 || cur <= 0) {
+            if (cur == 45 || cur == 600 || cur == 900 || cur == 90) {
                 p.edit().putInt(KEY_IDLE_UNLOAD_SEC, DEFAULT_IDLE_UNLOAD_SEC)
                         .putBoolean(KEY_IDLE_UNLOAD_MIGRATED_V4, true)
                         .putBoolean(KEY_IDLE_UNLOAD_MIGRATED_V5, true)
-                        .putBoolean(KEY_IDLE_UNLOAD_MIGRATED_V6, true).apply();
+                        .putBoolean(KEY_IDLE_UNLOAD_MIGRATED_V6, true)
+                        .putBoolean(KEY_IDLE_UNLOAD_MIGRATED_V7, true).apply();
                 return DEFAULT_IDLE_UNLOAD_SEC;
             }
             p.edit().putBoolean(KEY_IDLE_UNLOAD_MIGRATED_V4, true)
                     .putBoolean(KEY_IDLE_UNLOAD_MIGRATED_V5, true)
-                    .putBoolean(KEY_IDLE_UNLOAD_MIGRATED_V6, true).apply();
+                    .putBoolean(KEY_IDLE_UNLOAD_MIGRATED_V6, true)
+                    .putBoolean(KEY_IDLE_UNLOAD_MIGRATED_V7, true).apply();
         }
         return ColgramConfig.safeGetInt(p, KEY_IDLE_UNLOAD_SEC, DEFAULT_IDLE_UNLOAD_SEC);
     }
@@ -232,7 +235,8 @@ public final class ColgramAiConfig {
         if (ctx != null) prefs(ctx).edit().putInt(KEY_IDLE_UNLOAD_SEC, Math.max(0, seconds))
                 .putBoolean(KEY_IDLE_UNLOAD_MIGRATED_V4, true)
                 .putBoolean(KEY_IDLE_UNLOAD_MIGRATED_V5, true)
-                .putBoolean(KEY_IDLE_UNLOAD_MIGRATED_V6, true).apply();
+                .putBoolean(KEY_IDLE_UNLOAD_MIGRATED_V6, true)
+                .putBoolean(KEY_IDLE_UNLOAD_MIGRATED_V7, true).apply();
     }
 
     public static float getTemperature(Context ctx) {
@@ -405,7 +409,7 @@ public final class ColgramAiConfig {
     }
 
     public static boolean isNexusSamDraftEnabled(Context ctx) {
-        return ctx != null && ColgramConfig.safeGetBoolean(prefs(ctx), KEY_NEXUS_SAM_DRAFT, false);
+        return ctx == null || ColgramConfig.safeGetBoolean(prefs(ctx), KEY_NEXUS_SAM_DRAFT, true);
     }
 
     public static void setNexusSamDraftEnabled(Context ctx, boolean enabled) {

@@ -299,8 +299,8 @@ public final class ColgramCg33BypassVpnTest {
     }
 
     private static void testSystemWidePoolsHalfCloseReaperAndCallListenerCap() throws Exception {
-        check(ColgramDpiBypass.maxSystemWideWorkerThreadsForTest() == 384,
-                "MAX_SYSTEM_WIDE_WORKER_THREADS must be 384");
+        check(ColgramDpiBypass.maxSystemWideWorkerThreadsForTest() == 512,
+                "MAX_SYSTEM_WIDE_WORKER_THREADS must be 512 (CG86)");
         check(ColgramDpiBypass.maxDialRaceThreadsForTest() == 96,
                 "MAX_DIAL_RACE_THREADS must be 96");
         check(ColgramDpiBypass.postHalfCloseTimeoutMs(true) == 4_000,

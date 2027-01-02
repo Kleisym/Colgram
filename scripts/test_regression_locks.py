@@ -1347,7 +1347,7 @@ class Cg19FixLocksTest(unittest.TestCase):
         for job in ("host-verify:", "build-main:", "build-koliti:", "publish-release:"):
             self.assertIn(job, wf, job)
         self.assertGreaterEqual(wf.count("needs: host-verify"), 2)
-        self.assertIn("needs: [build-main, build-koliti]", wf)
+        self.assertIn("needs: [host-verify, build-main, build-koliti]", wf)
         self.assertIn("compression-level: 0", wf)
         self.assertNotIn("github.event_name == 'schedule'", wf)
 
@@ -2908,7 +2908,7 @@ class Cg30FixLocksTest(unittest.TestCase):
             "MAX_WORKER_POOL_THREADS = 24;",
             "MAX_HANDSHAKE_POOL_THREADS = 32;",
             "MAX_DIAL_RACE_THREADS = 96;",
-            "MAX_SYSTEM_WIDE_WORKER_THREADS = 384;",
+            "MAX_SYSTEM_WIDE_WORKER_THREADS = 512;",
             "CATALOG_BYPASS_PASSIVE_CAP = 6;",
             "CATALOG_BYPASS_MANUAL_CAP = 12;",
             "ACTIVE_KEEPALIVE_IDLE_SEC = 28;",

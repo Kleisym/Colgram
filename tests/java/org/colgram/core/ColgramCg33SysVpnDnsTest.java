@@ -361,8 +361,8 @@ public final class ColgramCg33SysVpnDnsTest {
     }
 
     private static void testLocalDnsProxyServFailOnRejectionAndWorkers() throws Exception {
-        check(ColgramLocalDnsProxy.coalesceWaitMsForTest() >= 10_000L,
-                "COALESCE_WAIT_MS must cover worst-case query cleanly, got "
+        check(ColgramLocalDnsProxy.coalesceWaitMsForTest() >= 4_500L,
+                "COALESCE_WAIT_MS must cover CG86 4500ms upstream timeout cleanly, got "
                         + ColgramLocalDnsProxy.coalesceWaitMsForTest());
 
         try (ColgramLocalDnsProxy defaultProxy = new ColgramLocalDnsProxy(false, q -> null)) {
@@ -607,8 +607,9 @@ public final class ColgramCg33SysVpnDnsTest {
                         && pif.contains("&& ifIndex == lastPublishedIfIndex)")
                         && !pif.contains("&& metered == lastPublishedMetered"),
                 "emitDefaultInterfaceIfChanged must ignore metered-only changes");
-        check(pif.contains("score += (nonCaptive && hasUsableLink) ? 2000 : 300"),
-                "publishPhysicalNetwork must prefer active usable Wi-Fi over standby validated Cellular");
+        check(pif.contains("if (validated || probeReachable) score += 2000;")
+                        && pif.contains("if (transportType == 0) score += (nonCaptive && hasUsableLink) ? 300 : 50;"),
+                "publishPhysicalNetwork must score validated/probe-confirmed Wi-Fi highest without hijacking to dead Wi-Fi");
         check(pif.contains("setActivePhysicalNetworkIpv6"),
                 "ColgramPlatformInterface must publish active-physical-network IPv6 state to ColgramDohResolver");
 

@@ -111,22 +111,58 @@ public final class ColgramWarpTunnel {
         return pendingForegroundWarpRestore && !isUp();
     }
 
+    private static String activeFailoverTransportLabel() {
+        try {
+            return ColgramDpiBypass.isNetPulseV2Active() ? "WARP MASQUE H2" : "WSS/DPI";
+        } catch (Throwable ignored) {
+            return "WSS/DPI";
+        }
+    }
+
     public static String failoverStatus() {
         if (!isFailoverBypassActive()) return null;
         String msg = failoverNotice;
         return (msg == null || msg.isEmpty())
-                ? "WARP заблокирован сетью · работает авто-обход (WSS/DPI)"
+                ? ("WARP заблокирован сетью · работает авто-обход (" + activeFailoverTransportLabel() + ")")
                 : msg;
     }
 
     static String buildFailoverStatusMessage(String reason) {
+        String label = activeFailoverTransportLabel();
         if (reason == null || reason.trim().isEmpty()) {
-            return "WARP недоступен в этой сети · активен авто-обход (WSS/DPI)";
+            return "WARP недоступен в этой сети · активен авто-обход (" + label + ")";
         }
         String trimmed = reason.trim();
-        if (trimmed.contains("авто-обход")) return trimmed;
+        if (trimmed.contains("авто-обход") || trimmed.contains("Kill-Switch")) return trimmed;
         if (trimmed.length() > 72) trimmed = trimmed.substring(0, 72) + "…";
-        return "WARP недоступен (" + trimmed + ") · активен авто-обход (WSS/DPI)";
+        return "WARP недоступен (" + trimmed + ") · активен авто-обход (" + label + ")";
+    }
+
+    private static void postKillSwitchNotification(Context ctx, String reason) {
+        if (ctx == null) return;
+        try {
+            if (android.os.Build.VERSION.SDK_INT < 16) return;
+            android.app.NotificationManager nm =
+                    (android.app.NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null) return;
+            String chId = "colgram_warp";
+            if (android.os.Build.VERSION.SDK_INT >= 26 && nm.getNotificationChannel(chId) == null) {
+                nm.createNotificationChannel(new android.app.NotificationChannel(
+                        chId, "Colgram WARP", android.app.NotificationManager.IMPORTANCE_HIGH));
+            }
+            android.app.Notification.Builder nb = android.os.Build.VERSION.SDK_INT >= 26
+                    ? new android.app.Notification.Builder(ctx, chId)
+                    : new android.app.Notification.Builder(ctx);
+            String detail = (reason == null || reason.trim().isEmpty())
+                    ? "Прямой выход заблокирован политикой приватности"
+                    : reason.trim();
+            nb.setSmallIcon(android.R.drawable.stat_sys_warning)
+                    .setContentTitle("WARP Kill-Switch активен")
+                    .setContentText(detail)
+                    .setOngoing(false)
+                    .setAutoCancel(true);
+            nm.notify(0x4309, nb.build());
+        } catch (Throwable ignored) {}
     }
 
     /** True when failure reason indicates Android revoked VPN consent. */
@@ -272,6 +308,10 @@ public final class ColgramWarpTunnel {
      */
     public static void engageBypassFailover(Context ctx, String reason, boolean enableAutoRecover) {
         boolean hadMasque = masqueSession;
+        boolean failClosed = false;
+        try {
+            failClosed = ColgramNetworkPolicy.isFailClosedPrivacyActive();
+        } catch (Throwable ignored) {}
         up = false;
         connected = false;
         masqueSession = false;
@@ -279,14 +319,18 @@ public final class ColgramWarpTunnel {
         lastFailure = reason;
         failoverBypassActive = true;
         pendingForegroundWarpRestore = false;
-        failoverNotice = buildFailoverStatusMessage(reason);
-        try {
-            if (ctx != null) {
-                ColgramConfig.setWarpEnabled(ctx, false);
-            } else {
-                ColgramConfig.setWarpEnabled(false);
-            }
-        } catch (Throwable ignored) {}
+        if (failClosed) {
+            failoverNotice = "Kill-Switch: WARP прерван · прямой выход и авто-обход заблокированы настройками приватности";
+        } else {
+            failoverNotice = buildFailoverStatusMessage(reason);
+            try {
+                if (ctx != null) {
+                    ColgramConfig.setWarpEnabled(ctx, false);
+                } else {
+                    ColgramConfig.setWarpEnabled(false);
+                }
+            } catch (Throwable ignored) {}
+        }
         if (hadMasque || ColgramWarpMasqueTunnel.isStartingOrReconnecting() || ColgramWarpMasqueTunnel.isUp()) {
             try {
                 ColgramWarpMasqueTunnel.cancelPendingStart();
@@ -299,6 +343,15 @@ public final class ColgramWarpTunnel {
         boolean externalVpn = hasExternalVpnSafe(ctx) || hasExternalSystemVpnSafe(ctx);
         autoRecoverWanted = shouldAllowAutoRecover(
                 enableAutoRecover, reason, externalVpn, revoked);
+        if (failClosed) {
+            postKillSwitchNotification(ctx, failoverNotice);
+            if (ctx != null) {
+                try {
+                    ColgramProxyManager.notifyProxySettingsChanged();
+                } catch (Throwable ignored) {}
+            }
+            return;
+        }
         boolean skipLocalBaseForExternalOrRevoke = isRevokeOrExternalVpnReason(reason) || externalVpn;
         if (skipLocalBaseForExternalOrRevoke) {
             try {
@@ -340,6 +393,10 @@ public final class ColgramWarpTunnel {
 
     public static void engageTransientBootBypass(Context ctx, String reason) {
         boolean hadMasque = masqueSession;
+        boolean failClosed = false;
+        try {
+            failClosed = ColgramNetworkPolicy.isFailClosedPrivacyActive();
+        } catch (Throwable ignored) {}
         up = false;
         connected = false;
         masqueSession = false;
@@ -348,11 +405,22 @@ public final class ColgramWarpTunnel {
         failoverBypassActive = true;
         pendingForegroundWarpRestore = true;
         autoRecoverWanted = true;
-        failoverNotice = buildFailoverStatusMessage(reason);
+        failoverNotice = failClosed
+                ? "Kill-Switch: WARP ожидает запуска · прямой выход заблокирован настройками приватности"
+                : buildFailoverStatusMessage(reason);
         if (hadMasque || ColgramWarpMasqueTunnel.isStartingOrReconnecting() || ColgramWarpMasqueTunnel.isUp()) {
             try {
                 ColgramWarpMasqueTunnel.cancelPendingStart();
             } catch (Throwable ignored) {}
+        }
+        if (failClosed) {
+            postKillSwitchNotification(ctx, failoverNotice);
+            if (ctx != null) {
+                try {
+                    ColgramProxyManager.notifyProxySettingsChanged();
+                } catch (Throwable ignored) {}
+            }
+            return;
         }
         try {
             if (!ColgramDpiBypass.wasExplicitlyStopped() && !ColgramDpiBypass.isBound()) {
@@ -789,21 +857,37 @@ public final class ColgramWarpTunnel {
      */
     private static String resolvedEndpointAddress() {
         String name = ColgramWarp.endpointHost();
-        // Prefer a DoH-validated / rotated Cloudflare IP literal whenever ISP DNS fails OR returns
-        // a poisoned/non-Cloudflare sinkhole address (127.0.0.1, RFC1918, ISP blockpage).
+        // Always return a numeric Cloudflare IP literal (never the hostname "engage.cloudflareclient.com").
         String literal = ColgramWarp.currentEndpointAddress();
-        if (systemResolvesToCloudflare(name)) {
-            Log.i(TAG, "the endpoint will be dialled by name (" + name
-                    + "), so a change of Cloudflare's address needs no restart");
-            return name;
-        }
         if (literal != null && !literal.trim().isEmpty()) {
-            Log.i(TAG, "system DNS blocked/poisoned for " + name
-                    + "; using validated Cloudflare literal " + literal);
-            return literal.trim();
+            String trimmed = literal.trim();
+            if (ColgramDohResolver.isIpLiteral(trimmed)) {
+                return trimmed;
+            }
         }
-        Log.w(TAG, "neither the name nor a literal is usable for the WARP endpoint: " + name);
-        return name;
+        try {
+            java.net.InetAddress doh = ColgramDohResolver.resolveOrNull(name);
+            if (doh != null) {
+                String ip = doh.getHostAddress();
+                if (ColgramWarp.isPlausibleCloudflareWarpIp(ip)) {
+                    return ip;
+                }
+            }
+        } catch (Throwable ignored) {}
+        if (!ColgramNetworkPolicy.mustForbidSystemDns() && name != null && !name.trim().isEmpty()) {
+            try {
+                java.net.InetAddress[] addrs = java.net.InetAddress.getAllByName(name.trim());
+                if (addrs != null) {
+                    for (java.net.InetAddress addr : addrs) {
+                        if (addr != null && ColgramWarp.isPlausibleCloudflareWarpIp(addr.getHostAddress())) {
+                            return addr.getHostAddress();
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        Log.w(TAG, "no numeric IP literal resolved for WARP endpoint: " + name);
+        return (literal != null && ColgramDohResolver.isIpLiteral(literal.trim())) ? literal.trim() : "";
     }
 
     /** True only when the platform resolver resolves {@code name} to a genuine Cloudflare WARP IP. */
@@ -812,6 +896,9 @@ public final class ColgramWarpTunnel {
         String trimmed = name.trim();
         if (trimmed.indexOf(':') < 0 && trimmed.split("\\.").length == 4) {
             return ColgramWarp.isPlausibleCloudflareWarpIp(trimmed);
+        }
+        if (ColgramNetworkPolicy.mustForbidSystemDns()) {
+            return false;
         }
         try {
             java.net.InetAddress[] addrs = java.net.InetAddress.getAllByName(trimmed);

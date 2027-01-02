@@ -16,19 +16,32 @@
 #include "nexus_c_api.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <new>
 #include <unordered_map>
 #include <vector>
 
+#if defined(_WIN32)
+  #include <malloc.h>
+#endif
+
 #if defined(__AVX2__) && (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
   #include <immintrin.h>
   #define NEXUS_SAM_HAS_AVX2 1
 #else
   #define NEXUS_SAM_HAS_AVX2 0
+#endif
+
+#if defined(__aarch64__) || defined(__ARM_NEON)
+  #include <arm_neon.h>
+  #define NEXUS_SAM_HAS_NEON 1
+#else
+  #define NEXUS_SAM_HAS_NEON 0
 #endif
 
 namespace {
@@ -2055,6 +2068,845 @@ NEXUS_API int32_t nexus_spec_verify_tree_exact_batch_f32(
         if (rc != 0) return rc;
     }
     return 0;
+}
+
+/* ============================================================================
+ * NEXUS v41.0 TITAN: Self-Spec Layer Selector & Exact Verifier v2 (KL == 0)
+ * ============================================================================ */
+
+NEXUS_API int32_t nexus_spec_self_draft_select_layers(
+    const float* layer_cos_drifts,
+    uint32_t num_layers,
+    float keep_ratio,
+    uint32_t max_gap,
+    uint32_t* out_selected_layers,
+    uint32_t* out_count
+) {
+    if (!layer_cos_drifts || !out_selected_layers || !out_count || num_layers == 0u) return -1;
+    if (num_layers == 1u) {
+        out_selected_layers[0] = 0u;
+        *out_count = 1u;
+        return 0;
+    }
+    if (num_layers == 2u) {
+        out_selected_layers[0] = 0u;
+        out_selected_layers[1] = 1u;
+        *out_count = 2u;
+        return 0;
+    }
+    float kr = keep_ratio;
+    if (!std::isfinite(kr) || kr < 0.0f) kr = 0.5f;
+    if (kr > 1.0f) kr = 1.0f;
+    uint32_t target = static_cast<uint32_t>(std::ceil(static_cast<double>(num_layers) * static_cast<double>(kr)));
+    if (target < 2u) target = 2u;
+    if (target > num_layers) target = num_layers;
+
+    std::vector<uint8_t> sel(num_layers, 0u);
+    sel[0] = 1u;
+    sel[num_layers - 1u] = 1u;
+    uint32_t cur_cnt = 2u;
+
+    std::vector<uint32_t> interior;
+    interior.reserve(num_layers - 2u);
+    for (uint32_t l = 1u; l + 1u < num_layers; ++l) interior.push_back(l);
+    std::sort(interior.begin(), interior.end(), [&](uint32_t a, uint32_t b) noexcept {
+        if (layer_cos_drifts[a] != layer_cos_drifts[b]) return layer_cos_drifts[a] > layer_cos_drifts[b];
+        return a < b;
+    });
+    for (uint32_t l : interior) {
+        if (cur_cnt >= target) break;
+        sel[l] = 1u;
+        ++cur_cnt;
+    }
+
+    // Enforce max_gap between consecutive kept layers by inserting midpoints.
+    if (max_gap > 0u) {
+        bool inserted = true;
+        while (inserted) {
+            inserted = false;
+            uint32_t prev = 0u;
+            for (uint32_t l = 1u; l < num_layers; ++l) {
+                if (!sel[l]) continue;
+                if (l - prev > max_gap) {
+                    const uint32_t mid = prev + (l - prev) / 2u;
+                    if (!sel[mid]) {
+                        sel[mid] = 1u;
+                        ++cur_cnt;
+                        inserted = true;
+                    }
+                }
+                prev = l;
+            }
+        }
+    }
+
+    uint32_t out_n = 0u;
+    for (uint32_t l = 0u; l < num_layers; ++l) {
+        if (sel[l]) out_selected_layers[out_n++] = l;
+    }
+    *out_count = out_n;
+    return 0;
+}
+
+static inline void apply_sampling_trunc_exact_v2(
+    double* probs,
+    uint32_t vocab,
+    uint32_t top_k,
+    float top_p,
+    float min_p
+) noexcept {
+    const bool do_k = (top_k > 0u && top_k < vocab);
+    const bool do_p = (std::isfinite(top_p) && top_p > 0.0f && top_p < 1.0f);
+    const bool do_m = (std::isfinite(min_p) && min_p > 0.0f);
+    if (!do_k && !do_p && !do_m) return;
+
+    if (do_k || do_p) {
+        thread_local std::vector<uint32_t> tl_ord;
+        tl_ord.clear();
+        tl_ord.reserve(vocab);
+        for (uint32_t v = 0u; v < vocab; ++v) {
+            if (probs[v] > 0.0) tl_ord.push_back(v);
+        }
+        if (!tl_ord.empty()) {
+            const size_t n_nz = tl_ord.size();
+            const size_t keep_k = do_k ? (std::min)(static_cast<size_t>(top_k), n_nz) : n_nz;
+            if (do_k && keep_k < n_nz) {
+                std::partial_sort(tl_ord.begin(), tl_ord.begin() + keep_k, tl_ord.end(),
+                                  [&](uint32_t a, uint32_t b) noexcept {
+                                      return (probs[a] != probs[b]) ? (probs[a] > probs[b]) : (a < b);
+                                  });
+                for (size_t i = keep_k; i < n_nz; ++i) probs[tl_ord[i]] = 0.0;
+                tl_ord.resize(keep_k);
+            }
+            if (do_m) {
+                double pmax = 0.0;
+                for (uint32_t idx : tl_ord) {
+                    if (probs[idx] > pmax) pmax = probs[idx];
+                }
+                const double thresh = static_cast<double>(min_p) * pmax;
+                size_t w = 0u;
+                for (uint32_t idx : tl_ord) {
+                    if (probs[idx] < thresh) {
+                        probs[idx] = 0.0;
+                    } else {
+                        tl_ord[w++] = idx;
+                    }
+                }
+                tl_ord.resize(w);
+            }
+            if (do_p && !tl_ord.empty()) {
+                std::sort(tl_ord.begin(), tl_ord.end(), [&](uint32_t a, uint32_t b) noexcept {
+                    return (probs[a] != probs[b]) ? (probs[a] > probs[b]) : (a < b);
+                });
+                double tot = 0.0;
+                for (uint32_t idx : tl_ord) tot += probs[idx];
+                const double cutoff = static_cast<double>(top_p) * tot;
+                double cum = 0.0;
+                size_t cut = tl_ord.size();
+                for (size_t i = 0u; i < tl_ord.size(); ++i) {
+                    cum += probs[tl_ord[i]];
+                    if (cum >= cutoff) { cut = i + 1u; break; }
+                }
+                for (size_t i = cut; i < tl_ord.size(); ++i) probs[tl_ord[i]] = 0.0;
+            }
+        }
+    } else if (do_m) {
+        double pmax = 0.0;
+        for (uint32_t v = 0u; v < vocab; ++v) {
+            if (probs[v] > pmax) pmax = probs[v];
+        }
+        const double thresh = static_cast<double>(min_p) * pmax;
+        for (uint32_t v = 0u; v < vocab; ++v) {
+            if (probs[v] < thresh) probs[v] = 0.0;
+        }
+    }
+
+    double sum = 0.0;
+    for (uint32_t v = 0u; v < vocab; ++v) sum += probs[v];
+    if (sum > 0.0) {
+        const double inv = 1.0 / sum;
+        for (uint32_t v = 0u; v < vocab; ++v) probs[v] *= inv;
+    }
+}
+
+NEXUS_API int32_t nexus_spec_verify_tree_exact_v2_f32(
+    const NexusSpecTreeV2Buf* tree,
+    const float* logits_f32,
+    uint32_t vocab,
+    float temperature,
+    uint64_t rng_seed,
+    int32_t* out_emitted,
+    uint32_t* out_emitted_len,
+    int32_t* out_accepted_nodes,
+    uint32_t* out_accepted_len
+) {
+    if (!tree || !logits_f32 || !out_emitted || !out_emitted_len ||
+        !out_accepted_nodes || !out_accepted_len ||
+        tree->base.num_nodes == 0u || tree->base.num_nodes > 64u || vocab == 0u) {
+        return -1;
+    }
+    const NexusSpecTreeBuf& base = tree->base;
+    if (temperature <= 0.0f) {
+        return nexus_spec_verify_tree_greedy_f32(
+            base.parents, base.token_ids, base.num_nodes,
+            logits_f32, vocab,
+            out_emitted, out_emitted_len,
+            out_accepted_nodes, out_accepted_len);
+    }
+
+    int32_t head[64], tail[64], next_sib[64];
+    for (uint32_t i = 0u; i < base.num_nodes; ++i) {
+        head[i] = -1; tail[i] = -1; next_sib[i] = -1;
+    }
+    for (uint32_t i = 1u; i < base.num_nodes; ++i) {
+        const int32_t p = base.parents[i];
+        if (p < 0 || static_cast<uint32_t>(p) >= i) return -1;
+        if (head[p] < 0) { head[p] = static_cast<int32_t>(i); tail[p] = static_cast<int32_t>(i); }
+        else { next_sib[tail[p]] = static_cast<int32_t>(i); tail[p] = static_cast<int32_t>(i); }
+    }
+
+    double stack_probs[4096];
+    double* probs = stack_probs;
+    static thread_local std::vector<double> tls_probs;
+    if (vocab > 4096u) {
+        try {
+            if (tls_probs.size() < vocab) tls_probs.resize(vocab);
+            probs = tls_probs.data();
+        } catch (...) {
+            return -2;
+        }
+    }
+
+    auto fill_target_row = [&](const float* row, double inv_t) noexcept -> double {
+        double max_z = static_cast<double>(row[0]) * inv_t;
+        for (uint32_t v = 1u; v < vocab; ++v) {
+            const double z = static_cast<double>(row[v]) * inv_t;
+            if (z > max_z) max_z = z;
+        }
+        double sum_e = 0.0;
+        for (uint32_t v = 0u; v < vocab; ++v) {
+            const double z = static_cast<double>(row[v]) * inv_t - max_z;
+            const double e = (z <= -745.0) ? 0.0 : std::exp(z);
+            probs[v] = e;
+            sum_e += e;
+        }
+        const double inv_s = (sum_e > 0.0) ? (1.0 / sum_e) : 0.0;
+        for (uint32_t v = 0u; v < vocab; ++v) probs[v] *= inv_s;
+        apply_sampling_trunc_exact_v2(probs, vocab, tree->top_k, tree->top_p, tree->min_p);
+        double norm_s = 0.0;
+        for (uint32_t v = 0u; v < vocab; ++v) norm_s += probs[v];
+        return norm_s;
+    };
+
+    const double inv_t = 1.0 / (std::max)(static_cast<double>(temperature), 1e-6);
+    uint64_t rng_state = (rng_seed == 0ull) ? 0x243F6A8885A308D3ull : rng_seed;
+
+    uint32_t acc_len = 0u;
+    uint32_t em_len = 0u;
+    int32_t cur = 0;
+    out_accepted_nodes[acc_len++] = 0;
+
+    while (em_len < base.num_nodes + 1u) {
+        const float* row = logits_f32 + static_cast<size_t>(cur) * static_cast<size_t>(vocab);
+        double total_mass = fill_target_row(row, inv_t);
+        if (total_mass <= 0.0) {
+            out_emitted[em_len++] = argmax_f32_exact(row, vocab);
+            break;
+        }
+
+        // Exact O(S) running residual scale trick for mixed Type-1 (point-mass) & Type-2 (sparse top-S) children:
+        // Draft distribution metadata is indexed by parent `cur`; Type-2 applies only to non-SAM children.
+        // Without-replacement rejections per parent are tracked in rej_toks[0..n_rej-1] to preserve KL == 0.
+        const bool parent_sparse = (tree->is_sparse_dist[cur] != 0u && tree->top_s[cur] > 0u);
+        const uint32_t S_parent = parent_sparse ? (std::min)(static_cast<uint32_t>(tree->top_s[cur]), 64u) : 0u;
+        const int32_t* d_ids_parent = tree->draft_top_ids + static_cast<size_t>(cur) * 64u;
+        const float* d_pr_parent = tree->draft_top_probs + static_cast<size_t>(cur) * 64u;
+        int32_t rej_toks[64];
+        uint32_t n_rej = 0u;
+        auto is_rejected = [&](int32_t tok) noexcept -> bool {
+            for (uint32_t ri = 0u; ri < n_rej; ++ri) {
+                if (rej_toks[ri] == tok) return true;
+            }
+            return false;
+        };
+
+        double rem_mass = total_mass;
+        int32_t accepted_child = -1;
+        bool need_fallback_residual_norm = false;
+
+        for (int32_t ch = head[cur]; ch >= 0; ch = next_sib[ch]) {
+            const int32_t x = base.token_ids[ch];
+            if (x < 0 || static_cast<uint32_t>(x) >= vocab || is_rejected(x)) continue;
+            if (parent_sparse && tree->base.is_sam[ch] == 0u) {
+                double q_sum = 0.0;
+                double q_x = 0.0;
+                for (uint32_t si = 0u; si < S_parent; ++si) {
+                    const int32_t tid = d_ids_parent[si];
+                    const double qv = (std::isfinite(d_pr_parent[si]) && d_pr_parent[si] > 0.0f) ? static_cast<double>(d_pr_parent[si]) : 0.0;
+                    if (tid < 0 || static_cast<uint32_t>(tid) >= vocab || qv <= 0.0 || is_rejected(tid)) continue;
+                    q_sum += qv;
+                    if (tid == x) q_x += qv;
+                }
+                if (q_sum <= 1e-15 || q_x <= 0.0) {
+                    // Invalid/zero draft mass on x -> treat as point-mass check (strict KL == 0).
+                    const double px = probs[static_cast<uint32_t>(x)];
+                    if (px <= 0.0) continue;
+                    const double alpha = (rem_mass <= 1e-15) ? 1.0 : (std::min)(1.0, px / rem_mass);
+                    if (rng_uniform_f64(rng_state) < alpha) {
+                        accepted_child = ch;
+                        out_emitted[em_len++] = x;
+                        break;
+                    }
+                    rem_mass = (std::max)(0.0, rem_mass - px);
+                    probs[static_cast<uint32_t>(x)] = 0.0;
+                    if (n_rej < 64u) rej_toks[n_rej++] = x;
+                    if (rem_mass <= 1e-15) break;
+                    continue;
+                }
+
+                // Exact sparse Type-2 verification against normalized residual target p_rem(v) = probs[v] / rem_mass:
+                //   Accept probability = min(1, p_rem(x) / q_norm(x)).
+                //   On reject: residual distribution is max(0, p_rem(v) - q_norm(v)), touching ONLY the <= 64 sparse IDs
+                //   plus a single double factor `scale = rem_mass`!
+                const double inv_q = 1.0 / q_sum;
+                const double q_x_norm = q_x * inv_q;
+                const double p_x_rem = (rem_mass > 1e-15) ? (probs[static_cast<uint32_t>(x)] / rem_mass) : 0.0;
+                const double accept_p = (p_x_rem >= q_x_norm) ? 1.0 : (p_x_rem / q_x_norm);
+                if (rng_uniform_f64(rng_state) < accept_p) {
+                    accepted_child = ch;
+                    out_emitted[em_len++] = x;
+                    break;
+                }
+                // Update ONLY the <= 64 unrejected sparse entries in probs[] for exact residual max(0, p_rem - q_norm).
+                double sub_total = 0.0;
+                for (uint32_t si = 0u; si < S_parent; ++si) {
+                    const int32_t tid = d_ids_parent[si];
+                    const double qv = (std::isfinite(d_pr_parent[si]) && d_pr_parent[si] > 0.0f) ? (static_cast<double>(d_pr_parent[si]) * inv_q) : 0.0;
+                    if (tid < 0 || static_cast<uint32_t>(tid) >= vocab || qv <= 0.0 || is_rejected(tid)) continue;
+                    const double old_p = probs[static_cast<uint32_t>(tid)];
+                    const double delta = (std::min)(old_p, qv * rem_mass);
+                    probs[static_cast<uint32_t>(tid)] = old_p - delta;
+                    sub_total += delta;
+                }
+                if (n_rej < 64u) rej_toks[n_rej++] = x;
+                rem_mass = (std::max)(0.0, rem_mass - sub_total);
+                need_fallback_residual_norm = true;
+                if (rem_mass <= 1e-15) break;
+            } else {
+                // Type-1: exact without-replacement point-mass rejection sampling.
+                const double px = probs[static_cast<uint32_t>(x)];
+                if (px <= 0.0) continue;
+                const double qx = (rem_mass <= 1e-15) ? 1.0 : (std::min)(1.0, px / rem_mass);
+                if (rng_uniform_f64(rng_state) < qx) {
+                    accepted_child = ch;
+                    out_emitted[em_len++] = x;
+                    break;
+                }
+                rem_mass = (std::max)(0.0, rem_mass - px);
+                probs[static_cast<uint32_t>(x)] = 0.0;
+                if (n_rej < 64u) rej_toks[n_rej++] = x;
+                if (rem_mass <= 1e-15) break;
+            }
+        }
+
+        if (accepted_child >= 0 && acc_len < base.num_nodes) {
+            out_accepted_nodes[acc_len++] = accepted_child;
+            cur = accepted_child;
+            continue;
+        }
+
+        // Bonus draw from exact residual distribution probs / rem_mass
+        (void)need_fallback_residual_norm;
+        int32_t bonus = 0;
+        if (rem_mass <= 1e-15) {
+            (void)fill_target_row(row, inv_t);
+            const double target = rng_uniform_f64(rng_state);
+            double cdf = 0.0;
+            for (uint32_t v = 0u; v < vocab; ++v) {
+                cdf += probs[v];
+                bonus = static_cast<int32_t>(v);
+                if (cdf >= target) break;
+            }
+        } else {
+            const double target = rng_uniform_f64(rng_state) * rem_mass;
+            double cdf = 0.0;
+            for (uint32_t v = 0u; v < vocab; ++v) {
+                const double pv = probs[v];
+                if (pv <= 0.0) continue;
+                cdf += pv;
+                bonus = static_cast<int32_t>(v);
+                if (cdf >= target) break;
+            }
+        }
+        out_emitted[em_len++] = bonus;
+        break;
+    }
+
+    *out_emitted_len = em_len;
+    *out_accepted_len = acc_len;
+    return 0;
+}
+
+NEXUS_API int32_t nexus_spec_verify_tree_exact_v2_batch_f32(
+    const NexusSpecTreeV2Buf* const* trees,
+    const float* const* logits_f32,
+    uint32_t batch_size,
+    uint32_t vocab,
+    float temperature,
+    const uint64_t* rng_seeds,
+    int32_t* out_emitted_flat,
+    uint32_t out_stride,
+    uint32_t* out_emitted_lens,
+    int32_t* out_accepted_flat,
+    uint32_t* out_accepted_lens
+) {
+    if (batch_size == 0u) return 0;
+    if (!trees || !logits_f32 || vocab == 0u || !out_emitted_flat ||
+        !out_emitted_lens || !out_accepted_flat || !out_accepted_lens || out_stride == 0u) {
+        return -1;
+    }
+    for (uint32_t b = 0u; b < batch_size; ++b) {
+        const NexusSpecTreeV2Buf* tr = trees[b];
+        const float* lg = logits_f32[b];
+        if (!tr || !lg || tr->base.num_nodes == 0u || tr->base.num_nodes > 64u ||
+            out_stride < tr->base.num_nodes + 1u) {
+            return -1;
+        }
+        const uint64_t seed = rng_seeds ? rng_seeds[b] : 0ull;
+        const int32_t rc = nexus_spec_verify_tree_exact_v2_f32(
+            tr, lg, vocab, temperature, seed,
+            out_emitted_flat + static_cast<size_t>(b) * static_cast<size_t>(out_stride),
+            &out_emitted_lens[b],
+            out_accepted_flat + static_cast<size_t>(b) * 64u,
+            &out_accepted_lens[b]);
+        if (rc != 0) return rc;
+    }
+    return 0;
+}
+
+} // extern "C"
+
+/* ============================================================================
+ * NEXUS v42.0 OMEGA: L1/L2-Resident 4-Way Set-Associative NgramMapK4V Drafter
+ * ============================================================================ */
+
+namespace {
+
+constexpr uint32_t kK4vDefaultSlots = 4096u;
+constexpr uint32_t kK4vMinSlots = 4u;
+constexpr uint32_t kK4vMaxSlots = 1u << 22;
+
+inline void* k4v_aligned_alloc(size_t bytes, size_t alignment) noexcept {
+    if (bytes == 0u) return nullptr;
+    if (alignment < sizeof(void*)) alignment = sizeof(void*);
+#if defined(_WIN32)
+    return _aligned_malloc(bytes, alignment);
+#else
+    void* ptr = nullptr;
+    if (::posix_memalign(&ptr, alignment, bytes) != 0) return nullptr;
+    return ptr;
+#endif
+}
+
+inline void k4v_aligned_free(void* ptr) noexcept {
+    if (!ptr) return;
+#if defined(_WIN32)
+    _aligned_free(ptr);
+#else
+    std::free(ptr);
+#endif
+}
+
+inline uint64_t k4v_hash_key4(const int32_t k[4]) noexcept {
+    const uint64_t lo = (static_cast<uint64_t>(static_cast<uint32_t>(k[0])) << 32) |
+                        static_cast<uint32_t>(k[1]);
+    const uint64_t hi = (static_cast<uint64_t>(static_cast<uint32_t>(k[2])) << 32) |
+                        static_cast<uint32_t>(k[3]);
+    return mix64(lo ^ mix64(hi ^ 0x9E3779B97F4A7C15ull));
+}
+
+inline bool k4v_keys_equal(const int32_t slot_key[4], const int32_t q_key[4]) noexcept {
+#if NEXUS_SAM_HAS_AVX2
+    const __m128i va = _mm_load_si128(reinterpret_cast<const __m128i*>(slot_key));
+    const __m128i vb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q_key));
+    const __m128i eq = _mm_cmpeq_epi32(va, vb);
+    return _mm_movemask_epi8(eq) == 0xFFFF;
+#elif defined(__aarch64__)
+    const int32x4_t va = vld1q_s32(slot_key);
+    const int32x4_t vb = vld1q_s32(q_key);
+    const uint32x4_t eq = vceqq_s32(va, vb);
+    return vminvq_u32(eq) == 0xFFFFFFFFu;
+#elif NEXUS_SAM_HAS_NEON
+    const int32x4_t va = vld1q_s32(slot_key);
+    const int32x4_t vb = vld1q_s32(q_key);
+    const uint32x4_t eq = vceqq_s32(va, vb);
+    const uint32x2_t p = vand_u32(vget_low_u32(eq), vget_high_u32(eq));
+    return (vget_lane_u32(p, 0) & vget_lane_u32(p, 1)) == 0xFFFFFFFFu;
+#else
+    return slot_key[0] == q_key[0] && slot_key[1] == q_key[1] &&
+           slot_key[2] == q_key[2] && slot_key[3] == q_key[3];
+#endif
+}
+
+struct alignas(64) NgramK4VSlot {
+    int32_t  key[4];      // 16 B (off 0..15)
+    int32_t  val[4];      // 16 B (off 16..31)
+    uint16_t cnt[4];      //  8 B (off 32..39)
+    uint32_t recency[4];  // 16 B (off 40..55)
+    uint32_t last_seen;   //  4 B (off 56..59)
+    uint16_t total_cnt;   //  2 B (off 60..61)
+    uint8_t  used;        //  1 B (off 62)
+    uint8_t  flags;       //  1 B (off 63) bit0=occupied
+};
+
+static_assert(sizeof(NgramK4VSlot) == 64, "NgramK4VSlot must be exactly 64 bytes");
+static_assert(alignof(NgramK4VSlot) == 64, "NgramK4VSlot must be 64-byte aligned");
+
+inline bool k4v_entry_beats(uint16_t ca, uint32_t ra, uint16_t cb, uint32_t rb) noexcept {
+    return (ca > cb) || (ca == cb && ra > rb);
+}
+
+inline void k4v_sort_slot_desc(NgramK4VSlot& s) noexcept {
+    for (uint8_t i = 1u; i < s.used; ++i) {
+        uint8_t j = i;
+        while (j > 0u && k4v_entry_beats(s.cnt[j], s.recency[j], s.cnt[j - 1u], s.recency[j - 1u])) {
+            std::swap(s.val[j], s.val[j - 1u]);
+            std::swap(s.cnt[j], s.cnt[j - 1u]);
+            std::swap(s.recency[j], s.recency[j - 1u]);
+            --j;
+        }
+    }
+}
+
+inline void k4v_halve_slot(NgramK4VSlot& s) noexcept {
+    uint32_t sum = 0u;
+    for (uint8_t j = 0u; j < s.used; ++j) {
+        uint16_t nc = static_cast<uint16_t>(s.cnt[j] >> 1);
+        if (nc == 0u && s.cnt[j] != 0u) nc = 1u;
+        s.cnt[j] = nc;
+        sum += nc;
+    }
+    const uint32_t halved_tot = static_cast<uint32_t>(s.total_cnt >> 1);
+    const uint32_t new_tot = (sum > halved_tot) ? sum : halved_tot;
+    s.total_cnt = static_cast<uint16_t>((new_tot > 0xFFFFu) ? 0xFFFFu : new_tot);
+    k4v_sort_slot_desc(s);
+}
+
+} // anonymous namespace
+
+struct NexusNgramK4VHandle {
+    NgramK4VSlot* slots = nullptr;
+    uint32_t num_slots = 0u;
+    uint32_t set_mask = 0u;
+    uint32_t slots_used = 0u;
+    uint32_t clock = 0u;
+    int32_t  tail4[4]{};
+    uint8_t  tail_len = 0u;
+    uint64_t updates = 0ull;
+    mutable uint64_t lookups = 0ull;
+    mutable uint64_t hits = 0ull;
+    uint64_t evictions = 0ull;
+
+    ~NexusNgramK4VHandle() {
+        k4v_aligned_free(slots);
+        slots = nullptr;
+    }
+
+    uint32_t next_tick() noexcept {
+        ++clock;
+        if (clock == 0u) {
+            for (uint32_t i = 0u; i < num_slots; ++i) {
+                slots[i].last_seen = 0u;
+                for (uint8_t j = 0u; j < 4u; ++j) slots[i].recency[j] = 0u;
+            }
+            clock = 1u;
+        }
+        return clock;
+    }
+
+    const NgramK4VSlot* find_slot(const int32_t key[4]) const noexcept {
+        const size_t base = static_cast<size_t>(k4v_hash_key4(key) & static_cast<uint64_t>(set_mask)) << 2;
+        for (size_t w = 0u; w < 4u; ++w) {
+            const NgramK4VSlot& s = slots[base + w];
+            if ((s.flags & 1u) != 0u && k4v_keys_equal(s.key, key)) {
+                return &s;
+            }
+        }
+        return nullptr;
+    }
+
+    void update_key4(const int32_t key[4], int32_t nxt) noexcept {
+        const uint32_t tick = next_tick();
+        const size_t base = static_cast<size_t>(k4v_hash_key4(key) & static_cast<uint64_t>(set_mask)) << 2;
+        int match_w = -1;
+        int empty_w = -1;
+        int lru_w = 0;
+        uint32_t lru_seen = 0xFFFFFFFFu;
+        for (int w = 0; w < 4; ++w) {
+            const NgramK4VSlot& s = slots[base + static_cast<size_t>(w)];
+            if ((s.flags & 1u) == 0u) {
+                if (empty_w < 0) empty_w = w;
+                continue;
+            }
+            if (k4v_keys_equal(s.key, key)) {
+                match_w = w;
+                break;
+            }
+            if (s.last_seen < lru_seen) {
+                lru_seen = s.last_seen;
+                lru_w = w;
+            }
+        }
+
+        NgramK4VSlot* target = nullptr;
+        if (match_w >= 0) {
+            target = &slots[base + static_cast<size_t>(match_w)];
+        } else if (empty_w >= 0) {
+            target = &slots[base + static_cast<size_t>(empty_w)];
+            std::memset(target, 0, sizeof(NgramK4VSlot));
+            std::memcpy(target->key, key, 4u * sizeof(int32_t));
+            target->flags = 1u;
+            ++slots_used;
+        } else {
+            target = &slots[base + static_cast<size_t>(lru_w)];
+            std::memset(target, 0, sizeof(NgramK4VSlot));
+            std::memcpy(target->key, key, 4u * sizeof(int32_t));
+            target->flags = 1u;
+            ++evictions;
+        }
+
+        target->last_seen = tick;
+        ++updates;
+
+        int found = -1;
+        for (int j = 0; j < static_cast<int>(target->used); ++j) {
+            if (target->val[j] == nxt) {
+                found = j;
+                break;
+            }
+        }
+
+        if (found >= 0) {
+            if (target->cnt[found] == 0xFFFFu || target->total_cnt == 0xFFFFu) {
+                k4v_halve_slot(*target);
+                found = -1;
+                for (int j = 0; j < static_cast<int>(target->used); ++j) {
+                    if (target->val[j] == nxt) {
+                        found = j;
+                        break;
+                    }
+                }
+            }
+            if (found >= 0) {
+                target->cnt[found] = static_cast<uint16_t>(target->cnt[found] + 1u);
+                target->recency[found] = tick;
+                target->total_cnt = static_cast<uint16_t>(target->total_cnt + 1u);
+                int j = found;
+                while (j > 0 && k4v_entry_beats(target->cnt[j], target->recency[j],
+                                                target->cnt[j - 1], target->recency[j - 1])) {
+                    std::swap(target->val[j], target->val[j - 1]);
+                    std::swap(target->cnt[j], target->cnt[j - 1]);
+                    std::swap(target->recency[j], target->recency[j - 1]);
+                    --j;
+                }
+                return;
+            }
+        }
+
+        if (target->total_cnt == 0xFFFFu) {
+            k4v_halve_slot(*target);
+        }
+
+        if (target->used < 4u) {
+            int j = static_cast<int>(target->used++);
+            target->val[j] = nxt;
+            target->cnt[j] = 1u;
+            target->recency[j] = tick;
+            target->total_cnt = static_cast<uint16_t>(target->total_cnt + 1u);
+            while (j > 0 && k4v_entry_beats(target->cnt[j], target->recency[j],
+                                            target->cnt[j - 1], target->recency[j - 1])) {
+                std::swap(target->val[j], target->val[j - 1]);
+                std::swap(target->cnt[j], target->cnt[j - 1]);
+                std::swap(target->recency[j], target->recency[j - 1]);
+                --j;
+            }
+        } else {
+            // Exact-safe Misra-Gries replacement keeping winner sorted at idx 0
+            target->total_cnt = static_cast<uint16_t>(target->total_cnt + 1u);
+            if (target->cnt[3] > 1u) {
+                target->cnt[3] = static_cast<uint16_t>(target->cnt[3] - 1u);
+            } else {
+                target->val[3] = nxt;
+                target->cnt[3] = 1u;
+                target->recency[3] = tick;
+                int j = 3;
+                while (j > 0 && k4v_entry_beats(target->cnt[j], target->recency[j],
+                                                target->cnt[j - 1], target->recency[j - 1])) {
+                    std::swap(target->val[j], target->val[j - 1]);
+                    std::swap(target->cnt[j], target->cnt[j - 1]);
+                    std::swap(target->recency[j], target->recency[j - 1]);
+                    --j;
+                }
+            }
+        }
+    }
+};
+
+extern "C" {
+
+NEXUS_API NexusNgramK4VHandle* nexus_ngram_k4v_create(uint32_t num_slots) {
+    uint32_t req = (num_slots == 0u) ? kK4vDefaultSlots : num_slots;
+    if (req < kK4vMinSlots) req = kK4vMinSlots;
+    if (req > kK4vMaxSlots) return nullptr;
+    const uint32_t cap = std::bit_ceil(req);
+    if (cap < kK4vMinSlots || cap > kK4vMaxSlots) return nullptr;
+    const size_t bytes = static_cast<size_t>(cap) * sizeof(NgramK4VSlot);
+    auto* slots = static_cast<NgramK4VSlot*>(k4v_aligned_alloc(bytes, alignof(NgramK4VSlot)));
+    if (!slots) return nullptr;
+    std::memset(slots, 0, bytes);
+    auto* h = new (std::nothrow) NexusNgramK4VHandle();
+    if (!h) {
+        k4v_aligned_free(slots);
+        return nullptr;
+    }
+    h->slots = slots;
+    h->num_slots = cap;
+    h->set_mask = (cap >> 2) - 1u;
+    return h;
+}
+
+NEXUS_API void nexus_ngram_k4v_free(NexusNgramK4VHandle* h) {
+    delete h;
+}
+
+NEXUS_API void nexus_ngram_k4v_reset(NexusNgramK4VHandle* h, int32_t clear_table) {
+    if (!h) return;
+    h->tail_len = 0u;
+    std::memset(h->tail4, 0, sizeof(h->tail4));
+    if (clear_table != 0 && h->slots && h->num_slots > 0u) {
+        std::memset(h->slots, 0, static_cast<size_t>(h->num_slots) * sizeof(NgramK4VSlot));
+        h->slots_used = 0u;
+        h->clock = 0u;
+        h->updates = 0ull;
+        h->lookups = 0ull;
+        h->hits = 0ull;
+        h->evictions = 0ull;
+    }
+}
+
+NEXUS_API int32_t nexus_ngram_k4v_extend_one(NexusNgramK4VHandle* h, int64_t tok) {
+    if (!h || !h->slots) return -1;
+    if (!fits_i32(tok)) {
+        h->tail_len = 0u;
+        return 0;
+    }
+    const int32_t ti = static_cast<int32_t>(tok);
+    if (h->tail_len == 4u) {
+        h->update_key4(h->tail4, ti);
+        h->tail4[0] = h->tail4[1];
+        h->tail4[1] = h->tail4[2];
+        h->tail4[2] = h->tail4[3];
+        h->tail4[3] = ti;
+    } else {
+        h->tail4[h->tail_len++] = ti;
+    }
+    return 0;
+}
+
+NEXUS_API int32_t nexus_ngram_k4v_extend_batch(NexusNgramK4VHandle* h, const int64_t* toks, uint32_t count) {
+    if (!h || !h->slots || (count > 0u && !toks)) return -1;
+    for (uint32_t i = 0u; i < count; ++i) {
+        const int32_t rc = nexus_ngram_k4v_extend_one(h, toks[i]);
+        if (rc != 0) return rc;
+    }
+    return 0;
+}
+
+NEXUS_API int32_t nexus_ngram_k4v_lookup_top4(
+    const NexusNgramK4VHandle* h,
+    const int32_t* key4_or_null,
+    NexusNgramK4VTop4* out_top4
+) {
+    if (!h || !h->slots || !out_top4) return -1;
+    std::memset(out_top4, 0, sizeof(NexusNgramK4VTop4));
+    ++h->lookups;
+    const int32_t* kp = key4_or_null;
+    if (!kp) {
+        if (h->tail_len < 4u) return 0;
+        kp = h->tail4;
+    }
+    const NgramK4VSlot* s = h->find_slot(kp);
+    if (!s || s->used == 0u) return 0;
+    ++h->hits;
+    for (uint8_t j = 0u; j < s->used; ++j) {
+        out_top4->tokens[j] = s->val[j];
+        out_top4->counts[j] = s->cnt[j];
+        out_top4->recency[j] = s->recency[j];
+    }
+    out_top4->total_cnt = s->total_cnt;
+    out_top4->used = s->used;
+    return 1;
+}
+
+NEXUS_API int32_t nexus_ngram_k4v_propose(
+    const NexusNgramK4VHandle* h,
+    const int64_t* suffix_or_null,
+    uint32_t suffix_len,
+    uint32_t max_len,
+    uint32_t min_count,
+    float    min_conf,
+    int64_t* out_tokens,
+    uint32_t* out_len
+) {
+    if (!h || !h->slots || !out_len || (max_len > 0u && !out_tokens)) return -1;
+    *out_len = 0u;
+    if (max_len == 0u) return 0;
+
+    int32_t ctx[4]{};
+    if (suffix_or_null && suffix_len > 0u) {
+        if (suffix_len < 4u) return 0;
+        const uint32_t base = suffix_len - 4u;
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            if (!fits_i32(suffix_or_null[base + i])) return 0;
+            ctx[i] = static_cast<int32_t>(suffix_or_null[base + i]);
+        }
+    } else {
+        if (h->tail_len < 4u) return 0;
+        std::memcpy(ctx, h->tail4, 4u * sizeof(int32_t));
+    }
+
+    const uint32_t eff_min_cnt = (min_count == 0u) ? 1u : min_count;
+    const float eff_min_conf = std::isfinite(min_conf) ? min_conf : 0.0f;
+    uint32_t produced = 0u;
+    for (uint32_t step = 0u; step < max_len; ++step) {
+        ++h->lookups;
+        const NgramK4VSlot* s = h->find_slot(ctx);
+        if (!s || s->used == 0u || s->total_cnt == 0u) break;
+        const uint16_t c0 = s->cnt[0];
+        if (static_cast<uint32_t>(c0) < eff_min_cnt) break;
+        const float conf = static_cast<float>(c0) / static_cast<float>(s->total_cnt);
+        if (eff_min_conf > 0.0f && conf < eff_min_conf) break;
+        ++h->hits;
+        const int32_t nxt = s->val[0];
+        out_tokens[produced++] = static_cast<int64_t>(nxt);
+        ctx[0] = ctx[1];
+        ctx[1] = ctx[2];
+        ctx[2] = ctx[3];
+        ctx[3] = nxt;
+    }
+    *out_len = produced;
+    return 0;
+}
+
+NEXUS_API void nexus_ngram_k4v_stats(const NexusNgramK4VHandle* h, NexusNgramK4VStats* out_stats) {
+    if (!h || !out_stats) return;
+    out_stats->num_slots = h->num_slots;
+    out_stats->slots_used = h->slots_used;
+    out_stats->table_bytes = static_cast<uint64_t>(h->num_slots) * static_cast<uint64_t>(sizeof(NgramK4VSlot));
+    out_stats->updates = h->updates;
+    out_stats->lookups = h->lookups;
+    out_stats->hits = h->hits;
+    out_stats->evictions = h->evictions;
 }
 
 } // extern "C"

@@ -771,7 +771,7 @@ public class ColgramVersionsActivity extends BaseFragment {
                         for (ReleaseInfo r : releases) {
                             if (r == null || r.tag == null || r.tag.isEmpty()) continue;
                             if (!ColgramUpdater.isNewerTag(r.tag, BuildVars.BUILD_VERSION_STRING)) continue;
-                            if (bestNewer == null || ColgramUpdatePolicy.compareSemver(r.tag, bestNewer.tag) > 0) {
+                            if (bestNewer == null || ColgramUpdatePolicy.compareReleaseTags(r.tag, bestNewer.tag) > 0) {
                                 bestNewer = r;
                             }
                         }

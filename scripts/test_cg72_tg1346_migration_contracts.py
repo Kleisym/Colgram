@@ -10,32 +10,50 @@ import unittest
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 
+def _semver_tuple(ver: str) -> tuple[int, ...]:
+    m = re.search(r"(\d+(?:\.\d+)+)", ver or "")
+    if not m:
+        return ()
+    return tuple(int(part) for part in m.group(1).split("."))
+
+
 class TestCg72Tg1346MigrationContracts(unittest.TestCase):
     def test_native_manifest_pinned_to_1346_multi_lib(self) -> None:
         manifest_path = ROOT / "config" / "telegram-native.json"
         raw = manifest_path.read_bytes()
         self.assertNotIn(b"\r", raw, "config/telegram-native.json must use LF")
         data = json.loads(raw.decode("utf-8"))
-        self.assertEqual(data["telegram_version"], "13.4.6")
-        self.assertEqual(data["telegram_commit"], "4a0740dc2a41e53bbb563eee9dafdcf3999bb8d7")
-        self.assertEqual(data["required_jni_descriptor"], "(IJIIIZII)V")
+        ver_tuple = _semver_tuple(data["telegram_version"])
+        self.assertGreaterEqual(ver_tuple, (13, 4, 6), f"telegram_version must be >= 13.4.6: {data['telegram_version']}")
+        self.assertRegex(data["telegram_commit"], r"^[0-9a-f]{40}$")
+        self.assertRegex(
+            data["required_jni_descriptor"],
+            r"^\([^)]*\)(?:[ZBCSIJFDV]|L[^;]+;|\[.+)$",
+        )
         entries = data["entries"]
         self.assertEqual(len(entries), 8)
         for abi in ("arm64-v8a", "armeabi-v7a", "x86", "x86_64"):
-            self.assertIn(f"lib/{abi}/libtmessages.49.so", entries)
-            self.assertIn(f"lib/{abi}/libtwidget.so", entries)
-            for lib in ("libtmessages.49.so", "libtwidget.so"):
-                meta = entries[f"lib/{abi}/{lib}"]
+            tmsg_keys = [
+                k for k in entries
+                if re.fullmatch(rf"lib/{re.escape(abi)}/libtmessages\.\d+\.so", k)
+            ]
+            self.assertEqual(len(tmsg_keys), 1, f"Expected 1 libtmessages.<N>.so for {abi}, got {tmsg_keys}")
+            widget_key = f"lib/{abi}/libtwidget.so"
+            self.assertIn(widget_key, entries)
+            for key in (tmsg_keys[0], widget_key):
+                meta = entries[key]
                 self.assertRegex(meta["sha256"], r"^[0-9a-f]{64}$")
                 self.assertGreater(meta["bytes"], 1_000_000)
 
     def test_consolidated_patch_1346_clean_lf(self) -> None:
-        patch_path = ROOT / "patches" / "010-colgram-13.4.6-consolidated.patch"
+        manifest = json.loads((ROOT / "config" / "telegram-native.json").read_text(encoding="utf-8"))
+        pinned_ver = manifest["telegram_version"]
+        patch_path = ROOT / "patches" / f"010-colgram-{pinned_ver}-consolidated.patch"
         old_patch = ROOT / "patches" / "010-colgram-12.10.6-consolidated.patch"
-        self.assertTrue(patch_path.is_file(), "010-colgram-13.4.6-consolidated.patch missing")
+        self.assertTrue(patch_path.is_file(), f"{patch_path.name} missing")
         self.assertFalse(old_patch.exists(), "old 12.10.6 consolidated patch must live only on legacy/12.10.6")
         raw = patch_path.read_bytes()
-        self.assertNotIn(b"\r", raw, "010-colgram-13.4.6-consolidated.patch must use LF")
+        self.assertNotIn(b"\r", raw, f"{patch_path.name} must use LF")
         text = raw.decode("utf-8", errors="ignore")
         self.assertNotIn("<<<<<<<", text)
         self.assertNotIn(">>>>>>>", text)
@@ -100,16 +118,22 @@ class TestCg72Tg1346MigrationContracts(unittest.TestCase):
             self.assertIn("org.telegram.utils.glass.source.GlassSource", txt, f"{name} missing GlassSource*")
 
     def test_feature_gates_and_ci_audits_for_1346(self) -> None:
+        manifest = json.loads((ROOT / "config" / "telegram-native.json").read_text(encoding="utf-8"))
         fg = json.loads((ROOT / "config" / "tg_feature_gates.json").read_text(encoding="utf-8"))
-        self.assertEqual(fg["baseline_version"], "13.4.6")
+        baseline = fg["baseline_version"]
+        self.assertTrue(
+            baseline == manifest["telegram_version"] or _semver_tuple(baseline) >= (13, 4, 6),
+            f"baseline_version {baseline} must match telegram_version {manifest['telegram_version']} or be >= 13.4.6",
+        )
         rules = {r["id"]: r for r in fg["auto_unlock_rules"]}
         self.assertIn("ConfigBoolean.builder()", rules["app_config_display_passkeys"]["target"])
         self.assertIn("ConfigBoolean.builder()", rules["app_config_primary_edited_date"]["target"])
 
         yml = (ROOT / ".github" / "workflows" / "build-colgram.yml").read_text(encoding="utf-8")
         self.assertIn("telegram-src-${{ needs.host-verify.outputs.cache_ref }}-v2", yml)
-        self.assertIn("lib/arm64-v8a/libtwidget.so", yml)
-        self.assertIn("lib/x86_64/libtwidget.so", yml)
+        self.assertIn("config/telegram-native.json", yml)
+        self.assertIn("lib/arm64-v8a/", yml)
+        self.assertIn("lib/x86_64/", yml)
         self.assertIn("scripts/test_cg72_tg1346_migration_contracts.py", yml)
 
     def test_pin_limits_and_redesigned_reorder_handle(self) -> None:

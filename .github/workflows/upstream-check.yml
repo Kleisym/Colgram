@@ -6,12 +6,12 @@ on:
   workflow_dispatch:
     inputs:
       create_pr:
-        description: 'Open or update bump PR if dry-run patches pass cleanly'
+        description: 'Open or update bump PR if dry-run patches pass cleanly (or conflict PR on rebase conflict)'
         required: false
         default: 'true'
         type: string
       auto_promote:
-        description: 'Automatically promote telegram-native.json and invoke build-colgram.yml when native bundle & validation pass'
+        description: 'Automatically promote telegram-native.json, rebased patch & feature gates and invoke build-colgram.yml'
         required: false
         default: 'true'
         type: string
@@ -37,7 +37,7 @@ permissions:
 
 jobs:
   check-upstream:
-    name: Check DrKLO/Telegram & Dry-Run Patches
+    name: Check DrKLO/Telegram, Rebase & Dry-Run Patches
     runs-on: ubuntu-latest
     outputs:
       update_available: ${{ steps.check.outputs.update_available }}
@@ -49,6 +49,9 @@ jobs:
       dry_run_ok: ${{ steps.dryrun.outputs.dry_run_ok || 'false' }}
       jni_compatible: ${{ steps.dryrun.outputs.jni_compatible || 'false' }}
       required_jni_descriptor: ${{ steps.dryrun.outputs.required_jni_descriptor || '' }}
+      rebase_clean: ${{ steps.dryrun.outputs.rebase_clean || 'false' }}
+      rebased_patch_used: ${{ steps.dryrun.outputs.rebased_patch_used || 'false' }}
+      rebase_conflicts: ${{ steps.dryrun.outputs.rebase_conflicts || '' }}
     steps:
       - name: Checkout Colgram
         uses: actions/checkout@v4
@@ -82,7 +85,7 @@ jobs:
           PY
           cat /tmp/upstream_report.md >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Dry-Run Colgram Patches Against Newer Upstream Release
+      - name: Rebase & Dry-Run Colgram Patches Against Upstream Release
         id: dryrun
         if: steps.check.outputs.should_proceed == 'true' && (steps.check.outputs.remote_tag != '' || steps.check.outputs.remote_sha != '')
         env:
@@ -94,7 +97,7 @@ jobs:
           REMOTE_SHA="${{ steps.check.outputs.remote_sha }}"
           REMOTE_IS_TAG="${{ steps.check.outputs.remote_is_tag }}"
           DRY_DIR="/tmp/upstream-dry-run"
-          rm -rf "$DRY_DIR"
+          rm -rf "$DRY_DIR" /tmp/rebased-consolidated.patch /tmp/rebase-report.json /tmp/rebase-conflicts.diff
           CLONED=0
           if [ "$REMOTE_IS_TAG" = "true" ] && [ -n "$TAG" ]; then
             if git -c core.autocrlf=false clone --depth 1 --branch "$TAG" https://github.com/DrKLO/Telegram.git "$DRY_DIR"; then
@@ -124,6 +127,8 @@ jobs:
             echo "::warning::Failed to clone upstream DrKLO/Telegram ref (tag='${TAG}', sha='${REMOTE_SHA}')"
             echo "dry_run_ok=false" >> "$GITHUB_OUTPUT"
             echo "jni_compatible=false" >> "$GITHUB_OUTPUT"
+            echo "rebase_clean=false" >> "$GITHUB_OUTPUT"
+            echo "rebased_patch_used=false" >> "$GITHUB_OUTPUT"
             echo "Dry-run patch status: CLONE FAILED (tag='${TAG}', sha='${REMOTE_SHA}')" >> /tmp/upstream_report.md
             exit 0
           fi
@@ -140,6 +145,52 @@ jobs:
           REQ_JNI=$(python3 scripts/native_bootstrap.py --print-jni "$DRY_DIR" 2>/dev/null || echo "")
           echo "required_jni_descriptor=${REQ_JNI}" >> "$GITHUB_OUTPUT"
 
+          PINNED_COMMIT=$(python3 -c "import json; print(json.load(open('config/telegram-native.json', encoding='utf-8')).get('telegram_commit', '').strip())")
+          PINNED_VER=$(python3 -c "import json; print(json.load(open('config/telegram-native.json', encoding='utf-8')).get('telegram_version', '').strip())")
+          BASE_PATCH="patches/010-colgram-${PINNED_VER}-consolidated.patch"
+          if [ ! -f "$BASE_PATCH" ]; then
+            BASE_PATCH=$(ls patches/010-colgram-*-consolidated.patch 2>/dev/null | head -n 1 || true)
+          fi
+
+          REBASE_CLEAN="true"
+          REBASED_PATCH_USED="false"
+          REBASE_CONFLICTS=""
+          CAND_PATCH_ENV=""
+          if [ -n "$PINNED_COMMIT" ] && [ "$DRY_SHA" != "$PINNED_COMMIT" ] && [ -n "$BASE_PATCH" ] && [ -f "$BASE_PATCH" ]; then
+            echo "=== 3-Way Upstream Rebase (${PINNED_COMMIT:0:12} -> ${DRY_SHA:0:12}) ==="
+            python3 scripts/rebase_upstream.py \
+              --old-commit "$PINNED_COMMIT" \
+              --new-commit "$DRY_SHA" \
+              --patch "$BASE_PATCH" \
+              --out-patch /tmp/rebased-consolidated.patch \
+              --report-json /tmp/rebase-report.json \
+              --save-conflict-diff /tmp/rebase-conflicts.diff || true
+            REBASE_META=$(python3 - <<'PY'
+          import json, os
+          p = "/tmp/rebase-report.json"
+          if not os.path.isfile(p):
+              print("false||")
+          else:
+              r = json.load(open(p, encoding="utf-8"))
+              clean = "true" if r.get("clean") else "false"
+              conflicts = ",".join(r.get("conflicts") or [])
+              print(f"{clean}|{conflicts}")
+          PY
+            )
+            REBASE_CLEAN="${REBASE_META%%|*}"
+            REBASE_CONFLICTS="${REBASE_META#*|}"
+            if [ "$REBASE_CLEAN" = "true" ] && [ -f /tmp/rebased-consolidated.patch ]; then
+              REBASED_PATCH_USED="true"
+              CAND_PATCH_ENV="/tmp/rebased-consolidated.patch"
+              echo "Clean 3-way rebase written to /tmp/rebased-consolidated.patch"
+            else
+              echo "::warning::3-way rebase reported conflicts: ${REBASE_CONFLICTS:-unknown}"
+            fi
+          fi
+          echo "rebase_clean=${REBASE_CLEAN}" >> "$GITHUB_OUTPUT"
+          echo "rebased_patch_used=${REBASED_PATCH_USED}" >> "$GITHUB_OUTPUT"
+          echo "rebase_conflicts=${REBASE_CONFLICTS}" >> "$GITHUB_OUTPUT"
+
           set +e
           python3 scripts/native_bootstrap.py --check-jni "$DRY_DIR" > /tmp/dryrun_jni.log 2>&1
           JNI_RC=$?
@@ -150,28 +201,43 @@ jobs:
           fi
           cat /tmp/dryrun_jni.log > /tmp/dryrun_apply.log
 
-          echo "=== Pass 1: apply-patches.py --koliti --skip-native-pin ===" >> /tmp/dryrun_apply.log
-          COLGRAM_SKIP_NATIVE_PIN=1 python3 scripts/apply-patches.py "$DRY_DIR" --koliti --skip-native-pin >> /tmp/dryrun_apply.log 2>&1
-          APPLY_P1_RC=$?
+          APPLY_P1_RC=1
           APPLY_P2_RC=1
           PRIV_RC=1
-          if [ "$APPLY_P1_RC" -eq 0 ]; then
-            echo "=== Pass 2 (idempotency): apply-patches.py --koliti --skip-native-pin ===" >> /tmp/dryrun_apply.log
-            COLGRAM_SKIP_NATIVE_PIN=1 python3 scripts/apply-patches.py "$DRY_DIR" --koliti --skip-native-pin >> /tmp/dryrun_apply.log 2>&1
-            APPLY_P2_RC=$?
-            python3 scripts/verify-privacy.py --strict "$DRY_DIR/colgram-core" >> /tmp/dryrun_apply.log 2>&1
-            PRIV_RC=$?
+          if [ "$REBASE_CLEAN" = "true" ]; then
+            echo "=== Pass 1: apply-patches.py --koliti --skip-native-pin ===" >> /tmp/dryrun_apply.log
+            if [ -n "$CAND_PATCH_ENV" ]; then
+              COLGRAM_SKIP_NATIVE_PIN=1 COLGRAM_CONSOLIDATED_PATCH="$CAND_PATCH_ENV" python3 scripts/apply-patches.py "$DRY_DIR" --koliti --skip-native-pin >> /tmp/dryrun_apply.log 2>&1
+              APPLY_P1_RC=$?
+            else
+              COLGRAM_SKIP_NATIVE_PIN=1 python3 scripts/apply-patches.py "$DRY_DIR" --koliti --skip-native-pin >> /tmp/dryrun_apply.log 2>&1
+              APPLY_P1_RC=$?
+            fi
+            if [ "$APPLY_P1_RC" -eq 0 ]; then
+              echo "=== Pass 2 (idempotency): apply-patches.py --koliti --skip-native-pin ===" >> /tmp/dryrun_apply.log
+              if [ -n "$CAND_PATCH_ENV" ]; then
+                COLGRAM_SKIP_NATIVE_PIN=1 COLGRAM_CONSOLIDATED_PATCH="$CAND_PATCH_ENV" python3 scripts/apply-patches.py "$DRY_DIR" --koliti --skip-native-pin >> /tmp/dryrun_apply.log 2>&1
+                APPLY_P2_RC=$?
+              else
+                COLGRAM_SKIP_NATIVE_PIN=1 python3 scripts/apply-patches.py "$DRY_DIR" --koliti --skip-native-pin >> /tmp/dryrun_apply.log 2>&1
+                APPLY_P2_RC=$?
+              fi
+              python3 scripts/verify-privacy.py --strict "$DRY_DIR/colgram-core" >> /tmp/dryrun_apply.log 2>&1
+              PRIV_RC=$?
+            fi
+          else
+            echo "=== Skipping apply-patches due to 3-way rebase conflicts: ${REBASE_CONFLICTS} ===" >> /tmp/dryrun_apply.log
           fi
           echo "=== Feature gate scan & baseline diff ===" >> /tmp/dryrun_apply.log
           python3 scripts/tg_feature_unlocker.py --scan "$DRY_DIR" --diff-baseline config/tg_feature_gates.json --markdown-out /tmp/tg-gates-report.md >> /tmp/dryrun_apply.log 2>&1
           GATES_RC=$?
           set -e
-          if [ "$APPLY_P1_RC" -eq 0 ] && [ "$APPLY_P2_RC" -eq 0 ] && [ "$PRIV_RC" -eq 0 ]; then
+          if [ "$REBASE_CLEAN" = "true" ] && [ "$APPLY_P1_RC" -eq 0 ] && [ "$APPLY_P2_RC" -eq 0 ] && [ "$PRIV_RC" -eq 0 ]; then
             echo "dry_run_ok=true" >> "$GITHUB_OUTPUT"
-            echo "Dry-run patch (2-pass) & privacy status: PASS (jni_rc=$JNI_RC, gates_rc=$GATES_RC)" >> /tmp/upstream_report.md
+            echo "Dry-run patch (2-pass) & privacy status: PASS (rebase_clean=$REBASE_CLEAN, jni_rc=$JNI_RC, gates_rc=$GATES_RC)" >> /tmp/upstream_report.md
           else
             echo "dry_run_ok=false" >> "$GITHUB_OUTPUT"
-            echo "Dry-run patch status: NEEDS REBASE (p1_rc=$APPLY_P1_RC, p2_rc=$APPLY_P2_RC, privacy_rc=$PRIV_RC, jni_rc=$JNI_RC, gates_rc=$GATES_RC)" >> /tmp/upstream_report.md
+            echo "Dry-run patch status: NEEDS REBASE (rebase_clean=$REBASE_CLEAN, conflicts=${REBASE_CONFLICTS:-none}, p1_rc=$APPLY_P1_RC, p2_rc=$APPLY_P2_RC, privacy_rc=$PRIV_RC, jni_rc=$JNI_RC, gates_rc=$GATES_RC)" >> /tmp/upstream_report.md
           fi
           if [ -f /tmp/tg-gates-report.md ]; then
             echo "" >> /tmp/upstream_report.md
@@ -179,6 +245,16 @@ jobs:
           fi
           tail -n 80 /tmp/dryrun_apply.log > /tmp/dryrun_report_tail.txt || true
           cat /tmp/upstream_report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Clean Rebased Patch Artifact
+        if: steps.dryrun.outputs.rebased_patch_used == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: rebased-upstream-patch
+          path: |
+            /tmp/rebased-consolidated.patch
+            /tmp/rebase-report.json
+          retention-days: 14
 
       - name: Open or Update Upstream Tracking Issue
         if: steps.check.outputs.update_available == 'true' && steps.check.outputs.remote_tag != ''
@@ -191,7 +267,9 @@ jobs:
           SHA="${{ steps.dryrun.outputs.resolved_sha || steps.check.outputs.remote_sha }}"
           DRY_OK="${{ steps.dryrun.outputs.dry_run_ok || 'false' }}"
           JNI_OK="${{ steps.dryrun.outputs.jni_compatible || 'unknown' }}"
-          STATE_MARKER="<!-- upstream-state: tag=${TAG} sha=${SHA:-unknown} dry=${DRY_OK} jni=${JNI_OK} -->"
+          REBASE_CLEAN="${{ steps.dryrun.outputs.rebase_clean || 'false' }}"
+          CONFLICTS="${{ steps.dryrun.outputs.rebase_conflicts || '' }}"
+          STATE_MARKER="<!-- upstream-state: tag=${TAG} sha=${SHA:-unknown} rebase=${REBASE_CLEAN} dry=${DRY_OK} jni=${JNI_OK} -->"
           TITLE="[Upstream] DrKLO/Telegram ${TAG} available (base ${LOCAL})"
           {
             echo "$STATE_MARKER"
@@ -199,6 +277,10 @@ jobs:
             echo ""
             echo "- **Current pinned base:** \`${LOCAL}\`"
             echo "- **Latest upstream version/tag:** \`${TAG}\` (\`${SHA:-unknown}\`)"
+            echo "- **3-way rebase clean:** \`${REBASE_CLEAN}\`"
+            if [ -n "$CONFLICTS" ]; then
+              echo "- **Rebase conflicts:** \`${CONFLICTS}\`"
+            fi
             echo "- **2-pass patch dry-run (\`apply-patches.py --koliti --skip-native-pin\`):** \`${DRY_OK}\`"
             echo "- **JNI \`native_sendRequest\` contract compatible:** \`${JNI_OK}\`"
             echo ""
@@ -233,8 +315,8 @@ jobs:
             gh issue create --repo "${{ github.repository }}" --title "$TITLE" --body-file /tmp/issue_body.md || true
           fi
 
-      - name: Open Automated Upstream Bump PR (When Dry-Run Clean)
-        if: inputs.create_pr != 'false' && steps.check.outputs.update_available == 'true' && steps.dryrun.outputs.dry_run_ok == 'true' && steps.dryrun.outputs.resolved_sha != ''
+      - name: Open Automated Upstream Bump or Conflict PR
+        if: inputs.create_pr != 'false' && steps.check.outputs.update_available == 'true' && steps.dryrun.outputs.resolved_sha != '' && (steps.dryrun.outputs.dry_run_ok == 'true' || steps.dryrun.outputs.rebase_clean == 'false')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -242,11 +324,18 @@ jobs:
           TAG="${{ steps.check.outputs.remote_tag }}"
           SHA="${{ steps.dryrun.outputs.resolved_sha }}"
           JNI_OK="${{ steps.dryrun.outputs.jni_compatible || 'false' }}"
+          DRY_OK="${{ steps.dryrun.outputs.dry_run_ok || 'false' }}"
+          REBASE_CLEAN="${{ steps.dryrun.outputs.rebase_clean || 'false' }}"
+          CONFLICTS="${{ steps.dryrun.outputs.rebase_conflicts || '' }}"
           SAFE_TAG=$(printf '%s' "$TAG" | tr -c 'A-Za-z0-9._-' '-' | sed 's/^-*//;s/-*$//')
           BRANCH="chore/upstream-${SAFE_TAG}"
-          NATIVE_SYNC_OK=$(python3 - "$TAG" "$SHA" "$JNI_OK" <<'PY'
+          NATIVE_SYNC_OK=$(python3 - "$TAG" "$SHA" "$JNI_OK" "$DRY_OK" "$REBASE_CLEAN" "$CONFLICTS" <<'PY'
           import datetime, json, re, sys
-          tag, sha, jni_ok = sys.argv[1], sys.argv[2], sys.argv[3] == "true"
+          tag, sha, jni_ok, dry_ok, rebase_clean, conflicts_csv = (
+              sys.argv[1], sys.argv[2], sys.argv[3] == "true", sys.argv[4] == "true",
+              sys.argv[5] == "true", sys.argv[6],
+          )
+          conflicts = [c for c in conflicts_csv.split(",") if c]
           m = re.search(r"(\d+(?:\.\d+)+)", tag)
           ver = m.group(1) if m else tag
           cfg_path = "config/telegram-native.json"
@@ -254,7 +343,7 @@ jobs:
           current_ver = str(data.get("telegram_version") or "")
           apk_url = str(data.get("apk_url") or "")
           entries = data.get("entries") or {}
-          if current_ver == ver or (ver in apk_url and entries):
+          if dry_ok and (current_ver == ver or (ver in apk_url and entries)):
               data["telegram_version"] = ver
               data["telegram_commit"] = sha
               with open(cfg_path, "w", encoding="utf-8", newline="\n") as f:
@@ -268,7 +357,9 @@ jobs:
                   "target_commit": sha,
                   "pinned_native_version": current_ver,
                   "jni_compatible": jni_ok,
-                  "dry_run_two_pass_ok": True,
+                  "rebase_clean": rebase_clean,
+                  "rebase_conflicts": conflicts,
+                  "dry_run_two_pass_ok": dry_ok,
                   "recommended_ci_command": f"gh workflow run build-colgram.yml -f telegram_version={tag}",
                   "checked_at_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
               }
@@ -283,7 +374,11 @@ jobs:
           PR_NOTE="Updated \`config/telegram-native.json\` directly."
           if [ "$NATIVE_SYNC_OK" != "true" ]; then
             CHANGED_FILE="config/upstream-pending.json"
-            PR_NOTE="Recorded verified target in \`config/upstream-pending.json\` while keeping \`config/telegram-native.json\` pinned until native libraries are regenerated for \`${TAG}\`."
+            if [ "$REBASE_CLEAN" != "true" ]; then
+              PR_NOTE="3-way rebase reported conflicts; recorded target & conflict list in \`config/upstream-pending.json\` for review."
+            else
+              PR_NOTE="Recorded verified target in \`config/upstream-pending.json\` while keeping \`config/telegram-native.json\` pinned until native libraries are regenerated for \`${TAG}\`."
+            fi
           fi
 
           if [ -z "$(git status --porcelain "$CHANGED_FILE")" ]; then
@@ -296,11 +391,28 @@ jobs:
           git fetch origin "$BRANCH" 2>/dev/null || true
           git checkout -B "$BRANCH"
           git add "$CHANGED_FILE"
-          git commit -m "chore(upstream): prepare Telegram base ${TAG} (${SHA:0:12})"
+          if [ "$REBASE_CLEAN" != "true" ]; then
+            git commit -m "chore(upstream): report rebase conflicts for Telegram ${TAG} (${SHA:0:12})"
+            PR_TITLE="chore(upstream): resolve rebase conflicts for Telegram ${TAG}"
+          else
+            git commit -m "chore(upstream): prepare Telegram base ${TAG} (${SHA:0:12})"
+            PR_TITLE="chore(upstream): update Telegram base to ${TAG}"
+          fi
           git push --force-with-lease origin "$BRANCH" || git push --force origin "$BRANCH"
 
           {
-            echo "Automated upstream bump verified via 2-pass \`apply-patches.py --koliti --skip-native-pin\` + strict privacy audit on \`${TAG}\` (\`${SHA}\`)."
+            if [ "$REBASE_CLEAN" != "true" ]; then
+              echo "Automated 3-way rebase against \`${TAG}\` (\`${SHA}\`) hit merge conflicts."
+              echo ""
+              echo "### Conflicting files"
+              if [ -n "$CONFLICTS" ]; then
+                printf '%s\n' "$CONFLICTS" | tr ',' '\n' | sed 's/^/- `/' | sed 's/$/`/'
+              else
+                echo "- See workflow logs / \`rebase-report.json\`."
+              fi
+            else
+              echo "Automated upstream bump verified via 2-pass \`apply-patches.py --koliti --skip-native-pin\` + strict privacy audit on \`${TAG}\` (\`${SHA}\`)."
+            fi
             echo ""
             echo "- **JNI \`native_sendRequest\` contract compatible:** \`${JNI_OK}\`"
             echo "- **Manifest status:** ${PR_NOTE}"
@@ -310,12 +422,12 @@ jobs:
           EXISTING_PR=$(gh pr list --repo "${{ github.repository }}" --head "$BRANCH" --state open --json number --jq '.[0].number // empty' || true)
           if [ -z "$EXISTING_PR" ]; then
             gh pr create --repo "${{ github.repository }}" \
-              --title "chore(upstream): update Telegram base to ${TAG}" \
+              --title "$PR_TITLE" \
               --body-file /tmp/pr_body.md \
               --head "$BRANCH" || true
           else
             gh pr edit "$EXISTING_PR" --repo "${{ github.repository }}" \
-              --title "chore(upstream): update Telegram base to ${TAG}" \
+              --title "$PR_TITLE" \
               --body-file /tmp/pr_body.md || true
           fi
 
@@ -343,7 +455,7 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Tier 1 Official Telegram APK Harvest & Repack
+      - name: Reuse Cached Bundle, Tier-1 Official APK Harvest, or Tier-2 NDK Fallback
         id: harvest
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -354,16 +466,37 @@ jobs:
           TAG="${{ needs.check-upstream.outputs.remote_tag }}"
           SHA="${{ needs.check-upstream.outputs.remote_sha }}"
           REQ_JNI="${{ needs.check-upstream.outputs.required_jni_descriptor }}"
+          ALLOW_NDK="${{ inputs.allow_ndk_fallback || 'false' }}"
           VER=$(python3 -c "import re,sys; m=re.search(r'(\d+(?:\.\d+)+)', sys.argv[1]); print(m.group(1) if m else sys.argv[1])" "$TAG")
           SHA12="${SHA:0:12}"
           BUNDLE_NAME="telegram-native-${VER}-${SHA12}.zip"
           BUNDLE_TAG="telegram-native-bundles"
+          BUNDLE_URL="https://github.com/${{ github.repository }}/releases/download/${BUNDLE_TAG}/${BUNDLE_NAME}"
           mkdir -p /tmp/native-harvest
           APK="/tmp/native-harvest/telegram-official.apk"
           BUNDLE="/tmp/native-harvest/${BUNDLE_NAME}"
 
+          # Fast-path: reuse already-published verified bundle without re-downloading/re-uploading 69 MB
+          EXISTING_ASSETS=$(gh release view "$BUNDLE_TAG" --repo "${{ github.repository }}" --json assets --jq '.assets[].name' 2>/dev/null || true)
+          if printf '%s\n' "$EXISTING_ASSETS" | grep -Fxq "$BUNDLE_NAME"; then
+            echo "Found existing asset ${BUNDLE_NAME} on ${BUNDLE_TAG}; verifying manifest reuse..."
+            if gh release download "$BUNDLE_TAG" --repo "${{ github.repository }}" --pattern "$BUNDLE_NAME" --dir /tmp/native-harvest --clobber \
+              && python3 scripts/native_bootstrap.py --verify-archive "$BUNDLE" --version "$VER" ${REQ_JNI:+--jni-descriptor "$REQ_JNI"} > /tmp/native-harvest/verify.json; then
+              python3 scripts/native_bootstrap.py --generate-manifest "$BUNDLE" \
+                --version "$VER" --commit "$SHA" --apk-url "$BUNDLE_URL" \
+                --jni-descriptor "${REQ_JNI:-}" --out /tmp/native-harvest/telegram-native.json
+              echo "bundle_ready=true" >> "$GITHUB_OUTPUT"
+              echo "bundle_url=${BUNDLE_URL}" >> "$GITHUB_OUTPUT"
+              echo "bundle_tier=cached-bundle" >> "$GITHUB_OUTPUT"
+              echo "Reused verified bundle ${BUNDLE_NAME} (skipped redundant APK download & upload)." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "::warning::Existing ${BUNDLE_NAME} failed verification; falling through to fresh harvest."
+          fi
+
           echo "Downloading official Telegram APK for ${VER}..."
-          TIER1_OK=0
+          BUNDLE_OK=0
+          BUNDLE_TIER="none"
           if curl -fsSL --retry 3 -A "Colgram-Native-Harvest" -o "$APK" "https://telegram.org/dl/android/apk"; then
             BT_DIR=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -maxdepth 1 -mindepth 1 -type d 2>/dev/null | sort -V | tail -n 1 || true)
             if [ -n "$BT_DIR" ] && [ -x "$BT_DIR/apksigner" ] && [ -x "$BT_DIR/aapt2" ]; then
@@ -379,7 +512,8 @@ jobs:
               else
                 if python3 scripts/native_bootstrap.py --verify-archive "$APK" --version "$VER" ${REQ_JNI:+--jni-descriptor "$REQ_JNI"} > /tmp/native-harvest/verify.json; then
                   python3 scripts/native_bootstrap.py --repack-bundle "$APK" "$BUNDLE" > /tmp/native-harvest/repack.json
-                  TIER1_OK=1
+                  BUNDLE_OK=1
+                  BUNDLE_TIER="official-apk"
                 else
                   echo "::warning::Official APK failed ELF/JNI verification against ${REQ_JNI}."
                 fi
@@ -389,25 +523,84 @@ jobs:
             echo "::warning::Failed to download https://telegram.org/dl/android/apk"
           fi
 
-          if [ "$TIER1_OK" -eq 1 ]; then
+          # Tier-2: NDK 4-ABI fallback when explicitly enabled and Tier-1 official APK did not match
+          if [ "$BUNDLE_OK" -ne 1 ] && [ "$ALLOW_NDK" = "true" ]; then
+            echo "=== Tier-2 NDK 4-ABI fallback build for ${VER} (${SHA12}) ==="
+            SDK_MGR="${ANDROID_HOME:-/usr/local/lib/android/sdk}/cmdline-tools/latest/bin/sdkmanager"
+            NDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}/ndk/27.2.12479018"
+            CMAKE_BIN="${ANDROID_HOME:-/usr/local/lib/android/sdk}/cmake/3.22.1/bin/cmake"
+            if [ -x "$SDK_MGR" ]; then
+              yes | "$SDK_MGR" --licenses >/dev/null 2>&1 || true
+              [ -d "$NDK_DIR" ] || "$SDK_MGR" "ndk;27.2.12479018"
+              [ -x "$CMAKE_BIN" ] || "$SDK_MGR" "cmake;3.22.1"
+            fi
+            NDK_SRC="/tmp/native-harvest/tg-ndk-src"
+            NDK_STAGE="/tmp/native-harvest/ndk-stage"
+            rm -rf "$NDK_SRC" "$NDK_STAGE"
+            mkdir -p "$NDK_SRC" "$NDK_STAGE/lib"
+            NDK_BUILD_OK=1
+            if git -C "$NDK_SRC" init -q \
+              && git -C "$NDK_SRC" config core.autocrlf false \
+              && git -C "$NDK_SRC" remote add origin https://github.com/DrKLO/Telegram.git \
+              && git -C "$NDK_SRC" fetch --depth 1 origin "$SHA" \
+              && git -C "$NDK_SRC" checkout --detach FETCH_HEAD \
+              && git -C "$NDK_SRC" submodule update --init --depth 1 --recursive; then
+              CMAKE_EXE="${CMAKE_BIN}"
+              [ -x "$CMAKE_EXE" ] || CMAKE_EXE="$(command -v cmake || true)"
+              for ABI in arm64-v8a armeabi-v7a x86 x86_64; do
+                BUILD_DIR="/tmp/native-harvest/cmake-${ABI}"
+                mkdir -p "$BUILD_DIR" "$NDK_STAGE/lib/${ABI}"
+                if [ -n "$CMAKE_EXE" ] \
+                  && "$CMAKE_EXE" -S "$NDK_SRC/TMessagesProj/jni" -B "$BUILD_DIR" \
+                    -G Ninja \
+                    -DANDROID_ABI="$ABI" \
+                    -DANDROID_PLATFORM=android-21 \
+                    -DCMAKE_TOOLCHAIN_FILE="$NDK_DIR/build/cmake/android.toolchain.cmake" \
+                    -DCMAKE_BUILD_TYPE=Release > "/tmp/native-harvest/cmake-${ABI}.log" 2>&1 \
+                  && "$CMAKE_EXE" --build "$BUILD_DIR" --parallel > "/tmp/native-harvest/build-${ABI}.log" 2>&1; then
+                  find "$BUILD_DIR" -maxdepth 4 -type f \( -name "libtmessages.*.so" -o -name "libtwidget.so" \) -exec cp -f {} "$NDK_STAGE/lib/${ABI}/" \;
+                else
+                  echo "::warning::Tier-2 NDK build failed for ABI ${ABI}; see /tmp/native-harvest/cmake-${ABI}.log / build-${ABI}.log"
+                  tail -n 30 "/tmp/native-harvest/cmake-${ABI}.log" "/tmp/native-harvest/build-${ABI}.log" 2>/dev/null || true
+                  NDK_BUILD_OK=0
+                  break
+                fi
+              done
+            else
+              echo "::warning::Tier-2 NDK source/submodule fetch failed for ${SHA}"
+              NDK_BUILD_OK=0
+            fi
+            if [ "$NDK_BUILD_OK" -eq 1 ]; then
+              RAW_NDK_ZIP="/tmp/native-harvest/ndk-raw.zip"
+              (cd "$NDK_STAGE" && zip -qr "$RAW_NDK_ZIP" lib)
+              if python3 scripts/native_bootstrap.py --verify-archive "$RAW_NDK_ZIP" --version "$VER" ${REQ_JNI:+--jni-descriptor "$REQ_JNI"} > /tmp/native-harvest/verify.json; then
+                python3 scripts/native_bootstrap.py --repack-bundle "$RAW_NDK_ZIP" "$BUNDLE" > /tmp/native-harvest/repack.json
+                BUNDLE_OK=1
+                BUNDLE_TIER="ndk-fallback"
+              else
+                echo "::warning::Tier-2 NDK output failed ELF/JNI verification against ${REQ_JNI}."
+              fi
+            fi
+          fi
+
+          if [ "$BUNDLE_OK" -eq 1 ]; then
             if ! gh release view "$BUNDLE_TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
               gh release create "$BUNDLE_TAG" --repo "${{ github.repository }}" --prerelease \
                 --title "Telegram Native Library Bundles" \
                 --notes "Persistent verified 4-ABI native bundles (libtmessages.*.so + libtwidget.so) harvested for Colgram."
             fi
             gh release upload "$BUNDLE_TAG" "$BUNDLE" --repo "${{ github.repository }}" --clobber
-            BUNDLE_URL="https://github.com/${{ github.repository }}/releases/download/${BUNDLE_TAG}/${BUNDLE_NAME}"
             python3 scripts/native_bootstrap.py --generate-manifest "$BUNDLE" \
               --version "$VER" --commit "$SHA" --apk-url "$BUNDLE_URL" \
               --jni-descriptor "${REQ_JNI:-}" --out /tmp/native-harvest/telegram-native.json
             echo "bundle_ready=true" >> "$GITHUB_OUTPUT"
             echo "bundle_url=${BUNDLE_URL}" >> "$GITHUB_OUTPUT"
-            echo "bundle_tier=official-apk" >> "$GITHUB_OUTPUT"
+            echo "bundle_tier=${BUNDLE_TIER}" >> "$GITHUB_OUTPUT"
             cat /tmp/native-harvest/telegram-native.json >> "$GITHUB_STEP_SUMMARY"
           else
             echo "bundle_ready=false" >> "$GITHUB_OUTPUT"
             echo "bundle_tier=none" >> "$GITHUB_OUTPUT"
-            echo "Tier-1 official APK harvest did not produce a matching verified bundle for ${VER} (allow_ndk_fallback=${{ inputs.allow_ndk_fallback || 'false' }})." >> "$GITHUB_STEP_SUMMARY"
+            echo "Neither Tier-1 official APK harvest nor Tier-2 NDK fallback produced a matching verified bundle for ${VER} (allow_ndk_fallback=${ALLOW_NDK})." >> "$GITHUB_STEP_SUMMARY"
           fi
 
       - name: Upload Candidate Native Manifest Artifact
@@ -419,13 +612,18 @@ jobs:
           retention-days: 14
 
   validate-candidate:
-    name: Dual-Flavor Patch, Test & Main Compile Validation
+    name: Dual-Flavor Patch, Host-Verify & Gradle Compile Gate
     needs: [check-upstream, acquire-native-bundle]
     if: needs.check-upstream.outputs.should_proceed == 'true' && needs.check-upstream.outputs.dry_run_ok == 'true' && needs.acquire-native-bundle.outputs.bundle_ready == 'true'
     runs-on: ubuntu-latest
     outputs:
       validated_ok: ${{ steps.gate.outputs.validated_ok || 'false' }}
     steps:
+      - name: Free Runner Disk Space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost \
+            /usr/local/lib/android/sdk/ndk/25* /usr/local/lib/android/sdk/ndk/26* || true
+
       - name: Checkout Colgram
         uses: actions/checkout@v4
 
@@ -440,19 +638,50 @@ jobs:
         with:
           python-version: '3.11'
 
+      - name: Set up Gradle Cache
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: false
+
       - name: Download Candidate Native Manifest
         uses: actions/download-artifact@v4
         with:
           name: candidate-native-manifest
           path: /tmp/candidate
 
-      - name: Dual-Flavor 2-Pass Patch & Privacy Validation
+      - name: Download Rebased Consolidated Patch (if generated)
+        if: needs.check-upstream.outputs.rebased_patch_used == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: rebased-upstream-patch
+          path: /tmp/rebased-patch
+
+      - name: Dual-Flavor 2-Pass Patch, Full Host-Verify & Real Gradle Compile
         id: gate
         run: |
           set -euo pipefail
-          mkdir -p /tmp/validate-logs
+          mkdir -p /tmp/validate-logs /tmp/candidate-gates
           SHA="${{ needs.check-upstream.outputs.remote_sha }}"
+          OLD_VER=$(python3 -c "import json; print(json.load(open('config/telegram-native.json', encoding='utf-8')).get('telegram_version', '').strip())")
           cp /tmp/candidate/telegram-native.json config/telegram-native.json
+          NEW_VER=$(python3 -c "import json; print(json.load(open('config/telegram-native.json', encoding='utf-8')).get('telegram_version', '').strip())")
+
+          CAND_PATCH=""
+          if [ -s /tmp/rebased-patch/rebased-consolidated.patch ]; then
+            CAND_PATCH="/tmp/rebased-patch/rebased-consolidated.patch"
+            cp "$CAND_PATCH" "patches/010-colgram-${NEW_VER}-consolidated.patch"
+            if [ -n "$OLD_VER" ] && [ "$OLD_VER" != "$NEW_VER" ] && [ -f "patches/010-colgram-${OLD_VER}-consolidated.patch" ]; then
+              rm -f "patches/010-colgram-${OLD_VER}-consolidated.patch"
+            fi
+          fi
+
+          SDK_MGR="${ANDROID_HOME:-/usr/local/lib/android/sdk}/cmdline-tools/latest/bin/sdkmanager"
+          if [ -x "$SDK_MGR" ]; then
+            yes | "$SDK_MGR" --licenses >/dev/null 2>&1 || true
+            [ -f "$ANDROID_HOME/platforms/android-34/android.jar" ] || "$SDK_MGR" "platforms;android-34" >/dev/null
+            [ -f "$ANDROID_HOME/platforms/android-36/android.jar" ] || "$SDK_MGR" "platforms;android-36" "build-tools;36.0.0" >/dev/null
+          fi
+
           PASS_OK=true
           for FLAVOR in "--no-koliti" "--koliti"; do
             DIR="/tmp/tg-val-${FLAVOR#--}"
@@ -469,15 +698,66 @@ jobs:
               git -C "$DIR" submodule update --init --depth 1 $SUBMODS || true
             fi
             python3 scripts/native_bootstrap.py "$DIR" > "/tmp/validate-logs/native-${FLAVOR#--}.log" 2>&1 || PASS_OK=false
-            python3 scripts/apply-patches.py "$DIR" "$FLAVOR" > "/tmp/validate-logs/p1-${FLAVOR#--}.log" 2>&1 || PASS_OK=false
-            python3 scripts/apply-patches.py "$DIR" "$FLAVOR" > "/tmp/validate-logs/p2-${FLAVOR#--}.log" 2>&1 || PASS_OK=false
+            if [ -n "$CAND_PATCH" ]; then
+              COLGRAM_CONSOLIDATED_PATCH="$CAND_PATCH" python3 scripts/apply-patches.py "$DIR" "$FLAVOR" > "/tmp/validate-logs/p1-${FLAVOR#--}.log" 2>&1 || PASS_OK=false
+              COLGRAM_CONSOLIDATED_PATCH="$CAND_PATCH" python3 scripts/apply-patches.py "$DIR" "$FLAVOR" > "/tmp/validate-logs/p2-${FLAVOR#--}.log" 2>&1 || PASS_OK=false
+            else
+              python3 scripts/apply-patches.py "$DIR" "$FLAVOR" > "/tmp/validate-logs/p1-${FLAVOR#--}.log" 2>&1 || PASS_OK=false
+              python3 scripts/apply-patches.py "$DIR" "$FLAVOR" > "/tmp/validate-logs/p2-${FLAVOR#--}.log" 2>&1 || PASS_OK=false
+            fi
             python3 scripts/verify-privacy.py --strict "$DIR/colgram-core" > "/tmp/validate-logs/privacy-${FLAVOR#--}.log" 2>&1 || PASS_OK=false
           done
-          python3 scripts/test_native_bootstrap.py >> /tmp/validate-logs/tests.log 2>&1 || PASS_OK=false
-          python3 scripts/test_cg37_updater_sync_contracts.py >> /tmp/validate-logs/tests.log 2>&1 || PASS_OK=false
-          python3 scripts/test_cg71_presence_power_ci_contracts.py >> /tmp/validate-logs/tests.log 2>&1 || PASS_OK=false
+
+          # Refresh feature-gates baseline snapshot for candidate version
+          cp config/tg_feature_gates.json /tmp/candidate-gates/tg_feature_gates.json
+          python3 - "$NEW_VER" <<'PY'
+          import json, sys
+          p = "/tmp/candidate-gates/tg_feature_gates.json"
+          data = json.load(open(p, encoding="utf-8"))
+          data["baseline_version"] = sys.argv[1]
+          with open(p, "w", encoding="utf-8", newline="\n") as fh:
+              json.dump(data, fh, indent=2, ensure_ascii=False)
+              fh.write("\n")
+          PY
+          python3 scripts/tg_feature_unlocker.py --scan /tmp/tg-val-koliti --diff-baseline /tmp/candidate-gates/tg_feature_gates.json --write-baseline > /tmp/validate-logs/gates-refresh.log 2>&1 || PASS_OK=false
+          cp /tmp/candidate-gates/tg_feature_gates.json config/tg_feature_gates.json
+
+          # Full host-verify suite before promoting to main
+          python3 scripts/eol-check.py > /tmp/validate-logs/host-verify.log 2>&1 || PASS_OK=false
+          python3 scripts/verify-privacy.py --strict colgram-core >> /tmp/validate-logs/host-verify.log 2>&1 || PASS_OK=false
+          python3 scripts/verify-privacy.py --strict scripts >> /tmp/validate-logs/host-verify.log 2>&1 || PASS_OK=false
+          python3 scripts/colgram-check.py --syntax --core --all-templates >> /tmp/validate-logs/host-verify.log 2>&1 || PASS_OK=false
+          python3 scripts/host_verify.py --jvm-tests --android-sdk "$ANDROID_HOME" >> /tmp/validate-logs/host-verify.log 2>&1 || PASS_OK=false
+          PYTHONPATH=scripts python3 -m unittest \
+            scripts/test_native_bootstrap.py \
+            scripts/test_cg37_updater_sync_contracts.py \
+            scripts/test_cg71_presence_power_ci_contracts.py \
+            scripts/test_cg72_tg1346_migration_contracts.py >> /tmp/validate-logs/tests.log 2>&1 || PASS_OK=false
+
+          # Real Gradle compile check against candidate upstream source before touching main
+          if [ "$PASS_OK" = "true" ] && [ -f /tmp/tg-val-koliti/gradlew ]; then
+            chmod +x /tmp/tg-val-koliti/gradlew
+            INIT_ARG=""
+            if [ -f "$GITHUB_WORKSPACE/.github/gradle/ci-maven-mirror.init.gradle" ]; then
+              INIT_ARG="--init-script $GITHUB_WORKSPACE/.github/gradle/ci-maven-mirror.init.gradle"
+            fi
+            # shellcheck disable=SC2086
+            (cd /tmp/tg-val-koliti && ./gradlew :TMessagesProj_AppStandalone:compileAfatReleaseJavaWithJavac \
+              $INIT_ARG \
+              --build-cache --parallel --max-workers=4 \
+              -Dorg.gradle.jvmargs="-Xmx4096m -XX:MaxMetaspaceSize=1024m") > /tmp/validate-logs/gradle-compile.log 2>&1 || PASS_OK=false
+          fi
+
           echo "validated_ok=${PASS_OK}" >> "$GITHUB_OUTPUT"
           [ "$PASS_OK" = "true" ]
+
+      - name: Upload Refreshed Feature Gates Artifact
+        if: steps.gate.outputs.validated_ok == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: candidate-feature-gates
+          path: /tmp/candidate-gates/tg_feature_gates.json
+          retention-days: 14
 
       - name: Upload Validation Logs on Failure
         if: failure()
@@ -488,7 +768,7 @@ jobs:
           retention-days: 14
 
   promote-manifest:
-    name: Promote Verified telegram-native.json
+    name: Promote Verified Manifest, Patch & Feature Gates
     needs: [check-upstream, acquire-native-bundle, validate-candidate]
     if: inputs.auto_promote != 'false' && needs.check-upstream.outputs.update_available == 'true' && needs.acquire-native-bundle.outputs.bundle_ready == 'true' && needs.validate-candidate.outputs.validated_ok == 'true'
     runs-on: ubuntu-latest
@@ -506,21 +786,51 @@ jobs:
           name: candidate-native-manifest
           path: /tmp/candidate
 
-      - name: Commit & Push Verified Manifest to main
+      - name: Download Rebased Consolidated Patch (if generated)
+        if: needs.check-upstream.outputs.rebased_patch_used == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: rebased-upstream-patch
+          path: /tmp/rebased-patch
+
+      - name: Download Refreshed Feature Gates
+        uses: actions/download-artifact@v4
+        with:
+          name: candidate-feature-gates
+          path: /tmp/candidate-gates
+
+      - name: Atomically Commit & Push Verified Promotion to main
         id: commit
         run: |
           set -euo pipefail
-          cp /tmp/candidate/telegram-native.json config/telegram-native.json
-          VER=$(python3 -c "import json; print(json.load(open('config/telegram-native.json'))['telegram_version'])")
-          echo "promoted_version=${VER}" >> "$GITHUB_OUTPUT"
-          if [ -z "$(git status --porcelain config/telegram-native.json)" ]; then
-            echo "config/telegram-native.json already matches ${VER}"
-            exit 0
-          fi
           git config user.name "colgram-upstream-bot"
           git config user.email "colgram-upstream-bot@users.noreply.github.com"
+          git pull --rebase origin main
+
+          OLD_VER=$(python3 -c "import json; print(json.load(open('config/telegram-native.json', encoding='utf-8')).get('telegram_version', '').strip())")
+          cp /tmp/candidate/telegram-native.json config/telegram-native.json
+          VER=$(python3 -c "import json; print(json.load(open('config/telegram-native.json', encoding='utf-8'))['telegram_version'].strip())")
+          echo "promoted_version=${VER}" >> "$GITHUB_OUTPUT"
+
+          if [ -s /tmp/rebased-patch/rebased-consolidated.patch ]; then
+            python3 -c "from pathlib import Path; raw = Path('/tmp/rebased-patch/rebased-consolidated.patch').read_bytes().replace(b'\r\n', b'\n').replace(b'\r', b''); Path('patches/010-colgram-${VER}-consolidated.patch').write_bytes(raw)"
+            if [ -n "$OLD_VER" ] && [ "$OLD_VER" != "$VER" ] && [ -f "patches/010-colgram-${OLD_VER}-consolidated.patch" ]; then
+              git rm -f "patches/010-colgram-${OLD_VER}-consolidated.patch"
+            fi
+            git add "patches/010-colgram-${VER}-consolidated.patch"
+          fi
+
+          if [ -s /tmp/candidate-gates/tg_feature_gates.json ]; then
+            cp /tmp/candidate-gates/tg_feature_gates.json config/tg_feature_gates.json
+            git add config/tg_feature_gates.json
+          fi
+
           git add config/telegram-native.json
-          git commit -m "chore(upstream): auto-promote verified Telegram ${VER} native manifest"
+          if [ -z "$(git diff --cached --name-only)" ]; then
+            echo "main already matches promoted Telegram ${VER}"
+            exit 0
+          fi
+          git commit -m "chore(upstream): auto-promote verified Telegram ${VER} manifest, patch & gates"
           git push origin main
 
   auto-release:

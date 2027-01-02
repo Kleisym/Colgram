@@ -88,11 +88,40 @@ public final class ColgramPlatformInterface implements PlatformInterface {
     }
 
     private static final long LOST_DEBOUNCE_MS = 2_500L;
+    private static final long REACHABILITY_PROBE_TTL_MS = 15_000L;
+    private static final long IPV6_PROBE_OK_TTL_MS = 60_000L;
+    private static final long IPV6_PROBE_FAIL_TTL_MS = 30_000L;
+    private static final int IPV6_PROBE_TIMEOUT_MS = 800;
+    private static final int WIFI_PROBE_TIMEOUT_MS = 600;
+
+    private static final class ProbeCache {
+        final boolean reachable;
+        final long expiresAtMs;
+
+        ProbeCache(boolean reachable, long expiresAtMs) {
+            this.reachable = reachable;
+            this.expiresAtMs = expiresAtMs;
+        }
+    }
 
     private final Context context;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final Map<Network, TrackedNetwork> trackedNetworks = new LinkedHashMap<>();
     private final Map<Network, CachedIfIndex> ifIndexCache = new LinkedHashMap<>();
+    private final java.util.concurrent.ConcurrentHashMap<Long, ProbeCache> wifiReachabilityCache =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.concurrent.ConcurrentHashMap<Long, Boolean> wifiProbeInFlight =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final java.util.concurrent.ConcurrentHashMap<Long, ProbeCache> ipv6ReachabilityCache =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.concurrent.ConcurrentHashMap<Long, Boolean> ipv6ProbeInFlight =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.concurrent.ExecutorService probeExecutor =
+            java.util.concurrent.Executors.newFixedThreadPool(2, r -> {
+                Thread t = new Thread(r, "colgram-net-probe");
+                t.setDaemon(true);
+                return t;
+            });
     private volatile Map<String, InterfaceMeta> latestInterfaceMeta = java.util.Collections.emptyMap();
     private volatile ParcelFileDescriptor tun;
     private volatile ColgramTunConfigurator configurator;
@@ -517,6 +546,9 @@ public final class ColgramPlatformInterface implements PlatformInterface {
         }
         trackedNetworks.clear();
         ifIndexCache.clear();
+        wifiReachabilityCache.clear();
+        wifiProbeInFlight.clear();
+        ipv6ProbeInFlight.clear();
         latestInterfaceMeta = java.util.Collections.emptyMap();
         currentPhysicalNetwork = null;
         currentPhysicalMetered = false;
@@ -560,6 +592,160 @@ public final class ColgramPlatformInterface implements PlatformInterface {
             try {
                 listener.onPhysicalNetworkChanged(network, metered);
             } catch (Throwable ignored) {}
+        }
+    }
+
+    boolean isNetworkReachableHint(Network network) {
+        if (network == null) return false;
+        long handle = networkHandleOf(network);
+        ProbeCache cached = wifiReachabilityCache.get(handle);
+        return cached != null && System.currentTimeMillis() < cached.expiresAtMs && cached.reachable;
+    }
+
+    private static long networkHandleOf(Network network) {
+        if (network == null) return -1L;
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
+            try {
+                return network.getNetworkHandle();
+            } catch (Throwable ignored) {}
+        }
+        return network.hashCode();
+    }
+
+    private static boolean protectSocketIfActiveVpn(java.net.Socket socket, android.net.VpnService vpn) {
+        if (socket == null) return true;
+        if (vpn != null) {
+            try { return vpn.protect(socket); } catch (Throwable ignored) { return false; }
+        }
+        try {
+            Object active = Class.forName("org.colgram.core.ColgramDpiBypass")
+                    .getMethod("activeSystemDpiVpn")
+                    .invoke(null);
+            if (active instanceof android.net.VpnService) {
+                return ((android.net.VpnService) active).protect(socket);
+            }
+        } catch (Throwable ignored) {}
+        return true;
+    }
+
+    /** Cached 800ms protected TCP IPv6 reachability probe per network handle. */
+    static boolean probeGlobalIpv6ReachableCached(Network network, android.net.VpnService vpn) {
+        if (network == null) return false;
+        long handle = networkHandleOf(network);
+        long now = System.currentTimeMillis();
+        ProbeCache cached = ipv6ReachabilityCache.get(handle);
+        if (cached != null && now < cached.expiresAtMs) {
+            return cached.reachable;
+        }
+        boolean ok = probeGlobalIpv6Reachable(network, vpn);
+        long ttl = ok ? IPV6_PROBE_OK_TTL_MS : IPV6_PROBE_FAIL_TTL_MS;
+        ipv6ReachabilityCache.put(handle, new ProbeCache(ok, System.currentTimeMillis() + ttl));
+        return ok;
+    }
+
+    private static boolean probeGlobalIpv6Reachable(Network network, android.net.VpnService vpn) {
+        if (network == null) return false;
+        String[] targets = {"2606:4700:4700::1111", "2001:4860:4860::8888"};
+        long deadlineNs = System.nanoTime() + IPV6_PROBE_TIMEOUT_MS * 1_000_000L;
+        for (String ip : targets) {
+            long remMs = (deadlineNs - System.nanoTime()) / 1_000_000L;
+            if (remMs <= 50L) break;
+            java.net.Socket s = null;
+            try {
+                s = new java.net.Socket(java.net.Proxy.NO_PROXY);
+                network.bindSocket(s);
+                if (!protectSocketIfActiveVpn(s, vpn)) continue;
+                s.connect(new java.net.InetSocketAddress(ip, 443), (int) Math.min(remMs, IPV6_PROBE_TIMEOUT_MS));
+                return true;
+            } catch (Throwable ignored) {
+            } finally {
+                if (s != null) { try { s.close(); } catch (Throwable ignored) {} }
+            }
+        }
+        return false;
+    }
+
+    private static boolean probeTcpReachableOnNetwork(Network network) {
+        if (network == null) return false;
+        String[] targets = {"1.1.1.1", "77.88.8.8"};
+        long deadlineNs = System.nanoTime() + WIFI_PROBE_TIMEOUT_MS * 1_000_000L;
+        for (String ip : targets) {
+            long remMs = (deadlineNs - System.nanoTime()) / 1_000_000L;
+            if (remMs <= 50L) break;
+            java.net.Socket s = null;
+            try {
+                s = new java.net.Socket(java.net.Proxy.NO_PROXY);
+                network.bindSocket(s);
+                protectSocketIfActiveVpn(s, null);
+                s.connect(new java.net.InetSocketAddress(ip, 443), (int) Math.min(remMs, WIFI_PROBE_TIMEOUT_MS));
+                return true;
+            } catch (Throwable ignored) {
+            } finally {
+                if (s != null) { try { s.close(); } catch (Throwable ignored) {} }
+            }
+        }
+        return false;
+    }
+
+    private void scheduleWifiReachabilityProbe(final Network network,
+                                               final ConnectivityManager manager,
+                                               final InterfaceUpdateListener listener) {
+        final long handle = networkHandleOf(network);
+        long now = System.currentTimeMillis();
+        ProbeCache cached = wifiReachabilityCache.get(handle);
+        if (cached != null && now < cached.expiresAtMs) return;
+        if (wifiProbeInFlight.putIfAbsent(handle, Boolean.TRUE) != null) return;
+        final ConnectivityManager.NetworkCallback expectedCb = networkCallback;
+        try {
+            probeExecutor.execute(() -> {
+                try {
+                    boolean ok = probeTcpReachableOnNetwork(network);
+                    ProbeCache prev = wifiReachabilityCache.put(handle,
+                            new ProbeCache(ok, System.currentTimeMillis() + REACHABILITY_PROBE_TTL_MS));
+                    if (prev == null || prev.reachable != ok) {
+                        synchronized (ColgramPlatformInterface.this) {
+                            if (networkCallback == expectedCb) {
+                                publishPhysicalNetwork(manager, listener);
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {
+                } finally {
+                    wifiProbeInFlight.remove(handle);
+                }
+            });
+        } catch (Throwable ignored) {
+            wifiProbeInFlight.remove(handle);
+        }
+    }
+
+    private void scheduleIpv6ReachabilityProbe(final Network network,
+                                               final ConnectivityManager manager,
+                                               final InterfaceUpdateListener listener) {
+        final long handle = networkHandleOf(network);
+        long now = System.currentTimeMillis();
+        ProbeCache cached = ipv6ReachabilityCache.get(handle);
+        if (cached != null && now < cached.expiresAtMs) return;
+        if (ipv6ProbeInFlight.putIfAbsent(handle, Boolean.TRUE) != null) return;
+        final ConnectivityManager.NetworkCallback expectedCb = networkCallback;
+        try {
+            probeExecutor.execute(() -> {
+                try {
+                    boolean ok = probeGlobalIpv6ReachableCached(network, null);
+                    if (ok) {
+                        synchronized (ColgramPlatformInterface.this) {
+                            if (networkCallback == expectedCb && java.util.Objects.equals(currentPhysicalNetwork, network)) {
+                                publishPhysicalIpv6ToDohResolver(Boolean.TRUE);
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {
+                } finally {
+                    ipv6ProbeInFlight.remove(handle);
+                }
+            });
+        } catch (Throwable ignored) {
+            ipv6ProbeInFlight.remove(handle);
         }
     }
 
@@ -623,14 +809,23 @@ public final class ColgramPlatformInterface implements PlatformInterface {
                     boolean nonCaptive = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL);
                     boolean hasUsableLink = lp.getLinkAddresses() != null && !lp.getLinkAddresses().isEmpty()
                             && lp.getRoutes() != null && !lp.getRoutes().isEmpty();
+                    boolean validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+                    boolean probeReachable = false;
+                    if (!validated && nonCaptive && hasUsableLink && (transportType == 0 || transportType == 2)) {
+                        ProbeCache p = wifiReachabilityCache.get(networkHandleOf(candidate.network));
+                        if (p != null && System.currentTimeMillis() < p.expiresAtMs) {
+                            probeReachable = p.reachable;
+                        }
+                        scheduleWifiReachabilityProbe(candidate.network, manager, listener);
+                    }
                     int score = 0;
-                    // Prefer active Wi-Fi/Ethernet with internet, addresses, and routes over standby Cellular even
-                    // when Android VALIDATED stalls on blocked Google connectivity checks in RU.
-                    if (transportType == 0) score += (nonCaptive && hasUsableLink) ? 2000 : 300; // WIFI
-                    else if (transportType == 2) score += (nonCaptive && hasUsableLink) ? 1800 : 200; // ETHERNET
+                    // Prefer validated (or probe-confirmed) networks over dead unvalidated Wi-Fi;
+                    // when no network is validated, Wi-Fi/Ethernet still wins as base tie-breaker.
+                    if (transportType == 0) score += (nonCaptive && hasUsableLink) ? 300 : 50; // WIFI
+                    else if (transportType == 2) score += (nonCaptive && hasUsableLink) ? 250 : 40; // ETHERNET
                     else if (transportType == 1) score += 100; // CELLULAR
-                    else score += 50;
-                    if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) score += 400;
+                    else score += 25;
+                    if (validated || probeReachable) score += 2000;
                     if (name.equals(lastPublishedIface)) score += 150;
 
                     if (score > bestScore) {
@@ -650,7 +845,17 @@ public final class ColgramPlatformInterface implements PlatformInterface {
                     mainHandler.removeCallbacks(pendingLostRunnable);
                     pendingLostRunnable = null;
                 }
-                publishPhysicalIpv6ToDohResolver(Boolean.valueOf(hasGlobalRoutableIpv6(bestLinkProperties)));
+                boolean hasGlobalV6Syntax = hasGlobalRoutableIpv6(bestLinkProperties);
+                boolean publishV6 = false;
+                if (hasGlobalV6Syntax) {
+                    ProbeCache v6Cache = ipv6ReachabilityCache.get(networkHandleOf(best.network));
+                    if (v6Cache != null && System.currentTimeMillis() < v6Cache.expiresAtMs) {
+                        publishV6 = v6Cache.reachable;
+                    } else {
+                        scheduleIpv6ReachabilityProbe(best.network, manager, listener);
+                    }
+                }
+                publishPhysicalIpv6ToDohResolver(Boolean.valueOf(publishV6));
                 notifyPhysicalNetworkChanged(best.network, bestMetered);
                 emitDefaultInterfaceIfChanged(listener, bestName, bestIfIndex, bestMetered);
                 return;

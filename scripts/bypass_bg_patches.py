@@ -49,20 +49,26 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         "    <!-- stripped clipboard permission for Colgram privacy -->",
         "AndroidManifest.xml strip READ_CLIPBOARD",
     )
-    _patch_eol_variants(
-        eol_patch_fn,
-        manifest,
-        [
-            """        android:allowBackup="true"
+    _skip_backup_strip = False
+    if os.path.isfile(manifest):
+        with open(manifest, "r", encoding="utf-8", errors="ignore") as _mf:
+            _mtxt = _mf.read()
+            _skip_backup_strip = 'android:allowBackup="false"' in _mtxt and 'android:dataExtractionRules=' in _mtxt
+    if not _skip_backup_strip:
+        _patch_eol_variants(
+            eol_patch_fn,
+            manifest,
+            [
+                """        android:allowBackup="true"
         android:hasFragileUserData="true"
         android:restoreAnyVersion="true"
         android:backupAgent=".BackupAgent\""""
-        ],
-        """        android:allowBackup="false"
+            ],
+            """        android:allowBackup="false"
         android:hasFragileUserData="true"
         android:restoreAnyVersion="false\"""",
-        "AndroidManifest.xml disable allowBackup and strip BackupAgent",
-    )
+            "AndroidManifest.xml disable allowBackup and strip BackupAgent",
+        )
     _patch_eol_variants(
         eol_patch_fn,
         manifest,

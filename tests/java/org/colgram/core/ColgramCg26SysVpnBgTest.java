@@ -96,11 +96,15 @@ public final class ColgramCg26SysVpnBgTest {
             int iDns = body.indexOf(".put(\"port\", 53).put(\"action\", \"hijack-dns\")");
             int iQuic = body.indexOf(".put(\"network\", \"udp\").put(\"port\", 443).put(\"action\", \"reject\")");
             int iNoDrop = body.indexOf(".put(\"method\", \"default\").put(\"no_drop\", true)");
-            int iSniff = body.indexOf(".put(\"network\", \"tcp\").put(\"action\", \"sniff\").put(\"timeout\", \"100ms\")");
+            int iSniff = body.indexOf(".put(\"network\", \"tcp\")");
+            int iSniffPorts = body.indexOf(".put(80).put(443).put(853).put(8443)");
+            int iSniffAct = body.indexOf(".put(\"action\", \"sniff\").put(\"timeout\", \"100ms\")");
             int iPriv = body.indexOf(".put(\"ip_is_private\", true).put(\"outbound\", \"direct\")");
             int iUdp = body.indexOf(".put(\"network\", \"udp\").put(\"outbound\", \"direct\")");
-            check(iDns > 0 && iQuic > iDns && iNoDrop > iQuic && iSniff > iNoDrop && iPriv > iSniff && iUdp > iPriv,
-                    "forSystemDpiSocks orders DNS hijack -> QUIC reject (no_drop) -> TCP sniff (100ms) -> private direct -> generic UDP direct");
+            check(iDns > 0 && iQuic > iDns && iNoDrop > iQuic && iSniff > iNoDrop
+                            && iSniffPorts > iSniff && iSniffAct > iSniffPorts
+                            && iPriv > iSniffAct && iUdp > iPriv,
+                    "forSystemDpiSocks orders DNS hijack -> QUIC reject (no_drop) -> TCP sniff (100ms, 80/443/853/8443) -> private direct -> generic UDP direct");
         }
     }
 
@@ -170,8 +174,8 @@ public final class ColgramCg26SysVpnBgTest {
         check(ColgramDpiBypass.DIAL_GROUPS_TELEGRAM_RESERVED >= 12,
                 "At least 12 DIAL_GROUPS permits must be reserved for Colgram / Telegram");
         check(ColgramDpiBypass.DIAL_GROUPS_TOTAL == 28, "DIAL_GROUPS_TOTAL remains 28");
-        check(ColgramDpiBypass.SYSTEM_WIDE_NON_TG_HANDSHAKE_CAP == 48,
-                "Non-Telegram system-wide handshake semaphore capped at 48 (reserves 16 TG slots out of 64)");
+        check(ColgramDpiBypass.SYSTEM_WIDE_NON_TG_HANDSHAKE_CAP == 96,
+                "Non-Telegram system-wide handshake semaphore capped at 96 (CG86 raised from 48)");
 
         // Verify isSessionListenerAlive checks call.vpn != null and !call.closed even when generation == -1L
         Class<?> clClass = Class.forName("org.colgram.core.ColgramDpiBypass$CallListener");

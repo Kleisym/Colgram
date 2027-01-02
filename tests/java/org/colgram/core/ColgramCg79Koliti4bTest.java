@@ -35,7 +35,7 @@ public class ColgramCg79Koliti4bTest {
                 ColgramAiContextEngine.AssistantMode.CHAT, false, false, false);
         assertTrue(!baseSys.contains("Приветствую, коллега!"), "no negative priming in base system prompt");
         assertTrue(!baseSys.contains("Привет! Чем помочь?"), "no canned greeting example in base system prompt");
-        assertTrue(baseSys.length() < 450, "compact base system prompt length < 450, got: " + baseSys.length());
+        assertTrue(baseSys.length() <= 720, "unified KV-reuse base system prompt length <= 720, got: " + baseSys.length());
 
         String sys = ColgramAiContextEngine.buildSystemPrompt(
                 ColgramAiContextEngine.AssistantMode.AUTO, false, false, true);
@@ -44,10 +44,16 @@ public class ColgramCg79Koliti4bTest {
         assertTrue(sys.contains("<tools>"), "native <tools> guide present");
         assertTrue(sys.contains("GET_DATETIME()"), "GET_DATETIME in tool guide");
 
-        String userPrompt = ColgramAiContextEngine.buildUserPrompt(
+        String barePrompt = ColgramAiContextEngine.buildUserPrompt(
                 "ку", "", "", "", "", "", "", "", 0, false, Collections.emptyList());
-        assertTrue(userPrompt.startsWith("[Текущая дата и время: "), "date prepended even on bare greeting");
-        assertTrue(userPrompt.contains("2026") || userPrompt.contains("г."), "contains real year marker");
+        assertTrue(!barePrompt.startsWith("[Текущая дата и время: "),
+                "CG86 omits date header on bare greeting without context");
+        String userPrompt = ColgramAiContextEngine.buildUserPrompt(
+                "какая сегодня дата?", "", "", "", "", "", "", "", 0, false, Collections.emptyList());
+        assertTrue(userPrompt.startsWith("[Текущая дата и время: "),
+                "date prepended on temporal query");
+        assertTrue(userPrompt.contains("2026") || userPrompt.contains("2027") || userPrompt.contains("г."),
+                "contains real year marker");
     }
 
     private static void testXmlAndJsonToolCalls() {

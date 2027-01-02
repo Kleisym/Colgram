@@ -13,6 +13,36 @@ import java.util.Map;
 public class ColgramCloak {
 
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
+    private static final String DEFAULT_APP_VERSION = "13.4.6";
+    private static volatile String runtimeAppVersion;
+
+    public static void setRuntimeAppVersion(String version) {
+        if (version == null) {
+            runtimeAppVersion = null;
+            return;
+        }
+        String sanitized = stripColgramSuffix(version).trim();
+        runtimeAppVersion = sanitized.isEmpty() ? null : sanitized;
+    }
+
+    public static String getEffectiveAppVersion() {
+        String rv = runtimeAppVersion;
+        return (rv != null && !rv.isEmpty()) ? rv : DEFAULT_APP_VERSION;
+    }
+
+    private static DeviceProfile withRuntimeAppVersion(DeviceProfile profile) {
+        String rv = runtimeAppVersion;
+        if (profile == null || rv == null || rv.isEmpty() || rv.equals(profile.appVersion)) {
+            return profile;
+        }
+        return new DeviceProfile(
+                profile.manufacturer,
+                profile.model,
+                profile.displayName,
+                profile.systemVersion,
+                rv,
+                profile.langCode);
+    }
 
     public static class DeviceProfile {
         public final String manufacturer;
@@ -94,7 +124,7 @@ public class ColgramCloak {
         String resolved = alias != null ? alias : needle;
         for (DeviceProfile p : PRESET_PROFILES) {
             if (p.model.equalsIgnoreCase(resolved)) {
-                return p;
+                return withRuntimeAppVersion(p);
             }
         }
         return null;
@@ -125,7 +155,15 @@ public class ColgramCloak {
     }
 
     public static DeviceProfile[] getPresetProfiles() {
-        return PRESET_PROFILES.clone();
+        String rv = runtimeAppVersion;
+        if (rv == null || rv.isEmpty()) {
+            return PRESET_PROFILES.clone();
+        }
+        DeviceProfile[] out = new DeviceProfile[PRESET_PROFILES.length];
+        for (int i = 0; i < PRESET_PROFILES.length; i++) {
+            out[i] = withRuntimeAppVersion(PRESET_PROFILES[i]);
+        }
+        return out;
     }
 
     public static String canonicalizeModel(String model) {
@@ -174,7 +212,9 @@ public class ColgramCloak {
             String originalLang) {
 
         Map<String, String> params = new HashMap<>();
-        String cleanAppVersion = stripColgramSuffix(originalAppVersion);
+        String cleanAppVersion = (originalAppVersion == null || originalAppVersion.trim().isEmpty())
+                ? getEffectiveAppVersion()
+                : stripColgramSuffix(originalAppVersion);
         String safeLang = (originalLang == null || originalLang.trim().isEmpty())
                 ? ColgramConfig.DEFAULT_LANG
                 : originalLang.trim();
@@ -215,6 +255,6 @@ public class ColgramCloak {
      */
     public static DeviceProfile getRandomProfile() {
         int index = SECURE_RANDOM.nextInt(PRESET_PROFILES.length);
-        return PRESET_PROFILES[index];
+        return withRuntimeAppVersion(PRESET_PROFILES[index]);
     }
 }

@@ -1,12 +1,12 @@
 cmake_minimum_required(VERSION 3.22.1)
-project(colgram_nexus VERSION 40.0.0 LANGUAGES C CXX)
+project(colgram_nexus VERSION 59.0.0 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# 100% Pure-NEXUS v40.0 CHRONOS Native Inference Engine (ZERO llama.cpp / ggml / mtmd dependencies!)
+# 100% Pure-NEXUS v59.0 FRONTIER Native Inference Engine (ZERO llama.cpp / ggml / mtmd dependencies!)
 set(NEXUS_CORE_SOURCES
     nexus/nexus_guard.cpp
     nexus/nexus_nexter.cpp
@@ -24,7 +24,7 @@ set(NEXUS_CORE_SOURCES
 set(NEXUS_ARM64_I8MM_ENABLED OFF)
 if(ANDROID_ABI STREQUAL "arm64-v8a")
     set_source_files_properties(nexus/nexus_quant_i8mm.cpp PROPERTIES
-        COMPILE_OPTIONS "-O3;-DNDEBUG;-march=armv8.2-a+dotprod+fp16+i8mm"
+        COMPILE_OPTIONS "-O3;-DNDEBUG;-march=armv8.2-a+dotprod+fp16+i8mm;-ffunction-sections;-fdata-sections"
         COMPILE_DEFINITIONS "NEXUS_ENABLE_I8MM_KERNELS=1;NEXUS_BUILD_DLL"
     )
     list(APPEND NEXUS_CORE_SOURCES nexus/nexus_quant_i8mm.cpp)
@@ -66,11 +66,14 @@ target_link_options(colgram_llama PRIVATE
 )
 
 if(ANDROID_ABI STREQUAL "arm64-v8a")
-    set(NEXUS_ARCH_FLAGS -O3 -DNDEBUG -march=armv8.2-a+dotprod+fp16 -ffunction-sections -fdata-sections)
+    # Compile base TUs with -march=armv8-a to prevent SIGILL on ARMv8.0/8.1 devices;
+    # dotprod/fp16/i8mm stay strictly behind runtime HWCAP_ASIMDDP / HWCAP2_I8MM checks.
+    set(NEXUS_ARCH_FLAGS -O3 -DNDEBUG -march=armv8-a -ffunction-sections -fdata-sections)
     target_compile_options(nexus_core PRIVATE ${NEXUS_ARCH_FLAGS})
     target_compile_options(colgram_llama PRIVATE ${NEXUS_ARCH_FLAGS})
 elseif(ANDROID_ABI STREQUAL "x86_64")
-    set(NEXUS_ARCH_FLAGS -O3 -DNDEBUG -msse4.2 -mavx -mavx2 -mfma -mf16c -mbmi2 -ffunction-sections -fdata-sections)
+    # Compile base TUs with -msse4.2 to prevent SIGILL on non-AVX2 x86_64 emulators/CPUs.
+    set(NEXUS_ARCH_FLAGS -O3 -DNDEBUG -msse4.2 -ffunction-sections -fdata-sections)
     target_compile_options(nexus_core PRIVATE ${NEXUS_ARCH_FLAGS})
     target_compile_options(colgram_llama PRIVATE ${NEXUS_ARCH_FLAGS})
 else()

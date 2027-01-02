@@ -4637,7 +4637,8 @@ public final class ColgramNativeColemailerBridge {
                     ApplicationLoader.applicationContext, account, dialogId, msgId);
         }
         ColgramShieldConfig.init(ApplicationLoader.applicationContext);
-        if (!ColgramShieldConfig.isAntiPingAutoClearServerMentionsEnabled()) {
+        if (!ColgramShieldConfig.isAntiPingAutoClearServerMentionsEnabled()
+                || ColgramConfig.isMaxAnonymityEnabled()) {
             return;
         }
         if (msgId > 0 && isRecentlyServerCleared(account, dialogId, msgId, System.currentTimeMillis())) {
@@ -4689,7 +4690,8 @@ public final class ColgramNativeColemailerBridge {
                 scheduleMentionBatchDrain(account, dialogId, key);
             }
             ColgramShieldConfig.init(ApplicationLoader.applicationContext);
-            if (!ColgramShieldConfig.isAntiPingAutoClearServerMentionsEnabled()) {
+            if (!ColgramShieldConfig.isAntiPingAutoClearServerMentionsEnabled()
+                    || ColgramConfig.isMaxAnonymityEnabled()) {
                 return;
             }
             MessagesController mc = MessagesController.getInstance(account);
@@ -4723,7 +4725,8 @@ public final class ColgramNativeColemailerBridge {
         if (channelId <= 0L) return;
         if (!ColgramConfig.isSpamGuardEnabled()) return;
         ColgramShieldConfig.init(ApplicationLoader.applicationContext);
-        if (!ColgramShieldConfig.isAntiPingAutoClearServerMentionsEnabled()) return;
+        if (!ColgramShieldConfig.isAntiPingAutoClearServerMentionsEnabled()
+                || ColgramConfig.isMaxAnonymityEnabled()) return;
         final int knownServer = getKnownServerUnreadMentions(account, -channelId);
         final int dlgCount = dialog != null ? dialog.unread_mentions_count : 0;
         final int requestedCount = Math.max(dlgCount, knownServer);
@@ -4740,7 +4743,8 @@ public final class ColgramNativeColemailerBridge {
             try {
                 if (!ColgramConfig.isSpamGuardEnabled()) return;
                 ColgramShieldConfig.init(ApplicationLoader.applicationContext);
-                if (!ColgramShieldConfig.isAntiPingAutoClearServerMentionsEnabled()) return;
+                if (!ColgramShieldConfig.isAntiPingAutoClearServerMentionsEnabled()
+                        || ColgramConfig.isMaxAnonymityEnabled()) return;
                 MessagesController mc = MessagesController.getInstance(account);
                 if (mc == null) return;
                 TLRPC.InputPeer peer = mc.getInputPeer(-channelId);
@@ -4777,7 +4781,8 @@ public final class ColgramNativeColemailerBridge {
         if (effCount <= 0) return;
         if (!ColgramConfig.isSpamGuardEnabled()) return;
         ColgramShieldConfig.init(ApplicationLoader.applicationContext);
-        if (!ColgramShieldConfig.isAntiPingAutoClearServerMentionsEnabled()) return;
+        if (!ColgramShieldConfig.isAntiPingAutoClearServerMentionsEnabled()
+                || ColgramConfig.isMaxAnonymityEnabled()) return;
         recordServerUnreadMentions(account, dialogId, effCount);
         ConcurrentHashMap<Long, Integer> queue = pendingReconcileByAccount.computeIfAbsent(account, a -> new ConcurrentHashMap<>());
         if (queue.size() >= MAX_BOUNDED_AUX_ENTRIES && !queue.containsKey(dialogId)) {
@@ -4809,7 +4814,8 @@ public final class ColgramNativeColemailerBridge {
     public static void reconcilePendingMentionsOnConnect(int account, boolean force) {
         if (!ColgramConfig.isSpamGuardEnabled()) return;
         ColgramShieldConfig.init(ApplicationLoader.applicationContext);
-        if (!ColgramShieldConfig.isAntiPingAutoClearServerMentionsEnabled()) return;
+        if (!ColgramShieldConfig.isAntiPingAutoClearServerMentionsEnabled()
+                || (!force && ColgramConfig.isMaxAnonymityEnabled())) return;
         long nowMs = System.currentTimeMillis();
         if (!force && account >= 0 && account < lastConnectReconcileMsByAccount.length) {
             long prev = lastConnectReconcileMsByAccount[account];
@@ -4822,7 +4828,8 @@ public final class ColgramNativeColemailerBridge {
             try {
                 if (!ColgramConfig.isSpamGuardEnabled()) return;
                 ColgramShieldConfig.init(ApplicationLoader.applicationContext);
-                if (!ColgramShieldConfig.isAntiPingAutoClearServerMentionsEnabled()) return;
+                if (!ColgramShieldConfig.isAntiPingAutoClearServerMentionsEnabled()
+                        || (!force && ColgramConfig.isMaxAnonymityEnabled())) return;
                 MessagesController mc = MessagesController.getInstance(account);
                 if (mc == null) return;
                 LinkedHashMap<Long, Integer> candidates = new LinkedHashMap<>();
@@ -5626,7 +5633,8 @@ public final class ColgramNativeColemailerBridge {
                             && !(sender > 0L && ColgramSpamGuard.hasRecentInteraction(sender, pageNowMs))) {
                         spamIds.add(m.id);
                         pinSpam = true;
-                        if (ColgramShieldConfig.isAntiPingAutoClearServerMentionsEnabled()) {
+                        if (ColgramShieldConfig.isAntiPingAutoClearServerMentionsEnabled()
+                                && !ColgramConfig.isMaxAnonymityEnabled()) {
                             serverClearIds.add(m.id);
                         }
                     }
@@ -5650,7 +5658,8 @@ public final class ColgramNativeColemailerBridge {
                         if (isPhantomOrStealth || contactHidden) {
                             markedSpamInPage = true;
                             spamIds.add(m.id);
-                            boolean autoClearOn = ColgramShieldConfig.isAntiPingAutoClearServerMentionsEnabled();
+                            boolean autoClearOn = ColgramShieldConfig.isAntiPingAutoClearServerMentionsEnabled()
+                                    && !ColgramConfig.isMaxAnonymityEnabled();
                             if (contactHidden || ColgramSpamGuard.PING_STEALTH.equals(pingKind)
                                     || (autoClearOn && ColgramSpamGuard.PING_PHANTOM.equals(pingKind))) {
                                 serverClearIds.add(m.id);
@@ -5675,7 +5684,8 @@ public final class ColgramNativeColemailerBridge {
                             || report.shouldAutoRead || report.isSpam) {
                         markedSpamInPage = true;
                         spamIds.add(m.id);
-                        boolean autoClearOn = ColgramShieldConfig.isAntiPingAutoClearServerMentionsEnabled();
+                        boolean autoClearOn = ColgramShieldConfig.isAntiPingAutoClearServerMentionsEnabled()
+                                && !ColgramConfig.isMaxAnonymityEnabled();
                         if (forced != null || hiddenEntity || ColgramSpamGuard.PING_STEALTH.equals(pingKind)
                                 || report.isHardSpam || report.isExplicitAd || report.isSpam || report.shouldAutoRead
                                 || (autoClearOn && (isPhantomOrStealth || strangerPing))) {
@@ -5703,7 +5713,8 @@ public final class ColgramNativeColemailerBridge {
 
             if (!spamIds.isEmpty()) {
                 ColgramShieldConfig.init(ApplicationLoader.applicationContext);
-                boolean autoClearOn = ColgramShieldConfig.isAntiPingAutoClearServerMentionsEnabled();
+                boolean autoClearOn = ColgramShieldConfig.isAntiPingAutoClearServerMentionsEnabled()
+                        && !ColgramConfig.isMaxAnonymityEnabled();
                 boolean ghostOn = ColgramHookHandler.shouldPreventReadReceipt(dialogId);
                 MessagesStorage ms = MessagesStorage.getInstance(account);
                 for (int si = 0, sn = spamIds.size(); si < sn; si++) {
@@ -5775,7 +5786,8 @@ public final class ColgramNativeColemailerBridge {
                     && ((cleared >= scanned && scanned > 0) || (scanned == 0 && serverTotalCount > 0));
             if (allCleared) {
                 ColgramShieldConfig.init(ApplicationLoader.applicationContext);
-                boolean autoClearOn = ColgramShieldConfig.isAntiPingAutoClearServerMentionsEnabled();
+                boolean autoClearOn = ColgramShieldConfig.isAntiPingAutoClearServerMentionsEnabled()
+                        && !ColgramConfig.isMaxAnonymityEnabled();
                 if (userInitiated || autoClearOn) {
                     ColgramGhostMode.runAllowingSpamMentionClear(() ->
                             MessagesController.getInstance(account).markMentionsAsRead(dialogId, 0));
@@ -6007,7 +6019,8 @@ public final class ColgramNativeColemailerBridge {
                                                     boolean explicitUserAction, int attempt) {
         if (ids == null || ids.isEmpty() || dialogId == 0L) return;
         ColgramShieldConfig.init(ApplicationLoader.applicationContext);
-        boolean autoClearOn = ColgramShieldConfig.isAntiPingAutoClearServerMentionsEnabled();
+        boolean autoClearOn = ColgramShieldConfig.isAntiPingAutoClearServerMentionsEnabled()
+                && !ColgramConfig.isMaxAnonymityEnabled();
         final boolean allowServerSend = explicitUserAction || autoClearOn;
         // Always persist suppressed mention IDs locally even when Ghost Read is OFF.
         for (int i = 0, n = ids.size(); i < n; i++) {
@@ -6086,7 +6099,8 @@ public final class ColgramNativeColemailerBridge {
                 chunks.add(new ArrayList<>(idsCopy.subList(ci, Math.min(cn, ci + MAX_READ_CONTENTS_CHUNK))));
             }
             Runnable send = () -> {
-                if (!explicitUserAction && !ColgramShieldConfig.isAntiPingAutoClearServerMentionsEnabled()) {
+                if (!explicitUserAction && (!ColgramShieldConfig.isAntiPingAutoClearServerMentionsEnabled()
+                        || ColgramConfig.isMaxAnonymityEnabled())) {
                     unmarkRecentServerCleared(account, dialogId, idsCopy);
                     return;
                 }

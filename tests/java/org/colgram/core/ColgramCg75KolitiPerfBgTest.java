@@ -53,10 +53,10 @@ public final class ColgramCg75KolitiPerfBgTest {
     }
 
     private static void test1ConfigDefaults() {
-        check(!ColgramAiConfig.isNexusSamDraftEnabled(null), "SAM drafter must default OFF on ARM64");
+        check(ColgramAiConfig.isNexusSamDraftEnabled(null), "CG86 SAM drafter defaults ON (active nexus_sam)");
         check(ColgramAiConfig.isNexusDiskVaultEnabled(null), "NEXUS L2 Async Vault must default ON");
         check(ColgramAiConfig.isNexusGuardEnabled(null), "NEXUS DegenerationGuard must default ON");
-        checkEq(45L, ColgramAiConfig.getIdleUnloadSeconds(null), "CG78 DEFAULT_IDLE_UNLOAD_SEC tightened to 45s");
+        checkEq(180L, ColgramAiConfig.getIdleUnloadSeconds(null), "CG86 DEFAULT_IDLE_UNLOAD_SEC is 180s");
     }
 
     private static void test2ChatStoreUnreadRoundTrip() throws Exception {

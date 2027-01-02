@@ -131,6 +131,12 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
         return svc != null && svc.hasLiveTunInternal();
     }
 
+    /** Returns the active underlying physical Android network handle, or {@code -1L} if unavailable. */
+    public static long currentPhysicalNetworkHandle() {
+        ColgramVpnService svc = runningService;
+        return svc != null ? svc.lastPhysicalNetworkHandle : -1L;
+    }
+
     public static synchronized boolean isSystemDpiLiveOrStopping() {
         if ("colgram-system-dpi".equals(controlProfile)
                 && ("starting".equals(controlState)
@@ -1159,6 +1165,7 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
             }
         }
         invalidateSystemVpnCachesViaCore();
+        notifyTunnelStoppedViaCore();
         if (wasSubscription) {
             notifySubscriptionVpnStateChangedViaCore(false);
         }
@@ -1668,6 +1675,14 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
         } catch (Throwable ignored) {}
     }
 
+    private static void notifyTunnelStoppedViaCore() {
+        try {
+            Class.forName("org.colgram.core.ColgramCallSocksTunnel")
+                    .getMethod("markStopped")
+                    .invoke(null);
+        } catch (Throwable ignored) {}
+    }
+
     private Boolean probePhysicalIpv6ViaActiveNetwork(android.net.ConnectivityManager cm,
                                                      android.net.Network physical) {
         if (cm == null) cm = getSystemService(android.net.ConnectivityManager.class);
@@ -1677,7 +1692,10 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
         if (cm == null || target == null) return null;
         try {
             android.net.LinkProperties lp = cm.getLinkProperties(target);
-            return Boolean.valueOf(hasGlobalRoutableIpv6(lp));
+            if (!hasGlobalRoutableIpv6(lp)) {
+                return Boolean.FALSE;
+            }
+            return Boolean.valueOf(ColgramPlatformInterface.probeGlobalIpv6ReachableCached(target, this));
         } catch (Throwable ignored) {
             return null;
         }
@@ -1781,18 +1799,25 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
                 boolean hasUsableLink = lp != null
                         && lp.getLinkAddresses() != null && !lp.getLinkAddresses().isEmpty()
                         && lp.getRoutes() != null && !lp.getRoutes().isEmpty();
+                boolean validated = caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+                boolean probeReachable = !validated && nonCaptive && hasUsableLink
+                        && (caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)
+                                || caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET))
+                        && runningService != null
+                        && runningService.platform != null
+                        && runningService.platform.isNetworkReachableHint(net);
                 int score = 0;
                 if (caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)) {
-                    score += (nonCaptive && hasUsableLink) ? 2000 : 300;
+                    score += (nonCaptive && hasUsableLink) ? 300 : 50;
                 } else if (caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET)) {
-                    score += (nonCaptive && hasUsableLink) ? 1800 : 200;
+                    score += (nonCaptive && hasUsableLink) ? 250 : 40;
                 } else if (caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR)) {
                     score += 100;
                 } else {
-                    score += 50;
+                    score += 25;
                 }
-                if (caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
-                    score += 400;
+                if (validated || probeReachable) {
+                    score += 2000;
                 }
                 if (score > bestScore) {
                     bestScore = score;

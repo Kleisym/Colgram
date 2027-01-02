@@ -567,11 +567,42 @@ def inspect_upstream_status(
     return report
 
 
-def parse_gitmodules_submodules(tg_repo: str) -> List[str]:
-    """Parse safe submodule paths from a Telegram checkout's .gitmodules file."""
+DEFAULT_GRADLE_JAVA_SUBMODULES = (
+    "TMessagesProj_Modules/media",
+    "TMessagesProj_Modules/jlatexmath",
+    "TMessagesProj/lib/jlatexmath",
+)
+
+
+def _discover_settings_gradle_submodules(tg_repo: str) -> set[str]:
+    """Return safe Gradle submodule prefixes referenced in settings.gradle (if present)."""
+    settings = os.path.join(tg_repo, "settings.gradle")
+    if not os.path.isfile(settings):
+        settings = os.path.join(tg_repo, "settings.gradle.kts")
+    if not os.path.isfile(settings):
+        return set()
+    try:
+        with open(settings, "r", encoding="utf-8", errors="ignore") as fh:
+            text = fh.read()
+    except OSError:
+        return set()
+    found: set[str] = set()
+    for m in re.finditer(r"""['"]((?:TMessagesProj_Modules|TMessagesProj/lib)/[A-Za-z0-9._/\-]+)['"]""", text):
+        rel = m.group(1).replace("\\", "/").strip("/")
+        parts = rel.split("/")
+        if len(parts) >= 2 and parts[0] == "TMessagesProj_Modules":
+            found.add(f"{parts[0]}/{parts[1]}")
+        elif len(parts) >= 3 and parts[0] == "TMessagesProj" and parts[1] == "lib":
+            found.add(f"{parts[0]}/{parts[1]}/{parts[2]}")
+    return found
+
+
+def parse_gitmodules_submodules(tg_repo: str, include_all: bool = False) -> List[str]:
+    """Parse safe submodule paths from .gitmodules, defaulting to Gradle Java submodules only."""
     gitmodules = os.path.join(tg_repo, ".gitmodules")
     if not os.path.isfile(gitmodules):
         return []
+    allowed_prefixes = set(DEFAULT_GRADLE_JAVA_SUBMODULES) | _discover_settings_gradle_submodules(tg_repo)
     paths: List[str] = []
     seen = set()
     with open(gitmodules, "r", encoding="utf-8", errors="ignore") as fh:
@@ -583,6 +614,8 @@ def parse_gitmodules_submodules(tg_repo: str) -> List[str]:
             if not rel or rel.startswith("/") or ".." in rel.split("/"):
                 continue
             if not re.match(r"^[A-Za-z0-9._/\-]+$", rel):
+                continue
+            if not include_all and rel not in allowed_prefixes:
                 continue
             if rel not in seen:
                 seen.add(rel)
@@ -597,7 +630,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--upstream-repo", default=DEFAULT_UPSTREAM_REPO)
     parser.add_argument("--remote-tag", default=None, help="Override remote tag (offline check)")
     parser.add_argument("--resolve-ref", default=None, help="Resolve a tag/version/SHA into a checkoutable ref")
-    parser.add_argument("--parse-submodules", default=None, help="Parse .gitmodules submodule paths from a Telegram checkout")
+    parser.add_argument("--parse-submodules", default=None, help="Parse .gitmodules Gradle Java submodule paths from a Telegram checkout")
+    parser.add_argument("--all-submodules", action="store_true", help="Include all .gitmodules paths (including native C++ submodules) with --parse-submodules")
     parser.add_argument("--check", action="store_true", help="Also run colgram-check.py --syntax --core")
     parser.add_argument(
         "--scan-gates",
@@ -614,7 +648,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     if args.parse_submodules is not None:
-        submodules = parse_gitmodules_submodules(args.parse_submodules)
+        submodules = parse_gitmodules_submodules(args.parse_submodules, include_all=args.all_submodules)
         if args.json:
             print(json.dumps(submodules))
         else:

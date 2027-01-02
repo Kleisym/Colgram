@@ -474,9 +474,13 @@ public final class ColgramAiContextEngine {
         }
         if (containsAny(l,
                 "погод", "прогноз", "температур", "новост", "что нового в мире", "главные события",
-                "актуальн", "в 2026", "в 2025", "сегодня в мире", "кто сейчас президент", "когда выйдет",
-                "когда вышел", "кто выиграл", "последняя версия", "что случилось", "цена ",
-                "цены ", "стоимост", "сколько стоит", "почём", "почем", "котировк", "дата выхода", "википед")) {
+                "актуальн", "в 2026", "в 2025", "в 2027", "сегодня в мире", "кто сейчас президент", "кто президент",
+                "кто такой", "кто такая", "кто изобрел", "кто изобрёл", "кто создал", "кто написал", "кто основал",
+                "когда выйдет", "когда вышел", "когда была", "когда был", "когда родился", "когда умер",
+                "где находится", "какая столица", "столица ", "сколько жителей", "население ",
+                "кто выиграл", "последняя версия", "последние новости", "что случилось", "цена ",
+                "цены ", "стоимост", "сколько стоит", "почём", "почем", "котировк", "дата выхода", "википед",
+                "who is ", "who was ", "when did ", "when was ", "latest ", "current ")) {
             return true;
         }
         if (isCasualGreetingOrTopicReset(l)) {
@@ -657,38 +661,17 @@ public final class ColgramAiContextEngine {
         if (mode == AssistantMode.PLUGIN) {
             return "Ты — Koliti, опытный Python-архитектор плагинов Colgram.\n" + ColgramAiAgentTools.pluginAuthoringGuide();
         }
-        // Stable byte-identical persona + native <tools> guide across standard chat turns for 100% KV+SSM prefix reuse.
-        String base = "Ты — Koliti, дружелюбный и умный ассистент в Telegram-клиенте Colgram. "
-                + "Отвечай на языке пользователя естественно, грамотно и по делу. "
-                + "Опирайся на строку [Текущая дата и время: ...] из сообщения пользователя. "
-                + "Не повторяй прошлые ответы. Формулы пиши в $...$, для черновика верни ТОЛЬКО готовый текст.";
-        if (!includeToolGuide) {
-            return base;
-        }
-        return base + "\nИнструменты (вызывай ТОЛЬКО при необходимости):\n"
+        // Unified concise (~85 tokens) persona + core tool contract, byte-identical across turns for 100% KV+SSM reuse.
+        return "Ты — Koliti, ассистент Colgram. Отвечай кратко, по делу и на языке пользователя. "
+                + "Для черновика — ТОЛЬКО готовый текст. "
+                + "Не выдумывай факты, цены, даты или ссылки — используй инструмент или скажи, что не знаешь. $...$.\n"
                 + "<tools>\n"
-                + "- WEB_SEARCH [query]: свежие курсы, погода, новости\n"
-                + "- GET_DATETIME(): дата и время\n"
-                + "- FETCH_URL [url]: чтение ссылки\n"
-                + "- SEND_TO_CHAT [target, text]: отправить в чат\n"
-                + "- DRAFT_TO_CHAT [target, text]: черновик в чат\n"
-                + "- READ_CHAT [target, count]: прочитать чат\n"
-                + "- SEARCH_MESSAGES [query, target]: поиск в чатах\n"
-                + "- LIST_CHATS: список чатов\n"
-                + "- OPEN_CHAT [target]: открыть чат\n"
-                + "- REMEMBER_FACT [fact, category]: запомнить\n"
-                + "- FORGET_FACT [query]: забыть\n"
-                + "- GET_SETTINGS: статус настроек\n"
-                + "- OPEN_SCREEN [screen]: открыть экран\n"
-                + "- SET_THEME [mode]: DARK/LIGHT/CYBER_ON/CYBER_OFF\n"
-                + "- SET_SETTING [key, value]: настройка 1/0\n"
-                + "- SING_SONG: аудио-песня\n"
+                + "WEB_SEARCH[query] FETCH_URL[url] READ_CHAT[target,count] GET_DATETIME() "
+                + "SEND_TO_CHAT[target,text] DRAFT_TO_CHAT[target,text] SEARCH_MESSAGES[query,target] "
+                + "LIST_CHATS OPEN_CHAT[target] REMEMBER_FACT[fact,category] FORGET_FACT[query] "
+                + "GET_SETTINGS OPEN_SCREEN[screen] SET_THEME[mode] SET_SETTING[key,value] SING_SONG\n"
                 + "</tools>\n"
-                + "Формат (только XML):\n"
-                + "<tool_call><function=NAME><parameter=ARG>value</parameter></function></tool_call>\n"
-                + "Примеры:\n"
-                + "<tool_call><function=WEB_SEARCH><parameter=query>курс TON сегодня</parameter></function></tool_call>\n"
-                + "<tool_call><function=SEND_TO_CHAT><parameter=target>Избранное</parameter><parameter=text>Привет!</parameter></function></tool_call>";
+                + "Вызов (XML): <tool_call><function=NAME><parameter=ARG>val</parameter></function></tool_call>";
     }
 
     /**
@@ -1022,8 +1005,8 @@ public final class ColgramAiContextEngine {
                 || !memBlock.isEmpty()
                 || attachedFramesCount > 0
                 || (history != null && !history.isEmpty());
-        // ALWAYS prepend real local date & time in user metadata (never system prompt) so Koliti Core never hallucinates 2024
-        // while keeping 100% KV prefix caching on the static system prompt.
+        // Consistent localized date & time header (never mixes EN/RU) only on the current user turn;
+        // prior history turns remain unmutated so KV+SSM prefix cache hits across Turn 2+.
         java.util.Date nowDate = new java.util.Date();
         boolean isRu = true;
         if (!cleanQuery.isEmpty()) {
@@ -1037,21 +1020,24 @@ public final class ColgramAiContextEngine {
             if (hasLat && !hasCyr) isRu = false;
         }
         StringBuilder sb = new StringBuilder();
-        if (isRu) {
-            Locale ruLoc = new Locale("ru", "RU");
-            String dateStr = new java.text.SimpleDateFormat("d MMMM yyyy 'г.'", ruLoc).format(nowDate);
-            String dayStr = new java.text.SimpleDateFormat("EEEE", ruLoc).format(nowDate);
-            String timeStr = new java.text.SimpleDateFormat("HH:mm", ruLoc).format(nowDate);
-            sb.append("[Текущая дата и время: ").append(dateStr)
-                    .append(" | День недели: ").append(dayStr)
-                    .append(" | Время: ").append(timeStr).append("]\n");
-        } else {
-            String dateStr = new java.text.SimpleDateFormat("MMMM d, yyyy", Locale.US).format(nowDate);
-            String dayStr = new java.text.SimpleDateFormat("EEEE", Locale.US).format(nowDate);
-            String timeStr = new java.text.SimpleDateFormat("HH:mm", Locale.US).format(nowDate);
-            sb.append("[Текущая дата и время: ").append(dateStr)
-                    .append(" | Weekday: ").append(dayStr)
-                    .append(" | Time: ").append(timeStr).append("]\n");
+        boolean appendTimeHeader = isTemporalQuery(cleanQuery) || hasExtra;
+        if (appendTimeHeader) {
+            if (isRu) {
+                Locale ruLoc = new Locale("ru", "RU");
+                String dateStr = new java.text.SimpleDateFormat("d MMMM yyyy 'г.'", ruLoc).format(nowDate);
+                String dayStr = new java.text.SimpleDateFormat("EEEE", ruLoc).format(nowDate);
+                String timeStr = new java.text.SimpleDateFormat("HH:mm", ruLoc).format(nowDate);
+                sb.append("[Текущая дата и время: ").append(dateStr)
+                        .append(" | День недели: ").append(dayStr)
+                        .append(" | Время: ").append(timeStr).append("]\n");
+            } else {
+                String dateStr = new java.text.SimpleDateFormat("MMMM d, yyyy", Locale.US).format(nowDate);
+                String dayStr = new java.text.SimpleDateFormat("EEEE", Locale.US).format(nowDate);
+                String timeStr = new java.text.SimpleDateFormat("HH:mm", Locale.US).format(nowDate);
+                sb.append("[Current date and time: ").append(dateStr)
+                        .append(" | Weekday: ").append(dayStr)
+                        .append(" | Time: ").append(timeStr).append("]\n");
+            }
         }
         if (!hasExtra) {
             sb.append(cleanQuery);

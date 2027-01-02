@@ -84,12 +84,16 @@ public final class ColgramCg35StockTgVpnTest {
         int iTgUdp = body.indexOf("appendTelegramVoipUdpRules(rules);");
         int iQuic = body.indexOf(".put(\"network\", \"udp\").put(\"port\", 443).put(\"action\", \"reject\")");
         int iNoDrop = body.indexOf(".put(\"method\", \"default\").put(\"no_drop\", true)");
-        int iSniff = body.indexOf(".put(\"network\", \"tcp\").put(\"action\", \"sniff\").put(\"timeout\", \"100ms\")");
+        int iSniff = body.indexOf(".put(\"network\", \"tcp\")");
+        int iSniffPorts = body.indexOf(".put(80).put(443).put(853).put(8443)");
+        int iSniffAct = body.indexOf(".put(\"action\", \"sniff\").put(\"timeout\", \"100ms\")");
         int iPriv = body.indexOf(".put(\"ip_is_private\", true).put(\"outbound\", \"direct\")");
         int iTgTcp = body.indexOf("appendTelegramTcpBridgeRules(rules);");
         int iUdp = body.indexOf(".put(\"network\", \"udp\").put(\"outbound\", \"direct\")");
-        check(iDns > 0 && iTgUdp > iDns && iQuic > iTgUdp && iNoDrop > iQuic && iSniff > iNoDrop && iPriv > iSniff && iTgTcp > iPriv && iUdp > iTgTcp,
-                "forSystemDpiSocks must order DNS hijack -> TG VoIP UDP allow -> QUIC reject (no_drop) -> TCP sniff (100ms) -> private direct -> TG TCP bridge -> generic UDP direct");
+        check(iDns > 0 && iTgUdp > iDns && iQuic > iTgUdp && iNoDrop > iQuic
+                        && iSniff > iNoDrop && iSniffPorts > iSniff && iSniffAct > iSniffPorts
+                        && iPriv > iSniffAct && iTgTcp > iPriv && iUdp > iTgTcp,
+                "forSystemDpiSocks must order DNS hijack -> TG VoIP UDP allow -> QUIC reject (no_drop) -> TCP sniff (100ms, 80/443/853/8443) -> private direct -> TG TCP bridge -> generic UDP direct");
         check(body.contains("buildTelegramBridgeOutbound("),
                 "forSystemDpiSocks must construct dedicated telegram-bridge outbound on local loopback SOCKS5");
     }

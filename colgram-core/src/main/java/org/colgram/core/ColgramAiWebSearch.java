@@ -305,21 +305,43 @@ public final class ColgramAiWebSearch {
                     limit));
         }
 
+        // Race top search providers via CompletionService: return early once 2 good sources arrive or 1.8s elapses!
+        java.util.concurrent.CompletionService<List<SearchHit>> ecs =
+                new java.util.concurrent.ExecutorCompletionService<>(SEARCH_POOL);
+        List<Future<List<SearchHit>>> submitted = new ArrayList<>(tasks.size());
+        for (Callable<List<SearchHit>> task : tasks) {
+            submitted.add(ecs.submit(task));
+        }
         try {
-            List<Future<List<SearchHit>>> futures = SEARCH_POOL.invokeAll(tasks, 4200L, TimeUnit.MILLISECONDS);
-            for (Future<List<SearchHit>> f : futures) {
-                if (!f.isCancelled() && f.isDone()) {
-                    try {
-                        List<SearchHit> partial = f.get();
-                        if (partial != null) {
-                            addAllUnique(merged, partial);
+            long deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(1800L);
+            int goodSources = 0;
+            int completed = 0;
+            while (completed < submitted.size()) {
+                long remNs = deadlineNs - System.nanoTime();
+                if (remNs <= 0L) break;
+                Future<List<SearchHit>> f = ecs.poll(remNs, TimeUnit.NANOSECONDS);
+                if (f == null) break;
+                completed++;
+                try {
+                    List<SearchHit> partial = f.get();
+                    if (partial != null && !partial.isEmpty()) {
+                        int beforeSz = merged.size();
+                        addAllUnique(merged, partial);
+                        if (merged.size() > beforeSz) {
+                            goodSources++;
+                            if (goodSources >= 2 && merged.size() >= 2) {
+                                break;
+                            }
                         }
-                    } catch (Throwable ignored) {}
-                }
+                    }
+                } catch (Throwable ignored) {}
             }
         } catch (Throwable ignored) {
         } finally {
             engineCtx.cancelAll();
+            for (Future<List<SearchHit>> f : submitted) {
+                if (!f.isDone()) f.cancel(true);
+            }
         }
 
         List<SearchHit> filtered = filterAndRankHits(new ArrayList<>(merged.values()), query, rawQuery);
@@ -357,7 +379,7 @@ public final class ColgramAiWebSearch {
             }
             if (!pageTasks.isEmpty()) {
                 try {
-                    SEARCH_POOL.invokeAll(pageTasks, 3600L, TimeUnit.MILLISECONDS);
+                    SEARCH_POOL.invokeAll(pageTasks, 1800L, TimeUnit.MILLISECONDS);
                 } catch (Throwable ignored) {
                 } finally {
                     pageCtx.cancelAll();
@@ -1456,21 +1478,55 @@ public final class ColgramAiWebSearch {
         return out.toString();
     }
 
+    private static final Pattern JSON_LD_BODY_PAT = Pattern.compile(
+            "(?is)<script[^>]*type=[\"']application/ld\\+json[\"'][^>]*>(.*?)</script>");
+    private static final Pattern JSON_LD_TEXT_FIELD = Pattern.compile(
+            "\"(?:description|articleBody|headline)\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\]){30,1200})\"");
+    private static final Pattern MAIN_ARTICLE_PAT = Pattern.compile(
+            "(?is)<(article|main)\\b[^>]*>([\\s\\S]*?)</\\1>");
+
     public static String extractCleanPageText(String html, int maxChars) {
         if (html == null || html.isEmpty()) return "";
         String boundedHtml = html.length() > MAX_HTML_BYTES ? html.substring(0, MAX_HTML_BYTES) : html;
-        String body = SCRIPT_STYLE_STRIP.matcher(boundedHtml).replaceAll(" ");
         StringBuilder sb = new StringBuilder();
-        Matcher pm = PARAGRAPH_SPLIT.matcher(body);
+
+        // Extract structured JSON-LD articleBody/description snippets first (clean, ad-free).
+        Matcher ldM = JSON_LD_BODY_PAT.matcher(boundedHtml);
+        while (ldM.find() && sb.length() < maxChars) {
+            String ldJson = ldM.group(1);
+            Matcher tfM = JSON_LD_TEXT_FIELD.matcher(ldJson);
+            while (tfM.find() && sb.length() < maxChars) {
+                String val = cleanHtmlText(unescapeJsonString(tfM.group(1)));
+                if (val.length() >= 36 && !isBoilerplateNoise(val) && sb.indexOf(val) < 0) {
+                    if (sb.length() > 0) sb.append('\n');
+                    sb.append(val);
+                }
+            }
+        }
+
+        // Strip chrome tags (<script>, <style>, <nav>, <header>, <footer>, <aside>, <form>).
+        String body = SCRIPT_STYLE_STRIP.matcher(boundedHtml).replaceAll(" ");
+        // Prefer <article> or <main> container when present.
+        Matcher mainM = MAIN_ARTICLE_PAT.matcher(body);
+        String focusBody = body;
+        StringBuilder focused = new StringBuilder();
+        while (mainM.find()) {
+            focused.append(mainM.group(2)).append('\n');
+        }
+        if (focused.length() >= 120) {
+            focusBody = focused.toString();
+        }
+        Matcher pm = PARAGRAPH_SPLIT.matcher(focusBody);
         while (pm.find() && sb.length() < maxChars) {
             String line = cleanHtmlText(pm.group(1));
             boolean hasMetric = line.length() >= 8 && line.matches(".*(?:[0-9]|\\$|€|₽|%|USD|RUB|EUR|TON|BTC|ETH|°C).*");
             if ((line.length() < 36 && !hasMetric) || isBoilerplateNoise(line)) continue;
+            if (sb.indexOf(line) >= 0) continue;
             if (sb.length() > 0) sb.append('\n');
             sb.append(line);
         }
         if (sb.length() == 0) {
-            String plain = cleanHtmlText(body);
+            String plain = cleanHtmlText(focusBody);
             if (plain.length() > maxChars) {
                 return plain.substring(0, maxChars).trim() + "…";
             }
@@ -1701,10 +1757,17 @@ public final class ColgramAiWebSearch {
             if (isDisallowedIpLiteral(hLow)) {
                 return false;
             }
-            InetAddress[] addrs = InetAddress.getAllByName(hLow);
-            if (addrs == null || addrs.length == 0) return false;
-            for (InetAddress addr : addrs) {
-                if (!isPublicRoutableAddress(addr)) {
+            if (!ColgramNetworkPolicy.mustForbidSystemDns()) {
+                InetAddress[] addrs = InetAddress.getAllByName(hLow);
+                if (addrs == null || addrs.length == 0) return false;
+                for (InetAddress addr : addrs) {
+                    if (!isPublicRoutableAddress(addr)) {
+                        return false;
+                    }
+                }
+            } else {
+                InetAddress dohAddr = ColgramDohResolver.resolveOrNull(hLow);
+                if (dohAddr == null || !isPublicRoutableAddress(dohAddr)) {
                     return false;
                 }
             }
@@ -1796,6 +1859,7 @@ public final class ColgramAiWebSearch {
                 && proxy != null
                 && (ctx == null || !ctx.cancelled.get())
                 && !Thread.currentThread().isInterrupted()
+                && ColgramNetworkPolicy.isDirectFallbackAllowed()
                 && ColgramLocalTranslator.shouldAllowNoProxyFallback()) {
             body = fetchTextBoundedOnce(url, Proxy.NO_PROXY, ctx);
         }
@@ -1816,6 +1880,7 @@ public final class ColgramAiWebSearch {
                 && proxy != null
                 && (ctx == null || !ctx.cancelled.get())
                 && !Thread.currentThread().isInterrupted()
+                && ColgramNetworkPolicy.isDirectFallbackAllowed()
                 && ColgramLocalTranslator.shouldAllowNoProxyFallback()) {
             body = fetchTextBoundedOnce(url, Proxy.NO_PROXY, ctx, enforcePublicSsrf);
         }
@@ -1829,6 +1894,9 @@ public final class ColgramAiWebSearch {
     private static String fetchTextBoundedOnce(String startUrl, Proxy proxy, SearchCtx ctx, boolean enforcePublicSsrf) {
         String currentUrl = startUrl;
         Proxy effectiveProxy = proxy != null ? proxy : Proxy.NO_PROXY;
+        if (effectiveProxy == Proxy.NO_PROXY && !ColgramNetworkPolicy.isDirectFallbackAllowed()) {
+            return "";
+        }
         for (int hop = 0; hop <= 3; hop++) {
             if ((ctx != null && ctx.cancelled.get()) || Thread.currentThread().isInterrupted()) {
                 return "";

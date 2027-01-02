@@ -522,6 +522,98 @@ public final class ColgramAiMemoryStore {
         IO_EXEC.execute(() -> writeSnapshotToDisk(target, snapshot));
     }
 
+    private static final byte[] MEM_ENC_MAGIC = {'C', 'G', 'A', 'I', 'M', '1'};
+    private static final String MEM_KS_ALIAS = "colgram_ai_store_aes256_v1";
+
+    private static boolean isSealedMemoryPayload(byte[] data) {
+        if (data == null || data.length <= MEM_ENC_MAGIC.length + 1 + 12 + 16) return false;
+        for (int i = 0; i < MEM_ENC_MAGIC.length; i++) {
+            if (data[i] != MEM_ENC_MAGIC[i]) return false;
+        }
+        return true;
+    }
+
+    private static javax.crypto.SecretKey getOrCreateMemoryKey() {
+        try {
+            if (android.os.Build.VERSION.SDK_INT < 23) return null;
+            java.security.KeyStore ks = java.security.KeyStore.getInstance("AndroidKeyStore");
+            ks.load(null);
+            if (ks.containsAlias(MEM_KS_ALIAS)) {
+                java.security.KeyStore.Entry entry = ks.getEntry(MEM_KS_ALIAS, null);
+                if (entry instanceof java.security.KeyStore.SecretKeyEntry) {
+                    return ((java.security.KeyStore.SecretKeyEntry) entry).getSecretKey();
+                }
+            }
+            javax.crypto.KeyGenerator kg = javax.crypto.KeyGenerator.getInstance(
+                    android.security.keystore.KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
+            kg.init(new android.security.keystore.KeyGenParameterSpec.Builder(
+                    MEM_KS_ALIAS,
+                    android.security.keystore.KeyProperties.PURPOSE_ENCRYPT
+                            | android.security.keystore.KeyProperties.PURPOSE_DECRYPT)
+                    .setBlockModes(android.security.keystore.KeyProperties.BLOCK_MODE_GCM)
+                    .setEncryptionPaddings(android.security.keystore.KeyProperties.ENCRYPTION_PADDING_NONE)
+                    .setKeySize(256)
+                    .build());
+            return kg.generateKey();
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static byte[] sealMemoryPayload(byte[] plainUtf8) {
+        try {
+            javax.crypto.SecretKey key = getOrCreateMemoryKey();
+            if (key == null) return null;
+            ByteArrayOutputStream gzOut = new ByteArrayOutputStream(Math.max(128, plainUtf8.length / 2));
+            try (GZIPOutputStream gzos = new GZIPOutputStream(gzOut)) {
+                gzos.write(plainUtf8);
+                gzos.finish();
+            }
+            byte[] gz = gzOut.toByteArray();
+            javax.crypto.Cipher cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, key);
+            byte[] iv = cipher.getIV();
+            if (iv == null || iv.length == 0 || iv.length > 32) return null;
+            byte[] ct = cipher.doFinal(gz);
+            ByteArrayOutputStream out = new ByteArrayOutputStream(MEM_ENC_MAGIC.length + 1 + iv.length + ct.length);
+            out.write(MEM_ENC_MAGIC);
+            out.write(iv.length);
+            out.write(iv);
+            out.write(ct);
+            return out.toByteArray();
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static byte[] unsealMemoryPayload(byte[] sealed) {
+        try {
+            if (!isSealedMemoryPayload(sealed)) return null;
+            javax.crypto.SecretKey key = getOrCreateMemoryKey();
+            if (key == null) return null;
+            int ivLen = sealed[MEM_ENC_MAGIC.length] & 0xFF;
+            int ctOff = MEM_ENC_MAGIC.length + 1 + ivLen;
+            if (ivLen <= 0 || ctOff >= sealed.length) return null;
+            javax.crypto.Cipher cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(javax.crypto.Cipher.DECRYPT_MODE, key, new javax.crypto.spec.GCMParameterSpec(128, sealed, MEM_ENC_MAGIC.length + 1, ivLen));
+            byte[] gz = cipher.doFinal(sealed, ctOff, sealed.length - ctOff);
+            try (GZIPInputStream gzis = new GZIPInputStream(new java.io.ByteArrayInputStream(gz));
+                 ByteArrayOutputStream baos = new ByteArrayOutputStream(1024)) {
+                byte[] buf = new byte[4096];
+                int total = 0;
+                int n;
+                while ((n = gzis.read(buf)) != -1) {
+                    total += n;
+                    if (total > 256 * 1024) break;
+                    baos.write(buf, 0, n);
+                }
+                return baos.toByteArray();
+            }
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
     private static void writeSnapshotToDisk(File target, List<MemoryFact> snapshot) {
         if (target == null) return;
         File parent = target.getParentFile();
@@ -540,12 +632,21 @@ public final class ColgramAiMemoryStore {
         }
         json.append(']');
 
+        byte[] plainBytes = json.toString().getBytes(StandardCharsets.UTF_8);
+        byte[] sealed = sealMemoryPayload(plainBytes);
         File tmp = new File(target.getParentFile(), target.getName() + ".tmp");
         try {
-            try (FileOutputStream fos = new FileOutputStream(tmp);
-                 GZIPOutputStream gzos = new GZIPOutputStream(new BufferedOutputStream(fos))) {
-                gzos.write(json.toString().getBytes(StandardCharsets.UTF_8));
-                gzos.finish();
+            if (sealed != null) {
+                try (FileOutputStream fos = new FileOutputStream(tmp)) {
+                    fos.write(sealed);
+                    fos.flush();
+                }
+            } else {
+                try (FileOutputStream fos = new FileOutputStream(tmp);
+                     GZIPOutputStream gzos = new GZIPOutputStream(new BufferedOutputStream(fos))) {
+                    gzos.write(plainBytes);
+                    gzos.finish();
+                }
             }
             if (!tmp.renameTo(target)) {
                 if (target.exists()) {
@@ -585,19 +686,43 @@ public final class ColgramAiMemoryStore {
         if (storeFile == null || !storeFile.isFile() || storeFile.length() == 0L) {
             return;
         }
-        try (FileInputStream fis = new FileInputStream(storeFile);
-             GZIPInputStream gzis = new GZIPInputStream(new BufferedInputStream(fis));
-             ByteArrayOutputStream baos = new ByteArrayOutputStream(1024)) {
-            byte[] buf = new byte[4096];
-            int total = 0;
-            int n;
-            while ((n = gzis.read(buf)) != -1) {
-                total += n;
-                if (total > 256 * 1024) break;
-                baos.write(buf, 0, n);
+        try {
+            byte[] fileBytes;
+            try (FileInputStream fis = new FileInputStream(storeFile);
+                 ByteArrayOutputStream rawOut = new ByteArrayOutputStream((int) Math.min(Math.max(256L, storeFile.length()), 262144L))) {
+                byte[] buf = new byte[4096];
+                int n;
+                while ((n = fis.read(buf)) != -1) rawOut.write(buf, 0, n);
+                fileBytes = rawOut.toByteArray();
             }
-            String json = new String(baos.toByteArray(), StandardCharsets.UTF_8);
+            byte[] plain = null;
+            boolean migratedFromPlain = false;
+            if (isSealedMemoryPayload(fileBytes)) {
+                plain = unsealMemoryPayload(fileBytes);
+            } else {
+                try (GZIPInputStream gzis = new GZIPInputStream(new java.io.ByteArrayInputStream(fileBytes));
+                     ByteArrayOutputStream baos = new ByteArrayOutputStream(1024)) {
+                    byte[] buf = new byte[4096];
+                    int total = 0;
+                    int n;
+                    while ((n = gzis.read(buf)) != -1) {
+                        total += n;
+                        if (total > 256 * 1024) break;
+                        baos.write(buf, 0, n);
+                    }
+                    plain = baos.toByteArray();
+                    migratedFromPlain = plain.length > 0;
+                }
+            }
+            if (plain == null || plain.length == 0) {
+                FACTS.clear();
+                return;
+            }
+            String json = new String(plain, StandardCharsets.UTF_8);
             parseFactsJsonArray(json, FACTS);
+            if (migratedFromPlain && !FACTS.isEmpty()) {
+                saveLocked();
+            }
         } catch (Throwable ignored) {
             FACTS.clear();
         }

@@ -390,7 +390,7 @@ public final class ColgramEndpoints {
 
     private static void collect(String host, List<InetAddress> into) {
         try {
-            InetAddress[] all = ColgramDpiBypass.activeSystemDpiVpn() != null
+            InetAddress[] all = (ColgramDpiBypass.activeSystemDpiVpn() != null || ColgramNetworkPolicy.mustForbidSystemDns())
                     ? ColgramDohResolver.resolve(host)
                     : InetAddress.getAllByName(host);
             if (all == null) return;

@@ -2,15 +2,22 @@ package org.colgram.core;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.os.Build;
+import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyProperties;
 
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
 import java.nio.charset.StandardCharsets;
+import java.security.Key;
+import java.security.KeyStore;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -24,6 +31,11 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
+
+import javax.crypto.Cipher;
+import javax.crypto.KeyGenerator;
+import javax.crypto.SecretKey;
+import javax.crypto.spec.GCMParameterSpec;
 
 /**
  * ColgramCloudVault — Unlimited Telegram Cloud Vault («Бесконечное облако»).
@@ -51,6 +63,10 @@ public final class ColgramCloudVault {
     private static final String KEY_RECLAIMED_BYTES = "reclaimed_local_bytes";
     private static final String INDEX_FILE_NAME = "colgram_cloud_vault_v1.tsv.gz";
     private static final String PENDING_FILE_NAME = "colgram_cloud_vault_pending_v1.tsv.gz";
+    private static final String VAULT_KEYSTORE_ALIAS = "colgram_cloud_vault_index_v1";
+    private static final byte[] VAULT_MAGIC_V1 = new byte[]{'C', 'G', 'V', '1'};
+    private static final int MAX_VAULT_FILE_BYTES = 32 * 1024 * 1024;
+    private static final int GCM_TAG_BITS = 128;
 
     public static final class VaultItem {
         public final String id;
@@ -884,13 +900,167 @@ public final class ColgramCloudVault {
         }
     }
 
+    private static boolean hasVaultMagic(byte[] raw) {
+        return raw != null && raw.length >= 5
+                && raw[0] == VAULT_MAGIC_V1[0]
+                && raw[1] == VAULT_MAGIC_V1[1]
+                && raw[2] == VAULT_MAGIC_V1[2]
+                && raw[3] == VAULT_MAGIC_V1[3];
+    }
+
+    private static boolean hasGzipMagic(byte[] raw) {
+        return raw != null && raw.length >= 2
+                && (raw[0] & 0xFF) == 0x1F
+                && (raw[1] & 0xFF) == 0x8B;
+    }
+
+    private static SecretKey getOrCreateVaultKey() {
+        try {
+            KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
+            ks.load(null);
+            if (ks.containsAlias(VAULT_KEYSTORE_ALIAS)) {
+                Key existing = ks.getKey(VAULT_KEYSTORE_ALIAS, null);
+                if (existing instanceof SecretKey) {
+                    return (SecretKey) existing;
+                }
+            }
+            if (Build.VERSION.SDK_INT >= 23) {
+                KeyGenerator kg = KeyGenerator.getInstance(
+                        KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
+                kg.init(new KeyGenParameterSpec.Builder(
+                        VAULT_KEYSTORE_ALIAS,
+                        KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                        .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                        .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                        .setKeySize(256)
+                        .build());
+                return kg.generateKey();
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    static byte[] encryptWithKey(byte[] plain, SecretKey key) {
+        if (plain == null || key == null) return null;
+        try {
+            Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+            c.init(Cipher.ENCRYPT_MODE, key);
+            byte[] iv = c.getIV();
+            if (iv == null || iv.length < 12 || iv.length > 16) {
+                return null;
+            }
+            byte[] ct = c.doFinal(plain);
+            byte[] out = new byte[VAULT_MAGIC_V1.length + 1 + iv.length + ct.length];
+            System.arraycopy(VAULT_MAGIC_V1, 0, out, 0, VAULT_MAGIC_V1.length);
+            out[VAULT_MAGIC_V1.length] = (byte) iv.length;
+            System.arraycopy(iv, 0, out, VAULT_MAGIC_V1.length + 1, iv.length);
+            System.arraycopy(ct, 0, out, VAULT_MAGIC_V1.length + 1 + iv.length, ct.length);
+            return out;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    static byte[] decryptWithKey(byte[] blob, SecretKey key) {
+        if (!hasVaultMagic(blob) || key == null) return null;
+        try {
+            int ivLen = blob[VAULT_MAGIC_V1.length] & 0xFF;
+            int headerLen = VAULT_MAGIC_V1.length + 1;
+            if (ivLen < 12 || ivLen > 16 || headerLen + ivLen >= blob.length) {
+                return null;
+            }
+            Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+            c.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(GCM_TAG_BITS, blob, headerLen, ivLen));
+            return c.doFinal(blob, headerLen + ivLen, blob.length - headerLen - ivLen);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static byte[] readFileBytesBounded(File file) {
+        if (file == null || !file.isFile()) return null;
+        long len = file.length();
+        if (len <= 0L || len > MAX_VAULT_FILE_BYTES) return null;
+        try (FileInputStream fis = new FileInputStream(file);
+             ByteArrayOutputStream bos = new ByteArrayOutputStream((int) Math.min(len, 65536L))) {
+            byte[] buf = new byte[8192];
+            int total = 0;
+            int n;
+            while ((n = fis.read(buf)) != -1) {
+                total += n;
+                if (total > MAX_VAULT_FILE_BYTES) return null;
+                bos.write(buf, 0, n);
+            }
+            return bos.toByteArray();
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static byte[] decodeVaultGzipLocked(File file, boolean[] legacyPlaintextOut) {
+        legacyPlaintextOut[0] = false;
+        byte[] raw = readFileBytesBounded(file);
+        if (raw == null || raw.length == 0) return null;
+        if (hasVaultMagic(raw)) {
+            SecretKey key = getOrCreateVaultKey();
+            if (key == null) return null;
+            return decryptWithKey(raw, key);
+        }
+        if (hasGzipMagic(raw)) {
+            legacyPlaintextOut[0] = true;
+            return raw;
+        }
+        return null;
+    }
+
+    private static void writeVaultGzipLocked(File file, byte[] gzipBytes) {
+        if (file == null || gzipBytes == null) return;
+        File parent = file.getParentFile();
+        if (parent != null && !parent.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            parent.mkdirs();
+        }
+        SecretKey key = getOrCreateVaultKey();
+        byte[] payload;
+        if (key != null) {
+            payload = encryptWithKey(gzipBytes, key);
+            if (payload == null) {
+                // Never downgrade to plaintext when AndroidKeyStore key is available.
+                return;
+            }
+        } else {
+            // Pure-JVM fallback only when AndroidKeyStore is unavailable.
+            payload = gzipBytes;
+        }
+        File tmp = new File(file.getAbsolutePath() + ".tmp");
+        try {
+            try (FileOutputStream fos = new FileOutputStream(tmp)) {
+                fos.write(payload);
+                fos.flush();
+            }
+            ColgramStorageOptimizer.atomicReplaceFile(tmp, file);
+        } catch (Throwable ignored) {
+            //noinspection ResultOfMethodCallIgnored
+            tmp.delete();
+        }
+    }
+
     private static void loadLocked(File file) {
         if (file == null || !file.isFile()) return;
+        boolean[] legacyPlaintext = new boolean[]{false};
+        byte[] gzipBytes = decodeVaultGzipLocked(file, legacyPlaintext);
+        if (gzipBytes == null) return;
+        boolean sawValidHeader = false;
+        boolean loadedAny = false;
         try (BufferedReader br = new BufferedReader(
-                new InputStreamReader(new GZIPInputStream(new FileInputStream(file)), StandardCharsets.UTF_8))) {
+                new InputStreamReader(new GZIPInputStream(new ByteArrayInputStream(gzipBytes)), StandardCharsets.UTF_8))) {
             String line;
             while ((line = br.readLine()) != null) {
-                if (line.isEmpty() || line.charAt(0) == '#') continue;
+                if (line.isEmpty()) continue;
+                if (line.charAt(0) == '#') {
+                    if (line.startsWith("#colgram_cloud_vault_v1")) sawValidHeader = true;
+                    continue;
+                }
                 String[] parts = line.split("\t", -1);
                 if (parts.length < 12) continue;
                 VaultItem item = new VaultItem(
@@ -901,21 +1071,23 @@ public final class ColgramCloudVault {
                 if (!item.id.isEmpty()) {
                     itemsById.put(item.id, item);
                     if (!item.sha256.isEmpty()) idBySha256.put(item.sha256, item.id);
+                    loadedAny = true;
                 }
             }
-        } catch (Throwable ignored) {}
+        } catch (Throwable ignored) {
+            return;
+        }
+        // Transparently migrate legacy plaintext GZIP index to AES-256-GCM at rest when KeyStore is available.
+        if (legacyPlaintext[0] && (sawValidHeader || loadedAny) && getOrCreateVaultKey() != null) {
+            saveLocked(file);
+        }
     }
 
     private static void saveLocked(File file) {
-        File parent = file.getParentFile();
-        if (parent != null && !parent.exists()) {
-            //noinspection ResultOfMethodCallIgnored
-            parent.mkdirs();
-        }
-        File tmp = new File(file.getAbsolutePath() + ".tmp");
         try {
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
             try (BufferedWriter bw = new BufferedWriter(
-                    new OutputStreamWriter(new GZIPOutputStream(new FileOutputStream(tmp)), StandardCharsets.UTF_8))) {
+                    new OutputStreamWriter(new GZIPOutputStream(bos), StandardCharsets.UTF_8))) {
                 bw.write("#colgram_cloud_vault_v1\n");
                 for (VaultItem it : itemsById.values()) {
                     if (it == null || it.id.isEmpty()) continue;
@@ -935,20 +1107,26 @@ public final class ColgramCloudVault {
                 }
                 bw.flush();
             }
-            ColgramStorageOptimizer.atomicReplaceFile(tmp, file);
-        } catch (Throwable ignored) {
-            //noinspection ResultOfMethodCallIgnored
-            tmp.delete();
-        }
+            writeVaultGzipLocked(file, bos.toByteArray());
+        } catch (Throwable ignored) {}
     }
 
     private static void loadPendingLocked(File file) {
         if (file == null || !file.isFile()) return;
+        boolean[] legacyPlaintext = new boolean[]{false};
+        byte[] gzipBytes = decodeVaultGzipLocked(file, legacyPlaintext);
+        if (gzipBytes == null) return;
+        boolean sawValidHeader = false;
+        boolean loadedAny = false;
         try (BufferedReader br = new BufferedReader(
-                new InputStreamReader(new GZIPInputStream(new FileInputStream(file)), StandardCharsets.UTF_8))) {
+                new InputStreamReader(new GZIPInputStream(new ByteArrayInputStream(gzipBytes)), StandardCharsets.UTF_8))) {
             String line;
             while ((line = br.readLine()) != null) {
-                if (line.isEmpty() || line.charAt(0) == '#') continue;
+                if (line.isEmpty()) continue;
+                if (line.charAt(0) == '#') {
+                    if (line.startsWith("#colgram_cloud_vault_pending_v1")) sawValidHeader = true;
+                    continue;
+                }
                 String[] p = line.split("\t", -1);
                 if (p.length < 11) continue;
                 PendingUpload pu = new PendingUpload(
@@ -958,21 +1136,22 @@ public final class ColgramCloudVault {
                         parseLongSafe(p[9], 0L), "1".equals(p[10]));
                 if (!pu.localPath.isEmpty()) {
                     pendingByPath.put(pu.localPath, pu);
+                    loadedAny = true;
                 }
             }
-        } catch (Throwable ignored) {}
+        } catch (Throwable ignored) {
+            return;
+        }
+        if (legacyPlaintext[0] && (sawValidHeader || loadedAny) && getOrCreateVaultKey() != null) {
+            savePendingLocked(file);
+        }
     }
 
     private static void savePendingLocked(File file) {
-        File parent = file.getParentFile();
-        if (parent != null && !parent.exists()) {
-            //noinspection ResultOfMethodCallIgnored
-            parent.mkdirs();
-        }
-        File tmp = new File(file.getAbsolutePath() + ".tmp");
         try {
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
             try (BufferedWriter bw = new BufferedWriter(
-                    new OutputStreamWriter(new GZIPOutputStream(new FileOutputStream(tmp)), StandardCharsets.UTF_8))) {
+                    new OutputStreamWriter(new GZIPOutputStream(bos), StandardCharsets.UTF_8))) {
                 bw.write("#colgram_cloud_vault_pending_v1\n");
                 for (PendingUpload pu : pendingByPath.values()) {
                     if (pu == null || pu.localPath.isEmpty()) continue;
@@ -991,11 +1170,8 @@ public final class ColgramCloudVault {
                 }
                 bw.flush();
             }
-            ColgramStorageOptimizer.atomicReplaceFile(tmp, file);
-        } catch (Throwable ignored) {
-            //noinspection ResultOfMethodCallIgnored
-            tmp.delete();
-        }
+            writeVaultGzipLocked(file, bos.toByteArray());
+        } catch (Throwable ignored) {}
     }
 
     private static String cleanField(String s) {

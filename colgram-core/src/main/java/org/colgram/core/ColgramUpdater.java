@@ -53,16 +53,17 @@ public class ColgramUpdater {
     private static final String KEY_LATEST_RELEASE_ETAG = "latest_release_etag";
     private static final String KEY_LATEST_RELEASE_REPO = "latest_release_etag_repo";
     private static final String KEY_LATEST_RELEASE_VERSION = "latest_release_etag_ver";
+    public static final String EXTRA_OPEN_OTA_INSTALL = "colgram_open_ota_install";
     private static final String OTA_DIR_NAME = "colgram_ota";
     private static final String OTA_CHANNEL_ID = "colgram_ota_updates";
     private static final int OTA_NOTIFICATION_ID = 49107;
     private static final int MAX_OTA_ATTEMPTS = 5;
     private static final int BUFFER_BYTES = 65536;
     private static final int PARALLEL_STREAMS = ColgramParallelDownloader.DEFAULT_CHUNKS;
-    private static final long PENDING_INSTALL_MAX_AGE_MS = 15L * 60_000L;
-    static final long AUTO_UPDATE_CHECK_INTERVAL_MS = 24L * 60L * 60L * 1000L;
+    private static final long PENDING_INSTALL_MAX_AGE_MS = 24L * 60L * 60L * 1000L;
+    static final long AUTO_UPDATE_CHECK_INTERVAL_MS = 6L * 60L * 60L * 1000L;
     static final long AUTO_UPDATE_ERROR_BACKOFF_MS = 2L * 60L * 60L * 1000L;
-    static final long AUTO_UPDATE_METERED_STALE_MS = 48L * 60L * 60L * 1000L;
+    static final long AUTO_UPDATE_METERED_STALE_MS = 24L * 60L * 60L * 1000L;
 
     private static ExecutorService createIdleExpiringUpdaterExecutor(String name) {
         ThreadPoolExecutor pool = new ThreadPoolExecutor(
@@ -181,6 +182,7 @@ public class ColgramUpdater {
         void onUpdateAvailable(String newVersion, String releaseNotes, String downloadUrl);
         void onUpToDate();
         void onError(String error);
+        default void onSkipped(String reason) {}
     }
 
     public interface UpstreamCheckCallback {
@@ -360,11 +362,11 @@ public class ColgramUpdater {
         }
     }
 
-    /** Checks updates only when auto-update is enabled, respecting 24h cadence, 2h error backoff, thermal & unmetered/charging gates. */
+    /** Checks updates only when auto-update is enabled, respecting 6h Wi-Fi/charging (24h metered) cadence, 2h error backoff, thermal & cool-lock gates. */
     public static void checkForUpdatesIfEnabled(final String currentVersion, final UpdateCheckCallback callback) {
         if (!ColgramConfig.isAutoUpdateEnabled()) {
             if (callback != null) {
-                postToMain(callback::onUpToDate);
+                postToMain(() -> callback.onSkipped("disabled"));
             }
             return;
         }
@@ -383,7 +385,8 @@ public class ColgramUpdater {
         }
         if (!shouldRunAutoUpdateCheck(nowMs, lastCheckMs, lastErrorMs, throttled, coolLock, unmeteredOrCharging)) {
             if (callback != null) {
-                postToMain(callback::onUpToDate);
+                final String reason = (throttled || coolLock) ? "throttled" : "cadence";
+                postToMain(() -> callback.onSkipped(reason));
             }
             return;
         }
@@ -1453,8 +1456,50 @@ public class ColgramUpdater {
         ColgramNotificationCenter.notifyOtaEvent(
                 "Обновление Colgram " + versionName + " загружено",
                 "Файл проверен и готов к установке.");
+        postDownloadReadyNotification(ctx, versionName);
         notifyListenerComplete(true, finalApk, "Готово к установке");
         postToMain(() -> installApk(ctx, finalApk));
+    }
+
+    private static void postDownloadReadyNotification(Context ctx, String versionName) {
+        try {
+            NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null) return;
+            Notification.Builder b;
+            if (Build.VERSION.SDK_INT >= 26) {
+                if (OTA_CHANNEL_CREATED.compareAndSet(false, true)) {
+                    try {
+                        NotificationChannel ch = new NotificationChannel(
+                                OTA_CHANNEL_ID, "Обновления Colgram", NotificationManager.IMPORTANCE_LOW);
+                        nm.createNotificationChannel(ch);
+                    } catch (Throwable channelErr) {
+                        OTA_CHANNEL_CREATED.set(false);
+                    }
+                }
+                b = new Notification.Builder(ctx, OTA_CHANNEL_ID);
+            } else {
+                //noinspection deprecation
+                b = new Notification.Builder(ctx);
+            }
+            Intent openIntent = new Intent();
+            openIntent.setClassName(ctx.getPackageName(), "org.telegram.ui.LaunchActivity");
+            openIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            openIntent.putExtra(EXTRA_OPEN_OTA_INSTALL, true);
+            int piFlags = android.app.PendingIntent.FLAG_UPDATE_CURRENT;
+            if (Build.VERSION.SDK_INT >= 23) {
+                piFlags |= android.app.PendingIntent.FLAG_IMMUTABLE;
+            }
+            android.app.PendingIntent pi = android.app.PendingIntent.getActivity(
+                    ctx, OTA_NOTIFICATION_ID, openIntent, piFlags);
+            b.setSmallIcon(android.R.drawable.stat_sys_download_done)
+                    .setContentTitle("Colgram " + versionName + " готово к установке")
+                    .setContentText("Нажмите, чтобы установить загруженное обновление.")
+                    .setContentIntent(pi)
+                    .setOnlyAlertOnce(true)
+                    .setOngoing(false)
+                    .setAutoCancel(true);
+            nm.notify(OTA_NOTIFICATION_ID, b.build());
+        } catch (Throwable ignored) {}
     }
 
     private static void notifyListenerDetailedProgress(

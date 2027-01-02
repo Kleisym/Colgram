@@ -535,8 +535,18 @@ public final class ColgramAiChatStore {
         }
         boolean migratedFromLegacy = (source == legacyStoreFile);
         boolean corruptFile = false;
+        boolean migratedFromPlain = false;
         try {
-            byte[] rawBytes = ColgramStorageOptimizer.readGzipOrPlainBytes(source);
+            byte[] fileBytes = readFileAllBytes(source);
+            byte[] rawBytes = null;
+            if (fileBytes != null && fileBytes.length > 0) {
+                if (isSealedStorePayload(fileBytes)) {
+                    rawBytes = unsealStorePayload(fileBytes);
+                } else {
+                    rawBytes = ColgramStorageOptimizer.readGzipOrPlainBytes(source);
+                    migratedFromPlain = (rawBytes != null && rawBytes.length > 0);
+                }
+            }
             if (rawBytes == null || rawBytes.length == 0) {
                 corruptFile = source.length() > 0L;
             } else {
@@ -618,7 +628,7 @@ public final class ColgramAiChatStore {
         while (sessions.size() > MAX_SESSIONS) {
             sessions.remove(sessions.size() - 1);
         }
-        if (migratedFromLegacy && !corruptFile) {
+        if ((migratedFromLegacy || migratedFromPlain) && !corruptFile) {
             saveLocked(false);
         }
     }
@@ -745,7 +755,11 @@ public final class ColgramAiChatStore {
                     }
                     sb.append("]}");
                     byte[] bytes = sb.toString().getBytes(StandardCharsets.UTF_8);
-                    if (ColgramStorageOptimizer.writeGzipBytesAtomic(targetStore, bytes)) {
+                    byte[] sealed = sealStorePayload(bytes);
+                    boolean wrote = (sealed != null)
+                            ? writeBytesAtomic(targetStore, sealed)
+                            : ColgramStorageOptimizer.writeGzipBytesAtomic(targetStore, bytes);
+                    if (wrote) {
                         if (targetLegacy != null && targetLegacy.isFile()) {
                             //noinspection ResultOfMethodCallIgnored
                             targetLegacy.delete();
@@ -755,6 +769,138 @@ public final class ColgramAiChatStore {
             };
         } catch (Throwable ignored) {
             return null;
+        }
+    }
+
+    private static final byte[] STORE_ENC_MAGIC = {'C', 'G', 'A', 'I', 'E', '1'};
+    private static final String STORE_KS_ALIAS = "colgram_ai_store_aes256_v1";
+
+    private static boolean isSealedStorePayload(byte[] data) {
+        if (data == null || data.length <= STORE_ENC_MAGIC.length + 1 + 12 + 16) return false;
+        for (int i = 0; i < STORE_ENC_MAGIC.length; i++) {
+            if (data[i] != STORE_ENC_MAGIC[i]) return false;
+        }
+        return true;
+    }
+
+    private static javax.crypto.SecretKey getOrCreateStoreKey() {
+        try {
+            if (android.os.Build.VERSION.SDK_INT < 23) return null;
+            java.security.KeyStore ks = java.security.KeyStore.getInstance("AndroidKeyStore");
+            ks.load(null);
+            if (ks.containsAlias(STORE_KS_ALIAS)) {
+                java.security.KeyStore.Entry entry = ks.getEntry(STORE_KS_ALIAS, null);
+                if (entry instanceof java.security.KeyStore.SecretKeyEntry) {
+                    return ((java.security.KeyStore.SecretKeyEntry) entry).getSecretKey();
+                }
+            }
+            javax.crypto.KeyGenerator kg = javax.crypto.KeyGenerator.getInstance(
+                    android.security.keystore.KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
+            kg.init(new android.security.keystore.KeyGenParameterSpec.Builder(
+                    STORE_KS_ALIAS,
+                    android.security.keystore.KeyProperties.PURPOSE_ENCRYPT
+                            | android.security.keystore.KeyProperties.PURPOSE_DECRYPT)
+                    .setBlockModes(android.security.keystore.KeyProperties.BLOCK_MODE_GCM)
+                    .setEncryptionPaddings(android.security.keystore.KeyProperties.ENCRYPTION_PADDING_NONE)
+                    .setKeySize(256)
+                    .build());
+            return kg.generateKey();
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static byte[] sealStorePayload(byte[] plainUtf8) {
+        try {
+            javax.crypto.SecretKey key = getOrCreateStoreKey();
+            if (key == null) return null;
+            ByteArrayOutputStream gzOut = new ByteArrayOutputStream(Math.max(128, plainUtf8.length / 2));
+            try (java.util.zip.GZIPOutputStream gzos = new java.util.zip.GZIPOutputStream(gzOut)) {
+                gzos.write(plainUtf8);
+                gzos.finish();
+            }
+            byte[] gz = gzOut.toByteArray();
+            javax.crypto.Cipher cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, key);
+            byte[] iv = cipher.getIV();
+            if (iv == null || iv.length == 0 || iv.length > 32) return null;
+            byte[] ct = cipher.doFinal(gz);
+            ByteArrayOutputStream out = new ByteArrayOutputStream(STORE_ENC_MAGIC.length + 1 + iv.length + ct.length);
+            out.write(STORE_ENC_MAGIC);
+            out.write(iv.length);
+            out.write(iv);
+            out.write(ct);
+            return out.toByteArray();
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static byte[] unsealStorePayload(byte[] sealed) {
+        try {
+            if (!isSealedStorePayload(sealed)) return null;
+            javax.crypto.SecretKey key = getOrCreateStoreKey();
+            if (key == null) return null;
+            int ivLen = sealed[STORE_ENC_MAGIC.length] & 0xFF;
+            int ctOff = STORE_ENC_MAGIC.length + 1 + ivLen;
+            if (ivLen <= 0 || ctOff >= sealed.length) return null;
+            javax.crypto.Cipher cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(javax.crypto.Cipher.DECRYPT_MODE, key, new javax.crypto.spec.GCMParameterSpec(128, sealed, STORE_ENC_MAGIC.length + 1, ivLen));
+            byte[] gz = cipher.doFinal(sealed, ctOff, sealed.length - ctOff);
+            try (java.util.zip.GZIPInputStream gzis = new java.util.zip.GZIPInputStream(new java.io.ByteArrayInputStream(gz));
+                 ByteArrayOutputStream baos = new ByteArrayOutputStream(gz.length * 2)) {
+                byte[] buf = new byte[4096];
+                int r;
+                while ((r = gzis.read(buf)) != -1) baos.write(buf, 0, r);
+                return baos.toByteArray();
+            }
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static byte[] readFileAllBytes(File file) {
+        try (FileInputStream fis = new FileInputStream(file);
+             ByteArrayOutputStream baos = new ByteArrayOutputStream((int) Math.min(Math.max(256L, file.length()), 1024L * 1024L))) {
+            byte[] buf = new byte[4096];
+            int r;
+            while ((r = fis.read(buf)) != -1) baos.write(buf, 0, r);
+            return baos.toByteArray();
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static boolean writeBytesAtomic(File target, byte[] data) {
+        File tmp = new File(target.getParentFile(), target.getName() + ".tmp");
+        try {
+            try (FileOutputStream fos = new FileOutputStream(tmp)) {
+                fos.write(data);
+                fos.flush();
+            }
+            if (!tmp.renameTo(target)) {
+                if (target.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    target.delete();
+                }
+                if (!tmp.renameTo(target)) {
+                    try (FileInputStream fis = new FileInputStream(tmp);
+                         FileOutputStream fos = new FileOutputStream(target)) {
+                        byte[] buf = new byte[4096];
+                        int r;
+                        while ((r = fis.read(buf)) != -1) fos.write(buf, 0, r);
+                    }
+                    //noinspection ResultOfMethodCallIgnored
+                    tmp.delete();
+                }
+            }
+            return true;
+        } catch (Throwable ignored) {
+            if (tmp.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                tmp.delete();
+            }
+            return false;
         }
     }
 

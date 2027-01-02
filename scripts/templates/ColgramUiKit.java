@@ -3179,6 +3179,14 @@ public final class ColgramUiKit {
 
             String unifiedStatus = ColgramDpiBypass.unifiedUserStatus(
                     sysWideActive, externalVpn, warpActive, userProxyActive);
+            if (v2Active && "ПОДКЛЮЧЕНИЕ".equals(unifiedStatus)) {
+                try {
+                    if (org.colgram.core.net.MasqueH2Engine.isHealthyForUserUi()) {
+                        unifiedStatus = "АКТИВЕН";
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
             boolean connected = "WARP".equals(unifiedStatus)
                     || "АКТИВЕН".equals(unifiedStatus)
                     || "ВСЕ ПРИЛОЖЕНИЯ".equals(unifiedStatus)

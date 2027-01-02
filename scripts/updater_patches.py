@@ -66,19 +66,24 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
     launch_act = os.path.join(
         repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "LaunchActivity.java"
     )
-    _patch_eol_variants(
-        eol_patch_fn,
-        launch_act,
-        [
-            """        checkAppUpdate(false, null);
+    _skip_ota_resume = False
+    if os.path.isfile(launch_act):
+        with open(launch_act, "r", encoding="utf-8", errors="ignore") as _lf:
+            _skip_ota_resume = "COLGRAM_CG86_ONRESUME_OTA_CHECK = 1" in _lf.read()
+    if not _skip_ota_resume:
+        _patch_eol_variants(
+            eol_patch_fn,
+            launch_act,
+            [
+                """        checkAppUpdate(false, null);
         checkPendingColgramOtaUpdate();""",
-            """        checkAppUpdate(false, null);""",
-        ],
-        """        checkAppUpdate(false, null);
+                """        checkAppUpdate(false, null);""",
+            ],
+            """        checkAppUpdate(false, null);
         checkPendingColgramOtaUpdate();
         org.colgram.core.ColgramUpdater.resumePendingInstallIfAllowed(this);""",
-        "LaunchActivity.java resume pending OTA install after unknown-sources permission grant",
-    )
+            "LaunchActivity.java resume pending OTA install after unknown-sources permission grant",
+        )
     _patch_eol_variants(
         eol_patch_fn,
         launch_act,
@@ -99,18 +104,23 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                     }""",
         "LaunchActivity.java show visible notice when manual OTA update check fails",
     )
-    _patch_eol_variants(
-        eol_patch_fn,
-        launch_act,
-        [
-            """                        org.colgram.core.ColgramUpdater.PendingUpdate pending = org.colgram.core.ColgramUpdater.getPendingUpdate();
+    _skip_two_arg_sha = False
+    if os.path.isfile(launch_act):
+        with open(launch_act, "r", encoding="utf-8", errors="ignore") as _lf:
+            _skip_two_arg_sha = "COLGRAM_CG86_TWO_ARG_SHA = 1" in _lf.read()
+    if not _skip_two_arg_sha:
+        _patch_eol_variants(
+            eol_patch_fn,
+            launch_act,
+            [
+                """                        org.colgram.core.ColgramUpdater.PendingUpdate pending = org.colgram.core.ColgramUpdater.getPendingUpdate();
                         String expectedSha = (pending != null && pending.expectedSha256 != null)
                                 ? pending.expectedSha256
                                 : org.colgram.core.ColgramUpdater.extractSha256FromText(releaseNotes);
                         showColgramPendingUpdateDialog(new org.colgram.core.ColgramUpdater.PendingUpdate(
                                 newVersion, releaseNotes, downloadUrl, expectedSha));"""
-        ],
-        """                        org.colgram.core.ColgramUpdater.PendingUpdate pending = org.colgram.core.ColgramUpdater.getPendingUpdate();
+            ],
+            """                        org.colgram.core.ColgramUpdater.PendingUpdate pending = org.colgram.core.ColgramUpdater.getPendingUpdate();
                         String expectedSha = (pending != null && pending.expectedSha256 != null)
                                 ? pending.expectedSha256
                                 : org.colgram.core.ColgramUpdater.extractSha256FromText(releaseNotes);
@@ -118,8 +128,8 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                         String shaUrl = pending != null ? pending.sha256Url : null;
                         showColgramPendingUpdateDialog(new org.colgram.core.ColgramUpdater.PendingUpdate(
                                 newVersion, releaseNotes, downloadUrl, expectedSha, expectedSize, shaUrl));""",
-        "LaunchActivity.java preserve expectedSizeBytes and sha256Url on manual OTA dialog",
-    )
+            "LaunchActivity.java preserve expectedSizeBytes and sha256Url on manual OTA dialog",
+        )
     _patch_eol_variants(
         eol_patch_fn,
         launch_act,

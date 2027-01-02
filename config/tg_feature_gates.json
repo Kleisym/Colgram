@@ -377,6 +377,7 @@
     {
       "id": "search_downloads_suppress_speed_promo",
       "enabled": true,
+      "severity": "optional",
       "classification": "AUTO_SAFE",
       "rel_path": "TMessagesProj/src/main/java/org/telegram/ui/Components/SearchDownloadsContainer.java",
       "symbols": [
@@ -416,6 +417,7 @@
     {
       "id": "emoji_packs_alert_need_copy",
       "enabled": true,
+      "severity": "optional",
       "classification": "AUTO_SAFE",
       "rel_path": "TMessagesProj/src/main/java/org/telegram/ui/Components/EmojiPacksAlert.java",
       "symbols": [

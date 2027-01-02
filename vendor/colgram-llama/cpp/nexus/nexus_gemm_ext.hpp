@@ -1,7 +1,7 @@
 #pragma once
 /*
- * Pure-NEXUS v40.0 CHRONOS Extended Quantized GEMM/GEMV, Pre-Quantized Activations,
- * Zero-RAM Gate-First Sparse SwiGLU, Non-Temporal Prefetch & Q6_K HEAD v2 Certified Top-K
+ * Pure-NEXUS v59.0 FRONTIER Extended Quantized GEMM/GEMV, Pre-Quantized Activations,
+ * Zero-RAM Gate-First Sparse SwiGLU, Non-Temporal Prefetch, Runtime I8MM & Q6_K HEAD v2
  *
  * Zero llama.cpp / ggml dependency. Supports exact GGML GGUF tensor layouts:
  *   F32 (0), F16 (1), Q4_0 (2), Q4_1 (3), Q8_0 (8), Q2_K (10), Q3_K (11),

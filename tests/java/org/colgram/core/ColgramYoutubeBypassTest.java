@@ -151,11 +151,20 @@ public final class ColgramYoutubeBypassTest {
         check(cut1 + 5 < prep3.payload.length
                         && prep3.payload[cut1] == 0x16 && prep3.payload[cut1 + 1] == 0x03,
                 "PQ record boundary header starts at split1");
-        int rec2Len = ((prep3.payload[cut1 + 3] & 0xFF) << 8) | (prep3.payload[cut1 + 4] & 0xFF);
-        int cut2 = cut1 + 5 + rec2Len;
-        check(cut2 + 5 < prep3.payload.length
-                        && prep3.payload[cut2] == 0x16 && prep3.payload[cut2 + 1] == 0x03,
-                "next PQ record boundary header starts right at cut2 (SLD midpoint)");
+        int p3Cursor = 0;
+        while (p3Cursor < prep3.payload.length) {
+            check(p3Cursor + 5 <= prep3.payload.length
+                            && prep3.payload[p3Cursor] == 0x16 && prep3.payload[p3Cursor + 1] == 0x03,
+                    "valid TLS record header in prep3");
+            int p3RecLen = ((prep3.payload[p3Cursor + 3] & 0xFF) << 8) | (prep3.payload[p3Cursor + 4] & 0xFF);
+            check(!new String(prep3.payload, p3Cursor + 5, p3RecLen, StandardCharsets.ISO_8859_1).contains("googlevideo.com"),
+                    "no single TLS record in PQ prep3 contains unbroken googlevideo.com");
+            p3Cursor += 5 + p3RecLen;
+        }
+        check(p3Cursor == prep3.payload.length, "prep3 TLS records tile exact payload length");
+        check(!new String(prep3.payload, 0, cut1, StandardCharsets.ISO_8859_1).contains("googlevideo.com")
+                        && !new String(prep3.payload, cut1, prep3.payload.length - cut1, StandardCharsets.ISO_8859_1).contains("googlevideo.com"),
+                "PQ split1 severs googlevideo.com across the two halves");
 
         ColgramNativeDesync.PreparedDesync prep2 =
                 ColgramNativeDesync.prepareTlsOrRawPayload(ytHello, 0, ytHello.length, true, false, false, 0);
@@ -263,8 +272,8 @@ public final class ColgramYoutubeBypassTest {
             if (cellLadder2[i] == ColgramDpiBypass.STRATEGY_NATIVE_FAKE_TTL8_TLSREC) cellTtl8Idx = i;
             if (cellLadder2[i] == ColgramDpiBypass.STRATEGY_NATIVE_FAKE_TTL3_TLSREC) cellTtl3Idx = i;
         }
-        check(cellTtl8Idx >= 3 && cellTtl8Idx <= 5 && cellTtl8Idx < cellTtl3Idx,
-                "CELLULAR_LADDER promotes FAKE_TTL8 into Wave 2 ahead of FAKE_TTL3");
+        check(cellTtl3Idx >= 0 && cellTtl3Idx <= 2 && cellTtl8Idx >= 3 && cellTtl8Idx <= 5,
+                "CG86 CELLULAR_LADDER places FAKE_TTL3 in Wave 1 and FAKE_TTL8 in Wave 2");
         int wifiTtl8Idx = -1, wifiTtl3Idx = -1;
         for (int i = 0; i < wifiLadder2.length; i++) {
             if (wifiLadder2[i] == ColgramDpiBypass.STRATEGY_NATIVE_FAKE_TTL8_TLSREC) wifiTtl8Idx = i;
@@ -440,12 +449,13 @@ public final class ColgramYoutubeBypassTest {
         ColgramDpiBypass.resetStrategyStateForTest(true, ColgramDpiBypass.STRATEGY_NATIVE_MULTI_SPLIT_TLSREC);
         try {
             int[] gvPlan = ColgramDpiBypass.buildReplayPlan("googlevideo.com", true, true, 12);
-            check(gvPlan[0] == ColgramDpiBypass.STRATEGY_NATIVE_DISORDER_TLSREC
-                            && gvPlan[1] == ColgramDpiBypass.STRATEGY_NATIVE_OOB1_ONLY_TLSREC
-                            && gvPlan[2] == ColgramDpiBypass.STRATEGY_NATIVE_FAKE_TTL5_TLSREC
-                            && gvPlan[3] == ColgramDpiBypass.STRATEGY_NATIVE_OOB_DISORDER_TLSREC
-                            && gvPlan[4] == ColgramDpiBypass.STRATEGY_NATIVE_FAKE_TTL3_TLSREC,
-                    "googlevideo.com plan prioritizes TSPU-defeating lanes ahead of weak splits & FAKE_TTL8");
+            check(gvPlan[0] == ColgramDpiBypass.STRATEGY_NATIVE_MULTI_SPLIT_TLSREC
+                            && gvPlan[1] == ColgramDpiBypass.STRATEGY_NATIVE_FAKE_TTL3_TLSREC
+                            && gvPlan[2] == ColgramDpiBypass.STRATEGY_NATIVE_DISORDER_TLSREC
+                            && gvPlan[3] == ColgramDpiBypass.STRATEGY_NATIVE_FAKE_TTL5_TLSREC
+                            && gvPlan[4] == ColgramDpiBypass.STRATEGY_NATIVE_OOB1_ONLY_TLSREC
+                            && gvPlan[5] == ColgramDpiBypass.STRATEGY_NATIVE_OOB_DISORDER_TLSREC,
+                    "googlevideo.com plan uses CG86 GGC-safe Wave 1/2 ordering");
             check(ColgramDpiBypass.isWeakThrottleSusceptibleStrategy(ColgramDpiBypass.STRATEGY_PLAIN_TLS)
                             && ColgramDpiBypass.isWeakThrottleSusceptibleStrategy(ColgramDpiBypass.STRATEGY_SPLIT_1)
                             && ColgramDpiBypass.isWeakThrottleSusceptibleStrategy(ColgramDpiBypass.STRATEGY_NATIVE_MULTI_SPLIT_TLSREC)

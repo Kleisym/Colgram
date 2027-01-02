@@ -101,6 +101,38 @@ public final class MasqueTlsDialer {
     private static final Object ACTIVE_NETWORK_LOCK = new Object();
     private static volatile android.net.Network activePhysicalNetwork;
     private static volatile long activePhysicalNetworkHandle;
+    private static volatile Runnable activeNetworkRefreshHook;
+    private static final boolean LEGACY_PRE_API29 = detectLegacyPreApi29();
+
+    private static boolean detectLegacyPreApi29() {
+        try {
+            Class<?> buildVersion = Class.forName("android.os.Build$VERSION");
+            Field sdkInt = buildVersion.getField("SDK_INT");
+            int sdk = sdkInt.getInt(null);
+            return sdk > 0 && sdk < 29;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    public static void setActiveNetworkRefreshHook(Runnable hook) {
+        activeNetworkRefreshHook = hook;
+    }
+
+    static void requestPhysicalNetworkRefresh() {
+        Runnable hook = activeNetworkRefreshHook;
+        if (hook != null) {
+            try {
+                hook.run();
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    public static long getActivePhysicalNetworkHandle() {
+        synchronized (ACTIVE_NETWORK_LOCK) {
+            return activePhysicalNetworkHandle;
+        }
+    }
 
     public static void setActivePhysicalNetwork(android.net.Network network, long networkHandle) {
         synchronized (ACTIVE_NETWORK_LOCK) {
@@ -374,12 +406,14 @@ public final class MasqueTlsDialer {
                         try {
                             ns = ColgramNativeDesync.connect(
                                     ipLiteral, effectivePort, effectiveTimeoutMs, 0, 0, fdProtector, handle);
-                        } catch (ColgramNativeDesync.NetworkBindException bindErr) {
-                            clearActivePhysicalNetworkIfHandle(handle);
-                            if (cancelled != null && cancelled.get()) {
-                                throw new IOException("phase=cancelled edge=" + cleanEdge + ":" + effectivePort
-                                        + " dial cancelled", bindErr);
+                        } catch (ColgramNativeDesync.ProtectRejectedException protErr) {
+                            throw protErr;
+                        } catch (IOException bindOrConnErr) {
+                            if (handle == 0L || (cancelled != null && cancelled.get())) {
+                                throw bindOrConnErr;
                             }
+                            clearActivePhysicalNetworkIfHandle(handle);
+                            requestPhysicalNetworkRefresh();
                             int retryTimeoutMs = Math.max(250, remainingMs(deadlineNs));
                             ns = ColgramNativeDesync.connect(
                                     ipLiteral, effectivePort, retryTimeoutMs, 0, 0, fdProtector, 0L);
@@ -428,67 +462,176 @@ public final class MasqueTlsDialer {
             }
 
             if (!useNativeOob) {
-                raw = new Socket(Proxy.NO_PROXY);
-                if (activeJavaSockets != null) {
-                    registeredRaw = raw;
-                    activeJavaSockets.add(raw);
-                }
-                if (cancelled != null && cancelled.get()) {
-                    throw new IOException("phase=cancelled edge=" + cleanEdge + ":" + effectivePort
-                            + " dial cancelled");
-                }
-                raw.setTcpNoDelay(true);
-                raw.setKeepAlive(true);
-                tagCarrierSocketSafe(raw);
-                try {
-                    raw.setReceiveBufferSize(KERNEL_SOCK_BUF_BYTES);
-                    raw.setSendBufferSize(KERNEL_SOCK_BUF_BYTES);
-                } catch (Throwable ignored) {}
-                if (protect != null) {
-                    boolean protectedOk;
-                    try {
-                        protectedOk = protect.protect(raw);
-                    } catch (Throwable ex) {
-                        throw new IOException("phase=tcp edge=" + cleanEdge + ":" + effectivePort
-                                + " mode=" + effectiveMode + " VpnService.protect failed: "
-                                + ex.getMessage(), ex);
+                boolean connectedViaNativePre29 = false;
+                // On API < 29, ParcelFileDescriptor.fromSocket() is unavailable; use native fd directly
+                // when available so TCP_USER_TIMEOUT is enforced on legacy devices too.
+                if (LEGACY_PRE_API29
+                        && (protect == null || protect.supportsFdProtect())
+                        && isNativeDesyncAvailable()) {
+                    String ipLiteral = resolveIpLiteralOrNull(cleanEdge, net);
+                    if (ipLiteral != null) {
+                        try {
+                            ColgramNativeDesync.FdProtector fdProtector =
+                                    (protect == null) ? null : protect::protectFd;
+                            int connTimeoutMs = Math.max(250, remainingMs(deadlineNs));
+                            ColgramNativeDesync.NativeSocket ns;
+                            try {
+                                ns = ColgramNativeDesync.connect(
+                                        ipLiteral, effectivePort, connTimeoutMs, 0, 0, fdProtector, handle);
+                            } catch (ColgramNativeDesync.ProtectRejectedException protErr) {
+                                throw protErr;
+                            } catch (IOException bindOrConnErr) {
+                                if (handle == 0L || (cancelled != null && cancelled.get())) {
+                                    throw bindOrConnErr;
+                                }
+                                clearActivePhysicalNetworkIfHandle(handle);
+                                requestPhysicalNetworkRefresh();
+                                int retryTimeoutMs = Math.max(250, remainingMs(deadlineNs));
+                                ns = ColgramNativeDesync.connect(
+                                        ipLiteral, effectivePort, retryTimeoutMs, 0, 0, fdProtector, 0L);
+                            }
+                            raw = ns;
+                            if (activeJavaSockets != null) {
+                                registeredRaw = ns;
+                                activeJavaSockets.add(ns);
+                            }
+                            try {
+                                ns.setKeepalive(TCP_KEEPALIVE_IDLE_SEC, TCP_KEEPALIVE_INTVL_SEC,
+                                        TCP_KEEPALIVE_CNT, TCP_USER_TIMEOUT_MS);
+                            } catch (Throwable ignored) {}
+                            tagCarrierSocketSafe(ns);
+                            transport = (effectiveMode == TlsMode.RECORD_SPLIT)
+                                    ? wrapRecordSplitSocket(ns, EDGE_SNI)
+                                    : ns;
+                            connectedViaNativePre29 = true;
+                        } catch (ColgramNativeDesync.ProtectRejectedException protErr) {
+                            throw new IOException("phase=tcp edge=" + cleanEdge + ":" + effectivePort
+                                    + " mode=" + effectiveMode + " VpnService.protect(fd) failed", protErr);
+                        } catch (Throwable ignoredNativePre29) {
+                            if (raw != null) {
+                                if (activeJavaSockets != null && registeredRaw != null) {
+                                    activeJavaSockets.remove(registeredRaw);
+                                }
+                                closeQuietly(raw);
+                                raw = null;
+                                registeredRaw = null;
+                                transport = null;
+                            }
+                        }
                     }
-                    if (!protectedOk) {
-                        throw new IOException("phase=tcp edge=" + cleanEdge + ":" + effectivePort
-                                + " mode=" + effectiveMode + " VpnService.protect(Socket) returned false");
-                    }
                 }
-                if (net != null) {
-                    try {
-                        net.bindSocket(raw);
-                    } catch (IOException | RuntimeException staleNetErr) {
-                        clearActivePhysicalNetworkIfHandle(handle);
+                if (!connectedViaNativePre29) {
+                    raw = new Socket(Proxy.NO_PROXY);
+                    if (activeJavaSockets != null) {
+                        registeredRaw = raw;
+                        activeJavaSockets.add(raw);
                     }
-                }
-                int connTimeoutMs = Math.max(250, remainingMs(deadlineNs));
-                try {
-                    raw.connect(new InetSocketAddress(cleanEdge, effectivePort), connTimeoutMs);
-                } catch (IOException tcpErr) {
                     if (cancelled != null && cancelled.get()) {
                         throw new IOException("phase=cancelled edge=" + cleanEdge + ":" + effectivePort
-                                + " dial cancelled during connect", tcpErr);
+                                + " dial cancelled");
                     }
-                    throw new IOException("phase=tcp edge=" + cleanEdge + ":" + effectivePort
-                            + " mode=" + effectiveMode + " (" + tcpErr.getClass().getSimpleName()
-                            + ": " + tcpErr.getMessage() + ")", tcpErr);
+                    raw.setTcpNoDelay(true);
+                    raw.setKeepAlive(true);
+                    tagCarrierSocketSafe(raw);
+                    try {
+                        raw.setReceiveBufferSize(KERNEL_SOCK_BUF_BYTES);
+                        raw.setSendBufferSize(KERNEL_SOCK_BUF_BYTES);
+                    } catch (Throwable ignored) {}
+                    if (protect != null) {
+                        boolean protectedOk;
+                        try {
+                            protectedOk = protect.protect(raw);
+                        } catch (Throwable ex) {
+                            throw new IOException("phase=tcp edge=" + cleanEdge + ":" + effectivePort
+                                    + " mode=" + effectiveMode + " VpnService.protect failed: "
+                                    + ex.getMessage(), ex);
+                        }
+                        if (!protectedOk) {
+                            throw new IOException("phase=tcp edge=" + cleanEdge + ":" + effectivePort
+                                    + " mode=" + effectiveMode + " VpnService.protect(Socket) returned false");
+                        }
+                    }
+                    boolean boundToNet = false;
+                    if (net != null) {
+                        try {
+                            net.bindSocket(raw);
+                            boundToNet = true;
+                        } catch (IOException | RuntimeException staleNetErr) {
+                            clearActivePhysicalNetworkIfHandle(handle);
+                            requestPhysicalNetworkRefresh();
+                        }
+                    }
+                    int connTimeoutMs = Math.max(250, remainingMs(deadlineNs));
+                    try {
+                        raw.connect(new InetSocketAddress(cleanEdge, effectivePort), connTimeoutMs);
+                    } catch (IOException tcpErr) {
+                        if (cancelled != null && cancelled.get()) {
+                            throw new IOException("phase=cancelled edge=" + cleanEdge + ":" + effectivePort
+                                    + " dial cancelled during connect", tcpErr);
+                        }
+                        if (boundToNet && handle != 0L) {
+                            clearActivePhysicalNetworkIfHandle(handle);
+                            requestPhysicalNetworkRefresh();
+                            int retryConnMs = remainingMs(deadlineNs);
+                            if (retryConnMs >= 250) {
+                                if (activeJavaSockets != null && registeredRaw != null) {
+                                    activeJavaSockets.remove(registeredRaw);
+                                }
+                                closeQuietly(raw);
+                                raw = new Socket(Proxy.NO_PROXY);
+                                if (activeJavaSockets != null) {
+                                    registeredRaw = raw;
+                                    activeJavaSockets.add(raw);
+                                }
+                                raw.setTcpNoDelay(true);
+                                raw.setKeepAlive(true);
+                                tagCarrierSocketSafe(raw);
+                                try {
+                                    raw.setReceiveBufferSize(KERNEL_SOCK_BUF_BYTES);
+                                    raw.setSendBufferSize(KERNEL_SOCK_BUF_BYTES);
+                                } catch (Throwable ignored) {}
+                                if (protect != null) {
+                                    boolean retryProtOk = protect.protect(raw);
+                                    if (!retryProtOk) {
+                                        throw new IOException("phase=tcp edge=" + cleanEdge + ":" + effectivePort
+                                                + " mode=" + effectiveMode + " VpnService.protect(Socket) returned false on retry");
+                                    }
+                                }
+                                try {
+                                    raw.connect(new InetSocketAddress(cleanEdge, effectivePort), retryConnMs);
+                                } catch (IOException retryErr) {
+                                    if (cancelled != null && cancelled.get()) {
+                                        throw new IOException("phase=cancelled edge=" + cleanEdge + ":" + effectivePort
+                                                + " dial cancelled during unbound retry", retryErr);
+                                    }
+                                    throw new IOException("phase=tcp edge=" + cleanEdge + ":" + effectivePort
+                                            + " mode=" + effectiveMode + " (" + retryErr.getClass().getSimpleName()
+                                            + ": " + retryErr.getMessage() + ")", retryErr);
+                                }
+                            } else {
+                                throw new IOException("phase=tcp edge=" + cleanEdge + ":" + effectivePort
+                                        + " mode=" + effectiveMode + " (" + tcpErr.getClass().getSimpleName()
+                                        + ": " + tcpErr.getMessage() + ")", tcpErr);
+                            }
+                        } else {
+                            throw new IOException("phase=tcp edge=" + cleanEdge + ":" + effectivePort
+                                    + " mode=" + effectiveMode + " (" + tcpErr.getClass().getSimpleName()
+                                    + ": " + tcpErr.getMessage() + ")", tcpErr);
+                        }
+                    }
+                    if (cancelled != null && cancelled.get()) {
+                        throw new IOException("phase=cancelled edge=" + cleanEdge + ":" + effectivePort
+                                + " dial cancelled after connect");
+                    }
+                    try {
+                        ColgramNativeDesync.applySocketKeepalive(
+                                raw, TCP_KEEPALIVE_IDLE_SEC, TCP_KEEPALIVE_INTVL_SEC,
+                                TCP_KEEPALIVE_CNT, TCP_USER_TIMEOUT_MS);
+                    } catch (Throwable ignored) {}
+                    transport = (effectiveMode == TlsMode.RECORD_SPLIT)
+                            ? wrapRecordSplitSocket(raw, EDGE_SNI)
+                            : raw;
                 }
-                if (cancelled != null && cancelled.get()) {
-                    throw new IOException("phase=cancelled edge=" + cleanEdge + ":" + effectivePort
-                            + " dial cancelled after connect");
-                }
-                try {
-                    ColgramNativeDesync.applySocketKeepalive(
-                            raw, TCP_KEEPALIVE_IDLE_SEC, TCP_KEEPALIVE_INTVL_SEC,
-                            TCP_KEEPALIVE_CNT, TCP_USER_TIMEOUT_MS);
-                } catch (Throwable ignored) {}
-                transport = (effectiveMode == TlsMode.RECORD_SPLIT)
-                        ? wrapRecordSplitSocket(raw, EDGE_SNI)
-                        : raw;
             }
 
             if (cancelled != null && cancelled.get()) {
@@ -943,6 +1086,14 @@ public final class MasqueTlsDialer {
             return s.substring(1, s.length() - 1).trim();
         }
         return s;
+    }
+
+    static void closeQuietly(Socket sock) {
+        if (sock != null) {
+            try {
+                sock.close();
+            } catch (Throwable ignored) {}
+        }
     }
 
     private static void tagCarrierSocketSafe(Socket sock) {

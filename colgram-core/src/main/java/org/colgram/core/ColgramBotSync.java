@@ -982,7 +982,10 @@ public class ColgramBotSync {
         java.net.InetAddress live = ColgramEndpoints.select(host, port);
         if (live != null) return live;
         try {
-            java.net.InetAddress[] all = java.net.InetAddress.getAllByName(host);
+            java.net.InetAddress[] all = ColgramNetworkPolicy.mustForbidSystemDns()
+                    ? ColgramDohResolver.resolve(host)
+                    : java.net.InetAddress.getAllByName(host);
+            if (all == null) return null;
             for (java.net.InetAddress a : all) {
                 if (a instanceof java.net.Inet4Address) return a;
             }

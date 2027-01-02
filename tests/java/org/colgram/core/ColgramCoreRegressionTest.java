@@ -235,12 +235,13 @@ public final class ColgramCoreRegressionTest {
 
         int[] cellPlan = ColgramDpiBypass.buildReplayPlan("youtube.com", true, true, 12);
         check(cellPlan.length == 12
-                        && cellPlan[0] == ColgramDpiBypass.STRATEGY_NATIVE_DISORDER_TLSREC
-                        && cellPlan[1] == ColgramDpiBypass.STRATEGY_NATIVE_OOB1_ONLY_TLSREC
-                        && cellPlan[2] == ColgramDpiBypass.STRATEGY_NATIVE_FAKE_TTL5_TLSREC
-                        && cellPlan[3] == ColgramDpiBypass.STRATEGY_NATIVE_OOB_DISORDER_TLSREC
-                        && cellPlan[4] == ColgramDpiBypass.STRATEGY_NATIVE_FAKE_TTL3_TLSREC,
-                "YouTube/googlevideo cellular plan prioritizes TSPU-defeating lanes ahead of weak splits & FAKE_TTL8");
+                        && cellPlan[0] == ColgramDpiBypass.STRATEGY_NATIVE_MULTI_SPLIT_TLSREC
+                        && cellPlan[1] == ColgramDpiBypass.STRATEGY_NATIVE_FAKE_TTL3_TLSREC
+                        && cellPlan[2] == ColgramDpiBypass.STRATEGY_NATIVE_DISORDER_TLSREC
+                        && cellPlan[3] == ColgramDpiBypass.STRATEGY_NATIVE_FAKE_TTL5_TLSREC
+                        && cellPlan[4] == ColgramDpiBypass.STRATEGY_NATIVE_OOB1_ONLY_TLSREC
+                        && cellPlan[5] == ColgramDpiBypass.STRATEGY_NATIVE_OOB_DISORDER_TLSREC,
+                "YouTube/googlevideo cellular plan uses CG86 GGC-safe Wave 1/2 ordering");
         int[] wifiPlan = ColgramDpiBypass.buildReplayPlan("example.com", false, true, 10);
         check(wifiPlan.length == 10 && wifiPlan[0] == ColgramDpiBypass.STRATEGY_SPLIT_1
                         && wifiPlan[1] == ColgramDpiBypass.STRATEGY_NATIVE_MULTI_SPLIT_TLSREC

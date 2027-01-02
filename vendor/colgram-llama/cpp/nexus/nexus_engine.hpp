@@ -1,6 +1,6 @@
 #pragma once
 /*
- * Pure-NEXUS v39.0 ECLIPSE Zero-llama.cpp Inference Engine
+ * Pure-NEXUS v59.0 FRONTIER Zero-llama.cpp Inference Engine
  *
  * Supports:
  *   - Qwen3.5 Hybrid Gated DeltaNet + Full Attention + IMRoPE (`qwen35`: 2B Core, 0.8B Turbo, 2B Pro)
@@ -258,7 +258,8 @@ private:
         const int32_t* mrope_w,
         bool compute_logits,
         std::vector<float>& logits_out,
-        std::vector<float>* out_last_hidden = nullptr
+        std::vector<float>* out_last_hidden = nullptr,
+        std::vector<float>* out_all_logits = nullptr
     );
 
     int32_t sample_token(
@@ -336,6 +337,7 @@ private:
     std::vector<std::vector<float>> ssm_states_;  // per layer if recurrent
     std::vector<int32_t> cached_tokens_;
     uint32_t cur_pos_ = 0;
+    NexusSamHandle* sam_ = nullptr;
 
     struct ForwardScratch {
         std::vector<float> x, xn, proj, ffn_h;

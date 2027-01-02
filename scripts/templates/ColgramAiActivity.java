@@ -51,7 +51,7 @@ import java.util.ArrayList;
 import java.util.Locale;
 
 /**
- * Koliti Studio — control center for Koliti Qwen3.5-2B (NEXUS v40.0 CHRONOS) local models:
+ * Koliti Studio — control center for Koliti Qwen3.5-2B (NEXUS v59.0 FRONTIER) local models:
  * - Manage optimized Qwen3.5-2B weights (Core, Turbo, Pro) + Vision projector directly from Colgram Releases
  * - Live download progress with resume, RAM unload, thermal CPU threads, quantized KV cache & FlashAttention
  */
@@ -1438,7 +1438,7 @@ public class ColgramAiActivity extends BaseFragment {
                     h.setText("Поведение и производительность");
                     ColgramMenuChrome.styleHeader(h, ColgramMenuChrome.COLOR_CRIMSON, 0xFFFB7185);
                 } else if (position == sectionNexusRow) {
-                    h.setText("NEXUS v40.0 CHRONOS Engine");
+                    h.setText("NEXUS v59.0 FRONTIER Engine");
                     ColgramMenuChrome.styleHeader(h, ColgramMenuChrome.COLOR_EMERALD, 0xFF34D399);
                 } else {
                     h.setText("Ручное подключение локальной модели");
@@ -1466,7 +1466,7 @@ public class ColgramAiActivity extends BaseFragment {
                     c.setTextAndValueAndCheck("FlashAttention + Zero-Copy mmap", "Ускоряет большой контекст и снижает нагрев", ColgramAiConfig.isFlashAttentionEnabled(mContext), true, true);
                 } else if (position == nexusSamRow) {
                     ColgramMenuChrome.applyCheckIcon(c, ColgramMenuChrome.COLOR_EMERALD, R.drawable.msg_speed_fast);
-                    c.setTextAndValueAndCheck("SAM Speculative Drafter (резерв)", "Не используется в Pure-NEXUS v40.0 CHRONOS — активно прямое SIMD-ускорение", ColgramAiConfig.isNexusSamDraftEnabled(mContext), true, true);
+                    c.setTextAndValueAndCheck("SAM Speculative Drafter", "Активно в NEXUS v59.0 FRONTIER — ускоряет повторяющийся код/текст без потерь качества", ColgramAiConfig.isNexusSamDraftEnabled(mContext), true, true);
                 } else if (position == nexusVaultRow) {
                     ColgramMenuChrome.applyCheckIcon(c, ColgramMenuChrome.COLOR_BLUE, R.drawable.msg_folders);
                     c.setTextAndValueAndCheck("NEXUS L2 Async Vault (без задержки старта)", "Асинхронный дисковый кэш KV-сессий с автоочисткой LRU (96 МБ)", ColgramAiConfig.isNexusDiskVaultEnabled(mContext), true, true);
@@ -1516,7 +1516,7 @@ public class ColgramAiActivity extends BaseFragment {
                     int th = ColgramAiConfig.getThreadsOverride(mContext);
                     ColgramMenuChrome.applyDetailIcon(d, "Потоки CPU", th == 0 ? "Авто (быстрые big-ядра)" : th + " потока", R.drawable.msg_settings, ColgramMenuChrome.COLOR_AMBER, false);
                 } else if (position == nexusStatsRow) {
-                    ColgramMenuChrome.applyDetailIcon(d, "NEXUS v40.0 CHRONOS", ColgramAiEngine.getInstance().getNexusStatusSummary(), R.drawable.msg_speed, ColgramMenuChrome.COLOR_EMERALD, true);
+                    ColgramMenuChrome.applyDetailIcon(d, "NEXUS v59.0 FRONTIER", ColgramAiEngine.getInstance().getNexusStatusSummary(), R.drawable.msg_speed, ColgramMenuChrome.COLOR_EMERALD, true);
                 } else if (position == clearNexusVaultRow) {
                     ColgramMenuChrome.applyDetailIcon(d, "Очистить Disk Context Vault", "Удалить сжатые KV-снимки сессий с диска", R.drawable.msg_delete, ColgramMenuChrome.COLOR_SLATE, true);
                 } else if (position == clearMemoryRow) {

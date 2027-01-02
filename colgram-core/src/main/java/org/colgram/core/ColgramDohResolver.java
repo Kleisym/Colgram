@@ -1326,6 +1326,13 @@ public final class ColgramDohResolver {
         return merged.isEmpty() ? null : merged.toArray(new InetAddress[0]);
     }
 
+    static boolean isGoogleVideoHost(String hostname) {
+        if (hostname == null || hostname.isEmpty()) return false;
+        String h = hostname.trim().toLowerCase(java.util.Locale.ROOT);
+        while (h.endsWith(".")) h = h.substring(0, h.length() - 1);
+        return h.equals("googlevideo.com") || h.endsWith(".googlevideo.com");
+    }
+
     static boolean prefersEcsDns(String hostname) {
         if (hostname == null || hostname.isEmpty()) return false;
         String h = hostname.trim().toLowerCase(java.util.Locale.ROOT);
@@ -1399,26 +1406,44 @@ public final class ColgramDohResolver {
     public static byte[] queryRawWireProtected(byte[] wireQuery, SocketProtector sockProtector,
                                                ColgramNativeDesync.FdProtector fdProtector,
                                                DatagramProtector udpProtector) {
+        return queryRawWireProtected(wireQuery, sockProtector, fdProtector, udpProtector, 0L);
+    }
+
+    public static byte[] queryRawWireProtected(byte[] wireQuery, SocketProtector sockProtector,
+                                               ColgramNativeDesync.FdProtector fdProtector,
+                                               DatagramProtector udpProtector,
+                                               long maxWaitMs) {
         if (wireQuery == null || wireQuery.length < 12) return null;
         long now = System.currentTimeMillis();
+        final long hardDeadlineAt = maxWaitMs > 0L ? (now + maxWaitMs) : 0L;
         String queryHost = extractQueryHostname(wireQuery);
+        boolean googleVideo = isGoogleVideoHost(queryHost);
         boolean preferGoogleEcs = prefersEcsDns(queryHost);
-        boolean useGoogleEcs = preferGoogleEcs && !isGoogleEcsBackedOff(now);
+        boolean useGoogleEcs = googleVideo || (preferGoogleEcs && !isGoogleEcsBackedOff(now));
         boolean isProtected = (sockProtector != null || fdProtector != null
                 || ColgramDpiBypass.activeSystemDpiVpn() != null);
         boolean allowIpv6 = hasRoutableIpv6ForCurrentSocket(isProtected);
 
         // 1. Fast path: try the pinned last-working DoH/DoT provider first (<150ms typical).
-        //    When Google ECS is backed off (slow/failed), Shorts rr*.googlevideo.com lookups
-        //    hit the warm pooled pinned DoH socket directly with zero wasted TLS handshakes.
+        //    For googlevideo.com, stay strictly on ECS-capable Google (8.8.8.8) or AdGuard (94.140.14.14)
+        //    so CDN edge selection never oscillates onto ECS-less Cloudflare (1.1.1.1).
         Endpoint pinned = lastWorkingEndpoint;
         Endpoint pinnedTried = null;
+        boolean pinnedAllowedForEcs = !useGoogleEcs
+                || "google".equals(pinned != null ? pinned.providerGroup : null)
+                || (googleVideo && "adguard".equals(pinned != null ? pinned.providerGroup : null));
         if (pinned != null && !isCut(pinned.key(), now)
                 && (allowIpv6 || pinned.ip.indexOf(':') < 0)
-                && (!useGoogleEcs || "google".equals(pinned.providerGroup))) {
+                && pinnedAllowedForEcs) {
             pinnedTried = pinned;
             try {
-                long fastDeadline = System.currentTimeMillis() + (cellularNetwork ? 3_800L : 2_500L);
+                long fastBudget = cellularNetwork ? 3_800L : 2_500L;
+                if (hardDeadlineAt > 0L) {
+                    long rem = hardDeadlineAt - System.currentTimeMillis();
+                    if (rem <= 0L) return getStaleWireIfError(wireQuery, System.currentTimeMillis());
+                    fastBudget = Math.min(fastBudget, rem);
+                }
+                long fastDeadline = System.currentTimeMillis() + fastBudget;
                 byte[] reply = queryWire(pinned, wireQuery, sockProtector, fdProtector, fastDeadline, null);
                 if (reply != null && reply.length >= 12) {
                     cutUntil.remove(pinned.key());
@@ -1433,16 +1458,19 @@ public final class ColgramDohResolver {
             if (lastWorkingEndpoint == pinned) lastWorkingEndpoint = null;
         }
 
-        // 2. Concurrent waves across healthy providers (RU Comss/Yandex Wave-0 on strict L3, then Google ECS / 3-way diverse)
+        // 2. Concurrent waves across healthy providers (RU Comss/Yandex Wave-0 on strict L3, then Google/AdGuard ECS / 3-way diverse)
         List<Endpoint> remaining = buildHealthyCandidates(pinnedTried, now, false, useGoogleEcs, allowIpv6);
         java.util.Set<String> triedKeys = new java.util.HashSet<>();
         if (pinnedTried != null) triedKeys.add(pinnedTried.key());
 
         if (ColgramDpiBypass.isStrictL3WhitelistDetected() && !ColgramConfig.isMaxAnonymityEnabled()) {
             List<Endpoint> ruWave = extractStrictL3RuWave(remaining);
-            if (!ruWave.isEmpty()) {
+            if (!ruWave.isEmpty() && (hardDeadlineAt <= 0L || System.currentTimeMillis() < hardDeadlineAt)) {
                 for (Endpoint ep : ruWave) triedKeys.add(ep.key());
-                byte[] ruReply = raceEndpointsWave(ruWave, wireQuery, sockProtector, fdProtector, 2200L, 0);
+                long ruBudget = hardDeadlineAt > 0L
+                        ? Math.max(250L, Math.min(2200L, hardDeadlineAt - System.currentTimeMillis()))
+                        : 2200L;
+                byte[] ruReply = raceEndpointsWave(ruWave, wireQuery, sockProtector, fdProtector, ruBudget, 0);
                 if (ruReply != null && ruReply.length >= 12) {
                     putStaleWireIfPositive(wireQuery, ruReply, System.currentTimeMillis());
                     return ruReply;
@@ -1460,21 +1488,28 @@ public final class ColgramDohResolver {
         int waveWidth = computeDohWaveWidth(cellularNetwork, powerThrottled, inFg);
         int maxWaves = computeDohMaxWaves(powerThrottled, inFg);
 
-        if (useGoogleEcs) {
-            List<Endpoint> ecsWave = extractGoogleWave(remaining, waveWidth);
-            // CG68: Never stall 1.6-2.2s on Google-only ECS when RU ISPs throttle 8.8.8.8 —
-            // include fastest non-Google backup alongside Google ECS with tight 850ms/1150ms preference window.
+        if (useGoogleEcs && (hardDeadlineAt <= 0L || System.currentTimeMillis() < hardDeadlineAt)) {
+            List<Endpoint> ecsWave = googleVideo
+                    ? extractEcsCapableWave(remaining, Math.max(2, waveWidth))
+                    : extractGoogleWave(remaining, waveWidth);
             if (!ecsWave.isEmpty()) {
                 for (Endpoint ep : ecsWave) triedKeys.add(ep.key());
-                if (pinned != null && !"google".equals(pinned.providerGroup)
+                if (!googleVideo && pinned != null && !"google".equals(pinned.providerGroup)
                         && !isCut(pinned.key(), now) && !triedKeys.contains(pinned.key())
                         && (allowIpv6 || pinned.ip.indexOf(':') < 0)) {
                     ecsWave.add(pinned);
                     triedKeys.add(pinned.key());
                     remaining.remove(pinned);
                 }
+                long ecsBudget = cellularNetwork ? 1150L : 850L;
+                if (googleVideo) {
+                    ecsBudget = cellularNetwork ? 2200L : 1600L;
+                }
+                if (hardDeadlineAt > 0L) {
+                    ecsBudget = Math.max(250L, Math.min(ecsBudget, hardDeadlineAt - System.currentTimeMillis()));
+                }
                 byte[] ecsReply = raceEndpointsWave(ecsWave, wireQuery, sockProtector, fdProtector,
-                        cellularNetwork ? 1150L : 850L, 0, true);
+                        ecsBudget, 0, !googleVideo);
                 if (ecsReply != null && ecsReply.length >= 12) {
                     putStaleWireIfPositive(wireQuery, ecsReply, System.currentTimeMillis());
                     return ecsReply;
@@ -1482,11 +1517,20 @@ public final class ColgramDohResolver {
             }
         }
 
+        if (googleVideo) {
+            // Keep googlevideo.com away from ECS-less 1.1.1.1 / 1.0.0.1 in ordinary fallback waves.
+            remaining.removeIf(ep -> "cloudflare".equals(ep.providerGroup));
+        }
+
         for (int waveIdx = 0; waveIdx < maxWaves && !remaining.isEmpty(); waveIdx++) {
+            if (hardDeadlineAt > 0L && System.currentTimeMillis() >= hardDeadlineAt) break;
             List<Endpoint> wave = pickDiverseWave(remaining, waveWidth);
             for (Endpoint ep : wave) triedKeys.add(ep.key());
+            long wBudget = hardDeadlineAt > 0L
+                    ? Math.max(250L, Math.min(RACE_WAVE_DEADLINE_MS, hardDeadlineAt - System.currentTimeMillis()))
+                    : RACE_WAVE_DEADLINE_MS;
             byte[] raced = raceEndpointsWave(wave, wireQuery, sockProtector, fdProtector,
-                    RACE_WAVE_DEADLINE_MS, 0);
+                    wBudget, 0);
             if (raced != null && raced.length >= 12) {
                 putStaleWireIfPositive(wireQuery, raced, System.currentTimeMillis());
                 return raced;
@@ -1494,12 +1538,17 @@ public final class ColgramDohResolver {
         }
 
         // 3. Last-resort encrypted RFC 7858 DoT:853 (disabled in max-anonymity mode)
-        if (!ColgramConfig.isMaxAnonymityEnabled()) {
+        if (!ColgramConfig.isMaxAnonymityEnabled()
+                && (hardDeadlineAt <= 0L || System.currentTimeMillis() < hardDeadlineAt)) {
             Endpoint[] ruFallbacks = {EMERGENCY_RU_DOT, EMERGENCY_RU_DOT_SECONDARY};
             for (Endpoint ruDot : ruFallbacks) {
+                if (hardDeadlineAt > 0L && System.currentTimeMillis() >= hardDeadlineAt) break;
                 if (triedKeys.contains(ruDot.key())) continue;
                 try {
-                    long dotDeadline = System.currentTimeMillis() + 2600L;
+                    long dotBudget = hardDeadlineAt > 0L
+                            ? Math.max(250L, Math.min(2600L, hardDeadlineAt - System.currentTimeMillis()))
+                            : 2600L;
+                    long dotDeadline = System.currentTimeMillis() + dotBudget;
                     byte[] ruReply = queryWire(ruDot, wireQuery, sockProtector, fdProtector, dotDeadline, null);
                     if (ruReply != null && ruReply.length >= 12) {
                         lastResolver = ruDot.key();
@@ -1513,7 +1562,8 @@ public final class ColgramDohResolver {
         }
 
         // 4. Emergency plaintext UDP/53 disabled in strict/max-anonymity mode
-        if (!isStrictEncryptedDnsOnly()) {
+        if (!isStrictEncryptedDnsOnly()
+                && (hardDeadlineAt <= 0L || System.currentTimeMillis() < hardDeadlineAt)) {
             byte[] udpReply = queryEmergencyUdp(wireQuery, udpProtector);
             if (udpReply != null && udpReply.length >= 12) {
                 putStaleWireIfPositive(wireQuery, udpReply, System.currentTimeMillis());
@@ -1568,6 +1618,32 @@ public final class ColgramDohResolver {
             }
         }
         return googleWave;
+    }
+
+    /** Picks ECS-capable Google (8.8.8.8) and AdGuard (94.140.14.14) endpoints for googlevideo.com. */
+    static List<Endpoint> extractEcsCapableWave(List<Endpoint> remaining, int maxCount) {
+        List<Endpoint> wave = new ArrayList<>(maxCount);
+        String[] groups = {"google", "adguard"};
+        for (String group : groups) {
+            java.util.Iterator<Endpoint> it = remaining.iterator();
+            while (it.hasNext() && wave.size() < maxCount) {
+                Endpoint ep = it.next();
+                if (group.equals(ep.providerGroup)) {
+                    wave.add(ep);
+                    it.remove();
+                    break;
+                }
+            }
+        }
+        java.util.Iterator<Endpoint> it = remaining.iterator();
+        while (it.hasNext() && wave.size() < maxCount) {
+            Endpoint ep = it.next();
+            if ("google".equals(ep.providerGroup) || "adguard".equals(ep.providerGroup)) {
+                wave.add(ep);
+                it.remove();
+            }
+        }
+        return wave;
     }
 
     private static List<Endpoint> buildHealthyCandidates(Endpoint exclude, long now, boolean ignoreCut) {
@@ -1908,6 +1984,7 @@ public final class ColgramDohResolver {
             return null;
         }
 
+        boolean googleVideo = isGoogleVideoHost(hostname);
         boolean preferGoogleEcs = prefersEcsDns(hostname);
         boolean isProtected = (protector != null || fdProtector != null
                 || ColgramDpiBypass.activeSystemDpiVpn() != null);
@@ -1939,9 +2016,12 @@ public final class ColgramDohResolver {
             // 1. Fast path: pinned last-working endpoint with bounded budget (skip non-ECS pinned for YouTube/media)
             Endpoint pinned = lastWorkingEndpoint;
             Endpoint pinnedTried = null;
+            boolean pinnedAllowed = !preferGoogleEcs
+                    || (pinned != null && "google".equals(pinned.providerGroup))
+                    || (googleVideo && pinned != null && "adguard".equals(pinned.providerGroup));
             if (pinned != null && (ignoreCut || !isCut(pinned.key(), now))
                     && (allowIpv6 || pinned.ip.indexOf(':') < 0)
-                    && (!preferGoogleEcs || "google".equals(pinned.providerGroup))) {
+                    && pinnedAllowed) {
                 pinnedTried = pinned;
                 try {
                     long fastDeadline = System.currentTimeMillis() + (cellularNetwork ? 3_800L : 2_500L);
@@ -1994,7 +2074,9 @@ public final class ColgramDohResolver {
                 }
             }
             if (preferGoogleEcs) {
-                List<Endpoint> ecsWave = extractGoogleWave(remaining, 3);
+                List<Endpoint> ecsWave = googleVideo
+                        ? extractEcsCapableWave(remaining, 3)
+                        : extractGoogleWave(remaining, 3);
                 if (!ecsWave.isEmpty()) {
                     for (Endpoint ep : ecsWave) {
                         triedKeys.add(ep.key());
@@ -2013,6 +2095,9 @@ public final class ColgramDohResolver {
                         }
                     }
                 }
+            }
+            if (googleVideo) {
+                remaining.removeIf(ep -> "cloudflare".equals(ep.providerGroup));
             }
             for (int waveIdx = 0; waveIdx < 3 && !remaining.isEmpty(); waveIdx++) {
                 List<Endpoint> wave = pickDiverseWave(remaining, 3);

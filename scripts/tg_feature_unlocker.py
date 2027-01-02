@@ -852,15 +852,22 @@ def _builtin_patch_file_eol(filepath: str, target: str, replacement: str, descri
     return True
 
 
+def _rule_severity(rule: Dict[str, Any]) -> str:
+    raw = str(rule.get("severity") or "required").strip().lower()
+    return "optional" if raw == "optional" else "required"
+
+
 def inspect_auto_unlock_rules(repo_path: str, manifest: Dict[str, Any]) -> Dict[str, List[str]]:
     already_unlocked: List[str] = []
     ready_to_apply: List[str] = []
     missing_anchor: List[str] = []
+    optional_missing_anchor: List[str] = []
     denied_refused: List[str] = []
     for rule in manifest.get("auto_unlock_rules") or []:
         if not isinstance(rule, dict) or not rule.get("enabled", True):
             continue
         rid = str(rule.get("id") or "unnamed")
+        target_missing = optional_missing_anchor if _rule_severity(rule) == "optional" else missing_anchor
         deny_reason = _rule_denylist_reason(rule, manifest)
         srv_reason = _server_registry_block_reason(rule, manifest)
         if deny_reason or srv_reason:
@@ -868,12 +875,12 @@ def inspect_auto_unlock_rules(repo_path: str, manifest: Dict[str, Any]) -> Dict[
             continue
         fpath = os.path.join(repo_path, str(rule.get("rel_path") or "").replace("/", os.sep))
         if not os.path.isfile(fpath):
-            missing_anchor.append(f"{rid} (missing file)")
+            target_missing.append(f"{rid} (missing file)")
             continue
         content = Path(fpath).read_text(encoding="utf-8", errors="ignore").replace("\r\n", "\n")
         hunks = _iter_rule_hunks(rule)
         if not hunks:
-            missing_anchor.append(f"{rid} (no hunks)")
+            target_missing.append(f"{rid} (no hunks)")
             continue
         states: List[str] = []
         for h in hunks:
@@ -889,13 +896,14 @@ def inspect_auto_unlock_rules(repo_path: str, manifest: Dict[str, Any]) -> Dict[
         if all(s == "applied" for s in states):
             already_unlocked.append(rid)
         elif "missing" in states:
-            missing_anchor.append(rid)
+            target_missing.append(rid)
         else:
             ready_to_apply.append(rid)
     return {
         "already_unlocked": already_unlocked,
         "ready_to_apply": ready_to_apply,
         "missing_anchor": missing_anchor,
+        "optional_missing_anchor": optional_missing_anchor,
         "denied_refused": denied_refused,
     }
 
@@ -916,6 +924,7 @@ def apply_auto_unlocks(
     applied: List[str] = []
     already_applied: List[str] = []
     missed: List[str] = []
+    optional_missed: List[str] = []
     denied_refused: List[str] = []
 
     for rule in manifest.get("auto_unlock_rules") or []:
@@ -924,6 +933,7 @@ def apply_auto_unlocks(
         rid = str(rule.get("id") or "unnamed")
         rel_path = str(rule.get("rel_path") or "")
         desc = str(rule.get("description") or f"tg_feature_unlocker:{rid}")
+        target_missed = optional_missed if _rule_severity(rule) == "optional" else missed
 
         deny_reason = _rule_denylist_reason(rule, manifest)
         if deny_reason:
@@ -936,12 +946,12 @@ def apply_auto_unlocks(
 
         fpath = os.path.join(repo_path, rel_path.replace("/", os.sep))
         if not os.path.isfile(fpath):
-            missed.append(f"{rid} (missing file: {rel_path})")
+            target_missed.append(f"{rid} (missing file: {rel_path})")
             continue
 
         hunks = _iter_rule_hunks(rule)
         if not hunks:
-            missed.append(f"{rid} (empty hunks)")
+            target_missed.append(f"{rid} (empty hunks)")
             continue
 
         content = Path(fpath).read_text(encoding="utf-8", errors="ignore").replace("\r\n", "\n")
@@ -962,7 +972,7 @@ def apply_auto_unlocks(
                 break
 
         if not valid_all:
-            missed.append(rid)
+            target_missed.append(rid)
             continue
 
         if all(state == "already" for _h, state in hunk_plan):
@@ -981,7 +991,7 @@ def apply_auto_unlocks(
         if rule_ok:
             applied.append(rid)
         else:
-            missed.append(rid)
+            target_missed.append(rid)
 
     return {
         "manifest_path": os.path.abspath(mpath),
@@ -989,6 +999,7 @@ def apply_auto_unlocks(
         "applied": applied,
         "already_applied": already_applied,
         "missed": missed,
+        "optional_missed": optional_missed,
         "denied_refused": denied_refused,
         "ok": not missed and not denied_refused,
     }
@@ -1061,6 +1072,8 @@ def format_markdown_report(report: Dict[str, Any]) -> str:
             ))
         if rs.get("missing_anchor"):
             lines.append(f"- **Missing auto-unlock anchors:** {', '.join(f'`{x}`' for x in rs['missing_anchor'])}")
+        if rs.get("optional_missing_anchor"):
+            lines.append(f"- **Optional missing auto-unlock anchors (warning):** {', '.join(f'`{x}`' for x in rs['optional_missing_anchor'])}")
         if rs.get("denied_refused"):
             lines.append(f"- **Refused (denylist/server-enforced):** {', '.join(f'`{x}`' for x in rs['denied_refused'])}")
     elif "applied" in report:
@@ -1068,6 +1081,7 @@ def format_markdown_report(report: Dict[str, Any]) -> str:
             f"- **Auto-unlock apply:** `{len(report['applied'])}` applied / "
             f"`{len(report['already_applied'])}` already applied / "
             f"`{len(report['missed'])}` missed / "
+            f"`{len(report.get('optional_missed') or [])}` optional missed / "
             f"`{len(report['denied_refused'])}` refused"
         )
     else:
