@@ -534,6 +534,277 @@ def _patch_message_seen_view(repo_path: str, eol_patch_fn=None) -> bool:
         eol_patch_fn=eol_patch_fn,
     )
 
+    # 6. CG88: Import UserObject for reliable name/@username fallback in MessageSeenView
+    changed |= _patch_variants(
+        path,
+        [
+            "import org.telegram.messenger.UserConfig;\n",
+        ],
+        "import org.telegram.messenger.UserConfig;\nimport org.telegram.messenger.UserObject;\n",
+        "MessageSeenView.java import UserObject (CG88)",
+        marker="import org.telegram.messenger.UserObject;",
+        eol_patch_fn=eol_patch_fn,
+    )
+
+    # 7. CG88: Fix titleView width collapse & gradient hardware-layer blanking inside popup swipe-back
+    changed |= _patch_variants(
+        path,
+        [
+            (
+                "        titleView.setVisibility(View.VISIBLE);\n"
+                "        titleView.getLayoutParams().width = getMeasuredWidth() - AndroidUtilities.dp(40);\n"
+                "        ignoreLayout = false;"
+            ),
+        ],
+        (
+            "        // COLGRAM_CG88_SEEN_TITLE_FIX = 1\n"
+            "        titleView.setVisibility(View.VISIBLE);\n"
+            "        titleView.setEllipsizeByGradient(false);\n"
+            "        titleView.setAlpha(1f);\n"
+            "        titleView.getLayoutParams().width = Math.max(AndroidUtilities.dp(120), getMeasuredWidth() - AndroidUtilities.dp(40));\n"
+            "        ignoreLayout = false;"
+        ),
+        "MessageSeenView.onMeasure clamp titleView width >= 120dp and disable gradient layer (CG88)",
+        marker="COLGRAM_CG88_SEEN_TITLE_FIX = 1",
+        eol_patch_fn=eol_patch_fn,
+    )
+
+    # 8. CG88: Robust single-viewer display name resolution in updateView()
+    changed |= _patch_variants(
+        path,
+        [
+            (
+                "        if (peerIds.size() == 1 && users.get(0) != null) {\n"
+                "            titleView.setText(ContactsController.formatName(users.get(0)));\n"
+                "        } else {"
+            ),
+        ],
+        (
+            "        // COLGRAM_CG88_SEEN_SINGLE_NAME = 1\n"
+            "        if (peerIds.size() == 1 && users.get(0) != null) {\n"
+            "            TLObject cgSingle = users.get(0);\n"
+            "            String cgSingleName = \"\";\n"
+            "            if (cgSingle instanceof TLRPC.User) {\n"
+            "                TLRPC.User cgU = (TLRPC.User) cgSingle;\n"
+            "                cgSingleName = UserObject.getUserName(cgU);\n"
+            "                if (TextUtils.isEmpty(cgSingleName)) {\n"
+            "                    String cgUn = UserObject.getPublicUsername(cgU);\n"
+            "                    if (!TextUtils.isEmpty(cgUn)) {\n"
+            "                        cgSingleName = \"@\" + cgUn;\n"
+            "                    }\n"
+            "                }\n"
+            "                if (TextUtils.isEmpty(cgSingleName)) {\n"
+            "                    cgSingleName = ContactsController.formatName(cgU);\n"
+            "                }\n"
+            "                if (TextUtils.isEmpty(cgSingleName)) {\n"
+            "                    cgSingleName = \"Пользователь #\" + cgU.id;\n"
+            "                }\n"
+            "            } else if (cgSingle instanceof TLRPC.Chat) {\n"
+            "                TLRPC.Chat cgC = (TLRPC.Chat) cgSingle;\n"
+            "                cgSingleName = cgC.title != null ? cgC.title.trim() : \"\";\n"
+            "                if (TextUtils.isEmpty(cgSingleName)) {\n"
+            "                    cgSingleName = ContactsController.formatName(cgC);\n"
+            "                }\n"
+            "                if (TextUtils.isEmpty(cgSingleName)) {\n"
+            "                    cgSingleName = \"Чат #\" + cgC.id;\n"
+            "                }\n"
+            "            } else {\n"
+            "                cgSingleName = ContactsController.formatName(cgSingle);\n"
+            "            }\n"
+            "            titleView.setText(cgSingleName);\n"
+            "        } else {"
+        ),
+        "MessageSeenView.updateView resolve single viewer name with username/id fallback (CG88)",
+        marker="COLGRAM_CG88_SEEN_SINGLE_NAME = 1",
+        eol_patch_fn=eol_patch_fn,
+    )
+
+    # 9. CG88: Enforce minimum listView width during ChatScrimPopupContainerLayout UNSPECIFIED pre-measure
+    changed |= _patch_variants(
+        path,
+        [
+            (
+                "                super.onMeasure(widthSpec, MeasureSpec.makeMeasureSpec(listViewTotalHeight, MeasureSpec.EXACTLY));\n"
+                "            }\n"
+                "        };\n"
+                "        listView.setLayoutManager(new LinearLayoutManager(getContext()));"
+            ),
+        ],
+        (
+            "                // COLGRAM_CG88_SEEN_LIST_MINW = 1\n"
+            "                int cgWMode = MeasureSpec.getMode(widthSpec);\n"
+            "                int cgWSize = MeasureSpec.getSize(widthSpec);\n"
+            "                int cgMinW = AndroidUtilities.dp(220);\n"
+            "                if (cgWMode == MeasureSpec.UNSPECIFIED || cgWSize < AndroidUtilities.dp(160)) {\n"
+            "                    widthSpec = MeasureSpec.makeMeasureSpec(Math.max(cgMinW, cgWSize), cgWMode == MeasureSpec.UNSPECIFIED ? MeasureSpec.AT_MOST : MeasureSpec.EXACTLY);\n"
+            "                }\n"
+            "                super.onMeasure(widthSpec, MeasureSpec.makeMeasureSpec(listViewTotalHeight, MeasureSpec.EXACTLY));\n"
+            "            }\n"
+            "        };\n"
+            "        listView.setLayoutManager(new LinearLayoutManager(getContext()));"
+        ),
+        "MessageSeenView.createListView enforce min width on UNSPECIFIED measure (CG88)",
+        marker="COLGRAM_CG88_SEEN_LIST_MINW = 1",
+        eol_patch_fn=eol_patch_fn,
+    )
+
+    # 10. CG88: UserCell MATCH_PARENT name/read width, disable hardware gradient clip, outside badge & min width
+    changed |= _patch_variants(
+        path,
+        [
+            (
+                "            nameView = new SimpleTextView(context);\n"
+                "            nameView.setTextSize(16);\n"
+                "            nameView.setEllipsizeByGradient(!LocaleController.isRTL);\n"
+                "            nameView.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);\n"
+                "            ThemeBind.textColor(nameView, Theme.key_actionBarDefaultSubmenuItem, resourcesProvider);\n"
+                "            nameView.setGravity(LocaleController.isRTL ? Gravity.RIGHT : Gravity.LEFT);\n"
+                "\n"
+                "            statusBadgeComponent = new StatusBadgeComponent(this);\n"
+                "            nameView.setDrawablePadding(AndroidUtilities.dp(3));\n"
+                "\n"
+                "            readView = new TextView(context);\n"
+                "            readView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13);\n"
+                "            readView.setLines(1);\n"
+                "            readView.setEllipsize(TextUtils.TruncateAt.END);\n"
+                "            readView.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);\n"
+                "            ThemeBind.textColor(readView, Theme.key_windowBackgroundWhiteGrayText, resourcesProvider);\n"
+                "            readView.setGravity(LocaleController.isRTL ? Gravity.RIGHT : Gravity.LEFT);\n"
+                "\n"
+                "            if (LocaleController.isRTL) {\n"
+                "                addView(avatarImageView, LayoutHelper.createFrame(34, 34, Gravity.RIGHT | Gravity.CENTER_VERTICAL, 0, 0, 10, 0));\n"
+                "                addView(nameView, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, Gravity.RIGHT | Gravity.TOP, 8, 5.33f, 55, 0));\n"
+                "                addView(readView, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, Gravity.RIGHT | Gravity.TOP, 13, 19, 55, 0));\n"
+                "            } else {\n"
+                "                addView(avatarImageView, LayoutHelper.createFrame(34, 34, Gravity.LEFT | Gravity.CENTER_VERTICAL, 10f, 0, 0, 0));\n"
+                "                addView(nameView, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, Gravity.LEFT | Gravity.TOP, 55, 5.33f, 8, 0));\n"
+                "                addView(readView, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, Gravity.LEFT | Gravity.TOP, 55, 19, 13, 0));\n"
+                "            }\n"
+                "        }\n"
+                "\n"
+                "        @Override\n"
+                "        protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {\n"
+                "            super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(AndroidUtilities.dp(48), View.MeasureSpec.EXACTLY));\n"
+                "        }"
+            ),
+        ],
+        (
+            "            // COLGRAM_CG88_SEEN_NAMES_FIX = 1\n"
+            "            setMinimumWidth(AndroidUtilities.dp(220));\n"
+            "            nameView = new SimpleTextView(context);\n"
+            "            nameView.setTextSize(16);\n"
+            "            nameView.setEllipsizeByGradient(false);\n"
+            "            nameView.setRightDrawableOutside(true);\n"
+            "            nameView.setRightPadding(AndroidUtilities.dp(4));\n"
+            "            nameView.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);\n"
+            "            ThemeBind.textColor(nameView, Theme.key_actionBarDefaultSubmenuItem, resourcesProvider);\n"
+            "            nameView.setGravity(LocaleController.isRTL ? Gravity.RIGHT : Gravity.LEFT);\n"
+            "\n"
+            "            statusBadgeComponent = new StatusBadgeComponent(this);\n"
+            "            nameView.setDrawablePadding(AndroidUtilities.dp(3));\n"
+            "\n"
+            "            readView = new TextView(context);\n"
+            "            readView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13);\n"
+            "            readView.setLines(1);\n"
+            "            readView.setEllipsize(TextUtils.TruncateAt.END);\n"
+            "            readView.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);\n"
+            "            ThemeBind.textColor(readView, Theme.key_windowBackgroundWhiteGrayText, resourcesProvider);\n"
+            "            readView.setGravity(LocaleController.isRTL ? Gravity.RIGHT : Gravity.LEFT);\n"
+            "\n"
+            "            if (LocaleController.isRTL) {\n"
+            "                addView(avatarImageView, LayoutHelper.createFrame(34, 34, Gravity.RIGHT | Gravity.CENTER_VERTICAL, 0, 0, 10, 0));\n"
+            "                addView(nameView, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.RIGHT | Gravity.TOP, 8, 5.33f, 55, 0));\n"
+            "                addView(readView, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.RIGHT | Gravity.TOP, 13, 19, 55, 0));\n"
+            "            } else {\n"
+            "                addView(avatarImageView, LayoutHelper.createFrame(34, 34, Gravity.LEFT | Gravity.CENTER_VERTICAL, 10f, 0, 0, 0));\n"
+            "                addView(nameView, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.LEFT | Gravity.TOP, 55, 5.33f, 8, 0));\n"
+            "                addView(readView, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.LEFT | Gravity.TOP, 55, 19, 13, 0));\n"
+            "            }\n"
+            "        }\n"
+            "\n"
+            "        @Override\n"
+            "        protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {\n"
+            "            int cgWMode = MeasureSpec.getMode(widthMeasureSpec);\n"
+            "            int cgWSize = MeasureSpec.getSize(widthMeasureSpec);\n"
+            "            int cgMinW = AndroidUtilities.dp(220);\n"
+            "            if (cgWMode == MeasureSpec.UNSPECIFIED || cgWSize < AndroidUtilities.dp(160)) {\n"
+            "                widthMeasureSpec = MeasureSpec.makeMeasureSpec(Math.max(cgMinW, cgWSize), MeasureSpec.EXACTLY);\n"
+            "            }\n"
+            "            super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(AndroidUtilities.dp(48), View.MeasureSpec.EXACTLY));\n"
+            "        }"
+        ),
+        "MessageSeenView.UserCell fix width collapse, gradient layer, outside badge & min width (CG88)",
+        marker="COLGRAM_CG88_SEEN_NAMES_FIX = 1",
+        eol_patch_fn=eol_patch_fn,
+    )
+
+    # 11. CG88: UserCell.setUser robust display name fallback + visibility/alpha/color guard
+    changed |= _patch_variants(
+        path,
+        [
+            (
+                "            if (object != null) {\n"
+                "                avatarDrawable.setInfo(currentAccount, object);\n"
+                "                ImageLocation imageLocation = ImageLocation.getForUserOrChat(currentAccount, object, ImageLocation.TYPE_SMALL);\n"
+                "                avatarImageView.setImage(imageLocation, \"50_50\", avatarDrawable, object);\n"
+                "                nameView.setText(ContactsController.formatName(object));\n"
+                "            }"
+            ),
+        ],
+        (
+            "            // COLGRAM_CG88_USERCELL_SETUSER_FIX = 1\n"
+            "            if (object != null) {\n"
+            "                avatarDrawable.setInfo(currentAccount, object);\n"
+            "                ImageLocation imageLocation = ImageLocation.getForUserOrChat(currentAccount, object, ImageLocation.TYPE_SMALL);\n"
+            "                avatarImageView.setImage(imageLocation, \"50_50\", avatarDrawable, object);\n"
+            "                String cgDisplayName = \"\";\n"
+            "                if (object instanceof TLRPC.User) {\n"
+            "                    TLRPC.User cgU = (TLRPC.User) object;\n"
+            "                    cgDisplayName = UserObject.getUserName(cgU);\n"
+            "                    if (TextUtils.isEmpty(cgDisplayName)) {\n"
+            "                        String cgUn = UserObject.getPublicUsername(cgU);\n"
+            "                        if (!TextUtils.isEmpty(cgUn)) {\n"
+            "                            cgDisplayName = \"@\" + cgUn;\n"
+            "                        }\n"
+            "                    }\n"
+            "                    if (TextUtils.isEmpty(cgDisplayName)) {\n"
+            "                        cgDisplayName = ContactsController.formatName(cgU);\n"
+            "                    }\n"
+            "                    if (TextUtils.isEmpty(cgDisplayName)) {\n"
+            "                        cgDisplayName = \"Пользователь #\" + cgU.id;\n"
+            "                    }\n"
+            "                } else if (object instanceof TLRPC.Chat) {\n"
+            "                    TLRPC.Chat cgC = (TLRPC.Chat) object;\n"
+            "                    cgDisplayName = cgC.title != null ? cgC.title.trim() : \"\";\n"
+            "                    if (TextUtils.isEmpty(cgDisplayName)) {\n"
+            "                        cgDisplayName = ContactsController.formatName(cgC);\n"
+            "                    }\n"
+            "                    if (TextUtils.isEmpty(cgDisplayName)) {\n"
+            "                        cgDisplayName = \"Чат #\" + cgC.id;\n"
+            "                    }\n"
+            "                } else {\n"
+            "                    cgDisplayName = ContactsController.formatName(object);\n"
+            "                }\n"
+            "                int cgNameColor = Theme.getColor(Theme.key_actionBarDefaultSubmenuItem, resourcesProvider);\n"
+            "                if ((cgNameColor >>> 24) == 0) {\n"
+            "                    cgNameColor = Theme.getColor(Theme.key_dialogTextBlack, resourcesProvider);\n"
+            "                    if ((cgNameColor >>> 24) == 0) {\n"
+            "                        cgNameColor = 0xFFFFFFFF;\n"
+            "                    }\n"
+            "                    nameView.setTextColor(cgNameColor);\n"
+            "                }\n"
+            "                nameView.setVisibility(VISIBLE);\n"
+            "                nameView.setAlpha(1f);\n"
+            "                nameView.setText(cgDisplayName);\n"
+            "                nameView.requestLayout();\n"
+            "                nameView.invalidate();\n"
+            "            }"
+        ),
+        "MessageSeenView.UserCell.setUser robust name fallback and visibility/color guard (CG88)",
+        marker="COLGRAM_CG88_USERCELL_SETUSER_FIX = 1",
+        eol_patch_fn=eol_patch_fn,
+    )
+
     return changed
 
 
@@ -715,6 +986,39 @@ def _patch_chat_activity_seen_and_menu(repo_path: str, eol_patch_fn=None) -> boo
         eol_patch_fn=eol_patch_fn,
     )
 
+    # 3. CG88: Enforce min width >= 240dp on showMessageSeen swipe-back container so UserCell never collapses
+    changed |= _patch_variants(
+        path,
+        [
+            (
+                "                    LinearLayout linearLayout = new LinearLayout(contentView.getContext());\n"
+                "                    ThemeBind.clear(linearLayout);\n"
+                "                    linearLayout.setOrientation(LinearLayout.VERTICAL);"
+            ),
+        ],
+        (
+            "                    // COLGRAM_CG88_SEEN_SWIPEBACK_MINW = 1\n"
+            "                    LinearLayout linearLayout = new LinearLayout(contentView.getContext()) {\n"
+            "                        @Override\n"
+            "                        protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {\n"
+            "                            int cgWMode = MeasureSpec.getMode(widthMeasureSpec);\n"
+            "                            int cgWSize = MeasureSpec.getSize(widthMeasureSpec);\n"
+            "                            int cgMinW = AndroidUtilities.dp(240);\n"
+            "                            if (cgWMode == MeasureSpec.UNSPECIFIED || cgWSize < AndroidUtilities.dp(220)) {\n"
+            "                                widthMeasureSpec = MeasureSpec.makeMeasureSpec(Math.max(cgMinW, cgWSize), cgWMode == MeasureSpec.UNSPECIFIED ? MeasureSpec.AT_MOST : MeasureSpec.EXACTLY);\n"
+            "                            }\n"
+            "                            super.onMeasure(widthMeasureSpec, heightMeasureSpec);\n"
+            "                        }\n"
+            "                    };\n"
+            "                    linearLayout.setMinimumWidth(AndroidUtilities.dp(240));\n"
+            "                    ThemeBind.clear(linearLayout);\n"
+            "                    linearLayout.setOrientation(LinearLayout.VERTICAL);"
+        ),
+        "ChatActivity.java enforce min width 240dp on MessageSeenView swipeback container (CG88)",
+        marker="COLGRAM_CG88_SEEN_SWIPEBACK_MINW = 1",
+        eol_patch_fn=eol_patch_fn,
+    )
+
     return changed
 
 
@@ -856,10 +1160,70 @@ def _patch_settings_cells_alignment(repo_path: str, eol_patch_fn=None) -> bool:
     return changed
 
 
+def _patch_item_menu_seen_views(repo_path: str, eol_patch_fn=None) -> bool:
+    ui_dir = os.path.join(repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui")
+    changed = False
+    for fname in ("PollItemMenu.java", "TodoItemMenu.java"):
+        fpath = os.path.join(ui_dir, fname)
+        if not os.path.isfile(fpath):
+            continue
+        changed |= _patch_variants(
+            fpath,
+            [
+                "            messageSeenView = new MessageSeenView(getContext(), chatActivity.getCurrentAccount(), message, chatActivity.currentChat);",
+            ],
+            (
+                "            // COLGRAM_CG88_ITEMMENU_SEEN_FIX = 1\n"
+                "            messageSeenView = new MessageSeenView(getContext(), chatActivity.getCurrentAccount(), message, chatActivity.currentChat, resourcesProvider);"
+            ),
+            f"{fname} pass resourcesProvider to MessageSeenView (CG88)",
+            marker="COLGRAM_CG88_ITEMMENU_SEEN_FIX = 1",
+            eol_patch_fn=eol_patch_fn,
+        )
+        changed |= _patch_variants(
+            fpath,
+            [
+                (
+                    "            LinearLayout linearLayout = new LinearLayout(getContext());\n"
+                    "            ThemeBind.backgroundColor(linearLayout, Theme.key_actionBarDefaultSubmenuBackground, resourcesProvider);\n"
+                    "            linearLayout.setOrientation(LinearLayout.VERTICAL);"
+                ),
+                (
+                    "            LinearLayout linearLayout = new LinearLayout(getContext());\n"
+                    "            linearLayout.setBackgroundColor(Theme.getColor(Theme.key_actionBarDefaultSubmenuBackground, resourcesProvider));\n"
+                    "            linearLayout.setOrientation(LinearLayout.VERTICAL);"
+                ),
+            ],
+            (
+                "            // COLGRAM_CG88_ITEMMENU_SEEN_MINW = 1\n"
+                "            LinearLayout linearLayout = new LinearLayout(getContext()) {\n"
+                "                @Override\n"
+                "                protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {\n"
+                "                    int cgWMode = MeasureSpec.getMode(widthMeasureSpec);\n"
+                "                    int cgWSize = MeasureSpec.getSize(widthMeasureSpec);\n"
+                "                    int cgMinW = AndroidUtilities.dp(240);\n"
+                "                    if (cgWMode == MeasureSpec.UNSPECIFIED || cgWSize < AndroidUtilities.dp(220)) {\n"
+                "                        widthMeasureSpec = MeasureSpec.makeMeasureSpec(Math.max(cgMinW, cgWSize), cgWMode == MeasureSpec.UNSPECIFIED ? MeasureSpec.AT_MOST : MeasureSpec.EXACTLY);\n"
+                "                    }\n"
+                "                    super.onMeasure(widthMeasureSpec, heightMeasureSpec);\n"
+                "                }\n"
+                "            };\n"
+                "            linearLayout.setMinimumWidth(AndroidUtilities.dp(240));\n"
+                "            ThemeBind.backgroundColor(linearLayout, Theme.key_actionBarDefaultSubmenuBackground, resourcesProvider);\n"
+                "            linearLayout.setOrientation(LinearLayout.VERTICAL);"
+            ),
+            f"{fname} enforce min width 240dp on MessageSeenView container (CG88)",
+            marker="COLGRAM_CG88_ITEMMENU_SEEN_MINW = 1",
+            eol_patch_fn=eol_patch_fn,
+        )
+    return changed
+
+
 def apply_cg36_tg_menus_patches(repo_path: str, eol_patch_fn=None) -> bool:
     changed = False
     changed |= _patch_message_seen_view(repo_path, eol_patch_fn=eol_patch_fn)
     changed |= _patch_chat_activity_seen_and_menu(repo_path, eol_patch_fn=eol_patch_fn)
+    changed |= _patch_item_menu_seen_views(repo_path, eol_patch_fn=eol_patch_fn)
     changed |= _patch_settings_cells_alignment(repo_path, eol_patch_fn=eol_patch_fn)
     return changed
 

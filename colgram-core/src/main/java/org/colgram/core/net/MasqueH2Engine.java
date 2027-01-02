@@ -3829,6 +3829,19 @@ public final class MasqueH2Engine {
                 return h.contains("-1.") || h.contains("cdn");
             }
             if (h.contains("telegram-cdn.org") || h.contains("cdn")) return true;
+            if (h.equals("googlevideo.com") || h.endsWith(".googlevideo.com")
+                    || h.equals("ytimg.com") || h.endsWith(".ytimg.com")
+                    || h.equals("gvt1.com") || h.endsWith(".gvt1.com")
+                    || h.equals("ggpht.com") || h.endsWith(".ggpht.com")
+                    || h.equals("youtube.com") || h.endsWith(".youtube.com")
+                    || h.equals("youtu.be") || h.endsWith(".youtu.be")
+                    || h.equals("nflxvideo.net") || h.endsWith(".nflxvideo.net")
+                    || h.equals("ttvnw.net") || h.endsWith(".ttvnw.net")
+                    || h.equals("akamaized.net") || h.endsWith(".akamaized.net")
+                    || h.equals("fastly.net") || h.endsWith(".fastly.net")
+                    || h.equals("cloudfront.net") || h.endsWith(".cloudfront.net")) {
+                return true;
+            }
         }
         if (dstIp != null && (dstIp.length == 4 || dstIp.length == 16)) {
             String ip = MasqueTcpFlow.NetPacketCodec.formatIp(dstIp, 0, dstIp.length);

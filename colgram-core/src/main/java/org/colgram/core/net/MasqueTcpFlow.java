@@ -35,7 +35,7 @@ public final class MasqueTcpFlow {
     public static final int MAX_TX_SEG_V6 = 1_208;
     public static final int WINDOW_SCALE_SHIFT = 7;
     public static final int RX_BUF_INITIAL = 65_536;
-    public static final int RX_BUF_MAX = 524_288;
+    public static final int RX_BUF_MAX = 1_048_576;
     public static final int RX_RING_POOL_CAP = 8;
     public static final long MAX_TX_IN_FLIGHT = 262_144L;
     public static final long BULK_SMALL_WINDOW_THRESHOLD = 131_072L;
@@ -72,7 +72,7 @@ public final class MasqueTcpFlow {
     private static final ConcurrentLinkedQueue<byte[]> RX_RING_POOL = new ConcurrentLinkedQueue<>();
     private static final AtomicInteger POOLED_RX_RING_COUNT = new AtomicInteger(0);
     static final int TX_SLAB_BYTES = 1_500;
-    static final int TX_SLAB_POOL_CAP = 128;
+    static final int TX_SLAB_POOL_CAP = 512;
     private static final ConcurrentLinkedQueue<byte[]> TX_SLAB_POOL = new ConcurrentLinkedQueue<>();
     private static final AtomicInteger POOLED_TX_SLAB_COUNT = new AtomicInteger(0);
 
@@ -230,6 +230,7 @@ public final class MasqueTcpFlow {
     private int peerTsVal;
     private boolean hasPeerTs;
     private boolean peerHasWndScale;
+    private boolean peerSackPermitted;
     private int peerWndScale = 1;
     private long peerAdvWnd = 65_535L;
     private int dupAckCount;
@@ -1275,10 +1276,6 @@ public final class MasqueTcpFlow {
         if (rxCount == 0) {
             rxHead = 0;
             rxTail = 0;
-            if (rxRing.length > RX_BUF_INITIAL) {
-                shrinkOut[0] = rxRing;
-                rxRing = null;
-            }
         }
         return toRead;
     }
@@ -1327,6 +1324,8 @@ public final class MasqueTcpFlow {
             if (kind == 8 && optLen >= 10) {
                 peerTsVal = (int) NetPacketCodec.readUint32(buf, i + 2);
                 hasPeerTs = true;
+            } else if (isSyn && kind == 4 && optLen == 2) {
+                peerSackPermitted = true;
             } else if (isSyn && kind == 3 && optLen >= 3) {
                 int shift = Math.min(14, buf[i + 2] & 0xFF);
                 peerHasWndScale = true;
@@ -1371,7 +1370,35 @@ public final class MasqueTcpFlow {
     private byte[] buildSegmentLocked(long seq, byte[] payload, int payOff, int payLen,
                                       int flags, boolean synPkt, long nowMs, byte[] targetBuf) {
         int tsNow = (int) Math.max(1L, nowMs);
-        int optLen = synPkt ? 20 : (hasPeerTs ? 12 : 0);
+        int sackCount = 0;
+        long[] sackLeft = null;
+        long[] sackRight = null;
+        if (!synPkt && payLen == 0 && (flags & FLAG_ACK) != 0 && peerSackPermitted && !rxOoo.isEmpty()) {
+            ArrayList<OooSeg> sorted = new ArrayList<>(rxOoo);
+            sorted.sort((a, b) -> Integer.compare((int) (a.seq - rcvNxt), (int) (b.seq - rcvNxt)));
+            sackLeft = new long[3];
+            sackRight = new long[3];
+            for (int i = 0; i < sorted.size(); i++) {
+                OooSeg seg = sorted.get(i);
+                if (seg.data == null || seg.data.length == 0) continue;
+                int dist = (int) (seg.seq - rcvNxt);
+                if (dist <= 0) continue;
+                long sL = seg.seq & 0xFFFFFFFFL;
+                long sR = (seg.seq + seg.data.length) & 0xFFFFFFFFL;
+                if (sackCount > 0 && (int) (sackRight[sackCount - 1] - sL) >= 0) {
+                    if ((int) (sR - sackRight[sackCount - 1]) > 0) {
+                        sackRight[sackCount - 1] = sR;
+                    }
+                    continue;
+                }
+                if (sackCount >= 3) break;
+                sackLeft[sackCount] = sL;
+                sackRight[sackCount] = sR;
+                sackCount++;
+            }
+        }
+        int sackOptLen = sackCount > 0 ? (4 + sackCount * 8) : 0;
+        int optLen = synPkt ? 24 : ((hasPeerTs ? 12 : 0) + sackOptLen);
         int tcpLen = TCP_HDR_LEN + optLen + payLen;
         int ipTotal = ipHdrLen + tcpLen;
         byte[] pkt;
@@ -1449,14 +1476,33 @@ public final class MasqueTcpFlow {
             pkt[o + 11] = 0x0A;
             NetPacketCodec.putUint32(pkt, o + 12, tsNow);
             NetPacketCodec.putUint32(pkt, o + 16, 0L);
-        } else if (hasPeerTs) {
+            pkt[o + 20] = 0x01;
+            pkt[o + 21] = 0x01;
+            pkt[o + 22] = 0x04;
+            pkt[o + 23] = 0x02;
+        } else {
             int o = t + TCP_HDR_LEN;
-            pkt[o] = 0x01;
-            pkt[o + 1] = 0x01;
-            pkt[o + 2] = 0x08;
-            pkt[o + 3] = 0x0A;
-            NetPacketCodec.putUint32(pkt, o + 4, tsNow);
-            NetPacketCodec.putUint32(pkt, o + 8, peerTsVal);
+            if (hasPeerTs) {
+                pkt[o] = 0x01;
+                pkt[o + 1] = 0x01;
+                pkt[o + 2] = 0x08;
+                pkt[o + 3] = 0x0A;
+                NetPacketCodec.putUint32(pkt, o + 4, tsNow);
+                NetPacketCodec.putUint32(pkt, o + 8, peerTsVal);
+                o += 12;
+            }
+            if (sackCount > 0) {
+                pkt[o] = 0x01;
+                pkt[o + 1] = 0x01;
+                pkt[o + 2] = 0x05;
+                pkt[o + 3] = (byte) (2 + sackCount * 8);
+                o += 4;
+                for (int i = 0; i < sackCount; i++) {
+                    NetPacketCodec.putUint32(pkt, o, sackLeft[i]);
+                    NetPacketCodec.putUint32(pkt, o + 4, sackRight[i]);
+                    o += 8;
+                }
+            }
         }
 
         if (payLen > 0 && payload != null) {

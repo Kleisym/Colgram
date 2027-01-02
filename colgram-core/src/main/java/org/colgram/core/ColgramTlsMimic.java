@@ -687,8 +687,10 @@ public final class ColgramTlsMimic {
      */
     public static byte[] buildFakeWhitelistedClientHello(int targetLen, int variant) {
         String sni = ColgramPolymorphicStealth.pickBenignSni();
+        int cappedTarget = Math.min(1240, targetLen);
         if (targetLen >= 512) {
-            return ColgramPolymorphicStealth.buildPolymorphicTlsClientHello(sni);
+            byte[] poly = ColgramPolymorphicStealth.buildPolymorphicTlsClientHello(sni);
+            return padClientHelloRecordIfShort(poly, cappedTarget);
         }
         byte[] random = new byte[32];
         ColgramPolymorphicStealth.fillRandomBytes(random, 0, 32);
@@ -736,7 +738,51 @@ public final class ColgramTlsMimic {
         record[3] = (byte) ((hello.length >>> 8) & 0xFF);
         record[4] = (byte) (hello.length & 0xFF);
         System.arraycopy(hello, 0, record, 5, hello.length);
-        return record;
+        return padClientHelloRecordIfShort(record, Math.min(1240, targetLen));
+    }
+
+    /** Appends RFC 7685 padding extension (0x0015) to bring a single-record ClientHello up to targetLen (<=1240B). */
+    private static byte[] padClientHelloRecordIfShort(byte[] record, int targetLen) {
+        if (record == null || targetLen <= record.length + 3 || record.length < 44) return record;
+        if ((record[0] & 0xFF) != 0x16 || (record[1] & 0xFF) != 0x03 || (record[5] & 0xFF) != 0x01) {
+            return record;
+        }
+        int recLen = u16(record, 3);
+        if (5 + recLen != record.length) return record;
+        int pos = 5 + 4 + 2 + 32; // rec hdr + hs hdr + version + random
+        if (pos >= record.length) return record;
+        int sidLen = record[pos] & 0xFF;
+        pos += 1 + sidLen;
+        if (pos + 2 > record.length) return record;
+        int csLen = u16(record, pos);
+        pos += 2 + csLen;
+        if (pos >= record.length) return record;
+        int compLen = record[pos] & 0xFF;
+        pos += 1 + compLen;
+        if (pos + 2 > record.length) return record;
+        int extLenAt = pos;
+        int extLen = u16(record, extLenAt);
+        if (extLenAt + 2 + extLen != record.length) return record;
+        int padBodyLen = targetLen - record.length - 4;
+        if (padBodyLen < 0) return record;
+        byte[] out = new byte[record.length + 4 + padBodyLen];
+        System.arraycopy(record, 0, out, 0, record.length);
+        int p = record.length;
+        out[p] = 0x00;
+        out[p + 1] = 0x15;
+        out[p + 2] = (byte) ((padBodyLen >>> 8) & 0xFF);
+        out[p + 3] = (byte) (padBodyLen & 0xFF);
+        int newRecLen = recLen + 4 + padBodyLen;
+        int newHsLen = newRecLen - 4;
+        int newExtLen = extLen + 4 + padBodyLen;
+        out[3] = (byte) ((newRecLen >>> 8) & 0xFF);
+        out[4] = (byte) (newRecLen & 0xFF);
+        out[6] = (byte) ((newHsLen >>> 16) & 0xFF);
+        out[7] = (byte) ((newHsLen >>> 8) & 0xFF);
+        out[8] = (byte) (newHsLen & 0xFF);
+        out[extLenAt] = (byte) ((newExtLen >>> 8) & 0xFF);
+        out[extLenAt + 1] = (byte) (newExtLen & 0xFF);
+        return out;
     }
 
     /** True when upstream replied immediately with a fatal TLS Alert (e.g. decode_error / handshake_failure). */

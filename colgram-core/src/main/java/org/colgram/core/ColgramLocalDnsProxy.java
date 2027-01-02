@@ -58,7 +58,7 @@ final class ColgramLocalDnsProxy implements Closeable {
     static final int WIFI_MAX_POP_PROBES = 3;
     private static final int POP_TCP_PROBE_TIMEOUT_MS = 300;
     private static final long POP_RTT_POSITIVE_TTL_MS = 300_000L;
-    private static final long POP_RTT_NEGATIVE_TTL_MS = 30_000L;
+    private static final long POP_RTT_NEGATIVE_TTL_MS = 5L * 60_000L;
     private static final int MAX_RTT_CACHE_ENTRIES = 2048;
 
     private static final class RttCacheEntry {
@@ -714,6 +714,13 @@ final class ColgramLocalDnsProxy implements Closeable {
         int subEma = (subEx != null && subEx.rttMs > 0 && now < subEx.expiresAtMs)
                 ? ((subEx.rttMs * 3 + clamped) / 4) : clamped;
         tcpSubnetRttV4.put(subnet24, new RttCacheEntry(Math.max(1, subEma), now + POP_RTT_POSITIVE_TTL_MS));
+    }
+
+    static void recordPopStallFeedback(String ipv4Literal) {
+        int ip = parseIpv4ToBigEndianInt(ipv4Literal);
+        if (ip != 0) {
+            recordPopHealthFeedback(ip, 0, true);
+        }
     }
 
     static void recordPopRttForTest(String ipv4Literal, int rttMs) {

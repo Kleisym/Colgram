@@ -391,7 +391,7 @@ public final class ColgramNativeDesync {
         } catch (Throwable ignored) {
             addr = null;
         }
-        return new NativeSocket(handle, ipLiteral, addr, port);
+        return new NativeSocket(handle, ipLiteral, addr, port, safeMss, windowClamp);
     }
 
     /**
@@ -597,6 +597,10 @@ public final class ColgramNativeDesync {
         private final String remoteIp;
         private final InetAddress remoteAddr;
         private final int remotePort;
+        private final int mssClamp;
+        private final int windowClamp;
+        private volatile int sendBufBytes = 1048576;
+        private volatile int recvBufBytes = 1048576;
         private final AtomicBoolean closed = new AtomicBoolean(false);
         private volatile boolean inputShutdown = false;
         private volatile boolean outputShutdown = false;
@@ -608,12 +612,27 @@ public final class ColgramNativeDesync {
         private final OutputStream out;
 
         NativeSocket(long handle, String remoteIp, InetAddress remoteAddr, int remotePort) {
+            this(handle, remoteIp, remoteAddr, remotePort, 0, 0);
+        }
+
+        NativeSocket(long handle, String remoteIp, InetAddress remoteAddr, int remotePort,
+                     int mssClamp, int windowClamp) {
             this.handle = handle;
             this.remoteIp = remoteIp;
             this.remoteAddr = remoteAddr;
             this.remotePort = remotePort;
+            this.mssClamp = Math.max(0, mssClamp);
+            this.windowClamp = Math.max(0, windowClamp);
             this.in = new NativeInputStream();
             this.out = new NativeOutputStream();
+        }
+
+        public int getMssClamp() {
+            return mssClamp;
+        }
+
+        public int getWindowClamp() {
+            return windowClamp;
         }
 
         public String getRemoteIp() {
@@ -751,10 +770,28 @@ public final class ColgramNativeDesync {
         @Override public int getSoTimeout() { return this.soTimeoutMs; }
         @Override public void setTcpNoDelay(boolean on) { /* Always enabled in nativeConnect */ }
         @Override public boolean getTcpNoDelay() { return true; }
-        @Override public void setSendBufferSize(int size) { /* Managed by native kernel socket */ }
-        @Override public int getSendBufferSize() { return 131072; }
-        @Override public void setReceiveBufferSize(int size) { /* Managed by native kernel socket */ }
-        @Override public int getReceiveBufferSize() { return 131072; }
+        @Override public void setSendBufferSize(int size) {
+            if (size <= 0) return;
+            this.sendBufBytes = size;
+            if (!closed.get() && LOADED) {
+                try {
+                    nativeSetBufferSizes(handle, 0, size);
+                } catch (UnsatisfiedLinkError | NoSuchMethodError ignored) {
+                } catch (Throwable ignored) {}
+            }
+        }
+        @Override public int getSendBufferSize() { return this.sendBufBytes; }
+        @Override public void setReceiveBufferSize(int size) {
+            if (size <= 0) return;
+            this.recvBufBytes = size;
+            if (!closed.get() && LOADED) {
+                try {
+                    nativeSetBufferSizes(handle, size, 0);
+                } catch (UnsatisfiedLinkError | NoSuchMethodError ignored) {
+                } catch (Throwable ignored) {}
+            }
+        }
+        @Override public int getReceiveBufferSize() { return this.recvBufBytes; }
         @Override public void setKeepAlive(boolean on) { /* Always enabled in nativeConnect */ }
         @Override public boolean getKeepAlive() { return true; }
         @Override public void setOOBInline(boolean on) { this.oobInline = on; }
@@ -984,6 +1021,7 @@ public final class ColgramNativeDesync {
                                                   int mssClamp, int windowClamp,
                                                   FdProtector protector, long networkHandle);
     private static native boolean nativeProtectHandle(long handle, FdProtector protector);
+    private static native void nativeSetBufferSizes(long handle, int rcvBuf, int sndBuf);
     private static native void nativeUnclampWindow(long handle);
     private static native boolean nativeIsSocketIdleClean(long handle);
     private static native boolean nativeIsTcpStalled(long handle);

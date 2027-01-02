@@ -244,9 +244,9 @@ public final class ColgramCoreRegressionTest {
                 "YouTube/googlevideo cellular plan uses CG86 GGC-safe Wave 1/2 ordering");
         int[] wifiPlan = ColgramDpiBypass.buildReplayPlan("example.com", false, true, 10);
         check(wifiPlan.length == 10 && wifiPlan[0] == ColgramDpiBypass.STRATEGY_SPLIT_1
-                        && wifiPlan[1] == ColgramDpiBypass.STRATEGY_NATIVE_MULTI_SPLIT_TLSREC
-                        && wifiPlan[2] == ColgramDpiBypass.STRATEGY_TLS_2REC_SNI,
-                "Wi-Fi Wave 1 for generic hosts starts with carrier-safe split, multi-split, and 2-record TLS split");
+                        && wifiPlan[1] == ColgramDpiBypass.STRATEGY_NATIVE_DISORDER_TLSREC
+                        && wifiPlan[2] == ColgramDpiBypass.STRATEGY_NATIVE_MULTI_SPLIT_TLSREC,
+                "Wi-Fi Wave 1 for generic hosts combines preferred 1B split with disorder and multi-split");
         check(ColgramDpiBypass.mssClampForStrategy(ColgramDpiBypass.STRATEGY_NATIVE_MSS64_OOB1_TLSREC) == 88
                         && ColgramDpiBypass.mssClampForStrategy(ColgramDpiBypass.STRATEGY_NATIVE_MSS_CLAMP_TLSREC) == 88
                         && ColgramDpiBypass.mssClampForStrategy(ColgramDpiBypass.STRATEGY_NATIVE_MULTI_SPLIT_TLSREC) == 0

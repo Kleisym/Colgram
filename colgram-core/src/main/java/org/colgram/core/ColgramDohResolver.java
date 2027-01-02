@@ -1419,7 +1419,7 @@ public final class ColgramDohResolver {
         String queryHost = extractQueryHostname(wireQuery);
         boolean googleVideo = isGoogleVideoHost(queryHost);
         boolean preferGoogleEcs = prefersEcsDns(queryHost);
-        boolean useGoogleEcs = googleVideo || (preferGoogleEcs && !isGoogleEcsBackedOff(now));
+        boolean useGoogleEcs = (googleVideo || preferGoogleEcs) && !isGoogleEcsBackedOff(now);
         boolean isProtected = (sockProtector != null || fdProtector != null
                 || ColgramDpiBypass.activeSystemDpiVpn() != null);
         boolean allowIpv6 = hasRoutableIpv6ForCurrentSocket(isProtected);
@@ -1517,8 +1517,8 @@ public final class ColgramDohResolver {
             }
         }
 
-        if (googleVideo) {
-            // Keep googlevideo.com away from ECS-less 1.1.1.1 / 1.0.0.1 in ordinary fallback waves.
+        if (googleVideo && useGoogleEcs) {
+            // Prefer ECS-capable resolvers while Google/AdGuard ECS are healthy, leaving non-ECS fallback open if backed off.
             remaining.removeIf(ep -> "cloudflare".equals(ep.providerGroup));
         }
 

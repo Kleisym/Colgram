@@ -873,11 +873,24 @@ public final class ColgramVpnService extends VpnService implements ColgramTunCon
         // engine, on every single start.
         tunEstablished = false;
         Boolean initialPhysV6 = probePhysicalIpv6ViaActiveNetwork(null, null);
-        if (initialPhysV6 != null) {
-            syncPhysicalIpv6ToDohResolver(initialPhysV6);
+        if (initialPhysV6 == null) {
+            try {
+                android.net.ConnectivityManager initCm = (android.net.ConnectivityManager)
+                        getSystemService(CONNECTIVITY_SERVICE);
+                android.net.Network activeNet = initCm != null ? initCm.getActiveNetwork() : null;
+                if (activeNet != null && initCm != null) {
+                    android.net.LinkProperties lp = initCm.getLinkProperties(activeNet);
+                    initialPhysV6 = hasGlobalRoutableIpv6(lp);
+                } else {
+                    initialPhysV6 = Boolean.FALSE;
+                }
+            } catch (Throwable ignored) {
+                initialPhysV6 = Boolean.FALSE;
+            }
         }
+        syncPhysicalIpv6ToDohResolver(initialPhysV6);
         String config = appProfile == null ? readProfile(profilePath) : appProfile.json;
-        if (appProfile != null && "colgram-system-dpi".equals(profilePath) && initialPhysV6 != null) {
+        if (appProfile != null && "colgram-system-dpi".equals(profilePath)) {
             try {
                 String refreshed = (String) Class.forName("org.colgram.core.ColgramDpiBypass")
                         .getMethod("currentSystemDpiConfig", boolean.class)

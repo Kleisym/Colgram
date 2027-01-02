@@ -646,16 +646,13 @@ public final class ColgramPlatformInterface implements PlatformInterface {
     private static boolean probeGlobalIpv6Reachable(Network network, android.net.VpnService vpn) {
         if (network == null) return false;
         String[] targets = {"2606:4700:4700::1111", "2001:4860:4860::8888"};
-        long deadlineNs = System.nanoTime() + IPV6_PROBE_TIMEOUT_MS * 1_000_000L;
         for (String ip : targets) {
-            long remMs = (deadlineNs - System.nanoTime()) / 1_000_000L;
-            if (remMs <= 50L) break;
             java.net.Socket s = null;
             try {
                 s = new java.net.Socket(java.net.Proxy.NO_PROXY);
                 network.bindSocket(s);
                 if (!protectSocketIfActiveVpn(s, vpn)) continue;
-                s.connect(new java.net.InetSocketAddress(ip, 443), (int) Math.min(remMs, IPV6_PROBE_TIMEOUT_MS));
+                s.connect(new java.net.InetSocketAddress(ip, 443), IPV6_PROBE_TIMEOUT_MS);
                 return true;
             } catch (Throwable ignored) {
             } finally {
@@ -667,17 +664,14 @@ public final class ColgramPlatformInterface implements PlatformInterface {
 
     private static boolean probeTcpReachableOnNetwork(Network network) {
         if (network == null) return false;
-        String[] targets = {"1.1.1.1", "77.88.8.8"};
-        long deadlineNs = System.nanoTime() + WIFI_PROBE_TIMEOUT_MS * 1_000_000L;
+        String[] targets = {"77.88.8.8", "1.1.1.1"};
         for (String ip : targets) {
-            long remMs = (deadlineNs - System.nanoTime()) / 1_000_000L;
-            if (remMs <= 50L) break;
             java.net.Socket s = null;
             try {
                 s = new java.net.Socket(java.net.Proxy.NO_PROXY);
                 network.bindSocket(s);
                 protectSocketIfActiveVpn(s, null);
-                s.connect(new java.net.InetSocketAddress(ip, 443), (int) Math.min(remMs, WIFI_PROBE_TIMEOUT_MS));
+                s.connect(new java.net.InetSocketAddress(ip, 443), WIFI_PROBE_TIMEOUT_MS);
                 return true;
             } catch (Throwable ignored) {
             } finally {

@@ -347,7 +347,7 @@ static void wait_tx_pushed(DesyncConn *conn, uint32_t min_unacked, int cellular)
     static const useconds_t poll_delays_us[5] = {
         1000u, 2000u, 4000u, 4000u, 4000u
     };
-    int max_polls = cellular ? 5 : 3;
+    int max_polls = cellular ? 5 : 4;
     for (int i = 0; i < max_polls; i++) {
         if (atomic_load_explicit(&conn->closed, memory_order_acquire)) return;
         struct tcp_info ti;
@@ -360,7 +360,7 @@ static void wait_tx_pushed(DesyncConn *conn, uint32_t min_unacked, int cellular)
         }
         usleep(poll_delays_us[i]);
     }
-    usleep(cellular ? 2500 : 500);
+    usleep(cellular ? 2500 : 3500);
 }
 
 static uint8_t pick_non_zero_oob_byte(void) {
@@ -672,38 +672,37 @@ static int send_fake_with_ttl(DesyncConn *conn,
     if (fake_buf == NULL || fake_buf_len < 16 || fake_len < 16 || fake_len >= real_len) {
         return -10;
     }
-    if (fake_len > fake_buf_len) {
-        fake_len = fake_buf_len;
-    }
+    size_t orig_cut = fake_len;
+    size_t decoy_len = (fake_len > fake_buf_len) ? fake_buf_len : fake_len;
     int ffd = open_fake_backing_fd(tmp_dir);
     if (ffd < 0) return -10;
 
     /* Populate backing fd via write() before mmap() so an unlinked tmpfile on a full filesystem
      * fails cleanly with ENOSPC instead of creating a sparse hole that raises SIGBUS on page fault. */
-    if (write_all_fd(ffd, fake_buf, fake_len) != 0) {
+    if (write_all_fd(ffd, fake_buf, decoy_len) != 0) {
         close(ffd);
         return -10;
     }
-    void *map = mmap(NULL, fake_len, PROT_READ | PROT_WRITE, MAP_SHARED, ffd, 0);
+    void *map = mmap(NULL, decoy_len, PROT_READ | PROT_WRITE, MAP_SHARED, ffd, 0);
     if (map == MAP_FAILED) {
         close(ffd);
         return -10;
     }
 
     if (set_ttl(conn->fd, conn->family, fake_ttl) != 0) {
-        munmap(map, fake_len);
+        munmap(map, decoy_len);
         close(ffd);
         return -10;
     }
 
     off_t off = 0;
     int sf_err = 0;
-    while ((size_t)off < fake_len) {
+    while ((size_t)off < decoy_len) {
         if (atomic_load_explicit(&conn->closed, memory_order_acquire)) {
             sf_err = -2;
             break;
         }
-        ssize_t n = sendfile(conn->fd, ffd, &off, fake_len - (size_t)off);
+        ssize_t n = sendfile(conn->fd, ffd, &off, decoy_len - (size_t)off);
         if (n > 0) continue;
         if (n < 0 && errno == EINTR) continue;
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
@@ -721,26 +720,35 @@ static int send_fake_with_ttl(DesyncConn *conn,
         /* Guarantee the low-TTL decoy actually left the kernel/LTE modem before overwriting page */
         wait_tx_pushed(conn, 1, cellular);
         set_ttl(conn->fd, conn->family, conn->default_ttl);
-        memcpy(map, real_buf, fake_len);
+        memcpy(map, real_buf, decoy_len);
     } else {
         set_ttl(conn->fd, conn->family, conn->default_ttl);
     }
 
-    munmap(map, fake_len);
+    munmap(map, decoy_len);
     close(ffd);
 
     if (sf_err != 0) return sf_err;
 
-    size_t tail_len = real_len - fake_len;
+    /* Preserve the original cut boundary even when decoy_len < orig_cut (late-SNI PQ ClientHello). */
+    size_t sent_pos = decoy_len;
+    if (orig_cut > sent_pos && orig_cut < real_len) {
+        int pre_rc = send_all(conn, real_buf + sent_pos, orig_cut - sent_pos, 0);
+        if (pre_rc != 0) return pre_rc;
+        usleep((useconds_t)jitter_delay_us(cellular));
+        sent_pos = orig_cut;
+    }
+
+    size_t tail_len = real_len - sent_pos;
     if (disorder_tail && tail_len > 24 && set_ttl(conn->fd, conn->family, 1) == 0) {
         size_t mid = tail_len / 2;
-        int rc = send_all(conn, real_buf + fake_len, mid, 0);
+        int rc = send_all(conn, real_buf + sent_pos, mid, 0);
         if (rc == 0) wait_tx_pushed(conn, 2, cellular);
         set_ttl(conn->fd, conn->family, conn->default_ttl);
-        if (rc == 0) rc = send_tail_3seg(conn, real_buf, fake_len + mid, cut2, real_len, cellular);
+        if (rc == 0) rc = send_tail_3seg(conn, real_buf, sent_pos + mid, cut2, real_len, cellular);
         return rc;
     }
-    return send_tail_3seg(conn, real_buf, fake_len, cut2, real_len, cellular);
+    return send_tail_3seg(conn, real_buf, sent_pos, cut2, real_len, cellular);
 }
 
 static int parse_ip_sockaddr(const char *ip_str, int port,
@@ -977,6 +985,10 @@ static jlong native_connect_impl(JNIEnv *env, jstring jIp, jint port,
         } else {
             LOGW("setsockopt(TCP_WINDOW_CLAMP=%d) failed: errno=%d (%s)", wc, errno, strerror(errno));
         }
+    } else if (mssClamp <= 0) {
+        int buf_sz = 1048576;
+        setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof(buf_sz));
+        setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf_sz, sizeof(buf_sz));
     }
 
     if (!invoke_fd_protector(env, protector, fd)) {
@@ -1100,6 +1112,27 @@ Java_org_colgram_core_ColgramNativeDesync_nativeProtectHandle(JNIEnv *env, jclas
     }
     conn_release(conn);
     return ok;
+}
+
+JNIEXPORT void JNICALL
+Java_org_colgram_core_ColgramNativeDesync_nativeSetBufferSizes(JNIEnv *env, jclass clazz,
+                                                               jlong handle, jint rcvBuf,
+                                                               jint sndBuf) {
+    (void)env;
+    (void)clazz;
+    DesyncConn *conn = conn_acquire(handle);
+    if (conn == NULL) return;
+    if (!atomic_load_explicit(&conn->closed, memory_order_acquire) && conn->fd >= 0) {
+        if (rcvBuf > 0) {
+            int rb = (int)rcvBuf;
+            setsockopt(conn->fd, SOL_SOCKET, SO_RCVBUF, &rb, sizeof(rb));
+        }
+        if (sndBuf > 0) {
+            int sb = (int)sndBuf;
+            setsockopt(conn->fd, SOL_SOCKET, SO_SNDBUF, &sb, sizeof(sb));
+        }
+    }
+    conn_release(conn);
 }
 
 JNIEXPORT void JNICALL
@@ -1309,12 +1342,12 @@ Java_org_colgram_core_ColgramNativeDesync_nativeSendDesync(JNIEnv *env, jclass c
                 rc = send_all(conn, buf, cut, 0);
                 if (rc == 0) wait_tx_pushed(conn, 1, is_cell);
                 set_ttl(conn->fd, conn->family, conn->default_ttl);
-                if (rc == 0) rc = send_tail_split(conn, buf, cut, cut2, total, is_cell);
+                if (rc == 0) rc = send_tail_3seg(conn, buf, cut, cut2, total, is_cell);
             } else {
                 rc = send_all(conn, buf, cut, 0);
                 if (rc == 0) {
                     usleep((useconds_t)jitter_delay_us(is_cell));
-                    rc = send_tail_split(conn, buf, cut, cut2, total, is_cell);
+                    rc = send_tail_3seg(conn, buf, cut, cut2, total, is_cell);
                 }
             }
         } else if (mode == MODE_DISORDER_BYTE1) {
@@ -1349,7 +1382,7 @@ Java_org_colgram_core_ColgramNativeDesync_nativeSendDesync(JNIEnv *env, jclass c
                     rc = send_all(conn, buf + 1, cut - 1, 0);
                     if (rc == 0) usleep((useconds_t)jitter_delay_us(is_cell));
                 }
-                if (rc == 0) rc = send_tail_split(conn, buf, cut, cut2, total, is_cell);
+                if (rc == 0) rc = send_tail_3seg(conn, buf, cut, cut2, total, is_cell);
             } else {
                 rc = send_oob_chunk(conn, buf, 1, oob_byte);
                 if (rc == 0 && cut > 1) {
@@ -1358,7 +1391,7 @@ Java_org_colgram_core_ColgramNativeDesync_nativeSendDesync(JNIEnv *env, jclass c
                 }
                 if (rc == 0) {
                     usleep((useconds_t)jitter_delay_us(is_cell));
-                    rc = send_tail_split(conn, buf, cut, cut2, total, is_cell);
+                    rc = send_tail_3seg(conn, buf, cut, cut2, total, is_cell);
                 }
             }
         } else if (mode == MODE_OOB_DISORDER) {
@@ -1366,12 +1399,12 @@ Java_org_colgram_core_ColgramNativeDesync_nativeSendDesync(JNIEnv *env, jclass c
                 rc = send_oob_chunk(conn, buf, cut, oob_byte);
                 if (rc == 0) wait_tx_pushed(conn, 1, is_cell);
                 set_ttl(conn->fd, conn->family, conn->default_ttl);
-                if (rc == 0) rc = send_tail_split(conn, buf, cut, cut2, total, is_cell);
+                if (rc == 0) rc = send_tail_3seg(conn, buf, cut, cut2, total, is_cell);
             } else {
                 rc = send_oob_chunk(conn, buf, cut, oob_byte);
                 if (rc == 0) {
                     usleep((useconds_t)jitter_delay_us(is_cell));
-                    rc = send_tail_split(conn, buf, cut, cut2, total, is_cell);
+                    rc = send_tail_3seg(conn, buf, cut, cut2, total, is_cell);
                 }
             }
         } else if (mode == MODE_MSS_OOB_BYTE1) {

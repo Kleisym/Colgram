@@ -825,6 +825,7 @@ public final class ColgramWarpTunnel {
                     .append(trimmed.indexOf(':') >= 0 ? "/128" : "/32").append('\n');
         }
         sb.append("MTU = 1280\n");
+        sb.append("DNS = 1.1.1.1\n");
 
         sb.append("\n[Peer]\n");
         sb.append("PublicKey = ").append(peerKey).append('\n');

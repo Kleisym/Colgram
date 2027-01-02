@@ -256,7 +256,8 @@ jobs:
             scripts/test_cg72_tg1346_migration_contracts.py \
             scripts/test_cg81_audit_fixes_contracts.py \
             scripts/test_cg86_fullstack_contracts.py \
-            scripts/test_cg87_tg1350_autoupdate_contracts.py
+            scripts/test_cg87_tg1350_autoupdate_contracts.py \
+            scripts/test_cg88_seen_and_wifi_bypass_contracts.py
 
       - name: Run Host JVM Verification
         run: |
@@ -694,6 +695,7 @@ jobs:
             scripts/test_cg85_reaction_mention_read_persist_contracts.py \
             scripts/test_cg86_fullstack_contracts.py \
             scripts/test_cg87_tg1350_autoupdate_contracts.py \
+            scripts/test_cg88_seen_and_wifi_bypass_contracts.py \
             scripts/test_tg_feature_unlocker.py
 
       - name: Build Koliti APK (64-bit Offline Core + Vision + TTS + ASR)

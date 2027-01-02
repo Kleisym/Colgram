@@ -428,13 +428,17 @@ public final class MasqueTlsDialer {
                                     + " dial cancelled after connect");
                         }
                         try {
+                            ns.setReceiveBufferSize(1_048_576);
+                            ns.setSendBufferSize(1_048_576);
                             ns.setKeepalive(TCP_KEEPALIVE_IDLE_SEC, TCP_KEEPALIVE_INTVL_SEC,
                                     TCP_KEEPALIVE_CNT, TCP_USER_TIMEOUT_MS);
                         } catch (Throwable ignored) {}
                         tagCarrierSocketSafe(ns);
                         transport = ColgramNativeDesync.wrapForFirstTlsHello(
                                 ns,
-                                ColgramNativeDesync.MODE_OOB_BYTE1_ONLY,
+                                cellular
+                                        ? ColgramNativeDesync.MODE_OOB_BYTE1_ONLY
+                                        : ColgramNativeDesync.MODE_DISORDER_BYTE1,
                                 0,
                                 true,
                                 true,
@@ -1293,6 +1297,13 @@ public final class MasqueTlsDialer {
                     out.write(seg, 0, seg.length);
                     out.flush();
                     start = end;
+                    if (start < endRecord) {
+                        try {
+                            Thread.sleep(1L);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
                 }
                 if (endRecord < len) {
                     out.write(b, off + endRecord, len - endRecord);

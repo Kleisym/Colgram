@@ -384,7 +384,8 @@ public class ColgramDpiBypass {
     static final int SYSTEM_WIDE_NON_TG_HANDSHAKE_CAP = 96;
     private static final java.util.concurrent.Semaphore SYSTEM_WIDE_NON_TG_HANDSHAKE_SLOTS =
             new java.util.concurrent.Semaphore(SYSTEM_WIDE_NON_TG_HANDSHAKE_CAP);
-    static final int SYSTEM_WIDE_PER_HOST_DIAL_CAP = 6;
+    static final int SYSTEM_WIDE_PER_HOST_DIAL_CAP = 16;
+    private static final long SYSTEM_WIDE_PER_HOST_WAIT_MS = 150L;
     private static final java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicInteger>
             systemWidePerHostDials = new java.util.concurrent.ConcurrentHashMap<>();
 
@@ -402,13 +403,22 @@ public class ColgramDpiBypass {
         }
         java.util.concurrent.atomic.AtomicInteger ctr = systemWidePerHostDials.computeIfAbsent(
                 hostKey, k -> new java.util.concurrent.atomic.AtomicInteger(0));
+        long deadline = safeElapsedRealtime() + SYSTEM_WIDE_PER_HOST_WAIT_MS;
         while (true) {
             int cur = ctr.get();
-            if (cur >= SYSTEM_WIDE_PER_HOST_DIAL_CAP) {
-                return false;
+            if (cur < SYSTEM_WIDE_PER_HOST_DIAL_CAP) {
+                if (ctr.compareAndSet(cur, cur + 1)) {
+                    return true;
+                }
+                continue;
             }
-            if (ctr.compareAndSet(cur, cur + 1)) {
-                return true;
+            long rem = deadline - safeElapsedRealtime();
+            if (rem <= 0L) return false;
+            try {
+                Thread.sleep(Math.min(15L, rem));
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                return false;
             }
         }
     }
@@ -423,6 +433,7 @@ public class ColgramDpiBypass {
     }
 
     static final long MASQUE_L3_FAILOVER_TTL_MS = 10L * 60_000L;
+    static final long VIDEO_MASQUE_L3_FAILOVER_TTL_MS = 90_000L;
     private static final java.util.concurrent.ConcurrentHashMap<String, Long> masqueL3FailoverCache =
             new java.util.concurrent.ConcurrentHashMap<>();
 
@@ -453,6 +464,27 @@ public class ColgramDpiBypass {
         if (prefix24 != null) {
             masqueL3FailoverCache.put(prefix24, expiresAt);
         }
+    }
+
+    /**
+     * Records an L3-blocked host using SNI context: for video streaming CDNs (YouTube/googlevideo),
+     * caches ONLY the exact host/IP with a short 90s TTL so one stalled GGC IP never poisons an
+     * entire Google /24 onto Telegram's MASQUE carrier.
+     */
+    public static void recordMasqueL3Failover(String host, String sniHost) {
+        boolean isVideo = isYoutubeStreamingDomain(host) || isYoutubeStreamingDomain(sniHost)
+                || isVideoStreamStallDomain(host) || isVideoStreamStallDomain(sniHost);
+        if (!isVideo) {
+            recordMasqueL3Failover(host);
+            return;
+        }
+        String h = normalizePerHostDialKey(host);
+        if (h.isEmpty() || isLoopbackHost(h) || isDomesticDirectHost(h)) return;
+        long now = System.currentTimeMillis();
+        if (masqueL3FailoverCache.size() >= MAX_TRACKED_MAP_ENTRIES) {
+            masqueL3FailoverCache.entrySet().removeIf(e -> e.getValue() == null || now >= e.getValue());
+        }
+        masqueL3FailoverCache.put(h, now + VIDEO_MASQUE_L3_FAILOVER_TTL_MS);
     }
 
     /** True for AnyDesk targets or hosts/prefixes cached after L3 failure into MasqueH2Engine. */
@@ -8653,7 +8685,7 @@ public class ColgramDpiBypass {
         }
         Socket mSock = tryDialLocalMasqueForSystemWide(call, destHost, destPort, timeoutMs);
         if (mSock == null) return false;
-        recordMasqueL3Failover(destHost);
+        recordMasqueL3Failover(destHost, destHost);
         if (!call.track(mSock)) {
             closeQuietly(mSock);
             return false;
@@ -9125,14 +9157,14 @@ public class ColgramDpiBypass {
     static final int STRATEGY_PLAIN_TLS                  = 16; // Unmodified plain TLS fallback (MODE_PLAIN, 0 TLS record split, 0 OOB, 0 TTL=1)
 
     private static final int[] WIFI_LADDER = {
-            // Wave 1: carrier-safe zero-OOB lanes (fast 1B split, multi-split+TLSrec, 2-rec TLS SNI)
-            STRATEGY_SPLIT_1,
-            STRATEGY_NATIVE_MULTI_SPLIT_TLSREC,
-            STRATEGY_TLS_2REC_SNI,
-            // Wave 2: disorder, multi-hop fake TTL=8 (gosuslugi.ru), OOB1
+            // Wave 1: disorder + multi-split + 1B split (prevents pure-split home ISP 16KB stalls)
             STRATEGY_NATIVE_DISORDER_TLSREC,
+            STRATEGY_NATIVE_MULTI_SPLIT_TLSREC,
+            STRATEGY_SPLIT_1,
+            // Wave 2: multi-hop fake TTL=8 (gosuslugi.ru), OOB1, 2-rec TLS SNI
             STRATEGY_NATIVE_FAKE_TTL8_TLSREC,
             STRATEGY_NATIVE_OOB1_ONLY_TLSREC,
+            STRATEGY_TLS_2REC_SNI,
             // Wave 3: fake TTL=5 (max.ru), OOB+disorder, fake TTL=3 (vk.com)
             STRATEGY_NATIVE_FAKE_TTL5_TLSREC,
             STRATEGY_NATIVE_OOB_DISORDER_TLSREC,
@@ -9176,7 +9208,7 @@ public class ColgramDpiBypass {
 
     private static final int[] YOUTUBE_STREAMING_LADDER = {
             // Wave 1: multi-split + GGC-safe FAKE_TTL3 (3-5 hop ISP caches) + staggered disorder
-            // (OOB1 and FAKE_TTL5 intentionally kept out of Wave 1 on metered/hotspots)
+            // (CG86 cellular/hotspot ordering; OOB1 and FAKE_TTL5 kept out of Wave 1 on metered/hotspots)
             STRATEGY_NATIVE_MULTI_SPLIT_TLSREC,
             STRATEGY_NATIVE_FAKE_TTL3_TLSREC,
             STRATEGY_NATIVE_DISORDER_TLSREC,
@@ -9186,6 +9218,28 @@ public class ColgramDpiBypass {
             STRATEGY_NATIVE_OOB_DISORDER_TLSREC,
             // Wave 3: FAKE_TTL8 after TTL3/TTL5, 2-rec, compact 4-rec
             STRATEGY_NATIVE_FAKE_TTL8_TLSREC,
+            STRATEGY_TLS_2REC_SNI,
+            STRATEGY_NATIVE_COMPACT_4_RECORD,
+            // Wave 4+: remaining (MSS=88 auto-excluded by skipMssClamp)
+            STRATEGY_NATIVE_HDR2_SNI2_BULK,
+            STRATEGY_SPLIT_1,
+            STRATEGY_NATIVE_FAKE_TTL10_DISORDER,
+            STRATEGY_TLS_3REC_SNI,
+            STRATEGY_NATIVE_DISORDER_SNI,
+            STRATEGY_PLAIN_TLS
+    };
+
+    private static final int[] YOUTUBE_STREAMING_WIFI_LADDER = {
+            // Wave 1: home Wi-Fi TSPU-defeating disorder + short fake TTL=3/TTL=5 (beats 16KB video throttle)
+            STRATEGY_NATIVE_DISORDER_TLSREC,
+            STRATEGY_NATIVE_FAKE_TTL3_TLSREC,
+            STRATEGY_NATIVE_FAKE_TTL5_TLSREC,
+            // Wave 2: OOB+disorder, multi-hop fake TTL=8, OOB1
+            STRATEGY_NATIVE_OOB_DISORDER_TLSREC,
+            STRATEGY_NATIVE_FAKE_TTL8_TLSREC,
+            STRATEGY_NATIVE_OOB1_ONLY_TLSREC,
+            // Wave 3: multi-split, 2-rec, compact 4-rec
+            STRATEGY_NATIVE_MULTI_SPLIT_TLSREC,
             STRATEGY_TLS_2REC_SNI,
             STRATEGY_NATIVE_COMPACT_4_RECORD,
             // Wave 4+: remaining (MSS=88 auto-excluded by skipMssClamp)
@@ -9387,7 +9441,9 @@ public class ColgramDpiBypass {
                 int limit = state.confirmed ? (cell ? 3 : 2) : 1;
                 if (state.consecutiveFails >= limit) {
                     int[] ladder = ColgramNativeDesync.isAvailable()
-                            ? (cell ? CELLULAR_LADDER : WIFI_LADDER)
+                            ? (isYoutubeStreamingDomain(normSni)
+                                    ? (cell ? YOUTUBE_STREAMING_LADDER : YOUTUBE_STREAMING_WIFI_LADDER)
+                                    : (cell ? CELLULAR_LADDER : WIFI_LADDER))
                             : JAVA_ONLY_LADDER;
                     state.strategy = nextInLadder(ladder, strategy);
                     state.consecutiveFails = 0;
@@ -9549,7 +9605,9 @@ public class ColgramDpiBypass {
         boolean isYtStream = isYoutubeStreamingDomain(hostKey)
                 || (sniHost != null && isYoutubeStreamingDomain(sniHost));
         int[] ladder = !nativeAvail ? JAVA_ONLY_LADDER
-                : (isYtStream ? YOUTUBE_STREAMING_LADDER : (cellular ? CELLULAR_LADDER : WIFI_LADDER));
+                : (isYtStream
+                        ? (cellular ? YOUTUBE_STREAMING_LADDER : YOUTUBE_STREAMING_WIFI_LADDER)
+                        : (cellular ? CELLULAR_LADDER : WIFI_LADDER));
 
         HostStrategyState sniState = lookupSniStrategyState(sniHost, cellular, safeElapsedRealtime());
         if (sniState != null
@@ -9681,7 +9739,9 @@ public class ColgramDpiBypass {
                 int limit = state.confirmed ? (cell ? 3 : 2) : 1;
                 if (state.consecutiveFails >= limit) {
                     int[] ladder = ColgramNativeDesync.isAvailable()
-                            ? (cell ? CELLULAR_LADDER : WIFI_LADDER)
+                            ? (isYoutubeStreamingDomain(hostKey)
+                                    ? (cell ? YOUTUBE_STREAMING_LADDER : YOUTUBE_STREAMING_WIFI_LADDER)
+                                    : (cell ? CELLULAR_LADDER : WIFI_LADDER))
                             : JAVA_ONLY_LADDER;
                     int next = nextInLadder(ladder, strategy);
                     state.strategy = next;
@@ -11760,6 +11820,16 @@ public class ColgramDpiBypass {
                                                    int[] plan, ParallelReplayDialer dialer,
                                                    CallListener call, int waveTimeoutMs,
                                                    long totalBudgetMs, boolean hostConfirmed) {
+        return executeParallelReplayPlan(initialDest, initialMss, initialWclamp, firstPayload,
+                looksTls, plan, dialer, call, waveTimeoutMs, totalBudgetMs, hostConfirmed, false);
+    }
+
+    static ReplayOutcome executeParallelReplayPlan(Socket initialDest, int initialMss, int initialWclamp,
+                                                   byte[] firstPayload, boolean looksTls,
+                                                   int[] plan, ParallelReplayDialer dialer,
+                                                   CallListener call, int waveTimeoutMs,
+                                                   long totalBudgetMs, boolean hostConfirmed,
+                                                   boolean videoFastStagger) {
         if (plan == null || plan.length == 0) {
             if (initialDest != null) {
                 if (call != null) call.untrackUpstream(initialDest);
@@ -11828,6 +11898,7 @@ public class ColgramDpiBypass {
         final boolean sysWideHeadStart = (call != null && call.systemWide && !hostConfirmed);
         final int waveWidth = replayWaveWidth(cellularNetwork, appContext);
         final long[] defaultStaggerMs = {0L, 50L, 120L};
+        final long[] videoWave1StaggerMs = {0L, 25L, 50L};
         final long[] sysWideWave1StaggerMs = {0L, 120L, 240L};
         for (int waveStart = startIdx; waveStart < plan.length; waveStart += waveWidth) {
             long now = System.currentTimeMillis();
@@ -11835,7 +11906,8 @@ public class ColgramDpiBypass {
             final int waveSize = Math.min(waveWidth, plan.length - waveStart);
             final long waveBudget = Math.min(waveTimeoutMs, Math.max(700L, deadline - now));
             final long[] staggerMs = (sysWideHeadStart && waveStart == startIdx)
-                    ? sysWideWave1StaggerMs : defaultStaggerMs;
+                    ? (videoFastStagger ? videoWave1StaggerMs : sysWideWave1StaggerMs)
+                    : defaultStaggerMs;
             final Object waveWakeLock = new Object();
             final java.util.concurrent.atomic.AtomicBoolean lane0FailedEarly =
                     new java.util.concurrent.atomic.AtomicBoolean(false);
@@ -12279,6 +12351,19 @@ public class ColgramDpiBypass {
                                            final int deferStrategy, final boolean deferFallback,
                                            final long deferStartEpoch, final int initialRxLen,
                                            final boolean deferStreamingConfirm) {
+        relayBidirectional(client, upstream, call, generation, mainDc,
+                deferHostKey, deferSni, deferStrategy, deferFallback,
+                deferStartEpoch, initialRxLen, deferStreamingConfirm, null);
+    }
+
+    private static void relayBidirectional(final Socket client, final Socket upstream,
+                                           final CallListener call, final long generation,
+                                           final boolean mainDc,
+                                           final String deferHostKey, final String deferSni,
+                                           final int deferStrategy, final boolean deferFallback,
+                                           final long deferStartEpoch, final int initialRxLen,
+                                           final boolean deferStreamingConfirm,
+                                           final String deferResolvedIp) {
         final java.util.concurrent.atomic.AtomicBoolean t2cDone =
                 new java.util.concurrent.atomic.AtomicBoolean(false);
         final java.util.concurrent.CountDownLatch t2cLatch =
@@ -12305,6 +12390,7 @@ public class ColgramDpiBypass {
         final ActiveSession tracked = registerActiveSession(client, upstream, mainDc, mainDc, isSysWide);
         final boolean meteredHotspot = isMeteredOrCellularForTuning();
         final int STREAMING_CONFIRM_RX_BYTES = 32_768;
+        final int THROTTLE_CONFIRM_RX_BYTES = 262_144;
         final int STREAMING_STALL_TIMEOUT_MS = meteredHotspot ? 6_500 : 5_500;
         final int THROTTLE_MIN_BYTES = 128 * 1024;
         final long THROTTLE_MIN_WINDOW_MS = 4_000L;
@@ -12312,9 +12398,13 @@ public class ColgramDpiBypass {
         final long CLIENT_BACKPRESSURE_WRITE_MS = 250L;
         final boolean deferIsVideo = deferStreamingConfirm
                 && (isVideoStreamStallDomain(deferHostKey) || isVideoStreamStallDomain(deferSni));
-        final boolean armInitialWatchdog = deferIsVideo
-                && initialRxLen < STREAMING_CONFIRM_RX_BYTES
-                && deferStrategy >= 0;
+        final String effectiveDeferHost = (deferSni != null && !deferSni.isEmpty()) ? deferSni : deferHostKey;
+        final boolean sysWideStallGuard = isSysWide && deferStrategy >= 0
+                && !isDomesticDirectHost(effectiveDeferHost)
+                && initialRxLen < STREAMING_CONFIRM_RX_BYTES;
+        final int confirmTargetBytes = deferIsVideo ? THROTTLE_CONFIRM_RX_BYTES : STREAMING_CONFIRM_RX_BYTES;
+        final boolean armInitialWatchdog = (deferIsVideo && initialRxLen < THROTTLE_CONFIRM_RX_BYTES && deferStrategy >= 0)
+                || sysWideStallGuard;
         if (armInitialWatchdog) {
             try { upstream.setSoTimeout(STREAMING_STALL_TIMEOUT_MS); } catch (Throwable ignored) {}
         }
@@ -12397,6 +12487,9 @@ public class ColgramDpiBypass {
                                 if (strategyDemoted.compareAndSet(false, true)) {
                                     reportHostStrategyResult(deferHostKey, deferStrategy, false, false, deferStartEpoch);
                                     reportSniStrategyResult(deferSni, deferStrategy, false, deferStartEpoch);
+                                    if (deferResolvedIp != null) {
+                                        ColgramLocalDnsProxy.recordPopStallFeedback(deferResolvedIp);
+                                    }
                                     safeLogW("DESYNC_STREAM_STALL host=" + deferHostKey + " strat=" + deferStrategy
                                             + " rxBytes=" + rxSoFar + " unanswered=" + unansweredReq
                                             + " kernelStalled=" + kernelStalled + " -> RST & demote");
@@ -12439,6 +12532,9 @@ public class ColgramDpiBypass {
                             && dlBytes * 1000L < THROTTLE_MAX_BYTES_PER_SEC * dlElapsedMs) {
                         if (strategyDemoted.compareAndSet(false, true)) {
                             demoteAndEscalateVideoStrategy(deferHostKey, deferSni, deferStrategy, deferStartEpoch);
+                            if (deferResolvedIp != null) {
+                                ColgramLocalDnsProxy.recordPopStallFeedback(deferResolvedIp);
+                            }
                             safeLogW("DESYNC_STREAM_THROTTLED host=" + deferHostKey + " strat=" + deferStrategy
                                     + " bytes=" + dlBytes + " elapsedMs=" + dlElapsedMs + " -> demote & escalate");
                         }
@@ -12448,10 +12544,10 @@ public class ColgramDpiBypass {
                         break;
                     }
                 }
-                if (watchdogActive && !strategyDemoted.get() && rxTotal >= STREAMING_CONFIRM_RX_BYTES) {
+                if (watchdogActive && !strategyDemoted.get() && rxTotal >= confirmTargetBytes) {
                     watchdogActive = false;
                     try { upstream.setSoTimeout(0); } catch (Throwable ignored) {}
-                    if (strategyConfirmed.compareAndSet(false, true)) {
+                    if (deferIsVideo && strategyConfirmed.compareAndSet(false, true)) {
                         reportHostStrategyResult(deferHostKey, deferStrategy, true, deferFallback, deferStartEpoch);
                         reportSniStrategyResult(deferSni, deferStrategy, true, deferStartEpoch);
                     }
@@ -12536,8 +12632,12 @@ public class ColgramDpiBypass {
         final boolean destConfirmed = isHostStrategyConfirmed(destKey, cellular)
                 || isSniStrategyConfirmed(effectiveSni, cellular);
         final int initStrat = pickStrategyForHost(destKey);
-        final int initMss = (destConfirmed && !noMssClamp) ? mssClampForStrategy(initStrat) : 0;
-        final int initWc = (destConfirmed && !noMssClamp) ? windowClampForStrategy(initStrat) : 0;
+        final int initMss = (initialDest instanceof ColgramNativeDesync.NativeSocket)
+                ? ((ColgramNativeDesync.NativeSocket) initialDest).getMssClamp()
+                : ((destConfirmed && !noMssClamp) ? mssClampForStrategy(initStrat) : 0);
+        final int initWc = (initialDest instanceof ColgramNativeDesync.NativeSocket)
+                ? ((ColgramNativeDesync.NativeSocket) initialDest).getWindowClamp()
+                : ((destConfirmed && !noMssClamp) ? windowClampForStrategy(initStrat) : 0);
         final boolean hostConfirmed = isHostStrategyConfirmed(hostKey, cellular)
                 || isSniStrategyConfirmed(effectiveSni, cellular);
         final ParallelReplayDialer dialer = (mssClamp, wclamp) -> (call != null)
@@ -12580,9 +12680,13 @@ public class ColgramDpiBypass {
         }
 
         ReplayOutcome outcome;
+        final boolean isYtStreamFast = isYoutubeStreamingDomain(hostKey)
+                || isYoutubeStreamingDomain(effectiveSni)
+                || isYoutubeStreamingDomain(destKey);
         try {
             outcome = executeParallelReplayPlan(initialDest, initMss, initWc,
-                    firstPayload, looksTls, effectivePlan, dialer, call, waveTimeout, totalBudget, effectiveConfirmed);
+                    firstPayload, looksTls, effectivePlan, dialer, call, waveTimeout, totalBudget,
+                    effectiveConfirmed, isYtStreamFast);
             if (probeLeaderFuture != null) {
                 probeLeaderFuture.complete(outcome.winningUpstream != null ? outcome.winningStrategy : null);
             }
@@ -12603,7 +12707,7 @@ public class ColgramDpiBypass {
             if (call != null && call.systemWide && looksTls && !isDomesticDirectHost(effectiveSni)) {
                 String masqueHost = (sniHost != null && !sniHost.isEmpty()) ? sniHost : destHost;
                 if (tryFailoverSystemWideToMasque(client, call, masqueHost, destPort, firstPayload, 2_500)) {
-                    recordMasqueL3Failover(destHost);
+                    recordMasqueL3Failover(destHost, masqueHost);
                     return;
                 }
             }
@@ -12622,6 +12726,7 @@ public class ColgramDpiBypass {
                     closeQuietly(l3Sock);
                 }
             }
+            ColgramLocalDnsProxy.recordPopStallFeedback(resolvedIp);
             Log.w(TAG, "DESYNC_ALL_FAILED host=" + hostKey + " sni=" + sniHost
                     + " ip=" + resolvedIp + " attempts=" + outcome.attempts
                     + " net=" + (cellular ? "4G" : "WiFi") + " native=" + nativeAvail);
@@ -12672,7 +12777,7 @@ public class ColgramDpiBypass {
                 && (replaySignedDc > 0 || (replaySignedDc == 0 && isTelegramDcIp(destHost)));
         relayBidirectional(client, winner, call, generation, replayMainDc,
                 hostKey, effectiveSni, outcome.winningStrategy, outcome.attempts > 1,
-                startEpoch, outcome.firstReplyLen, deferStreamConfirm);
+                startEpoch, outcome.firstReplyLen, deferStreamConfirm, resolvedIp);
     }
 
     static boolean isSocks5Greeting(byte[] buf, int len) {

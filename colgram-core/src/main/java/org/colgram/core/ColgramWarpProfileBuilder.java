@@ -301,14 +301,20 @@ public final class ColgramWarpProfileBuilder {
                 // a working one from the settings screen.
                 .put("route_address", new JSONArray().put("0.0.0.0/0").put("::/0"))
                 .put("strict_route", true);
+        JSONArray excludes = new JSONArray()
+                .put("10.0.0.0/8")
+                .put("172.16.0.0/12")
+                .put("192.168.0.0/16")
+                .put("169.254.0.0/16")
+                .put("127.0.0.0/8");
         if (excludeEndpointIp != null && !excludeEndpointIp.trim().isEmpty()) {
             // A prefix, not a bare address - the engine says so by name and by value:
             //   inbounds[0].route_exclude_address: (json: cannot unmarshal array into Go value of
             //   type **netip.Prefix | netip.ParsePrefix("10.0.2.2"): no '/')
             // A host route is /32, or /128 for v6.
-            tun.put("route_exclude_address",
-                    new JSONArray().put(hostPrefix(excludeEndpointIp)));
+            excludes.put(hostPrefix(excludeEndpointIp));
         }
+        tun.put("route_exclude_address", excludes);
         inbounds.put(tun);
         inbounds.put(new JSONObject()
                 .put("type", "mixed")

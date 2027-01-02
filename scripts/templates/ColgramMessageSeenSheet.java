@@ -307,11 +307,24 @@ public final class ColgramMessageSeenSheet {
                 }
                 MessageSeenView.UserCell row = new MessageSeenView.UserCell(act, resourcesProvider);
                 row.setCurrentAccount(currentAccount);
+                row.setMinimumHeight(dp(50));
                 row.setBackground(Theme.createSelectorDrawable(selectorColor, Theme.RIPPLE_MASK_ALL));
                 row.setPadding(dp(6), 0, dp(6), 0);
                 row.setUser(entry.obj, entry.date, false);
                 if (row.nameView != null) {
+                    row.nameView.setEllipsizeByGradient(false);
                     row.nameView.setTextColor(cTextPrimary);
+                    row.nameView.setVisibility(View.VISIBLE);
+                    row.nameView.setAlpha(1f);
+                    if (TextUtils.isEmpty(row.nameView.getText())) {
+                        String fallbackName = entry.obj != null ? ContactsController.formatName(entry.obj) : "";
+                        if (TextUtils.isEmpty(fallbackName)) {
+                            fallbackName = entry.peerId > 0 ? ("Пользователь #" + entry.peerId) : ("Чат #" + (-entry.peerId));
+                        }
+                        row.nameView.setText(fallbackName);
+                    }
+                    row.nameView.requestLayout();
+                    row.nameView.invalidate();
                 }
                 if (row.readView != null) {
                     row.readView.setTextColor(cTextSecondary);
@@ -339,12 +352,7 @@ public final class ColgramMessageSeenSheet {
                     listContainer.addView(div, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 1, 61, 0, 12, 0));
                 }
             }
-            listContainer.setAlpha(0f);
-            listContainer.animate()
-                    .alpha(1f)
-                    .setDuration(220)
-                    .setInterpolator(CubicBezierInterpolator.EASE_OUT_QUINT)
-                    .start();
+            listContainer.setAlpha(1f);
         });
     }
 

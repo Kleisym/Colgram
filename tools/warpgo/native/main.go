@@ -1841,6 +1841,9 @@ func dialH2Raw(ctx context.Context, addr string, cert tls.Certificate) (*h2raw, 
 	settingsPayload = append(settingsPayload, h2setting(0x6, 10485760)...) // MAX_HEADER_LIST_SIZE
 	settingsPayload = append(settingsPayload, h2setting(0x8, 1)...)        // ENABLE_CONNECT_PROTOCOL
 	settings := frameH2(0x4, 0, 0, settingsPayload)
+	var initWu [4]byte
+	binary.BigEndian.PutUint32(initWu[:], 4194304-65535)
+	connWu := frameH2(0x8, 0, 0, initWu[:])
 	// Every byte this carrier is sent, hex, when COLGRAM_H2_TRACE names a file.
 	//
 	// The reference client's own log has every frame it wrote and read, and the only way to use that log
@@ -1851,7 +1854,9 @@ func dialH2Raw(ctx context.Context, addr string, cert tls.Certificate) (*h2raw, 
 	// with status 200, answers a SYN-ACK, and then forwards no data is indistinguishable from a correct one
 	// at every layer this client can see. The bytes are the layer below that.
 	_ = c.conn.SetWriteDeadline(ioDeadline(ctx, 4*time.Second))
-	if _, err := c.conn.Write(append([]byte("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"), settings...)); err != nil {
+	preface := append([]byte("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"), settings...)
+	preface = append(preface, connWu...)
+	if _, err := c.conn.Write(preface); err != nil {
 		tc.Close()
 		return nil, err
 	}
@@ -2159,7 +2164,7 @@ func (c *h2raw) writeData(b []byte) error {
 	return err
 }
 
-const h2WindowUpdateThreshold uint32 = 1 << 20 // 25% of 4 MB INITIAL_WINDOW_SIZE
+const h2WindowUpdateThreshold uint32 = 256 << 10 // 256 KB smooth credit replenishment
 
 // credit accumulates flow-control credit and emits both connection and stream WINDOW_UPDATE
 // frames in a single coalesced Write() once >= 1 MB has been consumed.

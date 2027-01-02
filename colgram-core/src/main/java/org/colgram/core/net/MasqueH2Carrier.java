@@ -43,7 +43,7 @@ import javax.net.ssl.SSLSocket;
 public final class MasqueH2Carrier {
 
     public static final int H2_INITIAL_WINDOW = 8_388_608;          // 8 MB
-    public static final int H2_RX_CREDIT_BATCH = 2_097_152;         // 2 MB (8x fewer WINDOW_UPDATE wakeups)
+    public static final int H2_RX_CREDIT_BATCH = 524_288;            // 512 KB smoother credit flow
     public static final long WRITE_STALL_MS = 8_000L;
     public static final long SEND_WINDOW_STALL_MS = 12_000L;
     // CryoRadio adaptive H2 PING tiers (always <= TCP_KEEPIDLE - 15s; lean yet below CGNAT/TSPU drop)
@@ -78,6 +78,7 @@ public final class MasqueH2Carrier {
     private static final int BULK_RING_CAP = 512;
     private static final int TX_BATCH_BUF_BYTES = 32_768;
     private static final long TX_CREDIT_ONLY_COALESCE_MS = 4L;
+    private static final long TX_ACK_COALESCE_MS = 1L;
     private static final long TX_BULK_COALESCE_MS = 2L;
     private static final int BUF_32K_POOL_CAP = 8;
     private static final ConcurrentLinkedQueue<byte[]> BUF_32K_POOL = new ConcurrentLinkedQueue<>();
@@ -729,11 +730,11 @@ public final class MasqueH2Carrier {
         return foreground ? PING_INTERVAL_FG_MS : PING_INTERVAL_BG_MS;
     }
 
-    long nextWatchdogDelayMs(long nowMs, boolean foreground) {
+    public long nextWatchdogDelayMs(long nowMs, boolean foreground) {
         return nextWatchdogDelayMs(nowMs, foreground, true);
     }
 
-    long nextWatchdogDelayMs(long nowMs, boolean foreground, boolean allowIdlePing) {
+    public long nextWatchdogDelayMs(long nowMs, boolean foreground, boolean allowIdlePing) {
         if (!open.get()) return Long.MAX_VALUE;
         long pingIntervalMs = effectivePingIntervalMs(foreground);
         long minDelay = allowIdlePing ? pingIntervalMs : Long.MAX_VALUE;
@@ -1312,6 +1313,29 @@ public final class MasqueH2Carrier {
                             System.arraycopy(ctrl, 0, batchBuf, batchPos, ctrl.length);
                             batchPos += ctrl.length;
                             hasUrgentTx = true;
+                        }
+                    }
+
+                    // Tier 2 ACK micro-coalesce (1ms): packs bursts of pure TCP ACKs into fewer
+                    // TLS records while keeping ctrlRing/UDP/DNS at 0ms.
+                    if (batchPos == 0 && h2CtrlQueue.isEmpty() && ctrlRing.isEmpty()
+                            && !interactiveRing.isEmpty() && interactiveRing.count < 8) {
+                        try {
+                            txLock.wait(TX_ACK_COALESCE_MS);
+                        } catch (InterruptedException ie) {
+                            if (!open.get()) break;
+                        }
+                        if (!open.get()) break;
+                        while (!h2CtrlQueue.isEmpty()) {
+                            byte[] ctrl = h2CtrlQueue.peek();
+                            if (ctrl == null) break;
+                            if (batchPos > 0 && batchPos + ctrl.length > batchBuf.length) break;
+                            h2CtrlQueue.poll();
+                            if (ctrl.length <= batchBuf.length - batchPos) {
+                                System.arraycopy(ctrl, 0, batchBuf, batchPos, ctrl.length);
+                                batchPos += ctrl.length;
+                                hasUrgentTx = true;
+                            }
                         }
                     }
 

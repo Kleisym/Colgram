@@ -389,12 +389,28 @@ public final class ColgramReadReceiptsHelper {
                 }
                 orderedPeerIds.add(peerId);
                 orderedDates.add(date);
-                // Tier 1: resolve immediately from in-memory MessagesController cache
+                // Tier 1: resolve immediately from in-memory MessagesController cache (only if name is populated)
                 TLObject cachedObj = peerId > 0 ? mc.getUser(peerId) : mc.getChat(-peerId);
-                if (cachedObj != null) {
+                boolean cachedHasName = false;
+                if (cachedObj instanceof TLRPC.User) {
+                    TLRPC.User cu = (TLRPC.User) cachedObj;
+                    cachedHasName = !TextUtils.isEmpty(cu.first_name)
+                            || !TextUtils.isEmpty(cu.last_name)
+                            || !TextUtils.isEmpty(UserObject.getPublicUsername(cu))
+                            || UserObject.isDeleted(cu);
+                } else if (cachedObj instanceof TLRPC.Chat) {
+                    TLRPC.Chat cc = (TLRPC.Chat) cachedObj;
+                    cachedHasName = !TextUtils.isEmpty(cc.title);
+                }
+                if (cachedObj != null && cachedHasName) {
                     resolved.put(peerId, cachedObj);
                 } else if (peerId > 0) {
+                    if (cachedObj != null) {
+                        resolved.put(peerId, cachedObj);
+                    }
                     missingUsers.add(peerId);
+                } else if (cachedObj != null) {
+                    resolved.put(peerId, cachedObj);
                 }
             }
 
@@ -406,7 +422,70 @@ public final class ColgramReadReceiptsHelper {
                 return;
             }
 
-            // Tier 2: only when memory cache is missing IDs, request participants / full chat
+            Runnable finishWithUsersBatch = () -> {
+                ArrayList<Long> unresolvedIds = new ArrayList<>();
+                for (int i = 0; i < missingUsers.size(); i++) {
+                    long uid = missingUsers.get(i);
+                    TLObject r = resolved.get(uid);
+                    boolean ok = false;
+                    if (r instanceof TLRPC.User) {
+                        TLRPC.User ru = (TLRPC.User) r;
+                        ok = !TextUtils.isEmpty(ru.first_name)
+                                || !TextUtils.isEmpty(ru.last_name)
+                                || !TextUtils.isEmpty(UserObject.getPublicUsername(ru))
+                                || UserObject.isDeleted(ru);
+                    }
+                    if (!ok && unresolvedIds.size() < 50) {
+                        unresolvedIds.add(uid);
+                    }
+                }
+                if (unresolvedIds.isEmpty()) {
+                    finishTier3AndEmit.run();
+                    return;
+                }
+                TLRPC.TL_users_getUsers batchReq = new TLRPC.TL_users_getUsers();
+                TLRPC.InputPeer inputPeer = mc.getInputPeer(dialogId);
+                for (int i = 0; i < unresolvedIds.size(); i++) {
+                    long uid = unresolvedIds.get(i);
+                    TLRPC.User existing = mc.getUser(uid);
+                    if (existing != null && existing.access_hash != 0) {
+                        TLRPC.TL_inputUser iu = new TLRPC.TL_inputUser();
+                        iu.user_id = uid;
+                        iu.access_hash = existing.access_hash;
+                        batchReq.id.add(iu);
+                    } else if (inputPeer != null && msgId > 0) {
+                        TLRPC.TL_inputUserFromMessage iufm = new TLRPC.TL_inputUserFromMessage();
+                        iufm.peer = inputPeer;
+                        iufm.msg_id = msgId;
+                        iufm.user_id = uid;
+                        batchReq.id.add(iufm);
+                    }
+                }
+                if (batchReq.id.isEmpty()) {
+                    finishTier3AndEmit.run();
+                    return;
+                }
+                ConnectionsManager.getInstance(currentAccount).sendRequest(batchReq, (r2, e2) -> {
+                    if (e2 == null && r2 instanceof Vector) {
+                        Vector vec = (Vector) r2;
+                        ArrayList<TLRPC.User> fetched = new ArrayList<>();
+                        for (int i = 0; i < vec.objects.size(); i++) {
+                            Object o = vec.objects.get(i);
+                            if (o instanceof TLRPC.User) {
+                                TLRPC.User u = (TLRPC.User) o;
+                                fetched.add(u);
+                                resolved.put(u.id, u);
+                            }
+                        }
+                        if (!fetched.isEmpty()) {
+                            mc.putUsers(fetched, false);
+                        }
+                    }
+                    finishTier3AndEmit.run();
+                }, ConnectionsManager.RequestFlagInvokeAfter);
+            };
+
+            // Tier 2: only when memory cache is missing IDs (or names), request participants / full chat
             if (ChatObject.isChannel(chat)) {
                 TLRPC.TL_channels_getParticipants usersReq = new TLRPC.TL_channels_getParticipants();
                 usersReq.limit = Math.max(100, mc.config.chatReadMarkSizeThreshold.get());
@@ -426,7 +505,7 @@ public final class ColgramReadReceiptsHelper {
                             }
                         }
                     }
-                    finishTier3AndEmit.run();
+                    finishWithUsersBatch.run();
                 }, ConnectionsManager.RequestFlagInvokeAfter);
             } else {
                 TLRPC.TL_messages_getFullChat usersReq = new TLRPC.TL_messages_getFullChat();
@@ -444,7 +523,7 @@ public final class ColgramReadReceiptsHelper {
                             }
                         }
                     }
-                    finishTier3AndEmit.run();
+                    finishWithUsersBatch.run();
                 }, ConnectionsManager.RequestFlagInvokeAfter);
             }
         }, ConnectionsManager.RequestFlagInvokeAfter);

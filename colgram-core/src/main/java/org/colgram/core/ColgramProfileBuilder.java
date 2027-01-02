@@ -891,6 +891,16 @@ public final class ColgramProfileBuilder {
                         .put("outbound", "masque-udp"))
                 .put(new JSONObject()
                         .put("network", "udp")
+                        .put("domain_suffix", new JSONArray()
+                                .put("googlevideo.com")
+                                .put("youtube.com")
+                                .put("ytimg.com")
+                                .put("ggpht.com")
+                                .put("googleapis.com")
+                                .put("google.com"))
+                        .put("outbound", "direct"))
+                .put(new JSONObject()
+                        .put("network", "udp")
                         .put("port_range", new JSONArray().put("50000:65535"))
                         .put("outbound", "masque-udp"));
     }
