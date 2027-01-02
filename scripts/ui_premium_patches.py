@@ -18,7 +18,16 @@ def _eol_replace(path: str, old: str, new: str, label: str, eol_patch_fn, marker
         return
     with open(path, "r", encoding="utf-8", errors="ignore", newline="") as fh:
         norm = fh.read().replace("\r\n", "\n")
-    if (marker and marker in norm) or new in norm:
+    try:
+        import tlgen_migrate as _tlm
+    except ImportError:
+        from scripts import tlgen_migrate as _tlm
+    marker_hit = _tlm.is_marker_present(norm, marker)
+    if marker_hit or _tlm.is_replacement_present(norm, new.replace("\r\n", "\n")):
+        return
+    matched = _tlm.find_matching_anchor(norm, old.replace("\r\n", "\n"), new.replace("\r\n", "\n"))
+    if matched is not None:
+        eol_patch_fn(path, matched[0], matched[1], label)
         return
     eol_patch_fn(path, old, new, label)
 
@@ -36,12 +45,20 @@ def _upgrade_or_patch(
         return
     with open(path, "r", encoding="utf-8", errors="ignore", newline="") as fh:
         norm = fh.read().replace("\r\n", "\n")
-    if (marker and marker in norm) or new in norm:
+    try:
+        import tlgen_migrate as _tlm
+    except ImportError:
+        from scripts import tlgen_migrate as _tlm
+    new_n = new.replace("\r\n", "\n")
+    marker_hit = _tlm.is_marker_present(norm, marker)
+    if marker_hit or _tlm.is_replacement_present(norm, new_n):
         return
     for legacy in legacy_variants:
-        if legacy and legacy in norm:
-            eol_patch_fn(path, legacy, new, label)
-            return
+        if legacy:
+            matched = _tlm.find_matching_anchor(norm, legacy.replace("\r\n", "\n"), new_n)
+            if matched is not None:
+                eol_patch_fn(path, matched[0], matched[1], label)
+                return
     eol_patch_fn(path, raw_old, new, label)
 
 
@@ -1754,7 +1771,7 @@ def _patch_native_saved_tags_symbiosis(repo_path: str, eol_patch_fn) -> None:
         ),
         "MessagesStorage.java onReactionsUpdate handle null pastReactions",
         eol_patch_fn,
-        marker="if ((a == null || a.results == null || a.results.isEmpty()) && (b == null || b.results == null || b.results.isEmpty()))",
+        marker=("if ((a == null || a.results == null || a.results.isEmpty()) && (b == null || b.results == null || b.results.isEmpty()))", "SavedReactionsUpdate pair = reactionUpdates.get(i);"),
     )
 
     # G. MessagesController.java — processLoadedMessages hydrate, getSavedTagName/Count/Rename/Fetch symbiosis
@@ -1900,8 +1917,26 @@ def _patch_native_saved_tags_symbiosis(repo_path: str, eol_patch_fn) -> None:
         eol_patch_fn,
         marker="ColgramSavedTagsStore.setTagLabel(",
     )
-    _eol_replace(
+    _upgrade_or_patch(
         mc_path,
+        [
+            (
+                "            if (!TextUtils.isEmpty(name)) {\n"
+                "                tag.title = name;\n"
+                "            }\n"
+                "            tag.count = 1;\n"
+                "            tags.tags.add(tag);\n"
+                "            changed = true;\n"
+                "        }\n"
+                "        if (changed) {\n"
+                "            TLMethod_messages_updateSavedReactionTag req = new TLMethod_messages_updateSavedReactionTag();\n"
+                "            req.reaction = reaction.toTLReaction();\n"
+                "            if (!TextUtils.isEmpty(name)) {\n"
+                "                req.title = name;\n"
+                "            }\n"
+                "            getConnectionsManager().sendRequest(req, null);"
+            ),
+        ],
         (
             "            if (!TextUtils.isEmpty(name)) {\n"
             "                tag.title = name;\n"
@@ -1930,10 +1965,9 @@ def _patch_native_saved_tags_symbiosis(repo_path: str, eol_patch_fn) -> None:
             "        }\n"
             "        if (changed) {\n"
             "            if (getUserConfig().isPremium()) {\n"
-            "                TLRPC.TL_messages_updateSavedReactionTag req = new TLRPC.TL_messages_updateSavedReactionTag();\n"
+            "                TLMethod_messages_updateSavedReactionTag req = new TLMethod_messages_updateSavedReactionTag();\n"
             "                req.reaction = reaction.toTLReaction();\n"
             "                if (!TextUtils.isEmpty(name)) {\n"
-            "                    req.flags |= 1;\n"
             "                    req.title = name;\n"
             "                }\n"
             "                getConnectionsManager().sendRequest(req, null);\n"
@@ -1941,7 +1975,7 @@ def _patch_native_saved_tags_symbiosis(repo_path: str, eol_patch_fn) -> None:
         ),
         "MessagesController.java renameSavedReactionTag gate RPC on isPremium()",
         eol_patch_fn,
-        marker="if (getUserConfig().isPremium()) {\n                TLRPC.TL_messages_updateSavedReactionTag req =",
+        marker=("if (getUserConfig().isPremium()) {\n                TLRPC.TL_messages_updateSavedReactionTag req =", "if (getUserConfig().isPremium()) {\n                TLMethod_messages_updateSavedReactionTag req ="),
     )
     _eol_replace(
         mc_path,
@@ -1961,8 +1995,36 @@ def _patch_native_saved_tags_symbiosis(repo_path: str, eol_patch_fn) -> None:
         eol_patch_fn,
         marker="ColgramNativeTagsBridge.mergeIntoSavedReactionTags(currentAccount, topic_id, cached)",
     )
-    _eol_replace(
+    _upgrade_or_patch(
         mc_path,
+        [
+            (
+                "                if (finalResult instanceof TLGen_messages_SavedReactionTags_savedReactionTags) {\n"
+                "                    reactionTags.put(topic_id, (TLGen_messages_SavedReactionTags_savedReactionTags) finalResult);\n"
+                "                    getNotificationCenter().postNotificationName(NotificationCenter.savedReactionTagsUpdate, topic_id);\n"
+                "                }\n\n"
+                "                TLMethod_messages_getSavedReactionTags req = new TLMethod_messages_getSavedReactionTags();\n"
+                "                if (finalResult instanceof TLGen_messages_SavedReactionTags_savedReactionTags) {\n"
+                "                    req.hash = finalResult.hash;\n"
+                "                }\n"
+                "                if (topic_id != 0) {\n"
+                "                    req.peer = getInputPeer(topic_id);\n"
+                "                }\n"
+                "                getConnectionsManager().sendRequest(req, (res, err) -> AndroidUtilities.runOnUIThread(() -> {\n"
+                "                    if (res instanceof TLGen_messages_SavedReactionTags_savedReactionTags) {\n"
+                "                        TLGen_messages_SavedReactionTags_savedReactionTags tags = (TLGen_messages_SavedReactionTags_savedReactionTags) res;\n"
+                "                        reactionTags.put(topic_id, tags);\n"
+                "                        getNotificationCenter().postNotificationName(NotificationCenter.savedReactionTagsUpdate, topic_id);\n"
+                "                        saveSavedReactionsTags(topic_id, tags);\n"
+                "                    } else if (res instanceof TLGen_messages_SavedReactionTags_savedReactionTagsNotModified && finalResult == null && req.hash == 0) {\n"
+                "                        TLGen_messages_SavedReactionTags_savedReactionTags emptyTags = new TLGen_messages_SavedReactionTags_savedReactionTags();\n"
+                "                        reactionTags.put(topic_id, emptyTags);\n"
+                "                        getNotificationCenter().postNotificationName(NotificationCenter.savedReactionTagsUpdate, topic_id);\n"
+                "                        saveSavedReactionsTags(topic_id, emptyTags);\n"
+                "                    }\n"
+                "                }));"
+            ),
+        ],
         (
             "                if (finalResult instanceof TLRPC.TL_messages_savedReactionsTags) {\n"
             "                    reactionTags.put(topic_id, (TLRPC.TL_messages_savedReactionsTags) finalResult);\n"
@@ -2004,7 +2066,6 @@ def _patch_native_saved_tags_symbiosis(repo_path: str, eol_patch_fn) -> None:
             "                    req.hash = finalResult.hash;\n"
             "                }\n"
             "                if (topic_id != 0) {\n"
-            "                    req.flags |= 1;\n"
             "                    req.peer = getInputPeer(topic_id);\n"
             "                }\n"
             "                getConnectionsManager().sendRequest(req, (res, err) -> AndroidUtilities.runOnUIThread(() -> {\n"
@@ -2040,7 +2101,7 @@ def _patch_native_saved_tags_symbiosis(repo_path: str, eol_patch_fn) -> None:
         ),
         "MessagesController.java getSavedReactionTags DB & server merge symbiosis",
         eol_patch_fn,
-        marker="TLRPC.TL_messages_savedReactionsTags mergedDb = org.telegram.ui.ColgramNativeTagsBridge.mergeIntoSavedReactionTags(",
+        marker=("TLRPC.TL_messages_savedReactionsTags mergedDb = org.telegram.ui.ColgramNativeTagsBridge.mergeIntoSavedReactionTags(", "TLGen_messages_SavedReactionTags_savedReactionTags mergedDb = org.telegram.ui.ColgramNativeTagsBridge.mergeIntoSavedReactionTags("),
     )
 
     # H. SendMessagesHelper.java — Saved Messages local persistence (!isPremium short-circuit + PREMIUM_ACCOUNT_REQUIRED fallback)
@@ -2925,24 +2986,45 @@ def _patch_premium_plus_features(repo_path: str, eol_patch_fn) -> None:
         "TranslateController.java isFeatureAvailable local translator",
         eol_patch_fn,
     )
-    _eol_replace(
-        tc_path,
-        (
-            "        return (\n"
-            "            UserConfig.getInstance(currentAccount).isPremium() ||\n"
-            "            chat != null && chat.autotranslation\n"
-            "        );"
-        ),
-        (
-            "        return (\n"
-            "            UserConfig.getInstance(currentAccount).isPremium() ||\n"
-            "            org.colgram.core.ColgramPremiumConfig.isLocalTranslatorEnabled() ||\n"
-            "            chat != null && chat.autotranslation\n"
-            "        );"
-        ),
-        "TranslateController.java isFeatureAvailable(dialogId) local translator",
-        eol_patch_fn,
-    )
+    _tc_src = open(tc_path, "r", encoding="utf-8", errors="ignore").read() if os.path.isfile(tc_path) else ""
+    if "public boolean hasDialogAccess(long dialogId)" in _tc_src:
+        _eol_replace(
+            tc_path,
+            (
+                "    public boolean hasDialogAccess(long dialogId) {\n"
+                "        if (getUserConfig().isPremium()) return true;\n"
+                "        final TLGen_Chat chat = getMessagesController().getChat(-dialogId);\n"
+                "        if (chat != null && chat.autotranslation) return true;"
+            ),
+            (
+                "    public boolean hasDialogAccess(long dialogId) {\n"
+                "        if (getUserConfig().isPremium() || org.colgram.core.ColgramPremiumConfig.isLocalTranslatorEnabled()) return true;\n"
+                "        final TLGen_Chat chat = getMessagesController().getChat(-dialogId);\n"
+                "        if (chat != null && chat.autotranslation) return true;"
+            ),
+            "TranslateController.java isFeatureAvailable(dialogId) local translator",
+            eol_patch_fn,
+            marker="org.colgram.core.ColgramPremiumConfig.isLocalTranslatorEnabled()) return true;",
+        )
+    else:
+        _eol_replace(
+            tc_path,
+            (
+                "        return (\n"
+                "            UserConfig.getInstance(currentAccount).isPremium() ||\n"
+                "            chat != null && chat.autotranslation\n"
+                "        );"
+            ),
+            (
+                "        return (\n"
+                "            UserConfig.getInstance(currentAccount).isPremium() ||\n"
+                "            org.colgram.core.ColgramPremiumConfig.isLocalTranslatorEnabled() ||\n"
+                "            chat != null && chat.autotranslation\n"
+                "        );"
+            ),
+            "TranslateController.java isFeatureAvailable(dialogId) local translator",
+            eol_patch_fn,
+        )
     _eol_replace(
         tc_path,
         "    private Boolean chatTranslateEnabled;",
@@ -3444,7 +3526,6 @@ def _patch_cg27_premium_unlocks_and_forward_folders(repo_path: str, eol_patch_fn
             "                    req.hash = finalResult.hash;\n"
             "                }\n"
             "                if (topic_id != 0) {\n"
-            "                    req.flags |= 1;\n"
             "                    req.peer = getInputPeer(topic_id);\n"
             "                }\n"
             "                getConnectionsManager().sendRequest(req, (res, err) -> AndroidUtilities.runOnUIThread(() -> {"
@@ -3464,7 +3545,6 @@ def _patch_cg27_premium_unlocks_and_forward_folders(repo_path: str, eol_patch_fn
             "                    req.hash = finalResult.hash;\n"
             "                }\n"
             "                if (topic_id != 0) {\n"
-            "                    req.flags |= 1;\n"
             "                    req.peer = getInputPeer(topic_id);\n"
             "                }\n"
             "                getConnectionsManager().sendRequest(req, (res, err) -> AndroidUtilities.runOnUIThread(() -> {"
@@ -4251,7 +4331,7 @@ def _patch_cg27_premium_unlocks_and_forward_folders(repo_path: str, eol_patch_fn
         "                if (getUserConfig().isPremium() || org.colgram.core.ColgramPremiumConfig.isLocalTranslatorEnabled() || currentChat != null && currentChat.autotranslation) {\n                    getMessagesController().getTranslateController().toggleTranslatingDialog(getDialogId());",
         "ChatActivity.java CG27 unlock top Translate bar tap",
         eol_patch_fn,
-        marker="org.colgram.core.ColgramPremiumConfig.isLocalTranslatorEnabled() || currentChat != null && currentChat.autotranslation",
+        marker=("org.colgram.core.ColgramPremiumConfig.isLocalTranslatorEnabled() || currentChat != null && currentChat.autotranslation", "getMessagesController().getTranslateController().hasDialogAccess(getDialogId())"),
     )
     lang_sel = os.path.join(ui, "LanguageSelectActivity.java")
     _eol_replace(

@@ -10,14 +10,19 @@ def _patch_eol_variants(eol_patch_fn, filepath: str, anchors: list[str], replace
     if os.path.exists(filepath):
         with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
             norm = f.read().replace("\r\n", "\n")
-        if superseded_marker and superseded_marker.replace("\r\n", "\n") in norm:
+        try:
+            import tlgen_migrate as _tlm
+        except ImportError:
+            from scripts import tlgen_migrate as _tlm
+        if superseded_marker and _tlm.is_marker_present(norm, superseded_marker):
             return
-        if replacement.replace("\r\n", "\n").strip() in norm:
-            eol_patch_fn(filepath, replacement, replacement, desc)
+        _repl_n = replacement.replace("\r\n", "\n")
+        if _repl_n.strip() in norm or _tlm.is_replacement_present(norm, _repl_n.strip()):
             return
         for anchor in anchors:
-            if anchor.replace("\r\n", "\n") in norm:
-                eol_patch_fn(filepath, anchor, replacement, desc)
+            matched = _tlm.find_matching_anchor(norm, anchor.replace("\r\n", "\n"), _repl_n)
+            if matched is not None:
+                eol_patch_fn(filepath, matched[0], matched[1], desc)
                 return
     eol_patch_fn(filepath, anchors[-1], replacement, desc)
 
@@ -25,19 +30,23 @@ def _patch_eol_variants(eol_patch_fn, filepath: str, anchors: list[str], replace
 def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
     """Apply all Workstream A anti-detect & session hygiene patches cleanly and 2-pass idempotently."""
     # 1. ConnectionsManager.cpp: NEVER serialize loopback TL_inputClientProxy (127.0.0.1 / ::1 / localhost) (AD-04).
+    # Telegram 13.5.0+ replaced the C++ socket engine with Rust mtproto-engine (ConnectionsManagerEngine.cpp),
+    # and Colgram ships the prebuilt official native .so bundle (externalNativeBuild stripped).
     conn_cpp = os.path.join(repo_path, "TMessagesProj", "jni", "tgnet", "ConnectionsManager.cpp")
-    _patch_eol_variants(
-        eol_patch_fn,
-        conn_cpp,
-        [
-            """            if (!proxyAddress.empty() && !proxySecret.empty()) {
+    cpp_rust_only = os.path.isfile(os.path.join(repo_path, "TMessagesProj", "jni", "tgnet", "ConnectionsManagerEngine.cpp"))
+    if not cpp_rust_only:
+        _patch_eol_variants(
+            eol_patch_fn,
+            conn_cpp,
+            [
+                """            if (!proxyAddress.empty() && !proxySecret.empty()) {
                 request->flags |= 1;
                 request->proxy = std::make_unique<TL_inputClientProxy>();
                 request->proxy->address = proxyAddress;
                 request->proxy->port = proxyPort;
             }"""
-        ],
-        """            bool isLoopbackProxy = false;
+            ],
+            """            bool isLoopbackProxy = false;
             if (!proxyAddress.empty()) {
                 std::string proxyAddrLower;
                 proxyAddrLower.reserve(proxyAddress.size());
@@ -58,8 +67,8 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                 request->proxy->address = proxyAddress;
                 request->proxy->port = proxyPort;
             }""",
-        "ConnectionsManager.cpp guard TL_inputClientProxy against loopback proxy leak",
-    )
+            "ConnectionsManager.cpp guard TL_inputClientProxy against loopback proxy leak",
+        )
 
     # 1b. ConnectionsManager.h, ConnectionsManager.cpp, TgNetWrapper.cpp: live native setDeviceIdentity reload (CG14).
     conn_h = os.path.join(repo_path, "TMessagesProj", "jni", "tgnet", "ConnectionsManager.h")
@@ -78,11 +87,12 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         "ConnectionsManager.h declare setDeviceIdentity",
     )
 
-    _patch_eol_variants(
-        eol_patch_fn,
-        conn_cpp,
-        [
-            """void ConnectionsManager::setSystemLangCode(std::string langCode) {
+    if not cpp_rust_only:
+        _patch_eol_variants(
+            eol_patch_fn,
+            conn_cpp,
+            [
+                """void ConnectionsManager::setSystemLangCode(std::string langCode) {
     scheduleTask([&, langCode] {
         if (currentSystemLangCode == langCode) {
             return;
@@ -98,7 +108,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         updateDcSettings(0, false, false);
     });
 }""",
-            """void ConnectionsManager::setSystemLangCode(std::string langCode) {
+                """void ConnectionsManager::setSystemLangCode(std::string langCode) {
     scheduleTask([&, langCode] {
         if (currentSystemLangCode == langCode) {
             return;
@@ -111,8 +121,8 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         updateDcSettings(0, false, false);
     });
 }"""
-        ],
-        """void ConnectionsManager::setSystemLangCode(std::string langCode) {
+            ],
+            """void ConnectionsManager::setSystemLangCode(std::string langCode) {
     scheduleTask([&, langCode] {
         if (currentSystemLangCode == langCode) {
             return;
@@ -154,9 +164,9 @@ void ConnectionsManager::setDeviceIdentity(std::string deviceModel, std::string 
         updateDcSettings(0, false, false);
     });
 }""",
-        "ConnectionsManager.cpp implement setDeviceIdentity live reload",
-        superseded_marker="void ConnectionsManager::setDeviceIdentity(",
-    )
+            "ConnectionsManager.cpp implement setDeviceIdentity live reload",
+            superseded_marker="void ConnectionsManager::setDeviceIdentity(",
+        )
 
     tgnet_wrapper = os.path.join(repo_path, "TMessagesProj", "jni", "TgNetWrapper.cpp")
     _patch_eol_variants(
@@ -430,6 +440,19 @@ void setDeviceIdentity(JNIEnv *env, jclass c, jint instanceNum, jstring deviceMo
     else:
         cm_norm = ""
 
+    _cm_sh_rust = (
+        "        // Server config: the account's sessions run on the Rust MTProto engine (jni/tgnet/EngineHost.h).\n"
+        "        // Read at each account's first init, so a change takes effect after a restart.\n"
+        "        native_setRustEngine(currentAccount, false); // COLGRAM_CG72_DISABLE_RUST_MTPROTO = 1"
+        if "native_setRustEngine(" in cm_norm
+        else ""
+    )
+    _cm_sh_tail = (
+        "        boolean effectivePush = enablePushConnection || org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled();\n"
+        + _cm_sh_rust
+        if _cm_sh_rust
+        else "        boolean effectivePush = enablePushConnection || org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled();"
+    )
     _patch_eol_variants(
         eol_patch_fn,
         conn_mgr,
@@ -508,25 +531,22 @@ void setDeviceIdentity(JNIEnv *env, jclass c, jint instanceNum, jstring deviceMo
 
         boolean effectivePush = enablePushConnection || org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled();""",
         ],
-        """        if (packageId == null) {
+        f"""        if (packageId == null) {{
             packageId = "";
-        }
+        }}
 
         regId = org.colgram.core.ColgramSessionHygiene.sanitizeDeviceToken(regId);
         systemVersion = org.colgram.core.ColgramSessionHygiene.normalizeAndroidSystemVersion(systemVersion);
         appVersion = org.colgram.core.ColgramSessionHygiene.stripColgramVersionPreservingBuild(appVersion);
-        if (org.colgram.core.ColgramConfig.isMaxAnonymityEnabled()) {
+        if (org.colgram.core.ColgramConfig.isMaxAnonymityEnabled()) {{
             packageId = "org.telegram.messenger";
-            if (!enablePushConnection) {
+            if (!enablePushConnection) {{
                 regId = "";
-            }
+            }}
             cFingerprint = "";
             timezoneOffset = 0;
-        }
-        boolean effectivePush = enablePushConnection || org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled();
-        // Server config: the account's sessions run on the Rust MTProto engine (jni/tgnet/EngineHost.h).
-        // Read at each account's first init, so a change takes effect after a restart.
-        native_setRustEngine(currentAccount, false); // COLGRAM_CG72_DISABLE_RUST_MTPROTO = 1""",
+        }}
+{_cm_sh_tail}""",
         "ConnectionsManager.java sanitize device token, app/system version, and omit fake installer in init",
         superseded_marker='            installer = "";\n            regId = "";',
     )
@@ -574,17 +594,18 @@ void setDeviceIdentity(JNIEnv *env, jclass c, jint instanceNum, jstring deviceMo
             superseded_marker="// colgram-cg68-fw-ghost-online-drops",
         )
 
-    _patch_eol_variants(
-        eol_patch_fn,
-        conn_mgr,
-        [
-            """                httpConnection.addRequestProperty("User-Agent", "Mozilla/5.0 (iPhone; CPU iPhone OS 10_0 like Mac OS X) AppleWebKit/602.1.38 (KHTML, like Gecko) Version/10.0 Mobile/14A5297c Safari/602.1");
+    if "class ResolveHostByNameTask" in cm_norm:
+        _patch_eol_variants(
+            eol_patch_fn,
+            conn_mgr,
+            [
+                """                httpConnection.addRequestProperty("User-Agent", "Mozilla/5.0 (iPhone; CPU iPhone OS 10_0 like Mac OS X) AppleWebKit/602.1.38 (KHTML, like Gecko) Version/10.0 Mobile/14A5297c Safari/602.1");
                 httpConnection.addRequestProperty("Host", "dns.google.com");"""
-        ],
-        """                httpConnection.addRequestProperty("User-Agent", org.colgram.core.ColgramSessionHygiene.getStableAndroidWebUa());
+            ],
+            """                httpConnection.addRequestProperty("User-Agent", org.colgram.core.ColgramSessionHygiene.getStableAndroidWebUa());
                 httpConnection.addRequestProperty("Host", "dns.google.com");""",
-        "ConnectionsManager.java replace iOS 10 DoH fallback UA in ResolveHostByNameTask",
-    )
+            "ConnectionsManager.java replace iOS 10 DoH fallback UA in ResolveHostByNameTask",
+        )
     _patch_eol_variants(
         eol_patch_fn,
         conn_mgr,

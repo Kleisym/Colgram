@@ -58,8 +58,19 @@ def _write_if_changed(path: str, old_norm: str, new_norm: str, eol: str) -> bool
 
 
 def _sync_bytes_if_changed(src_path: str, dst_path: str) -> bool:
-    with open(src_path, "rb") as fh:
-        src_data = fh.read()
+    try:
+        import tlgen_migrate as _tlm
+    except ImportError:
+        from scripts import tlgen_migrate as _tlm
+    active = _tlm.get_active_renames()
+    if active and src_path.endswith((".java", ".kt")) and os.path.isfile(src_path):
+        with open(src_path, "r", encoding="utf-8", errors="ignore", newline="") as fh:
+            raw = fh.read()
+        translated, _ = _tlm.translate_java_source(raw, active)
+        src_data = translated.encode("utf-8")
+    else:
+        with open(src_path, "rb") as fh:
+            src_data = fh.read()
     if os.path.isfile(dst_path):
         with open(dst_path, "rb") as fh:
             if fh.read() == src_data:

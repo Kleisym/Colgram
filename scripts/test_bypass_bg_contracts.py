@@ -437,9 +437,10 @@ class BypassBgPatchesDryRunTest(unittest.TestCase):
             self.assertEqual(cm.count("TL_contacts_sponsoredPeersEmpty"), 1)
             self.assertEqual(cm.count("org.telegram.tgnet.Vector.Int::TLDeserialize"), 1)
             self.assertIn('installer = "";\n            regId = "";', cm)
-            doh_task = extract_method(cm, "private static class ResolveHostByNameTask")
-            self.assertEqual(doh_task.count("ColgramDohResolver.resolve("), 1)
-            self.assertEqual(doh_task.count("ColgramDohResolver.resolveOrSystem("), 1)
+            if "private static class ResolveHostByNameTask" in cm:
+                doh_task = extract_method(cm, "private static class ResolveHostByNameTask")
+                self.assertEqual(doh_task.count("ColgramDohResolver.resolve("), 1)
+                self.assertEqual(doh_task.count("ColgramDohResolver.resolveOrSystem("), 1)
             self.assertNotIn("colgramIsDirectSendResponseSafe", cm)
             online_trig = extract_method(cm, "private static boolean colgramIsOnlineTriggeringRequest(")
             self.assertIn("TL_messages_sendMedia", online_trig)

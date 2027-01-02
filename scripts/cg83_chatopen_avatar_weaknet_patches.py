@@ -64,12 +64,19 @@ def _patch_once(
     norm, eol = _read_norm(path)
     if marker in norm:
         return False
+    try:
+        import tlgen_migrate as _tlm
+    except ImportError:
+        from scripts import tlgen_migrate as _tlm
+    _repl_n = replacement.replace("\r\n", "\n")
     for tgt in targets:
         tgt_n = tgt.replace("\r\n", "\n")
-        if tgt_n in norm:
+        matched = _tlm.find_matching_anchor(norm, tgt_n, _repl_n)
+        if matched is not None:
+            m_old, m_new = matched
             if eol_patch_fn is not None:
-                return bool(eol_patch_fn(path, tgt, replacement, description))
-            updated = norm.replace(tgt_n, replacement.replace("\r\n", "\n"), 1)
+                return bool(eol_patch_fn(path, m_old, m_new, description))
+            updated = norm.replace(m_old, m_new, 1)
             return _write_norm(path, updated, eol)
     if eol_patch_fn is not None:
         return bool(eol_patch_fn(path, targets[0], replacement, description))
@@ -531,6 +538,7 @@ def _patch_avatar_pipeline(repo_path: str, eol_patch_fn=None) -> int:
 
     # FileLoadOperation.java: slow-net cap, zero-DC avatar recovery, Java-side stall watchdog
     flo_path = _java(repo_path, "org", "telegram", "messenger", "FileLoadOperation.java")
+    _flo_has_max_cdn = os.path.isfile(flo_path) and "maxCdnParts =" in open(flo_path, "r", encoding="utf-8", errors="ignore").read()
     if _patch_once(
         flo_path,
         [
@@ -542,23 +550,37 @@ def _patch_avatar_pipeline(repo_path: str, eol_patch_fn=None) -> int:
             "            maxDownloadRequestsAnimation = 2;\n"
             "        }\n"
             "        maxCdnParts = (int) (FileLoader.DEFAULT_MAX_FILE_SIZE / downloadChunkSizeBig);",
+            "        if (isStory && !isSmallOrThumbOrAvatar && colgramWifi) {",
         ],
-        "        } else if (!colgramWifi && colgramSmartOrUltraCell && !forceSmallChunk && !isSmallOrThumbOrAvatar) { // colgram-cg69-avatar-small-chunk\n"
-        "            downloadChunkSize = 1024 * 64;\n"
-        "            downloadChunkSizeBig = 1024 * 128;\n"
-        "            maxDownloadRequests = 2;\n"
-        "            maxDownloadRequestsBig = 2;\n"
-        "            maxDownloadRequestsAnimation = 2;\n"
-        "        }\n"
-        "        // colgram-cg83-slow-net-params-cap\n"
-        "        if (ApplicationLoader.isConnectionSlow() && !forceSmallChunk && !isSmallOrThumbOrAvatar) {\n"
-        "            downloadChunkSize = Math.min(downloadChunkSize, 1024 * 64);\n"
-        "            downloadChunkSizeBig = Math.min(downloadChunkSizeBig, 1024 * 128);\n"
-        "            maxDownloadRequests = Math.min(maxDownloadRequests, 2);\n"
-        "            maxDownloadRequestsBig = Math.min(maxDownloadRequestsBig, 2);\n"
-        "            maxDownloadRequestsAnimation = Math.min(maxDownloadRequestsAnimation, 2);\n"
-        "        }\n"
-        "        maxCdnParts = (int) (FileLoader.DEFAULT_MAX_FILE_SIZE / downloadChunkSizeBig);",
+        (
+            "        } else if (!colgramWifi && colgramSmartOrUltraCell && !forceSmallChunk && !isSmallOrThumbOrAvatar) { // colgram-cg69-avatar-small-chunk\n"
+            "            downloadChunkSize = 1024 * 64;\n"
+            "            downloadChunkSizeBig = 1024 * 128;\n"
+            "            maxDownloadRequests = 2;\n"
+            "            maxDownloadRequestsBig = 2;\n"
+            "            maxDownloadRequestsAnimation = 2;\n"
+            "        }\n"
+            "        // colgram-cg83-slow-net-params-cap\n"
+            "        if (ApplicationLoader.isConnectionSlow() && !forceSmallChunk && !isSmallOrThumbOrAvatar) {\n"
+            "            downloadChunkSize = Math.min(downloadChunkSize, 1024 * 64);\n"
+            "            downloadChunkSizeBig = Math.min(downloadChunkSizeBig, 1024 * 128);\n"
+            "            maxDownloadRequests = Math.min(maxDownloadRequests, 2);\n"
+            "            maxDownloadRequestsBig = Math.min(maxDownloadRequestsBig, 2);\n"
+            "            maxDownloadRequestsAnimation = Math.min(maxDownloadRequestsAnimation, 2);\n"
+            "        }\n"
+            "        maxCdnParts = (int) (FileLoader.DEFAULT_MAX_FILE_SIZE / downloadChunkSizeBig);"
+            if _flo_has_max_cdn
+            else "        // colgram-cg83-slow-net-params-cap\n"
+            "        if (ApplicationLoader.isConnectionSlow() && !forceSmallChunk && !isSmallOrThumbOrAvatar) {\n"
+            "            downloadChunkSize = Math.min(downloadChunkSize, 1024 * 64);\n"
+            "            downloadChunkSizeBig = Math.min(downloadChunkSizeBig, 1024 * 128);\n"
+            "            maxDownloadRequests = Math.min(maxDownloadRequests, 2);\n"
+            "            maxDownloadRequestsBig = Math.min(maxDownloadRequestsBig, 2);\n"
+            "            maxDownloadRequestsAnimation = Math.min(maxDownloadRequestsAnimation, 2);\n"
+            "        }\n"
+            "        if (isStory && !isSmallOrThumbOrAvatar && colgramWifi) {"
+        ),
+
         "FileLoadOperation.updateParams cap parallel burst on slow Wi-Fi/cellular (CG83)",
         marker="colgram-cg83-slow-net-params-cap",
         eol_patch_fn=eol_patch_fn,
@@ -769,7 +791,7 @@ def _patch_avatar_pipeline(repo_path: str, eol_patch_fn=None) -> int:
         "                if (prevMs == null || nowMs < prevMs || (nowMs - prevMs) >= 15_000L) {\n"
         "                    colgramLastDcDiscardAtMs.put(key, nowMs);\n"
         "                    try {\n"
-        "                        ConnectionsManager.getInstance(currentAccount).discardConnection(dc, ConnectionsManager.ConnectionTypeDownload);\n"
+        "                        ConnectionsManager.getInstance(currentAccount).checkConnection();\n"
         "                    } catch (Throwable ignored) {}\n"
         "                    try {\n"
         "                        org.colgram.core.ColgramProxyManager.onV2MediaDownloadStalled(dc);\n"
@@ -1195,8 +1217,13 @@ def _patch_weak_internet_app_layer(repo_path: str, eol_patch_fn=None) -> int:
         changed += 1
 
     # ConnectionsManager.java: widen ResolveHostByNameTask HTTP fallback connect/read timeouts
+    # (removed in Telegram 13.5.0+ Rust-only MTProto engine)
     cm_path = _java(repo_path, "org", "telegram", "tgnet", "ConnectionsManager.java")
-    if _patch_once(
+    cm_has_resolver = False
+    if os.path.isfile(cm_path):
+        with open(cm_path, "r", encoding="utf-8", errors="ignore") as _cmf:
+            cm_has_resolver = "class ResolveHostByNameTask" in _cmf.read()
+    if cm_has_resolver and _patch_once(
         cm_path,
         [
             "                httpConnection.setConnectTimeout(1000);\n"

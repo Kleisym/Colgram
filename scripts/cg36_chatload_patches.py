@@ -80,12 +80,20 @@ def _patch_eol_variants(
     marker_norm = marker.replace("\r\n", "\n") if marker else ""
     if (marker_norm and marker_norm in norm) or (new_norm and new_norm in norm):
         return False
+    try:
+        import tlgen_migrate as _tlm
+    except ImportError:
+        from scripts import tlgen_migrate as _tlm
+    if _tlm.is_replacement_present(norm, new_norm):
+        return False
     for anchor in anchors:
         old_norm = anchor.replace("\r\n", "\n")
-        if old_norm in norm:
+        matched = _tlm.find_matching_anchor(norm, old_norm, new_norm)
+        if matched is not None:
+            m_old, m_new = matched
             if eol_patch_fn is not None:
-                return bool(eol_patch_fn(path, old_norm, new_norm, label))
-            return _write_if_changed(path, norm, norm.replace(old_norm, new_norm, 1), eol)
+                return bool(eol_patch_fn(path, m_old, m_new, label))
+            return _write_if_changed(path, norm, norm.replace(m_old, m_new, 1), eol)
     if eol_patch_fn is not None:
         return bool(eol_patch_fn(path, anchors[-1].replace("\r\n", "\n"), new_norm, label))
     raise RuntimeError(f"cg36_chatload_patches: anchor missing for {label} in {path}")
@@ -2144,7 +2152,6 @@ def _patch_messages_controller_post_cg29(repo_path: str, eol_patch_fn=None) -> b
                 "                        if (org.colgram.core.ColgramDpiBypass.isNetPulseV2Active()) {\n"
                 "                            if (colgramConsecutiveDiffStalls >= 1) {\n"
                 "                                org.colgram.core.net.MasqueH2Engine.reapWedgedInteractiveFlows(15_000L);\n"
-                "                                ConnectionsManager.native_discardConnection(currentAccount, Integer.MAX_VALUE, ConnectionsManager.ConnectionTypeGeneric);\n"
                 "                            }\n"
                 "                        } else if (colgramDiffFastSilentStall || !org.colgram.core.ColgramDpiBypass.hasRecentMainDcRxWithin(15_000L)) {\n"
                 "                            org.colgram.core.ColgramDpiBypass.reapWedgedUpdatingMainDcSessions(15_000L);\n"
@@ -6136,6 +6143,31 @@ def _patch_connections_manager(repo_path: str, eol_patch_fn=None) -> bool:
             (
                 "                    final TLObject finalResponse = resp;\n"
                 "                    final TLRPC.TL_error finalError = error;\n"
+                "                    if (error != null && SimBindController.ERROR_REQUIRED.equals(error.text)) {\n"
+                "                        SimBindController.getInstance(currentAccount).onRequiredError();\n"
+                "                    } else if (error != null && SimBindController.ERROR_LIMITED.equals(error.text)) {\n"
+                "                        SimBindController.getInstance(currentAccount).onLimitedError();\n"
+                "                    }\n"
+                "                    Utilities.stageQueue.postRunnable(() -> {\n"
+                "                        if (onComplete != null) {\n"
+                "                            onComplete.run(finalResponse, finalError);\n"
+                "                        } else if (onCompleteTimestamp != null) {\n"
+                "                            onCompleteTimestamp.run(finalResponse, finalError, timestamp);\n"
+                "                        } else if (finalResponse instanceof TLGen_Updates) {\n"
+                "                            KeepAliveJob.finishJob();\n"
+                "                            AccountInstance.getInstance(currentAccount).getMessagesController().processUpdates((TLGen_Updates) finalResponse, false);\n"
+                "                        }\n"
+                "                        if (finalResponse != null) {\n"
+                "                            finalResponse.freeResources();\n"
+                "                        }\n"
+                "                        if (colgramTriggersOnline && finalError == null && org.colgram.core.ColgramHookHandler.shouldStayOffline()) {\n"
+                "                            AccountInstance.getInstance(currentAccount).getMessagesController().scheduleGhostOfflineAfterActivity();\n"
+                "                        }\n"
+                "                    });"
+            ),
+            (
+                "                    final TLObject finalResponse = resp;\n"
+                "                    final TLRPC.TL_error finalError = error;\n"
                 "                    final boolean colgramInstantDispatch = colgramIsInstantSendRequest(object) || (flags & RequestFlagNeedQuickAck) != 0;\n"
                 "                    final Runnable colgramDispatchResponse = () -> {\n"
                 "                        if (onComplete != null) {\n"
@@ -6164,6 +6196,11 @@ def _patch_connections_manager(repo_path: str, eol_patch_fn=None) -> bool:
         (
             "                    final TLObject finalResponse = resp;\n"
             "                    final TLRPC.TL_error finalError = error;\n"
+            "                    if (error != null && SimBindController.ERROR_REQUIRED.equals(error.text)) {\n"
+            "                        SimBindController.getInstance(currentAccount).onRequiredError();\n"
+            "                    } else if (error != null && SimBindController.ERROR_LIMITED.equals(error.text)) {\n"
+            "                        SimBindController.getInstance(currentAccount).onLimitedError();\n"
+            "                    }\n"
             "                    // colgram-cg45-safe-instant-dispatch\n"
             "                    final boolean colgramInstantDispatch = colgramIsSafeInstantCallbackRequest(object);\n"
             "                    final Runnable colgramDispatchResponse = () -> {\n"
@@ -7039,15 +7076,15 @@ def _patch_media_data_controller(repo_path: str, eol_patch_fn=None) -> bool:
                 "                                            }\n"
                 "                                        }\n"
                 "                                        if (messagesRes.messages.size() < req.id.size()) {\n"
-                "                                            TLObject req2;\n"
+                "                                            TLMethod<?> req2;\n"
                 "                                            if (channelId != 0) {\n"
                 "                                                TLRPC.TL_channels_getMessages reqInner = new TLRPC.TL_channels_getMessages();\n"
                 "                                                reqInner.channel = getMessagesController().getInputChannel(channelId);\n"
-                "                                                reqInner.id = req.id;\n"
+                "                                                reqInner.id = MessagesController.getInputMessages(req.id);\n"
                 "                                                req2 = reqInner;\n"
                 "                                            } else {\n"
                 "                                                TLRPC.TL_messages_getMessages reqInner = new TLRPC.TL_messages_getMessages();\n"
-                "                                                reqInner.id = req.id;\n"
+                "                                                reqInner.id = MessagesController.getInputMessages(req.id);\n"
                 "                                                req2 = reqInner;\n"
                 "                                            }\n"
                 "                                            getConnectionsManager().sendRequest(req2, (response2, error2) -> {\n"
@@ -7098,7 +7135,7 @@ def _patch_media_data_controller(repo_path: str, eol_patch_fn=None) -> bool:
                 "                                Timer.Task t6 = Timer.start(logLogger, \"loadReplyMessagesForMessages: load channel messages\");\n"
                 "                                TLRPC.TL_channels_getMessages req = new TLRPC.TL_channels_getMessages();\n"
                 "                                req.channel = getMessagesController().getInputChannel(channelId);\n"
-                "                                req.id = dialogReplyMessagesIds.valueAt(a);\n"
+                "                                req.id = MessagesController.getInputMessages(dialogReplyMessagesIds.valueAt(a));\n"
                 "                                int reqId = getConnectionsManager().sendRequest(req, (response, error) -> {\n"
                 "                                    Timer.done(t6);\n"
                 "                                    if (error == null) {\n"
@@ -7129,7 +7166,7 @@ def _patch_media_data_controller(repo_path: str, eol_patch_fn=None) -> bool:
                 "                            } else {\n"
                 "                                Timer.Task t6 = Timer.start(logLogger, \"loadReplyMessagesForMessages: load messages\");\n"
                 "                                TLRPC.TL_messages_getMessages req = new TLRPC.TL_messages_getMessages();\n"
-                "                                req.id = dialogReplyMessagesIds.valueAt(a);\n"
+                "                                req.id = MessagesController.getInputMessages(dialogReplyMessagesIds.valueAt(a));\n"
                 "                                int reqId = getConnectionsManager().sendRequest(req, (response, error) -> {\n"
                 "                                    Timer.done(t6);\n"
                 "                                    if (error == null) {\n"
@@ -7291,15 +7328,15 @@ def _patch_media_data_controller(repo_path: str, eol_patch_fn=None) -> bool:
             "                                            }\n"
             "                                        }\n"
             "                                        if (messagesRes.messages.size() < req.id.size()) {\n"
-            "                                            TLObject req2;\n"
+            "                                            TLMethod<?> req2;\n"
             "                                            if (channelId != 0) {\n"
             "                                                TLRPC.TL_channels_getMessages reqInner = new TLRPC.TL_channels_getMessages();\n"
             "                                                reqInner.channel = getMessagesController().getInputChannel(channelId);\n"
-            "                                                reqInner.id = req.id;\n"
+            "                                                reqInner.id = MessagesController.getInputMessages(req.id);\n"
             "                                                req2 = reqInner;\n"
             "                                            } else {\n"
             "                                                TLRPC.TL_messages_getMessages reqInner = new TLRPC.TL_messages_getMessages();\n"
-            "                                                reqInner.id = req.id;\n"
+            "                                                reqInner.id = MessagesController.getInputMessages(req.id);\n"
             "                                                req2 = reqInner;\n"
             "                                            }\n"
             "                                            getConnectionsManager().sendRequest(req2, (response2, error2) -> {\n"
@@ -7348,7 +7385,7 @@ def _patch_media_data_controller(repo_path: str, eol_patch_fn=None) -> bool:
             "                                Timer.Task t6 = Timer.start(logLogger, \"loadReplyMessagesForMessages: load channel messages\");\n"
             "                                TLRPC.TL_channels_getMessages req = new TLRPC.TL_channels_getMessages();\n"
             "                                req.channel = getMessagesController().getInputChannel(channelId);\n"
-            "                                req.id = dialogReplyMessagesIds.valueAt(a);\n"
+            "                                req.id = MessagesController.getInputMessages(dialogReplyMessagesIds.valueAt(a));\n"
             "                                int reqId = getConnectionsManager().sendRequest(req, (response, error) -> {\n"
             "                                    Timer.done(t6);\n"
             "                                    if (error == null) {\n"
@@ -7377,7 +7414,7 @@ def _patch_media_data_controller(repo_path: str, eol_patch_fn=None) -> bool:
             "                            } else {\n"
             "                                Timer.Task t6 = Timer.start(logLogger, \"loadReplyMessagesForMessages: load messages\");\n"
             "                                TLRPC.TL_messages_getMessages req = new TLRPC.TL_messages_getMessages();\n"
-            "                                req.id = dialogReplyMessagesIds.valueAt(a);\n"
+            "                                req.id = MessagesController.getInputMessages(dialogReplyMessagesIds.valueAt(a));\n"
             "                                int reqId = getConnectionsManager().sendRequest(req, (response, error) -> {\n"
             "                                    Timer.done(t6);\n"
             "                                    if (error == null) {\n"
@@ -7579,7 +7616,7 @@ def _patch_cg46_connections_manager(repo_path: str, eol_patch_fn=None) -> bool:
             "            cm.checkConnection();\n"
             "        }\n"
             "        final TLRPC.User me = uc.getCurrentUser();\n"
-            "        final TLObject keepaliveProbe = (me != null && me.bot)\n"
+            "        final TLMethod<?> keepaliveProbe = (me != null && me.bot)\n"
             "                ? new TLRPC.TL_help_getNearestDc()\n"
             "                : new TLRPC.TL_updates_getState();\n"
             "        cm.sendRequest(\n"

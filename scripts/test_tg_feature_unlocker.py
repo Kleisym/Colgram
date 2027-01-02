@@ -466,6 +466,12 @@ public class MessagesController {
                 dst_file.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src_file, dst_file)
                 orig_eols[rel] = _analyze_eol(src_file)
+            for meta_rel in ("Tools/old_method_names.txt", "TMessagesProj/src/main/tlgen/methods.tlgen"):
+                meta_src = tg_src / meta_rel
+                if meta_src.is_file():
+                    meta_dst = dst / meta_rel
+                    meta_dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(meta_src, meta_dst)
 
             r1 = unlocker.apply_auto_unlocks(str(dst), manifest_path=str(REPO_ROOT / "config" / "tg_feature_gates.json"))
             self.assertTrue(r1["ok"], f"Pass 1 failed: {r1}")

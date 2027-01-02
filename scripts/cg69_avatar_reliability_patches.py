@@ -67,12 +67,20 @@ def _patch_once(
     marker_norm = marker.replace("\r\n", "\n") if marker else ""
     if (marker_norm and marker_norm in norm) or (new_norm and new_norm in norm):
         return False
+    try:
+        import tlgen_migrate as _tlm
+    except ImportError:
+        from scripts import tlgen_migrate as _tlm
+    if _tlm.is_replacement_present(norm, new_norm):
+        return False
     for anchor in anchors:
         old_norm = anchor.replace("\r\n", "\n")
-        if old_norm in norm:
+        matched = _tlm.find_matching_anchor(norm, old_norm, new_norm)
+        if matched is not None:
+            m_old, m_new = matched
             if eol_patch_fn is not None:
-                return bool(eol_patch_fn(path, old_norm, new_norm, label))
-            return _write_if_changed(path, norm, norm.replace(old_norm, new_norm, 1), eol)
+                return bool(eol_patch_fn(path, m_old, m_new, label))
+            return _write_if_changed(path, norm, norm.replace(m_old, m_new, 1), eol)
     raise RuntimeError(f"cg69_avatar_reliability_patches: missing anchor for {label} in {path}")
 
 
@@ -146,7 +154,13 @@ def _patch_file_load_operation(msg_dir: str, eol_patch_fn) -> int:
         eol_patch_fn=eol_patch_fn,
     ):
         changed += 1
-    if _patch_once(
+    norm_flo_pre, _ = _read_norm(path)
+    _flo_already_small_avatar = (
+        "if (isSmallOrThumbOrAvatar) {\n                downloadChunkSize = 1024 * 32;" in norm_flo_pre
+        or "COLGRAM_CG84_MEDIUM_STICKER_CHUNKS_V2 = 1" in norm_flo_pre
+        or "COLGRAM_CG84_MEDIUM_STICKER_CHUNKS = 1" in norm_flo_pre
+    )
+    if not _flo_already_small_avatar and _patch_once(
         path,
         [
             "        } else if (!colgramWifi && colgramSmartOrUltraCell && !forceSmallChunk) {",
@@ -205,12 +219,27 @@ def _patch_file_load_operation(msg_dir: str, eol_patch_fn) -> int:
             "                        requestReference(requestInfo);\n"
             "                        return;"
         )
+        upstream_ref_block_135 = (
+            "                    } else if (!requestInfo.isCdn && FileRefController.isFileRefError(error.text)) {\n"
+            "                        requestReference(requestInfo);\n"
+            "                        return;"
+        )
         if cg69_peer_block in norm_flo:
             if _patch_once(
                 path,
                 [cg69_peer_block],
                 cg70_peer_block,
                 "FileLoadOperation.java expand peer avatar ref errors (CG70)",
+                marker="colgram-cg70-peer-ref-errors",
+                eol_patch_fn=eol_patch_fn,
+            ):
+                changed += 1
+        elif upstream_ref_block_135 in norm_flo:
+            if _patch_once(
+                path,
+                [upstream_ref_block_135],
+                upstream_ref_block_135 + "\n" + cg70_peer_block,
+                "FileLoadOperation.java refresh stale peer avatar ref on expanded invalid/missing errors (CG69/CG70)",
                 marker="colgram-cg70-peer-ref-errors",
                 eol_patch_fn=eol_patch_fn,
             ):
@@ -1208,8 +1237,26 @@ def _patch_messages_controller(msg_dir: str, eol_patch_fn) -> int:
             "    }\n"
             "\n"
             "    private void addOrRemoveActiveVoiceChat(",
+            "                    colgramUpdateChatAvatar = true;\n"
+            "                }\n"
+            "            }\n"
+            "        }\n"
+            "    }\n"
+            "\n"
+            "    private void addOrRemoveActiveVoiceChat(",
         ],
         "                org.colgram.core.ColgramHookHandler.recordPeerProfileSnapshot(currentAccount, -chat.id, colgramTitle, colgramUn != null ? colgramUn : \"\", null, chat.photo != null ? chat.photo.photo_id : 0L);\n"
+        "            }\n"
+        "        }\n"
+        "        if (colgramUpdateChatAvatar) {\n"
+        "            AndroidUtilities.runOnUIThread(() -> getNotificationCenter().postNotificationName(NotificationCenter.updateInterfaces, UPDATE_MASK_CHAT_AVATAR));\n"
+        "        }\n"
+        "    }\n"
+        "\n"
+        "    private void addOrRemoveActiveVoiceChat("
+        if "recordPeerProfileSnapshot(currentAccount, -chat.id" in _read_norm(path)[0]
+        else "                    colgramUpdateChatAvatar = true;\n"
+        "                }\n"
         "            }\n"
         "        }\n"
         "        if (colgramUpdateChatAvatar) {\n"

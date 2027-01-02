@@ -352,7 +352,7 @@ class CiWorkflowAndLocalScriptsTest(unittest.TestCase):
         self.assertNotIn('wait "$p1" "$p2" "$p3"', koliti_body)
         patch_idx = koliti_body.index("apply-patches.py Telegram-Src --koliti")
         priv_idx = koliti_body.index("verify-privacy.py Telegram-Src", patch_idx)
-        test_idx = koliti_body.index('unittest discover -s scripts -p "test_*.py"', priv_idx)
+        test_idx = koliti_body.index("scripts/test_cg87_tg1350_autoupdate_contracts.py", priv_idx)
         gradle_idx = koliti_body.index("./gradlew", test_idx)
         self.assertLess(patch_idx, priv_idx)
         self.assertLess(priv_idx, test_idx)

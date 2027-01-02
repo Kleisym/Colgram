@@ -4111,7 +4111,6 @@ public class ColgramNewsFeedActivity extends BaseFragment
         final ConnectionsManager cm = ConnectionsManager.getInstance(currentAccount);
         ChannelInfo seed = seeds.get(0);
         TLRPC.TL_channels_getChannelRecommendations req = new TLRPC.TL_channels_getChannelRecommendations();
-        req.flags = 1;
         TLRPC.TL_inputChannel ic = new TLRPC.TL_inputChannel();
         ic.channel_id = seed.chatId;
         ic.access_hash = seed.accessHash;
@@ -4565,7 +4564,6 @@ public class ColgramNewsFeedActivity extends BaseFragment
                 dispatchPublicPostsSearch(query, gen, mc, cm, rpcFlags, remoteCollected, onPartDone);
             } else {
                 TLRPC.TL_channels_checkSearchPostsFlood floodReq = new TLRPC.TL_channels_checkSearchPostsFlood();
-                floodReq.flags |= 1;
                 floodReq.query = query;
                 final int[] fHolder = new int[1];
                 int fId = cm.sendRequest(floodReq, (response, error) -> {

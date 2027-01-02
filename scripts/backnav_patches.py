@@ -1355,19 +1355,21 @@ def _patch_launch_activity(repo_path: str, eol_patch_fn) -> None:
     )
 
     # 1. Purge auth fragments at end of switchToAccount
+    _la_norm = open(launch_path, "r", encoding="utf-8", errors="ignore").read().replace("\r\n", "\n") if os.path.isfile(launch_path) else ""
+    _la_sim_tail = "\n        checkSimBindRoot();\n        showSimBindSuggest();" if "checkSimBindRoot();" in _la_norm else ""
     _eol_replace(
         launch_path,
         (
             "        updateCurrentConnectionState(currentAccount);\n"
             "\n"
-            "        switchingAccount = false;\n"
+            "        switchingAccount = false;" + _la_sim_tail + "\n"
             "    }"
         ),
         (
             "        updateCurrentConnectionState(currentAccount);\n"
             "\n"
             "        colgramPurgeAuthFragmentsFromAllStacks(null);\n"
-            "        switchingAccount = false;\n"
+            "        switchingAccount = false;" + _la_sim_tail + "\n"
             "    }"
         ),
         "LaunchActivity.java switchToAccount purge auth fragments",

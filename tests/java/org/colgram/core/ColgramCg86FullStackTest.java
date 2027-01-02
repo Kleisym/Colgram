@@ -196,10 +196,10 @@ public final class ColgramCg86FullStackTest {
 
     private static void test5CloakRuntimeAppVersion() {
         ColgramCloak.setRuntimeAppVersion(null);
-        check("13.4.6".equals(ColgramCloak.getEffectiveAppVersion()),
-                "default cloak app version is 13.4.6");
-        ColgramCloak.setRuntimeAppVersion("13.5.0-colgram.ci440");
         check("13.5.0".equals(ColgramCloak.getEffectiveAppVersion()),
+                "default cloak app version is 13.5.0");
+        ColgramCloak.setRuntimeAppVersion("13.6.0-colgram.ci440");
+        check("13.6.0".equals(ColgramCloak.getEffectiveAppVersion()),
                 "runtime cloak version strips -colgram.* suffix");
         ColgramCloak.setRuntimeAppVersion(null);
     }

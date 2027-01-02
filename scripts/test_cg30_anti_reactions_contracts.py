@@ -25,7 +25,10 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
 TEMPLATES = SCRIPTS / "templates"
 CORE = ROOT / "colgram-core" / "src" / "main" / "java" / "org" / "colgram" / "core"
-PATCH_010 = ROOT / "patches" / "010-colgram-13.4.6-consolidated.patch"
+import json as _json
+_NATIVE_PIN = _json.loads((ROOT / "config" / "telegram-native.json").read_text(encoding="utf-8"))
+PATCH_010 = ROOT / "patches" / f"010-colgram-{_NATIVE_PIN['telegram_version']}-consolidated.patch"
+PINNED_COMMIT = _NATIVE_PIN["telegram_commit"]
 TG_SRC = ROOT / "Telegram-Src"
 
 if str(SCRIPTS) not in sys.path:
@@ -324,7 +327,7 @@ class Cg30AntiReactionsContractsTest(unittest.TestCase):
 
             for rel in TARGET_RELS:
                 raw = subprocess.check_output(
-                    ["git", "-C", str(TG_SRC), "show", f"4a0740dc:{rel}"],
+                    ["git", "-C", str(TG_SRC), "show", f"{PINNED_COMMIT}:{rel}"],
                 )
                 dst = tmp_repo / rel
                 dst.parent.mkdir(parents=True, exist_ok=True)

@@ -128,7 +128,7 @@ def _patch_login_activity(repo_path: str, eol_patch_fn) -> None:
             _sms_resend_norm = _f.read().replace("\r\n", "\n")
     # Upstream 13.4.6 already handles TL_auth_sentCode and TL_auth_sentCodePaymentRequired -> VIEW_PAY safely;
     # do NOT widen that instanceof to TLRPC.auth_SentCode or it would swallow payment-required responses.
-    if "else if (response instanceof TLRPC.TL_auth_sentCodePaymentRequired)" not in _sms_resend_norm:
+    if "else if (response instanceof TLRPC.TL_auth_sentCodePaymentRequired)" not in _sms_resend_norm and "TLGen_auth_SentCode_sentCodePaymentRequired" not in _sms_resend_norm:
         _patch_eol_variants(
             eol_patch_fn,
             login_act,

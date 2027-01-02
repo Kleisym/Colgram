@@ -84,12 +84,19 @@ def _patch_once(
     norm, _eol = _read_norm(path)
     if marker in norm:
         return False
+    try:
+        import tlgen_migrate as _tlm
+    except ImportError:
+        from scripts import tlgen_migrate as _tlm
+    _repl_n = replacement.replace("\r\n", "\n")
     for tgt in targets:
         tgt_n = tgt.replace("\r\n", "\n")
-        if tgt_n in norm:
+        matched = _tlm.find_matching_anchor(norm, tgt_n, _repl_n)
+        if matched is not None:
+            m_old, m_new = matched
             if eol_patch_fn is not None:
-                return bool(eol_patch_fn(path, tgt, replacement, description))
-            updated = norm.replace(tgt_n, replacement.replace("\r\n", "\n"), 1)
+                return bool(eol_patch_fn(path, m_old, m_new, description))
+            updated = norm.replace(m_old, m_new, 1)
             return _write_norm(path, updated, _eol)
     if eol_patch_fn is not None:
         return bool(eol_patch_fn(path, targets[0], replacement, description))
@@ -124,7 +131,13 @@ def _patch_connections_manager(repo_path: str, eol_patch_fn=None) -> int:
     changed = 0
 
     # 1. Guard InetAddress.getByName(currentHostName) with centralized ColgramNetworkPolicy.mustForbidSystemDns().
-    if _patch_once(
+    _cm_has_inet = False
+    if os.path.isfile(path):
+        with open(path, "r", encoding="utf-8", errors="ignore") as _cf:
+            _cm_has_inet = "InetAddress.getByName(" in _cf.read()
+    if not _cm_has_inet:
+        print(" [=] Skipped (deleted upstream in 13.5.0, ResolveHostByNameTask removed): ConnectionsManager InetAddress.getByName guard (CG86)")
+    elif _patch_once(
         path,
         [
             "            if (!done && !org.colgram.core.ColgramConfig.isStrictProxySecurityEnabled()) {\n"

@@ -645,17 +645,11 @@ def _patch_chat_message_cell(repo_path: str, eol_patch_fn=None) -> bool:
         path,
         [
             (
-                "        } else if (documentAttachType == DOCUMENT_ATTACH_TYPE_AUDIO || documentAttachType == DOCUMENT_ATTACH_TYPE_MUSIC) {\n"
-                "            if (currentMessageObject.isOutOwner()) {\n"
-                "                radialProgress.setColorKeys(Theme.key_chat_outLoader, Theme.key_chat_outLoaderSelected, Theme.key_chat_outMediaIcon, Theme.key_chat_outMediaIconSelected);\n"
                 "            } else if (linkLine != null && hasLinkPreview) {\n"
                 "                radialProgress.setColors(linkLine.getColor(), linkLine.getColor(), Theme.blendOver(0xffffffff, Theme.multAlpha(linkLine.getColor(), .01f)), Theme.blendOver(0xffffffff, Theme.multAlpha(linkLine.getColor(), .05f)));"
             ),
         ],
         (
-            "        } else if (documentAttachType == DOCUMENT_ATTACH_TYPE_AUDIO || documentAttachType == DOCUMENT_ATTACH_TYPE_MUSIC) {\n"
-            "            if (currentMessageObject.isOutOwner()) {\n"
-            "                radialProgress.setColorKeys(Theme.key_chat_outLoader, Theme.key_chat_outLoaderSelected, Theme.key_chat_outMediaIcon, Theme.key_chat_outMediaIconSelected);\n"
             "            } else if (linkLine != null && hasLinkPreview) {\n"
             "                // COLGRAM_CG34_LINK_RADIAL_CONTRAST_2 = 1\n"
             "                int colgramLinkCircle = linkLine.getColor();\n"

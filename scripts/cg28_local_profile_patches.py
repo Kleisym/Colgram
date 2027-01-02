@@ -30,7 +30,11 @@ def _patch_once(path: str, anchor: str, replacement: str, label: str, eol_patch_
         eol_patch_fn(path, anchor, replacement, label)
         return
     norm = _read_norm(path)
-    if (marker and marker in norm) or replacement in norm:
+    try:
+        import tlgen_migrate as _tlm
+    except ImportError:
+        from scripts import tlgen_migrate as _tlm
+    if (marker and marker in norm) or _tlm.is_replacement_present(norm, replacement.replace("\r\n", "\n")):
         return
     eol_patch_fn(path, anchor, replacement, label)
 
@@ -40,11 +44,18 @@ def _patch_upgrade(path: str, pristine_anchor: str, old_anchor: str, replacement
         eol_patch_fn(path, pristine_anchor, replacement, label)
         return
     norm = _read_norm(path)
-    if (marker and marker in norm) or replacement in norm:
+    try:
+        import tlgen_migrate as _tlm
+    except ImportError:
+        from scripts import tlgen_migrate as _tlm
+    repl_n = replacement.replace("\r\n", "\n")
+    if (marker and marker in norm) or _tlm.is_replacement_present(norm, repl_n):
         return
-    if old_anchor and old_anchor in norm:
-        eol_patch_fn(path, old_anchor, replacement, label)
-        return
+    if old_anchor:
+        matched = _tlm.find_matching_anchor(norm, old_anchor.replace("\r\n", "\n"), repl_n)
+        if matched is not None:
+            eol_patch_fn(path, matched[0], matched[1], label)
+            return
     eol_patch_fn(path, pristine_anchor, replacement, label)
 
 
@@ -53,12 +64,19 @@ def _patch_variants(path: str, anchors: list, replacement: str, label: str, eol_
         eol_patch_fn(path, anchors[-1], replacement, label)
         return
     norm = _read_norm(path)
-    if (marker and marker in norm) or replacement in norm:
+    try:
+        import tlgen_migrate as _tlm
+    except ImportError:
+        from scripts import tlgen_migrate as _tlm
+    repl_n = replacement.replace("\r\n", "\n")
+    if (marker and marker in norm) or _tlm.is_replacement_present(norm, repl_n):
         return
     for anchor in anchors:
-        if anchor and anchor in norm:
-            eol_patch_fn(path, anchor, replacement, label)
-            return
+        if anchor:
+            matched = _tlm.find_matching_anchor(norm, anchor.replace("\r\n", "\n"), repl_n)
+            if matched is not None:
+                eol_patch_fn(path, matched[0], matched[1], label)
+                return
     eol_patch_fn(path, anchors[-1], replacement, label)
 
 
@@ -70,26 +88,44 @@ def _patch_profile_gifts_view(repo_path: str, eol_patch_fn) -> None:
     path = _join(repo_path, "TMessagesProj/src/main/java/org/telegram/ui/Stars/ProfileGiftsView.java")
 
     # 1a. Attach / detach null-safe emojiDrawable + offline RLottieDrawable lifecycle
-    _patch_once(
+    _patch_variants(
         path,
-        "        for (Gift gift : gifts) {\n"
-        "            gift.emojiDrawable.addView(this);\n"
-        "        }",
+        [
+            "        for (Gift gift : gifts) {\n"
+            "            gift.emojiDrawable.addView(this);\n"
+            "            if (gift.symbol != null) {\n"
+            "                gift.symbol.attach(this);\n"
+            "            }\n"
+            "        }",
+            "        for (Gift gift : gifts) {\n"
+            "            gift.emojiDrawable.addView(this);\n"
+            "        }",
+        ],
         "        for (Gift gift : gifts) {\n"
         "            if (gift.emojiDrawable != null) gift.emojiDrawable.addView(this);\n"
+        "            if (gift.symbol != null) gift.symbol.attach(this);\n"
         "            if (gift.colgramOfflineDrawable != null) gift.colgramOfflineDrawable.start();\n"
         "        }",
         "ProfileGiftsView attach null-safe + offline RLottie",
         eol_patch_fn,
         marker="gift.colgramOfflineDrawable != null) gift.colgramOfflineDrawable.start()",
     )
-    _patch_once(
+    _patch_variants(
         path,
-        "        for (Gift gift : gifts) {\n"
-        "            gift.emojiDrawable.removeView(this);\n"
-        "        }",
+        [
+            "        for (Gift gift : gifts) {\n"
+            "            gift.emojiDrawable.removeView(this);\n"
+            "            if (gift.symbol != null) {\n"
+            "                gift.symbol.detach(this);\n"
+            "            }\n"
+            "        }",
+            "        for (Gift gift : gifts) {\n"
+            "            gift.emojiDrawable.removeView(this);\n"
+            "        }",
+        ],
         "        for (Gift gift : gifts) {\n"
         "            if (gift.emojiDrawable != null) gift.emojiDrawable.removeView(this);\n"
+        "            if (gift.symbol != null) gift.symbol.detach(this);\n"
         "            if (gift.colgramOfflineDrawable != null) gift.colgramOfflineDrawable.stop();\n"
         "        }",
         "ProfileGiftsView detach null-safe + offline RLottie",
@@ -98,9 +134,43 @@ def _patch_profile_gifts_view(repo_path: str, eol_patch_fn) -> None:
     )
 
     # 1b. Backdrop null safety + regular local gift ctor + visual fingerprint + colgramOfflineDrawable
+    _pgv_has_135 = os.path.isfile(path) and "private final TLRPC.Document patternDocument;" in open(path, "r", encoding="utf-8", errors="ignore").read()
     _patch_variants(
         path,
         [
+            "        public final int color;\n"
+            "        public final String slug;\n"
+            "        private final TLRPC.Document patternDocument;\n"
+            "        private StarsReactionsSheet.Particles particles;\n\n"
+            "        public int position = -1;\n\n"
+            "        public Gift(TL_stars.TL_starGiftUnique gift) {\n"
+            "            id = gift.id;\n"
+            "            document = gift.getDocument();\n"
+            "            documentId = document == null ? 0 : document.id;\n"
+            "            final TLGen_StarGiftAttribute_starGiftAttributeBackdrop backdrop = findAttribute(gift.attributes, TLGen_StarGiftAttribute_starGiftAttributeBackdrop.class);\n"
+            "            color = backdrop.center_color | 0xFF000000;\n"
+            "            slug = gift.slug;\n"
+            "            final TLGen_StarGiftAttribute_starGiftAttributePattern pattern = findAttribute(gift.attributes, TLGen_StarGiftAttribute_starGiftAttributePattern.class);\n"
+            "            patternDocument = pattern == null ? null : pattern.document;\n"
+            "            initParticles();\n"
+            "        }\n\n"
+            "        public Gift(TLRPC.TL_emojiStatusCollectible status) {\n"
+            "            id = status.collectible_id;\n"
+            "            document = null;\n"
+            "            documentId = status.document_id;\n"
+            "            color = status.center_color | 0xFF000000;\n"
+            "            slug = status.slug;\n"
+            "            patternDocument = null;\n"
+            "            initParticles();\n"
+            "        }\n\n"
+            "        private void initParticles() {\n"
+            "            particles = new StarsReactionsSheet.Particles(StarsReactionsSheet.Particles.TYPE_RADIAL, 6);\n"
+            "            final float gsz = dp(36);\n"
+            "            particles.bounds.set(-gsz / 2.0f, -gsz / 2.0f, gsz / 2.0f, gsz / 2.0f);\n"
+            "        }\n\n"
+            "        public boolean equals(Gift b) {\n"
+            "            return b != null && b.id == id;\n"
+            "        }",
             "        public final long id;\n"
             "        public final TLRPC.Document document;\n"
             "        public final long documentId;\n"
@@ -136,10 +206,59 @@ def _patch_profile_gifts_view(repo_path: str, eol_patch_fn) -> None:
             "            return b != null && b.id == id;\n"
             "        }",
         ],
-        "        public final long id;\n"
-        "        public final TLRPC.Document document;\n"
-        "        public final long documentId;\n"
-        "        public final int color, edgeColor;\n"
+        (
+            "        public final int color;\n"
+            "        public final String slug;\n"
+            "        public final String colgramVisualKey;\n"
+            "        private final TLRPC.Document patternDocument;\n"
+            "        private StarsReactionsSheet.Particles particles;\n\n"
+            "        public int position = -1;\n\n"
+            "        public Gift(TL_stars.TL_starGiftUnique gift) {\n"
+            "            id = gift.id;\n"
+            "            document = gift.getDocument();\n"
+            "            documentId = document == null ? 0 : document.id;\n"
+            "            final TLGen_StarGiftAttribute_starGiftAttributeBackdrop backdrop = findAttribute(gift.attributes, TLGen_StarGiftAttribute_starGiftAttributeBackdrop.class);\n"
+            "            color = backdrop != null ? (backdrop.center_color | 0xFF000000) : 0xFF5B7DA6;\n"
+            "            slug = gift.slug;\n"
+            "            final TLGen_StarGiftAttribute_starGiftAttributePattern pattern = findAttribute(gift.attributes, TLGen_StarGiftAttribute_starGiftAttributePattern.class);\n"
+            "            patternDocument = pattern == null ? null : pattern.document;\n"
+            "            colgramVisualKey = org.telegram.ui.ColgramLocalProfileHelper.getLocalGiftVisualKey(currentAccount, gift);\n"
+            "            initParticles();\n"
+            "        }\n\n"
+            "        public Gift(TL_stars.StarGift gift, int bgColor) {\n"
+            "            id = gift.id;\n"
+            "            document = gift.getDocument();\n"
+            "            documentId = document == null ? 0 : document.id;\n"
+            "            color = bgColor | 0xFF000000;\n"
+            "            slug = gift.slug;\n"
+            "            patternDocument = null;\n"
+            "            colgramVisualKey = org.telegram.ui.ColgramLocalProfileHelper.getLocalGiftVisualKey(currentAccount, gift);\n"
+            "            initParticles();\n"
+            "        }\n\n"
+            "        public Gift(TLRPC.TL_emojiStatusCollectible status) {\n"
+            "            id = status.collectible_id;\n"
+            "            document = null;\n"
+            "            documentId = status.document_id;\n"
+            "            color = status.center_color | 0xFF000000;\n"
+            "            slug = status.slug;\n"
+            "            patternDocument = null;\n"
+            "            colgramVisualKey = status.document_id + \":\" + color;\n"
+            "            initParticles();\n"
+            "        }\n\n"
+            "        private void initParticles() {\n"
+            "            particles = new StarsReactionsSheet.Particles(StarsReactionsSheet.Particles.TYPE_RADIAL, 6);\n"
+            "            final float gsz = dp(36);\n"
+            "            particles.bounds.set(-gsz / 2.0f, -gsz / 2.0f, gsz / 2.0f, gsz / 2.0f);\n"
+            "        }\n\n"
+            "        public boolean equals(Gift b) {\n"
+            "            if (b == null || b.id != id) return false;\n"
+            "            return colgramVisualKey == null ? b.colgramVisualKey == null : colgramVisualKey.equals(b.colgramVisualKey);\n"
+            "        }"
+            if _pgv_has_135 else
+            "        public final long id;\n"
+            "        public final TLRPC.Document document;\n"
+            "        public final long documentId;\n"
+            "        public final int color, edgeColor;\n"
         "        public final String slug;\n"
         "        public final String colgramVisualKey;\n"
         "        private StarsReactionsSheet.Particles particles;\n\n"
@@ -183,7 +302,8 @@ def _patch_profile_gifts_view(repo_path: str, eol_patch_fn) -> None:
         "        public boolean equals(Gift b) {\n"
         "            if (b == null || b.id != id) return false;\n"
         "            return colgramVisualKey == null ? b.colgramVisualKey == null : colgramVisualKey.equals(b.colgramVisualKey);\n"
-        "        }",
+        "        }"
+        ),
         "ProfileGiftsView Gift backdrop null safety + regular local ctor + visualKey",
         eol_patch_fn,
         marker="public final String colgramVisualKey;",
@@ -191,6 +311,22 @@ def _patch_profile_gifts_view(repo_path: str, eol_patch_fn) -> None:
     _patch_variants(
         path,
         [
+            "        public AnimatedEmojiDrawable emojiDrawable;\n"
+            "        public AnimatedFloat animatedFloat;\n\n"
+            "        public final RectF bounds = new RectF();\n"
+            "        public final ButtonBounce bounce = new ButtonBounce(ProfileGiftsView.this);\n\n"
+            "        public void copy(Gift b) {\n"
+            "            gradient = b.gradient;\n"
+            "            emojiDrawable = b.emojiDrawable;\n"
+            "            gradientPaint = b.gradientPaint;\n"
+            "            drop = b.drop;\n"
+            "            sparkles = b.sparkles;\n"
+            "            symbol = b.symbol;\n"
+            "            hasIcon = b.hasIcon;\n"
+            "            animatedFloat = b.animatedFloat;\n"
+            "            particles = b.particles;\n"
+            "            position = b.position;\n"
+            "        }",
             "        public AnimatedEmojiDrawable emojiDrawable;\n"
             "        public AnimatedFloat animatedFloat;\n\n"
             "        public final RectF bounds = new RectF();\n"
@@ -217,44 +353,88 @@ def _patch_profile_gifts_view(repo_path: str, eol_patch_fn) -> None:
             "            position = b.position;\n"
             "        }",
         ],
-        "        public AnimatedEmojiDrawable emojiDrawable;\n"
-        "        public org.telegram.ui.Components.RLottieDrawable colgramOfflineDrawable;\n"
-        "        public AnimatedFloat animatedFloat;\n\n"
-        "        public final RectF bounds = new RectF();\n"
-        "        public final ButtonBounce bounce = new ButtonBounce(ProfileGiftsView.this);\n\n"
-        "        public void copy(Gift b) {\n"
-        "            gradient = b.gradient;\n"
-        "            emojiDrawable = b.emojiDrawable;\n"
-        "            colgramOfflineDrawable = b.colgramOfflineDrawable;\n"
-        "            gradientPaint = b.gradientPaint;\n"
-        "            bubblePaint = b.bubblePaint;\n"
-        "            animatedFloat = b.animatedFloat;\n"
-        "            particles = b.particles;\n"
-        "            position = b.position;\n"
-        "        }",
+        (
+            "        public AnimatedEmojiDrawable emojiDrawable;\n"
+            "        public org.telegram.ui.Components.RLottieDrawable colgramOfflineDrawable;\n"
+            "        public AnimatedFloat animatedFloat;\n\n"
+            "        public final RectF bounds = new RectF();\n"
+            "        public final ButtonBounce bounce = new ButtonBounce(ProfileGiftsView.this);\n\n"
+            "        public void copy(Gift b) {\n"
+            "            gradient = b.gradient;\n"
+            "            emojiDrawable = b.emojiDrawable;\n"
+            "            colgramOfflineDrawable = b.colgramOfflineDrawable;\n"
+            "            gradientPaint = b.gradientPaint;\n"
+            "            drop = b.drop;\n"
+            "            sparkles = b.sparkles;\n"
+            "            symbol = b.symbol;\n"
+            "            hasIcon = b.hasIcon;\n"
+            "            animatedFloat = b.animatedFloat;\n"
+            "            particles = b.particles;\n"
+            "            position = b.position;\n"
+            "        }"
+            if _pgv_has_135 else
+            "        public AnimatedEmojiDrawable emojiDrawable;\n"
+            "        public org.telegram.ui.Components.RLottieDrawable colgramOfflineDrawable;\n"
+            "        public AnimatedFloat animatedFloat;\n\n"
+            "        public final RectF bounds = new RectF();\n"
+            "        public final ButtonBounce bounce = new ButtonBounce(ProfileGiftsView.this);\n\n"
+            "        public void copy(Gift b) {\n"
+            "            gradient = b.gradient;\n"
+            "            emojiDrawable = b.emojiDrawable;\n"
+            "            colgramOfflineDrawable = b.colgramOfflineDrawable;\n"
+            "            gradientPaint = b.gradientPaint;\n"
+            "            bubblePaint = b.bubblePaint;\n"
+            "            animatedFloat = b.animatedFloat;\n"
+            "            particles = b.particles;\n"
+            "            position = b.position;\n"
+            "        }"
+        ),
         "ProfileGiftsView Gift colgramOfflineDrawable field + copy",
         eol_patch_fn,
         marker="colgramOfflineDrawable = b.colgramOfflineDrawable;",
     )
-    _patch_once(
+    _patch_variants(
         path,
-        "            if (emojiDrawable != null) {\n"
-        "                final int sz = dp(BUBBLE_GIFT);\n"
-        "                emojiDrawable.setBounds(-sz / 2, -sz / 2, sz / 2, sz / 2);\n"
-        "                emojiDrawable.setAlpha((int) (0xFF * bubbleAlpha));\n"
-        "                emojiDrawable.draw(canvas);\n"
-        "            }",
-        "            if (emojiDrawable != null) {\n"
-        "                final int sz = dp(BUBBLE_GIFT);\n"
-        "                emojiDrawable.setBounds(-sz / 2, -sz / 2, sz / 2, sz / 2);\n"
-        "                emojiDrawable.setAlpha((int) (0xFF * bubbleAlpha));\n"
-        "                emojiDrawable.draw(canvas);\n"
-        "            } else if (colgramOfflineDrawable != null) {\n"
-        "                final int sz = dp(BUBBLE_GIFT);\n"
-        "                colgramOfflineDrawable.setBounds(-sz / 2, -sz / 2, sz / 2, sz / 2);\n"
-        "                colgramOfflineDrawable.setAlpha((int) (0xFF * bubbleAlpha));\n"
-        "                colgramOfflineDrawable.draw(canvas);\n"
-        "            }",
+        [
+            "                emojiDrawable.setBounds(-side / 2, -side / 2, side / 2, side / 2);\n"
+            "                emojiDrawable.setAlpha((int) (0xFF * bubbleAlpha));\n"
+            "                emojiDrawable.draw(canvas);\n"
+            "                canvas.restore();\n"
+            "            }",
+            "            if (emojiDrawable != null) {\n"
+            "                final int sz = dp(BUBBLE_GIFT);\n"
+            "                emojiDrawable.setBounds(-sz / 2, -sz / 2, sz / 2, sz / 2);\n"
+            "                emojiDrawable.setAlpha((int) (0xFF * bubbleAlpha));\n"
+            "                emojiDrawable.draw(canvas);\n"
+            "            }",
+        ],
+        (
+            "                emojiDrawable.setBounds(-side / 2, -side / 2, side / 2, side / 2);\n"
+            "                emojiDrawable.setAlpha((int) (0xFF * bubbleAlpha));\n"
+            "                emojiDrawable.draw(canvas);\n"
+            "                canvas.restore();\n"
+            "            } else if (colgramOfflineDrawable != null) {\n"
+            "                canvas.save();\n"
+            "                canvas.translate(bubbleX, bubbleY);\n"
+            "                final int side = (int) (r * BUBBLE_GIFT / BUBBLE_RADIUS);\n"
+            "                colgramOfflineDrawable.setBounds(-side / 2, -side / 2, side / 2, side / 2);\n"
+            "                colgramOfflineDrawable.setAlpha((int) (0xFF * bubbleAlpha));\n"
+            "                colgramOfflineDrawable.draw(canvas);\n"
+            "                canvas.restore();\n"
+            "            }"
+            if _pgv_has_135 else
+            "            if (emojiDrawable != null) {\n"
+            "                final int sz = dp(BUBBLE_GIFT);\n"
+            "                emojiDrawable.setBounds(-sz / 2, -sz / 2, sz / 2, sz / 2);\n"
+            "                emojiDrawable.setAlpha((int) (0xFF * bubbleAlpha));\n"
+            "                emojiDrawable.draw(canvas);\n"
+            "            } else if (colgramOfflineDrawable != null) {\n"
+            "                final int sz = dp(BUBBLE_GIFT);\n"
+            "                colgramOfflineDrawable.setBounds(-sz / 2, -sz / 2, sz / 2, sz / 2);\n"
+            "                colgramOfflineDrawable.setAlpha((int) (0xFF * bubbleAlpha));\n"
+            "                colgramOfflineDrawable.draw(canvas);\n"
+            "            }"
+        ),
         "ProfileGiftsView drawBubble offline RLottie fallback",
         eol_patch_fn,
         marker="colgramOfflineDrawable.setAlpha((int) (0xFF * bubbleAlpha));",
@@ -409,6 +589,15 @@ def _patch_profile_gifts_view(repo_path: str, eol_patch_fn) -> None:
         path,
         [
             "            if (newGift == null) {\n"
+            "                g.emojiDrawable.removeView(this);\n"
+            "                g.emojiDrawable = null;\n"
+            "                g.gradient = null;\n"
+            "                if (g.symbol != null) {\n"
+            "                    g.symbol.detach(this);\n"
+            "                    g.symbol = null;\n"
+            "                }\n"
+            "            }",
+            "            if (newGift == null) {\n"
             "                if (g.emojiDrawable != null) {\n"
             "                    g.emojiDrawable.removeView(this);\n"
             "                    g.emojiDrawable = null;\n"
@@ -425,19 +614,39 @@ def _patch_profile_gifts_view(repo_path: str, eol_patch_fn) -> None:
             "                g.gradient = null;\n"
             "            }",
         ],
-        "            if (newGift == null) {\n"
-        "                if (g.emojiDrawable != null) {\n"
-        "                    g.emojiDrawable.removeView(this);\n"
-        "                    g.emojiDrawable = null;\n"
-        "                }\n"
-        "                if (g.colgramOfflineDrawable != null) {\n"
-        "                    g.colgramOfflineDrawable.stop();\n"
-        "                    g.colgramOfflineDrawable.setCallback(null);\n"
-        "                    g.colgramOfflineDrawable.recycle(false);\n"
-        "                    g.colgramOfflineDrawable = null;\n"
-        "                }\n"
-        "                g.gradient = null;\n"
-        "            }",
+        (
+            "            if (newGift == null) {\n"
+            "                if (g.emojiDrawable != null) {\n"
+            "                    g.emojiDrawable.removeView(this);\n"
+            "                    g.emojiDrawable = null;\n"
+            "                }\n"
+            "                if (g.colgramOfflineDrawable != null) {\n"
+            "                    g.colgramOfflineDrawable.stop();\n"
+            "                    g.colgramOfflineDrawable.setCallback(null);\n"
+            "                    g.colgramOfflineDrawable.recycle(false);\n"
+            "                    g.colgramOfflineDrawable = null;\n"
+            "                }\n"
+            "                g.gradient = null;\n"
+            "                if (g.symbol != null) {\n"
+            "                    g.symbol.detach(this);\n"
+            "                    g.symbol = null;\n"
+            "                }\n"
+            "            }"
+            if _pgv_has_135 else
+            "            if (newGift == null) {\n"
+            "                if (g.emojiDrawable != null) {\n"
+            "                    g.emojiDrawable.removeView(this);\n"
+            "                    g.emojiDrawable = null;\n"
+            "                }\n"
+            "                if (g.colgramOfflineDrawable != null) {\n"
+            "                    g.colgramOfflineDrawable.stop();\n"
+            "                    g.colgramOfflineDrawable.setCallback(null);\n"
+            "                    g.colgramOfflineDrawable.recycle(false);\n"
+            "                    g.colgramOfflineDrawable = null;\n"
+            "                }\n"
+            "                g.gradient = null;\n"
+            "            }"
+        ),
         "ProfileGiftsView cleanup null-safe emojiDrawable + recycle offline RLottie",
         eol_patch_fn,
         marker="g.colgramOfflineDrawable.setCallback(null);\n                    g.colgramOfflineDrawable.recycle(false);",
@@ -1600,7 +1809,7 @@ def _patch_star_gift_sheet(repo_path: str, eol_patch_fn) -> None:
         "                    GiftAuctionController.getInstance(currentAccount).requestAuctionUpgrades(gift.gift_id, attrs -> {",
         "                    final TL_stars.StarGift gift = getGift();\n"
         "                    if (org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(gift) || org.telegram.ui.ColgramLocalProfileHelper.isLocalGift(savedStarGift)) {\n"
-        "                        showHint(LocaleController.formatString(R.string.Gift2RarityHint, percents(attr.getRarityPermille())), textViewArr[0], false);\n"
+        "                        showHint(LocaleController.formatString(R.string.Gift2RarityHint, percents(TLStarGiftAttributeHelper.getRarityPermille(attr))), textViewArr[0], false);\n"
         "                        loading[0] = false;\n"
         "                        return;\n"
         "                    }\n"
@@ -2227,14 +2436,15 @@ def _patch_profile_and_shared_media(repo_path: str, eol_patch_fn) -> None:
         marker="if (ColgramLocalProfileHelper.openLocalGiftSheetBySlug(getContext(), currentAccount, getDialogId(), slug",
     )
 
-    # 6f. Local custom verification description row (:14067 / 13.4.6 :15009)
+    # 6f. Local custom verification description row (:14067 / 13.4.6 :15009 / 13.5.0 :14825)
     _patch_variants(
         profile,
         [
             "                        TL_bots.BotVerification bot_verification = userInfo != null ? userInfo.bot_verification : chatInfo != null ? chatInfo.bot_verification : null;",
             "                        TL_bots.botVerification bot_verification = userInfo != null ? userInfo.bot_verification : chatInfo != null ? chatInfo.bot_verification : null;",
+            "                        TLGen_BotVerification bot_verification = userInfo != null ? userInfo.bot_verification : chatInfo != null ? chatInfo.bot_verification : null;",
         ],
-        "                        TL_bots.BotVerification bot_verification = userInfo != null ? userInfo.bot_verification : chatInfo != null ? chatInfo.bot_verification : null;\n"
+        "                        TLGen_BotVerification bot_verification = userInfo != null ? userInfo.bot_verification : chatInfo != null ? chatInfo.bot_verification : null;\n"
         "                        if (bot_verification == null) {\n"
         "                            bot_verification = ColgramLocalProfileHelper.getLocalBotVerification(currentAccount, did);\n"
         "                        }",

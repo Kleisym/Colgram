@@ -13,10 +13,13 @@ import os
 
 def _eol_replace(path: str, old: str, new: str, label: str, eol_patch_fn, marker="") -> None:
     if os.path.isfile(path):
+        try:
+            import tlgen_migrate as _tlm
+        except ImportError:
+            from scripts import tlgen_migrate as _tlm
         with open(path, "r", encoding="utf-8", errors="ignore", newline="") as fh:
             norm = fh.read().replace("\r\n", "\n")
-        markers = (marker,) if isinstance(marker, str) else tuple(marker or ())
-        if any(m and m in norm for m in markers) or new in norm:
+        if _tlm.is_marker_present(norm, marker) or _tlm.is_replacement_present(norm, new.replace("\r\n", "\n")):
             return
     eol_patch_fn(path, old, new, label)
 
@@ -30,15 +33,21 @@ def _upgrade_or_patch(
     eol_patch_fn,
     marker: str = "",
 ) -> None:
+    try:
+        import tlgen_migrate as _tlm
+    except ImportError:
+        from scripts import tlgen_migrate as _tlm
     if os.path.isfile(path):
         with open(path, "r", encoding="utf-8", errors="ignore", newline="") as fh:
             norm = fh.read().replace("\r\n", "\n")
-        if (marker and marker in norm) or new in norm:
+        if _tlm.is_marker_present(norm, marker) or _tlm.is_replacement_present(norm, new.replace("\r\n", "\n")):
             return
         for legacy in legacy_variants:
-            if legacy and legacy in norm:
-                eol_patch_fn(path, legacy, new, label)
-                return
+            if legacy:
+                matched = _tlm.find_matching_anchor(norm, legacy.replace("\r\n", "\n"), new.replace("\r\n", "\n"))
+                if matched is not None:
+                    eol_patch_fn(path, matched[0], matched[1], label)
+                    return
     eol_patch_fn(path, raw_old, new, label)
 
 
@@ -894,7 +903,7 @@ def _patch_pillar3_local_read_watermark(repo_path: str, eol_patch_fn) -> None:
                 "                    colgramFlushingLocalReads.remove(did);\n"
                 "                    continue;\n"
                 "                }\n"
-                "                TLObject req;\n"
+                "                TLMethod<?> req;\n"
                 "                if (inputPeer instanceof TLRPC.TL_inputPeerChannel) {\n"
                 "                    TLRPC.TL_channels_readHistory chReq = new TLRPC.TL_channels_readHistory();\n"
                 "                    chReq.channel = getInputChannel(-did);\n"
@@ -975,7 +984,7 @@ def _patch_pillar3_local_read_watermark(repo_path: str, eol_patch_fn) -> None:
                 "                    colgramFlushingLocalReads.remove(did);\n"
                 "                    continue;\n"
                 "                }\n"
-                "                TLObject req;\n"
+                "                TLMethod<?> req;\n"
                 "                if (inputPeer instanceof TLRPC.TL_inputPeerChannel) {\n"
                 "                    TLRPC.TL_channels_readHistory chReq = new TLRPC.TL_channels_readHistory();\n"
                 "                    chReq.channel = getInputChannel(-did);\n"
@@ -1068,7 +1077,7 @@ def _patch_pillar3_local_read_watermark(repo_path: str, eol_patch_fn) -> None:
             "                    colgramFlushRetryAfterMs.put(did, SystemClock.elapsedRealtime() + Math.min(300_000L, 5_000L << Math.min(st, 6)));\n"
             "                    continue;\n"
             "                }\n"
-            "                TLObject req;\n"
+            "                TLMethod<?> req;\n"
             "                if (inputPeer instanceof TLRPC.TL_inputPeerChannel) {\n"
             "                    TLRPC.TL_channels_readHistory chReq = new TLRPC.TL_channels_readHistory();\n"
             "                    chReq.channel = getInputChannel(-did);\n"

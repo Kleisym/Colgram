@@ -1,41 +1,41 @@
 {
-  "telegram_version": "13.4.6",
-  "telegram_commit": "4a0740dc2a41e53bbb563eee9dafdcf3999bb8d7",
-  "apk_url": "https://github.com/Kleisym/Colgram/releases/download/telegram-native-bundles/telegram-native-13.4.6-4a0740dc2a41.zip",
-  "apk_sha256": "4f320d4bf8327294cc28759af705a362f3567efbfb485aad5a7f0240ba68da43",
+  "telegram_version": "13.5.0",
+  "telegram_commit": "6121048fa20114a8a44534ffad0758a5587be63d",
+  "apk_url": "https://github.com/Kleisym/Colgram/releases/download/telegram-native-bundles/telegram-native-13.5.0-6121048fa201.zip",
+  "apk_sha256": "5adc64b22d02b4b2c1ccd7d783ab4f1e5c47b0ae883f0f6785da2c6414c5a360",
   "required_jni_descriptor": "(IJIIIZII)V",
   "entries": {
     "lib/arm64-v8a/libtmessages.49.so": {
-      "sha256": "cd194adb9e4035b41155fe96f6cf44076590b49ef7abaa9b2763bcecde64c58a",
-      "bytes": 24124632
+      "sha256": "6531c69eedf7f348c3a08baeb0ef0c9ad448c170e654f0797b6e00a8e7021c57",
+      "bytes": 25111776
     },
     "lib/arm64-v8a/libtwidget.so": {
-      "sha256": "5e7ef818d90d1e3210dfb27ec66eaa1141a27991ace395e15265d983b82c9b80",
-      "bytes": 11463872
+      "sha256": "b832f8816af74f9c712c08fcac3574adfc279d9fb4c607684ef63de4541161fe",
+      "bytes": 11463616
     },
     "lib/armeabi-v7a/libtmessages.49.so": {
-      "sha256": "54e9425264a01d9b2d278502345ee8ac7299cfb1975a5a17f41e7724926a564d",
-      "bytes": 20496288
+      "sha256": "999aae01a0a755f47244bbdc96631956b4b42566e7a7f59e66c457446bc2cc44",
+      "bytes": 21082232
     },
     "lib/armeabi-v7a/libtwidget.so": {
-      "sha256": "5fdb6da69ae66ffe9ffd456801efce34dea6e7b25fd5b2459a3396062b70fb98",
-      "bytes": 10135512
+      "sha256": "0366bffeacc741e8135297dd61071302148581011ecdeb3ff21458908d20b3aa",
+      "bytes": 10135176
     },
     "lib/x86/libtmessages.49.so": {
-      "sha256": "69691fea2eaf61556e0d3114e5c78f907114c340f5cd5ebc2bca45f00f322ec3",
-      "bytes": 27914568
+      "sha256": "85a83f870a8a0bdad13db6d3a9c25f9c85ceb39335028f1ce8f1641d100e22f4",
+      "bytes": 29185564
     },
     "lib/x86/libtwidget.so": {
-      "sha256": "e9f95fa8b74f899a733a5e1de2a197b99137730f9475434eb210bc49673c590e",
-      "bytes": 16427000
+      "sha256": "d8f3169597aa06e25b8f802888141c683ed74f32284e8a19f9574effa991b8ba",
+      "bytes": 16426432
     },
     "lib/x86_64/libtmessages.49.so": {
-      "sha256": "428e9fda1e93e5ebd877848efbe7e3b0ee85a77de9b67ff0dae90dbc0fc6a20c",
-      "bytes": 27264920
+      "sha256": "aa2235b1467da87f4c3051e6646c12f8c5481823c99ab484d17782ec7fb4864a",
+      "bytes": 28708664
     },
     "lib/x86_64/libtwidget.so": {
-      "sha256": "b919e87050cc1b049075ddf7da60b2f9f4432d0009e3c869b82680fefbc3a17a",
-      "bytes": 12895768
+      "sha256": "238df1c581a23ff46cecb547504d123ea0772671491de54b9c8b5b3b9b1b5ef2",
+      "bytes": 12895592
     }
   }
 }

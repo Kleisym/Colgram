@@ -40,11 +40,17 @@ def _patch_first_matching(
     norm = _read_norm(path)
     if marker and marker in norm:
         return
+    try:
+        import tlgen_migrate as _tlm
+    except ImportError:
+        from scripts import tlgen_migrate as _tlm
     for anchor, replacement in pairs:
-        if replacement in norm:
+        repl_n = replacement.replace("\r\n", "\n")
+        if _tlm.is_replacement_present(norm, repl_n):
             return
-        if anchor in norm:
-            eol_patch_fn(path, anchor, replacement, label)
+        matched = _tlm.find_matching_anchor(norm, anchor.replace("\r\n", "\n"), repl_n)
+        if matched is not None:
+            eol_patch_fn(path, matched[0], matched[1], label)
             return
     # Surface standard patch_file diagnostic if none of the anchors matched.
     if pairs:

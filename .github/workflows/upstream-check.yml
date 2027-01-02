@@ -2,7 +2,7 @@ name: Upstream Telegram Check
 
 on:
   schedule:
-    - cron: '0 6 * * *'
+    - cron: '0 */6 * * *'
   workflow_dispatch:
     inputs:
       create_pr:
@@ -732,7 +732,8 @@ jobs:
             scripts/test_native_bootstrap.py \
             scripts/test_cg37_updater_sync_contracts.py \
             scripts/test_cg71_presence_power_ci_contracts.py \
-            scripts/test_cg72_tg1346_migration_contracts.py >> /tmp/validate-logs/tests.log 2>&1 || PASS_OK=false
+            scripts/test_cg72_tg1346_migration_contracts.py \
+            scripts/test_cg87_tg1350_autoupdate_contracts.py >> /tmp/validate-logs/tests.log 2>&1 || PASS_OK=false
 
           # Real Gradle compile check against candidate upstream source before touching main
           if [ "$PASS_OK" = "true" ] && [ -f /tmp/tg-val-koliti/gradlew ]; then
@@ -824,6 +825,25 @@ jobs:
             cp /tmp/candidate-gates/tg_feature_gates.json config/tg_feature_gates.json
             git add config/tg_feature_gates.json
           fi
+
+          python3 - "$OLD_VER" "$VER" <<'PY'
+          import pathlib, re, sys
+          old_ver, new_ver = sys.argv[1], sys.argv[2]
+          cloak_path = pathlib.Path("colgram-core/src/main/java/org/colgram/core/ColgramCloak.java")
+          if cloak_path.is_file() and new_ver:
+              text = cloak_path.read_text(encoding="utf-8")
+              updated = re.sub(
+                  r'(private static final String DEFAULT_APP_VERSION = ")[^"]+(";)',
+                  rf'\g<1>{new_ver}\g<2>',
+                  text,
+              )
+              if old_ver:
+                  updated = updated.replace(f'"{old_ver}"', f'"{new_ver}"')
+              updated = updated.replace("\r\n", "\n").replace("\r", "")
+              if updated != text:
+                  cloak_path.write_text(updated, encoding="utf-8", newline="\n")
+          PY
+          git add colgram-core/src/main/java/org/colgram/core/ColgramCloak.java
 
           git add config/telegram-native.json
           if [ -z "$(git diff --cached --name-only)" ]; then

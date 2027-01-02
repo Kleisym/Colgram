@@ -2925,14 +2925,27 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         eol = "\r\n" if "\r\n" in content else "\n"
         if "colgramNotifyDeletedUncached" in norm:
             return content
-        anchor = "            } else if (response instanceof TLRPC.messages_Messages) {\n                TLRPC.messages_Messages res = (TLRPC.messages_Messages) response;"
-        if anchor not in norm:
+        anchor_pairs = [
+            (
+                "            } else if (response instanceof TLRPC.messages_Messages) {\n                TLRPC.messages_Messages res = (TLRPC.messages_Messages) response;",
+                "TLRPC.messages_Messages",
+                "TLRPC.TL_messageEmpty",
+            ),
+            (
+                "            } else if (response instanceof TLGen_messages_Messages) {\n                TLGen_messages_Messages res = (TLGen_messages_Messages) response;",
+                "TLGen_messages_Messages",
+                "TLRPC.TL_messageEmpty",
+            ),
+        ]
+        matched = next((p for p in anchor_pairs if p[0] in norm), None)
+        if matched is None:
             return content
+        anchor, msg_type, empty_type = matched
         guard = (
-            "            } else if (response instanceof TLRPC.messages_Messages) {\n"
-            "                TLRPC.messages_Messages res = (TLRPC.messages_Messages) response;\n"
+            f"            }} else if (response instanceof {msg_type}) {{\n"
+            f"                {msg_type} res = ({msg_type}) response;\n"
             "                boolean colgramEmptyResp = res.messages.isEmpty()\n"
-            "                        || (res.messages.size() == 1 && res.messages.get(0) instanceof TLRPC.TL_messageEmpty);\n"
+            f"                        || (res.messages.size() == 1 && res.messages.get(0) instanceof {empty_type});\n"
             "                if (colgramEmptyResp && requester.args != null && requester.args.length > 0 && requester.args[0] instanceof MessageObject) {\n"
             "                    MessageObject refMsg = (MessageObject) requester.args[0];\n"
             "                    if (org.colgram.core.ColgramHookHandler.isMessageMarkedDeleted(refMsg.getDialogId(), refMsg.getId())) {\n"

@@ -559,23 +559,24 @@ def apply(repo_path: str, eol_patch_fn: Optional[Callable] = None) -> None:
         "MessagesController TL_updateUserName record profile activity (CG71)",
         "// COLGRAM_CG71_PROFILE_NAME_OBS = 1",
     )
-    _apply_hunk(
-        mc_path,
-        eol_patch_fn,
-        "                    } else if (baseUpdate instanceof TL_update.TL_updateUserPhoto) {\n"
-        "                        TL_update.TL_updateUserPhoto update = (TL_update.TL_updateUserPhoto) baseUpdate;",
-        "                    } else if (baseUpdate instanceof TL_update.TL_updateUserPhoto) {\n"
-        "                        TL_update.TL_updateUserPhoto update = (TL_update.TL_updateUserPhoto) baseUpdate;\n"
-        "                        // COLGRAM_CG71_PROFILE_PHOTO_OBS = 1\n"
-        "                        if (update.user_id > 0 && update.user_id != getUserConfig().getClientUserId() && (date > 0 || !fromGetDifference)) {\n"
-        "                            int colgramPNow = colgramSafeCurrentTimeSec();\n"
-        "                            org.telegram.ui.ColgramPresenceMonitorEngine.dispatchObservedWithVipAlert(\n"
-        "                                    currentAccount, update.user_id, date > 0 ? date : colgramPNow, colgramPNow,\n"
-        "                                    org.colgram.core.ColgramPresenceWatchlistStore.SRC_PROFILE, 0);\n"
-        "                        }",
-        "MessagesController TL_updateUserPhoto record profile activity (CG71)",
-        "// COLGRAM_CG71_PROFILE_PHOTO_OBS = 1",
-    )
+    if "updateUserPhoto" in open(mc_path, "r", encoding="utf-8", errors="ignore").read():
+        _apply_hunk(
+            mc_path,
+            eol_patch_fn,
+            "                    } else if (baseUpdate instanceof TL_update.TL_updateUserPhoto) {\n"
+            "                        TL_update.TL_updateUserPhoto update = (TL_update.TL_updateUserPhoto) baseUpdate;",
+            "                    } else if (baseUpdate instanceof TL_update.TL_updateUserPhoto) {\n"
+            "                        TL_update.TL_updateUserPhoto update = (TL_update.TL_updateUserPhoto) baseUpdate;\n"
+            "                        // COLGRAM_CG71_PROFILE_PHOTO_OBS = 1\n"
+            "                        if (update.user_id > 0 && update.user_id != getUserConfig().getClientUserId() && (date > 0 || !fromGetDifference)) {\n"
+            "                            int colgramPNow = colgramSafeCurrentTimeSec();\n"
+            "                            org.telegram.ui.ColgramPresenceMonitorEngine.dispatchObservedWithVipAlert(\n"
+            "                                    currentAccount, update.user_id, date > 0 ? date : colgramPNow, colgramPNow,\n"
+            "                                    org.colgram.core.ColgramPresenceWatchlistStore.SRC_PROFILE, 0);\n"
+            "                        }",
+            "MessagesController TL_updateUserPhoto record profile activity (CG71)",
+            "// COLGRAM_CG71_PROFILE_PHOTO_OBS = 1",
+        )
     _apply_hunk(
         mc_path,
         eol_patch_fn,

@@ -618,23 +618,25 @@ class Cg24SyncAuthContractsTest(unittest.TestCase):
             self.assertEqual(snap_chat, chat_f.read_bytes())
             self.assertEqual(snap_smh, smh_f.read_bytes())
 
-        # 2) Real git 4a0740dc upstream copies when Telegram-Src git checkout is present
+        # 2) Real git pinned upstream copies when Telegram-Src git checkout is present
         if (TG_SRC / "TMessagesProj").is_dir() and (TG_SRC / ".git").exists():
+            import json as _json
+            _pinned_commit = _json.loads((ROOT / "config" / "telegram-native.json").read_text(encoding="utf-8"))["telegram_commit"]
             with tempfile.TemporaryDirectory() as tmp:
-                tmp_repo = Path(tmp) / "4a0740dc"
+                tmp_repo = Path(tmp) / _pinned_commit[:8]
                 for rel in (
                     "TMessagesProj/src/main/java/org/telegram/ui/ChatActivity.java",
                     "TMessagesProj/src/main/java/org/telegram/messenger/SendMessagesHelper.java",
                 ):
                     raw_bytes = subprocess.check_output(
-                        ["git", "-C", str(TG_SRC), "show", f"4a0740dc:{rel}"]
+                        ["git", "-C", str(TG_SRC), "show", f"{_pinned_commit}:{rel}"]
                     )
                     dst = tmp_repo / rel
                     dst.parent.mkdir(parents=True, exist_ok=True)
                     dst.write_bytes(raw_bytes)
                 m1, r1 = [], []
                 cg24_sync._patch_deleted_reply(str(tmp_repo), _make_patcher(m1, r1))
-                self.assertEqual([], m1, f"Real 4a0740dc Pass 1 misses: {m1}")
+                self.assertEqual([], m1, f"Real {_pinned_commit[:8]} Pass 1 misses: {m1}")
                 self.assertGreaterEqual(len(r1), 5)
                 snap = {
                     rel: (tmp_repo / rel).read_bytes()
@@ -645,10 +647,10 @@ class Cg24SyncAuthContractsTest(unittest.TestCase):
                 }
                 m2, r2 = [], []
                 cg24_sync._patch_deleted_reply(str(tmp_repo), _make_patcher(m2, r2))
-                self.assertEqual([], m2, f"Real 4a0740dc Pass 2 misses: {m2}")
-                self.assertEqual([], r2, f"Real 4a0740dc Pass 2 rewrites: {r2}")
+                self.assertEqual([], m2, f"Real {_pinned_commit[:8]} Pass 2 misses: {m2}")
+                self.assertEqual([], r2, f"Real {_pinned_commit[:8]} Pass 2 rewrites: {r2}")
                 for rel, b in snap.items():
-                    self.assertEqual(b, (tmp_repo / rel).read_bytes(), f"Real 4a0740dc drift on {rel}")
+                    self.assertEqual(b, (tmp_repo / rel).read_bytes(), f"Real {_pinned_commit[:8]} drift on {rel}")
 
 
 if __name__ == "__main__":

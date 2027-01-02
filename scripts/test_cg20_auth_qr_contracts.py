@@ -220,7 +220,9 @@ class Cg20AuthQrContractsTest(unittest.TestCase):
             for r in rels:
                 (p2 / r).parent.mkdir(parents=True, exist_ok=True)
                 (p2 / r).write_bytes(subprocess.check_output(["git", "-C", str(TG_SRC), "show", "HEAD:" + r]))
-            patch_txt = (ROOT / "patches/010-colgram-13.4.6-consolidated.patch").read_text(encoding="utf-8", errors="ignore")
+            import json as _json
+            _pinned_ver = _json.loads((ROOT / "config" / "telegram-native.json").read_text(encoding="utf-8"))["telegram_version"]
+            patch_txt = (ROOT / f"patches/010-colgram-{_pinned_ver}-consolidated.patch").read_text(encoding="utf-8", errors="ignore")
             parts = []
             for r in rels:
                 marker = f"diff --git a/{r} b/{r}"

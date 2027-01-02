@@ -46,12 +46,19 @@ def _patch_once(
     norm, eol = _read_norm(path)
     if marker in norm:
         return False
+    try:
+        import tlgen_migrate as _tlm
+    except ImportError:
+        from scripts import tlgen_migrate as _tlm
+    _repl_n = replacement.replace("\r\n", "\n")
     for tgt in targets:
         tgt_n = tgt.replace("\r\n", "\n")
-        if tgt_n in norm:
+        matched = _tlm.find_matching_anchor(norm, tgt_n, _repl_n)
+        if matched is not None:
+            m_old, m_new = matched
             if eol_patch_fn is not None:
-                return bool(eol_patch_fn(path, tgt, replacement, description))
-            updated = norm.replace(tgt_n, replacement.replace("\r\n", "\n"), 1)
+                return bool(eol_patch_fn(path, m_old, m_new, description))
+            updated = norm.replace(m_old, m_new, 1)
             return _write_norm(path, updated, eol)
     if eol_patch_fn is not None:
         return bool(eol_patch_fn(path, targets[0], replacement, description))

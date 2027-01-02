@@ -587,6 +587,33 @@ def _patch_chat_activity_enter_view(repo_path: str, eol_patch_fn) -> None:
         "            }\n"
         "        }"
     )
+    _enter_norm_pb = open(enter, "r", encoding="utf-8", errors="ignore").read().replace("\r\n", "\n") if os.path.isfile(enter) else ""
+    _vm_trash_block = (
+        "        if (child == textFieldContainer && vmTrashOnly && vmMorphActive) {\n"
+        "            // the trash's dust: the preview field stands in for the composer until the grains are in, then\n"
+        "            // the composer's own row fades in under it as it goes\n"
+        "            final float k = Math.max(vmComeBackK(), vmTrashRowK());\n"
+        "            if (emojiButton != null) emojiButton.setAlpha(vmComeBackK()); // (the bin is in its place until it goes)\n"
+        "            if (k < 1f) invalidate();\n"
+        "            if (k <= 0.001f) return false;\n"
+        "            final int sc = canvas.saveLayerAlpha(0, 0, getWidth(), getHeight(), (int) (255 * k));\n"
+        "            canvas.translate(0, dp(6) * (1f - k));\n"
+        "            final boolean r = super.drawChild(canvas, child, drawingTime);\n"
+        "            canvas.restoreToCount(sc);\n"
+        "            return r;\n"
+        "        }\n"
+    )
+    if "if (child == textFieldContainer && vmTrashOnly && vmMorphActive)" in _enter_norm_pb:
+        clean_draw_bar = clean_draw_bar.replace(
+            "        boolean clip = child == topView || child == textFieldContainer;",
+            _vm_trash_block + "        boolean clip = child == topView || child == textFieldContainer;",
+            1,
+        )
+        cg28_draw_bar = cg28_draw_bar.replace(
+            "        boolean clip = child == topView || child == textFieldContainer || child == colgramDraftButtonsBar;",
+            _vm_trash_block + "        boolean clip = child == topView || child == textFieldContainer || child == colgramDraftButtonsBar;",
+            1,
+        )
     _upgrade_any(
         enter,
         clean_draw_bar,
@@ -801,11 +828,24 @@ def _patch_chat_activity_enter_view(repo_path: str, eol_patch_fn) -> None:
             )
 
     # 4b. Defer clearing messageEditText on normal Send until async Mode B / staged-media dispatch succeeds
+    _agent_hide_block = (
+        "                if (isAgentModelBarShown() && messageEditText != null && keyboardVisible) {\n"
+        "                    // [AGENT-MODEL] the agent's answer is read next, not typed after: the keyboard goes once the message has\n"
+        "                    // flown into its bubble (the transition measures the field before the chat moves), or without a transition;\n"
+        "                    // only an open one: hiding a closed keyboard still cuts the list's scroll to the new message short\n"
+        "                    AndroidUtilities.cancelRunOnUIThread(agentHideKeyboardRunnable);\n"
+        "                    AndroidUtilities.runOnUIThread(agentHideKeyboardRunnable, 1000);\n"
+        "                    agentHideKeyboardAfterSend = true;\n"
+        "                }\n"
+        if "isAgentModelBarShown() && messageEditText != null && keyboardVisible" in _enter_norm_pb
+        else ""
+    )
     _eol_replace(
         enter,
         (
             "            if (processSendingText(message, notify, scheduleDate, scheduleRepeatPeriod, payStars)) {\n"
-            "                if (delegate.hasForwardingMessages() || (scheduleDate != 0 && !isInScheduleMode()) || isInScheduleMode()) {\n"
+            + _agent_hide_block
+            + "                if (delegate.hasForwardingMessages() || (scheduleDate != 0 && !isInScheduleMode()) || isInScheduleMode()) {\n"
             "                    if (messageEditText != null) {\n"
             "                        messageEditText.setText(\"\");\n"
             "                    }\n"
@@ -832,7 +872,8 @@ def _patch_chat_activity_enter_view(repo_path: str, eol_patch_fn) -> None:
             "            if (processSendingText(message, notify, scheduleDate, scheduleRepeatPeriod, payStars)) {\n"
             "                boolean colgramDeferClear = colgramDeferClearOnExternalSend;\n"
             "                colgramDeferClearOnExternalSend = false;\n"
-            "                if (colgramDeferClear) {\n"
+            + _agent_hide_block
+            + "                if (colgramDeferClear) {\n"
             "                    if (delegate != null) {\n"
             "                        delegate.onMessageSend(message, notify, scheduleDate, scheduleRepeatPeriod, payStars);\n"
             "                    }\n"

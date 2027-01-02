@@ -1,6 +1,13 @@
 """Pinned, component-level theme fixes; no global override of other theme keys."""
 from pathlib import Path
 
+try:
+    import tlgen_migrate
+except ImportError:
+    from scripts import tlgen_migrate
+
+_TLGEN_RENAMES = {}
+
 STORY_HINT_MARKER = "// COLGRAM_STORY_HINT_PALETTE = 1"
 VIDEO_WP_VIEW_MARKER = "public static boolean isVideoUri("
 VIDEO_WP_GALLERY_MARKER = "// COLGRAM_VIDEO_WP_GALLERY_FIX = 1"
@@ -16,9 +23,14 @@ def _replace_once(source, anchor, replacement, detail):
 
 
 def _replace_exact_once(source, anchor, replacement, detail):
-    if source.count(anchor) != 1:
-        raise ValueError(f"Missing or ambiguous video wallpaper anchor: {detail}")
-    return source.replace(anchor, replacement, 1)
+    if source.count(anchor) == 1:
+        return source.replace(anchor, replacement, 1)
+    if _TLGEN_RENAMES:
+        anchor_tl = tlgen_migrate.translate_snippet(anchor, _TLGEN_RENAMES)
+        if anchor_tl != anchor and source.count(anchor_tl) == 1:
+            repl_tl = tlgen_migrate.translate_snippet(replacement, _TLGEN_RENAMES)
+            return source.replace(anchor_tl, repl_tl, 1)
+    raise ValueError(f"Missing or ambiguous video wallpaper anchor: {detail}")
 
 
 def _patch_story_hint_theme_refresh(source):
@@ -1341,17 +1353,22 @@ def _patch_text_preserving_eol(path: Path, transform_fn):
 
 def patch_video_wallpaper_fixes(repo_path):
     """Idempotently repair gallery video wallpaper picking, alpha reveal, thermal throttling, and Z-order."""
-    root = Path(repo_path)
-    tg_ui = root / "TMessagesProj" / "src" / "main" / "java" / "org" / "telegram" / "ui"
-    targets = (
-        (tg_ui / "ColgramVideoWallpaperView.java", _patch_video_wallpaper_view_source),
-        (tg_ui / "Components" / "ChatThemeBottomSheet.java", _patch_chat_theme_bottom_sheet_source),
-        (tg_ui / "WallpapersListActivity.java", _patch_wallpapers_list_activity_source),
-        (tg_ui / "ThemePreviewActivity.java", _patch_theme_preview_activity_source),
-        (tg_ui / "ChatActivity.java", _patch_chat_activity_source),
-    )
-    changed = []
-    for file_path, fn in targets:
-        if file_path.is_file() and _patch_text_preserving_eol(file_path, fn):
-            changed.append(str(file_path))
-    return changed
+    global _TLGEN_RENAMES
+    _TLGEN_RENAMES = tlgen_migrate.load_renames(str(repo_path))
+    try:
+        root = Path(repo_path)
+        tg_ui = root / "TMessagesProj" / "src" / "main" / "java" / "org" / "telegram" / "ui"
+        targets = (
+            (tg_ui / "ColgramVideoWallpaperView.java", _patch_video_wallpaper_view_source),
+            (tg_ui / "Components" / "ChatThemeBottomSheet.java", _patch_chat_theme_bottom_sheet_source),
+            (tg_ui / "WallpapersListActivity.java", _patch_wallpapers_list_activity_source),
+            (tg_ui / "ThemePreviewActivity.java", _patch_theme_preview_activity_source),
+            (tg_ui / "ChatActivity.java", _patch_chat_activity_source),
+        )
+        changed = []
+        for file_path, fn in targets:
+            if file_path.is_file() and _patch_text_preserving_eol(file_path, fn):
+                changed.append(str(file_path))
+        return changed
+    finally:
+        _TLGEN_RENAMES = {}

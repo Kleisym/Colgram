@@ -17,11 +17,14 @@ def _eol_replace(path: str, old: str, new: str, label: str, eol_patch_fn, marker
         return
     with open(path, "r", encoding="utf-8", errors="ignore", newline="") as fh:
         norm = fh.read().replace("\r\n", "\n")
-    if marker:
-        markers = (marker,) if isinstance(marker, str) else marker
-        if any(m and m in norm for m in markers):
-            return
-    if new in norm:
+    try:
+        import tlgen_migrate as _tlm
+    except ImportError:
+        from scripts import tlgen_migrate as _tlm
+    if marker and _tlm.is_marker_present(norm, marker):
+        return
+    new_n = new.replace("\r\n", "\n")
+    if _tlm.is_replacement_present(norm, new_n):
         return
     eol_patch_fn(path, old, new, label)
 
@@ -40,12 +43,19 @@ def _upgrade_or_patch(
         return
     with open(path, "r", encoding="utf-8", errors="ignore", newline="") as fh:
         norm = fh.read().replace("\r\n", "\n")
-    if (marker and marker in norm) or (superseded_marker and superseded_marker in norm) or new in norm:
+    try:
+        import tlgen_migrate as _tlm
+    except ImportError:
+        from scripts import tlgen_migrate as _tlm
+    new_n = new.replace("\r\n", "\n")
+    if _tlm.is_marker_present(norm, marker) or _tlm.is_marker_present(norm, superseded_marker) or _tlm.is_replacement_present(norm, new_n):
         return
     for legacy in legacy_variants:
-        if legacy and legacy in norm:
-            eol_patch_fn(path, legacy, new, label)
-            return
+        if legacy:
+            matched = _tlm.find_matching_anchor(norm, legacy.replace("\r\n", "\n"), new_n)
+            if matched is not None:
+                eol_patch_fn(path, matched[0], matched[1], label)
+                return
     eol_patch_fn(path, raw_old, new, label)
 
 

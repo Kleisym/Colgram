@@ -12,6 +12,11 @@ import sys
 import tempfile
 from typing import Any, Dict, List, Optional, Tuple
 
+try:
+    import tlgen_migrate
+except ImportError:
+    from scripts import tlgen_migrate
+
 DEFAULT_REPO_URL = "https://github.com/DrKLO/Telegram.git"
 UNMERGED_CODES = {"UU", "AA", "DD", "DU", "UD", "AU", "UA"}
 CONFLICT_MARKER_RE = re.compile(r"^(?:<{7}|>{7})(?:\s|$)", re.MULTILINE)
@@ -115,6 +120,33 @@ def _fetch_commits(
             _run_git(work_dir, ["fetch", "--no-tags", "origin", old_commit, new_commit])
 
 
+def _git_show_text(work_dir: str, rev: str, rel_path: str) -> str:
+    proc = _run_git(work_dir, ["show", f"{rev}:{rel_path}"])
+    if proc.returncode != 0:
+        return ""
+    return _decode(proc.stdout)
+
+
+def _load_tlgen_delta_renames(work_dir: str, old_commit: str, new_commit: str) -> Dict[str, str]:
+    old_map = tlgen_migrate.parse_renames_text(
+        _git_show_text(work_dir, old_commit, "Tools/old_method_names.txt"),
+        _git_show_text(work_dir, old_commit, "TMessagesProj/src/main/tlgen/methods.tlgen"),
+    )
+    new_map = tlgen_migrate.parse_renames_text(
+        _git_show_text(work_dir, new_commit, "Tools/old_method_names.txt"),
+        _git_show_text(work_dir, new_commit, "TMessagesProj/src/main/tlgen/methods.tlgen"),
+    )
+    return {k: v for k, v in new_map.items() if k not in old_map or old_map[k] != v}
+
+
+def _commit_tree_with_message(work_dir: str, parent_sha: str, message: str) -> str:
+    tree_sha = _decode(_run_git(work_dir, ["write-tree"], check=True).stdout).strip()
+    commit_sha = _decode(
+        _run_git(work_dir, ["commit-tree", tree_sha, "-p", parent_sha, "-m", message], check=True).stdout
+    ).strip()
+    return commit_sha
+
+
 def _write_json_report(report_path: Optional[str], report: Dict[str, Any]) -> None:
     payload = json.dumps(report, indent=2, ensure_ascii=False) + "\n"
     if not report_path:
@@ -186,12 +218,46 @@ def rebase_patch(
         delta_sha = _decode(_run_git(wd, ["rev-parse", "HEAD"], check=True).stdout).strip()
         report["delta_commit"] = delta_sha
 
+        tlgen_renames = _load_tlgen_delta_renames(wd, old_commit, new_commit)
+        report["tlgen_renames_loaded"] = len(tlgen_renames)
+        pick_sha = delta_sha
+        if tlgen_renames:
+            touched_proc = _run_git(wd, ["diff", "--name-only", old_commit, delta_sha], check=True)
+            touched_java = [
+                ln.strip()
+                for ln in _decode(touched_proc.stdout).splitlines()
+                if ln.strip().endswith((".java", ".kt"))
+            ]
+            if touched_java:
+                _run_git(wd, ["checkout", "-q", "--detach", old_commit], check=True)
+                base_files, base_mentions = tlgen_migrate.migrate_repo_java(
+                    wd, names=tlgen_renames, only_files=touched_java
+                )
+                _run_git(wd, ["add", "-A"], check=True)
+                base_tlgen_sha = _commit_tree_with_message(
+                    wd, old_commit, f"colgram tlgen base on {old_commit[:12]}"
+                )
+                _run_git(wd, ["checkout", "-q", "--detach", delta_sha], check=True)
+                child_files, child_mentions = tlgen_migrate.migrate_repo_java(
+                    wd, names=tlgen_renames, only_files=touched_java
+                )
+                _run_git(wd, ["add", "-A"], check=True)
+                pick_sha = _commit_tree_with_message(
+                    wd, base_tlgen_sha, f"colgram delta tlgen on {old_commit[:12]}"
+                )
+                report["tlgen_base_commit"] = base_tlgen_sha
+                report["tlgen_delta_commit"] = pick_sha
+                report["tlgen_base_mentions"] = base_mentions
+                report["tlgen_child_mentions"] = child_mentions
+                report["tlgen_touched_files"] = len(touched_java)
+                report["tlgen_translated_files"] = max(base_files, child_files)
+
         co_new = _run_git(wd, ["checkout", "--detach", new_commit])
         if co_new.returncode != 0:
             report["error"] = f"Failed to checkout new_commit {new_commit}: {_decode(co_new.stderr).strip()}"
             return report
 
-        cp_res = _run_git(wd, ["cherry-pick", "--strategy=ort", delta_sha])
+        cp_res = _run_git(wd, ["cherry-pick", "--strategy=ort", pick_sha])
         if cp_res.returncode == 0:
             names_proc = _run_git(wd, ["diff", "--name-only", new_commit, "HEAD"], check=True)
             modified_files = [ln.strip() for ln in _decode(names_proc.stdout).splitlines() if ln.strip()]

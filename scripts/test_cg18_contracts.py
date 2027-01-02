@@ -158,7 +158,9 @@ class Cg18ContractsTest(unittest.TestCase):
                 dst = p2 / rel
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 dst.write_bytes(raw)
-            patch_txt = (ROOT / "patches/010-colgram-13.4.6-consolidated.patch").read_text(encoding="utf-8", errors="ignore")
+            import json as _json
+            _pinned_ver = _json.loads((ROOT / "config" / "telegram-native.json").read_text(encoding="utf-8"))["telegram_version"]
+            patch_txt = (ROOT / f"patches/010-colgram-{_pinned_ver}-consolidated.patch").read_text(encoding="utf-8", errors="ignore")
             parts = []
             for rel in SIGNUP_RELS:
                 marker = f"diff --git a/{rel} b/{rel}"

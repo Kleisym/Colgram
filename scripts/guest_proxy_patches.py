@@ -49,10 +49,12 @@ def patch_connections(source):
     marker = "// COLGRAM_GUEST_PROXY_CALLBACK"
     if marker not in source:
 
-        def insert(name, code, output_type="void"):
+        def insert(name, code, output_type="void", optional=False):
             nonlocal source
             pattern = r"(?m)^    public static " + output_type + " " + name + r"\([^\n]*\) \{"
             matches = list(re.finditer(pattern, source))
+            if optional and not matches:
+                return
             if len(matches) != 1:
                 raise ValueError("Missing or ambiguous callback: " + name)
             end = matches[0].end()
@@ -67,15 +69,16 @@ def patch_connections(source):
                        "onUnparsedMessageReceived", "onUpdate", "onSessionCreated",
                        "onConnectionStateChanged", "onLogout", "onInternalPushReceived",
                        "onUpdateConfig", "onBytesSent", "onBytesReceived", "onRequestNewServerIpAndPort",
-                       "onProxyError", "onPremiumFloodWait", "onIntegrityCheckClassic", "onCaptchaCheck"):
+                       "onPremiumFloodWait", "onIntegrityCheckClassic", "onCaptchaCheck"):
             insert(method, "if (ColgramGuestProxyService.inProbeProcess()) return;")
+        insert("onProxyError", "if (ColgramGuestProxyService.inProbeProcess()) return;", optional=True)
         insert("getInitFlags", "if (ColgramGuestProxyService.inProbeProcess()) return 0;", "int")
         # The candidate is resolved before JNI. Do not invoke Telegram's app-wide DNS
         # fallback or initialize AndroidUtilities from this process.
         insert("getHostByName", '''if (ColgramGuestProxyService.inProbeProcess()) {
             native_onHostNameResolved(hostName, address, "");
             return;
-        }''')
+        }''', optional=True)
 
     init_marker = "// COLGRAM_GUEST_PROXY_INIT_GUARD"
     if init_marker not in source:
@@ -135,7 +138,19 @@ def apply(repo):
         after = update(before)
         if after != before:
             path.write_text(after, encoding="utf-8", newline="\n")
-    sync_file_if_changed(
-        Path(__file__).parent / "templates/ColgramGuestProxyService.java",
-        telegram / "tgnet/ColgramGuestProxyService.java",
-    )
+    src_tpl = Path(__file__).parent / "templates/ColgramGuestProxyService.java"
+    dst_tpl = telegram / "tgnet/ColgramGuestProxyService.java"
+    try:
+        import tlgen_migrate as _tlm
+    except ImportError:
+        from scripts import tlgen_migrate as _tlm
+    if _tlm.get_active_renames() and src_tpl.is_file():
+        translated, _ = _tlm.translate_java_source(
+            src_tpl.read_text(encoding="utf-8", errors="ignore"),
+            _tlm.get_active_renames(),
+        )
+        if not dst_tpl.is_file() or dst_tpl.read_text(encoding="utf-8", errors="ignore") != translated:
+            dst_tpl.parent.mkdir(parents=True, exist_ok=True)
+            dst_tpl.write_text(translated, encoding="utf-8", newline="")
+    else:
+        sync_file_if_changed(src_tpl, dst_tpl)

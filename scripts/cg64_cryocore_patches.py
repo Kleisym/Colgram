@@ -1257,6 +1257,23 @@ def _patch_rlottie_and_emoji(repo_path: str, eol_patch_fn=None) -> bool:
             "RLottieDrawable stamp colgramLastDrawUptimeMs in drawInternal (CG68 lock-free)",
             marker="COLGRAM_CG68_RLOTTIE_STAMP_DRAW = 1",
             eol_patch_fn=eol_patch_fn,
+        ) if "drawInternal(Canvas canvas, Paint overridePaint, boolean drawInBackground" in _read_norm(rl_path)[0] else _patch_once(
+            rl_path,
+            [
+                "    public final void drawInternal(Canvas canvas, Paint overridePaint, long time) {\n"
+                "        if (!canLoadFrames() || destroyWhenDone) {\n"
+                "            return;\n"
+                "        }",
+            ],
+            "    public final void drawInternal(Canvas canvas, Paint overridePaint, long time) {\n"
+            "        if (!canLoadFrames() || destroyWhenDone) {\n"
+            "            return;\n"
+            "        }\n"
+            "        // COLGRAM_CG68_RLOTTIE_STAMP_DRAW = 1\n"
+            "        colgramLastDrawUptimeMs = android.os.SystemClock.uptimeMillis();",
+            "RLottieDrawable stamp colgramLastDrawUptimeMs in drawInternal (CG68 lock-free)",
+            marker="COLGRAM_CG68_RLOTTIE_STAMP_DRAW = 1",
+            eol_patch_fn=eol_patch_fn,
         )
 
         # Restore thermal 20-30fps cap on warm/hot devices (33ms ~30fps warm/Cool-Lock, 50ms ~20fps hot/ultra/powersave)

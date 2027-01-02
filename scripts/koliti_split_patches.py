@@ -1257,12 +1257,43 @@ def _configure_koliti_activity_and_perm_routing(repo_path: str, eol_patch_fn) ->
         "        }\n"
         "        if (!checkPermissionsResult(requestCode, permissions, grantResults)) return;"
     )
+    old_perm_135 = (
+        "    @Override\n"
+        "    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {\n"
+        "        super.onRequestPermissionsResult(requestCode, permissions, grantResults);\n"
+        "        if (requestCode == REQUEST_CODE_SIM_NUMBER) {\n"
+        "            if (simBindPermissionAccount >= 0) {\n"
+        "                SimBindController.getInstance(simBindPermissionAccount).onPermissionResult(grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED);\n"
+        "                simBindPermissionAccount = -1;\n"
+        "            }\n"
+        "            return;\n"
+        "        }\n"
+        "        if (!checkPermissionsResult(requestCode, permissions, grantResults)) return;"
+    )
+    new_perm_135 = (
+        "    @Override\n"
+        "    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {\n"
+        "        super.onRequestPermissionsResult(requestCode, permissions, grantResults);\n"
+        "        if (org.colgram.core.ColgramBuildFlags.KOLITI_ENABLED\n"
+        "                && ColgramAiSheet.handlePermissionResult(this, requestCode, permissions, grantResults)) {\n"
+        "            return;\n"
+        "        }\n"
+        "        if (requestCode == REQUEST_CODE_SIM_NUMBER) {\n"
+        "            if (simBindPermissionAccount >= 0) {\n"
+        "                SimBindController.getInstance(simBindPermissionAccount).onPermissionResult(grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED);\n"
+        "                simBindPermissionAccount = -1;\n"
+        "            }\n"
+        "            return;\n"
+        "        }\n"
+        "        if (!checkPermissionsResult(requestCode, permissions, grantResults)) return;"
+    )
+    _has_sim_perm = os.path.isfile(launch_path) and "REQUEST_CODE_SIM_NUMBER" in open(launch_path, "r", encoding="utf-8", errors="ignore").read()
     _apply_first_matching_eol(
         launch_path,
-        (old_perm,),
-        new_perm,
+        (old_perm_135, old_perm),
+        new_perm_135 if _has_sim_perm else new_perm,
         "LaunchActivity ColgramAiSheet permission result routing",
-        "checkPermissionsResult(requestCode, permissions, grantResults)",
+        "ColgramAiSheet.handlePermissionResult(this, requestCode, permissions, grantResults)",
         eol_patch_fn,
     )
 

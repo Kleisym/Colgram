@@ -80,12 +80,20 @@ def _patch_once(
     marker_n = marker.replace("\r\n", "\n") if marker else ""
     if (marker_n and marker_n in norm) or (repl_n and repl_n in norm):
         return False
+    try:
+        import tlgen_migrate as _tlm
+    except ImportError:
+        from scripts import tlgen_migrate as _tlm
+    if _tlm.is_replacement_present(norm, repl_n):
+        return False
     for tgt in targets:
         tgt_n = tgt.replace("\r\n", "\n")
-        if tgt_n in norm:
+        matched = _tlm.find_matching_anchor(norm, tgt_n, repl_n)
+        if matched is not None:
+            m_old, m_new = matched
             if eol_patch_fn is not None:
-                return bool(eol_patch_fn(path, tgt_n, repl_n, label))
-            return _write_norm(path, norm.replace(tgt_n, repl_n, 1), eol)
+                return bool(eol_patch_fn(path, m_old, m_new, label))
+            return _write_norm(path, norm.replace(m_old, m_new, 1), eol)
     if eol_patch_fn is not None:
         return bool(eol_patch_fn(path, targets[0].replace("\r\n", "\n"), repl_n, label))
     raise RuntimeError(f"CG85 missing anchor for {label} in {path}")
@@ -1085,6 +1093,46 @@ def _patch_messages_controller(msg_dir: str, eol_patch_fn) -> int:
             "                    AndroidUtilities.runOnUIThread(() -> callback.accept(finalMessageId));\n"
             "                });\n"
             "            }",
+            "                if (messageId != 0) {\n"
+            "                    if (isReactions) {\n"
+            "                        getMessagesStorage().markMessageReactionsAsRead(dialogId, topicId, messageId);\n"
+            "                    }\n"
+            "                    if (isVotes) {\n"
+            "                        getMessagesStorage().markMessagePollVotesAsRead(dialogId, topicId, messageId);\n"
+            "                    }\n"
+            "                    int finalMessageId = messageId;\n"
+            "                    AndroidUtilities.runOnUIThread(() -> callback.accept(finalMessageId));\n"
+            "                }\n\n"
+            "            } catch (SQLiteException e) {\n"
+            "                e.printStackTrace();\n"
+            "            }\n"
+            "            if (needRequest) {\n"
+            "                final TLMethod<TLGen_messages_Messages> request;\n"
+            "                if (isReactions) {\n"
+            "                    TLMethod_messages_getUnreadReactions req = new TLMethod_messages_getUnreadReactions();\n"
+            "                    req.peer = getMessagesController().getInputPeer(dialogId);\n"
+            "                    req.limit = 1;\n"
+            "                    req.add_offset = count - 1;\n"
+            "                    if (isMonoForum(dialogId) && topicId != 0) {\n"
+            "                        req.saved_peer_id = getInputPeer(topicId);\n"
+            "                    }\n"
+            "                    request = req;\n"
+            "                } else  {\n"
+            "                    TLMethod_messages_getUnreadPollVotes req = new TLMethod_messages_getUnreadPollVotes();\n"
+            "                    req.peer = getMessagesController().getInputPeer(dialogId);\n"
+            "                    req.limit = 1;\n"
+            "                    req.add_offset = count - 1;\n"
+            "                    request = req;\n"
+            "                }\n"
+            "                getConnectionsManager().sendRequestTyped(request, AndroidUtilities::runOnUIThread, (res, error) -> {\n"
+            "                    int messageId = 0;\n"
+            "                    if (error == null && res != null && res.messages != null && !res.messages.isEmpty()) {\n"
+            "                        messageId = res.messages.get(0).id;\n"
+            "                    }\n"
+            "                    int finalMessageId = messageId;\n"
+            "                    AndroidUtilities.runOnUIThread(() -> callback.accept(finalMessageId));\n"
+            "                });\n"
+            "            }",
         ],
         "                if (messageId != 0) {\n"
         "                    // COLGRAM_CG85_NEXT_REACTION_KEEP_UNREAD = 1\n"
@@ -1112,7 +1160,6 @@ def _patch_messages_controller(msg_dir: str, eol_patch_fn) -> int:
         "                    }\n"
         "                    if (isMonoForum(dialogId) && topicId != 0) {\n"
         "                        req.saved_peer_id = getInputPeer(topicId);\n"
-        "                        req.flags |= 2;\n"
         "                    }\n"
         "                    request = req;\n"
         "                } else  {\n"

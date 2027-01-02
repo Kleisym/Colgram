@@ -253,7 +253,10 @@ jobs:
             scripts/test_cg37_updater_sync_contracts.py \
             scripts/test_cg46_boot_conflict_contracts.py \
             scripts/test_cg71_presence_power_ci_contracts.py \
-            scripts/test_cg72_tg1346_migration_contracts.py
+            scripts/test_cg72_tg1346_migration_contracts.py \
+            scripts/test_cg81_audit_fixes_contracts.py \
+            scripts/test_cg86_fullstack_contracts.py \
+            scripts/test_cg87_tg1350_autoupdate_contracts.py
 
       - name: Run Host JVM Verification
         run: |
@@ -677,7 +680,21 @@ jobs:
           tar -xzf "$CACHE_DIR/koliti-voice-pack-v3.tar.gz" -C Telegram-Src/TMessagesProj/src/main/assets/
           python3 scripts/apply-patches.py Telegram-Src --koliti
           python3 scripts/verify-privacy.py Telegram-Src
-          python3 -m unittest discover -s scripts -p "test_*.py"
+          PYTHONPATH=scripts python3 -m unittest \
+            scripts/test_cg19_ci_speed.py \
+            scripts/test_native_bootstrap.py \
+            scripts/test_cg30_anti_reactions_contracts.py \
+            scripts/test_cg37_updater_sync_contracts.py \
+            scripts/test_ui_premium_contracts.py \
+            scripts/test_cg72_tg1346_migration_contracts.py \
+            scripts/test_cg81_audit_fixes_contracts.py \
+            scripts/test_cg82_antiping_server_clear_contracts.py \
+            scripts/test_cg83_chatopen_avatar_weaknet_contracts.py \
+            scripts/test_cg84_newyear_fullstack_contracts.py \
+            scripts/test_cg85_reaction_mention_read_persist_contracts.py \
+            scripts/test_cg86_fullstack_contracts.py \
+            scripts/test_cg87_tg1350_autoupdate_contracts.py \
+            scripts/test_tg_feature_unlocker.py
 
       - name: Build Koliti APK (64-bit Offline Core + Vision + TTS + ASR)
         run: |

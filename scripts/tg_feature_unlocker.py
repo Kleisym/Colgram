@@ -842,11 +842,18 @@ def _builtin_patch_file_eol(filepath: str, target: str, replacement: str, descri
     content = raw.replace("\r\n", "\n")
     target_norm = target.replace("\r\n", "\n")
     repl_norm = replacement.replace("\r\n", "\n")
-    if repl_norm and repl_norm in content:
+    if repl_norm and (repl_norm in content or _tlm_is_replacement_present(content, repl_norm)):
         return True
-    if content.count(target_norm) != 1:
+    matched = _tlm_find_matching_anchor(content, target_norm, repl_norm)
+    if matched is not None:
+        m_old, m_new = matched
+        if content.count(m_old) != 1:
+            return False
+        updated = content.replace(m_old, m_new, 1)
+    elif content.count(target_norm) == 1:
+        updated = content.replace(target_norm, repl_norm, 1)
+    else:
         return False
-    updated = content.replace(target_norm, repl_norm, 1)
     with open(filepath, "w", encoding="utf-8", newline="") as f:
         f.write(updated.replace("\n", file_eol))
     return True
@@ -857,7 +864,39 @@ def _rule_severity(rule: Dict[str, Any]) -> str:
     return "optional" if raw == "optional" else "required"
 
 
+def _load_tlm():
+    try:
+        import tlgen_migrate as _tlm
+    except ImportError:
+        from scripts import tlgen_migrate as _tlm
+    return _tlm
+
+
+def _tlm_is_replacement_present(content: str, repl_norm: str) -> bool:
+    return _load_tlm().is_replacement_present(content, repl_norm)
+
+
+def _tlm_find_matching_anchor(content: str, target_norm: str, repl_norm: str):
+    return _load_tlm().find_matching_anchor(content, target_norm, repl_norm)
+
+
 def inspect_auto_unlock_rules(repo_path: str, manifest: Dict[str, Any]) -> Dict[str, List[str]]:
+    _tlm = _load_tlm()
+    prev_renames = _tlm.get_active_renames()
+    loaded_temp = False
+    if not prev_renames:
+        auto_renames = _tlm.load_renames(repo_path)
+        if auto_renames:
+            _tlm.set_active_renames(auto_renames)
+            loaded_temp = True
+    try:
+        return _inspect_auto_unlock_rules_impl(repo_path, manifest)
+    finally:
+        if loaded_temp:
+            _tlm.set_active_renames(prev_renames)
+
+
+def _inspect_auto_unlock_rules_impl(repo_path: str, manifest: Dict[str, Any]) -> Dict[str, List[str]]:
     already_unlocked: List[str] = []
     ready_to_apply: List[str] = []
     missing_anchor: List[str] = []
@@ -882,14 +921,18 @@ def inspect_auto_unlock_rules(repo_path: str, manifest: Dict[str, Any]) -> Dict[
         if not hunks:
             target_missing.append(f"{rid} (no hunks)")
             continue
+        try:
+            import tlgen_migrate as _tlm
+        except ImportError:
+            from scripts import tlgen_migrate as _tlm
         states: List[str] = []
         for h in hunks:
             marker = h.get("marker")
             repl_norm = str(h.get("replacement") or "").replace("\r\n", "\n")
             target_norm = str(h.get("target") or "").replace("\r\n", "\n")
-            if (marker and marker in content) or (repl_norm and repl_norm in content):
+            if _tlm.is_marker_present(content, marker) or _tlm.is_replacement_present(content, repl_norm):
                 states.append("applied")
-            elif target_norm and content.count(target_norm) == 1:
+            elif _tlm.find_matching_anchor(content, target_norm, repl_norm) is not None:
                 states.append("ready")
             else:
                 states.append("missing")
@@ -920,6 +963,28 @@ def apply_auto_unlocks(
     mpath = manifest_path or default_manifest_path()
     manifest = load_manifest(mpath)
     patcher = eol_patch_fn or _builtin_patch_file_eol
+
+    _tlm = _load_tlm()
+    prev_renames = _tlm.get_active_renames()
+    loaded_temp = False
+    if not prev_renames:
+        auto_renames = _tlm.load_renames(repo_path)
+        if auto_renames:
+            _tlm.set_active_renames(auto_renames)
+            loaded_temp = True
+    try:
+        return _apply_auto_unlocks_impl(repo_path, mpath, manifest, patcher)
+    finally:
+        if loaded_temp:
+            _tlm.set_active_renames(prev_renames)
+
+
+def _apply_auto_unlocks_impl(
+    repo_path: str,
+    mpath: str,
+    manifest: Dict[str, Any],
+    patcher: Callable[..., bool],
+) -> Dict[str, Any]:
 
     applied: List[str] = []
     already_applied: List[str] = []
@@ -955,6 +1020,10 @@ def apply_auto_unlocks(
             continue
 
         content = Path(fpath).read_text(encoding="utf-8", errors="ignore").replace("\r\n", "\n")
+        try:
+            import tlgen_migrate as _tlm
+        except ImportError:
+            from scripts import tlgen_migrate as _tlm
         hunk_plan: List[Tuple[Dict[str, Any], str]] = []
         valid_all = True
         for h in hunks:
@@ -963,9 +1032,9 @@ def apply_auto_unlocks(
             replacement = str(h.get("replacement") or "")
             target_norm = target.replace("\r\n", "\n")
             repl_norm = replacement.replace("\r\n", "\n")
-            if (marker and marker in content) or (repl_norm and repl_norm in content):
+            if _tlm.is_marker_present(content, marker) or _tlm.is_replacement_present(content, repl_norm):
                 hunk_plan.append((h, "already"))
-            elif target_norm and content.count(target_norm) == 1:
+            elif _tlm.find_matching_anchor(content, target_norm, repl_norm) is not None:
                 hunk_plan.append((h, "patch"))
             else:
                 valid_all = False

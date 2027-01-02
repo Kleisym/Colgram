@@ -17,17 +17,40 @@ import subprocess
 try:
     from sync_utils import (
         file_sha256,
-        sync_file_if_changed,
+        sync_file_if_changed as _raw_sync_file_if_changed,
         sync_tree_if_changed,
         write_text_if_changed,
     )
 except ImportError:
     from scripts.sync_utils import (
         file_sha256,
-        sync_file_if_changed,
+        sync_file_if_changed as _raw_sync_file_if_changed,
         sync_tree_if_changed,
         write_text_if_changed,
     )
+
+try:
+    import tlgen_migrate
+except ImportError:
+    from scripts import tlgen_migrate
+
+# Populated in main() when the target Telegram checkout uses build-time tlgen (13.5.0+).
+_TLGEN_RENAMES = {}
+
+
+def sync_file_if_changed(src, dst):
+    _norm_src = str(src).replace("\\", "/")
+    if (
+        _TLGEN_RENAMES
+        and _norm_src.endswith((".java", ".kt"))
+        and "/scripts/templates/" in _norm_src
+        and os.path.isfile(src)
+    ):
+        with open(src, "r", encoding="utf-8", errors="ignore", newline="") as _sf:
+            _raw = _sf.read()
+        _translated, _ = tlgen_migrate.translate_java_source(_raw, _TLGEN_RENAMES)
+        return write_text_if_changed(dst, _translated)
+    return _raw_sync_file_if_changed(src, dst)
 
 # Every patch that failed to apply during this run, in order.
 #
@@ -69,7 +92,10 @@ def patch_file(filepath, search_pattern, replacement, description):
     with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
         content = f.read()
 
-    if replacement and replacement.strip() in content:
+    if replacement and (
+        replacement.strip() in content
+        or (_TLGEN_RENAMES and tlgen_migrate.is_replacement_present(content, replacement.strip()))
+    ):
         print(f" [=] Already patched: {description}")
         return True
 
@@ -89,9 +115,22 @@ def patch_file(filepath, search_pattern, replacement, description):
             return False
     elif isinstance(search_pattern, str):
         if search_pattern not in content:
-            print(f" [!] Anchor string not found for: {description}")
-            PATCH_MISSES.append(description)
-            return False
+            if _TLGEN_RENAMES:
+                rp_tl = tlgen_migrate.translate_snippet(replacement, _TLGEN_RENAMES) if replacement else replacement
+                if rp_tl and rp_tl.strip() in content:
+                    print(f" [=] Already patched (tlgen): {description}")
+                    return True
+                _m = tlgen_migrate.find_matching_anchor(content, search_pattern, replacement)
+                if _m is not None:
+                    search_pattern, replacement = _m
+                else:
+                    print(f" [!] Anchor string not found for: {description}")
+                    PATCH_MISSES.append(description)
+                    return False
+            else:
+                print(f" [!] Anchor string not found for: {description}")
+                PATCH_MISSES.append(description)
+                return False
         new_content = content.replace(search_pattern, replacement, 1)
     else:
         # Regex
@@ -4991,6 +5030,9 @@ def inject_hooks(repo_path):
             "        if (ColgramGuestProxyService.inProbeProcess()) return;\n", 1)
         if "// colgram-cg647-v2-proxy-err-escalate" in content:
             return CONVERGED
+        if "public static void onProxyError()" not in content:
+            # Telegram 13.5.0+ removed C++ tgnet onProxyError() in favor of the Rust MTProto engine.
+            return CONVERGED
         if guarded_v2_prev2 in content:
             return content.replace(guarded_v2_prev2, guarded_v2, 1)
         if cm_proxy_v2_prev2 in content:
@@ -8662,7 +8704,6 @@ def apply_pinned_consolidated_patch(repo_path, root_dir):
     patch_candidates.extend([
         os.path.join(root_dir, "patches", f"010-colgram-{pinned_version}-consolidated.patch"),
         os.path.join(root_dir, "patches", "010-colgram-consolidated.patch"),
-        os.path.join(root_dir, "patches", "010-colgram-13.4.6-consolidated.patch"),
     ])
     patch_path = next((p for p in patch_candidates if os.path.isfile(p)), "")
     if not patch_path:
@@ -9283,7 +9324,10 @@ def _patch_file_eol(filepath, target, replacement, description=""):
     target_norm = target.replace("\r\n", "\n")
     repl_norm = replacement.replace("\r\n", "\n")
 
-    if repl_norm and repl_norm in content:
+    if repl_norm and (
+        repl_norm in content
+        or (_TLGEN_RENAMES and tlgen_migrate.is_replacement_present(content, repl_norm))
+    ):
         return True
 
     if target_norm in content:
@@ -9292,6 +9336,16 @@ def _patch_file_eol(filepath, target, replacement, description=""):
             f.write(new_content.replace("\n", file_eol))
         print(f" [+] Successfully patched: {label}")
         return True
+
+    if _TLGEN_RENAMES:
+        _m = tlgen_migrate.find_matching_anchor(content, target_norm, repl_norm)
+        if _m is not None:
+            m_old, m_new = _m
+            new_content = content.replace(m_old, m_new, 1)
+            with open(filepath, "w", encoding="utf-8", newline="") as f:
+                f.write(new_content.replace("\n", file_eol))
+            print(f" [+] Successfully patched (tlgen): {label}")
+            return True
 
     print(f" [!] Warning: Target block not found for {label} in {filepath}")
     PATCH_MISSES.append(label)
@@ -14980,7 +15034,10 @@ _SUPERSEDED_PERF_MARKERS = {
     "ImageLoader.java perf #14": "boolean isCustomEmojiRequest =",
     "ImageLoader.java perf #15": "boolean isCustomEmojiLoad =",
     "Theme.java perf #1": "colgramPaintCacheThemeRevision",
-    "Theme.java perf #8": "chat_actionBackgroundGradientDarkenPaint.setAlpha(compact ? 0 : 0x15);\n        }\n        colgramPaintCache.clear();\n        colgramBumpThemeRevision();",
+    "Theme.java perf #8": (
+        "chat_actionBackgroundGradientDarkenPaint.setAlpha(compact ? 0 : 0x15);\n        }\n        colgramPaintCache.clear();\n        colgramBumpThemeRevision();",
+        "serviceBackground.setMatrix(ServiceType.ACTION_SELECTED, null, 0xFF);\n        }\n        colgramPaintCache.clear();\n        colgramBumpThemeRevision();",
+    ),
     "ImageLoader.java perf #4": (
         "if (newCookies != null) {\n                                cookies = newCookies;\n                            }",
     ),
@@ -14992,7 +15049,10 @@ _SUPERSEDED_PERF_MARKERS = {
     "Theme.java perf #13": "colgramIsScrimOrOverlayBgKey(key)",
     "Theme.java perf #14": "final int customSurf = org.colgram.core.ColgramDesignConfig.resolveCustomBaseSurfaceColor();\n        final boolean colgramCyber =",
     "Theme.java perf #18": "// COLGRAM_CG34_MEDIA_LOADER_CONTRAST = 1",
-    "Theme.java perf #21": "if (colgramCyber || serviceBitmapShader != null) return 0xffffffff;",
+    "Theme.java perf #21": (
+        "if (colgramCyber || serviceBitmapShader != null) return 0xffffffff;",
+        "if (colgramCyber || serviceBackground.hasGradient()) return 0xffffffff;",
+    ),
     "Theme.java perf #22": "colgramIsWhiteForegroundKey(key)",
     "Theme.java perf #26": "private static long colgramGetColorInternalPacked(int key, boolean ignoreAnimation)",
     "Theme.java perf #29": "currentColors.put(key, color);\n        }\n        colgramPaintCache.clear();\n        colgramBumpThemeRevision();",
@@ -15097,8 +15157,7 @@ def _has_superseded_marker(filepath, label, marker_map):
         return False
     with open(filepath, "r", encoding="utf-8", errors="ignore", newline="") as f:
         norm = f.read().replace("\r\n", "\n")
-    markers = (marker,) if isinstance(marker, str) else marker
-    return any(m.replace("\r\n", "\n") in norm for m in markers)
+    return tlgen_migrate.is_marker_present(norm, marker)
 
 
 def inject_performance_patches(repo_path):
@@ -15200,6 +15259,36 @@ def inject_performance_patches(repo_path):
             if _needed not in _da_src and "glassEngine.invalidate();" in _da_src:
                 print(f" [=] Skipped (deleted upstream in 13.4.6, replaced by glassEngine): {label}")
                 continue
+        if label in ("Theme.java perf #8", "Theme.java perf #9", "Theme.java perf #13", "Theme.java perf #26") and os.path.isfile(full_path):
+            with open(full_path, "r", encoding="utf-8", errors="ignore") as _f:
+                _th_src = _f.read()
+            if label == "Theme.java perf #8" and "chat_actionBackgroundGradientDarkenPaint" not in _th_src:
+                target = (
+                    "            serviceBackground.setMatrix(ServiceType.ACTION, null, 0xFF);\n"
+                    "            serviceBackground.setMatrix(ServiceType.ACTION_SELECTED, null, 0xFF);\n"
+                    "        }\n"
+                    "    }\n"
+                    "\n"
+                    "    private static WeakReference<Drawable> lastDrawableToBlur;\n"
+                )
+                replacement = (
+                    "            serviceBackground.setMatrix(ServiceType.ACTION, null, 0xFF);\n"
+                    "            serviceBackground.setMatrix(ServiceType.ACTION_SELECTED, null, 0xFF);\n"
+                    "        }\n"
+                    "        colgramBumpThemeRevision();\n"
+                    "    }\n"
+                    "\n"
+                    "    private static WeakReference<Drawable> lastDrawableToBlur;\n"
+                )
+            elif label == "Theme.java perf #9" and "serviceBitmapMatrix" not in _th_src:
+                print(f" [=] Skipped (deleted upstream in 13.5.0, replaced by ServiceBackground): {label}")
+                continue
+            elif label == "Theme.java perf #13" and ("private static final ServiceBackground serviceBackground" in _th_src or "serviceBitmapShader" not in _th_src):
+                target = target.replace("serviceBitmapShader != null", "serviceBackground.hasGradient()")
+                replacement = replacement.replace("serviceBitmapShader != null", "serviceBackground.hasGradient()")
+            elif label == "Theme.java perf #26" and "serviceBackground.hasGradient() && (key_chat_serviceText == key" in _th_src:
+                target = target.replace("serviceBitmapShader != null", "serviceBackground.hasGradient()")
+                replacement = replacement.replace("serviceBitmapShader != null", "serviceBackground.hasGradient()")
         _patch_file_eol(full_path, target, replacement, label)
 
 
@@ -16652,6 +16741,16 @@ def inject_turbo_messaging_patches(repo_path):
         full_path = os.path.join(repo_path, *rel_path.split("/"))
         if _has_superseded_marker(full_path, label, _SUPERSEDED_TURBO_MARKERS):
             continue
+        if label == "ConnectionsManager.java turbo #2" and os.path.isfile(full_path):
+            with open(full_path, "r", encoding="utf-8", errors="ignore") as _f:
+                if "private void sendRequestInternal(TLMethod<?> object," in _f.read():
+                    target = target.replace("sendRequestInternal(TLObject object,", "sendRequestInternal(TLMethod<?> object,")
+                    replacement = replacement.replace("sendRequestInternal(TLObject object,", "sendRequestInternal(TLMethod<?> object,")
+        if label == "SendMessagesHelper.java turbo #27" and os.path.isfile(full_path):
+            with open(full_path, "r", encoding="utf-8", errors="ignore") as _f:
+                if "protected void performSendMessageRequest(final TLMethod<?> req," in _f.read():
+                    target = target.replace("performSendMessageRequest(final TLObject req,", "performSendMessageRequest(final TLMethod<?> req,")
+                    replacement = replacement.replace("performSendMessageRequest(final TLObject req,", "performSendMessageRequest(final TLMethod<?> req,")
         if label.startswith("MessagesController.java turbo #") and label != "MessagesController.java turbo #1":
             replacement = (
                 replacement.replace("<= 1500", "<= 1200")
@@ -16677,6 +16776,10 @@ def inject_turbo_messaging_patches(repo_path):
             ):
                 print(f" [=] Already patched (Cloak perfClass): {label}")
                 continue
+            if "native_setRustEngine(" not in cm_text:
+                _rust_line = "        native_setRustEngine(currentAccount, false); // COLGRAM_CG72_DISABLE_RUST_MTPROTO = 1\n"
+                target = target.replace(_rust_line, "")
+                replacement = replacement.replace(_rust_line, "")
         _patch_file_eol(full_path, target, replacement, label)
 
 
@@ -19535,9 +19638,8 @@ _CG24_THEME_CONTRAST_PATCH_SPECS = [
             '        if (Objects.equals(paintKey, Theme.key_paint_divider)) {\n'
             '            return dividerPaint;\n'
             '        }\n'
-            '        if ((org.colgram.core.ColgramConfig.isCyberThemeEnabled()\n'
-            '                || org.colgram.core.ColgramDesignConfig.isSmartColorContrastEnabled())\n'
-            '                && !Objects.equals(paintKey, Theme.key_paint_chatActionBackgroundDarken)) {\n'
+            '        if (org.colgram.core.ColgramConfig.isCyberThemeEnabled()\n'
+            '                || org.colgram.core.ColgramDesignConfig.isSmartColorContrastEnabled()) {\n'
             '            long rev = org.colgram.core.ColgramDesignConfig.getRevision();\n'
             '            if (colgramPaintCacheRevision != rev) {\n'
             '                colgramPaintCache.clear();\n'
@@ -19573,9 +19675,8 @@ _CG24_THEME_CONTRAST_PATCH_SPECS = [
             '                || Objects.equals(paintKey, Theme.key_paint_chatActionBackgroundSelected))) {\n'
             '            return defaultChatPaints.get(paintKey);\n'
             '        }\n'
-            '        if ((org.colgram.core.ColgramConfig.isCyberThemeEnabled()\n'
-            '                || org.colgram.core.ColgramDesignConfig.isSmartColorContrastEnabled())\n'
-            '                && !Objects.equals(paintKey, Theme.key_paint_chatActionBackgroundDarken)) {\n'
+            '        if (org.colgram.core.ColgramConfig.isCyberThemeEnabled()\n'
+            '                || org.colgram.core.ColgramDesignConfig.isSmartColorContrastEnabled()) {\n'
             '            long rev = org.colgram.core.ColgramDesignConfig.getRevision();\n'
             '            long themeRev = colgramThemeRevision;\n'
             '            if (colgramPaintCacheRevision != rev\n'
@@ -20471,10 +20572,83 @@ _SUPERSEDED_CG24_THEME_MARKERS = {
 
 def inject_cg24_theme_contrast_patches(repo_path):
     """Apply CG24 theme scrim, white-foreground, paint-cache, service-ink, and custom-surface polarity fixes."""
+    _cg24_theme_path = os.path.join(repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "ui", "ActionBar", "Theme.java")
+    _cg24_theme_has_shader = True
+    if os.path.isfile(_cg24_theme_path):
+        with open(_cg24_theme_path, "r", encoding="utf-8", errors="ignore") as _tf:
+            _cg24_theme_has_shader = "private static final ServiceBackground serviceBackground" not in _tf.read()
     for rel_path, label, target, replacement in _CG24_THEME_CONTRAST_PATCH_SPECS:
         full_path = os.path.join(repo_path, *rel_path.split("/"))
         if _has_superseded_marker(full_path, label, _SUPERSEDED_CG24_THEME_MARKERS):
             continue
+        if rel_path.endswith("Theme.java") and not _cg24_theme_has_shader:
+            if label == "Theme.java CG24 #1 paint cache themeRev/shader invalidation fields":
+                replacement = replacement.replace(
+                    "private static volatile BitmapShader colgramPaintCacheServiceShader = null;",
+                    "private static volatile boolean colgramPaintCacheServiceGrad = false;",
+                )
+            elif label == "Theme.java CG24 #2 clear colgramPaintCache in applyChatServiceMessageColor":
+                target = (
+                    "            serviceBackground.setMatrix(ServiceType.ACTION, null, 0xFF);\n"
+                    "            serviceBackground.setMatrix(ServiceType.ACTION_SELECTED, null, 0xFF);\n"
+                    "        }\n"
+                    "        colgramBumpThemeRevision();\n"
+                    "    }\n"
+                    "\n"
+                    "    private static WeakReference<Drawable> lastDrawableToBlur;\n"
+                )
+                replacement = (
+                    "            serviceBackground.setMatrix(ServiceType.ACTION, null, 0xFF);\n"
+                    "            serviceBackground.setMatrix(ServiceType.ACTION_SELECTED, null, 0xFF);\n"
+                    "        }\n"
+                    "        colgramPaintCache.clear();\n"
+                    "        colgramBumpThemeRevision();\n"
+                    "    }\n"
+                    "\n"
+                    "    private static WeakReference<Drawable> lastDrawableToBlur;\n"
+                )
+            elif label == "Theme.java CG24 #4 key colgramPaintCache on themeRev/designRev/serviceShader and skip clone when shader active":
+                target = target.replace(
+                    "        if (Objects.equals(paintKey, Theme.key_paint_divider)) {\n"
+                    "            return dividerPaint;\n"
+                    "        }\n",
+                    "        if (Objects.equals(paintKey, Theme.key_paint_divider)) {\n"
+                    "            return dividerPaint;\n"
+                    "        }\n"
+                    "        final ServiceType serviceType = getServiceType(paintKey);\n"
+                    "        if (serviceType != null) {\n"
+                    "            return serviceBackground.getKeyPaint(serviceType);\n"
+                    "        }\n",
+                    1,
+                )
+                replacement = replacement.replace(
+                    "        if (Objects.equals(paintKey, Theme.key_paint_divider)) {\n"
+                    "            return dividerPaint;\n"
+                    "        }\n"
+                    "        BitmapShader curShader = serviceBitmapShader;\n"
+                    "        if (curShader != null && (Objects.equals(paintKey, Theme.key_paint_chatActionBackground)\n"
+                    "                || Objects.equals(paintKey, Theme.key_paint_chatActionBackgroundSelected))) {\n"
+                    "            return defaultChatPaints.get(paintKey);\n"
+                    "        }\n",
+                    "        if (Objects.equals(paintKey, Theme.key_paint_divider)) {\n"
+                    "            return dividerPaint;\n"
+                    "        }\n"
+                    "        final ServiceType serviceType = getServiceType(paintKey);\n"
+                    "        if (serviceType != null) {\n"
+                    "            return serviceBackground.getKeyPaint(serviceType);\n"
+                    "        }\n"
+                    "        final boolean curGrad = serviceBackground.hasGradient();\n",
+                    1,
+                ).replace(
+                    "|| colgramPaintCacheServiceShader != curShader)",
+                    "|| colgramPaintCacheServiceGrad != curGrad)",
+                ).replace(
+                    "colgramPaintCacheServiceShader = curShader;",
+                    "colgramPaintCacheServiceGrad = curGrad;",
+                )
+            else:
+                target = target.replace("serviceBitmapShader != null", "serviceBackground.hasGradient()")
+                replacement = replacement.replace("serviceBitmapShader != null", "serviceBackground.hasGradient()")
         if label.startswith("Theme.java CG24 #5") and os.path.isfile(full_path):
             with open(full_path, "r", encoding="utf-8", errors="ignore", newline="") as _f:
                 _th_norm = _f.read().replace("\r\n", "\n")
@@ -21929,6 +22103,12 @@ def inject_cg47_ui_storage_traffic_patches(repo_path):
 
 def inject_cg47_ghost_hardening_patches(repo_path):
     """CG47: Leak-proof Ghost Mode (stageQueue serialization, resend gen counter, backoff retry, reconnect re-offline, RPCs, firewall, UI clamp)."""
+    def _tl_rep(src, old_s, new_s):
+        m = tlgen_migrate.find_matching_anchor(src, old_s, new_s)
+        if m is not None:
+            return src.replace(m[0], m[1], 1)
+        return src
+
     def _rewrite_ghost(rel_path, transform, label):
         full = os.path.join(repo_path, *rel_path.split("/"))
         if not os.path.isfile(full):
@@ -22096,8 +22276,7 @@ def inject_cg47_ghost_hardening_patches(repo_path):
                 "        }));\n"
                 "    }"
             )
-            if old_block in c:
-                c = c.replace(old_block, new_block, 1)
+            c = _tl_rep(c, old_block, new_block)
         old_ao_cancel = (
             "                if (statusRequest != 0) {\n"
             "                    getConnectionsManager().cancelRequest(statusRequest, true);\n"
@@ -22115,8 +22294,8 @@ def inject_cg47_ghost_hardening_patches(repo_path):
             "                TL_account.updateStatus req = new TL_account.updateStatus();\n"
             "                req.offline = false;"
         )
-        if old_ao_cancel in c and "colgramGhostOfflineGen++;" not in c:
-            c = c.replace(old_ao_cancel, new_ao_cancel, 1)
+        if "colgramGhostOfflineGen++;" not in c:
+            c = _tl_rep(c, old_ao_cancel, new_ao_cancel)
         old_timer_ghost = (
             "                if (statusSettingState != 2 && !offlineSent) {\n"
             "                    statusSettingState = 2;\n"
@@ -22141,8 +22320,8 @@ def inject_cg47_ghost_hardening_patches(repo_path):
             "                    sendColgramGhostOfflineNow();\n"
             "                }"
         )
-        if old_timer_ghost in c and "// colgram-cg68-ghost-no-uncond-offline" not in c:
-            c = c.replace(old_timer_ghost, new_timer_ghost, 1)
+        if "// colgram-cg68-ghost-no-uncond-offline" not in c:
+            c = _tl_rep(c, old_timer_ghost, new_timer_ghost)
         cg47_timer = (
             "                // colgram-cg47-timer-ghost-unified\n"
             "                if (statusSettingState != 2 && !offlineSent) {\n"
@@ -22245,16 +22424,17 @@ def inject_cg47_ghost_hardening_patches(repo_path):
             "                || object instanceof org.telegram.tgnet.tl.TL_account.setPrivacy;\n"
             "    }"
         )
-        if old_online_rpcs in c and "// colgram-cg47-ghost-rpcs" not in c:
-            c = c.replace(old_online_rpcs, new_online_rpcs, 1)
-        elif old_online_rpcs_134 in c and "// colgram-cg47-ghost-rpcs" not in c:
-            c = c.replace(
-                old_online_rpcs_134,
-                "                || object instanceof TLRPC.TL_messages_sendInlineBotResult\n"
-                "                || object instanceof TLRPC.TL_messages_sendVote\n"
-                + new_online_rpcs,
-                1,
-            )
+        if "// colgram-cg47-ghost-rpcs" not in c:
+            c2 = _tl_rep(c, old_online_rpcs, new_online_rpcs)
+            if c2 == c:
+                c2 = _tl_rep(
+                    c,
+                    old_online_rpcs_134,
+                    "                || object instanceof TLRPC.TL_messages_sendInlineBotResult\n"
+                    "                || object instanceof TLRPC.TL_messages_sendVote\n"
+                    + new_online_rpcs,
+                )
+            c = c2
         old_typing_fw = (
             "        if (org.colgram.core.ColgramConfig.isGhostTypingEnabled()\n"
             "                && object instanceof TLRPC.TL_messages_setTyping) {\n"
@@ -22274,8 +22454,8 @@ def inject_cg47_ghost_hardening_patches(repo_path):
             "            return true;\n"
             "        }"
         )
-        if old_typing_fw in c and "// colgram-cg47-ghost-fw-typing-draft" not in c:
-            c = c.replace(old_typing_fw, new_typing_fw, 1)
+        if "// colgram-cg47-ghost-fw-typing-draft" not in c:
+            c = _tl_rep(c, old_typing_fw, new_typing_fw)
         old_views = (
             "        if (object instanceof TLRPC.TL_messages_getMessagesViews\n"
             "                && org.colgram.core.ColgramConfig.isGhostReadEnabled()) {\n"
@@ -22290,8 +22470,8 @@ def inject_cg47_ghost_hardening_patches(repo_path):
             "            ((TLRPC.TL_messages_getMessagesViews) object).increment = false;\n"
             "        }"
         )
-        if old_views in c and "// colgram-cg47-ghost-views-online" not in c:
-            c = c.replace(old_views, new_views, 1)
+        if "// colgram-cg47-ghost-views-online" not in c:
+            c = _tl_rep(c, old_views, new_views)
         old_session = (
             "    public static void onSessionCreated(final int currentAccount) {\n"
             "        if (ColgramGuestProxyService.inProbeProcess()) return;\n"
@@ -24302,6 +24482,12 @@ def main():
         print(f"[!] Target Telegram repo not found at: {target_repo}")
         sys.exit(1)
 
+    global _TLGEN_RENAMES
+    _TLGEN_RENAMES = tlgen_migrate.load_renames(target_repo)
+    tlgen_migrate.set_active_renames(_TLGEN_RENAMES)
+    if _TLGEN_RENAMES:
+        print(f"[*] Loaded {len(_TLGEN_RENAMES)} tlgen rename rules from {target_repo}")
+
     clone_required_submodules(target_repo)
     consolidated_applied = apply_pinned_consolidated_patch(target_repo, root_dir)
     download_official_binaries(target_repo)
@@ -24659,8 +24845,17 @@ def main():
         print(f" [!] Optional feature-gate drift (non-fatal): tg_feature_unlocker:{_opt_miss}")
     PATCH_MISSES.extend([f"tg_feature_unlocker:{m}" for m in (_tg_unlock_res.get("missed", []) + _tg_unlock_res.get("denied_refused", [])) if f"tg_feature_unlocker:{m}" not in PATCH_MISSES])
 
+    if _TLGEN_RENAMES:
+        _tg_files, _tg_mentions = tlgen_migrate.migrate_repo_java(target_repo, names=_TLGEN_RENAMES)
+        print(f"[*] tlgen_migrate post-pass: {_tg_mentions} mentions rewritten across {_tg_files} files")
+
     # CG72: Clear misses that were already satisfied in the final converged files.
     _cg72_verified_superseded = (
+        (
+            "FileLoadOperation.java perf #1",
+            os.path.join(target_repo, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "FileLoadOperation.java"),
+            ("boolean isSmallOrThumbOrAvatar = !allowDisordererFileSave", "// colgram-cg46-media-hol-fix"),
+        ),
         (
             "ConnectionsManager.java turbo #6",
             os.path.join(target_repo, "TMessagesProj", "src", "main", "java", "org", "telegram", "tgnet", "ConnectionsManager.java"),

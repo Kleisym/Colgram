@@ -806,9 +806,19 @@ public final class ColgramPostButtonsBridge {
                     style.bg_success = spec.style == ColgramPostButtonsModel.ButtonStyle.SUCCESS;
                     style.bg_danger = spec.style == ColgramPostButtonsModel.ButtonStyle.DANGER;
                     if (hasIcon) {
-                        style.icon = spec.iconCustomEmojiId;
                         // Landmine #1 fix: KeyboardButtonStyle.serializeToStream does NOT auto-set FLAG_3!
-                        style.flags |= TLObject.FLAG_3;
+                        // Populate flags + icon through readParams so it works with private tlgen flags (13.5.0+) and R8.
+                        org.telegram.tgnet.SerializedData styleWrite = new org.telegram.tgnet.SerializedData(20);
+                        styleWrite.writeInt32(
+                                (style.bg_primary ? TLObject.FLAG_0 : 0)
+                                | (style.bg_danger ? TLObject.FLAG_1 : 0)
+                                | (style.bg_success ? TLObject.FLAG_2 : 0)
+                                | TLObject.FLAG_3);
+                        styleWrite.writeInt64(spec.iconCustomEmojiId);
+                        org.telegram.tgnet.SerializedData styleRead = new org.telegram.tgnet.SerializedData(styleWrite.toByteArray());
+                        style.readParams(styleRead, false);
+                        styleRead.cleanup();
+                        styleWrite.cleanup();
                     }
                     btn.style = style;
                     btn.flags |= TLObject.FLAG_10;

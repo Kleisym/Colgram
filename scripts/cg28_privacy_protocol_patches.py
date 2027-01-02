@@ -37,12 +37,12 @@ def _eol_replace(path: str, old: str, new: str, label: str, eol_patch_fn, marker
         return
     with open(path, "r", encoding="utf-8", errors="ignore", newline="") as fh:
         norm = fh.read().replace("\r\n", "\n")
-    marker_hit = (
-        any(m in norm for m in marker)
-        if isinstance(marker, (tuple, list))
-        else bool(marker and marker in norm)
-    )
-    if marker_hit or (new and new in norm):
+    try:
+        import tlgen_migrate as _tlm
+    except ImportError:
+        from scripts import tlgen_migrate as _tlm
+    marker_hit = _tlm.is_marker_present(norm, marker)
+    if marker_hit or (new and _tlm.is_replacement_present(norm, new.replace("\r\n", "\n"))):
         return
     eol_patch_fn(path, old, new, label)
 
@@ -60,12 +60,19 @@ def _upgrade_or_patch(
         return
     with open(path, "r", encoding="utf-8", errors="ignore", newline="") as fh:
         norm = fh.read().replace("\r\n", "\n")
-    if (marker and marker in norm) or (new and new in norm):
+    try:
+        import tlgen_migrate as _tlm
+    except ImportError:
+        from scripts import tlgen_migrate as _tlm
+    new_n = new.replace("\r\n", "\n")
+    if _tlm.is_marker_present(norm, marker) or _tlm.is_replacement_present(norm, new_n):
         return
     for legacy in legacy_variants:
-        if legacy and legacy in norm:
-            eol_patch_fn(path, legacy, new, label)
-            return
+        if legacy:
+            matched = _tlm.find_matching_anchor(norm, legacy.replace("\r\n", "\n"), new_n)
+            if matched is not None:
+                eol_patch_fn(path, matched[0], matched[1], label)
+                return
     eol_patch_fn(path, raw_old, new, label)
 
 
@@ -135,7 +142,7 @@ def _patch_gms_firewall_and_filelog(repo_path: str, eol_patch_fn) -> None:
         ),
         "ConnectionsManager.colgramShouldDropFirewallRequest add TL_stories_incrementStoryViews",
         eol_patch_fn,
-        marker="TL_stories_incrementStoryViews",
+        marker=("TL_stories_incrementStoryViews", "TLMethod_stories_incrementStoryViews"),
     )
 
     # 1c. ConnectionsManager.init: clear installer & regId unconditionally under Max Anonymity; normalize installer under Cloak
@@ -1325,7 +1332,7 @@ def _patch_antidelete_forward_and_lifecycle(repo_path: str, eol_patch_fn) -> Non
         ),
         "EmojiView.SearchField use currentAccount instead of UserConfig.selectedAccount",
         eol_patch_fn,
-        marker="TLRPC.User colgramCurUser = UserConfig.getInstance(EmojiView.this.currentAccount).getCurrentUser();",
+        marker=("TLRPC.User colgramCurUser = UserConfig.getInstance(EmojiView.this.currentAccount).getCurrentUser();", "TLGen_User colgramCurUser = UserConfig.getInstance(EmojiView.this.currentAccount).getCurrentUser();"),
     )
 
     # 13d. ChatActivityEnterView:12592 & :12881: guard finishing Activity & route via parentFragment.showDialog(...)

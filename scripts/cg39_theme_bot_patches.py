@@ -68,12 +68,20 @@ def _patch_variants(
     marker_norm = marker.replace("\r\n", "\n") if marker else ""
     if (marker_norm and marker_norm in norm) or (new_norm and new_norm in norm):
         return False
+    try:
+        import tlgen_migrate as _tlm
+    except ImportError:
+        from scripts import tlgen_migrate as _tlm
+    if _tlm.is_replacement_present(norm, new_norm):
+        return False
     for anchor in anchors:
         old_norm = anchor.replace("\r\n", "\n")
-        if old_norm in norm:
+        matched = _tlm.find_matching_anchor(norm, old_norm, new_norm)
+        if matched is not None:
+            m_old, m_new = matched
             if eol_patch_fn is not None:
-                return bool(eol_patch_fn(path, old_norm, new_norm, label))
-            return _write_if_changed(path, norm, norm.replace(old_norm, new_norm, 1), eol)
+                return bool(eol_patch_fn(path, m_old, m_new, label))
+            return _write_if_changed(path, norm, norm.replace(m_old, m_new, 1), eol)
     if eol_patch_fn is not None and anchors:
         return bool(eol_patch_fn(path, anchors[0].replace("\r\n", "\n"), new_norm, label))
     raise RuntimeError(f"cg39_theme_bot_patches: missing anchor for {label} in {path}")
@@ -864,7 +872,12 @@ def _patch_chat_activity_enter_view(repo_str: str, eol_patch_fn=None) -> bool:
     _ev_ai_cond = (
         "        final boolean show = (show_ || richDraftActive) && parentFragment != null && !parentFragment.isSecretChat() && (dictation == null || !dictation.isActive()); // [DICTATION] the styles island replaces it\n\n"
         if "&& (dictation == null || !dictation.isActive()); // [DICTATION] the styles island replaces it" in _ev_norm
-        else "        final boolean show = (show_ || richDraftActive) && parentFragment != null && !parentFragment.isSecretChat();\n\n"
+        else (
+            "        final boolean show = (show_ || richDraftActive) && parentFragment != null && !parentFragment.isSecretChat() && (dictation == null || !dictation.isActive()) // [DICTATION] the styles island replaces it\n"
+            "            && !isAgentModelBarShown(); // [AGENT-MODEL] the text goes over the whole field\n\n"
+            if "isAgentModelBarShown()" in _ev_norm
+            else "        final boolean show = (show_ || richDraftActive) && parentFragment != null && !parentFragment.isSecretChat();\n\n"
+        )
     )
     changed |= _patch_variants(
         path,

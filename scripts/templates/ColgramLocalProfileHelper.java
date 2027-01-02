@@ -485,7 +485,6 @@ public final class ColgramLocalProfileHelper {
         CosmeticsSpec c = ColgramLocalProfileStore.getCosmeticsReadOnly(account);
         if (!c.starRatingEnabled) return null;
         TL_stars.Tl_starsRating rating = new TL_stars.Tl_starsRating();
-        rating.flags = TLObject.FLAG_0;
         rating.level = c.starRatingLevel;
         rating.stars = c.starRatingStars;
         long span = Math.max(100L, Math.abs(c.starRatingStars) / 3L);

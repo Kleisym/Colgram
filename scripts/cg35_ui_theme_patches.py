@@ -67,12 +67,20 @@ def _patch_variants(
     marker_norm = marker.replace("\r\n", "\n") if marker else ""
     if (marker_norm and marker_norm in norm) or (new_norm and new_norm in norm):
         return False
+    try:
+        import tlgen_migrate as _tlm
+    except ImportError:
+        from scripts import tlgen_migrate as _tlm
+    if _tlm.is_replacement_present(norm, new_norm):
+        return False
     for anchor in anchors:
         old_norm = anchor.replace("\r\n", "\n")
-        if old_norm in norm:
+        matched = _tlm.find_matching_anchor(norm, old_norm, new_norm)
+        if matched is not None:
+            m_old, m_new = matched
             if eol_patch_fn is not None:
-                return bool(eol_patch_fn(path, old_norm, new_norm, label))
-            return _write_if_changed(path, norm, norm.replace(old_norm, new_norm, 1), eol)
+                return bool(eol_patch_fn(path, m_old, m_new, label))
+            return _write_if_changed(path, norm, norm.replace(m_old, m_new, 1), eol)
     if eol_patch_fn is not None and anchors:
         return bool(eol_patch_fn(path, anchors[0].replace("\r\n", "\n"), new_norm, label))
     raise RuntimeError(f"cg35_ui_theme_patches: missing anchor for {label} in {path}")
@@ -560,9 +568,46 @@ def _patch_bot_button_and_keyboard_cg54(repo_path: str, eol_patch_fn=None) -> bo
         "BotButton.java",
     )
     if os.path.isfile(bot_btn):
+        _bb_src, _ = _read_norm(bot_btn)
+        _bb_has_135_fill = "serviceFill.getPaint(ServiceType.ACTION, 1f)" in _bb_src
         changed |= pv(
             bot_btn,
             [
+                (
+                    "        path.rewind();\n"
+                    "        path.addRoundRect(rect, radii, Path.Direction.CW);\n"
+                    "        canvas.drawPath(path, serviceFill.getPaint(ServiceType.ACTION, 1f));\n"
+                    "\n"
+                    "        final BotInlineKeyboard.BackgroundColor bgColor =\n"
+                    "            buttonImpl != null ? buttonImpl.getColor() :\n"
+                    "            BotInlineKeyboard.BackgroundColor.NONE;\n"
+                    "\n"
+                    "        final boolean colgramIsDark = resourcesProvider != null ? resourcesProvider.isDark() : Theme.isCurrentThemeDark();\n"
+                    "        int colgramEffectiveBg = Theme.getColor(Theme.key_chat_serviceBackground, resourcesProvider);\n"
+                    "        if ((colgramEffectiveBg >>> 24) < 0x40) {\n"
+                    "            colgramEffectiveBg = colgramIsDark ? 0xFF1A1E26 : 0xFF334155;\n"
+                    "        }\n"
+                    "        if (bgColor != BotInlineKeyboard.BackgroundColor.NONE) {\n"
+                    "            int styledFill = colgramEffectiveBg;\n"
+                    "            switch (bgColor) {\n"
+                    "                case DANGER:\n"
+                    "                    styledFill = Theme.getColor(Theme.key_botKeyboard_button_danger, resourcesProvider);\n"
+                    "                    paint.setColor(Theme.multAlpha(styledFill, 0.82f));\n"
+                    "                    break;\n"
+                    "                case SUCCESS:\n"
+                    "                    styledFill = Theme.getColor(Theme.key_botKeyboard_button_success, resourcesProvider);\n"
+                    "                    paint.setColor(Theme.multAlpha(styledFill, 0.82f));\n"
+                    "                    break;\n"
+                    "                case PRIMARY:\n"
+                    "                    styledFill = Theme.getColor(Theme.key_botKeyboard_button_primary, resourcesProvider);\n"
+                    "                    paint.setColor(Theme.multAlpha(styledFill, 0.82f));\n"
+                    "                    break;\n"
+                    "            }\n"
+                    "            colgramEffectiveBg = styledFill;\n"
+                    "            canvas.drawPath(path, paint);\n"
+                    "        }"
+                )
+            ] if _bb_has_135_fill else [
                 (
                     "        path.rewind();\n"
                     "        path.addRoundRect(rect, radii, Path.Direction.CW);\n"
@@ -617,6 +662,39 @@ def _patch_bot_button_and_keyboard_cg54(repo_path: str, eol_patch_fn=None) -> bo
                 "            colgramEffectiveBg = colgramIsDark ? 0xFF1A1E26 : 0xFF334155;\n"
                 "        }\n"
                 "        if (bgColor == BotInlineKeyboard.BackgroundColor.NONE) {\n"
+                "            canvas.drawPath(path, serviceFill.getPaint(ServiceType.ACTION, 1f));\n"
+                "        } else {\n"
+                "            int styledFill = colgramEffectiveBg;\n"
+                "            switch (bgColor) {\n"
+                "                case DANGER:\n"
+                "                    styledFill = Theme.getColor(Theme.key_botKeyboard_button_danger, resourcesProvider);\n"
+                "                    break;\n"
+                "                case SUCCESS:\n"
+                "                    styledFill = Theme.getColor(Theme.key_botKeyboard_button_success, resourcesProvider);\n"
+                "                    break;\n"
+                "                case PRIMARY:\n"
+                "                    styledFill = Theme.getColor(Theme.key_botKeyboard_button_primary, resourcesProvider);\n"
+                "                    break;\n"
+                "            }\n"
+                "            colgramEffectiveBg = 0xFF000000 | styledFill;\n"
+                "            paint.setColor(colgramEffectiveBg);\n"
+                "            canvas.drawPath(path, paint);\n"
+                "        }"
+            ) if _bb_has_135_fill else (
+                "        path.rewind();\n"
+                "        path.addRoundRect(rect, radii, Path.Direction.CW);\n"
+                "\n"
+                "        final BotInlineKeyboard.BackgroundColor bgColor =\n"
+                "            buttonImpl != null ? buttonImpl.getColor() :\n"
+                "            BotInlineKeyboard.BackgroundColor.NONE;\n"
+                "\n"
+                "        // colgram-cg54-botbutton-opaque\n"
+                "        final boolean colgramIsDark = resourcesProvider != null ? resourcesProvider.isDark() : Theme.isCurrentThemeDark();\n"
+                "        int colgramEffectiveBg = Theme.getColor(Theme.key_chat_serviceBackground, resourcesProvider);\n"
+                "        if ((colgramEffectiveBg >>> 24) < 0x40) {\n"
+                "            colgramEffectiveBg = colgramIsDark ? 0xFF1A1E26 : 0xFF334155;\n"
+                "        }\n"
+                "        if (bgColor == BotInlineKeyboard.BackgroundColor.NONE) {\n"
                 "            canvas.drawPath(path, Theme.getThemePaint(Theme.key_paint_chatActionBackground, resourcesProvider));\n"
                 "        } else {\n"
                 "            int styledFill = colgramEffectiveBg;\n"
@@ -644,9 +722,47 @@ def _patch_bot_button_and_keyboard_cg54(repo_path: str, eol_patch_fn=None) -> bo
             marker="// colgram-cg54-botbutton-opaque",
             eol_patch_fn=eol_patch_fn,
         )
+        _bb_has_corner_inset = "final int cornerInset =" in _bb_src
         changed |= pv(
             bot_btn,
             [
+                (
+                    "        final TL_keyboard.TL_inlineButtonTypeUrl buttonTypeUrl = TLKeyboardHelper.getType(button, TL_keyboard.TL_inlineButtonTypeUrl.class);\n"
+                    "        // Plain's full corner radius: the corner glyph steps in so its outer corner stays inside the arc, ~1.5 dp clear\n"
+                    "        final int cornerInset = compact ? Math.max(dp(3), Math.round(dp(SharedConfig.bubbleRadius) * (1f - (float) Math.sqrt(.5)) + AndroidUtilities.dpf2(1.5f))) : dp(3);\n"
+                    "        if (buttonCustom != null) {\n"
+                    "            if (isLocked) {\n"
+                    "                final Drawable drawable = Theme.getThemeDrawable(Theme.key_drawable_botLock, resourcesProvider);\n"
+                    "                final int x = (int) rect.right - cornerInset - drawable.getIntrinsicWidth();\n"
+                    "                BaseCell.setDrawableBounds(drawable, x, rect.top + cornerInset);\n"
+                    "                drawable.draw(canvas);\n"
+                    "            }\n"
+                    "\n"
+                    "        } else if (TLKeyboardHelper.isButtonWebView(button)) {\n"
+                    "            final Drawable drawable = Theme.getThemeDrawable(Theme.key_drawable_botWebView, resourcesProvider);\n"
+                    "            final int x = (int) rect.right - cornerInset - drawable.getIntrinsicWidth();\n"
+                    "            BaseCell.setDrawableBounds(drawable, x, rect.top + cornerInset);\n"
+                    "            drawable.draw(canvas);\n"
+                    "        } else if (buttonTypeUrl != null) {\n"
+                    "            final Drawable drawable;\n"
+                    "            if (LinkManager.isWebAppLink(buttonTypeUrl.url)) {\n"
+                    "                drawable = Theme.getThemeDrawable(Theme.key_drawable_botWebView, resourcesProvider);\n"
+                    "            } else if (isInviteButton) {\n"
+                    "                drawable = Theme.getThemeDrawable(Theme.key_drawable_botInvite, resourcesProvider);\n"
+                    "            } else {\n"
+                    "                drawable = Theme.getThemeDrawable(Theme.key_drawable_botLink, resourcesProvider);\n"
+                    "            }\n"
+                    "            int x = (int) rect.right - cornerInset - drawable.getIntrinsicWidth();\n"
+                    "            BaseCell.setDrawableBounds(drawable, x, rect.top + cornerInset);\n"
+                    "            drawable.draw(canvas);\n"
+                    "        } else if (TLKeyboardHelper.isType(button, TL_keyboard.TL_inlineButtonTypeSwitchInline.class) || TLKeyboardHelper.isType(button, TL_keyboard.TL_buttonTypeRequestPeer.class)) {\n"
+                    "            final Drawable drawable = Theme.getThemeDrawable(Theme.key_drawable_botInline, resourcesProvider);\n"
+                    "            final int x = (int) rect.right - cornerInset - drawable.getIntrinsicWidth();\n"
+                    "            BaseCell.setDrawableBounds(drawable, x, rect.top + cornerInset);\n"
+                    "            drawable.draw(canvas);\n"
+                    "        }"
+                ),
+            ] if _bb_has_corner_inset else [
                 (
                     "        final TL_keyboard.TL_inlineButtonTypeUrl buttonTypeUrl = TLKeyboardHelper.getType(button, TL_keyboard.TL_inlineButtonTypeUrl.class);\n"
                     "        if (buttonCustom != null) {\n"
@@ -683,6 +799,37 @@ def _patch_bot_button_and_keyboard_cg54(repo_path: str, eol_patch_fn=None) -> bo
                 ),
             ],
             (
+                "        // colgram-cg54-botbutton-icon-tint\n"
+                "        final TL_keyboard.TL_inlineButtonTypeUrl buttonTypeUrl = TLKeyboardHelper.getType(button, TL_keyboard.TL_inlineButtonTypeUrl.class);\n"
+                "        // Plain's full corner radius: the corner glyph steps in so its outer corner stays inside the arc, ~1.5 dp clear\n"
+                "        final int cornerInset = compact ? Math.max(dp(3), Math.round(dp(SharedConfig.bubbleRadius) * (1f - (float) Math.sqrt(.5)) + AndroidUtilities.dpf2(1.5f))) : dp(3);\n"
+                "        Drawable colgramCornerDrawable = null;\n"
+                "        if (buttonCustom != null) {\n"
+                "            if (isLocked) {\n"
+                "                colgramCornerDrawable = Theme.getThemeDrawable(Theme.key_drawable_botLock, resourcesProvider);\n"
+                "            }\n"
+                "        } else if (TLKeyboardHelper.isButtonWebView(button)) {\n"
+                "            colgramCornerDrawable = Theme.getThemeDrawable(Theme.key_drawable_botWebView, resourcesProvider);\n"
+                "        } else if (buttonTypeUrl != null) {\n"
+                "            if (LinkManager.isWebAppLink(buttonTypeUrl.url)) {\n"
+                "                colgramCornerDrawable = Theme.getThemeDrawable(Theme.key_drawable_botWebView, resourcesProvider);\n"
+                "            } else if (isInviteButton) {\n"
+                "                colgramCornerDrawable = Theme.getThemeDrawable(Theme.key_drawable_botInvite, resourcesProvider);\n"
+                "            } else {\n"
+                "                colgramCornerDrawable = Theme.getThemeDrawable(Theme.key_drawable_botLink, resourcesProvider);\n"
+                "            }\n"
+                "        } else if (TLKeyboardHelper.isType(button, TL_keyboard.TL_inlineButtonTypeSwitchInline.class) || TLKeyboardHelper.isType(button, TL_keyboard.TL_buttonTypeRequestPeer.class)) {\n"
+                "            colgramCornerDrawable = Theme.getThemeDrawable(Theme.key_drawable_botInline, resourcesProvider);\n"
+                "        }\n"
+                "        if (colgramCornerDrawable != null) {\n"
+                "            final int x = (int) rect.right - cornerInset - colgramCornerDrawable.getIntrinsicWidth();\n"
+                "            BaseCell.setDrawableBounds(colgramCornerDrawable, x, rect.top + cornerInset);\n"
+                "            final android.graphics.ColorFilter colgramPrevCf = colgramCornerDrawable.getColorFilter();\n"
+                "            colgramCornerDrawable.setColorFilter(new android.graphics.PorterDuffColorFilter(colgramSmartInk, android.graphics.PorterDuff.Mode.SRC_IN));\n"
+                "            colgramCornerDrawable.draw(canvas);\n"
+                "            colgramCornerDrawable.setColorFilter(colgramPrevCf);\n"
+                "        }"
+            ) if _bb_has_corner_inset else (
                 "        // colgram-cg54-botbutton-icon-tint\n"
                 "        final TL_keyboard.TL_inlineButtonTypeUrl buttonTypeUrl = TLKeyboardHelper.getType(button, TL_keyboard.TL_inlineButtonTypeUrl.class);\n"
                 "        Drawable colgramCornerDrawable = null;\n"

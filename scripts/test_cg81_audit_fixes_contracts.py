@@ -61,8 +61,10 @@ class Cg81AuditFixesContractsTest(unittest.TestCase):
         self.assertIn("SELECT COUNT(*) FROM \" + TABLE_COLLAPSED_SPAM", db)
         self.assertIn("isMessageMarkedDeleted(", hh)
         self.assertIn("continuingOnlineSession", pw)
+        import json as _json
+        _pinned_ver = _json.loads(read_text("config/telegram-native.json"))["telegram_version"]
         self.assertNotIn('"12.10.6"', ck)
-        self.assertIn('"13.4.6"', ck)
+        self.assertIn(f'"{_pinned_ver}"', ck)
         self.assertIn("ColgramStorageOptimizer.atomicReplaceFile(", bk)
         self.assertIn("isBatteryExemptionGranted(", fg)
         self.assertIn("scheduleKolitiGraceUnloadIfEnabled", ub)

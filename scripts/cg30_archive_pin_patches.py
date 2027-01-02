@@ -69,15 +69,21 @@ def _eol_replace(path: str, old: str, new: str, label: str, patch_file_eol=None,
     norm, eol = _read_norm(path)
     new_norm = new.replace("\r\n", "\n")
     old_norm = old.replace("\r\n", "\n")
-    if (marker and marker in norm) or (new_norm and new_norm in norm):
+    try:
+        import tlgen_migrate as _tlm
+    except ImportError:
+        from scripts import tlgen_migrate as _tlm
+    if (marker and marker in norm) or _tlm.is_replacement_present(norm, new_norm):
         return False
-    if old_norm not in norm:
+    matched = _tlm.find_matching_anchor(norm, old_norm, new_norm)
+    if matched is None:
         if patch_file_eol is not None:
             return bool(patch_file_eol(path, old, new, label))
         raise RuntimeError(f"cg30_archive_pin_patches: anchor missing for {label} in {path}")
+    m_old, m_new = matched
     if patch_file_eol is not None:
-        return bool(patch_file_eol(path, old, new, label))
-    return _write_if_changed(path, norm, norm.replace(old_norm, new_norm, 1), eol)
+        return bool(patch_file_eol(path, m_old, m_new, label))
+    return _write_if_changed(path, norm, norm.replace(m_old, m_new, 1), eol)
 
 
 def _upgrade_or_patch(
@@ -93,16 +99,22 @@ def _upgrade_or_patch(
         return False
     norm, eol = _read_norm(path)
     new_norm = new.replace("\r\n", "\n")
-    if (marker and marker in norm) or (new_norm and new_norm in norm):
+    try:
+        import tlgen_migrate as _tlm
+    except ImportError:
+        from scripts import tlgen_migrate as _tlm
+    if (marker and marker in norm) or _tlm.is_replacement_present(norm, new_norm):
         return False
     for legacy in legacy_variants:
         if not legacy:
             continue
         leg_norm = legacy.replace("\r\n", "\n")
-        if leg_norm in norm:
+        matched = _tlm.find_matching_anchor(norm, leg_norm, new_norm)
+        if matched is not None:
+            m_old, m_new = matched
             if patch_file_eol is not None:
-                return bool(patch_file_eol(path, legacy, new, label))
-            return _write_if_changed(path, norm, norm.replace(leg_norm, new_norm, 1), eol)
+                return bool(patch_file_eol(path, m_old, m_new, label))
+            return _write_if_changed(path, norm, norm.replace(m_old, m_new, 1), eol)
     return _eol_replace(path, raw_old, new, label, patch_file_eol=patch_file_eol, marker=marker)
 
 
@@ -1398,6 +1410,7 @@ def _patch_messages_controller(repo_path: str, patch_file_eol=None) -> None:
         "    }\n"
         "\n"
         "    private void colgramSaveLocalPinOrder(int folderId, ArrayList<Long> orderedDids) {\n"
+        "        // Colgram S2: overflow-only local pin order\n"
         "        if (mainPreferences == null) {\n"
         "            return;\n"
         "        }\n"

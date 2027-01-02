@@ -41,12 +41,20 @@ def _patch_once(
     marker_n = marker.replace("\r\n", "\n") if marker else ""
     if (marker_n and marker_n in norm) or (repl_n and repl_n in norm):
         return False
+    try:
+        import tlgen_migrate as _tlm
+    except ImportError:
+        from scripts import tlgen_migrate as _tlm
+    if _tlm.is_replacement_present(norm, repl_n):
+        return False
     for tgt in targets:
         tgt_n = tgt.replace("\r\n", "\n")
-        if tgt_n in norm:
+        matched = _tlm.find_matching_anchor(norm, tgt_n, repl_n)
+        if matched is not None:
+            m_old, m_new = matched
             if eol_patch_fn is not None:
-                return bool(eol_patch_fn(path, tgt_n, repl_n, label))
-            return _write_norm(path, norm.replace(tgt_n, repl_n, 1), eol)
+                return bool(eol_patch_fn(path, m_old, m_new, label))
+            return _write_norm(path, norm.replace(m_old, m_new, 1), eol)
     if eol_patch_fn is not None:
         return bool(eol_patch_fn(path, targets[0].replace("\r\n", "\n"), repl_n, label))
     raise RuntimeError(f"CG86 missing anchor for {label} in {path}")

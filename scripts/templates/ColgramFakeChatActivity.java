@@ -554,12 +554,8 @@ public class ColgramFakeChatActivity extends BaseFragment
         }
 
         @Override
-        public void applyServiceShaderMatrix(int w, int h, float translationX, float translationY) {
-            if (resourceProvider != null) {
-                resourceProvider.applyServiceShaderMatrix(w, h, translationX, translationY);
-            } else {
-                Theme.applyServiceShaderMatrix(w, h, translationX, translationY);
-            }
+        public org.telegram.ui.ActionBar.ServiceBackground getServiceBackground() {
+            return resourceProvider != null ? resourceProvider.getServiceBackground() : Theme.getServiceBackground();
         }
 
         @Override
@@ -8813,7 +8809,7 @@ public class ColgramFakeChatActivity extends BaseFragment
             }
 
             if (mo != null) {
-                int viewType = (mo.contentType == 1) ? VIEW_TYPE_ACTION : VIEW_TYPE_MESSAGE;
+                int viewType = (mo.contentType == org.telegram.ui.Cells.Messages.ChatItemType.ACTION) ? VIEW_TYPE_ACTION : VIEW_TYPE_MESSAGE;
                 newRows.add(new DisplayRow(viewType, fm, mo, 0, null));
             }
         }

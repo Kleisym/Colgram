@@ -119,12 +119,20 @@ def _patch_once(
     marker_norm = marker.replace("\r\n", "\n") if marker else ""
     if (marker_norm and marker_norm in norm) or (new_norm and new_norm in norm):
         return False
+    try:
+        import tlgen_migrate as _tlm
+    except ImportError:
+        from scripts import tlgen_migrate as _tlm
+    if _tlm.is_replacement_present(norm, new_norm):
+        return False
     for anchor in anchors:
         old_norm = anchor.replace("\r\n", "\n")
-        if old_norm in norm:
+        matched = _tlm.find_matching_anchor(norm, old_norm, new_norm)
+        if matched is not None:
+            m_old, m_new = matched
             if eol_patch_fn is not None:
-                return bool(eol_patch_fn(path, old_norm, new_norm, label))
-            return _write_if_changed(path, norm, norm.replace(old_norm, new_norm, 1), eol)
+                return bool(eol_patch_fn(path, m_old, m_new, label))
+            return _write_if_changed(path, norm, norm.replace(m_old, m_new, 1), eol)
     raise RuntimeError(f"cg74_media_reliability_patches: missing anchor for {label} in {path}")
 
 
@@ -189,12 +197,42 @@ def _patch_file_load_operation(msg_dir: str, eol_patch_fn) -> int:
             "    }\n"
             "\n"
             "    private void cleanup() {",
+            "                        ConnectionsManager.getInstance(currentAccount).cancelRequest(requestInfo.requestToken, true, () -> {\n"
+            "                            if (requestInfo.whenCancelled != null) {\n"
+            "                                requestInfo.whenCancelled.run();\n"
+            "                            }\n"
+            "                        });\n"
+            "                    }\n"
+            "                }\n"
+            "            }\n"
+            "        }\n"
+            "    }\n"
+            "\n"
+            "    private void cleanup() {",
         ],
         "            for (int i = 0; i < waitingDownloadSize.length; i++) {\n"
         "                int connectionType = ConnectionsManager.ConnectionTypeDownload | (i << 16);\n"
         "                if (waitingDownloadSize[i] > getMaxCancelledBytesPerConnection())  {\n"
         "                    int datacenterId = isCdn ? cdnDatacenterId : this.datacenterId;\n"
         "                    ConnectionsManager.getInstance(currentAccount).discardConnection(datacenterId, connectionType);\n"
+        "                }\n"
+        "            }\n"
+        "            if (fullyCancelled != null && waitingForCancelledCount[0] == 0) { // colgram-cg74-cancel-callback-guard\n"
+        "                fullyCancelled.run();\n"
+        "            }\n"
+        "        } else if (fullyCancelled != null) {\n"
+        "            fullyCancelled.run();\n"
+        "        }\n"
+        "    }\n"
+        "\n"
+        "    private void cleanup() {"
+        if "waitingDownloadSize" in _read_norm(path)[0]
+        else "                        ConnectionsManager.getInstance(currentAccount).cancelRequest(requestInfo.requestToken, true, () -> {\n"
+        "                            if (requestInfo.whenCancelled != null) {\n"
+        "                                requestInfo.whenCancelled.run();\n"
+        "                            }\n"
+        "                        });\n"
+        "                    }\n"
         "                }\n"
         "            }\n"
         "            if (fullyCancelled != null && waitingForCancelledCount[0] == 0) { // colgram-cg74-cancel-callback-guard\n"
@@ -219,8 +257,37 @@ def _patch_file_load_operation(msg_dir: str, eol_patch_fn) -> int:
             "                    onFinishLoadingFile(true, FINISH_CODE_DEFAULT, false);\n"
             "                    return false;\n"
             "                }",
+            "                if (bytes == null || bytes.limit() == 0) {\n"
+            "                    if (!canFinishAt(requestInfo)) {\n"
+            "                        onInvalidCdnResponse(requestInfo);\n"
+            "                        return false;\n"
+            "                    }\n"
+            "                    onFinishLoadingFile(true, FINISH_CODE_DEFAULT, false);\n"
+            "                    return false;\n"
+            "                }",
         ],
         "                if (bytes == null || bytes.limit() == 0) {\n"
+        "                    if (downloadedBytes == 0 && requestInfo.offset == 0 // colgram-cg74-zero-byte-guard\n"
+        "                            && (totalBytesCount != 0\n"
+        "                                    || location instanceof TLRPC.TL_inputPeerPhotoFileLocation\n"
+        "                                    || location instanceof TLRPC.TL_inputDocumentFileLocation\n"
+        "                                    || location instanceof TLRPC.TL_inputStickerSetThumb)) {\n"
+        "                        if (!requestedReference && parentObject != null) {\n"
+        "                            requestReference(requestInfo);\n"
+        "                        } else {\n"
+        "                            onFail(false, 0);\n"
+        "                        }\n"
+        "                        return false;\n"
+        "                    }\n"
+        "                    onFinishLoadingFile(true, FINISH_CODE_DEFAULT, false);\n"
+        "                    return false;\n"
+        "                }"
+        if "onInvalidCdnResponse(requestInfo)" not in _read_norm(path)[0]
+        else "                if (bytes == null || bytes.limit() == 0) {\n"
+        "                    if (!canFinishAt(requestInfo)) {\n"
+        "                        onInvalidCdnResponse(requestInfo);\n"
+        "                        return false;\n"
+        "                    }\n"
         "                    if (downloadedBytes == 0 && requestInfo.offset == 0 // colgram-cg74-zero-byte-guard\n"
         "                            && (totalBytesCount != 0\n"
         "                                    || location instanceof TLRPC.TL_inputPeerPhotoFileLocation\n"

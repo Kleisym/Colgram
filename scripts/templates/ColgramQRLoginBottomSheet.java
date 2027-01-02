@@ -35,6 +35,7 @@ import org.telegram.messenger.Utilities;
 import org.telegram.tgnet.ConnectionsManager;
 import org.telegram.tgnet.RequestDelegate;
 import org.telegram.tgnet.SerializedData;
+import org.telegram.tgnet.TLMethod;
 import org.telegram.tgnet.TLObject;
 import org.telegram.tgnet.TLRPC;
 import org.telegram.tgnet.tl.TL_account;
@@ -332,11 +333,11 @@ public class ColgramQRLoginBottomSheet {
         }
     }
 
-    private void sendTrackedRequest(TLObject req, RequestDelegate callback, int flags) {
+    private void sendTrackedRequest(TLMethod<?> req, RequestDelegate callback, int flags) {
         sendTrackedRequest(req, callback, flags, ConnectionsManager.DEFAULT_DATACENTER_ID);
     }
 
-    private void sendTrackedRequest(TLObject req, RequestDelegate callback, int flags, int datacenterId) {
+    private void sendTrackedRequest(TLMethod<?> req, RequestDelegate callback, int flags, int datacenterId) {
         if (isDismissed || activity == null) return;
         final int[] reqBox = new int[1];
         final int gen = requestGeneration;

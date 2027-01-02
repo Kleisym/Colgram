@@ -6339,7 +6339,6 @@ public final class ColgramNativeColemailerBridge {
                 req.msg_id = msg.id;
                 req.game = false;
                 if (cbData != null) {
-                    req.flags |= 1;
                     req.data = cbData;
                 }
                 ConnectionsManager.getInstance(account).sendRequest(req, null);

@@ -99,12 +99,20 @@ def _patch_once(
     for am in already_markers:
         if am and am.replace("\r\n", "\n") in norm:
             return False
+    try:
+        import tlgen_migrate as _tlm
+    except ImportError:
+        from scripts import tlgen_migrate as _tlm
+    if _tlm.is_replacement_present(norm, new_norm):
+        return False
     for anchor in anchors:
         old_norm = anchor.replace("\r\n", "\n")
-        if old_norm in norm:
+        matched = _tlm.find_matching_anchor(norm, old_norm, new_norm)
+        if matched is not None:
+            m_old, m_new = matched
             if eol_patch_fn is not None:
-                return bool(eol_patch_fn(path, old_norm, new_norm, label))
-            return _write_norm(path, norm.replace(old_norm, new_norm, 1), eol)
+                return bool(eol_patch_fn(path, m_old, m_new, label))
+            return _write_norm(path, norm.replace(m_old, m_new, 1), eol)
     if eol_patch_fn is not None:
         return bool(eol_patch_fn(path, anchors[0], replacement, label))
     raise RuntimeError(f"cg81_audit_fixes_patches: missing anchor for {label} in {path}")
@@ -451,6 +459,11 @@ def _patch_messages_storage(msg_dir: str, eol_patch_fn) -> int:
         path,
         [
             "                    MessageObject.normalizeFlags(message);\n"
+            "                    keepSavedTranscription(message, messageId);\n"
+            "                    NativeByteBuffer data = new NativeByteBuffer(message.getObjectSize());\n"
+            "                    message.serializeToStream(data);\n\n"
+            "                    boolean updateDialog = true;",
+            "                    MessageObject.normalizeFlags(message);\n"
             "                    NativeByteBuffer data = new NativeByteBuffer(message.getObjectSize());\n"
             "                    message.serializeToStream(data);\n\n"
             "                    boolean updateDialog = true;",
@@ -462,7 +475,8 @@ def _patch_messages_storage(msg_dir: str, eol_patch_fn) -> int:
         "                        message.media_unread = false;\n"
         "                    }\n"
         "                    MessageObject.normalizeFlags(message);\n"
-        "                    NativeByteBuffer data = new NativeByteBuffer(message.getObjectSize());\n"
+        + ("                    keepSavedTranscription(message, messageId);\n" if (os.path.isfile(path) and "keepSavedTranscription(message, messageId);" in open(path, "r", encoding="utf-8", errors="ignore").read()) else "")
+        + "                    NativeByteBuffer data = new NativeByteBuffer(message.getObjectSize());\n"
         "                    message.serializeToStream(data);\n\n"
         "                    boolean updateDialog = true;",
         "MessagesStorage.putMessagesInternal restore locally played voice/video-note media_unread=false (CG81)",
@@ -931,7 +945,7 @@ def _patch_messages_controller(msg_dir: str, eol_patch_fn) -> int:
         "                    colgramMentionFlushRetryAfterMs.put(mdid, SystemClock.elapsedRealtime() + Math.min(300_000L, 5_000L << Math.min(mst, 6)));\n"
         "                    continue;\n"
         "                }\n"
-        "                TLObject mReq;\n"
+        "                TLMethod<?> mReq;\n"
         "                final java.util.ArrayList<Integer> mChunk;\n"
         "                if (mwm > 0) {\n"
         "                    mChunk = null;\n"

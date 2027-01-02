@@ -36,7 +36,10 @@ SCRIPTS = ROOT / "scripts"
 CORE = ROOT / "colgram-core" / "src" / "main" / "java" / "org" / "colgram" / "core"
 TEMPLATES = SCRIPTS / "templates"
 TG_SRC = ROOT / "Telegram-Src"
-CONSOLIDATED_PATCH = ROOT / "patches" / "010-colgram-13.4.6-consolidated.patch"
+import json as _json
+_NATIVE_PIN = _json.loads((ROOT / "config" / "telegram-native.json").read_text(encoding="utf-8"))
+CONSOLIDATED_PATCH = ROOT / "patches" / f"010-colgram-{_NATIVE_PIN['telegram_version']}-consolidated.patch"
+PINNED_COMMIT = _NATIVE_PIN["telegram_commit"]
 
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
@@ -327,7 +330,7 @@ class Cg30PresenceAntiPingContractsTest(unittest.TestCase):
             return False
         # Verify f2908b14 commit exists in Telegram-Src git repo
         chk = subprocess.run(
-            ["git", "-C", str(TG_SRC), "cat-file", "-e", "4a0740dc^{commit}"],
+            ["git", "-C", str(TG_SRC), "cat-file", "-e", f"{PINNED_COMMIT}^{{commit}}"],
             capture_output=True,
             text=True,
         )
@@ -335,7 +338,7 @@ class Cg30PresenceAntiPingContractsTest(unittest.TestCase):
             return False
         for rel in PATCH_TARGETS:
             show = subprocess.run(
-                ["git", "-C", str(TG_SRC), "show", f"4a0740dc:{rel}"],
+                ["git", "-C", str(TG_SRC), "show", f"{PINNED_COMMIT}:{rel}"],
                 capture_output=True,
             )
             if show.returncode != 0:

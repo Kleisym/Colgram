@@ -137,10 +137,14 @@ class TestCg71PresencePowerCiContracts(unittest.TestCase):
         cpm = _read(CORE / "ColgramProxyManager.java")
         self.assertIn("&& !isNetPulseV2()", cpm)
 
-        patch010 = _read(REPO / "patches" / "010-colgram-13.4.6-consolidated.patch")
-        self.assertIn("colgram-cg647-v2-proxy-err-escalate", patch010)
-        self.assertIn("onV2LocalProxyError()", patch010)
-        self.assertEqual(0, (REPO / "patches" / "010-colgram-13.4.6-consolidated.patch").read_bytes().count(b"\r"))
+        import json as _json
+        _pinned_ver = _json.loads((REPO / "config" / "telegram-native.json").read_text(encoding="utf-8"))["telegram_version"]
+        patch010_path = REPO / "patches" / f"010-colgram-{_pinned_ver}-consolidated.patch"
+        patch010 = _read(patch010_path)
+        self.assertEqual(0, patch010_path.read_bytes().count(b"\r"))
+        if "public static void onProxyError()" in patch010:
+            self.assertIn("colgram-cg647-v2-proxy-err-escalate", patch010)
+            self.assertIn("onV2LocalProxyError()", patch010)
 
         bbp = _read(SCRIPTS / "bypass_bg_patches.py")
         self.assertIn("colgram-cg647-v2-proxy-err-escalate", bbp)

@@ -41,15 +41,21 @@ def _patch_pairs(
     norm, eol = _read_norm(filepath)
     if marker and marker in norm:
         return False
+    try:
+        import tlgen_migrate as _tlm
+    except ImportError:
+        from scripts import tlgen_migrate as _tlm
     for anchor, replacement in pairs:
         anchor_norm = anchor.replace("\r\n", "\n")
         repl_norm = replacement.replace("\r\n", "\n")
-        if repl_norm and repl_norm in norm:
+        if _tlm.is_replacement_present(norm, repl_norm):
             return False
-        if anchor_norm in norm:
+        matched = _tlm.find_matching_anchor(norm, anchor_norm, repl_norm)
+        if matched is not None:
+            m_old, m_new = matched
             if eol_patch_fn is not None:
-                return bool(eol_patch_fn(filepath, anchor, replacement, label))
-            new_norm = norm.replace(anchor_norm, repl_norm, 1)
+                return bool(eol_patch_fn(filepath, m_old, m_new, label))
+            new_norm = norm.replace(m_old, m_new, 1)
             return _write_if_changed(filepath, norm, new_norm, eol)
     if eol_patch_fn is not None and pairs:
         return bool(eol_patch_fn(filepath, pairs[0][0], pairs[0][1], label))

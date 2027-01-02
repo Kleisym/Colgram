@@ -39,14 +39,20 @@ def _patch_eol_variants(
         if isinstance(marker, (tuple, list))
         else bool(marker and marker in norm)
     )
-    if marker_hit or (repl_norm and repl_norm in norm):
+    try:
+        import tlgen_migrate as _tlm
+    except ImportError:
+        from scripts import tlgen_migrate as _tlm
+    if marker_hit or _tlm.is_replacement_present(norm, repl_norm):
         return False
     for anchor in anchors:
         anchor_norm = anchor.replace("\r\n", "\n")
-        if anchor_norm in norm:
+        matched = _tlm.find_matching_anchor(norm, anchor_norm, repl_norm)
+        if matched is not None:
+            m_old, m_new = matched
             if eol_patch_fn is not None:
-                return bool(eol_patch_fn(filepath, anchor, replacement, label))
-            new_norm = norm.replace(anchor_norm, repl_norm, 1)
+                return bool(eol_patch_fn(filepath, m_old, m_new, label))
+            new_norm = norm.replace(m_old, m_new, 1)
             return _write_if_changed(filepath, norm, new_norm, eol)
     if eol_patch_fn is not None and anchors:
         return bool(eol_patch_fn(filepath, anchors[0], replacement, label))
@@ -1141,9 +1147,9 @@ def _patch_stories_controller(repo_path: str, eol_patch_fn=None) -> None:
         }
         org.colgram.core.ColgramTrafficSaver.init(ApplicationLoader.applicationContext);
         boolean colgramStoryWifi = ApplicationLoader.getAutodownloadNetworkType() == org.telegram.messenger.StatsController.TYPE_WIFI;
-        boolean colgramStoryIsVideo = storyItem.media != null && MessageObject.isVideoDocument(storyItem.media.getDocument());
-        long colgramStoryBytes = (colgramStoryIsVideo && storyItem.media.getDocument() != null)
-                ? storyItem.media.getDocument().size : (512L * 1024L);
+        boolean colgramStoryIsVideo = storyItem.media != null && MessageObject.isVideoDocument(TLMessageMediaHelper.getDocument(storyItem.media));
+        long colgramStoryBytes = (colgramStoryIsVideo && TLMessageMediaHelper.getDocument(storyItem.media) != null)
+                ? TLMessageMediaHelper.getDocument(storyItem.media).size : (512L * 1024L);
         if (org.colgram.core.ColgramTrafficSaver.shouldBlockStoryPreload(colgramStoryIsVideo, colgramStoryBytes, colgramStoryWifi)) {
             return;
         }
@@ -1159,13 +1165,18 @@ def _patch_stories_controller(repo_path: str, eol_patch_fn=None) -> None:
         if "getStoryVideoDocument(currentAccount, storyItem)" in _stories_norm
         else "storyItem.media.getDocument()"
     )
+    _story_media_doc = (
+        "TLMessageMediaHelper.getDocument(storyItem.media)"
+        if "TLMessageMediaHelper.getDocument(storyItem.media)" in _stories_norm
+        else "storyItem.media.getDocument()"
+    )
     _patch_eol_variants(
         path,
         [
             f"""        if (isVideo) {{
-            TLRPC.PhotoSize size = FileLoader.getClosestPhotoSizeWithSize(storyItem.media.getDocument().thumbs, 1000);
+            TLRPC.PhotoSize size = FileLoader.getClosestPhotoSizeWithSize({_story_media_doc}.thumbs, 1000);
             FileLoader.getInstance(currentAccount).loadFile({_story_doc_expr}, storyItem, FileLoader.PRIORITY_LOW, 1);
-            FileLoader.getInstance(currentAccount).loadFile(ImageLocation.getForDocument(size, storyItem.media.getDocument()), storyItem, "jpg", FileLoader.PRIORITY_LOW, 1);
+            FileLoader.getInstance(currentAccount).loadFile(ImageLocation.getForDocument(size, {_story_media_doc}), storyItem, "jpg", FileLoader.PRIORITY_LOW, 1);
         }} else {{
             TLRPC.Photo photo = storyItem.media == null ? null : storyItem.media.photo;
             if (photo != null && photo.sizes != null) {{
@@ -1175,9 +1186,9 @@ def _patch_stories_controller(repo_path: str, eol_patch_fn=None) -> None:
         }}""",
         ],
         f"""        if (isVideo) {{
-            TLRPC.PhotoSize size = FileLoader.getClosestPhotoSizeWithSize(storyItem.media.getDocument().thumbs, 1000);
+            TLRPC.PhotoSize size = FileLoader.getClosestPhotoSizeWithSize({_story_media_doc}.thumbs, 1000);
             FileLoader.getInstance(currentAccount).loadFile({_story_doc_expr}, storyItem, FileLoader.PRIORITY_LOW, 1, true);
-            FileLoader.getInstance(currentAccount).loadFile(ImageLocation.getForDocument(size, storyItem.media.getDocument()), storyItem, "jpg", FileLoader.PRIORITY_LOW, 1);
+            FileLoader.getInstance(currentAccount).loadFile(ImageLocation.getForDocument(size, {_story_media_doc}), storyItem, "jpg", FileLoader.PRIORITY_LOW, 1);
         }} else {{
             TLRPC.Photo photo = storyItem.media == null ? null : storyItem.media.photo;
             if (photo != null && photo.sizes != null) {{
@@ -1253,7 +1264,7 @@ def _patch_file_load_operation(repo_path: str, eol_patch_fn=None) -> None:
         maxCdnParts = (int) (FileLoader.DEFAULT_MAX_FILE_SIZE / downloadChunkSizeBig);""",
         "FileLoadOperation.updateParams accelerate visible foreground cellular photo/video downloads",
         eol_patch_fn=eol_patch_fn,
-        marker="downloadChunkSizeBig = totalBytesCount >= 1024 * 1024 ? 1024 * 256 : 1024 * 128;",
+        marker=("downloadChunkSizeBig = totalBytesCount >= 1024 * 1024 ? 1024 * 256 : 1024 * 128;", "boolean colgramFastCellStream ="),
     )
     if "if ((experimental || (boost && bigOrStory)) && !forceSmallChunk) {" in _flo_norm or "if (((experimental && ApplicationLoader.isConnectedToWiFi()) || (boost && bigOrStory)) && !forceSmallChunk) {" in _flo_norm:
         _patch_eol_variants(

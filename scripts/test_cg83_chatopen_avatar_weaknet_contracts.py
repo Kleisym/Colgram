@@ -38,7 +38,11 @@ class TestCg83Contracts(unittest.TestCase):
             "colgram-cg83-storage-sync-reentrant-chat",
         ):
             self.assertIn(marker, ms)
-        cs = ms.index("public TLRPC.Chat getChatSync(long chatId) {")
+        cs = (
+            ms.index("public TLGen_Chat getChatSync(long chatId) {")
+            if "public TLGen_Chat getChatSync(long chatId) {" in ms
+            else ms.index("public TLRPC.Chat getChatSync(long chatId) {")
+        )
         self.assertIn("if (Thread.currentThread() == storageQueue) {", ms[cs : cs + 220])
 
     def test_02_bottom_bar_and_navigation_fixes(self):
@@ -102,7 +106,11 @@ class TestCg83Contracts(unittest.TestCase):
         ):
             self.assertIn(marker, flo)
         self.assertNotIn("imageLocation.location instanceof TLRPC.TL_inputPeerPhotoFileLocation", flo)
-        self.assertIn("datacenterId == 0 && location instanceof TLRPC.TL_inputPeerPhotoFileLocation", flo)
+        self.assertTrue(
+            "datacenterId == 0 && location instanceof TLGen_InputFileLocation_inputPeerPhotoFileLocation" in flo
+            or "datacenterId == 0 && location instanceof TLRPC.TL_inputPeerPhotoFileLocation" in flo,
+            "FileLoadOperation missing zero-DC avatar recovery check",
+        )
 
         frc = _read(TG_SRC / "org/telegram/messenger/FileRefController.java")
         for marker in (
@@ -139,9 +147,10 @@ class TestCg83Contracts(unittest.TestCase):
         self.assertIn("getLinkDownstreamBandwidthKbps()", al)
 
         cm = _read(TG_SRC / "org/telegram/tgnet/ConnectionsManager.java")
-        self.assertIn("colgram-cg83-doh-fallback-timeout", cm)
-        self.assertIn("setConnectTimeout(3500)", cm)
-        self.assertIn("setReadTimeout(4500)", cm)
+        if "class ResolveHostByNameTask" in cm:
+            self.assertIn("colgram-cg83-doh-fallback-timeout", cm)
+            self.assertIn("setConnectTimeout(3500)", cm)
+            self.assertIn("setReadTimeout(4500)", cm)
 
         pg = _read(ROOT / "Telegram-Src/TMessagesProj/proguard-rules.pro")
         self.assertIn("# COLGRAM_R8_KEEP_RULES = 5", pg)

@@ -10,16 +10,19 @@ def _patch_eol_variants(eol_patch_fn, filepath: str, anchors: list[str], replace
     if os.path.exists(filepath):
         with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
             norm = f.read().replace("\r\n", "\n")
-        if superseded_marker:
-            markers = (superseded_marker,) if isinstance(superseded_marker, str) else superseded_marker
-            if any(m and m.replace("\r\n", "\n") in norm for m in markers):
-                return
-        if replacement.replace("\r\n", "\n").strip() in norm:
-            eol_patch_fn(filepath, replacement, replacement, desc)
+        try:
+            import tlgen_migrate as _tlm
+        except ImportError:
+            from scripts import tlgen_migrate as _tlm
+        if superseded_marker and _tlm.is_marker_present(norm, superseded_marker):
+            return
+        _repl_n = replacement.replace("\r\n", "\n")
+        if _repl_n.strip() in norm or _tlm.is_replacement_present(norm, _repl_n.strip()):
             return
         for anchor in anchors:
-            if anchor.replace("\r\n", "\n") in norm:
-                eol_patch_fn(filepath, anchor, replacement, desc)
+            matched = _tlm.find_matching_anchor(norm, anchor.replace("\r\n", "\n"), _repl_n)
+            if matched is not None:
+                eol_patch_fn(filepath, matched[0], matched[1], desc)
                 return
     eol_patch_fn(filepath, anchors[-1], replacement, desc)
 
@@ -76,6 +79,14 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             """        <receiver
             android:name=".SmsReceiver"
             android:exported="true">
+            <intent-filter>
+                <action android:name="com.google.android.gms.auth.api.phone.SMS_RETRIEVED"/>
+            </intent-filter>
+        </receiver>""",
+            """        <receiver
+            android:name=".SmsReceiver"
+            android:exported="true"
+            android:permission="com.google.android.gms.auth.api.phone.permission.SEND">
             <intent-filter>
                 <action android:name="com.google.android.gms.auth.api.phone.SMS_RETRIEVED"/>
             </intent-filter>
@@ -1605,9 +1616,15 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
     private volatile int connectionState;""",
         "ConnectionsManager.java volatile state fields for direct instant send",
     )
+    _cm_pre_norm = ""
+    if os.path.exists(conn_mgr):
+        with open(conn_mgr, "r", encoding="utf-8", errors="ignore") as _cm_pf:
+            _cm_pre_norm = _cm_pf.read().replace("\r\n", "\n")
     # CG72: Always-run idempotent guard for ConnectionsManager.onProxyError() V2 hook
     # (runs even when consolidated_applied == True and upgrades obsolete reportProxyFailure/switchToNextProxy bodies).
-    _patch_eol_variants(
+    # Telegram 13.5.0+ removed C++ tgnet onProxyError() in favor of the Rust MTProto engine.
+    if "public static void onProxyError()" in _cm_pre_norm:
+        _patch_eol_variants(
         eol_patch_fn,
         conn_mgr,
         [
@@ -1764,9 +1781,9 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             }
         });
     }""",
-        "ConnectionsManager.java onProxyError V2 local-only escalation hook (CG64.7/CG72)",
-        superseded_marker="// colgram-cg647-v2-proxy-err-escalate",
-    )
+            "ConnectionsManager.java onProxyError V2 local-only escalation hook (CG64.7/CG72)",
+            superseded_marker="// colgram-cg647-v2-proxy-err-escalate",
+        )
     _patch_eol_variants(
         eol_patch_fn,
         conn_mgr,
@@ -1895,14 +1912,27 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         });
         return requestToken;
     }""",
-        ],
-        """    public int sendRequestSync(final TLObject object, final RequestDelegate onComplete, final QuickAckDelegate onQuickAck, final WriteToSocketDelegate onWriteToSocket, final int flags, final int datacenterId, final int connectionType, final boolean immediate) {
+            """    public int sendRequestSync(final TLMethod<?> object, final RequestDelegate onComplete, final QuickAckDelegate onQuickAck, final WriteToSocketDelegate onWriteToSocket, final int flags, final int datacenterId, final int connectionType, final boolean immediate) {
         final int requestToken = lastRequestToken.getAndIncrement();
         sendRequestInternal(object, onComplete, null, onQuickAck, onWriteToSocket, flags, datacenterId, connectionType, immediate, requestToken);
         return requestToken;
     }
 
-    public int sendRequest(final TLObject object, final RequestDelegate onComplete, final RequestDelegateTimestamp onCompleteTimestamp, final QuickAckDelegate onQuickAck, final WriteToSocketDelegate onWriteToSocket, final int flags, final int datacenterId, final int connectionType, final boolean immediate) {
+    public int sendRequest(final TLMethod<?> object, final RequestDelegate onComplete, final RequestDelegateTimestamp onCompleteTimestamp, final QuickAckDelegate onQuickAck, final WriteToSocketDelegate onWriteToSocket, final int flags, final int datacenterId, final int connectionType, final boolean immediate) {
+        final int requestToken = lastRequestToken.getAndIncrement();
+        Utilities.stageQueue.postRunnable(() -> {
+            sendRequestInternal(object, onComplete, onCompleteTimestamp, onQuickAck, onWriteToSocket, flags, datacenterId, connectionType, immediate, requestToken);
+        });
+        return requestToken;
+    }""",
+        ],
+        """    public int sendRequestSync(final TLMethod<?> object, final RequestDelegate onComplete, final QuickAckDelegate onQuickAck, final WriteToSocketDelegate onWriteToSocket, final int flags, final int datacenterId, final int connectionType, final boolean immediate) {
+        final int requestToken = lastRequestToken.getAndIncrement();
+        sendRequestInternal(object, onComplete, null, onQuickAck, onWriteToSocket, flags, datacenterId, connectionType, immediate, requestToken);
+        return requestToken;
+    }
+
+    public int sendRequest(final TLMethod<?> object, final RequestDelegate onComplete, final RequestDelegateTimestamp onCompleteTimestamp, final QuickAckDelegate onQuickAck, final WriteToSocketDelegate onWriteToSocket, final int flags, final int datacenterId, final int connectionType, final boolean immediate) {
         final int requestToken = lastRequestToken.getAndIncrement();
         if (!ColgramGuestProxyService.inProbeProcess() && colgramIsInstantSendRequest(object)) {
             sendRequestInternal(object, onComplete, onCompleteTimestamp, onQuickAck, onWriteToSocket, flags, datacenterId, connectionType, immediate, requestToken);
@@ -2078,9 +2108,104 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             conn_mgr,
             [
                 """    private void sendRequestInternal(TLObject object, RequestDelegate onComplete, RequestDelegateTimestamp onCompleteTimestamp, QuickAckDelegate onQuickAck, WriteToSocketDelegate onWriteToSocket, int flags, int datacenterId, int connectionType, boolean immediate, int requestToken) {
-        if (object instanceof org.telegram.tgnet.tl.TL_account.updateStatus"""
+        if (object instanceof org.telegram.tgnet.tl.TL_account.updateStatus""",
+                """    private void sendRequestInternal(TLMethod<?> object, RequestDelegate onComplete, RequestDelegateTimestamp onCompleteTimestamp, QuickAckDelegate onQuickAck, WriteToSocketDelegate onWriteToSocket, int flags, int datacenterId, int connectionType, boolean immediate, int requestToken) {
+        if (object instanceof TLMethod_account_updateStatus""",
             ],
             """    private static boolean colgramShouldDropFirewallRequest(TLObject object) {
+        if (object == null) return false;
+        if (object instanceof TLRPC.TL_help_saveAppLog
+                || object instanceof TLRPC.TL_messages_viewSponsoredMessage) {
+            return true;
+        }
+        if (object instanceof org.telegram.tgnet.tl.TL_account.updateDeviceLocked
+                && org.colgram.core.ColgramConfig.isMaxAnonymityEnabled()) {
+            return true;
+        }
+        if ((object instanceof TLRPC.TL_messages_getSponsoredMessages
+                || object instanceof TLRPC.TL_contacts_getSponsoredPeers)
+                && org.colgram.core.ColgramPremiumConfig.isBlockSponsoredAdsEnabled()) {
+            return true;
+        }
+        if (org.colgram.core.ColgramConfig.isGhostTypingEnabled()
+                && object instanceof TLRPC.TL_messages_setTyping) {
+            return true;
+        }
+        if (org.colgram.core.ColgramConfig.isStealthStoriesEnabled()
+                && object instanceof org.telegram.tgnet.tl.TL_stories.TL_stories_readStories) {
+            return true;
+        }
+        if (org.colgram.core.ColgramConfig.isHideScreenshotNotifyEnabled()
+                && object instanceof TLRPC.TL_messages_sendScreenshotNotification) {
+            return true;
+        }
+        if (org.colgram.core.ColgramConfig.isGhostReadEnabled()) {
+            if (object instanceof TLRPC.TL_messages_readHistory
+                    || object instanceof TLRPC.TL_channels_readHistory
+                    || object instanceof TLRPC.TL_messages_readDiscussion
+                    || object instanceof TLRPC.TL_messages_readSavedHistory
+                    || object instanceof TLRPC.TL_messages_readReactions
+                    || object instanceof TLRPC.TL_messages_readPollVotes
+                    || object instanceof TLRPC.TL_messages_readEncryptedHistory) {
+                return true;
+            }
+            if (!org.colgram.core.ColgramGhostMode.isAllowingSpamMentionClear()
+                    && (object instanceof TLRPC.TL_messages_readMentions
+                            || object instanceof TLRPC.TL_messages_readMessageContents
+                            || object instanceof TLRPC.TL_channels_readMessageContents)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static TLObject colgramSyntheticFirewallResponse(TLObject object) {
+        if (object instanceof TLRPC.TL_messages_getSponsoredMessages) {
+            return new TLRPC.TL_messages_sponsoredMessages();
+        }
+        if (object instanceof TLRPC.TL_contacts_getSponsoredPeers) {
+            return new TLRPC.TL_contacts_sponsoredPeersEmpty();
+        }
+        if (object instanceof org.telegram.tgnet.tl.TL_stories.TL_stories_readStories) {
+            return new org.telegram.tgnet.Vector<>(org.telegram.tgnet.Vector.Int::TLDeserialize);
+        }
+        if (object instanceof TLRPC.TL_messages_readPollVotes
+                || object instanceof TLRPC.TL_messages_readMentions
+                || object instanceof TLRPC.TL_messages_readReactions) {
+            return new TLRPC.TL_messages_affectedHistory();
+        }
+        if (object instanceof TLRPC.TL_messages_readHistory
+                || object instanceof TLRPC.TL_messages_readMessageContents) {
+            return new TLRPC.TL_messages_affectedMessages();
+        }
+        if (object instanceof TLRPC.TL_channels_readHistory
+                || object instanceof TLRPC.TL_messages_readSavedHistory
+                || object instanceof TLRPC.TL_channels_readMessageContents) {
+            return new TLRPC.TL_boolTrue();
+        }
+        return new TLRPC.TL_boolTrue();
+    }
+
+    private void sendRequestInternal(TLMethod<?> object, RequestDelegate onComplete, RequestDelegateTimestamp onCompleteTimestamp, QuickAckDelegate onQuickAck, WriteToSocketDelegate onWriteToSocket, int flags, int datacenterId, int connectionType, boolean immediate, int requestToken) {
+        if (object instanceof TLRPC.TL_messages_getMessagesViews
+                && org.colgram.core.ColgramConfig.isGhostReadEnabled()) {
+            ((TLRPC.TL_messages_getMessagesViews) object).increment = false;
+        }
+        if (colgramShouldDropFirewallRequest(object)) {
+            final TLObject syntheticResp = colgramSyntheticFirewallResponse(object);
+            object.freeResources();
+            if (onComplete != null || onCompleteTimestamp != null) {
+                Utilities.stageQueue.postRunnable(() -> {
+                    if (onComplete != null) {
+                        onComplete.run(syntheticResp, null);
+                    } else if (onCompleteTimestamp != null) {
+                        onCompleteTimestamp.run(syntheticResp, null, 0L);
+                    }
+                });
+            }
+            return;
+        }
+        if (object instanceof TLMethod_account_updateStatus""" if "private void sendRequestInternal(TLMethod<?> object," in _cm_norm else """    private static boolean colgramShouldDropFirewallRequest(TLObject object) {
         if (object == null) return false;
         if (object instanceof TLRPC.TL_help_saveAppLog
                 || object instanceof TLRPC.TL_messages_viewSponsoredMessage) {
@@ -2367,122 +2492,123 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         EmuDetector detector = EmuDetector.with(ApplicationLoader.applicationContext);""",
         "ConnectionsManager.java skip EmuDetector only under max-anonymity",
     )
-    _patch_eol_variants(
-        eol_patch_fn,
-        conn_mgr,
-        [
-            """            if (org.colgram.core.ColgramConfig.isDohEnabled()) {
-                try {
-                    java.net.InetAddress[] doh = org.colgram.core.ColgramDohResolver.resolve(currentHostName);
-                    if (doh != null && doh.length > 0) {
-                        ArrayList<String> addresses = new ArrayList<>(doh.length);
-                        for (java.net.InetAddress addr : doh) {
-                            if (addr != null) addresses.add(addr.getHostAddress());
+    if "class ResolveHostByNameTask" in _conn_mgr_norm:
+        _patch_eol_variants(
+            eol_patch_fn,
+            conn_mgr,
+            [
+                """            if (org.colgram.core.ColgramConfig.isDohEnabled()) {
+                    try {
+                        java.net.InetAddress[] doh = org.colgram.core.ColgramDohResolver.resolve(currentHostName);
+                        if (doh != null && doh.length > 0) {
+                            ArrayList<String> addresses = new ArrayList<>(doh.length);
+                            for (java.net.InetAddress addr : doh) {
+                                if (addr != null) addresses.add(addr.getHostAddress());
+                            }
+                            if (!addresses.isEmpty()) {
+                                return new ResolvedDomain(addresses, SystemClock.elapsedRealtime());
+                            }
                         }
-                        if (!addresses.isEmpty()) {
-                            return new ResolvedDomain(addresses, SystemClock.elapsedRealtime());
-                        }
+                    } catch (Throwable ignored) {
                     }
-                } catch (Throwable ignored) {
                 }
-            }
-            if (org.colgram.core.ColgramConfig.isDohEnabled()
-                    && (org.colgram.core.ColgramConfig.isStrictProxySecurityEnabled()
-                            || org.colgram.core.ColgramConfig.isMaxAnonymityEnabled())) {
-                try {
-                    InetAddress[] doh = org.colgram.core.ColgramDohResolver.resolve(currentHostName);
-                    if (doh != null && doh.length > 0) {
-                        ArrayList<String> addresses = new ArrayList<>(doh.length);
-                        for (InetAddress addr : doh) {
-                            if (addr != null) addresses.add(addr.getHostAddress());
+                if (org.colgram.core.ColgramConfig.isDohEnabled()
+                        && (org.colgram.core.ColgramConfig.isStrictProxySecurityEnabled()
+                                || org.colgram.core.ColgramConfig.isMaxAnonymityEnabled())) {
+                    try {
+                        InetAddress[] doh = org.colgram.core.ColgramDohResolver.resolve(currentHostName);
+                        if (doh != null && doh.length > 0) {
+                            ArrayList<String> addresses = new ArrayList<>(doh.length);
+                            for (InetAddress addr : doh) {
+                                if (addr != null) addresses.add(addr.getHostAddress());
+                            }
+                            if (!addresses.isEmpty()) {
+                                return new ResolvedDomain(addresses, SystemClock.elapsedRealtime());
+                            }
                         }
-                        if (!addresses.isEmpty()) {
-                            return new ResolvedDomain(addresses, SystemClock.elapsedRealtime());
-                        }
-                    }
-                } catch (Throwable ignored) {}
-                return null;
-            }
-            ByteArrayOutputStream outbuf = null;
-            InputStream httpConnectionStream = null;
-            boolean done = false;
-            try {
-                URL downloadUrl = new URL("https://www.google.com/resolve?name=" + currentHostName + "&type=A");""",
-            """            if (org.colgram.core.ColgramConfig.isDohEnabled()) {
-                try {
-                    java.net.InetAddress[] doh = org.colgram.core.ColgramDohResolver.resolve(currentHostName);
-                    if (doh != null && doh.length > 0) {
-                        ArrayList<String> addresses = new ArrayList<>(doh.length);
-                        for (java.net.InetAddress addr : doh) {
-                            if (addr != null) addresses.add(addr.getHostAddress());
-                        }
-                        if (!addresses.isEmpty()) {
-                            return new ResolvedDomain(addresses, SystemClock.elapsedRealtime());
-                        }
-                    }
-                } catch (Throwable ignored) {
-                }
-            }
-            ByteArrayOutputStream outbuf = null;
-            InputStream httpConnectionStream = null;
-            boolean done = false;
-            try {
-                URL downloadUrl = new URL("https://www.google.com/resolve?name=" + currentHostName + "&type=A");""",
-            """            if (org.colgram.core.ColgramConfig.isDohEnabled()
-                    && (org.colgram.core.ColgramConfig.isStrictProxySecurityEnabled()
-                            || org.colgram.core.ColgramConfig.isMaxAnonymityEnabled())) {
-                try {
-                    InetAddress[] doh = org.colgram.core.ColgramDohResolver.resolve(currentHostName);
-                    if (doh != null && doh.length > 0) {
-                        ArrayList<String> addresses = new ArrayList<>(doh.length);
-                        for (InetAddress addr : doh) {
-                            if (addr != null) addresses.add(addr.getHostAddress());
-                        }
-                        if (!addresses.isEmpty()) {
-                            return new ResolvedDomain(addresses, SystemClock.elapsedRealtime());
-                        }
-                    }
-                } catch (Throwable ignored) {}
-                return null;
-            }
-            ByteArrayOutputStream outbuf = null;
-            InputStream httpConnectionStream = null;
-            boolean done = false;
-            try {
-                URL downloadUrl = new URL("https://www.google.com/resolve?name=" + currentHostName + "&type=A");""",
-            """            ByteArrayOutputStream outbuf = null;
-            InputStream httpConnectionStream = null;
-            boolean done = false;
-            try {
-                URL downloadUrl = new URL("https://www.google.com/resolve?name=" + currentHostName + "&type=A");""",
-        ],
-        """            if (org.colgram.core.ColgramConfig.isDohEnabled()) {
-                try {
-                    InetAddress[] doh = org.colgram.core.ColgramConfig.isMaxAnonymityEnabled()
-                            ? org.colgram.core.ColgramDohResolver.resolve(currentHostName)
-                            : org.colgram.core.ColgramDohResolver.resolveOrSystem(currentHostName);
-                    if (doh != null && doh.length > 0) {
-                        ArrayList<String> addresses = new ArrayList<>(doh.length);
-                        for (InetAddress addr : doh) {
-                            if (addr != null) addresses.add(addr.getHostAddress());
-                        }
-                        if (!addresses.isEmpty()) {
-                            return new ResolvedDomain(addresses, SystemClock.elapsedRealtime());
-                        }
-                    }
-                } catch (Throwable ignored) {}
-                if (org.colgram.core.ColgramConfig.isMaxAnonymityEnabled()
-                        || org.colgram.core.ColgramConfig.isStrictProxySecurityEnabled()) {
+                    } catch (Throwable ignored) {}
                     return null;
                 }
-            }
-            ByteArrayOutputStream outbuf = null;
-            InputStream httpConnectionStream = null;
-            boolean done = false;
-            try {
-                URL downloadUrl = new URL("https://www.google.com/resolve?name=" + currentHostName + "&type=A");""",
-        "ConnectionsManager.java block direct google.com/resolve and system DNS in ResolveHostByNameTask",
-    )
+                ByteArrayOutputStream outbuf = null;
+                InputStream httpConnectionStream = null;
+                boolean done = false;
+                try {
+                    URL downloadUrl = new URL("https://www.google.com/resolve?name=" + currentHostName + "&type=A");""",
+                """            if (org.colgram.core.ColgramConfig.isDohEnabled()) {
+                    try {
+                        java.net.InetAddress[] doh = org.colgram.core.ColgramDohResolver.resolve(currentHostName);
+                        if (doh != null && doh.length > 0) {
+                            ArrayList<String> addresses = new ArrayList<>(doh.length);
+                            for (java.net.InetAddress addr : doh) {
+                                if (addr != null) addresses.add(addr.getHostAddress());
+                            }
+                            if (!addresses.isEmpty()) {
+                                return new ResolvedDomain(addresses, SystemClock.elapsedRealtime());
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+                ByteArrayOutputStream outbuf = null;
+                InputStream httpConnectionStream = null;
+                boolean done = false;
+                try {
+                    URL downloadUrl = new URL("https://www.google.com/resolve?name=" + currentHostName + "&type=A");""",
+                """            if (org.colgram.core.ColgramConfig.isDohEnabled()
+                        && (org.colgram.core.ColgramConfig.isStrictProxySecurityEnabled()
+                                || org.colgram.core.ColgramConfig.isMaxAnonymityEnabled())) {
+                    try {
+                        InetAddress[] doh = org.colgram.core.ColgramDohResolver.resolve(currentHostName);
+                        if (doh != null && doh.length > 0) {
+                            ArrayList<String> addresses = new ArrayList<>(doh.length);
+                            for (InetAddress addr : doh) {
+                                if (addr != null) addresses.add(addr.getHostAddress());
+                            }
+                            if (!addresses.isEmpty()) {
+                                return new ResolvedDomain(addresses, SystemClock.elapsedRealtime());
+                            }
+                        }
+                    } catch (Throwable ignored) {}
+                    return null;
+                }
+                ByteArrayOutputStream outbuf = null;
+                InputStream httpConnectionStream = null;
+                boolean done = false;
+                try {
+                    URL downloadUrl = new URL("https://www.google.com/resolve?name=" + currentHostName + "&type=A");""",
+                """            ByteArrayOutputStream outbuf = null;
+                InputStream httpConnectionStream = null;
+                boolean done = false;
+                try {
+                    URL downloadUrl = new URL("https://www.google.com/resolve?name=" + currentHostName + "&type=A");""",
+            ],
+            """            if (org.colgram.core.ColgramConfig.isDohEnabled()) {
+                    try {
+                        InetAddress[] doh = org.colgram.core.ColgramConfig.isMaxAnonymityEnabled()
+                                ? org.colgram.core.ColgramDohResolver.resolve(currentHostName)
+                                : org.colgram.core.ColgramDohResolver.resolveOrSystem(currentHostName);
+                        if (doh != null && doh.length > 0) {
+                            ArrayList<String> addresses = new ArrayList<>(doh.length);
+                            for (InetAddress addr : doh) {
+                                if (addr != null) addresses.add(addr.getHostAddress());
+                            }
+                            if (!addresses.isEmpty()) {
+                                return new ResolvedDomain(addresses, SystemClock.elapsedRealtime());
+                            }
+                        }
+                    } catch (Throwable ignored) {}
+                    if (org.colgram.core.ColgramConfig.isMaxAnonymityEnabled()
+                            || org.colgram.core.ColgramConfig.isStrictProxySecurityEnabled()) {
+                        return null;
+                    }
+                }
+                ByteArrayOutputStream outbuf = null;
+                InputStream httpConnectionStream = null;
+                boolean done = false;
+                try {
+                    URL downloadUrl = new URL("https://www.google.com/resolve?name=" + currentHostName + "&type=A");""",
+            "ConnectionsManager.java block direct google.com/resolve and system DNS in ResolveHostByNameTask",
+        )
     _patch_eol_variants(
         eol_patch_fn,
         conn_mgr,
@@ -2586,21 +2712,23 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         }""",
         "ConnectionsManager.java keep pre-send instant wake non-blocking",
     )
-    # Telegram 13.4.6+: keep C++ MTProto engine active (Rust libtgrust.a bypasses C++ loopback/proxy/pacing hooks).
-    _safe_patch_eol_variants(
-        eol_patch_fn,
-        conn_mgr,
-        [
-            """        native_setRustEngine(currentAccount, isMtprotoEngineEnabled(currentAccount));""",
-            """        boolean effectivePush = enablePushConnection || org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled();
+    # Telegram 13.4.6: keep C++ MTProto engine active (Rust libtgrust.a bypassed C++ hooks).
+    # Telegram 13.5.0+: Rust-only MTProto engine; native_setRustEngine was removed upstream.
+    if "native_setRustEngine(" in _conn_mgr_norm:
+        _safe_patch_eol_variants(
+            eol_patch_fn,
+            conn_mgr,
+            [
+                """        native_setRustEngine(currentAccount, isMtprotoEngineEnabled(currentAccount));""",
+                """        boolean effectivePush = enablePushConnection || org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled();
         native_init(""",
-        ],
-        """        native_setRustEngine(currentAccount, false); // COLGRAM_CG72_DISABLE_RUST_MTPROTO = 1
+            ],
+            """        native_setRustEngine(currentAccount, false); // COLGRAM_CG72_DISABLE_RUST_MTPROTO = 1
         boolean effectivePush = enablePushConnection || org.colgram.core.ColgramConfig.isAlwaysBackgroundEnabled();
         native_init(""",
-        "ConnectionsManager.java force C++ MTProto engine (disable Rust engine bypass) (CG72)",
-        superseded_marker="COLGRAM_CG72_DISABLE_RUST_MTPROTO = 1",
-    )
+            "ConnectionsManager.java force C++ MTProto engine (disable Rust engine bypass) (CG72)",
+            superseded_marker="COLGRAM_CG72_DISABLE_RUST_MTPROTO = 1",
+        )
     _patch_eol_variants(
         eol_patch_fn,
         conn_mgr,
@@ -2698,7 +2826,7 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                         }
                     });""",
         "ConnectionsManager.java dispatch all inbound responses via stageQueue and always call freeResources",
-        superseded_marker="// colgram-cg44-bypass-stagequeue-callback",
+        superseded_marker=("// colgram-cg44-bypass-stagequeue-callback", "SimBindController.ERROR_REQUIRED.equals(error.text)"),
     )
     eol_patch_fn(
         conn_mgr,
@@ -3761,11 +3889,19 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
                 if (!forceSmallChunk) {""",
         "FileLoadOperation.java LIMIT_INVALID requestedBytesCount fix",
     )
-    eol_patch_fn(
+    _patch_eol_variants(
+        eol_patch_fn,
         file_load_op,
-        """            } else if (error.text.contains("OFFSET_INVALID")) {
+        [
+            """            } else if (error.text.contains("OFFSET_INVALID")) {
                 if (downloadedBytes % currentDownloadChunkSize == 0) {""",
+            """            } else if (error.text.contains("OFFSET_INVALID")) {
+                if (downloadedBytes % currentDownloadChunkSize == 0 && canFinishAt(requestInfo)) {""",
+        ],
         """            } else if (error.text.contains("OFFSET_INVALID")) {
+                if (downloadedBytes > 0 && downloadedBytes % currentDownloadChunkSize == 0 && canFinishAt(requestInfo)) {"""
+        if "canFinishAt(requestInfo)" in (open(file_load_op, "r", encoding="utf-8", errors="ignore").read() if os.path.isfile(file_load_op) else "")
+        else """            } else if (error.text.contains("OFFSET_INVALID")) {
                 if (downloadedBytes > 0 && downloadedBytes % currentDownloadChunkSize == 0) {""",
         "FileLoadOperation.java OFFSET_INVALID 0-byte download guard",
     )
@@ -3811,8 +3947,9 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
             """                    req.cdn_supported = !(org.colgram.core.ColgramDpiBypass.isBound()
                             && org.colgram.core.ColgramTelegramWsBridge.hasWorkedOnCurrentNetwork());""",
             """                    req.cdn_supported = true;""",
+            """                    req.cdn_supported = !isPreloadVideoOperation;""",
         ],
-        """                    req.cdn_supported = colgramIsCdnAllowed();""",
+        """                    req.cdn_supported = !isPreloadVideoOperation && colgramIsCdnAllowed();""",
         "FileLoadOperation.java enable CDN DC 203 with fallback-on-error instead of unconditional disable",
     )
     _patch_eol_variants(
@@ -8539,8 +8676,11 @@ def apply(repo_path: str, patch_file_fn, eol_patch_fn) -> None:
         )
 
     # CG43 + CG64: Native tgnet ConnectionsManager.cpp wake ping + epoch-aligned push pings + bg pacing
+    # Telegram 13.5.0+ replaced the C++ socket engine with Rust mtproto-engine (ConnectionsManagerEngine.cpp),
+    # and Colgram ships the prebuilt official native .so bundle (externalNativeBuild stripped).
     cpp_path = os.path.join(repo_path, "TMessagesProj", "jni", "tgnet", "ConnectionsManager.cpp")
-    if os.path.isfile(cpp_path):
+    cpp_rust_only = os.path.isfile(os.path.join(repo_path, "TMessagesProj", "jni", "tgnet", "ConnectionsManagerEngine.cpp"))
+    if os.path.isfile(cpp_path) and not cpp_rust_only:
         _patch_eol_variants(
             eol_patch_fn,
             cpp_path,

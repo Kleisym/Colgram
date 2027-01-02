@@ -39,15 +39,21 @@ def _eol_replace(path: str, old: str, new: str, label: str, eol_patch_fn=None, m
     norm, eol = _read_norm(path)
     new_norm = new.replace("\r\n", "\n")
     old_norm = old.replace("\r\n", "\n")
-    if (marker and marker in norm) or (new_norm and new_norm in norm):
+    try:
+        import tlgen_migrate as _tlm
+    except ImportError:
+        from scripts import tlgen_migrate as _tlm
+    if _tlm.is_marker_present(norm, marker) or _tlm.is_replacement_present(norm, new_norm):
         return False
-    if old_norm not in norm:
+    matched = _tlm.find_matching_anchor(norm, old_norm, new_norm)
+    if matched is None:
         if eol_patch_fn is not None:
             return bool(eol_patch_fn(path, old, new, label))
         raise RuntimeError(f"cg29_fixes_patches: anchor missing for {label} in {path}")
+    m_old, m_new = matched
     if eol_patch_fn is not None:
-        return bool(eol_patch_fn(path, old, new, label))
-    return _write_if_changed(path, norm, norm.replace(old_norm, new_norm, 1), eol)
+        return bool(eol_patch_fn(path, m_old, m_new, label))
+    return _write_if_changed(path, norm, norm.replace(m_old, m_new, 1), eol)
 
 
 def _upgrade_or_patch(
@@ -63,16 +69,22 @@ def _upgrade_or_patch(
         return False
     norm, eol = _read_norm(path)
     new_norm = new.replace("\r\n", "\n")
-    if (marker and marker in norm) or (new_norm and new_norm in norm):
+    try:
+        import tlgen_migrate as _tlm
+    except ImportError:
+        from scripts import tlgen_migrate as _tlm
+    if _tlm.is_marker_present(norm, marker) or _tlm.is_replacement_present(norm, new_norm):
         return False
     for legacy in legacy_variants:
         if not legacy:
             continue
         leg_norm = legacy.replace("\r\n", "\n")
-        if leg_norm in norm:
+        matched = _tlm.find_matching_anchor(norm, leg_norm, new_norm)
+        if matched is not None:
+            m_old, m_new = matched
             if eol_patch_fn is not None:
-                return bool(eol_patch_fn(path, legacy, new, label))
-            return _write_if_changed(path, norm, norm.replace(leg_norm, new_norm, 1), eol)
+                return bool(eol_patch_fn(path, m_old, m_new, label))
+            return _write_if_changed(path, norm, norm.replace(m_old, m_new, 1), eol)
     return _eol_replace(path, raw_old, new, label, eol_patch_fn=eol_patch_fn, marker=marker)
 
 
