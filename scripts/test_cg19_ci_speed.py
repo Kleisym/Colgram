@@ -306,7 +306,7 @@ class CiWorkflowAndLocalScriptsTest(unittest.TestCase):
         self.assertIsNone(re.search(r"(?m)^    needs:", jobs["host-verify"]))
         self.assertRegex(jobs["build-main"], r"(?m)^    needs:\s*host-verify\s*$")
         self.assertRegex(jobs["build-koliti"], r"(?m)^    needs:\s*host-verify\s*$")
-        self.assertRegex(jobs["publish-release"], r"(?m)^    needs:\s*\[\s*build-main\s*,\s*build-koliti\s*\]\s*$")
+        self.assertRegex(jobs["publish-release"], r"(?m)^    needs:\s*\[\s*host-verify\s*,\s*build-main\s*,\s*build-koliti\s*\]\s*$")
 
         self.assertRegex(yml_text, r"(?m)^concurrency:\s*$")
         self.assertIn("!startsWith(github.ref, 'refs/tags/v') && github.event_name != 'workflow_dispatch'", yml_text)
@@ -366,7 +366,7 @@ class CiWorkflowAndLocalScriptsTest(unittest.TestCase):
             self.assertIsNone(doc_jobs["host-verify"].get("needs"))
             self.assertEqual(doc_jobs["build-main"]["needs"], "host-verify")
             self.assertEqual(doc_jobs["build-koliti"]["needs"], "host-verify")
-            self.assertEqual(doc_jobs["publish-release"]["needs"], ["build-main", "build-koliti"])
+            self.assertEqual(doc_jobs["publish-release"]["needs"], ["host-verify", "build-main", "build-koliti"])
             self.assertIn("!startsWith(github.ref, 'refs/tags/v') && github.event_name != 'workflow_dispatch'", str(doc["concurrency"]["cancel-in-progress"]))
             for jname in ("build-main", "build-koliti"):
                 uploads = [s for s in doc_jobs[jname]["steps"] if str(s.get("uses", "")).startswith("actions/upload-artifact@v4")]

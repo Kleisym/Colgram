@@ -373,6 +373,8 @@ class Cg34GuidesContractsTest(unittest.TestCase):
                     ),
                     (
                         '        simpleActionBar.setTitle(ColgramSubscriptionControls.label("Настройки подключения", "Connection Settings"));\n'
+                        "        // COLGRAM_CG86_ACTIONBAR_OPAQUE = 1\n"
+                        "        simpleActionBar.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundGray));\n"
                         "        // COLGRAM_PROXY_GUIDE_MENU = 1\n"
                         "        org.telegram.ui.ActionBar.SimpleActionBarMenu colgramGuideMenu = simpleActionBar.getMenu() != null ? simpleActionBar.getMenu() : simpleActionBar.createMenu();\n"
                         "        org.telegram.ui.ActionBar.SimpleActionBarMenuItem colgramGuideBtn = colgramGuideMenu.addItem(COLGRAM_MENU_GUIDE, R.drawable.msg_info);\n"
@@ -446,6 +448,14 @@ class Cg34GuidesContractsTest(unittest.TestCase):
             self.assertTrue(changed1, "Pass 1 on pre-CG34 ProxyListActivity must rewrite all 4 anchors")
             self.assertEqual(misses1, [], f"Pre-CG34 Pass 1 misses: {misses1}")
             self.assertEqual(len(rewrites1), 4, f"Expected 4 rewrites on Pass 1, got {len(rewrites1)}: {rewrites1}")
+
+            if live_sha is not None:
+                import cg86_network_warp_ui_patches  # noqa: E402
+                cg86_network_warp_ui_patches._patch_proxy_list_activity(
+                    str(fake_repo / "TMessagesProj/src/main/java/org/telegram/ui"),
+                    _make_eol_recorder(misses1, rewrites1),
+                )
+                self.assertEqual(misses1, [], f"CG86 Pass 1 misses: {misses1}")
 
             after1 = proxy_copy.read_bytes()
             sha1 = hashlib.sha256(after1).hexdigest()

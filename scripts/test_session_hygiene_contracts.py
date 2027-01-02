@@ -225,12 +225,17 @@ class SessionHygieneContractsTest(unittest.TestCase):
             zero10_block = """        if (org.colgram.core.ColgramConfig.isCloakEnabled()) {
             installer = "com.android.vending";
         }"""
-            if cg28_patched_block in cm_raw:
-                cm_path.write_text(cm_raw.replace(cg28_patched_block, zero10_block, 1), encoding="utf-8", newline="\n")
-            elif legacy_block in cm_raw:
-                cm_path.write_text(cm_raw.replace(legacy_block, zero10_block, 1), encoding="utf-8", newline="\n")
-            elif already_patched_block in cm_raw:
-                cm_path.write_text(cm_raw.replace(already_patched_block, zero10_block, 1), encoding="utf-8", newline="\n")
+            cg86_hdr = (
+                "        // COLGRAM_CG86_CLOAK_RUNTIME_VERSION = 1\n"
+                "        org.colgram.core.ColgramCloak.setRuntimeAppVersion(BuildVars.BUILD_VERSION_STRING);\n"
+            )
+            cm_base = cm_raw.replace(cg86_hdr, "", 1)
+            if cg28_patched_block in cm_base:
+                cm_path.write_text(cm_base.replace(cg28_patched_block, zero10_block, 1), encoding="utf-8", newline="\n")
+            elif legacy_block in cm_base:
+                cm_path.write_text(cm_base.replace(legacy_block, zero10_block, 1), encoding="utf-8", newline="\n")
+            elif already_patched_block in cm_base:
+                cm_path.write_text(cm_base.replace(already_patched_block, zero10_block, 1), encoding="utf-8", newline="\n")
             else:
                 self.fail("Neither cg28_patched_block, legacy_block nor already_patched_block found in ConnectionsManager.java")
 

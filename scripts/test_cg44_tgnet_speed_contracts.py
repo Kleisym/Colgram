@@ -291,7 +291,14 @@ class Cg44TgnetSpeedContractsTest(unittest.TestCase):
             al = _read_norm(work / "TMessagesProj/src/main/java/org/telegram/messenger/ApplicationLoader.java")
             self.assertIn("// colgram-cg44-ota-cellular-thermal-defer", al)
             self.assertIn("ColgramPowerGuard.isThermalThrottled(", al)
-            self.assertIn("24L * 60L * 60L * 1000L", al)
+            self.assertTrue(
+                "24L * 60L * 60L * 1000L" in al
+                or (
+                    "// COLGRAM_CG86_SINGLE_OTA_CADENCE = 1" in al
+                    and "24L * 60L * 60L * 1000L" in _read_norm(ROOT / "colgram-core/src/main/java/org/colgram/core/ColgramUpdater.java")
+                ),
+                "24h metered OTA cadence must live in ApplicationLoader or ColgramUpdater (CG86)",
+            )
 
             ae = _read_norm(work / "TMessagesProj/src/main/java/org/telegram/ui/Components/AnimatedEmojiDrawable.java")
             self.assertIn("// colgram-cg44-prewarm-traffic-guard", ae)

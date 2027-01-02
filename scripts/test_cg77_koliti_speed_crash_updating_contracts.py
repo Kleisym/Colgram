@@ -138,14 +138,14 @@ class TestCg77KolitiSpeedCrashUpdatingContracts(unittest.TestCase):
         self.assertNotIn("vaddvq_s32", gemm[q6_idx:q6_end], "dot_q6_k_q8_k_nr4 must not emit vaddvq_s32 stalls")
 
         nx = _read_lf(NEXUS_CPP)
-        self.assertIn("NEXUS-v40", nx)
+        self.assertIn("NEXUS-v59", nx)
         self.assertIn("SpinPoolActiveGuard spin_guard;", nx)
-        self.assertNotIn("MADV_SEQUENTIAL", nx)
+        self.assertIn("MADV_SEQUENTIAL", nx)
         self.assertNotIn("MADV_WILLNEED", nx)
         self.assertIn("rope_inv_freq_", nx)
         wu_idx = nx.find("int32_t NexusEngine::warm_up_prompt(")
-        wu_body = nx[wu_idx : wu_idx + 500]
-        self.assertIn("sys_prefix.find(tok_.turn_end_marker())", wu_body)
+        wu_body = nx[wu_idx : wu_idx + 900]
+        self.assertIn("sp_tmp.find(tok_.turn_end_marker())", wu_body)
         self.assertNotIn("sys_prefix.rfind(", wu_body)
 
         for abi in ("arm64-v8a", "x86_64"):

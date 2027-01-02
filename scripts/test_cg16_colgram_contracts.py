@@ -218,7 +218,9 @@ class Cg16ColgramContractsTest(unittest.TestCase):
                 cg34_guides_patches.patch_proxy_list_activity(str(t010), ap._patch_file_eol)
                 cg36_warp_ui_patches.apply(str(t010), ap._patch_file_eol)
                 import cg78_pin_and_proxy_patches  # noqa: E402
+                import cg86_network_warp_ui_patches  # noqa: E402
                 cg78_pin_and_proxy_patches._patch_proxy_list_activity(str(t010), ap._patch_file_eol)
+                cg86_network_warp_ui_patches._patch_proxy_list_activity(str(t010 / "TMessagesProj/src/main/java/org/telegram/ui"), ap._patch_file_eol)
             self.assertEqual(ap.PATCH_MISSES, [], f"010 pass 1 misses: {ap.PATCH_MISSES}")
             pass1_010 = p010.read_text(encoding="utf-8")
             ap.PATCH_MISSES.clear()
@@ -230,6 +232,7 @@ class Cg16ColgramContractsTest(unittest.TestCase):
                 cg34_guides_patches.patch_proxy_list_activity(str(t010), ap._patch_file_eol)
                 cg36_warp_ui_patches.apply(str(t010), ap._patch_file_eol)
                 cg78_pin_and_proxy_patches._patch_proxy_list_activity(str(t010), ap._patch_file_eol)
+                cg86_network_warp_ui_patches._patch_proxy_list_activity(str(t010 / "TMessagesProj/src/main/java/org/telegram/ui"), ap._patch_file_eol)
             self.assertEqual(ap.PATCH_MISSES, [], f"010 pass 2 misses: {ap.PATCH_MISSES}")
             pass2_010 = p010.read_text(encoding="utf-8")
             self.assertEqual(pass1_010, pass2_010)
@@ -251,6 +254,7 @@ class Cg16ColgramContractsTest(unittest.TestCase):
                 cg34_guides_patches.patch_proxy_list_activity(str(t206), ap._patch_file_eol)
                 cg36_warp_ui_patches.apply(str(t206), ap._patch_file_eol)
                 cg78_pin_and_proxy_patches._patch_proxy_list_activity(str(t206), ap._patch_file_eol)
+                cg86_network_warp_ui_patches._patch_proxy_list_activity(str(t206 / "TMessagesProj/src/main/java/org/telegram/ui"), ap._patch_file_eol)
             self.assertEqual(ap.PATCH_MISSES, [], f"ci206 pass 1 misses: {ap.PATCH_MISSES}")
             pass1_206 = p206.read_text(encoding="utf-8")
             with contextlib.redirect_stdout(io.StringIO()):
@@ -261,6 +265,7 @@ class Cg16ColgramContractsTest(unittest.TestCase):
                 cg34_guides_patches.patch_proxy_list_activity(str(t206), ap._patch_file_eol)
                 cg36_warp_ui_patches.apply(str(t206), ap._patch_file_eol)
                 cg78_pin_and_proxy_patches._patch_proxy_list_activity(str(t206), ap._patch_file_eol)
+                cg86_network_warp_ui_patches._patch_proxy_list_activity(str(t206 / "TMessagesProj/src/main/java/org/telegram/ui"), ap._patch_file_eol)
             self.assertEqual(ap.PATCH_MISSES, [], f"ci206 pass 2 misses: {ap.PATCH_MISSES}")
             self.assertEqual(pass1_206, p206.read_text(encoding="utf-8"))
             self.assertEqual(pass1_206, live_text)

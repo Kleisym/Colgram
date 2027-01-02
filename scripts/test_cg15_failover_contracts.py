@@ -290,8 +290,10 @@ class Cg15FailoverContractsTest(unittest.TestCase):
             cg34_net_theme_patches._patch_proxy_list_activity(str(tmp_path), ap._patch_file_eol)
             import cg36_warp_ui_patches  # noqa: E402
             import cg78_pin_and_proxy_patches  # noqa: E402
+            import cg86_network_warp_ui_patches  # noqa: E402
             cg36_warp_ui_patches.apply(str(tmp_path), ap._patch_file_eol)
             cg78_pin_and_proxy_patches._patch_proxy_list_activity(str(tmp_path), ap._patch_file_eol)
+            cg86_network_warp_ui_patches._patch_proxy_list_activity(str(tmp_path / "TMessagesProj/src/main/java/org/telegram/ui"), ap._patch_file_eol)
             self.assertEqual(ap.PATCH_MISSES, [], f"ci204 Pass 1 misses: {ap.PATCH_MISSES}")
             proxy_rel = "TMessagesProj/src/main/java/org/telegram/ui/ProxyListActivity.java"
             snap1 = _read(tmp_path / proxy_rel)
@@ -299,6 +301,7 @@ class Cg15FailoverContractsTest(unittest.TestCase):
             cg34_net_theme_patches._patch_proxy_list_activity(str(tmp_path), ap._patch_file_eol)
             cg36_warp_ui_patches.apply(str(tmp_path), ap._patch_file_eol)
             cg78_pin_and_proxy_patches._patch_proxy_list_activity(str(tmp_path), ap._patch_file_eol)
+            cg86_network_warp_ui_patches._patch_proxy_list_activity(str(tmp_path / "TMessagesProj/src/main/java/org/telegram/ui"), ap._patch_file_eol)
             self.assertEqual(ap.PATCH_MISSES, [], f"ci204 Pass 2 misses: {ap.PATCH_MISSES}")
             snap2 = _read(tmp_path / proxy_rel)
             self.assertEqual(snap1, snap2, "ci204 Pass 2 drifted on ProxyListActivity.java")
@@ -500,17 +503,20 @@ class Cg15FailoverContractsTest(unittest.TestCase):
 
             import cg36_warp_ui_patches  # noqa: E402
             import cg78_pin_and_proxy_patches  # noqa: E402
+            import cg86_network_warp_ui_patches  # noqa: E402
             ap.PATCH_MISSES.clear()
             bypass_bg_patches.apply(str(tmp2_path), ap.patch_file, ap._patch_file_eol)
             cg34_net_theme_patches._patch_proxy_list_activity(str(tmp2_path), ap._patch_file_eol)
             cg36_warp_ui_patches.apply(str(tmp2_path), ap._patch_file_eol)
             cg78_pin_and_proxy_patches._patch_proxy_list_activity(str(tmp2_path), ap._patch_file_eol)
+            cg86_network_warp_ui_patches._patch_proxy_list_activity(str(tmp2_path / "TMessagesProj/src/main/java/org/telegram/ui"), ap._patch_file_eol)
             self.assertEqual(ap.PATCH_MISSES, [], f"010-baseline Pass 1 misses: {ap.PATCH_MISSES}")
             snap_a = _read(proxy_path)
             bypass_bg_patches.apply(str(tmp2_path), ap.patch_file, ap._patch_file_eol)
             cg34_net_theme_patches._patch_proxy_list_activity(str(tmp2_path), ap._patch_file_eol)
             cg36_warp_ui_patches.apply(str(tmp2_path), ap._patch_file_eol)
             cg78_pin_and_proxy_patches._patch_proxy_list_activity(str(tmp2_path), ap._patch_file_eol)
+            cg86_network_warp_ui_patches._patch_proxy_list_activity(str(tmp2_path / "TMessagesProj/src/main/java/org/telegram/ui"), ap._patch_file_eol)
             self.assertEqual(ap.PATCH_MISSES, [], f"010-baseline Pass 2 misses: {ap.PATCH_MISSES}")
             snap_b = _read(proxy_path)
             self.assertEqual(snap_a, snap_b, "010-baseline Pass 2 drifted on ProxyListActivity.java")

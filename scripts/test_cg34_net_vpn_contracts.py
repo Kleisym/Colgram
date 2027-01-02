@@ -343,7 +343,8 @@ class Cg34NetVpnContractsTest(unittest.TestCase):
                     "                    ? (\"Ошибка запуска (\" + err + \") · нажмите для повтора\")\n"
                     "                    : \"Не удалось запустить · нажмите для повтора\";\n"
                     "        }\n"
-                    "        return \"YouTube, Discord, браузеры и звонки · без внешнего VPN · для L3-блокировок (например, AnyDesk) доступен WARP\";\n"
+                    "        // COLGRAM_CG86_SYSDPI_COPY = 1\n"
+                    "        return \"YouTube, Discord, браузеры и звонки · для L3-блокировок (например, AnyDesk) работает встроенный авто-переход на WARP MASQUE\";\n"
                     "    }\n"
                     "\n"
                     "    private void toggleSystemDpiFromProxyScreen() {\n"
@@ -795,6 +796,10 @@ class Cg34NetVpnContractsTest(unittest.TestCase):
             changed1 = cg34_net_theme_patches.apply(str(tmp_root), eol_patch_fn=fn1)
             import cg36_warp_ui_patches  # noqa: E402
             cg36_warp_ui_patches.apply(str(tmp_root), eol_patch_fn=fn1)
+            import cg86_network_warp_ui_patches  # noqa: E402
+            cg86_network_warp_ui_patches._patch_proxy_list_activity(
+                str(tmp_root / "TMessagesProj/src/main/java/org/telegram/ui"), eol_patch_fn=fn1
+            )
             self.assertTrue(changed1, "Pass 1 on pre-CG34 fixture must rewrite targets")
             self.assertEqual(misses1, [], f"Pre-CG34 Pass 1 misses: {misses1}")
             self.assertGreaterEqual(len(rewrites1), 15, f"Expected >=15 real-anchor rewrites on Pass 1, got {len(rewrites1)}: {rewrites1}")

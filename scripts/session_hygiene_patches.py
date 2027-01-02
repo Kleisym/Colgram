@@ -317,6 +317,7 @@ void setDeviceIdentity(JNIEnv *env, jclass c, jint instanceNum, jstring deviceMo
             }
             if (org.colgram.core.ColgramConfig.isCloakEnabled()) {""",
         "ApplicationLoader.java remove duplicate ColgramConfig.init inside LOGS_ENABLED",
+        superseded_marker="COLGRAM_CG86_NO_HW_FILELOG = 1",
     )
     push_ctrl = os.path.join(repo_path, "TMessagesProj", "src", "main", "java", "org", "telegram", "messenger", "PushListenerController.java")
     _patch_eol_variants(

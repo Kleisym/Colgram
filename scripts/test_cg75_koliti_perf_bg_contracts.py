@@ -72,7 +72,7 @@ class TestCg75KolitiPerfBgContracts(unittest.TestCase):
 
     def test_04_engine_sheet_orb_and_split_patch_contracts(self):
         cfg = _read(CORE_DIR / "ColgramAiConfig.java")
-        self.assertIn("KEY_NEXUS_SAM_DRAFT, false", cfg)
+        self.assertIn("KEY_NEXUS_SAM_DRAFT, true", cfg)
 
         eng = _read(CORE_DIR / "ColgramAiEngine.java")
         for sym in (

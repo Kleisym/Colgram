@@ -165,6 +165,10 @@ def _patch_application_loader(repo_path: str, eol_patch_fn=None) -> int:
 
     private static void colgramRunAutoOtaCheck() {
         try {
+            // COLGRAM_CG86_OTA_THERMAL_GUARD = 1
+            if (org.colgram.core.ColgramPowerGuard.isThermalThrottled(ApplicationLoader.applicationContext)) {
+                return;
+            }
             org.colgram.core.ColgramUpdater.checkForUpdatesIfEnabled(BuildVars.BUILD_VERSION_STRING, new org.colgram.core.ColgramUpdater.UpdateCheckCallback() {
                 @Override
                 public void onUpdateAvailable(String newVersion, String releaseNotes, String downloadUrl) {
@@ -202,6 +206,26 @@ def _patch_application_loader(repo_path: str, eol_patch_fn=None) -> int:
         helper_replacement,
         "ApplicationLoader.java add 12h foreground-service-safe periodic OTA check hook (CG86)",
         marker="COLGRAM_CG86_PERIODIC_OTA = 1",
+        eol_patch_fn=eol_patch_fn,
+    ):
+        changed += 1
+
+    if _patch_once(
+        path,
+        [
+            "    private static void colgramRunAutoOtaCheck() {\n"
+            "        try {\n"
+            "            org.colgram.core.ColgramUpdater.checkForUpdatesIfEnabled(",
+        ],
+        "    private static void colgramRunAutoOtaCheck() {\n"
+        "        try {\n"
+        "            // COLGRAM_CG86_OTA_THERMAL_GUARD = 1\n"
+        "            if (org.colgram.core.ColgramPowerGuard.isThermalThrottled(ApplicationLoader.applicationContext)) {\n"
+        "                return;\n"
+        "            }\n"
+        "            org.colgram.core.ColgramUpdater.checkForUpdatesIfEnabled(",
+        "ApplicationLoader.java restore OTA thermal throttle guard inside colgramRunAutoOtaCheck (CG86)",
+        marker="COLGRAM_CG86_OTA_THERMAL_GUARD = 1",
         eol_patch_fn=eol_patch_fn,
     ):
         changed += 1

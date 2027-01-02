@@ -376,7 +376,15 @@ class TestCg42TgnetAndChatloadContracts(unittest.TestCase):
                 al, "public void onCapabilitiesChanged(@NonNull Network network, @NonNull NetworkCapabilities networkCapabilities)"
             )
             self.assertNotIn("cellularOnly", on_caps)
-            self.assertIn("if (!validatedRecovered || !colgramAnyActivatedAccountRawDisconnected())", on_caps)
+            self.assertTrue(
+                "if (!validatedRecovered || !colgramAnyActivatedAccountRawDisconnected())" in on_caps
+                or (
+                    "colgram-cg86-unvalidated-hotspot-wake" in on_caps
+                    and "if ((!validatedRecovered && !colgramUnvalHotspotReady)" in on_caps
+                    and "|| !colgramAnyActivatedAccountRawDisconnected())" in on_caps
+                ),
+                "onCapabilitiesChanged must guard validated/unvalidated-hotspot reconnect on raw-disconnected accounts",
+            )
 
             ref_defer = _extract_method(al, "private static void refreshNetworkAndNotify(boolean deferOnVpnTransition)")
             self.assertNotIn(
