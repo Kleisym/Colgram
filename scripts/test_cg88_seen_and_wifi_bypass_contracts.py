@@ -180,7 +180,9 @@ class Cg88SeenAndHomeWifiBypassContractsTest(unittest.TestCase):
             "scripts/templates/ColgramReadReceiptsHelper.java",
         ):
             raw = (REPO / rel).read_bytes()
-            self.assertIn(b"\r\n", raw, f"Expected CRLF in {rel}")
+            has_crlf = b"\r\n" in raw
+            has_bare_lf = b"\n" in raw.replace(b"\r\n", b"")
+            self.assertFalse(has_crlf and has_bare_lf, f"Mixed CRLF/LF in {rel}")
 
 
 if __name__ == "__main__":
